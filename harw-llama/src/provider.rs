@@ -490,6 +490,7 @@ fn chat_system_prompt(
     lean: bool,
     vision: bool,
     has_descriptions: bool,
+    persona: Option<&str>,
 ) -> String {
     let mut system = if lean && vision {
         LEAN_VISION_SYSTEM_PROMPT.to_owned()
@@ -510,6 +511,10 @@ fn chat_system_prompt(
             }
             system.push_str(fragment);
         }
+    }
+    if let Some(persona) = persona.filter(|persona| lean && !persona.trim().is_empty()) {
+        system.push_str("\n\n## Deine UIA in diesem Chat\n\nSprich in ihrer Ich-Form und folge ihren Anweisungen.\n\n");
+        system.push_str(persona.trim());
     }
     system
 }
@@ -640,8 +645,9 @@ fn chat_messages(
     projector_failure: Option<&str>,
     extra_refs: &[usize],
     described: &HashMap<usize, String>,
+    persona: Option<&str>,
 ) -> Chat {
-    let system = chat_system_prompt(request, lean, vision, !described.is_empty());
+    let system = chat_system_prompt(request, lean, vision, !described.is_empty(), persona);
     let mut messages = Vec::new();
     if !system.trim().is_empty() {
         messages.push(ChatMessage::new("system", system));
@@ -725,15 +731,6 @@ impl LocalGgufProvider {
         ToolCallId::from_str(format!("call_local_{millis:x}_{n}"))
     }
 
-    fn prepare(
-        &self,
-        request: &ModelRequest,
-        forced: &[usize],
-        described: &HashMap<usize, String>,
-    ) -> Result<Job, ModelError> {
-        self.prepare_with_private_image(request, forced, described, None)
-    }
-
     /// One explicit in-memory image on the latest user turn, without registering
     /// a MediaRef, touching the ordinary media resolver, or substituting a
     /// description for the image. The caller owns validation and authorization;
@@ -782,7 +779,7 @@ impl LocalGgufProvider {
         }
         let turn = self.config.inference.begin(request.cancel.as_ref()).await
             .ok_or(ModelError::Cancelled)?;
-        let job = self.prepare_with_private_image(&request, &[], &HashMap::new(), Some(Box::new(jpeg)))?;
+        let job = self.prepare(&request, &[], &HashMap::new(), Some(Box::new(jpeg)), None)?;
         let (handle, _abort_on_drop) =
             self.spawn_job_with_signal(job, &turn, first_output);
         let generated = handle.await
@@ -791,12 +788,13 @@ impl LocalGgufProvider {
         self.into_response(generated, &[])
     }
 
-    fn prepare_with_private_image(
+    fn prepare(
         &self,
         request: &ModelRequest,
         forced: &[usize],
         described: &HashMap<usize, String>,
         private_image: Option<Box<dyn AsRef<[u8]> + Send>>,
+        persona: Option<&str>,
     ) -> Result<Job, ModelError> {
         // With a projector every image on the ordinary lean route is described
         // in its own short pass. The private route uses raw vision instead.
@@ -812,6 +810,7 @@ impl LocalGgufProvider {
             self.engine.vision_error(),
             forced,
             described,
+            persona,
         );
         if private_image.is_some() {
             if !images.is_empty() || messages.iter().any(|message| message.content.contains(MEDIA_MARKER)) {
@@ -1085,8 +1084,14 @@ impl LocalGgufProvider {
     }
 }
 
-impl ModelProvider for LocalGgufProvider {
-    fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+impl LocalGgufProvider {
+    /// Keep the selected session persona in the lean template without adding
+    /// the full host prompt to constrained phone models.
+    pub fn respond_with_persona(
+        &self,
+        request: ModelRequest,
+        persona: Option<String>,
+    ) -> ModelFuture<'_> {
         Box::pin(async move {
             let turn = self
                 .config
@@ -1102,7 +1107,7 @@ impl ModelProvider for LocalGgufProvider {
                 HashMap::new()
             };
             let (generated, tools, stream) = loop {
-                let job = self.prepare(&request, &forced, &described)?;
+                let job = self.prepare(&request, &forced, &described, None, persona.as_deref())?;
                 let tools = job.tools.clone();
                 let stream = job.stream.clone();
                 let (handle, _abort_on_drop) = self.spawn_job(job, &turn);
@@ -1136,6 +1141,12 @@ impl ModelProvider for LocalGgufProvider {
             }
             Ok(response)
         })
+    }
+}
+
+impl ModelProvider for LocalGgufProvider {
+    fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+        self.respond_with_persona(request, None)
     }
 
     fn pinned_model_id(&self) -> Option<String> {
@@ -1311,6 +1322,27 @@ mod standalone_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lean_templates_keep_the_turn_persona() {
+        let mut request = ModelRequest::new(
+            Default::default(),
+            Vec::new(),
+            Default::default(),
+            Vec::new(),
+        );
+        request.system_prompt = "Full host prompt".into();
+        request.instruction_fragments.push("Large host fragment".into());
+        for vision in [false, true] {
+            let first = chat_system_prompt(&request, true, vision, false, Some("Du bist Suri."));
+            let next = chat_system_prompt(&request, true, vision, false, Some("Du bist Atlas."));
+            assert!(first.contains("Du bist Suri."));
+            assert!(next.contains("Du bist Atlas.") && !next.contains("Du bist Suri."));
+            assert!(!first.contains("Full host prompt") && !first.contains("Large host fragment"));
+        }
+        let full = chat_system_prompt(&request, false, false, false, None);
+        assert!(full.contains("Full host prompt") && full.contains("Large host fragment"));
+    }
 
     #[test]
     fn switch_is_removed_and_reported() {

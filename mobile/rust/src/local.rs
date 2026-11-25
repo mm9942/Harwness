@@ -191,6 +191,7 @@ enum ModelCacheKey {
 }
 
 #[cfg(feature = "local-host")]
+#[derive(Clone)]
 enum CachedProvider {
     Other(Arc<dyn harw_core::ModelProvider>),
     Local {
@@ -403,7 +404,7 @@ impl SwitchingModel {
         if self.hybrid_qwen_id()?.as_deref() != Some(selected) {
             return Err(changed());
         }
-        let provider = self.provider().await.map_err(|_| changed())?;
+        let provider = self.provider().await.map_err(|_| changed())?.for_chat();
         if provider.pinned_provider_id().as_deref() != Some(harw_llama::LOCAL_PROVIDER_ID)
             || provider.pinned_model_id().as_deref() != Some(selected)
         {
@@ -678,7 +679,7 @@ impl SwitchingModel {
         }
     }
 
-    async fn provider(&self) -> Result<Arc<dyn harw_core::ModelProvider>, harw_core::ModelError> {
+    async fn provider(&self) -> Result<CachedProvider, harw_core::ModelError> {
         let failed = |detail: String| harw_core::ModelError::RequestFailed(detail);
         let wanted = self
             .home
@@ -699,7 +700,7 @@ impl SwitchingModel {
                 .map_err(|e| failed(e.to_string()))?;
             *current = (wanted, fingerprint, revision, built);
         }
-        Ok(current.3.for_chat())
+        Ok(current.3.clone())
     }
 }
 
@@ -715,16 +716,20 @@ impl harw_core::ModelProvider for SwitchingModel {
     fn respond<'a>(&'a self, mut request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
         Box::pin(async move {
             let provider = self.provider().await?;
-            if let Some(session) = harw_core::current_session_id()
-                && let Some(chosen) = crate::uia::effective_session_persona(&self.home, Some(session.as_str()))
-            {
+            let persona = harw_core::current_session_id().and_then(|session| {
+                crate::uia::effective_session_persona(&self.home, Some(session.as_str()))
+            });
+            if let Some(chosen) = persona.as_deref() {
                 request.system_prompt = with_session_persona(
-                    &request.system_prompt, &chosen, self.baseline_persona.as_deref(),
+                    &request.system_prompt, chosen, self.baseline_persona.as_deref(),
                 );
             }
             request.model_id = None;
             request.provider_id = None;
-            provider.respond(request).await
+            match provider {
+                CachedProvider::Local { model, .. } => model.respond_with_persona(request, persona).await,
+                CachedProvider::Other(model) => model.respond(request).await,
+            }
         })
     }
 }
