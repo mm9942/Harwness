@@ -643,12 +643,12 @@ mod tests {
             );
         }
         let narrow = classify_mission(Rect::new(0, 0, 67, 40), &state, mission_rows(0));
-        assert_eq!(narrow.agents, Some(Rect::new(0, 0, 33, 17)));
-        assert_eq!(narrow.jobs, Some(Rect::new(33, 0, 34, 17)));
+        assert_eq!(narrow.agents, Some(Rect::new(0, 0, 33, 11)));
+        assert_eq!(narrow.jobs, Some(Rect::new(33, 0, 34, 11)));
         Ok(())
     }
 
-    /// 46x78 (reference portrait): squares (agents | jobs, 12 rows), the
+    /// 46x78 (reference portrait): panels (agents | jobs, 8 rows), the
     /// bordered Reasoning window (10 rows), the finished strip, then the chat
     /// with the rest; all rects follow the origin of the input area. The wanted
     /// body lines no longer influence the geometry.
@@ -662,21 +662,21 @@ mod tests {
                 out.placement,
                 harw_tui_layout::MissionPlacement::PortraitStack
             );
-            assert_eq!(out.agents, Some(Rect::new(0, 0, 23, 12)), "w={wanted}");
-            assert_eq!(out.jobs, Some(Rect::new(23, 0, 23, 12)), "w={wanted}");
-            assert_eq!(out.live, Some(Rect::new(0, 12, 46, 10)), "w={wanted}");
+            assert_eq!(out.agents, Some(Rect::new(0, 0, 23, 8)), "w={wanted}");
+            assert_eq!(out.jobs, Some(Rect::new(23, 0, 23, 8)), "w={wanted}");
+            assert_eq!(out.live, Some(Rect::new(0, 8, 46, 10)), "w={wanted}");
             assert_eq!(out.live_body_lines, max, "w={wanted}");
-            assert_eq!(out.finished, Some(Rect::new(0, 22, 46, 1)), "w={wanted}");
-            assert_eq!(out.chat, Rect::new(0, 23, 46, 51), "w={wanted}");
+            assert_eq!(out.finished, Some(Rect::new(0, 18, 46, 1)), "w={wanted}");
+            assert_eq!(out.chat, Rect::new(0, 19, 46, 55), "w={wanted}");
             assert_eq!(out.status, Rect::new(0, 74, 46, 1), "w={wanted}");
             assert_eq!(out.composer, Rect::new(0, 75, 46, 3), "w={wanted}");
         }
 
         let shifted = classify_mission(Rect::new(3, 2, 46, 78), &state, mission_rows(2));
-        assert_eq!(shifted.agents, Some(Rect::new(3, 2, 23, 12)));
-        assert_eq!(shifted.live, Some(Rect::new(3, 14, 46, 10)));
-        assert_eq!(shifted.finished, Some(Rect::new(3, 24, 46, 1)));
-        assert_eq!(shifted.chat, Rect::new(3, 25, 46, 51));
+        assert_eq!(shifted.agents, Some(Rect::new(3, 2, 23, 8)));
+        assert_eq!(shifted.live, Some(Rect::new(3, 10, 46, 10)));
+        assert_eq!(shifted.finished, Some(Rect::new(3, 20, 46, 1)));
+        assert_eq!(shifted.chat, Rect::new(3, 21, 46, 55));
         Ok(())
     }
 

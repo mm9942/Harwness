@@ -5765,7 +5765,7 @@ fn portrait_dock_shows_the_reasoning_window_below_the_dock_at_46x78() -> TestRes
         .get()
         .live
         .ok_or(TestError::Missing("Reasoning-Fenster"))?;
-    assert_eq!(live, Rect::new(0, 12, 46, 10), "{shown}");
+    assert_eq!(live, Rect::new(0, 8, 46, 10), "{shown}");
     let header = usize::from(live.y);
     assert!(
         row_at(header).contains("Reasoning · 1 active"),
@@ -6038,13 +6038,13 @@ fn render_viewport_at_46x78_shows_two_windows_reasoning_and_chat() -> TestResult
     let rows = rendered_rows(&app, 46, 78)?;
     let shown = rows.join("\n");
     let regions = app.last_regions.get();
-    assert_eq!(regions.agents, Some(Rect::new(0, 0, 23, 12)), "{shown}");
-    assert_eq!(regions.jobs, Some(Rect::new(23, 0, 23, 12)), "{shown}");
-    assert_eq!(regions.finished, Some(Rect::new(0, 22, 46, 1)), "{shown}");
+    assert_eq!(regions.agents, Some(Rect::new(0, 0, 23, 8)), "{shown}");
+    assert_eq!(regions.jobs, Some(Rect::new(23, 0, 23, 8)), "{shown}");
+    assert_eq!(regions.finished, Some(Rect::new(0, 18, 46, 1)), "{shown}");
     let live = regions
         .live
         .ok_or(TestError::Missing("Reasoning-Fenster"))?;
-    assert_eq!(live, Rect::new(0, 12, 46, 10), "{shown}");
+    assert_eq!(live, Rect::new(0, 8, 46, 10), "{shown}");
     assert!(
         screen_row(&rows, 0)?.starts_with('┌')
             && screen_row(&rows, 0)?.contains("Agents")
@@ -6052,28 +6052,28 @@ fn render_viewport_at_46x78_shows_two_windows_reasoning_and_chat() -> TestResult
         "{shown}"
     );
     assert!(
-        screen_row(&rows, 11)?.starts_with('└'),
+        screen_row(&rows, 7)?.starts_with('└'),
         "eigener Rahmen: {shown}"
     );
     assert!(
-        screen_row(&rows, 12)?.starts_with("┌ Reasoning · 1 active"),
+        screen_row(&rows, 8)?.starts_with("┌ Reasoning · 1 active"),
         "{shown}"
     );
     assert!(
-        screen_row(&rows, 13)?.starts_with("│root-orches… ∴ Prüfe Lens"),
+        screen_row(&rows, 9)?.starts_with("│root-orches… ∴ Prüfe Lens"),
         "{shown}"
     );
     assert!(
-        screen_row(&rows, 15)?.starts_with("│root-orches… ● fs.read · running"),
+        screen_row(&rows, 11)?.starts_with("│root-orches… ● fs.read · running"),
         "{shown}"
     );
     assert!(
-        screen_row(&rows, 22)?.starts_with("─ FINISHED / FAILED · uia-explorer ×1 ✗1 NEW"),
+        screen_row(&rows, 18)?.starts_with("─ FINISHED / FAILED · uia-explorer ×1 ✗1 NEW"),
         "{shown}"
     );
     let history_row = mission_history_row(&rows)?;
     assert!(
-        history_row >= 23,
+        history_row >= 19,
         "der Chat beginnt unter dem Finished-Streifen: {shown}"
     );
     let input_height = usize::from(input_height_for_test(&app, 46));
@@ -6085,7 +6085,7 @@ fn render_viewport_at_46x78_shows_two_windows_reasoning_and_chat() -> TestResult
         rows.iter().any(|row| row.contains("› ")),
         "Composer: {shown}"
     );
-    let chat_rows = 78 - input_height - 1 - 23;
+    let chat_rows = 78 - input_height - 1 - 19;
     assert!(
         chat_rows > 78 / 2,
         "der Chat ist die größte Fläche ({chat_rows} Zeilen): {shown}"
@@ -6109,10 +6109,10 @@ fn render_viewport_at_48x65_keeps_windows_above_a_dominant_chat() -> TestResult 
     let live = regions
         .live
         .ok_or(TestError::Missing("Reasoning-Fenster"))?;
-    assert_eq!(agents, Rect::new(0, 0, 24, 12), "{shown}");
-    assert_eq!(jobs, Rect::new(24, 0, 24, 12), "{shown}");
-    assert_eq!(live, Rect::new(0, 12, 48, 10), "{shown}");
-    assert_eq!(finished, Rect::new(0, 22, 48, 1), "{shown}");
+    assert_eq!(agents, Rect::new(0, 0, 24, 8), "{shown}");
+    assert_eq!(jobs, Rect::new(24, 0, 24, 8), "{shown}");
+    assert_eq!(live, Rect::new(0, 8, 48, 10), "{shown}");
+    assert_eq!(finished, Rect::new(0, 18, 48, 1), "{shown}");
     for (a, b) in [
         (agents, jobs),
         (agents, live),
@@ -6122,22 +6122,22 @@ fn render_viewport_at_48x65_keeps_windows_above_a_dominant_chat() -> TestResult 
         assert!(a.intersection(b).is_empty(), "{a:?} overlaps {b:?}");
     }
     assert!(
-        screen_row(&rows, 12)?.contains("Reasoning · 1 active"),
+        screen_row(&rows, 8)?.contains("Reasoning · 1 active"),
         "{shown}"
     );
     assert!(
-        screen_row(&rows, 22)?.contains("FINISHED / FAILED"),
+        screen_row(&rows, 18)?.contains("FINISHED / FAILED"),
         "{shown}"
     );
     let history_row = mission_history_row(&rows)?;
-    assert!(history_row >= 23, "{shown}");
-    let chat_rows = 65 - usize::from(input_height_for_test(&app, 48)) - 1 - 23;
+    assert!(history_row >= 19, "{shown}");
+    let chat_rows = 65 - usize::from(input_height_for_test(&app, 48)) - 1 - 19;
     assert!(chat_rows > 65 / 2, "{chat_rows}: {shown}");
     Ok(())
 }
 
 /// Agenten und Jobs sind bei 70×90 zwei getrennt gerahmte, gleich hohe
-/// Fenster nebeneinander (je 35×18); die Jobs zeigen den laufenden Job,
+/// Fenster nebeneinander (je 35×12); die Jobs zeigen den laufenden Job,
 /// darunter folgen Reasoning-Fenster und Finished/Failed-Streifen.
 #[test]
 fn render_viewport_at_70x90_splits_agents_and_jobs_into_two_windows() -> TestResult {
@@ -6145,8 +6145,8 @@ fn render_viewport_at_70x90_splits_agents_and_jobs_into_two_windows() -> TestRes
     let rows = rendered_rows(&app, 70, 90)?;
     let shown = rows.join("\n");
     let regions = app.last_regions.get();
-    assert_eq!(regions.agents, Some(Rect::new(0, 0, 35, 18)), "{shown}");
-    assert_eq!(regions.jobs, Some(Rect::new(35, 0, 35, 18)), "{shown}");
+    assert_eq!(regions.agents, Some(Rect::new(0, 0, 35, 12)), "{shown}");
+    assert_eq!(regions.jobs, Some(Rect::new(35, 0, 35, 12)), "{shown}");
     let top: String = screen_row(&rows, 0)?.chars().collect();
     assert!(
         top.starts_with("┌ Agents") && top.contains("┐┌ Jobs · 1 active"),
@@ -6170,15 +6170,15 @@ fn render_viewport_at_70x90_splits_agents_and_jobs_into_two_windows() -> TestRes
         "keine Jobs im Agenten-Fenster: {shown}"
     );
     assert!(
-        screen_row(&rows, 18)?.starts_with("┌ Reasoning · 1 active"),
+        screen_row(&rows, 12)?.starts_with("┌ Reasoning · 1 active"),
         "{shown}"
     );
     assert!(
-        screen_row(&rows, 28)?.starts_with("─ FINISHED / FAILED"),
+        screen_row(&rows, 22)?.starts_with("─ FINISHED / FAILED"),
         "{shown}"
     );
     let history_row = mission_history_row(&rows)?;
-    assert!(history_row >= 29, "{shown}");
+    assert!(history_row >= 23, "{shown}");
     Ok(())
 }
 
@@ -6276,7 +6276,7 @@ fn jobs_window_selection_is_independent_and_p_pins_live() -> TestResult {
         Some(pinned.as_str()),
         "{shown}"
     );
-    let reasoning: Vec<&String> = rows.iter().skip(18).take(10).collect();
+    let reasoning: Vec<&String> = rows.iter().skip(12).take(10).collect();
     assert!(
         reasoning.iter().any(|row| row.contains("root-orches")),
         "{shown}"
