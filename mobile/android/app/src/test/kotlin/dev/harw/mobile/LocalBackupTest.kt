@@ -16,6 +16,7 @@ class LocalBackupTest {
     private val transcript = "state/local-host/sessions/chat.jsonl"
     private val hostedRecord = "state/local-host/host/hosted-sessions/chat.json"
     private val metadata = "state/local-host/sessions/chat.meta.json"
+    private val chatSelections = "profiles/default/chat-uias.json"
 
     @Test
     fun copiesProviderSettingsAndChatsWithMetadata() {
@@ -24,7 +25,8 @@ class LocalBackupTest {
         write(source, provider, "model = \"example\"")
         write(source, transcript, "{\"message\":\"example\"}")
         write(source, metadata, "{}")
-        write(source, "profiles/default/chat-uias.json", "{}")
+        val selections = """{"sessions":{"chat":"uia-example"},"models":{"chat":"local-gguf/own-qwen"},"caption_chats":["chat"]}"""
+        write(source, chatSelections, selections)
         write(source, "profiles/default/agents/uia-example/system.md", "Example UIA")
         write(source, "profiles/default/agents/uia-example/definition.toml", "title = \"Example\"")
         write(source, "profiles/default/agents/worker/agent.toml", "unrelated")
@@ -37,6 +39,7 @@ class LocalBackupTest {
         assertEquals("model = \"example\"", File(target, provider).readText())
         assertEquals("{\"message\":\"example\"}", File(target, transcript).readText())
         assertEquals("{}", File(target, metadata).readText())
+        assertEquals(selections, File(target, chatSelections).readText())
         assertEquals("{\"session_id\":\"chat\"}", File(target, hostedRecord).readText())
         assertFalse(File(target, "state/local-host/sessions/chat.lease").exists())
         assertFalse(File(target, "profiles/default/agents/worker/agent.toml").exists())
