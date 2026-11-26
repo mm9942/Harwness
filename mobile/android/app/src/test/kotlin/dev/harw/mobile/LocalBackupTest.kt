@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import com.google.gson.JsonParser
 import java.io.File
 import javax.crypto.AEADBadTagException
 import org.junit.Assert.assertEquals
@@ -17,6 +18,30 @@ class LocalBackupTest {
     private val hostedRecord = "state/local-host/host/hosted-sessions/chat.json"
     private val metadata = "state/local-host/sessions/chat.meta.json"
     private val chatSelections = "profiles/default/chat-uias.json"
+
+    @Test
+    fun restoringChatsPreservesLocalSelectionsForConflictingHistories() {
+        val source = files.newFolder()
+        val target = files.newFolder()
+        write(source, transcript, "old chat")
+        write(source, "state/local-host/sessions/other.jsonl", "other chat")
+        write(source, chatSelections, """
+            {"sessions":{"chat":"uia-old","other":"uia-new"},
+             "models":{"chat":"api/old","other":"api/new"},"caption_chats":["chat","other"]}
+        """.trimIndent())
+        write(target, transcript, "current chat")
+        write(target, chatSelections, """{"sessions":{"chat":"uia-current"},"models":{},"caption_chats":[]}""")
+
+        restore(target, LocalBackup.encode(source, password))
+
+        val selections = JsonParser.parseString(File(target, chatSelections).readText()).asJsonObject
+        assertEquals("current chat", File(target, transcript).readText())
+        assertEquals("uia-current", selections.getAsJsonObject("sessions").get("chat").asString)
+        assertFalse(selections.getAsJsonObject("models").has("chat"))
+        assertEquals("uia-new", selections.getAsJsonObject("sessions").get("other").asString)
+        assertEquals("api/new", selections.getAsJsonObject("models").get("other").asString)
+        assertEquals(listOf("other"), selections.getAsJsonArray("caption_chats").map { it.asString })
+    }
 
     @Test
     fun restoresProviderModelCapabilitiesAndContextWindows() {

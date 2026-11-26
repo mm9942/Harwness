@@ -3,6 +3,9 @@ package dev.harw.mobile
 import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -32,6 +35,9 @@ internal object LocalBackup {
         "state/local-host/host/hosted-sessions" to Regex("[A-Za-z0-9_-]{1,128}[.]json"),
         "state/local-host/sessions" to Regex("[A-Za-z0-9_-]{1,128}\\.(jsonl|meta\\.json)"),
     )
+    private const val chatSelections = "profiles/default/chat-uias.json"
+    // Keep merged assignments within the Rust reader's MAX_ASSIGNMENT_BYTES.
+    private const val chatSelectionLimit = 8 * 1024 * 1024
 
     private const val agents = "profiles/default/agents"
     private val uiaDirectory = Regex("(phone-uia|uia-[a-z0-9_-]{1,128})")
@@ -118,6 +124,20 @@ internal object LocalBackup {
                 val target = File(root, name)
                 if (target.exists() && !matches(target, value)) chatId(name) else null
             }.toSet()
+            val currentSelections = File(root, chatSelections)
+            entries[chatSelections]?.let { incoming ->
+                if (currentSelections.exists()) {
+                    check(Files.isRegularFile(currentSelections.toPath(), NOFOLLOW_LINKS))
+                    require(incoming.size <= chatSelectionLimit)
+                    val current = currentSelections.inputStream().use { readBounded(it, chatSelectionLimit) }
+                    try {
+                        entries[chatSelections] = mergeChatSelections(current, incoming, conflicts)
+                        incoming.fill(0)
+                    } finally {
+                        current.fill(0)
+                    }
+                }
+            }
             var restored = 0
             // Publish the hosted-session record after its transcript and metadata.
             for ((name, value) in entries.entries.sortedBy { it.key.startsWith("state/local-host/host/") }) {
@@ -136,6 +156,27 @@ internal object LocalBackup {
 
     private fun chatId(name: String): String =
         name.substringAfterLast('/').removeSuffix(".meta.json").removeSuffix(".jsonl").removeSuffix(".json")
+
+    private fun mergeChatSelections(current: ByteArray, incoming: ByteArray, conflicts: Set<String>): ByteArray {
+        val merged = JsonParser.parseString(current.decodeToString(throwOnInvalidSequence = true)).asJsonObject
+        val saved = JsonParser.parseString(incoming.decodeToString(throwOnInvalidSequence = true)).asJsonObject
+        for (field in listOf("sessions", "models", "projects")) {
+            val additions = saved.getAsJsonObject(field) ?: continue
+            val target = merged.getAsJsonObject(field) ?: JsonObject().also { merged.add(field, it) }
+            for ((key, value) in additions.entrySet()) {
+                if (!target.has(key) && (field == "projects" || key !in conflicts)) target.add(key, value)
+            }
+        }
+        saved.getAsJsonArray("caption_chats")?.let { additions ->
+            val target = merged.getAsJsonArray("caption_chats") ?: JsonArray().also { merged.add("caption_chats", it) }
+            val known = target.mapTo(mutableSetOf()) { it.asString }
+            for (entry in additions) {
+                val id = entry.asString
+                if (id !in conflicts && known.add(id)) target.add(id)
+            }
+        }
+        return merged.toString().encodeToByteArray().also { require(it.size <= chatSelectionLimit) }
+    }
 
     private fun matches(target: File, value: ByteArray): Boolean {
         if (!Files.isRegularFile(target.toPath(), NOFOLLOW_LINKS) || target.length() != value.size.toLong()) return false
