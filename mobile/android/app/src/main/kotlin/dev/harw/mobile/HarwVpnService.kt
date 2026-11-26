@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.system.OsConstants
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
@@ -32,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -73,6 +75,10 @@ internal class HarwVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var worker: Long = 0
     private var stoppingWorker = false
+    private var tunRecovery: Job? = null
+    private var tunFailures = 0
+    private var workerReadyAt: Long? = null
+    private var lastWorkerNetwork: Network? = null
     @Volatile private var relayNetwork: Network? = null
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -162,7 +168,14 @@ internal class HarwVpnService : VpnService() {
             publish(VpnPhase.Blocked)
             return
         }
-        desired = Selection(key, onion, resolved)
+        val selection = Selection(key, onion, resolved)
+        if (desired != selection) {
+            tunRecovery?.cancel()
+            tunRecovery = null
+            tunFailures = 0
+        }
+        desired = selection
+        if (tunRecovery != null || tunFailures > MAX_TUN_RETRIES) return
         if (worker != 0L && applied != desired && !stoppingWorker) restartWorker()
         if (!claimHub()) {
             publish(VpnPhase.Blocked)
@@ -189,7 +202,7 @@ internal class HarwVpnService : VpnService() {
     private fun prepareHub(key: String) {
         handoff?.cancel()
         handoff = jobs.launch {
-            connection.disconnect()
+            if (!connection.state.value.stopping) connection.disconnect()
             connection.state.first { !it.hasConnection && !it.stopping }
             if (desired?.key == key) {
                 hubPrepared = key
@@ -211,7 +224,16 @@ internal class HarwVpnService : VpnService() {
     }?.key
 
     private fun updateNetwork() {
-        if (worker != 0L && !stoppingWorker && relayNetwork != bestNetwork()) restartWorker()
+        val network = bestNetwork()
+        if (network != null && network != lastWorkerNetwork) {
+            val exhausted = tunFailures > MAX_TUN_RETRIES
+            tunFailures = 0
+            if (exhausted) {
+                refreshProfile()
+                return
+            }
+        }
+        if (worker != 0L && !stoppingWorker && relayNetwork != network) restartWorker()
         advance()
     }
 
@@ -230,7 +252,7 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun advance() {
-        if (destroyed || worker != 0L) return
+        if (destroyed || worker != 0L || tunRecovery != null || tunFailures > MAX_TUN_RETRIES) return
         val next = desired ?: return
         if (hubPrepared != next.key) return
         if (applied != next) {
@@ -254,6 +276,8 @@ internal class HarwVpnService : VpnService() {
             return
         }
         relayNetwork = network
+        lastWorkerNetwork = network
+        workerReadyAt = null
         val configDirectory = File(filesDir, "vpn-arti")
         val descriptor = tun ?: return
         worker = runCatching {
@@ -308,19 +332,46 @@ internal class HarwVpnService : VpnService() {
             when (code) {
                 1 -> if (!stoppingWorker) publish(VpnPhase.Starting)
                 2 -> if (!stoppingWorker) {
+                    workerReadyAt = SystemClock.elapsedRealtime()
                     publish(VpnPhase.TorReady)
                     connection.connect()
                     HarwConnectionService.observeVpnHub(this)
                 }
                 5 -> if (!stoppingWorker) publish(VpnPhase.Retrying)
-                3, 4, 6 -> {
+                3, NATIVE_TUN_FAILED, 6 -> {
                     val restart = stoppingWorker
                     worker = 0
                     stoppingWorker = false
                     relayNetwork = null
-                    if (restart) advance() else publish(VpnPhase.Blocked)
+                    if (code == NATIVE_TUN_FAILED) applied = null
+                    if (restart) advance()
+                    else if (code == NATIVE_TUN_FAILED) recoverTun()
+                    else publish(VpnPhase.Blocked)
                 }
             }
+        }
+    }
+
+    private fun recoverTun() {
+        val selection = desired
+        hubPrepared = null
+        if (!connection.state.value.stopping) connection.disconnect()
+        val readyAt = workerReadyAt
+        if (readyAt != null && SystemClock.elapsedRealtime() - readyAt >= 60_000L) {
+            tunFailures = 0
+        }
+        if (selection == null || tunFailures >= MAX_TUN_RETRIES) {
+            if (selection != null) tunFailures = MAX_TUN_RETRIES + 1
+            publish(VpnPhase.Blocked)
+            return
+        }
+        val backoffMs = 1_000L shl tunFailures
+        tunFailures++
+        publish(VpnPhase.Retrying)
+        tunRecovery = jobs.launch {
+            delay(backoffMs)
+            tunRecovery = null
+            if (desired == selection) prepareHub(selection.key)
         }
     }
 
@@ -382,6 +433,8 @@ internal class HarwVpnService : VpnService() {
     private external fun nativeStop(id: Long)
 
     companion object {
+        private const val MAX_TUN_RETRIES = 3
+        private const val NATIVE_TUN_FAILED = 4
         private const val CHANNEL = "harw_vpn"
         private const val NOTIFICATION = 5421
         private const val STOP = "dev.harw.mobile.VPN_STOP"
