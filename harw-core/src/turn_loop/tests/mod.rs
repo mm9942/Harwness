@@ -1354,7 +1354,7 @@ async fn timeout_model_failure_leaves_the_session_retryable() -> TestResult {
 }
 
 #[tokio::test]
-async fn refusal_model_failure_terminalizes_the_session() -> TestResult {
+async fn refusal_is_non_retryable_but_the_session_accepts_a_new_turn() -> TestResult {
     let provider = StubToolProvider::with_names(&[]);
     let mut session = make_session(provider, SessionActivation::new(ToolProfile::Full));
     let store = crate::state_store::InMemoryStateStore::new();
@@ -1376,10 +1376,17 @@ async fn refusal_model_failure_terminalizes_the_session() -> TestResult {
         error,
         CoreError::Model(crate::model::ModelError::Refusal { .. })
     ));
-    assert!(
-        matches!(session.state(), crate::session::SessionState::Failed(_)),
-        "a non-retryable provider failure (Refusal) must still terminalize the session"
-    );
+    assert!(matches!(session.state(), crate::session::SessionState::Idle));
+    assert!(matches!(session.history().last(), Some(TurnItem::Error(error)) if !error.retryable));
+    let outcome = run_turn(
+        &mut session,
+        &crate::model::EchoModelProvider::new("recovered"),
+        &store,
+        TurnInput::user("a different request"),
+    )
+    .await
+    .map_err(ctx("the same session accepts a new turn after refusal"))?;
+    assert!(matches!(outcome, TurnOutcome::Completed));
     Ok(())
 }
 
@@ -1440,7 +1447,7 @@ fn transition_after_turn_failure_logs_but_does_not_panic_when_complete_turn_itse
 }
 
 #[tokio::test]
-async fn quota_exceeded_model_failure_terminalizes_the_session() -> TestResult {
+async fn exhausted_quota_is_non_retryable_but_releases_the_session() -> TestResult {
     let provider = StubToolProvider::with_names(&[]);
     let mut session = make_session(provider, SessionActivation::new(ToolProfile::Full));
     let store = crate::state_store::InMemoryStateStore::new();
@@ -1462,11 +1469,8 @@ async fn quota_exceeded_model_failure_terminalizes_the_session() -> TestResult {
         error,
         CoreError::Model(crate::model::ModelError::QuotaExceeded { .. })
     ));
-    assert!(
-        matches!(session.state(), crate::session::SessionState::Failed(_)),
-        "an exhausted quota is not a transient condition a retry can fix, \
-             so the session must terminalize instead of staying Idle"
-    );
+    assert!(matches!(session.state(), crate::session::SessionState::Idle));
+    assert!(matches!(session.history().last(), Some(TurnItem::Error(error)) if !error.retryable));
     Ok(())
 }
 
@@ -5790,13 +5794,10 @@ async fn resume_after_approval_retryable_provider_failure_leaves_session_idle_no
     Ok(())
 }
 
-// Companion to the retryable case above: a non-retryable provider
-// failure on the post-approval `drive_turn` call must still move the
-// session to the terminal `Failed` state via `transition_after_turn_failure`
-// — never leave it hanging in `Running`.
+// A refusal after approval fails that turn and releases the session for a
+// later request. The refusal itself remains non-retryable.
 #[tokio::test]
-async fn resume_after_approval_non_retryable_provider_failure_terminalizes_session()
--> TestResult {
+async fn resume_after_approval_refusal_releases_the_session() -> TestResult {
     let call_id = ToolCallId::new();
     let provider = StubToolProvider::with_names(&["fs.read"]);
     let mut session = make_session(provider, SessionActivation::new(ToolProfile::Full))
@@ -5839,12 +5840,8 @@ async fn resume_after_approval_non_retryable_provider_failure_terminalizes_sessi
         error,
         CoreError::Model(crate::model::ModelError::Refusal { .. })
     ));
-    assert!(
-        matches!(session.state(), crate::session::SessionState::Failed(_)),
-        "a non-retryable provider failure on the post-approval drive_turn call must \
-             terminalize the session instead of leaving it Running, got {:?}",
-        session.state()
-    );
+    assert!(matches!(session.state(), crate::session::SessionState::Idle));
+    assert!(matches!(session.history().last(), Some(TurnItem::Error(error)) if !error.retryable));
     Ok(())
 }
 
