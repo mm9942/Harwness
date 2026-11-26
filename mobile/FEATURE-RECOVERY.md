@@ -16,6 +16,9 @@ runtime with a historical APK.
   by both peers. Default and older-peer requests keep the existing wire format.
 - Private and Cloud Library: explicitly selected installed local projector
   models or a separately approved API image description where supported.
+- Local backups include provider model metadata and chat UIA, model, and
+  vision settings. Restore keeps local selections for chats whose histories
+  conflict with the backup.
 
 ## Gateway setup
 
