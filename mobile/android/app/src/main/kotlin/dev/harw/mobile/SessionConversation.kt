@@ -2365,8 +2365,9 @@ internal fun rememberLocalModelLabel(
     return produceState("Modell", refresh, sessionId, pendingSelection) {
         value = withContext(Dispatchers.IO) {
             try {
-                val store = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context))
-                val (provider, model) = effectiveLocalModel(store, sessionId, pendingSelection)
+                val (provider, model) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
+                    effectiveLocalModel(it, sessionId, pendingSelection)
+                }
                 val base = localModelLabel(provider, model)
                 if (provider == "local-gguf" && localVisionLoaded(model)) {
                     "$base · Bilder"
@@ -2455,8 +2456,9 @@ internal fun rememberLocalVisionHint(
     val offer by produceState<VisionOffer?>(null, refresh, tick, download, sessionId) {
         value = withContext(Dispatchers.IO) {
             try {
-                val store = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context))
-                val (provider, id) = effectiveLocalModel(store, sessionId)
+                val (provider, id) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
+                    effectiveLocalModel(it, sessionId)
+                }
                 if (provider != "local-gguf" || id.isNullOrBlank() || localModelSeesImages(context, id)) {
                     null
                 } else {
@@ -2483,7 +2485,7 @@ internal fun rememberLocalVisionHint(
                 is DownloadResult.Done -> try {
                     val modelId = current.modelIds.firstOrNull() ?: return@LaunchedEffect
                     val info = withContext(Dispatchers.IO) {
-                        ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).homeInfo()
+                        ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use { it.homeInfo() }
                     }
                     val active = info.activeModel?.takeIf { it in current.modelIds } ?: modelId
                     if (sessionId == null) ModelManager(ModelStore(context.applicationContext)).useLocal(context.filesDir.path, active)
@@ -2576,14 +2578,15 @@ internal fun LocalModelSheet(
     val overview by produceState<Triple<List<Provider>, String?, String?>?>(null, reload, sessionId, pendingSelection) {
         value = withContext(Dispatchers.IO) {
             try {
-                val store = ProviderStore(files, AndroidPlatformKeystore(context))
-                val (selectedProvider, selectedModel) = effectiveLocalModel(store, sessionId, pendingSelection)
+                val (selection, cloud) = ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
+                    effectiveLocalModel(store, sessionId, pendingSelection) to
+                        store.routes().filter { it.kind != ProviderKind.LOCAL_GGUF }
+                            .map { Provider(it.id, it.id, it.defaultModel) }
+                }
                 val localModels = ModelManager(ModelStore(context.applicationContext)).local()
                     .filter { it.state == ModelFileState.COMPLETE }
-                val cloud = store.routes().filter { it.kind != ProviderKind.LOCAL_GGUF }
-                    .map { Provider(it.id, it.id, it.defaultModel) }
                 val local = if (localModels.isNotEmpty()) listOf(Provider(localId, "Auf diesem Gerät", "")) else emptyList()
-                Triple(local + cloud, selectedProvider, selectedModel)
+                Triple(local + cloud, selection.first, selection.second)
             } catch (e: Exception) {
                 error = e.message ?: "Provider konnten nicht gelesen werden"
                 Triple(emptyList(), null, null)
@@ -2607,15 +2610,11 @@ internal fun LocalModelSheet(
                         .filter { it.state == ModelFileState.COMPLETE }
                         .map { Option(it.id, it.label.ifBlank { it.id }) }
                 } else {
-                    val store = ProviderStore(files, AndroidPlatformKeystore(context))
-                    val default = store.routes().firstOrNull { it.id == chosen }?.defaultModel.orEmpty()
-                    val saved = try {
-                        store.routeModels(chosen)
-                    } catch (_: Exception) {
-                        emptyList()
+                    ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
+                        val default = store.routes().firstOrNull { it.id == chosen }?.defaultModel.orEmpty()
+                        (store.routeModels(chosen) + listOfNotNull(default.takeIf { it.isNotBlank() }))
+                            .distinct().map { Option(it, it) }
                     }
-                    (saved + listOfNotNull(default.takeIf { it.isNotBlank() }))
-                        .distinct().map { Option(it, it) }
                 }
             } catch (e: Exception) {
                 error = e.message ?: "Modelle konnten nicht gelesen werden"
@@ -2652,7 +2651,7 @@ internal fun LocalModelSheet(
                     busy = true
                     try {
                         if (sessionId != null) withContext(Dispatchers.IO) {
-                            ProviderStore(files, AndroidPlatformKeystore(context)).setChatModel(sessionId, null)
+                            ProviderStore(files, AndroidPlatformKeystore(context)).use { it.setChatModel(sessionId, null) }
                         }
                         if (canChange()) {
                             onPick?.invoke(null)
@@ -2718,19 +2717,22 @@ internal fun LocalModelSheet(
                                             val selectedRoute = requireNotNull(chosen)
                                             val selection = "$selectedRoute/${option.id}"
                                             withContext(Dispatchers.IO) {
-                                                val store = ProviderStore(files, AndroidPlatformKeystore(context))
                                                 if (scoped) {
                                                     if (selectedRoute == localId) {
                                                         uniffi.harw_mobile_ffi.configureLocalModelsDir(
                                                             files, ModelStore(context.applicationContext).modelsDir().path,
                                                         )
                                                     }
-                                                    if (sessionId != null) store.setChatModel(sessionId, selection)
-                                                    else store.validateChatModel(selection)
+                                                    ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
+                                                        if (sessionId != null) store.setChatModel(sessionId, selection)
+                                                        else store.validateChatModel(selection)
+                                                    }
                                                 } else if (selectedRoute == localId) {
                                                     ModelManager(ModelStore(context.applicationContext)).useLocal(files, option.id)
                                                 } else {
-                                                    store.activateRoute(selectedRoute, option.id)
+                                                    ProviderStore(files, AndroidPlatformKeystore(context)).use {
+                                                        it.activateRoute(selectedRoute, option.id)
+                                                    }
                                                 }
                                             }
                                             if (canChange()) {
