@@ -8,6 +8,20 @@ import org.junit.Test
 
 class VpnProfileSettingsTest {
     @Test
+    fun tunRecoveryLimitsRetriesAndResetsAfterAHealthyConnection() {
+        val retries = TunRetryBudget()
+        assertEquals(1_000L, retries.afterFailure(null))
+        assertEquals(2_000L, retries.afterFailure(59_999L))
+        assertEquals(4_000L, retries.afterFailure(null))
+        assertNull(retries.afterFailure(null))
+        assertEquals(true, retries.exhausted)
+        assertEquals(1_000L, retries.afterFailure(60_000L))
+        assertEquals(false, retries.exhausted)
+        retries.reset()
+        assertEquals(1_000L, retries.afterFailure(null))
+    }
+
+    @Test
     fun normalizesPrivateDnsHostAndRejectsUnencryptedCustomUrls() {
         assertEquals("", VpnDnsMode.Tor.endpoint(""))
         assertEquals("https://dns.google/dns-query", VpnDnsMode.Google.endpoint(""))
