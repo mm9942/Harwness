@@ -237,6 +237,7 @@ mod tests {
     struct FakeTun {
         incoming: mpsc::Receiver<Bytes>,
         outgoing: mpsc::Sender<Bytes>,
+        write_started: Option<oneshot::Sender<()>>,
     }
 
     impl PacketIo for FakeTun {
@@ -251,11 +252,44 @@ mod tests {
         }
 
         async fn write_packet(&mut self, packet: &[u8]) -> io::Result<()> {
+            if let Some(started) = self.write_started.take() {
+                let _ = started.send(());
+            }
             self.outgoing
                 .send(Bytes::copy_from_slice(packet))
                 .await
                 .map_err(|_| io::ErrorKind::BrokenPipe.into())
         }
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_a_blocked_tun_write() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (input, incoming) = mpsc::channel(1);
+            let (outgoing, _output) = mpsc::channel(1);
+            outgoing.send(Bytes::from_static(b"full")).await.unwrap();
+            let (write_started, writing) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel();
+            let flow = FlowKey {
+                source: ([10, 8, 0, 2], 49152).into(),
+                destination: ([1, 1, 1, 1], 443).into(),
+            };
+            let task = tokio::spawn(run_tunnel(
+                FakeTun { incoming, outgoing, write_started: Some(write_started) },
+                TunnelEngine::new(
+                    Policy::new(Scope::DeviceWide(RouteMode::InternetAndOnion), Default::default()),
+                    Instant::now(),
+                    7,
+                ),
+                |_| Some(7),
+                |_, _| std::future::pending::<io::Result<OnionStream>>(),
+                async { let _ = stopped.await; },
+            ));
+            input.send(segment(flow, 100, 0, 2, b"").freeze()).await.unwrap();
+            writing.await.unwrap();
+            stop.send(()).unwrap();
+            task.await.unwrap().unwrap();
+        }).await.expect("stopping must release a blocked TUN writer");
     }
 
     #[tokio::test]
@@ -271,7 +305,7 @@ mod tests {
                 destination: ([1, 1, 1, 1], 443).into(),
             };
             let task = tokio::spawn(run_tunnel(
-                FakeTun { incoming, outgoing },
+                FakeTun { incoming, outgoing, write_started: None },
                 TunnelEngine::new(Policy::new(Scope::DeviceWide(RouteMode::InternetAndOnion), Default::default()), Instant::now(), 7),
                 move |key| {
                     assert_eq!(key, flow);
