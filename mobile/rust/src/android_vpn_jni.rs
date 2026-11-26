@@ -398,32 +398,32 @@ async fn run(
     callbacks.status(STARTING);
     let boot_client = client.clone();
     let boot_callbacks = callbacks.clone();
-    let bootstrap = tokio::spawn(async move {
+    let bootstrap = async move {
         let mut retry = Duration::from_secs(1);
         loop {
             if boot_client.bootstrap().await.is_ok() {
-                if attach_hub(hub_token, locator, &boot_client) {
-                    boot_callbacks.status(READY);
+                if !attach_hub(hub_token, locator, &boot_client) {
+                    return TOR_FAILED;
                 }
-                break;
+                boot_callbacks.status(READY);
+                return std::future::pending().await;
             }
             boot_callbacks.status(TOR_RETRYING);
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(Duration::from_secs(30));
         }
-    });
+    };
     let dns = HUB.lock().ok().and_then(|hub| {
         hub.as_ref()
             .filter(|owner| owner.token == hub_token)
             .map(|owner| owner.dns.clone())
     });
     let Some(dns) = dns else {
-        bootstrap.abort();
         return TOR_FAILED;
     };
     let engine = TunnelEngine::with_dns(policy, Instant::now(), seed, dns);
     let upstream = upstream.map(Arc::new);
-    let result = run_tunnel(
+    let tunnel = run_tunnel(
         tun,
         engine,
         |flow| callbacks.owner(flow),
@@ -435,11 +435,12 @@ async fn run(
         async {
             let _ = stopped.await;
         },
-    )
-    .await;
-    bootstrap.abort();
-    match result {
-        Ok(()) => STOPPED,
-        Err(_) => TUN_FAILED,
+    );
+    tokio::select! {
+        status = bootstrap => status,
+        result = tunnel => match result {
+            Ok(()) => STOPPED,
+            Err(_) => TUN_FAILED,
+        },
     }
 }
