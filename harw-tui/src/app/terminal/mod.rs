@@ -4,7 +4,7 @@ use super::TuiError;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, EnableMouseCapture};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::{Terminal, backend::CrosstermBackend};
-use std::io::{self, Stdout, Write as _};
+use std::io::{self, Stdout};
 
 /// RAII-Guard, der Raw-Mode, Bracketed-Paste und Alternate-Screen bei Drop zurückstellt.
 ///

@@ -119,6 +119,10 @@ use turn_events::*;
 use viewport::*;
 
 #[cfg(test)]
+mod approval_arming_tests;
+#[cfg(test)]
+mod child_info_render_tests;
+#[cfg(test)]
 mod tests;
 
 mod busy_queue;
@@ -183,17 +187,11 @@ use crate::i18n::{tr, tr_args, tr_args_for, tr_for};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Stdout, Write as _};
+use std::io::{self, Write as _};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, EnableMouseCapture, KeyCode, KeyEvent,
-    KeyModifiers,
-};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -211,7 +209,6 @@ use harw_core::{
 };
 use harw_extension_api::allow_rules::{ApprovalRule, RuleDecision, RuleScope, derive_shell_rule};
 use harw_extension_api::approval_mode::ApprovalMode;
-use harw_extension_api::registry::ContextProviderRegistrationError;
 use harw_extension_api::{ToolCall, ToolName};
 use harw_operations::adapter::CommandAdapter;
 use harw_operations::operation::BusyAvailability;
