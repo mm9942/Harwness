@@ -1150,37 +1150,43 @@ internal fun LocalUiaDevScreen(
                             withContext(Dispatchers.IO) {
                                 val app = context.applicationContext
                                 uniffi.harw_mobile_ffi.ProviderStore(app.filesDir.path, AndroidPlatformKeystore(app))
-                                    .homeInfo().takeIf { it.activeProvider == "local-gguf" }?.activeModel
+                                    .use { it.homeInfo().takeIf { info -> info.activeProvider == "local-gguf" }?.activeModel }
                             }
                         }
                     }
 
-                    val installed by produceState<List<uniffi.harw_mobile_ffi.LocalModel>?>(null, showing) {
-                        value = optionalVisionChoices {
+                    val catalog by produceState<Result<List<uniffi.harw_mobile_ffi.LocalModel>>?>(null, showing) {
+                        value = try {
                             withContext(Dispatchers.IO) {
                                 val app = context.applicationContext
                                 val dir = ModelStore(app).modelsDir()
                                 uniffi.harw_mobile_ffi.configureLocalModelsDir(app.filesDir.path, dir.path)
-                                uniffi.harw_mobile_ffi.localModels(dir.path).filter {
+                                Result.success(uniffi.harw_mobile_ffi.localModels(dir.path).filter {
                                     it.state == uniffi.harw_mobile_ffi.ModelFileState.COMPLETE
-                                }
+                                })
                             }
-                        }.orEmpty()
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            Result.failure(error)
+                        }
                     }
+                    val installed = catalog?.getOrNull().orEmpty()
                     AlertDialog(
                         onDismissRequest = { choosingModel = false },
                         title = { Text("Privater Assistent · lokales Modell") },
                         text = {
                             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
                                 when {
-                                    installed == null -> Text("Modelle werden geladen …")
-                                    installed.orEmpty().isEmpty() -> Text("Keine lokalen Modelle installiert.")
+                                    catalog == null -> Text("Modelle werden geladen …")
+                                    catalog?.isFailure == true -> Text("Lokaler Modellkatalog konnte nicht geladen werden.")
+                                    installed.isEmpty() -> Text("Keine lokalen Modelle installiert.")
                                 }
                                 TextButton(onClick = { chosenModel = null; choosingModel = false }) {
                                     Text("Aktives lokales Modell verwenden")
                                 }
                                 Text("Dieser Raum verwendet ausschließlich lokale GGUF-Modelle. Private Nachrichten werden nicht an API-Anbieter gesendet.")
-                                val configured = chosenModel ?: installed.orEmpty().firstOrNull { it.id == activeModel }
+                                val configured = installed.firstOrNull { it.id == (chosenModel?.id ?: activeModel) }
                                 if (configured != null) {
                                     ProjectorBlock(
                                         configured, manager, download,
@@ -1190,7 +1196,7 @@ internal fun LocalUiaDevScreen(
                                         },
                                     )
                                 }
-                                installed.orEmpty().forEach { model ->
+                                installed.forEach { model ->
                                     TextButton(onClick = { chosenModel = model; choosingModel = false }) {
                                         Text(model.label)
                                     }

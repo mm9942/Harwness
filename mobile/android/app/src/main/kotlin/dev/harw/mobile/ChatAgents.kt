@@ -1,17 +1,20 @@
 package dev.harw.mobile
 
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -62,6 +65,7 @@ internal fun rememberChatAgentControl(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var reload by remember { mutableIntStateOf(0) }
+    var saving by remember(sessionId, projectKey) { mutableStateOf(false) }
     val data by produceState<Triple<List<UiaProfile>, UiaProfile?, UiaProfile?>?>(null, sessionId, projectKey, version, reload) {
         value = withContext(Dispatchers.IO) {
             runCatching {
@@ -74,33 +78,40 @@ internal fun rememberChatAgentControl(
         }
     }
     val (all, current, projectDefault) = data ?: return null
+    fun save(close: () -> Unit, notifyChat: Boolean, update: (UiaStore) -> Unit) {
+        if (saving || !canChange()) return
+        saving = true
+        close()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { store(context).use(update) }
+                if (canChange()) {
+                    reload++
+                    if (notifyChat) onChanged()
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (canChange()) {
+                    Toast.makeText(context, "UIA-Zuordnung konnte nicht gespeichert werden.", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                saving = false
+            }
+        }
+    }
     return ChatAgentControl(current?.name, all.isNotEmpty() || projectDefault != null) { close ->
         DropdownMenuItem(
             text = { Text("Aktive Profil-UIA verwenden") },
             onClick = {
-                if (canChange()) {
-                    close()
-                    scope.launch {
-                        if (withContext(Dispatchers.IO) {
-                            runCatching { store(context).setSessionUia(sessionId, null) }.isSuccess
-                        }) onChanged()
-                    }
-                }
+                save(close, notifyChat = true) { it.setSessionUia(sessionId, null) }
             },
         )
         all.forEach { uia ->
             DropdownMenuItem(
                 text = { Text(if (uia.id == current?.id) "✓ ${uia.name}" else uia.name) },
                 onClick = {
-                    if (canChange()) {
-                        close()
-                        scope.launch {
-                            val changed = withContext(Dispatchers.IO) {
-                                runCatching { store(context).setSessionUia(sessionId, uia.id) }.isSuccess
-                            }
-                            if (changed) onChanged()
-                        }
-                    }
+                    save(close, notifyChat = true) { it.setSessionUia(sessionId, uia.id) }
                 },
             )
         }
@@ -110,26 +121,14 @@ internal fun rememberChatAgentControl(
             DropdownMenuItem(
                 text = { Text("${current.name} als Standard für dieses Projekt") },
                 onClick = {
-                    if (canChange()) {
-                        close()
-                        scope.launch {
-                            withContext(Dispatchers.IO) { runCatching { store(context).setProjectDefaultUia(project, current.id) } }
-                            reload++
-                        }
-                    }
+                    save(close, notifyChat = false) { it.setProjectDefaultUia(project, current.id) }
                 },
             )
             if (projectDefault != null) {
                 DropdownMenuItem(
                     text = { Text("Projekt-Standard (${projectDefault.name}) entfernen") },
                     onClick = {
-                        if (canChange()) {
-                            close()
-                            scope.launch {
-                                withContext(Dispatchers.IO) { runCatching { store(context).setProjectDefaultUia(project, null) } }
-                                reload++
-                            }
-                        }
+                        save(close, notifyChat = false) { it.setProjectDefaultUia(project, null) }
                     },
                 )
             }
