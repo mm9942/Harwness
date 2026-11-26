@@ -28,6 +28,7 @@ internal object LocalBackup {
     private val paths = listOf(
         "profiles/default" to Regex("config[.]toml|chat-uias[.]json"),
         "profiles/default/providers" to Regex("[a-z0-9][a-z0-9_-]{0,63}\\.toml"),
+        "models" to Regex("[a-z0-9][a-z0-9_-]{0,63}--[A-Za-z0-9._-]{1,248}\\.toml"),
         "state/local-host/host/hosted-sessions" to Regex("[A-Za-z0-9_-]{1,128}[.]json"),
         "state/local-host/sessions" to Regex("[A-Za-z0-9_-]{1,128}\\.(jsonl|meta\\.json)"),
     )

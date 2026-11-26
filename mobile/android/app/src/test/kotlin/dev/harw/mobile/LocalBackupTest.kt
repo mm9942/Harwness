@@ -19,6 +19,22 @@ class LocalBackupTest {
     private val chatSelections = "profiles/default/chat-uias.json"
 
     @Test
+    fun restoresProviderModelCapabilitiesAndContextWindows() {
+        val source = files.newFolder()
+        val target = files.newFolder()
+        val model = "models/provider--family_model.toml"
+        val metadata = "id = \"family/model\"\nprovider = \"provider\"\ncontext_window = 65536\ninput_types = [\"text\", \"image\"]\n"
+        write(source, model, metadata)
+        write(source, "models/unrelated.toml", "unsupported")
+        write(source, "models/own-model.gguf", "model bytes")
+
+        assertEquals(1, restore(target, LocalBackup.encode(source, password)))
+        assertEquals(metadata, File(target, model).readText())
+        assertFalse(File(target, "models/unrelated.toml").exists())
+        assertFalse(File(target, "models/own-model.gguf").exists())
+    }
+
+    @Test
     fun copiesProviderSettingsAndChatsWithMetadata() {
         val source = files.newFolder()
         val target = files.newFolder()
