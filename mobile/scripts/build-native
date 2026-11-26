@@ -37,6 +37,7 @@ mkdir -p -- "$generated"
 staging=$(mktemp -d "$generated/.native.XXXXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 cd -- "$rust_dir"
+build_source=$(python3 -I "$mobile_root/scripts/apk-provenance.py" source "$mobile_root")
 cargo ndk --target arm64-v8a --platform 28 --output-dir "$staging/jniLibs" \
     build --lib --release --features "$features" --locked --jobs "$jobs" "${cargo_network_flags[@]}"
 
@@ -70,7 +71,10 @@ cargo run --locked --jobs "$jobs" "${cargo_network_flags[@]}" --features bindgen
 
 install -D -m 644 -- "$library" "$generated/jniLibs/arm64-v8a/libharw_mobile_ffi.so"
 binding=uniffi/harw_mobile_ffi/harw_mobile_ffi.kt
+python3 -I "$mobile_root/scripts/apk-provenance.py" native "$mobile_root" \
+    "$library" "$staging/uniffi/$binding" "$features" "$staging/provenance.json" "$build_source"
 install -D -m 644 -- "$staging/uniffi/$binding" "$generated/uniffi/$binding"
+mv -f -- "$staging/provenance.json" "$generated/harw-native-provenance.json"
 if [[ "$local_uia" == 1 ]]; then
     mv -f -- "$staging/harw-local-uia" "$generated/harw-local-uia"
 else

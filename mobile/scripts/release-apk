@@ -95,6 +95,7 @@ echo "Version: $cur_name ($cur_code) -> $version ($code)   Kanal: ${pub_code:-0}
 sed -i -E "s/^([[:space:]]*versionCode = )[0-9]+/\1$code/; s/^([[:space:]]*versionName = )\"[^\"]*\"/\1\"$version\"/" "$gradle_file"
 
 export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+build_source=$(python3 -I "$mobile_root/scripts/apk-provenance.py" source "$mobile_root")
 [[ $native == 1 ]] && "$mobile_root/scripts/build-native"
 (cd "$mobile_root/android" && ./gradlew --no-daemon --max-workers="${MOBILE_BUILD_JOBS:-2}" -q ":app:assemble${variant^}")
 apk="$mobile_root/android/app/build/outputs/apk/$variant/app-$variant.apk"
@@ -106,6 +107,8 @@ apk="$mobile_root/android/app/build/outputs/apk/$variant/app-$variant.apk"
 }
 
 new_sha=$(sha256sum "$apk" | cut -d' ' -f1)
+python3 -I "$mobile_root/scripts/apk-provenance.py" apk "$mobile_root" "$apk" "$version" "$code" \
+    "$channel" "$variant" "$ANDROID_HOME/build-tools/${MOBILE_BUILD_TOOLS:-37.0.0}/apksigner" "$build_source"
 echo "APK: $apk ($new_sha)"
 if [[ $publish == 0 ]]; then echo "Nicht veroeffentlicht (--no-publish)."; exit 0; fi
 if [[ "$new_sha" == "$pub_sha" ]]; then echo "APK ist identisch zum Update-Kanal, nichts zu veroeffentlichen."; exit 0; fi
@@ -116,5 +119,6 @@ if [[ -z "$notes" ]]; then
     notes="${notes:-Fehlerbehebungen und Verbesserungen.}"
 fi
 "$mobile_root/scripts/publish-update" "$apk" "$notes"
+install -m 644 -- "${apk%.apk}.provenance.json" "$upd_root/$channel-$code-provenance.json"
 git -C "$repo_root" rev-parse HEAD > "$upd_root/$commit_marker"
 echo "Im Update-Kanal veroeffentlicht: $version ($code)."

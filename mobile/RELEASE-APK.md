@@ -13,6 +13,15 @@ unpublished debug build can opt out.
 version. The helper stops on a failed `verify-apk` before calling
 `publish-update` or advancing the OTA commit marker.
 
+Successful OTA-helper builds write an adjacent `*.provenance.json` with the
+source commit and dirty status at build start, version, signing certificate,
+and hashes for the APK, packaged ARM64 library and generated bindings.
+`build-native` records its source, explicit Cargo features and lockfile hash.
+When reusing native outputs, provenance is included only if both native
+artifact hashes match that record. The release helper records APK verification
+and leaves test results unclaimed. For a published APK it also keeps the
+sidecar in the update-service directory.
+
 Do not invoke the OTA helper, OTA publisher, or update-service machinery
 to stage or distribute a GitHub release APK.
 
