@@ -34,6 +34,8 @@ ChatApp composes ConversationUi (history, streaming, tool cells), InteractionUi 
 
 Wave 2 starts with `turn_loop/completion`. It owns termination for cancellation, exhausted tool budget, and incomplete or refused provider output. The turn driver still decides when to terminate. The extracted path preserves pending tool-call/result pairing, persistence before terminal events, observer ordering and the existing public API.
 
+`turn_loop/dispatch` groups tool-call metering and parallel execution, including ordered approval preflight and result delivery. Sequential execution and approval resume still use the same admission function. The existing tracing target is explicit so filters survive the move.
+
 Turn engine coordinates typed input/outcome, control, context/skills/compaction, model invocation, tool admission/approval, serial/parallel execution, delegation/background, persistence and resume. Keep meter admission before side effects, eligibility before parallel approvals, DoD taint sequence, transcript call/result pairing, cancellation, title-seed timing and durable approval/recovery. Do not introduce a second authority path. Extract remaining engine/entry/resume/dispatch and tests by invariant.
 
 ## Further P0/P1 hotspots
