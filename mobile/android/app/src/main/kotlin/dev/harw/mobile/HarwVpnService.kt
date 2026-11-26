@@ -248,7 +248,7 @@ internal class HarwVpnService : VpnService() {
         if (network != null && network != lastWorkerNetwork) {
             val exhausted = tunRetries.exhausted
             tunRetries.reset()
-            if (exhausted) {
+            if (exhausted || worker == 0L && phase.value == VpnPhase.Blocked) {
                 refreshProfile()
                 return
             }
@@ -346,7 +346,7 @@ internal class HarwVpnService : VpnService() {
         main.post {
             if (id != worker) return@post
             if (destroyed) {
-                if (code == 3 || code == 4 || code == 6) releaseHub()
+                if (code == NATIVE_STOPPED || code == NATIVE_TUN_FAILED || code == NATIVE_TOR_FAILED) releaseHub()
                 return@post
             }
             when (code) {
@@ -358,7 +358,7 @@ internal class HarwVpnService : VpnService() {
                     HarwConnectionService.observeVpnHub(this)
                 }
                 5 -> if (!stoppingWorker) publish(VpnPhase.Retrying)
-                3, NATIVE_TUN_FAILED, 6 -> {
+                NATIVE_STOPPED, NATIVE_TUN_FAILED, NATIVE_TOR_FAILED -> {
                     val restart = stoppingWorker
                     worker = 0
                     stoppingWorker = false
@@ -366,16 +366,23 @@ internal class HarwVpnService : VpnService() {
                     if (code == NATIVE_TUN_FAILED) applied = null
                     if (restart) advance()
                     else if (code == NATIVE_TUN_FAILED) recoverTun()
-                    else publish(VpnPhase.Blocked)
+                    else {
+                        clearHubConnection()
+                        publish(VpnPhase.Blocked)
+                    }
                 }
             }
         }
     }
 
-    private fun recoverTun() {
-        val selection = desired
+    private fun clearHubConnection() {
         hubPrepared = null
         if (!connection.state.value.stopping) connection.disconnect()
+    }
+
+    private fun recoverTun() {
+        val selection = desired
+        clearHubConnection()
         val readyFor = workerReadyAt?.let { SystemClock.elapsedRealtime() - it }
         val backoffMs = selection?.let { tunRetries.afterFailure(readyFor) }
         if (backoffMs == null || selection == null) {
@@ -449,6 +456,8 @@ internal class HarwVpnService : VpnService() {
 
     companion object {
         private const val NATIVE_TUN_FAILED = 4
+        private const val NATIVE_STOPPED = 3
+        private const val NATIVE_TOR_FAILED = 6
         private const val CHANNEL = "harw_vpn"
         private const val NOTIFICATION = 5421
         private const val STOP = "dev.harw.mobile.VPN_STOP"
