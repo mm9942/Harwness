@@ -693,7 +693,9 @@ internal fun SessionConversation(
             val canManageRewrite = generation != null && active && !replyRunning && !reloading && !sendPending
             val canResolveRewrite = generation != null && canManageRewrite &&
                 connection.exactRewindAvailable(sessionId, generation)
-            val rewindAvailable = canResolveRewrite && journalLoaded && !journalUnreadable && !journalBusy &&
+            val canStartRewrite = generation != null && canManageRewrite &&
+                connection.exactRewindAvailable(sessionId, generation, requireReceipt = false)
+            val rewindAvailable = canStartRewrite && journalLoaded && !journalUnreadable && !journalBusy &&
                 !uncertainRewrite && awaitingRewrite == null
             val reportRewrite: (DraftResult, RewriteVersionCandidate) -> Unit = report@{ outcome, candidate ->
                 val current = connection.state.value

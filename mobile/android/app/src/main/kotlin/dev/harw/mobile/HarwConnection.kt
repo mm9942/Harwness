@@ -2338,14 +2338,18 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
-    fun exactRewindAvailable(sessionId: String, generation: Long): Boolean {
+    fun exactRewindAvailable(sessionId: String, generation: Long, requireReceipt: Boolean = true): Boolean {
         val native = core ?: return false
         val current = state.value
         val window = current.windows[sessionId] ?: return false
         val snapshot = window.snapshot ?: return false
         return current.online && current.generation == generation && gate.generation == generation &&
             window.generation == generation && snapshot.online && snapshot.canSubmit &&
-            snapshot.runningTurnId == null && native.supportsExactRewriteReceipts()
+            snapshot.runningTurnId == null && if (requireReceipt) {
+                native.supportsExactRewriteReceipts()
+            } else {
+                native.supportsExactRewind()
+            }
     }
 
     fun submit(

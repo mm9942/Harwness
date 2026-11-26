@@ -1483,8 +1483,10 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         onResult: (DraftResult, RewriteVersionCandidate) -> Unit,
     ): Boolean {
         val (connection, _, _, id) = key
-        if (key in rewriting || !connection.exactRewindAvailable(id, generation)) return false
         val resolving = unresolvedRewrites[key] === pending
+        if (key in rewriting || !connection.exactRewindAvailable(id, generation, requireReceipt = resolving)) {
+            return false
+        }
         rewriting[key] = Unit
         val admitted = connection.submit(id, generation, pending.attempt) { result ->
             rewriting.remove(key)
