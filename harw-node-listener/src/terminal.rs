@@ -15,6 +15,7 @@ use harw_session_host::ConnectionId;
 use harw_session_ws::upgrade;
 use harw_terminal::{
     TerminalAccess, TerminalAttachment, TerminalIdentity, TerminalOutput, TerminalService,
+    TerminalSocketPermit,
 };
 use harw_types::{AuthStrength, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
@@ -30,6 +31,7 @@ use crate::{LiveGuard, OnionIngress, UpgradeHandler, node_ingress_enabled, statu
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_TURN: Duration = Duration::from_millis(25);
+const IDLE_GRANT_TURN: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct TerminalRoute {
@@ -133,8 +135,8 @@ impl TerminalRoute {
             TERMINAL_WS_PATH,
             TERMINAL_WS_SUBPROTOCOL,
             move |socket| async move {
-                let (_guard, _slot) = (guard, slot);
-                run(socket, access, closed).await;
+                let _guard = guard;
+                run(socket, access, closed, slot).await;
             },
         ) {
             Ok(response) => response.map(|_| Full::new(Bytes::new())),
@@ -160,6 +162,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<S>,
     access: TerminalAccess,
     mut closed: watch::Receiver<bool>,
+    mut slot: TerminalSocketPermit,
 ) {
     let negotiated = tokio::select! {
         biased;
@@ -206,6 +209,8 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     let mut attached = None;
     let mut turn = interval(OUTPUT_TURN);
     turn.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut idle_grants = interval(IDLE_GRANT_TURN);
+    idle_grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if *closed.borrow() {
             send_control(
@@ -219,6 +224,15 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
         }
         tokio::select! {
             change = closed.changed() => if change.is_err() { return },
+            _ = idle_grants.tick(), if attached.is_none() => {
+                slot = match blocking(move || slot.revalidate()).await {
+                    Ok(active) => active,
+                    Err(code) => {
+                        send_control(&mut socket, Server::Error { code }).await;
+                        return;
+                    }
+                };
+            }
             inbound = socket.next() => {
                 let Some(Ok(message)) = inbound else { return };
                 let response = match message {

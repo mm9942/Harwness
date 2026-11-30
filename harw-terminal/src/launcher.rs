@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use harw_job_core::{EnforcementState, ExitOutcome};
 use harw_job_exec::{CgroupJoin, ExecPlanV1, TerminalSetup, TerminalTrace, TrampolineCommand};
-use harw_job_linux::{LinuxProcess, RlimitResource, RlimitSet, RlimitValue, SignalKind};
+use harw_job_linux::{
+    LinuxProcess, ProcessError, RlimitResource, RlimitSet, RlimitValue, SignalKind,
+};
 use harw_protocol::terminal::TerminalSize;
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -181,7 +183,7 @@ impl Launcher {
         trace.confirm_exec(Duration::from_secs(1))?;
         trace.release()?;
         let passed = process
-            .child
+            .child()?
             .wait_timeout(Duration::from_secs(1))
             .map_err(other)?
             == Some(ExitOutcome::Exited(0));
@@ -199,10 +201,10 @@ impl Launcher {
         socket.set_write_timeout(Some(local::OPEN_TIMEOUT))?;
         let mut opcode = [0];
         socket.read_exact(&mut opcode)?;
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err(io::Error::other("terminal launcher unhealthy"));
-        }
         if opcode == [local::PROBE] {
+            if !self.healthy.load(Ordering::Acquire) {
+                return Err(io::Error::other("terminal launcher unhealthy"));
+            }
             socket.write_all(&[local::READY])?;
             return socket.write_all(&self.authority);
         }
@@ -218,12 +220,15 @@ impl Launcher {
             if !state::valid_id(id) {
                 return Err(io::Error::other("invalid terminal lease"));
             }
-            let mut leases = self.leases.lock().map_err(other)?;
-            let cleaned = !leases.cancel_active(id) && self.cgroups.cleaned(id);
+            let active = self.leases.lock().map_err(other)?.cancel_active(id);
+            let cleaned = !active && self.cgroups.retry_cleanup(id)?;
             return socket.write_all(&[if cleaned { local::READY } else { local::FAILED }]);
         }
         if opcode != [local::PREPARE] {
             return Err(io::Error::other("invalid terminal launcher request"));
+        }
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(io::Error::other("terminal launcher unhealthy"));
         }
         let mut dimensions = [0; 4];
         socket.read_exact(&mut dimensions)?;
@@ -252,7 +257,7 @@ impl Launcher {
             return Err(io::Error::other("terminal lease id already owned"));
         }
         let (mut process, trace) = self.prepare(id, size, &self.config.args)?;
-        let readiness = process.child.readiness_fd().map_err(other)?;
+        let readiness = process.child()?.readiness_fd().map_err(other)?;
         local::send_prepared(socket, id)?;
         let mut decision = [0];
         socket.read_exact(&mut decision)?;
@@ -260,18 +265,25 @@ impl Launcher {
             process.finish()?;
             return Ok(());
         }
-        if decision != [local::COMMIT] || socket_disconnected(socket)? {
+        if decision != [local::COMMIT] || socket_cancelled_before_release(socket)? {
             return Err(io::Error::other("terminal lease was not committed"));
         }
         self.leases.lock().map_err(other)?.commit(id)?;
         trace.confirm_exec(Duration::from_secs(1))?;
-        if socket_disconnected(socket)? {
+        if socket_cancelled_before_release(socket)? {
             return Err(io::Error::other(
                 "terminal lease disconnected before exec release",
             ));
         }
         local::send_pty(socket, &process.master)?;
-        trace.release()?;
+        self.leases.lock().map_err(other)?.release(id, || {
+            if socket_cancelled_before_release(socket)? {
+                return Err(io::Error::other(
+                    "terminal socket cancelled before exec release",
+                ));
+            }
+            trace.release()
+        })?;
         socket.write_all(&[local::STARTED])?;
         let mut descriptors = [
             PollFd::new(socket, PollFlags::IN),
@@ -299,7 +311,7 @@ impl Launcher {
         size: TerminalSize,
         args: &[String],
     ) -> io::Result<(Process<'_>, TerminalTrace)> {
-        let group = self.cgroups.create(id)?;
+        let mut group = self.cgroups.create(id)?;
         let workspace = group.workspace()?;
         let (master, slave) = open_pty(size)?;
         let mut limits = RlimitSet::new();
@@ -345,14 +357,23 @@ impl Launcher {
                 .stdin(Stdio::from(slave.try_clone()?))
                 .stdout(Stdio::from(slave.try_clone()?))
                 .stderr(Stdio::from(slave));
-            let (child, _) = LinuxProcess::spawn(command).map_err(other)?;
-            let process = Process {
+            group.arm_child()?;
+            let (child, _) = match LinuxProcess::spawn(command) {
+                Ok(child) => child,
+                Err(error) => {
+                    if matches!(&error, ProcessError::Spawn(_)) {
+                        group.confirm_child_reaped()?;
+                    }
+                    return Err(other(error));
+                }
+            };
+            let mut process = Process {
                 master,
-                child,
+                child: Some(child),
                 group,
                 finished: false,
             };
-            let trace = TerminalTrace::wait_prepared(&process.child, Duration::from_secs(1))?;
+            let trace = TerminalTrace::wait_prepared(process.child()?, Duration::from_secs(1))?;
             let fully_enforced = launch.read_report().map_err(other)?.is_some_and(|report| {
                 [
                     report.filesystem,
@@ -391,41 +412,57 @@ fn shell_arguments(program: &Path, args: &[String]) -> Vec<String> {
     configured
 }
 
-fn socket_disconnected(socket: &UnixStream) -> io::Result<bool> {
-    let mut fds = [PollFd::new(socket, PollFlags::RDHUP)];
+fn socket_cancelled_before_release(socket: &UnixStream) -> io::Result<bool> {
+    let mut fds = [PollFd::new(socket, PollFlags::IN | PollFlags::RDHUP)];
     poll(&mut fds, Some(&rustix::event::Timespec::default()))?;
-    Ok(fds[0]
-        .revents()
-        .intersects(PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL))
+    Ok(fds[0].revents().intersects(
+        PollFlags::IN | PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL,
+    ))
 }
 
 struct Process<'a> {
     master: OwnedFd,
-    child: LinuxProcess,
+    child: Option<LinuxProcess>,
     group: OwnedCgroup<'a>,
     finished: bool,
 }
 
 impl Process<'_> {
+    fn child(&mut self) -> io::Result<&mut LinuxProcess> {
+        self.child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("terminal child custody unavailable"))
+    }
+
     fn finish(&mut self) -> io::Result<ExitOutcome> {
-        // pidfd also covers a trampoline that did not yet attach when Open
-        // failed. cgroup.kill then removes every descendant of the live job.
-        if self.child.try_status().map_err(other)?.is_none() {
-            let _ = self.child.signal(SignalKind::Kill);
-        }
-        self.group.cleanup()?;
-        let outcome = self
+        let child = self
             .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("terminal child custody unavailable"))?;
+        // The exact pidfd also covers a trampoline blocked before entering its cgroup.
+        let already_reaped = child.try_status().map_err(other);
+        if !matches!(already_reaped, Ok(Some(_))) {
+            let _ = child.signal(SignalKind::Kill);
+        }
+        let group_terminated = self.group.terminate();
+        let outcome = child
             .wait_timeout(Duration::from_secs(2))
-            .map_err(other)?;
-        self.finished = outcome.is_some();
-        outcome.ok_or_else(|| io::Error::other("terminal child not reaped"))
+            .map_err(other)?
+            .ok_or_else(|| io::Error::other("terminal child not reaped"))?;
+        self.group.confirm_child_reaped()?;
+        group_terminated?;
+        self.group.cleanup()?;
+        self.finished = true;
+        Ok(outcome)
     }
 }
 
 impl Drop for Process<'_> {
     fn drop(&mut self) {
         if !self.finished && self.finish().is_err() {
+            if let Some(child) = self.child.take() {
+                self.group.retain_unreaped(child);
+            }
             tracing::error!("terminal process cleanup pending recovery");
         }
     }

@@ -69,26 +69,37 @@ impl State {
             if !valid_id(id) || rows.len() == MAX_RECORDS {
                 return Err(io::Error::other("terminal recovery journal is invalid"));
             }
-            let file = File::from(open(
-                entry.path(),
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-                Mode::empty(),
-            )?);
-            let meta = file.metadata()?;
-            if !meta.is_file()
-                || meta.uid() != rustix::process::geteuid().as_raw()
-                || meta.mode() & 0o077 != 0
-            {
-                return Err(io::Error::other("terminal recovery record is not private"));
-            }
-            let mut bytes = Vec::new();
-            file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_RECORD_BYTES {
-                return Err(io::Error::other("terminal recovery record is oversized"));
-            }
-            rows.push((id.to_owned(), serde_json::from_slice(&bytes)?));
+            let record = self
+                .get(id)?
+                .ok_or_else(|| io::Error::other("terminal recovery record disappeared"))?;
+            rows.push((id.to_owned(), record));
         }
         Ok(rows)
+    }
+
+    pub(crate) fn get<T: DeserializeOwned>(&self, id: &str) -> io::Result<Option<T>> {
+        let file = match open(
+            self.path(id)?,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(io::Error::other("terminal recovery record is not private"));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(io::Error::other("terminal recovery record is oversized"));
+        }
+        Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
     pub(crate) fn put(&self, id: &str, record: &impl Serialize) -> io::Result<()> {

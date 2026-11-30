@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -97,10 +98,46 @@ impl GrantPolicy {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct GrantPublication {
+    policy: GrantPolicy,
+    file: Option<GrantFileStamp>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GrantFileStamp {
+    identity: (u64, u64, i64, i64),
+    digest: blake3::Hash,
+}
+
+impl GrantPublication {
+    fn read(path: &Path) -> io::Result<Self> {
+        let file = state::root_file(path)?;
+        let identity_of =
+            |meta: std::fs::Metadata| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+        let identity = identity_of(file.metadata()?);
+        let data = read_config(&file)?;
+        if identity_of(file.metadata()?) != identity {
+            return Err(io::Error::other(
+                "terminal grant publication changed while reading",
+            ));
+        }
+        let policy: GrantPolicy = serde_json::from_slice(&data)?;
+        policy.validate()?;
+        Ok(Self {
+            policy,
+            file: Some(GrantFileStamp {
+                identity,
+                digest: blake3::hash(&data),
+            }),
+        })
+    }
+}
+
 /// Terminal grants managed independently from session roles and file grants.
 pub struct TerminalGrantTable {
     file: Option<PathBuf>,
-    policy: Mutex<GrantPolicy>,
+    policy: Mutex<GrantPublication>,
 }
 
 impl TerminalGrantTable {
@@ -109,13 +146,12 @@ impl TerminalGrantTable {
         policy.validate()?;
         Ok(Self {
             file: None,
-            policy: Mutex::new(policy),
+            policy: Mutex::new(GrantPublication { policy, file: None }),
         })
     }
 
     pub fn from_file(path: PathBuf) -> io::Result<Self> {
-        let policy: GrantPolicy = load_trusted(&path)?;
-        policy.validate()?;
+        let policy = GrantPublication::read(&path)?;
         Ok(Self {
             file: Some(path),
             policy: Mutex::new(policy),
@@ -133,10 +169,10 @@ impl TerminalGrantTable {
             .policy
             .lock()
             .map_err(|_| io::Error::other("terminal policy unavailable"))?;
-        if next.revision <= current.revision {
+        if next.revision <= current.policy.revision {
             return Err(io::Error::other("terminal grant revision must increase"));
         }
-        *current = next;
+        current.policy = next;
         Ok(())
     }
 
@@ -154,35 +190,43 @@ impl TerminalGrantTable {
         commit: impl FnOnce() -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let mut policy = self.policy.lock().map_err(|_| Refusal::Denied)?;
-        if self.revision_of(&mut policy, identity, profile) != Some(expected)
-            || !current()
-            || policy.revision_for(identity, profile) != Some(expected)
+        if self.revision_of(&mut policy, identity, profile) != Some(expected) {
+            return Err(Refusal::Denied);
+        }
+        let observed = policy.file;
+        if !current()
+            || self.revision_of(&mut policy, identity, profile) != Some(expected)
+            || policy.file != observed
         {
             return Err(Refusal::Denied);
         }
-        // Serialize in-process replacement with the final enrollment check and
-        // the one-byte nonblocking launcher commit. No disk or setup follows
-        // the final authorization check before that send.
+        // The same monotonically published file fenced the enrollment check.
+        // The second snapshot follows all blocking authorization callbacks.
+        // Only the nonblocking send follows it, under the in-memory policy lock.
         commit()
+    }
+
+    fn refresh(&self, current: &mut GrantPublication) -> Option<()> {
+        if let Some(path) = &self.file {
+            let next = GrantPublication::read(path).ok()?;
+            if next.policy.revision < current.policy.revision
+                || next.policy.revision == current.policy.revision && next != *current
+            {
+                return None;
+            }
+            *current = next;
+        }
+        Some(())
     }
 
     fn revision_of(
         &self,
-        policy: &mut GrantPolicy,
+        publication: &mut GrantPublication,
         identity: &TerminalIdentity,
         profile: &str,
     ) -> Option<u64> {
-        if let Some(file) = &self.file {
-            let next: GrantPolicy = load_trusted(file).ok()?;
-            next.validate().ok()?;
-            if next.revision < policy.revision
-                || next.revision == policy.revision && next != *policy
-            {
-                return None;
-            }
-            *policy = next;
-        }
-        policy.revision_for(identity, profile)
+        self.refresh(publication)?;
+        publication.policy.revision_for(identity, profile)
     }
 }
 
@@ -398,7 +442,7 @@ pub struct TerminalService {
     grants: Arc<TerminalGrantTable>,
     state: state::State,
     sessions: Mutex<BTreeMap<String, Session>>,
-    route_sockets: Mutex<HashMap<DeviceId, u8>>,
+    route_sockets: Mutex<RouteSockets>,
 }
 
 impl TerminalService {
@@ -472,7 +516,7 @@ impl TerminalService {
             grants: config.grants,
             state,
             sessions: Mutex::new(sessions),
-            route_sockets: Mutex::new(HashMap::new()),
+            route_sockets: Mutex::new(RouteSockets::default()),
         });
         let weak = Arc::downgrade(&broker);
         std::thread::Builder::new()
@@ -621,21 +665,33 @@ fn tick(session: &mut Session) -> bool {
     false
 }
 
+#[derive(Default)]
+struct RouteSockets {
+    next_id: u64,
+    open: HashMap<u64, DeviceId>,
+}
+
 /// Retains one terminal socket slot for the lifetime of an upgraded route.
 pub struct TerminalSocketPermit {
-    broker: Arc<TerminalService>,
-    device: DeviceId,
+    access: TerminalAccess,
+    id: u64,
+}
+
+impl TerminalSocketPermit {
+    /// A denied idle connection releases only this socket's permit.
+    pub fn revalidate(self) -> Result<Self, Refusal> {
+        if self.access.eligible() {
+            Ok(self)
+        } else {
+            Err(Refusal::Denied)
+        }
+    }
 }
 
 impl Drop for TerminalSocketPermit {
     fn drop(&mut self) {
-        if let Ok(mut sockets) = self.broker.route_sockets.lock()
-            && let Some(count) = sockets.get_mut(&self.device)
-        {
-            *count -= 1;
-            if *count == 0 {
-                sockets.remove(&self.device);
-            }
+        if let Ok(mut sockets) = self.access.broker.route_sockets.lock() {
+            sockets.open.remove(&self.id);
         }
     }
 }
@@ -660,10 +716,19 @@ impl TerminalAccess {
     }
 
     fn eligible(&self) -> bool {
+        if !(self.current)() {
+            return false;
+        }
+        let Ok(mut grants) = self.broker.grants.policy.lock() else {
+            return false;
+        };
+        if self.broker.grants.refresh(&mut grants).is_none() {
+            return false;
+        }
         self.broker
             .profiles
             .keys()
-            .any(|id| self.revision(id).is_ok())
+            .any(|id| grants.policy.revision_for(&self.identity, id).is_some())
     }
 
     /// Recheck eligibility before taking a bounded slot for the entire socket.
@@ -677,16 +742,23 @@ impl TerminalAccess {
             .route_sockets
             .lock()
             .map_err(|_| Refusal::Unavailable)?;
-        let device = self.identity.device.clone();
-        if sockets.get(&device).copied().unwrap_or(0) >= TERMINAL_SOCKETS_PER_DEVICE
-            || sockets.values().copied().sum::<u8>() >= TERMINAL_SOCKETS_PER_NODE
+        let device = &self.identity.device;
+        if sockets.open.len() >= usize::from(TERMINAL_SOCKETS_PER_NODE)
+            || sockets
+                .open
+                .values()
+                .filter(|owner| *owner == device)
+                .count()
+                >= usize::from(TERMINAL_SOCKETS_PER_DEVICE)
         {
             return Err(Refusal::Busy);
         }
-        *sockets.entry(device.clone()).or_default() += 1;
+        let id = sockets.next_id.checked_add(1).ok_or(Refusal::Unavailable)?;
+        sockets.next_id = id;
+        sockets.open.insert(id, device.clone());
         Ok(TerminalSocketPermit {
-            broker: Arc::clone(&self.broker),
-            device,
+            access: self.clone(),
+            id,
         })
     }
 
@@ -1110,14 +1182,18 @@ impl Drop for TerminalAttachment {
 }
 
 fn load_trusted<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    Ok(serde_json::from_slice(&read_config(&state::root_file(
+        path,
+    )?)?)?)
+}
+
+fn read_config(file: &std::fs::File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    state::root_file(path)?
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err(io::Error::other("terminal config too large"));
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
 
 fn open_digest(profile: &str, size: TerminalSize) -> [u8; 32] {

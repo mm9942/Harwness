@@ -15,6 +15,7 @@ struct Reservation {
 enum Phase {
     Prepared,
     Committed,
+    Released,
     Cancelled,
 }
 
@@ -62,6 +63,24 @@ impl Leases {
         Ok(())
     }
 
+    /// Execute the final image release while the reservation is locked against RECOVER.
+    pub(super) fn release(
+        &mut self,
+        id: &str,
+        release: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let reserved = self
+            .active
+            .get_mut(id)
+            .filter(|row| row.phase == Phase::Committed)
+            .ok_or_else(|| {
+                io::Error::other("terminal reservation was cancelled before image release")
+            })?;
+        release()?;
+        reserved.phase = Phase::Released;
+        Ok(())
+    }
+
     pub(super) fn cancel_active(&mut self, id: &str) -> bool {
         let Some(reserved) = self.active.get_mut(id) else {
             return false;
@@ -101,4 +120,31 @@ mod tests {
         assert!(leases.commit(&delayed).is_err());
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recover_after_master_handoff_fences_the_exec_release() -> io::Result<()> {
+    use std::io::{Read as _, Write as _};
+    let (mut client, mut launcher) = UnixStream::pair()?;
+    let mut leases = Leases::new();
+    let id = leases.prepare(&launcher)?;
+    leases.commit(&id)?;
+    // Observe the handoff on a real socket before allowing RECOVER to win.
+    launcher.write_all(b"M")?;
+    let mut handoff = [0];
+    client.read_exact(&mut handoff)?;
+    assert_eq!(handoff, [b'M']);
+    assert!(leases.cancel_active(&id));
+    let released = std::cell::Cell::new(false);
+    assert!(
+        leases
+            .release(&id, || {
+                released.set(true);
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!released.get());
+    Ok(())
 }

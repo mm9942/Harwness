@@ -71,7 +71,7 @@ fn fixture(
         profiles: BTreeMap::from([(PROFILE.into(), profile)]),
         grants: Arc::clone(&grants),
         state,
-        route_sockets: Mutex::new(HashMap::new()),
+        route_sockets: Mutex::new(RouteSockets::default()),
         sessions: Mutex::new(BTreeMap::from([(
             ID.into(),
             Session::new(record(owner.clone()), None, None),
@@ -245,5 +245,138 @@ fn terminal_socket_pool_is_reserved_only_by_eligible_bounded_devices() -> Test {
     held.push(phone.reserve_socket()?);
     grants.replace(3, vec![grant(&laptop.identity)])?;
     assert!(matches!(phone.reserve_socket(), Err(Refusal::Denied)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires root ownership for a real production grant file and its parents"]
+fn file_grant_withdrawal_during_enrollment_check_fences_commit() -> Test {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let path = dir.path().join("terminal-grants.json");
+    let replacement = dir.path().join("replacement.json");
+    let owner = owner()?;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({"revision": 1, "grants": [grant(&owner)]}))?,
+    )?;
+    std::fs::write(&replacement, br#"{"revision":2,"grants":[]}"#)?;
+    let grants = TerminalGrantTable::from_file(path.clone())?;
+    let entered = Barrier::new(2);
+    let published = Barrier::new(2);
+    let committed = std::cell::Cell::new(false);
+    let outcome = std::thread::scope(|scope| {
+        let publish = scope.spawn(|| {
+            entered.wait();
+            let result = std::fs::rename(replacement, path);
+            published.wait();
+            result
+        });
+        let decision = grants.commit_at_revision(
+            &owner,
+            PROFILE,
+            1,
+            || {
+                entered.wait();
+                published.wait();
+                true
+            },
+            || {
+                committed.set(true);
+                Ok(())
+            },
+        );
+        publish
+            .join()
+            .map_err(|_| io::Error::other("grant publisher panicked"))??;
+        Ok::<_, io::Error>(decision)
+    })?;
+    assert_eq!(outcome, Err(Refusal::Denied));
+    assert!(!committed.get());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires root ownership for a real production grant file and its parents"]
+fn same_revision_grant_file_replacement_cannot_authorize_commit() -> Test {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let path = dir.path().join("terminal-grants.json");
+    let replacement = dir.path().join("replacement.json");
+    let owner = owner()?;
+    let data = serde_json::to_vec(&serde_json::json!({"revision": 1, "grants": [grant(&owner)]}))?;
+    std::fs::write(&path, &data)?;
+    std::fs::write(&replacement, &data)?;
+    let grants = TerminalGrantTable::from_file(path.clone())?;
+    assert_eq!(
+        grants.commit_at_revision(&owner, PROFILE, 1, || true, || Ok(())),
+        Ok(())
+    );
+    let replaced = std::cell::Cell::new(false);
+    let committed = std::cell::Cell::new(false);
+    let outcome = grants.commit_at_revision(
+        &owner,
+        PROFILE,
+        1,
+        || {
+            replaced.set(std::fs::rename(replacement, path).is_ok());
+            replaced.get()
+        },
+        || {
+            committed.set(true);
+            Ok(())
+        },
+    );
+    assert!(replaced.get());
+    assert_eq!(outcome, Err(Refusal::Denied));
+    assert!(!committed.get());
+    Ok(())
+}
+
+#[test]
+fn idle_withdrawal_releases_capacity_and_a_stale_drop_preserves_the_replacement() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (phone, grants) = fixture(dir.path())?;
+    let broker = Arc::clone(&phone.broker);
+    let identities: Vec<_> = (0..=8)
+        .map(|index| {
+            Ok(TerminalIdentity {
+                device: DeviceId::try_from_str(&format!("device-{index}"))?,
+                ..phone.identity.clone()
+            })
+        })
+        .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+    grants.replace(2, identities.iter().map(grant).collect())?;
+    let mut slots = Vec::new();
+    for id in &identities[..8] {
+        let device = broker.access(id.clone(), Arc::new(|| true))?;
+        for _ in 0..TERMINAL_SOCKETS_PER_DEVICE {
+            slots.push(device.reserve_socket()?);
+        }
+    }
+    let newcomer = broker.access(identities[8].clone(), Arc::new(|| true))?;
+    assert!(matches!(newcomer.reserve_socket(), Err(Refusal::Busy)));
+    grants.replace(3, vec![grant(&newcomer.identity)])?;
+    for slot in slots {
+        assert!(matches!(slot.revalidate(), Err(Refusal::Denied)));
+    }
+    let stale = newcomer.reserve_socket()?;
+    broker
+        .route_sockets
+        .lock()
+        .map_err(|_| io::Error::other("poisoned"))?
+        .open
+        .remove(&stale.id);
+    let replacement = newcomer.reserve_socket()?;
+    assert_ne!(stale.id, replacement.id);
+    drop(stale);
+    assert!(
+        broker
+            .route_sockets
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?
+            .open
+            .contains_key(&replacement.id)
+    );
     Ok(())
 }
