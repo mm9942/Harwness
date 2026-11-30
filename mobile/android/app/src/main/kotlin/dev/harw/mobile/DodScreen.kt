@@ -29,7 +29,7 @@ internal const val OpenDodAction = "dev.harw.mobile.OPEN_DOD"
 internal enum class HomeDestination { Local, Cloud, Dod }
 
 internal sealed interface DodReadResult {
-    data class Ready(val snapshot: MobileDodSnapshot) : DodReadResult
+    data class Ready(val snapshot: MobileDodSnapshot, val feedSupported: Boolean = false) : DodReadResult
     data object Unsupported : DodReadResult
     data object Unavailable : DodReadResult
 }

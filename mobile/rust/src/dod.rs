@@ -176,6 +176,11 @@ impl MobileCore {
         self.feature_granted(features::DOD_READ_V1)
     }
 
+    /// Whether bounded Sentinel cursor replay is negotiated on this link.
+    pub fn dod_feed_supported(&self) -> bool {
+        self.feature_granted(features::DOD_FEED_V1)
+    }
+
     /// Fixed read request, no client-provided path, identity or command.
     pub fn dod_snapshot(&self, include_verdicts: bool, feed: Option<MobileDodFeedRequest>) -> Result<MobileDodSnapshot, MobileError> {
         let request = dod::SnapshotRequest {

@@ -17,7 +17,8 @@
 | M4 Android read view | source patch + UI | UniFFI, generation-fenced read, third home destination, real sensors/findings; no answer/feed yet |
 | M1 stored model verdicts | source patch + tests written | separately negotiated bounded verified VerdictStore page, Android Decisions; not dispatcher journal |
 | M1 Sentinel cursor replay | source patch + tests written | bounded pages and explicit gaps, independently negotiated feed; no dispatcher journal |
-| M1 dispatcher owner/M3/M5–M8 | planned | durable dispatcher inbox, answers, alerts, FCM, multi-node, defense |
+| M5 connected notifications | source patch + JVM tests written | foreground connection service polls bounded verified replay; generation-scoped private notifications, no durable phone cursor/FCM |
+| M1 dispatcher owner/M3/M6–M8 | planned | durable dispatcher inbox, answers, FCM, multi-node, defense |
 | V1 | not run | CI, physical Android, VM acceptance |
 
 ## Verification commands (run at exact PR head)

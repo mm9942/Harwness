@@ -1283,7 +1283,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val result = try {
             withContext(Dispatchers.IO) {
                 if (!native.dodReadSupported()) DodReadResult.Unsupported
-                else DodReadResult.Ready(native.dodSnapshot(includeVerdicts, feed))
+                else DodReadResult.Ready(native.dodSnapshot(includeVerdicts, feed), native.dodFeedSupported())
             }
         } catch (error: Exception) {
             if (error is CancellationException) throw error

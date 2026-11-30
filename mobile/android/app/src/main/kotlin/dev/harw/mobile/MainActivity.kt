@@ -346,10 +346,16 @@ internal open class MainActivity : HarwLocaleActivity() {
     // Deep-Link und Benachrichtigungs-Extra sind unvertrauene Eingabe: nur geprueft navigieren.
     private fun handleLink(intent: Intent?) {
         if (intent?.action == OpenDodAction) {
-            // Navigation only. A fresh scoped read still requires the live grant.
-            closeExternalSurfaces()
-            showDod = true
+            // Navigation only, and only for the current authenticated source.
+            // A stale notification must not select another profile or session.
+            val token = runCatching { intent.getStringExtra(ExtraDodScope) }.getOrNull()
+            intent.removeExtra(ExtraDodScope)
             intent.action = null
+            intent.data = null
+            if (token != null && token == dodAlertScope(cloud.state.value)?.token()) {
+                closeExternalSurfaces()
+                showDod = true
+            }
             return
         }
         if (intent?.action == HarwConnectionService.OpenSessionAlertAction) {
