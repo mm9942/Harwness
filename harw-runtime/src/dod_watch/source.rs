@@ -183,7 +183,10 @@ mod tests {
     {
         let temp = tempfile::tempdir()?;
         let uid = temp.path().metadata()?.uid();
-        let now = OffsetDateTime::now_utc();
+        let now = OffsetDateTime::parse(
+            "2026-12-01T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )?;
         let source =
             DodSystemSource::open_verified(temp.path(), uid, HostId::try_from_str("host-a")?)?;
         assert!(source.verified_empty()?);

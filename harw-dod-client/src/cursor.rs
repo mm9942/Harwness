@@ -501,6 +501,24 @@ mod trusted_export_tests {
     use crate::findings::{MAX_TAIL_BYTES, VerifiedFindingsExport};
 
     #[test]
+    fn automatic_export_surfaces_torn_records_without_admitting_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let line = r#"{"finding_id":"legacy-1","host":"host-a","rule_id":"listener-new","severity":"high","summary":"fixture","observed_at":"1970-01-01T00:00:00Z"}"#;
+        fs::write(&path, line)?;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        let torn = export.read_tail(MAX_TAIL_BYTES, OffsetDateTime::UNIX_EPOCH)?;
+        assert!(torn.truncated && torn.lines.is_empty());
+        fs::write(&path, format!("{line}\n"))?;
+        let sealed = export.read_tail(MAX_TAIL_BYTES, OffsetDateTime::UNIX_EPOCH)?;
+        assert!(!sealed.truncated);
+        assert_eq!(sealed.lines.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn automatic_export_rejects_writable_files_and_replaced_directory()
     -> Result<(), Box<dyn std::error::Error>> {
         let parent = tempfile::tempdir()?;

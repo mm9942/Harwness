@@ -12,7 +12,7 @@ use self::source::SourceIdentity;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt as _, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,9 +20,7 @@ use std::time::{Duration, Instant};
 use harw_core_bridge::security_verdict::{
     ObservedVerdictSink, VerdictAcceptError, VerdictBinding, accept_security_verdict,
 };
-use harw_dod_client::{
-    FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsTail,
-};
+use harw_dod_client::{FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsTail};
 use harw_dod_dispatch::{
     AskAnswer, AskTicket, DispatchAction, DispatchConfig, DispatchFinding, DispatchState,
     Dispatcher, Hardness, Severity, TriageFingerprint, TriageJob, TriageOutcome,
@@ -389,7 +387,7 @@ struct Namespace {
     root: File,
     lock: File,
     dod_name: &'static str,
-    host_global: bool,
+    admin_uid: Option<u32>,
 }
 fn private(dir: &File) -> io::Result<()> {
     ensure_owned_directory(dir)?;
@@ -407,26 +405,31 @@ impl Namespace {
         if mkdir_at(home.as_fd(), Path::new("dod"), 0o700)? {
             home.sync_all()?;
         }
-        Self::claim_root(home_path, home, "dod", false)
+        Self::claim_root(home_path, home, "dod", None)
     }
 
-    fn claim_installed() -> io::Result<(Self, bool)> {
+    fn claim_installed(sentinel_uid: u32) -> io::Result<(Self, bool)> {
         for path in ["/", "/var", "/var/lib", HOST_PARENT] {
             source::check_directory(Path::new(path), 0)?;
         }
         let home_path = PathBuf::from(HOST_PARENT);
         let home = File::from(open_dir_nofollow(&home_path)?);
-        Self::claim_root(home_path, home, HOST_OWNER, true)
+        let service = open_dir_at(home.as_fd(), Path::new(HOST_OWNER))?;
+        let owner_uid = service.metadata()?.uid();
+        if owner_uid == 0 || owner_uid == sentinel_uid {
+            return Err(invalid());
+        }
+        Self::claim_root(home_path, home, HOST_OWNER, Some(0))
     }
 
     fn claim_root(
         home_path: PathBuf,
         home: File,
         dod_name: &'static str,
-        host_global: bool,
+        admin_uid: Option<u32>,
     ) -> io::Result<(Self, bool)> {
         let dod = open_dir_at(home.as_fd(), Path::new(dod_name))?;
-        if host_global {
+        if admin_uid.is_some() {
             private(&dod)?;
         } else {
             ensure_owned_directory(&dod)?;
@@ -434,15 +437,23 @@ impl Namespace {
         let created = mkdir_at(dod.as_fd(), Path::new(ROOT), 0o700)?;
         let root = open_dir_at(dod.as_fd(), Path::new(ROOT))?;
         private(&root)?;
-        let mode = if created {
-            OpenMode {
-                read: true,
-                ..OpenMode::write_create_new(0o600)
+        let create = OpenMode {
+            read: true,
+            ..OpenMode::write_create_new(0o600)
+        };
+        let lock_path = Path::new(LOCK);
+        let lock = if created || admin_uid.is_some() {
+            match open_beneath(root.as_fd(), lock_path, create) {
+                Err(error)
+                    if admin_uid.is_some() && error.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    open_beneath(root.as_fd(), lock_path, OpenMode::read_write())?
+                }
+                result => result?,
             }
         } else {
-            OpenMode::read_write()
+            open_beneath(root.as_fd(), lock_path, OpenMode::read_write())?
         };
-        let lock = open_beneath(root.as_fd(), Path::new(LOCK), mode)?;
         lock.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => {
                 io::Error::new(io::ErrorKind::WouldBlock, "DoD owner already active")
@@ -456,20 +467,51 @@ impl Namespace {
             root,
             lock,
             dod_name,
-            host_global,
+            admin_uid,
         };
         ns.confirm()?;
-        if created {
+        if created || admin_uid.is_some() {
             ns.lock.sync_all()?;
             ns.root.sync_all()?;
             ns.dod.sync_all()?;
         }
-        Ok((ns, created))
+        let uninitialized = if admin_uid.is_some() {
+            !ns.sealed()?
+                && harw_fsutil::entry_type_at(ns.root.as_fd(), Path::new(STATE))?.is_none()
+        } else {
+            created
+        };
+        Ok((ns, uninitialized))
+    }
+
+    fn sealed(&self) -> io::Result<bool> {
+        match self.lock.metadata()?.len() {
+            0 => Ok(false),
+            1 => {
+                let mut marker = [0];
+                self.lock.read_exact_at(&mut marker, 0)?;
+                if marker == *b"1" {
+                    Ok(true)
+                } else {
+                    Err(invalid())
+                }
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    fn seal_initial_checkpoint(&self) -> io::Result<()> {
+        self.confirm()?;
+        if !self.sealed()? {
+            self.lock.write_all_at(b"1", 0)?;
+            self.lock.sync_all()?;
+        }
+        Ok(())
     }
 
     fn confirm(&self) -> io::Result<()> {
-        if self.host_global {
-            source::check_directory(&self.home_path, 0)?;
+        if let Some(admin_uid) = self.admin_uid {
+            source::check_directory(&self.home_path, admin_uid)?;
             private(&self.dod)?;
         } else {
             ensure_owned_directory(&self.home)?;
@@ -765,13 +807,11 @@ impl DodWatch {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             _ => return Err(invalid()),
         };
-        let (ns, created) = Namespace::claim_installed()?;
+        let (ns, created) = Namespace::claim_installed(uid)?;
         let owner_uid = ns.dod.metadata()?.uid();
-        if owner_uid == 0
-            || owner_uid == uid
-            || legacy
-                .as_ref()
-                .is_some_and(|ns| ns.dod.metadata().map_or(true, |m| m.uid() != owner_uid))
+        if legacy
+            .as_ref()
+            .is_some_and(|ns| ns.dod.metadata().map_or(true, |m| m.uid() != owner_uid))
         {
             return Err(invalid());
         }
@@ -780,6 +820,7 @@ impl DodWatch {
             ..config()
         };
         let (header, dispatcher) = initialize(&ns, created, legacy.as_ref(), &source, config)?;
+        ns.seal_initial_checkpoint()?;
         let owner = Self {
             ns,
             _legacy: legacy,
@@ -1688,6 +1729,42 @@ mod tests {
             lines,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn fixed_owner_recovers_interrupted_initialization_and_refuses_deleted_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host_parent = tempfile::tempdir()?;
+        let admin = host_parent.path().metadata()?.uid();
+        let owner = host_parent.path().join(HOST_OWNER);
+        let mut builder = fs::DirBuilder::new();
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700).create(owner)?;
+        let claim = || {
+            Namespace::claim_root(
+                host_parent.path().to_path_buf(),
+                File::from(open_dir_nofollow(host_parent.path())?),
+                HOST_OWNER,
+                Some(admin),
+            )
+        };
+        let (first, needs_initial_checkpoint) = claim()?;
+        assert!(needs_initial_checkpoint);
+        assert!(matches!(claim(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        drop(first);
+        let (interrupted, needs_initial_checkpoint) = claim()?;
+        assert!(needs_initial_checkpoint);
+        let header = Header::fresh(12345);
+        let dispatcher = Dispatcher::new(config())?;
+        interrupted.save(&header, &dispatcher)?;
+        interrupted.seal_initial_checkpoint()?;
+        let state = interrupted.root_path().join(STATE);
+        drop(interrupted);
+        fs::remove_file(state)?;
+        let (restored, needs_initial_checkpoint) = claim()?;
+        assert!(!needs_initial_checkpoint);
+        assert!(restored.load(12345, config()).is_err());
+        Ok(())
     }
 
     #[test]

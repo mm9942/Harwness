@@ -897,13 +897,11 @@ fn read_once(
     let current_identity = current.identity;
     let current_size = current.size;
     let newest = read_tail(path, current, limit)?;
-    if newest.started_mid_file {
-        let tail = FindingsTail {
-            lines: parse_lines(&newest.body, now),
-            truncated: true,
-        };
+    let started_mid_file = newest.started_mid_file;
+    let newest = parse_capture(&newest, now, verified.is_some());
+    if started_mid_file {
         hook(ReadStage::BeforeStability);
-        return Ok(stability(path, current_identity, tail));
+        return Ok(stability(path, current_identity, newest));
     }
     hook(ReadStage::BetweenOpens);
     let rotated = generation_path(path, 1);
@@ -920,30 +918,61 @@ fn read_once(
         // just read, and `<path>` now names a newer file that was not read.
         // Do not count the old file twice; the pass is retried.
         Ok(Some(older)) if older.identity == current_identity => {
-            let tail = FindingsTail {
-                lines: parse_lines(&newest.body, now),
+            return Ok(ReadOnce::Rotated(FindingsTail {
                 truncated: true,
-            };
-            return Ok(ReadOnce::Rotated(tail));
+                ..newest
+            }));
         }
         Ok(Some(older)) => match read_tail(&rotated, older, budget) {
-            Ok(older) => (
-                parse_lines(&older.body, now),
-                older.started_mid_file || fs::symlink_metadata(generation_path(path, 2)).is_ok(),
-            ),
+            Ok(older) => {
+                let older = parse_capture(&older, now, verified.is_some());
+                (
+                    older.lines,
+                    older.truncated || fs::symlink_metadata(generation_path(path, 2)).is_ok(),
+                )
+            }
             Err(error) if verified.is_some() => return Err(error),
             Err(_) => (Vec::new(), true),
         },
         Err(error) if verified.is_some() => return Err(error),
         Err(_) => (Vec::new(), true),
     };
-    lines.extend(parse_lines(&newest.body, now));
+    lines.extend(newest.lines);
     hook(ReadStage::BeforeStability);
     Ok(stability(
         path,
         current_identity,
-        FindingsTail { lines, truncated },
+        FindingsTail {
+            lines,
+            truncated: truncated || newest.truncated,
+        },
     ))
+}
+
+fn parse_capture(tail: &TailBytes, now: OffsetDateTime, verified: bool) -> FindingsTail {
+    if !verified {
+        return FindingsTail {
+            lines: parse_lines(&tail.body, now),
+            truncated: tail.started_mid_file,
+        };
+    }
+    let sealed_len = tail
+        .body
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let sealed = &tail.body[..sealed_len];
+    let lines = parse_lines(sealed, now);
+    let record_count = sealed
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .count();
+    FindingsTail {
+        truncated: tail.started_mid_file
+            || sealed_len != tail.body.len()
+            || lines.len() != record_count,
+        lines,
+    }
 }
 
 /// [`ReadOnce::Stable`] when `<path>` still names the file read as current,
