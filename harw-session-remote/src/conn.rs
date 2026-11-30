@@ -14,9 +14,9 @@
 //!   [`RemoteFrames`] of that attachment. A response id the client never
 //!   issued, a request from the host, or an undecodable message is a protocol
 //!   violation and ends the connection (fail closed).
-//! - When the connection ends, every pending request and every frame stream
-//!   fails with the same typed [`PortError`]; later calls fail immediately
-//!   with it too.
+//! - When the connection ends, hello, frame streams and later requests keep
+//!   the typed [`PortError`]. Established requests still waiting for a reply
+//!   report unconfirmed delivery.
 //!
 //! Slow consumers (R6): each attachment has a bounded frame queue. When a
 //! consumer lets it fill up, the queue ends with a [`SessionFrame::Lagged`]
@@ -138,6 +138,7 @@ pub(crate) enum Effect {
 }
 
 struct Pending {
+    method: &'static str,
     reply: oneshot::Sender<Result<WireReply, PortError>>,
     effect: Effect,
 }
@@ -294,7 +295,20 @@ impl Shared {
             )
         };
         for (_, pending) in pending {
-            let _ = pending.reply.send(Err(error.clone()));
+            // A terminal socket cause says nothing about whether an already
+            // pending operation committed. Only a correlated RPC response
+            // can report a conclusive refusal to that caller.
+            let reply_error = if pending.method == METHOD_SESSION_HELLO
+                || matches!(error, PortError::Transport(_))
+            {
+                error.clone()
+            } else {
+                PortError::Transport(format!(
+                    "reply to {} was not received before the connection ended ({error})",
+                    pending.method
+                ))
+            };
+            let _ = pending.reply.send(Err(reply_error));
         }
         for (_, sub) in subs {
             sub.close(StreamEnd::Error(error.clone()));
@@ -561,7 +575,14 @@ impl RemoteConnection {
                 state.pending.values().any(|p| matches!(p.effect, Effect::FilePull(_))) {
                 return Err(PortError::Busy("another file pull is pending".into()));
             }
-            state.pending.insert(id.clone(), Pending { reply, effect });
+            state.pending.insert(
+                id.clone(),
+                Pending {
+                    method,
+                    reply,
+                    effect,
+                },
+            );
         }
         let envelope = RequestEnvelope {
             jsonrpc: "2.0".to_owned(),

@@ -602,16 +602,26 @@ mod tests {
 
     #[test]
     fn uncertain_mutations_require_the_same_operation_identity() {
-        let message = uncertain(
-            PortError::Transport("closed".into()),
-            "operation-5",
-            "resolve-empty",
-        );
-        assert!(message.contains("resolve-empty"));
-        assert!(message.contains("operation-5"));
-        assert!(
-            !uncertain(PortError::Revoked, "operation-5", "resolve-empty")
-                .contains("resolve-empty")
-        );
+        for terminal_cause in [
+            "session access revoked",
+            "host closed the connection (WebSocket 4002)",
+            "websocket: Space limit exceeded",
+        ] {
+            let message = uncertain(
+                PortError::Transport(format!(
+                    "reply was not received: {terminal_cause}"
+                )),
+                "operation-5",
+                "resolve-empty",
+            );
+            assert!(message.contains("delivery is unconfirmed"));
+            assert!(message.contains("`resolve-empty` with the same ID `operation-5` and target"));
+            assert!(message.contains("do not choose a new ID"));
+        }
+        for refusal in [PortError::Revoked, PortError::Protocol("invalid operation ID".into())] {
+            let message = uncertain(refusal, "operation-5", "resolve-empty");
+            assert!(!message.contains("delivery is unconfirmed"));
+            assert!(!message.contains("resolve-empty"));
+        }
     }
 }

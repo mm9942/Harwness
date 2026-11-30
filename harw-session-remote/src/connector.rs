@@ -641,14 +641,19 @@ fn onion_failure(error: OnionError) -> ConnectFailure {
         OnionStage::Dial => ConnectStage::Dial,
         _ => ConnectStage::Configuration,
     };
-    let kind = match error.failure_kind() {
+    let kind = onion_failure_kind(error.failure_kind());
+    ConnectFailure::caused_by(stage, kind, error)
+}
+
+#[cfg(feature = "onion")]
+fn onion_failure_kind(kind: OnionFailureKind) -> ConnectFailureKind {
+    match kind {
         OnionFailureKind::AuthorityDenied => ConnectFailureKind::AuthorityDenied,
         OnionFailureKind::Protocol => ConnectFailureKind::Protocol,
         OnionFailureKind::Unavailable => ConnectFailureKind::Unavailable,
         OnionFailureKind::Timeout => ConnectFailureKind::Timeout,
         _ => ConnectFailureKind::Configuration,
-    };
-    ConnectFailure::caused_by(stage, kind, error)
+    }
 }
 
 #[cfg(test)]
@@ -661,6 +666,33 @@ mod tests {
         assert_eq!(error.stage(), ConnectStage::NodeHandshake);
         assert_eq!(error.kind(), ConnectFailureKind::Unavailable);
         assert!(error.is_retryable());
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn only_availability_and_timeout_verdicts_allow_another_onion_dial() {
+        for (verdict, expected, retryable) in [
+            (
+                OnionFailureKind::Unavailable,
+                ConnectFailureKind::Unavailable,
+                true,
+            ),
+            (OnionFailureKind::Timeout, ConnectFailureKind::Timeout, true),
+            (
+                OnionFailureKind::AuthorityDenied,
+                ConnectFailureKind::AuthorityDenied,
+                false,
+            ),
+            (
+                OnionFailureKind::Protocol,
+                ConnectFailureKind::Protocol,
+                false,
+            ),
+        ] {
+            let failure = ConnectFailure::new(ConnectStage::Dial, onion_failure_kind(verdict));
+            assert_eq!(failure.kind(), expected);
+            assert_eq!(failure.is_retryable(), retryable);
+        }
     }
 
     #[cfg(feature = "onion")]

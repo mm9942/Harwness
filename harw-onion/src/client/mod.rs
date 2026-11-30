@@ -431,6 +431,14 @@ mod tests {
     }
 
     #[test]
+    fn temporary_circuit_refusal_waits_before_retrying() {
+        let delay = circuit_retry_delay(ErrorKind::CircuitRefused);
+        assert!(delay.is_some_and(|delay| !delay.is_zero()));
+        assert!(circuit_retry_delay(ErrorKind::OnionServiceWrongClientAuth).is_none());
+        assert!(circuit_retry_delay(ErrorKind::OnionServiceProtocolViolation).is_none());
+    }
+
+    #[test]
     fn incomplete_onion_directory_has_a_retry_delay() {
         assert_eq!(
             circuit_retry_delay(ErrorKind::BootstrapRequired),

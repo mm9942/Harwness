@@ -149,6 +149,7 @@ mod tests {
             (ErrorKind::TorDocumentRejected, OnionFailureKind::Protocol),
             (ErrorKind::TorNetworkTimeout, OnionFailureKind::Timeout),
             (ErrorKind::TorAccessFailed, OnionFailureKind::Unavailable),
+            (ErrorKind::CircuitRefused, OnionFailureKind::Unavailable),
             (
                 ErrorKind::OnionServiceNotRunning,
                 OnionFailureKind::Unavailable,

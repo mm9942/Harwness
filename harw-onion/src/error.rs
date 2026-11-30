@@ -134,6 +134,7 @@ pub(crate) fn classify_arti_failure(kind: arti_client::ErrorKind) -> OnionFailur
         | ErrorKind::DirectoryExpired
         | ErrorKind::LocalNetworkError
         | ErrorKind::CircuitCollapse
+        | ErrorKind::CircuitRefused
         | ErrorKind::TorDirectoryError
         | ErrorKind::RemoteStreamClosed
         | ErrorKind::RemoteStreamReset

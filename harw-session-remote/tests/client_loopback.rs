@@ -526,8 +526,21 @@ mod authenticated_connector {
     use tokio::net::TcpListener;
 
     use futures_util::{SinkExt, StreamExt};
-    use harw_session_ws::codec::CloseReason;
-    use harw_session_ws::Message;
+    use harw_protocol::session_wire::{
+        ManualCloudWorkCommandV1 as Work, ManualCloudWorkReplyV1 as Receipt, PageParams,
+        ProjectsParams, features,
+    };
+    use harw_session_host::{
+        HostError, ProfileIndex, ProfileRow, ProfileShare, ShareMode, ShareSettings,
+        index::{ProfilePage, ProjectPage, ResolvedProject},
+        tool_host::ToolHost,
+    };
+    use harw_session_ws::codec::{CloseReason, Inbound, decode, encode_response};
+    use harw_session_ws::dispatch::{Dispatched, dispatch};
+    use harw_session_ws::{Message, WebSocketStream};
+    use harw_types::{DeviceId, TenantId};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
     const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443";
 
@@ -579,10 +592,139 @@ mod authenticated_connector {
     }
 
     #[derive(Clone, Copy)]
-    enum HelloEnd {
+    enum SocketEnd {
         Close(CloseReason),
         OversizedFrame,
         Disconnect,
+    }
+
+    type FixtureSocket = WebSocketStream<harw_node_transport::UpgradedIo>;
+
+    impl SocketEnd {
+        async fn send(self, ws: &mut FixtureSocket) -> TestResult {
+            match self {
+                Self::Close(reason) => {
+                    ws.send(Message::Close(Some(reason.to_close_frame())))
+                        .await?
+                }
+                Self::OversizedFrame => ws.send(Message::Binary(vec![0; 8192].into())).await?,
+                Self::Disconnect => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReceiptFault {
+        LoseAfterCommit(SocketEnd),
+        RefuseBeforeCommit,
+    }
+
+    #[derive(Clone)]
+    struct ReceiptFixture {
+        tenant: TenantId,
+        first_connection: Arc<Mutex<Option<ReceiptFault>>>,
+    }
+
+    impl ReceiptFixture {
+        async fn serve(
+            self,
+            mut ws: FixtureSocket,
+            host: SessionHost,
+            peer: harw_node_transport::AuthenticatedPeer,
+            key: Option<[u8; 32]>,
+        ) -> TestResult {
+            let fault = self
+                .first_connection
+                .lock()
+                .map_err(|_| "receipt fixture poisoned")?
+                .take();
+            let device = DeviceId::try_from_str(peer.node_id.as_str())?;
+            let device_principal = format!("device:{}", device.as_str());
+            let mut identity = identity();
+            identity.principal = Principal::trusted_ingress(
+                PrincipalKind::Human,
+                &device_principal,
+                IngressSurface::Web,
+                PermissionTier::Operator,
+            );
+            identity.actor = ApprovalActor::Operator {
+                id: device_principal,
+            };
+            identity.zone = TrustZone::Remote;
+            identity.strength = AuthStrength::MutualTls;
+            identity.authenticated_node = Some(peer.node_id);
+            identity.authenticated_key_fingerprint =
+                Some(key.ok_or("fixture peer key unverified")?);
+            identity.device = Some(device);
+            identity.tenant = Some(self.tenant);
+            let connection = identity.connection;
+            let port = host.connect(identity)?;
+
+            while let Some(frame) = ws.next().await {
+                let Inbound::Request(request) = decode(frame?, &WsLimits::default())? else {
+                    continue;
+                };
+                let creating = request.method == harw_protocol::methods::METHOD_MANUAL_CLOUD_WORK
+                    && matches!(
+                        serde_json::from_value::<Work>(request.params.clone())?,
+                        Work::CreateEmpty { .. }
+                    );
+                if creating && matches!(fault, Some(ReceiptFault::RefuseBeforeCommit)) {
+                    host.revoke_connection(connection);
+                }
+                let Dispatched::Response(reply) = dispatch(&port, request).await else {
+                    return Err("fixture expected a response".into());
+                };
+                if creating
+                    && reply.error.is_none()
+                    && let Some(ReceiptFault::LoseAfterCommit(end)) = fault
+                {
+                    return end.send(&mut ws).await;
+                }
+                ws.send(encode_response(&reply)?).await?;
+            }
+            Ok(())
+        }
+    }
+
+    /// The receipt fixture has no external profile sessions to read.
+    struct EmptyProfileIndex(PathBuf);
+
+    impl ProfileIndex for EmptyProfileIndex {
+        fn sessions_root(&self) -> &Path {
+            &self.0
+        }
+
+        fn projects(&self, _: &ProjectsParams) -> Result<ProjectPage, HostError> {
+            Ok(ProjectPage {
+                projects: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn page(&self, _: &PageParams) -> Result<ProfilePage, HostError> {
+            Ok(ProfilePage {
+                rows: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn row(&self, _: &SessionId) -> Result<Option<ProfileRow>, HostError> {
+            Ok(None)
+        }
+
+        fn newest(&self, _: usize) -> Result<Vec<ProfileRow>, HostError> {
+            Ok(Vec::new())
+        }
+
+        fn resolve_project(&self, _: &str) -> Result<Option<ResolvedProject>, HostError> {
+            Ok(None)
+        }
+
+        fn workdir(&self, _: &SessionId) -> Result<Option<PathBuf>, HostError> {
+            Ok(None)
+        }
     }
 
     #[derive(Clone)]
@@ -590,9 +732,11 @@ mod authenticated_connector {
         host: SessionHost,
         shutdown: watch::Receiver<bool>,
         calls: Arc<AtomicUsize>,
-        witnesses: tokio::sync::mpsc::UnboundedSender<harw_node_transport::OwnerProcessChannelBinding>,
+        witnesses:
+            tokio::sync::mpsc::UnboundedSender<harw_node_transport::OwnerProcessChannelBinding>,
         deny: bool,
-        end_hello: Option<HelloEnd>,
+        end_hello: Option<SocketEnd>,
+        receipts: Option<ReceiptFixture>,
     }
 
     impl tower_service::Service<hyper::Request<Incoming>> for Gate {
@@ -608,33 +752,38 @@ mod authenticated_connector {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut denied = http::Response::new(Full::new(Bytes::new()));
             *denied.status_mut() = http::StatusCode::FORBIDDEN;
-            if self.deny || peer_of(&request).is_err() {
+            let Ok(peer) = peer_of(&request) else {
+                return std::future::ready(Ok(denied));
+            };
+            if self.deny {
                 return std::future::ready(Ok(denied));
             }
-            if let Some(witness) = owner_process_channel_binding_of(&request) {
+            let fingerprint = owner_process_channel_binding_of(&request).and_then(|witness| {
+                let key = witness.verified_peer_key_fingerprint();
                 let _ = self.witnesses.send(witness);
-            }
-            let response = match self.end_hello {
-                Some(termination) => match upgrade::upgrade_server(
-                    request,
-                    WsLimits::default().tungstenite_config(),
-                    move |mut ws| async move {
-                        let Some(Ok(Message::Text(_))) = ws.next().await else { return };
-                        match termination {
-                            HelloEnd::Close(reason) => {
-                                let _ = ws.send(Message::Close(Some(reason.to_close_frame()))).await;
+                key
+            });
+            let response = match (self.end_hello, self.receipts.clone()) {
+                (None, None) => session_upgrade(request, self.host.clone(), self.shutdown.clone()),
+                (end_hello, receipts) => {
+                    let host = self.host.clone();
+                    match upgrade::upgrade_server(
+                        request,
+                        WsLimits::default().tungstenite_config(),
+                        move |mut ws| async move {
+                            if let Some(end) = end_hello {
+                                if matches!(ws.next().await, Some(Ok(Message::Text(_)))) {
+                                    let _ = end.send(&mut ws).await;
+                                }
+                            } else if let Some(receipts) = receipts {
+                                let _ = receipts.serve(ws, host, peer, fingerprint).await;
                             }
-                            HelloEnd::OversizedFrame => {
-                                let _ = ws.send(Message::Binary(vec![0; 8192].into())).await;
-                            }
-                            HelloEnd::Disconnect => {}
-                        }
-                    },
-                ) {
-                    Ok(response) => response.map(|_| Full::new(Bytes::new())),
-                    Err(rejection) => upgrade::rejection_response(&rejection),
-                },
-                None => session_upgrade(request, self.host.clone(), self.shutdown.clone()),
+                        },
+                    ) {
+                        Ok(response) => response.map(|_| Full::new(Bytes::new())),
+                        Err(rejection) => upgrade::rejection_response(&rejection),
+                    }
+                }
             };
             std::future::ready(Ok(response))
         }
@@ -643,9 +792,10 @@ mod authenticated_connector {
     struct Fixture {
         transport: NodeTransportServer,
         gate: Gate,
-        _temp: tempfile::TempDir,
+        temp: tempfile::TempDir,
         _shutdown: watch::Sender<bool>,
-        witnesses: tokio::sync::mpsc::UnboundedReceiver<harw_node_transport::OwnerProcessChannelBinding>,
+        witnesses:
+            tokio::sync::mpsc::UnboundedReceiver<harw_node_transport::OwnerProcessChannelBinding>,
     }
 
     impl Fixture {
@@ -655,7 +805,9 @@ mod authenticated_connector {
             let (tx, witnesses) = tokio::sync::mpsc::unbounded_channel();
             Ok(Self {
                 transport: NodeTransportServer::new(
-                    server.clone(), Arc::new(pinned(&[client])?), ServerOptions::default(),
+                    server.clone(),
+                    Arc::new(pinned(&[client])?),
+                    ServerOptions::default(),
                 )?,
                 gate: Gate {
                     host: open_host(temp.path(), 0)?,
@@ -664,11 +816,37 @@ mod authenticated_connector {
                     witnesses: tx,
                     deny: false,
                     end_hello: None,
+                    receipts: None,
                 },
-                _temp: temp,
+                temp,
                 _shutdown: shutdown,
                 witnesses,
             })
+        }
+
+        fn with_receipts(mut self, fault: ReceiptFault) -> TestResult<Self> {
+            let tenant = TenantId::try_from_str("receipt-tenant")?;
+            self.gate.host = SessionHost::open_with_profile(
+                HostConfig::new(self.temp.path().join("receipts")),
+                Arc::new(ScriptDriver { deltas: 0 }),
+                Arc::new(MemoryTranscripts::new()),
+                Arc::new(MemoryApprovals::new()),
+                ToolHost::disabled(),
+                ProfileShare {
+                    settings: ShareSettings {
+                        mode: ShareMode::Continue,
+                        tenant: tenant.clone(),
+                        legacy_rows: 0,
+                        listener_tier: PermissionTier::Operator,
+                    },
+                    index: Arc::new(EmptyProfileIndex(self.temp.path().to_path_buf())),
+                },
+            )?;
+            self.gate.receipts = Some(ReceiptFixture {
+                tenant,
+                first_connection: Arc::new(Mutex::new(Some(fault))),
+            });
+            Ok(self)
         }
 
         async fn listen(&self) -> TestResult<SocketAddr> {
@@ -805,9 +983,9 @@ mod authenticated_connector {
     #[tokio::test]
     async fn hello_close_frames_preserve_terminal_revocation_and_protocol_errors() -> TestResult {
         for (termination, expected) in [
-            (HelloEnd::Close(CloseReason::Revoked), ConnectFailureKind::AuthorityRevoked),
-            (HelloEnd::Close(CloseReason::ProtocolError), ConnectFailureKind::Protocol),
-            (HelloEnd::OversizedFrame, ConnectFailureKind::Protocol),
+            (SocketEnd::Close(CloseReason::Revoked), ConnectFailureKind::AuthorityRevoked),
+            (SocketEnd::Close(CloseReason::ProtocolError), ConnectFailureKind::Protocol),
+            (SocketEnd::OversizedFrame, ConnectFailureKind::Protocol),
         ] {
             let failure = failed_hello(termination).await?;
             assert_eq!(failure.stage(), ConnectStage::SessionHello);
@@ -819,14 +997,14 @@ mod authenticated_connector {
 
     #[tokio::test]
     async fn hello_disconnect_without_a_close_frame_is_retryable() -> TestResult {
-        let failure = failed_hello(HelloEnd::Disconnect).await?;
+        let failure = failed_hello(SocketEnd::Disconnect).await?;
         assert_eq!(failure.stage(), ConnectStage::SessionHello);
         assert_eq!(failure.kind(), ConnectFailureKind::Unavailable);
         assert!(failure.is_retryable());
         Ok(())
     }
 
-    async fn failed_hello(termination: HelloEnd) -> TestResult<harw_session_remote::ConnectFailure> {
+    async fn failed_hello(termination: SocketEnd) -> TestResult<harw_session_remote::ConnectFailure> {
         let device = node("device", 1)?;
         let worker = node("worker", 2)?;
         let mut server = Fixture::new(&worker, &device)?;
@@ -841,4 +1019,106 @@ mod authenticated_connector {
         Ok(failure)
     }
 
+    #[tokio::test]
+    async fn manual_work_lost_receipt_can_be_resolved_on_the_original_host() -> TestResult {
+        for end in [
+            SocketEnd::Close(CloseReason::Revoked),
+            SocketEnd::Close(CloseReason::ProtocolError),
+            SocketEnd::OversizedFrame,
+        ] {
+            let (port, connector, target, _server) =
+                manual_work_connection(ReceiptFault::LoseAfterCommit(end)).await?;
+            const ID: &str = "lost-receipt";
+            let result = port
+                .manual_cloud_work(Work::CreateEmpty {
+                    operation_id: ID.into(),
+                })
+                .await;
+            assert!(matches!(result, Err(PortError::Transport(_))), "{result:?}");
+            let later = port.list().await;
+            match end {
+                SocketEnd::Close(CloseReason::Revoked) => {
+                    assert!(matches!(later, Err(PortError::Revoked)))
+                }
+                _ => assert!(matches!(later, Err(PortError::Protocol(_)))),
+            }
+
+            // Resolve the original operation at exactly the same locator and
+            // pin. This recovery sends no second CreateEmpty request.
+            let recovered = connect_manual_work(&connector, &target).await?;
+            let Receipt::Created { session } = recovered
+                .manual_cloud_work(Work::Resolve {
+                    operation_id: ID.into(),
+                })
+                .await?
+            else {
+                return Err("committed operation receipt is missing".into());
+            };
+            let sessions = recovered.list().await?;
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].session_id, session.session_id);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_work_explicit_revocation_is_a_conclusive_refusal() -> TestResult {
+        let (port, connector, target, _server) =
+            manual_work_connection(ReceiptFault::RefuseBeforeCommit).await?;
+        const ID: &str = "revoked-before-commit";
+        let result = port
+            .manual_cloud_work(Work::CreateEmpty {
+                operation_id: ID.into(),
+            })
+            .await;
+        assert!(matches!(result, Err(PortError::Revoked)), "{result:?}");
+
+        let recovered = connect_manual_work(&connector, &target).await?;
+        assert_eq!(
+            recovered
+                .manual_cloud_work(Work::Resolve {
+                    operation_id: ID.into()
+                })
+                .await?,
+            Receipt::Missing,
+        );
+        assert!(recovered.list().await?.is_empty());
+        Ok(())
+    }
+
+    async fn manual_work_connection(
+        fault: ReceiptFault,
+    ) -> TestResult<(RemotePort, DirectConnector, ConnectionProfile, Fixture)> {
+        let device = node("device", 1)?;
+        let worker = node("worker", 2)?;
+        let server = Fixture::new(&worker, &device)?.with_receipts(fault)?;
+        let target = profile(&worker, Some(server.listen().await?), None)?;
+        let connector = DirectConnector::new(device, Arc::new(pinned(&[&worker])?));
+        let port = connect_manual_work(&connector, &target).await?;
+        Ok((port, connector, target, server))
+    }
+
+    async fn connect_manual_work(
+        connector: &DirectConnector,
+        target: &ConnectionProfile,
+    ) -> TestResult<RemotePort> {
+        let mut options = ConnectOptions::new("receipt fixture");
+        options.features.push(features::MANUAL_CLOUD_WORK_V1.into());
+        options.limits.max_frame_bytes = 4096;
+        let conn = connector
+            .connect(
+                target,
+                RoutePolicy::DirectOptIn,
+                options,
+                &ConnectCancellation::new(),
+            )
+            .await?;
+        assert!(
+            conn.hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::MANUAL_CLOUD_WORK_V1)
+        );
+        Ok(RemotePort::new(conn))
+    }
 }
