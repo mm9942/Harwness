@@ -101,6 +101,18 @@ impl OnionServerConfig {
     }
 }
 
+/// Arti detaches background tasks onto the supplied executor. End their
+/// lifetime with this publisher, including when a pending launch is cancelled.
+struct PublisherRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for PublisherRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 /// A running onion service.
 ///
 /// Dropping it (or calling [`OnionServer::shutdown`]) aborts the accept loop
@@ -115,6 +127,7 @@ pub struct OnionServer {
     stream_capacity: usize,
     _service: Arc<RunningOnionService>,
     _client: Arc<ArtiClient>,
+    _runtime: PublisherRuntime,
 }
 
 const _: () = {
@@ -153,23 +166,39 @@ impl OnionServer {
         }
         let service_config = service_config(&config)?;
         identity::verify_before_launch(&config, &service_config)?;
-        let client = create_client(&config.state_dir, &config.cache_dir)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("harw-onion")
+            .enable_all()
+            .build()
+            .map_err(|e| OnionError::Runtime(e.to_string()))?;
+        let handle = runtime.handle().clone();
+        let runtime = PublisherRuntime(Some(runtime));
+        let client = {
+            let _entered = handle.enter();
+            create_client(&config.state_dir, &config.cache_dir)?
+        };
 
         let mut tasks = TaskGuard::default();
         let (progress, progress_task) = spawn_progress(&client);
         tasks.push(progress_task);
         tasks.push(tokio::spawn(forward_progress(progress, on_progress)));
 
-        match tokio::time::timeout(config.bootstrap_timeout, client.bootstrap()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(map_arti_error(&e, OnionError::Bootstrap)),
-            Err(_) => return Err(OnionError::BootstrapTimeout(config.bootstrap_timeout)),
-        }
-
-        let (service, rend_requests) = client
-            .launch_onion_service(service_config)
-            .map_err(|e| map_arti_error(&e, OnionError::Service))?
-            .ok_or_else(|| OnionError::Service("onion service is disabled".to_owned()))?;
+        let publisher_client = Arc::clone(&client);
+        let launch = handle.spawn(async move {
+            publisher_client
+                .bootstrap()
+                .await
+                .map_err(|e| map_arti_error(&e, OnionError::Bootstrap))?;
+            publisher_client
+                .launch_onion_service(service_config)
+                .map_err(|e| map_arti_error(&e, OnionError::Service))?
+                .ok_or_else(|| OnionError::Service("onion service is disabled".to_owned()))
+        });
+        let (service, rend_requests) = tokio::time::timeout(config.bootstrap_timeout, launch)
+            .await
+            .map_err(|_| OnionError::BootstrapTimeout(config.bootstrap_timeout))?
+            .map_err(|e| OnionError::Runtime(e.to_string()))??;
         let hsid = service
             .onion_address()
             .ok_or_else(|| OnionError::Service("onion service has no address".to_owned()))?;
@@ -207,6 +236,7 @@ impl OnionServer {
             stream_capacity,
             _service: service,
             _client: client,
+            _runtime: runtime,
         })
     }
 
@@ -323,6 +353,27 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn failed_bootstrap_releases_directory_cache() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut config = OnionServerConfig::new(dir.path().join("state"), dir.path().join("cache"));
+        config.bootstrap_timeout = Duration::from_millis(100);
+        let lock_path = config.cache_dir.join("dir.lock");
+        for _ in 0..3 {
+            let result = OnionServer::launch(config.clone(), |_| {}, |_| async {}).await;
+            assert!(matches!(result, Err(OnionError::BootstrapTimeout(_))));
+            let lock = std::fs::File::open(&lock_path)?;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while lock.try_lock().is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .map_err(|_| "stopped publisher still holds the directory lock")?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn config_defaults() {
