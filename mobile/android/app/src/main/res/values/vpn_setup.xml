@@ -1,0 +1,7 @@
+<resources>
+    <string name="vpn_setup_profile">Set up VPN profile</string>
+    <string name="vpn_setup_help">Allow Harw to act as your Android VPN. Android may disconnect your current VPN. Use the switch to start Harw.</string>
+    <string name="vpn_setup_confirmed">Android VPN permission confirmed.</string>
+    <string name="vpn_setup_denied">Android did not grant VPN permission. Check the active or always-on VPN in Android VPN settings and try again.</string>
+    <string name="vpn_setup_unavailable">Could not open Android VPN setup. Check your device or work profile settings.</string>
+</resources>

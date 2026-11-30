@@ -820,7 +820,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 )
             }
             settingsRoute == SettingsRoute.Vpn -> {
-                VpnSettingsScreen(cloudState, onBack = { openSettings(SettingsRoute.Hub) })
+                VpnSettingsScreen(cloudState, window.vpnAuthorization, onBack = { openSettings(SettingsRoute.Hub) })
             }
             settingsRoute == SettingsRoute.PinBiometrics -> {
                 PinBiometricsSettings(app, this, devProfile,
@@ -1279,6 +1279,7 @@ internal data class SessionDraft(
 )
 
 internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewModel() {
+    val vpnAuthorization = VpnAuthorization()
     val chatNotices = ChatNoticeLedger()
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)

@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import java.net.URI
 import java.nio.ByteBuffer
@@ -52,6 +53,14 @@ internal data class VpnProfileSettings(
 
 internal class VpnSettingsStore(context: Context) {
     private val preferences = context.getSharedPreferences("harw_vpn", Context.MODE_PRIVATE)
+
+    fun observe(profileKey: String, changed: (VpnProfileSettings) -> Unit): () -> Unit {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == profileKey || key == null) changed(read(profileKey))
+        }
+        preferences.registerOnSharedPreferenceChangeListener(listener)
+        return { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     fun read(profileKey: String): VpnProfileSettings {
         val value = preferences.getString(profileKey, null) ?: return VpnProfileSettings()

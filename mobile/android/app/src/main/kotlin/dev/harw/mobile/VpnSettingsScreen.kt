@@ -28,6 +28,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -46,7 +47,6 @@ import uniffi.harw_mobile_ffi.ConnectionRoute
 
 private data class VpnSettingsApp(val name: String, val label: String, val identity: VpnAppIdentity)
 private data class VpnSettingsGroup(val uid: Int, val apps: List<VpnSettingsApp>)
-private data class VpnConsent(val profile: String, val configuration: VpnProfileSettings)
 
 @Suppress("DEPRECATION")
 private fun vpnSettingsApps(context: Context, configured: Set<String>): List<VpnSettingsGroup> {
@@ -80,7 +80,7 @@ private fun VpnDnsMode.label(): Int = when (this) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun VpnSettingsScreen(state: WorkspaceState, onBack: () -> Unit) {
+internal fun VpnSettingsScreen(state: WorkspaceState, authorization: VpnAuthorization, onBack: () -> Unit) {
     val context = LocalContext.current
     val profile = state.profile
     val key = profile?.routePreferenceKey()
@@ -89,11 +89,20 @@ internal fun VpnSettingsScreen(state: WorkspaceState, onBack: () -> Unit) {
     val lockdown by HarwVpnService.lockdown.collectAsState()
     var saved by remember(key) { mutableStateOf(key?.let(store::read) ?: VpnProfileSettings()) }
     var draft by remember(key) { mutableStateOf(saved) }
-    var consent by remember { mutableStateOf<VpnConsent?>(null) }
+    var confirmed by remember { mutableStateOf(false) }
     var error by remember(key) { mutableStateOf<Int?>(null) }
     var groups by remember(key) { mutableStateOf(emptyList<VpnSettingsGroup>()) }
     var filter by remember(key) { mutableStateOf("") }
     val accepted = Build.VERSION.SDK_INT >= 29 && key != null && !profile.onion.isNullOrBlank()
+    DisposableEffect(store, key) {
+        val unsubscribe = key?.let { profileKey ->
+            store.observe(profileKey) { updated ->
+                draft = if (draft == saved) updated else draft.copy(enabled = updated.enabled)
+                saved = updated
+            }
+        }
+        onDispose { unsubscribe?.invoke() }
+    }
     val configured = remember(saved) { saved.rules.mapTo(mutableSetOf()) { it.packageName } }
     LaunchedEffect(context, key, configured) {
         groups = withContext(Dispatchers.IO) { vpnSettingsApps(context, configured) }
@@ -116,12 +125,37 @@ internal fun VpnSettingsScreen(state: WorkspaceState, onBack: () -> Unit) {
         }
     }
 
+    fun ready(action: VpnAction) {
+        confirmed = true
+        error = null
+        if (action is VpnAction.Start && action.profile == key) apply(action.settings)
+    }
+
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val request = consent
-        consent = null
-        if (request == null || request.profile != key) return@rememberLauncherForActivityResult
-        if (result.resultCode == Activity.RESULT_OK) apply(request.configuration)
-        else error = R.string.vpn_permission_declined
+        val granted = result.resultCode == Activity.RESULT_OK &&
+            runCatching { VpnService.prepare(context) == null }.getOrDefault(false)
+        val action = authorization.finish(granted, key)
+        if (granted) {
+            // After process death Android may deliver consent without the original start request.
+            ready(action ?: VpnAction.Setup)
+        } else {
+            confirmed = false
+            error = R.string.vpn_setup_denied
+        }
+    }
+
+    fun authorize(action: VpnAction) {
+        try {
+            error = null
+            confirmed = false
+            authorization.request(action, {
+                val request = VpnService.prepare(context)
+                if (request != null) launcher.launch(request)
+                request != null
+            }, ::ready)
+        } catch (_: Exception) {
+            error = R.string.vpn_setup_unavailable
+        }
     }
 
     fun submit(settings: VpnProfileSettings) {
@@ -143,17 +177,7 @@ internal fun VpnSettingsScreen(state: WorkspaceState, onBack: () -> Unit) {
             return
         }
         val current = key ?: return
-        try {
-            val request = VpnService.prepare(context)
-            if (request == null) apply(settings)
-            else {
-                consent = VpnConsent(current, settings)
-                launcher.launch(request)
-            }
-        } catch (_: Exception) {
-            consent = null
-            error = R.string.vpn_start_failed
-        }
+        authorize(VpnAction.Start(current, settings))
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -175,9 +199,23 @@ internal fun VpnSettingsScreen(state: WorkspaceState, onBack: () -> Unit) {
                     }
                     Switch(
                         checked = saved.enabled,
-                        enabled = accepted && consent == null && !lockdown,
-                        onCheckedChange = { submit(draft.copy(enabled = it)) },
+                        enabled = accepted && !authorization.pending && !lockdown,
+                        onCheckedChange = { if (it) submit(draft.copy(enabled = true)) else apply(saved.copy(enabled = false)) },
                     )
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    Button(
+                        onClick = { authorize(VpnAction.Setup) },
+                        enabled = !authorization.pending,
+                    ) { Text(stringResource(R.string.vpn_setup_profile)) }
+                    Text(stringResource(
+                        if (confirmed) R.string.vpn_setup_confirmed else R.string.vpn_setup_help,
+                    ), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = {
+                        if (runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }.isFailure) {
+                            error = R.string.vpn_setup_unavailable
+                        }
+                    }) { Text(stringResource(R.string.vpn_android_settings)) }
                 }
                 if (!accepted) Text(stringResource(
                     if (Build.VERSION.SDK_INT < 29) R.string.vpn_requires_android else R.string.vpn_requires_onion,
@@ -239,13 +277,10 @@ internal fun VpnSettingsScreen(state: WorkspaceState, onBack: () -> Unit) {
                         )
                     }
                     Text(stringResource(R.string.vpn_dns_scope), style = MaterialTheme.typography.bodySmall)
-                    Button(onClick = { submit(draft) }, enabled = draft != saved && consent == null) {
+                    Button(onClick = { submit(draft) }, enabled = draft != saved && !authorization.pending) {
                         Text(stringResource(R.string.vpn_apply))
                     }
                     if (draft.deviceWide || lockdown) {
-                        TextButton(onClick = {
-                            runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
-                        }) { Text(stringResource(R.string.vpn_android_settings)) }
                         Text(stringResource(R.string.vpn_lockdown_help), style = MaterialTheme.typography.bodySmall)
                     }
                     val power = context.getSystemService(PowerManager::class.java)
