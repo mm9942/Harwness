@@ -73,6 +73,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     private var viewLocal by mutableStateOf(false)
     // DoD is a destination, not a third execution backend.
     private var showDod by mutableStateOf(false)
+    private var dodOpenInbox by mutableStateOf(false)
     private val connection get() = when (window.alertTarget?.scope?.backend) {
         SessionHomeBackend.Local -> onDevice
         SessionHomeBackend.Cloud -> cloud
@@ -349,11 +350,14 @@ internal open class MainActivity : HarwLocaleActivity() {
             // Navigation only, and only for the current authenticated source.
             // A stale notification must not select another profile or session.
             val token = runCatching { intent.getStringExtra(ExtraDodScope) }.getOrNull()
+            val openInbox = runCatching { intent.getBooleanExtra(ExtraDodInbox, false) }.getOrDefault(false)
             intent.removeExtra(ExtraDodScope)
+            intent.removeExtra(ExtraDodInbox)
             intent.action = null
             intent.data = null
             if (token != null && token == dodAlertScope(cloud.state.value)?.token()) {
                 closeExternalSurfaces()
+                dodOpenInbox = openInbox
                 showDod = true
             }
             return
@@ -872,7 +876,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                             }
                         }
                     }
-                    DodScreen(cloud, cloudState, Modifier.weight(1f))
+                    DodScreen(cloud, cloudState, approvalAuthorization, dodOpenInbox, Modifier.weight(1f))
                 }
             }
             settingsRoute == SettingsRoute.Hub -> {
@@ -1172,7 +1176,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                             selected = if (state.local) HomeDestination.Local else HomeDestination.Cloud,
                             enabled = !state.stopping,
                         ) { destination ->
-                            if (destination == HomeDestination.Dod) showDod = true
+                            if (destination == HomeDestination.Dod) { dodOpenInbox = false; showDod = true }
                             else { viewChosen = true; viewLocal = destination == HomeDestination.Local }
                         }
                         if (showInternal && internalOpen) {

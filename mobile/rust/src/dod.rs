@@ -1,5 +1,5 @@
-//! Mobile read-only DoD projection. No generic command, local fallback,
-//! or privileged authorization path.
+//! Mobile DoD projection and separately granted exact operator answers.
+//! No generic command, local fallback, or privileged execution path.
 use harw_protocol::{dod, session_wire::features};
 use crate::{MobileCore, MobileError};
 
@@ -74,6 +74,117 @@ pub struct MobileDodFeedPage {
     pub rows: Vec<MobileDodFinding>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodTicket {
+    pub owner_epoch: String,
+    pub finding_id: String,
+    pub record_digest: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodAnswer { AllowCurrent, TreatAsLow, TreatNormally }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodDisposition { SkippedCurrentTriage, TriageQueued, TriageNotQueued }
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodAnswerRequest {
+    pub request_id: String,
+    pub ticket: MobileDodTicket,
+    pub answer: MobileDodAnswer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodAnswerReceipt {
+    pub request: MobileDodAnswerRequest,
+    pub accepted_unix: i64,
+    pub disposition: MobileDodDisposition,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodQuestion {
+    pub ticket: MobileDodTicket,
+    pub severity: String,
+    pub sensor: String,
+    pub uid: Option<u32>,
+    pub cgroup_kid: Option<u64>,
+    pub asked_unix: i64,
+    pub expires_unix: i64,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodInbox {
+    pub owner_epoch: String,
+    pub source_current: bool,
+    pub coverage_gap: bool,
+    pub skipped_unattributed: u64,
+    pub queued: u32,
+    pub in_flight: u32,
+    pub pending_total: u32,
+    pub as_of_unix: i64,
+    pub questions: Vec<MobileDodQuestion>,
+    pub recent_answers: Vec<MobileDodAnswerReceipt>,
+}
+
+impl From<dod::QuestionTicket> for MobileDodTicket {
+    fn from(v: dod::QuestionTicket) -> Self {
+        Self { owner_epoch: v.owner_epoch, finding_id: v.finding_id,
+            record_digest: v.record_digest, revision: v.revision }
+    }
+}
+
+impl From<MobileDodAnswerRequest> for dod::AnswerRequest {
+    fn from(v: MobileDodAnswerRequest) -> Self {
+        Self { request_id: v.request_id,
+            ticket: dod::QuestionTicket { owner_epoch: v.ticket.owner_epoch,
+                finding_id: v.ticket.finding_id, record_digest: v.ticket.record_digest,
+                revision: v.ticket.revision },
+            answer: match v.answer {
+                MobileDodAnswer::AllowCurrent => dod::TriageAnswer::AllowCurrent,
+                MobileDodAnswer::TreatAsLow => dod::TriageAnswer::TreatAsLow,
+                MobileDodAnswer::TreatNormally => dod::TriageAnswer::TreatNormally,
+            } }
+    }
+}
+
+impl From<dod::AnswerReceipt> for MobileDodAnswerReceipt {
+    fn from(v: dod::AnswerReceipt) -> Self {
+        Self {
+            request: MobileDodAnswerRequest {
+                request_id: v.request.request_id,
+                ticket: v.request.ticket.into(),
+                answer: match v.request.answer {
+                    dod::TriageAnswer::AllowCurrent => MobileDodAnswer::AllowCurrent,
+                    dod::TriageAnswer::TreatAsLow => MobileDodAnswer::TreatAsLow,
+                    dod::TriageAnswer::TreatNormally => MobileDodAnswer::TreatNormally,
+                },
+            },
+            accepted_unix: v.accepted_unix,
+            disposition: match v.disposition {
+                dod::AnswerDisposition::SkippedCurrentTriage => MobileDodDisposition::SkippedCurrentTriage,
+                dod::AnswerDisposition::TriageQueued => MobileDodDisposition::TriageQueued,
+                dod::AnswerDisposition::TriageNotQueued => MobileDodDisposition::TriageNotQueued,
+            },
+        }
+    }
+}
+
+impl From<dod::InboxPage> for MobileDodInbox {
+    fn from(v: dod::InboxPage) -> Self {
+        Self { owner_epoch: v.owner_epoch, source_current: v.source_current,
+            coverage_gap: v.coverage_gap, skipped_unattributed: v.skipped_unattributed,
+            queued: v.queued, in_flight: v.in_flight, pending_total: v.pending_total,
+            as_of_unix: v.as_of_unix,
+            questions: v.questions.into_iter().map(|q| MobileDodQuestion {
+                ticket: q.ticket.into(), severity: q.severity, sensor: q.sensor,
+                uid: q.uid, cgroup_kid: q.cgroup_kid, asked_unix: q.asked_unix,
+                expires_unix: q.expires_unix,
+            }).collect(),
+            recent_answers: v.recent_answers.into_iter().map(Into::into).collect() }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodSnapshot {
     pub as_of_unix: i64,
@@ -91,6 +202,7 @@ pub struct MobileDodSnapshot {
     pub verdicts: Option<MobileDodVerdictPage>,
     pub feed_head: Option<MobileDodCursor>,
     pub feed: Option<MobileDodFeedPage>,
+    pub inbox: Option<MobileDodInbox>,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -140,6 +252,7 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             findings_state: read_state(value.findings_state),
             findings_complete: value.findings_complete,
             findings: value.findings.into_iter().map(finding).collect(),
+            inbox: value.inbox.map(Into::into),
             feed_head: value.feed_head.map(cursor),
             feed: value.feed.map(|page| MobileDodFeedPage {
                 gap: page.gap, more: page.more, next: page.next.map(cursor),
@@ -182,14 +295,26 @@ impl MobileCore {
     }
 
     /// Fixed read request, no client-provided path, identity or command.
-    pub fn dod_snapshot(&self, include_verdicts: bool, feed: Option<MobileDodFeedRequest>) -> Result<MobileDodSnapshot, MobileError> {
+    pub fn dod_snapshot(&self, include_verdicts: bool, feed: Option<MobileDodFeedRequest>, include_inbox: bool) -> Result<MobileDodSnapshot, MobileError> {
         let request = dod::SnapshotRequest {
             include_verdicts: include_verdicts && self.feature_granted(features::DOD_VERDICTS_V1),
+            include_inbox: include_inbox && self.feature_granted(features::DOD_INBOX_V1),
             feed: if self.feature_granted(features::DOD_FEED_V1) {
                 feed.map(|request| dod::FeedRequest { after: request.after.map(|cursor| dod::FeedCursor { instance: cursor.instance, sequence: cursor.sequence }) })
             } else { None },
         };
         self.manage_call(features::DOD_READ_V1, move |port| port.dod_snapshot(request))
+            .map(Into::into)
+    }
+
+    pub fn dod_answer_supported(&self) -> bool {
+        self.feature_granted(features::DOD_ANSWER_V1)
+    }
+
+    /// One exact answer; no automatic resend or generic command route.
+    pub fn dod_answer(&self, request: MobileDodAnswerRequest) -> Result<MobileDodAnswerReceipt, MobileError> {
+        let request: dod::AnswerRequest = request.into();
+        self.manage_call(features::DOD_ANSWER_V1, move |port| port.dod_answer(request))
             .map(Into::into)
     }
 }

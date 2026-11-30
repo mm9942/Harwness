@@ -1275,7 +1275,7 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     /** Read only from this exact enrolled Cloud connection. No shared command cache. */
     suspend fun readDod(expectedGeneration: Long, includeVerdicts: Boolean = false,
-        feed: uniffi.harw_mobile_ffi.MobileDodFeedRequest? = null): DodReadResult {
+        feed: uniffi.harw_mobile_ffi.MobileDodFeedRequest? = null, includeInbox: Boolean = false): DodReadResult {
         val native = core ?: return DodReadResult.Unavailable
         fun current() = !localBackend && gate.generation == expectedGeneration && core === native &&
             state.value.online && state.value.generation == expectedGeneration
@@ -1283,13 +1283,37 @@ internal class HarwConnection(private val context: Context, private val localBac
         val result = try {
             withContext(Dispatchers.IO) {
                 if (!native.dodReadSupported()) DodReadResult.Unsupported
-                else DodReadResult.Ready(native.dodSnapshot(includeVerdicts, feed), native.dodFeedSupported())
+                else DodReadResult.Ready(native.dodSnapshot(includeVerdicts, feed, includeInbox), native.dodFeedSupported(), native.dodAnswerSupported())
             }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             DodReadResult.Unavailable
         }
         return if (current()) result else DodReadResult.Unavailable
+    }
+
+    /** Scoped exactly to the current authenticated device and connection.
+     * A lost response is ambiguous; never silently resend a mutation.
+     */
+    suspend fun answerDod(expectedScope: DodAlertScope, request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest): DodAnswerResult {
+        val native = core ?: return DodAnswerResult.Unavailable
+        fun current() = !localBackend && gate.generation == expectedScope.generation && core === native &&
+            dodAlertScope(state.value) == expectedScope
+        if (!current()) return DodAnswerResult.Unavailable
+        val result = try {
+            withContext(Dispatchers.IO) {
+                if (!current() || !native.dodAnswerSupported()) DodAnswerResult.Unavailable
+                else {
+                    val receipt = native.dodAnswer(request)
+                    if (receipt.request == request) DodAnswerResult.Accepted(receipt)
+                    else DodAnswerResult.Unknown
+                }
+            }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            DodAnswerResult.Unknown
+        }
+        return if (current()) result else DodAnswerResult.Unknown
     }
 
     /** Fuehrt eine Zeile aus; `onDone(null)` bei Fehler oder wenn ein Step-up offen ist. */
