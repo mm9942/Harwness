@@ -260,20 +260,38 @@ impl UnsupportedLayout {
     }
 
     fn probe(self, cgroup_root: &Path) -> std::io::Result<bool> {
+        use std::io::ErrorKind;
+
         match std::fs::symlink_metadata(cgroup_root.join(self.cgroup_dir())) {
             Ok(meta) => Ok(meta.is_dir()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if std::fs::metadata(cgroup_root)?.is_dir() {
+                    Ok(false)
+                } else {
+                    Err(ErrorKind::NotADirectory.into())
+                }
+            }
             Err(error) => Err(error),
         }
     }
 }
 
-/// Tracks unsupported layouts across existing Sentinel polls. One metadata
-/// probe per known layout, no recursive walk or additional Landlock roots.
+/// Tracks unsupported layouts across existing Sentinel polls. When a layout
+/// is missing, a second metadata probe verifies that the cgroup root exists.
+/// No recursive walk or additional Landlock roots are needed.
 #[derive(Debug)]
 pub struct UnsupportedLayoutWatch {
     enabled: bool,
-    degraded: Vec<UnsupportedLayout>,
+    states: Vec<(UnsupportedLayout, LayoutCoverage)>,
+}
+
+/// Current observation of a potentially unsupported layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutCoverage {
+    Disabled,
+    NotDetected,
+    Unsupported,
+    Degraded,
 }
 
 impl UnsupportedLayoutWatch {
@@ -282,8 +300,30 @@ impl UnsupportedLayoutWatch {
     pub fn from_plan(plan: &ContainerPlan) -> Self {
         Self {
             enabled: plan.mode != ContainerSensorMode::Off,
-            degraded: plan.unsupported.clone(),
+            states: UnsupportedLayout::ALL
+                .into_iter()
+                .map(|layout| {
+                    let state = if plan.unsupported.contains(&layout) {
+                        LayoutCoverage::Unsupported
+                    } else {
+                        LayoutCoverage::NotDetected
+                    };
+                    (layout, state)
+                })
+                .collect(),
         }
+    }
+
+    /// State of a configured layout check, regardless of finding delivery.
+    #[must_use]
+    pub fn coverage(&self, layout: UnsupportedLayout) -> LayoutCoverage {
+        if !self.enabled {
+            return LayoutCoverage::Disabled;
+        }
+        self.states
+            .iter()
+            .find_map(|(id, state)| (*id == layout).then_some(*state))
+            .unwrap_or(LayoutCoverage::Degraded)
     }
 
     /// Return newly degraded layouts; a confirmed absence ends an episode.
@@ -294,28 +334,28 @@ impl UnsupportedLayoutWatch {
             return Vec::new();
         }
         let mut newly_degraded = Vec::new();
-        for layout in UnsupportedLayout::ALL {
-            match layout.probe(cgroup_root) {
-                Ok(false) => self.degraded.retain(|entry| *entry != layout),
-                result => {
-                    if self.degraded.contains(&layout) {
-                        continue;
-                    }
-                    match result {
-                        Err(error) => tracing::warn!(
-                            layout = layout.label(),
-                            kind = ?error.kind(),
-                            "unsupported container layout check unavailable"
-                        ),
-                        Ok(_) => tracing::warn!(
-                            layout = layout.label(),
-                            "unsupported container layout detected during poll"
-                        ),
-                    }
-                    self.degraded.push(layout);
-                    newly_degraded.push(layout);
+        for (layout, current) in &mut self.states {
+            let result = layout.probe(cgroup_root);
+            let next = match result.as_ref() {
+                Ok(false) => LayoutCoverage::NotDetected,
+                Ok(true) => LayoutCoverage::Unsupported,
+                Err(_) => LayoutCoverage::Degraded,
+            };
+            if *current == LayoutCoverage::NotDetected && next != LayoutCoverage::NotDetected {
+                match result {
+                    Err(error) => tracing::warn!(
+                        layout = layout.label(),
+                        kind = ?error.kind(),
+                        "unsupported container layout check unavailable"
+                    ),
+                    Ok(_) => tracing::warn!(
+                        layout = layout.label(),
+                        "unsupported container layout detected during poll"
+                    ),
                 }
+                newly_degraded.push(*layout);
             }
+            *current = next;
         }
         newly_degraded
     }
@@ -698,7 +738,11 @@ mod tests {
     fn test_unsupported_layout_watch_reports_transitions_only() -> TestResult {
         let host = host()?;
         mark_cgroup_v2(&host)?;
-        let planned = plan(ContainerSensorMode::Auto, host.cgroup.path(), host.run.path());
+        let planned = plan(
+            ContainerSensorMode::Auto,
+            host.cgroup.path(),
+            host.run.path(),
+        );
         let mut watch = super::UnsupportedLayoutWatch::from_plan(&planned);
         assert!(watch.poll(host.cgroup.path()).is_empty());
 
@@ -720,7 +764,11 @@ mod tests {
         let startup = plan(ContainerSensorMode::On, host.cgroup.path(), host.run.path());
         let mut already_reported = super::UnsupportedLayoutWatch::from_plan(&startup);
         assert!(already_reported.poll(host.cgroup.path()).is_empty());
-        let off = plan(ContainerSensorMode::Off, host.cgroup.path(), host.run.path());
+        let off = plan(
+            ContainerSensorMode::Off,
+            host.cgroup.path(),
+            host.run.path(),
+        );
         assert!(
             super::UnsupportedLayoutWatch::from_plan(&off)
                 .poll(host.cgroup.path())

@@ -2328,6 +2328,7 @@ fn health_view(report: &HealthReport, now: OffsetDateTime) -> Value {
         "stale": report.is_stale(now, HEALTH_MAX_AGE),
         "profile": report.profile.as_deref().map(bounded),
         "landlock": report.landlock,
+        "coverage": report.coverage,
         "warnings": sentinel_health_warnings(report),
         "sensors": report
             .sensors
@@ -2367,6 +2368,34 @@ fn sentinel_health_warnings(report: &HealthReport) -> Vec<String> {
             LandlockOutcome::NotEnforced => warnings.push("Landlock not enforced".to_owned()),
             LandlockOutcome::Failed => warnings.push("Landlock setup failed".to_owned()),
             _ => {}
+        }
+    }
+    if let Some(coverage) = report.coverage {
+        use harw_dod_client::CoverageState;
+        if coverage.filesystem == CoverageState::Unsupported {
+            warnings.push("Filesystem observation unavailable".to_owned());
+        }
+        match coverage.advisory_db {
+            CoverageState::Missing => {
+                warnings.push("Advisory database update witness missing".to_owned())
+            }
+            CoverageState::Degraded => {
+                warnings.push("Advisory database update witness invalid".to_owned())
+            }
+            CoverageState::Stale => warnings.push("Advisory database stale".to_owned()),
+            _ => {}
+        }
+        match coverage.docker_cgroupfs {
+            CoverageState::Unsupported => {
+                warnings.push("Docker cgroupfs layout unsupported".to_owned())
+            }
+            CoverageState::Degraded => {
+                warnings.push("Docker cgroupfs layout check unavailable".to_owned())
+            }
+            _ => {}
+        }
+        if coverage.ipc_listener == CoverageState::Missing {
+            warnings.push("Sentinel IPC listener unavailable".to_owned());
         }
     }
     warnings
@@ -3889,6 +3918,7 @@ mod tests {
                     decode_errors_total: 0,
                 }),
                 landlock: None,
+                coverage: None,
             }),
             health_export: ExportState::Readable,
             findings: summarize(lines, Duration::from_secs(24 * 3600), now()),

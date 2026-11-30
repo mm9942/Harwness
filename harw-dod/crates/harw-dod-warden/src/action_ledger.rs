@@ -230,6 +230,16 @@ impl std::fmt::Debug for ActionLedger {
 }
 
 impl ActionLedger {
+    #[cfg(test)]
+    pub(crate) fn replace_writer_with_read_only_fixture(&self, dir: &Path) -> WardenResult<()> {
+        let reader = File::open(dir.join(ACTION_LEDGER_FILE))?;
+        self.state
+            .lock()
+            .map_err(|_| WardenError::StatePoisoned)?
+            .file = reader;
+        Ok(())
+    }
+
     /// Opens (or creates) the ledger in `dir` after verifying the whole chain.
     ///
     /// # Errors

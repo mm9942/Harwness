@@ -280,21 +280,24 @@ fn quoted_words<'a>(script: &'a str, name: &str) -> TestResult<Vec<&'a str>> {
     }
 }
 
-/// The word after every `systemctl` that `lines` runs; `command -v
-/// systemctl` probes are not invocations and are skipped.
-fn systemctl_verbs<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    let mut verbs = Vec::new();
-    for line in lines.iter().copied().filter_map(code_line) {
+/// The verb and source line for each literal `systemctl` invocation, including
+/// command substitutions. Skip the `command -v systemctl` prerequisite checks.
+fn systemctl_calls<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut calls = Vec::new();
+    for line in lines.into_iter().filter_map(code_line) {
         let mut previous = "";
-        let mut words = line.split_whitespace().peekable();
+        let mut words = line
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';' | '|' | '&'))
+            .filter(|word| !word.is_empty())
+            .peekable();
         while let Some(word) = words.next() {
             if word == "systemctl" && previous != "-v" {
-                verbs.push(words.peek().copied().unwrap_or(""));
+                calls.push((words.peek().copied().unwrap_or(""), line));
             }
             previous = word;
         }
     }
-    verbs
+    calls
 }
 
 /// The guard of the host-only block in `uninstall_package()`.
@@ -574,9 +577,25 @@ fn test_install_script_repeats_the_manifest_lists_in_order() -> TestResult {
 
 #[test]
 fn test_install_script_never_enables_or_starts_a_unit() -> TestResult {
+    const LEGACY_SHOW: (&str, &str) = (
+        "show",
+        r#"probe_state=$(systemctl show --property=ActiveState --value "$unit") ||"#,
+    );
+    const LEGACY_STOP: (&str, &str) = (
+        "stop",
+        r#"systemctl stop "$unit" || fail "could not stop $unit before replacement""#,
+    );
+    const UNINSTALL_SHOW: (&str, &str) = (
+        "show",
+        r#"unit_state=$(systemctl show -p LoadState -p ActiveState "$unit"); then"#,
+    );
+
     let script = read_repo_file("harw-dod/scripts/install.sh")?;
     let install = shell_function(&script, "install_package")?;
-    let install_verbs = systemctl_verbs(&install);
+    let install_verbs: Vec<_> = systemctl_calls(install)
+        .into_iter()
+        .map(|(verb, _)| verb)
+        .collect();
     assert!(
         install_verbs.contains(&"daemon-reload"),
         "install_package() reloads systemd after installing units: {install_verbs:?}"
@@ -585,13 +604,42 @@ fn test_install_script_never_enables_or_starts_a_unit() -> TestResult {
         install_verbs.iter().all(|verb| *verb == "daemon-reload"),
         "install_package() may only run `systemctl daemon-reload`: {install_verbs:?}"
     );
-    let lines: Vec<&str> = script.lines().collect();
-    for verb in systemctl_verbs(&lines) {
+    let legacy = shell_function(&script, "stop_legacy_filesystem_probe")?;
+    let units: Vec<_> = legacy
+        .iter()
+        .copied()
+        .filter_map(code_line)
+        .filter(|line| line.starts_with("unit="))
+        .collect();
+    assert_eq!(units, ["unit=harw-probe-fs.service"]);
+    assert_eq!(
+        systemctl_calls(legacy),
+        [LEGACY_SHOW, LEGACY_STOP, LEGACY_SHOW],
+        "the upgrade helper may only check and stop the retired filesystem probe"
+    );
+    let uninstall = shell_function(&script, "uninstall_package")?;
+    let uninstall_queries: Vec<_> = systemctl_calls(uninstall)
+        .into_iter()
+        .filter(|(verb, _)| *verb == "show")
+        .collect();
+    assert_eq!(uninstall_queries, [UNINSTALL_SHOW]);
+
+    let mut scoped_calls = Vec::new();
+    for (verb, line) in systemctl_calls(script.lines()) {
+        if matches!(verb, "show" | "stop") {
+            scoped_calls.push((verb, line));
+            continue;
+        }
         assert!(
             matches!(verb, "daemon-reload" | "disable"),
             "install.sh runs `systemctl {verb}`; it must never enable or start a unit"
         );
     }
+    assert_eq!(
+        scoped_calls,
+        [LEGACY_SHOW, LEGACY_STOP, LEGACY_SHOW, UNINSTALL_SHOW],
+        "install.sh has an extra systemctl show or stop outside the reviewed helpers"
+    );
     Ok(())
 }
 
@@ -897,10 +945,27 @@ fn test_systemctl_readers_find_invocations_only() -> TestResult {
     let lines = [
         "command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true",
         "\tsystemctl enable --now x.service",
+        "state=$(systemctl show --property=ActiveState --value x.service) || return 1",
+        "if true; then systemctl stop x.service;systemctl start y.service; fi",
+        "state=\"$(systemctl restart z.service)\"",
         "fail 'systemctl is required'",
         "# systemctl start y.service",
     ];
-    assert_eq!(systemctl_verbs(&lines), ["daemon-reload", "enable"]);
+    let verbs: Vec<_> = systemctl_calls(lines)
+        .into_iter()
+        .map(|(verb, _)| verb)
+        .collect();
+    assert_eq!(
+        verbs,
+        [
+            "daemon-reload",
+            "enable",
+            "show",
+            "stop",
+            "start",
+            "restart"
+        ]
+    );
     Ok(())
 }
 
@@ -1088,6 +1153,34 @@ mod staged {
         if [ -e \"$SYSTEMD_UNITDIR/$unit\" ]; then state=present; else state=absent; fi\n\
         printf '%s %s\\n' \"$*\" \"$state\" >> \"$HARW_TEST_SYSTEMCTL_LOG\"\n";
 
+    const FILESYSTEM_PROBE_UNIT: &str = "harw-probe-fs.service";
+    const LEGACY_PROBE_UNIT: &str = "legacy privileged probe\n";
+    const FAKE_UPGRADE_SYSTEMCTL: &str = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$HARW_TEST_SYSTEMCTL_LOG"
+case "$*" in
+    'show --property=ActiveState --value harw-probe-fs.service')
+        read -r state < "$HARW_TEST_PROBE_STATE"
+        printf '%s\n' "$state"
+        ;;
+    'stop harw-probe-fs.service')
+        read -r unit < "$SYSTEMD_UNITDIR/harw-probe-fs.service"
+        [ "$unit" = 'legacy privileged probe' ]
+        case "$HARW_TEST_STOP_BEHAVIOR" in
+            stop) printf '%s\n' inactive > "$HARW_TEST_PROBE_STATE" ;;
+            fail) exit 1 ;;
+            stuck) : ;;
+            *) exit 99 ;;
+        esac
+        ;;
+    daemon-reload)
+        read -r state < "$HARW_TEST_PROBE_STATE"
+        [ "$state" = inactive ]
+        ;;
+    *) exit 99 ;;
+esac
+"#;
+
     /// The upper-case variables a shell script reads with a default
     /// (`${NAME:-…}`), i.e. the environment it can be redirected by.
     fn defaulted_variables(script: &str) -> BTreeSet<&str> {
@@ -1211,12 +1304,29 @@ mod staged {
             }
         }
 
-        /// Runs `install.sh uninstall` down its host path (empty `DESTDIR`)
-        /// against the files [`Stage::run`]`("install")` staged: every
-        /// directory variable points into the stage and `PATH` is `bin`
-        /// alone (see [`HOST_UNINSTALL_TOOLS`]); the fake `systemctl` logs
-        /// to `log`.
-        fn run_host_uninstall(&self, bin: &Path, log: &Path, paths: &RenderPaths) -> TestResult {
+        /// Prepares the host branch with path variables redirected into the
+        /// stage and a `PATH` containing only supplied tools and stubs.
+        fn host_command(
+            &self,
+            action: &str,
+            bin: &Path,
+            log: &Path,
+            paths: &RenderPaths,
+        ) -> TestResult<Command> {
+            let script = fs::canonicalize(repo_root().join("harw-dod/scripts/install.sh"))
+                .map_err(ctx("resolve harw-dod/scripts/install.sh"))?;
+            let mut command = Command::new(find_tool("sh")?);
+            command.arg(script).arg(action);
+            self.redirect_install(command, bin, log, paths)
+        }
+
+        fn redirect_install(
+            &self,
+            mut command: Command,
+            bin: &Path,
+            log: &Path,
+            paths: &RenderPaths,
+        ) -> TestResult<Command> {
             // Every directory must lie inside the stage, or the host path
             // would remove files of the build host.
             if !self.destdir.is_absolute() || !bin.is_absolute() {
@@ -1247,14 +1357,10 @@ mod staged {
                     || stage_vars.iter().any(|(set, _)| *set == name);
                 if !redirected {
                     return Err(TestError::Unexpected(format!(
-                        "the host-path uninstall run does not redirect {name} into the stage"
+                        "the host-path installer run does not redirect {name} into the stage"
                     )));
                 }
             }
-            let script = fs::canonicalize(repo_root().join("harw-dod/scripts/install.sh"))
-                .map_err(ctx("resolve harw-dod/scripts/install.sh"))?;
-            let mut command = Command::new(find_tool("sh")?);
-            command.arg(script).arg("uninstall");
             for name in INSTALLER_ENV.iter().copied() {
                 command.env_remove(name);
             }
@@ -1262,7 +1368,12 @@ mod staged {
                 .env("PATH", bin)
                 .env("HARW_TEST_SYSTEMCTL_LOG", log)
                 .envs(stage_vars);
-            let output = command
+            Ok(command)
+        }
+
+        fn run_host_uninstall(&self, bin: &Path, log: &Path, paths: &RenderPaths) -> TestResult {
+            let output = self
+                .host_command("uninstall", bin, log, paths)?
                 .output()
                 .map_err(ctx("run harw-dod/scripts/install.sh uninstall"))?;
             if output.status.success() {
@@ -1450,6 +1561,150 @@ mod staged {
         assert_eq!(
             found.into_iter().collect::<Vec<&str>>(),
             ["A", "B_C", "D2", "I"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_review_d1_host_upgrade_stops_the_legacy_probe_before_replacing_it() -> TestResult {
+        let manifest = Manifest::load()?;
+        let paths = RenderPaths::default();
+        let stage = Stage::create(&manifest)?;
+        let bin = stage.root.join("host-bin");
+        let log = stage.root.join("systemctl.log");
+        let state = stage.root.join("probe-state");
+        fs::create_dir(&bin).map_err(ctx("create the fake host bin dir"))?;
+        for (name, text) in [
+            ("id", FAKE_ID),
+            ("systemctl", FAKE_UPGRADE_SYSTEMCTL),
+            ("systemd-sysusers", "#!/bin/sh\nexit 0\n"),
+            ("systemd-tmpfiles", "#!/bin/sh\nexit 0\n"),
+            ("chown", "#!/bin/sh\nexit 0\n"),
+        ] {
+            let path = bin.join(name);
+            fs::write(&path, text).map_err(ctx("write a fake host tool"))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .map_err(ctx("make a fake host tool executable"))?;
+        }
+        for tool in ["dirname", "grep", "install", "rm", "sed"] {
+            std::os::unix::fs::symlink(find_tool(tool)?, bin.join(tool))
+                .map_err(ctx("link a host tool into the fake bin dir"))?;
+        }
+
+        let run = |behavior: &str| -> TestResult<_> {
+            stage
+                .host_command("install", &bin, &log, &paths)?
+                .env("HARW_TEST_PROBE_STATE", &state)
+                .env("HARW_TEST_STOP_BEHAVIOR", behavior)
+                .output()
+                .map_err(ctx("run host-path installer with fakes"))
+        };
+        let unit = stage.path(&format!("{UNIT_DIR}/{FILESYSTEM_PROBE_UNIT}"));
+        fs::create_dir_all(stage.path(UNIT_DIR)).map_err(ctx("create legacy unit directory"))?;
+        fs::write(&unit, LEGACY_PROBE_UNIT).map_err(ctx("install legacy unit fixture"))?;
+        fs::write(&state, "active\n").map_err(ctx("set the legacy probe active"))?;
+
+        let make_root = stage.root.join("make-fixture");
+        let scripts = make_root.join("scripts");
+        fs::create_dir_all(&scripts).map_err(ctx("create staging fixture scripts"))?;
+        let makefile = read_repo_file("harw-dod/Makefile")?;
+        fs::write(
+            make_root.join("Makefile"),
+            format!("{makefile}\n\nbuild ensure-bpf-toolchain:\n\t@:\n"),
+        )
+        .map_err(ctx("write Makefile with stubbed build targets"))?;
+        for (name, script) in [
+            (
+                "install.sh",
+                "#!/bin/sh\nexec /bin/sh \"$HARW_TEST_INSTALLER\" \"$@\"\n",
+            ),
+            (
+                "service.sh",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HARW_TEST_SYSTEMCTL_LOG\"\nexit 99\n",
+            ),
+        ] {
+            let path = scripts.join(name);
+            fs::write(&path, script).map_err(ctx("write staging fixture script"))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .map_err(ctx("set staging fixture script permissions"))?;
+        }
+        let mut make = Command::new(find_tool("make")?);
+        make.current_dir(&make_root)
+            .arg("stage")
+            .env_remove("MAKEFLAGS")
+            .env_remove("MFLAGS")
+            .env_remove("MAKEFILES");
+        let staged = stage
+            .redirect_install(make, &bin, &log, &paths)?
+            .env("DESTDIR", stage.root.join("package-stage"))
+            .env(
+                "HARW_TEST_INSTALLER",
+                repo_root().join("harw-dod/scripts/install.sh"),
+            )
+            .env("HARW_TEST_PROBE_STATE", &state)
+            .env("HARW_TEST_STOP_BEHAVIOR", "fail")
+            .output()
+            .map_err(ctx("run make stage with fakes"))?;
+        assert!(
+            staged.status.success(),
+            "{}",
+            String::from_utf8_lossy(&staged.stderr)
+        );
+        assert!(
+            !log.exists(),
+            "DESTDIR must not contact the host service manager"
+        );
+
+        for behavior in ["fail", "stuck"] {
+            let failed = run(behavior)?;
+            assert!(
+                !failed.status.success(),
+                "{behavior} unexpectedly installed"
+            );
+            assert_eq!(
+                fs::read_to_string(&unit).map_err(ctx("read unit fixture"))?,
+                LEGACY_PROBE_UNIT
+            );
+        }
+
+        fs::write(&log, "").map_err(ctx("clear the systemctl log"))?;
+        let installed = run("stop")?;
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        let calls = fs::read_to_string(&log).map_err(ctx("read the systemctl log"))?;
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                "show --property=ActiveState --value harw-probe-fs.service",
+                "stop harw-probe-fs.service",
+                "show --property=ActiveState --value harw-probe-fs.service",
+                "daemon-reload",
+            ]
+        );
+        let replaced = fs::read_to_string(&unit).map_err(ctx("read the compatibility unit"))?;
+        assert_eq!(
+            parse_unit(&replaced).last_value("Unit", "ConditionPathExists"),
+            Some("!/")
+        );
+
+        fs::remove_file(unit).map_err(ctx("remove the unit for a fresh install"))?;
+        fs::write(&log, "").map_err(ctx("clear the systemctl log"))?;
+        let fresh = run("fail")?;
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        let calls = fs::read_to_string(&log).map_err(ctx("read the systemctl log"))?;
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                "show --property=ActiveState --value harw-probe-fs.service",
+                "daemon-reload",
+            ]
         );
         Ok(())
     }

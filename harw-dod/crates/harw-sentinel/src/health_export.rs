@@ -580,6 +580,15 @@ impl ListenerHistoryLine {
     }
 }
 
+/// Coverage of optional or independently managed observation sources.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Coverage {
+    pub filesystem: &'static str,
+    pub advisory_db: &'static str,
+    pub docker_cgroupfs: &'static str,
+    pub ipc_listener: &'static str,
+}
+
 /// The whole document.
 #[derive(Debug, Serialize)]
 struct HealthDocument<'a> {
@@ -594,6 +603,8 @@ struct HealthDocument<'a> {
     spool: Option<SpoolLine>,
     landlock: Option<LandlockLine>,
     listener_history: Option<ListenerHistoryLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<Coverage>,
 }
 
 /// Identity of the resolved DoD configuration, as reported in the document.
@@ -633,6 +644,8 @@ pub struct DocumentInputs<'a> {
     pub landlock: Option<LandlockReport>,
     /// The listener history (`listener_history`); `None` without one.
     pub listener_history: Option<ListenerHistoryHealth>,
+    /// Optional source coverage, independent of findings and sample counts.
+    pub coverage: Option<Coverage>,
     /// Reported as `written_at`.
     pub now: Timestamp,
 }
@@ -671,6 +684,7 @@ impl<'a> DocumentInputs<'a> {
             windows,
             landlock: None,
             listener_history: None,
+            coverage: None,
             now,
         }
     }
@@ -695,6 +709,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
         windows,
         landlock,
         listener_history,
+        coverage,
         now,
     } = *inputs;
     let sensors = snapshot
@@ -748,6 +763,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
         spool: spool.map(|spool| SpoolLine::of(spool, windows)),
         landlock: landlock.map(LandlockLine::of),
         listener_history: listener_history.map(ListenerHistoryLine::of),
+        coverage,
     };
     let mut encoded = serde_json::to_string_pretty(&document)?;
     encoded.push('\n');
@@ -944,6 +960,7 @@ pub struct HealthExporter {
     landlock: Option<LandlockReport>,
     /// The listener history as of the latest cycle (`listener_history`).
     listener_history: Option<ListenerHistoryHealth>,
+    coverage: Option<Coverage>,
     written: u64,
     failures: u64,
     /// Whether the previous write failed (rate-limits the warning).
@@ -962,6 +979,7 @@ impl HealthExporter {
             spool: None,
             landlock: None,
             listener_history: None,
+            coverage: None,
             written: 0,
             failures: 0,
             failing: false,
@@ -1002,6 +1020,11 @@ impl HealthExporter {
     ///   `"listener_history": null`.
     pub fn note_listener_history(&mut self, health: Option<ListenerHistoryHealth>) {
         self.listener_history = health;
+    }
+
+    /// Record the current coverage independently of the finding export.
+    pub fn note_coverage(&mut self, coverage: Coverage) {
+        self.coverage = Some(coverage);
     }
 
     /// Target path of the health document.
@@ -1074,6 +1097,7 @@ impl HealthExporter {
             spool: spool.as_ref(),
             landlock: self.landlock,
             listener_history: self.listener_history,
+            coverage: self.coverage,
             ..DocumentInputs::new(&self.identity, after, &self.tracker, &windows, now)
         })
         .map_err(io::Error::other)

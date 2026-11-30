@@ -62,11 +62,9 @@ A.may_depend_on = ["*"]
 # Lock-Datei). `Cargo.lock` kennt keine Plattform- oder Feature-Filter; die
 # Hülle ist also eine Überschätzung. Deshalb stehen hier die Crates, deren
 # Name auf `-sys` endet, die aber keinen C-Code bauen.
-# Grenze: Tabellen `[target.'cfg(..)'.…]` sieht die Hülle nicht. J-Crates,
-# die ihre plattformspezifischen Abhängigkeiten nur dort deklarieren
-# (z. B. harw-job-linux: rustix, landlock, …), prüft diese Regel damit
-# nicht wirksam (Grenze des Workspace-Graphen, siehe
-# xtask/src/gate_arch.rs).
+# TCB-Hüllen berücksichtigen zusätzlich aufgelöste Manifestkanten aus
+# `[target.'cfg(..)'.…]`. Die gewöhnliche J-Schichtprüfung folgt weiterhin
+# den normalen und Build-Kanten des Workspace-Graphen.
 [sys_crates]
 forbid_for_tcb = true
 
@@ -258,6 +256,9 @@ layer = "A"
 # Tor-Onion-Transport (eingebettetes arti =0.48.0 hinter den Features client/service): Onion-Service-Annahme für den Session-Listener (harw-cli) und Onion-Dialer für das Handy. Keine internen Kanten; arti erreicht nie ein TCB-Paket.
 [packages."harw-onion"]
 layer = "A"
+# Android VPN composes the application-layer Onion client.
+[packages."harw-vpn"]
+layer = "A"
 
 [packages."harw-security-hub"]
 layer = "A"
@@ -355,6 +356,9 @@ layer = "A"
 [packages."harw-channel"]
 layer = "A"
 [packages."harw-channel-telegram"]
+layer = "A"
+# Owner-controlled publishing and SQLite state for the Cloud Files application.
+[packages."harw-cloud-files"]
 layer = "A"
 [packages."harw-channel-telegram-transport"]
 layer = "A"

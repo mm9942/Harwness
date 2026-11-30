@@ -116,9 +116,24 @@ remove_legacy_files() {
 	done
 }
 
+stop_legacy_filesystem_probe() {
+	unit=harw-probe-fs.service
+	command -v systemctl >/dev/null 2>&1 || fail 'systemctl is required for host installation'
+	probe_state=$(systemctl show --property=ActiveState --value "$unit") ||
+		fail "could not determine whether $unit is inactive"
+	[ "$probe_state" != inactive ] || return 0
+	systemctl stop "$unit" || fail "could not stop $unit before replacement"
+	probe_state=$(systemctl show --property=ActiveState --value "$unit") ||
+		fail "could not confirm $unit stopped before replacement"
+	[ "$probe_state" = inactive ] || fail "$unit is still $probe_state after stop"
+}
+
 install_package() {
 	require_root_for_host_install
 	check_artifacts
+	if [ -z "$destdir" ]; then
+		stop_legacy_filesystem_probe
+	fi
 
 	# Create only package-owned directories.  The persistent config itself is
 	# deliberately not part of this list and is never overwritten.
@@ -161,7 +176,6 @@ install_package() {
 			chown root:harw-dod-config "$(root_path "$sysconfdir/config.toml")"
 		fi
 		systemd-tmpfiles --create "$(root_path "$tmpfilesdir/harw.conf")"
-		command -v systemctl >/dev/null 2>&1 || fail 'systemctl is required for host installation'
 		systemctl daemon-reload
 	fi
 
