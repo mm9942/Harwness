@@ -55,6 +55,8 @@ pub struct SnapshotRequest {
     pub include_verdicts: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<FeedRequest>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_inbox: bool,
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -101,6 +103,140 @@ impl SnapshotRequest {
         if self.feed.as_ref().and_then(|feed| feed.after.as_ref()).is_some_and(|cursor| !cursor.valid()) {
             return Err(crate::PortError::Protocol("invalid DoD feed cursor".into()));
         }
+        Ok(())
+    }
+}
+
+pub const MAX_QUESTIONS: usize = 64;
+pub const MAX_RECEIPTS: usize = 256;
+
+/// The occurrence fence belongs to one persistent dispatcher owner.
+/// It is not a Warden authorization or evidence supplied by a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionTicket {
+    pub owner_epoch: String,
+    pub finding_id: String,
+    pub record_digest: String,
+    pub revision: u64,
+}
+
+fn uuid_v4(s: &str) -> bool {
+    FeedCursor { instance: s.to_owned(), sequence: 1 }.valid()
+}
+
+fn digest_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+impl QuestionTicket {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        uuid_v4(&self.owner_epoch) && uuid_v4(&self.finding_id)
+            && digest_hex(&self.record_digest) && self.revision > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageAnswer {
+    AllowCurrent,
+    TreatAsLow,
+    TreatNormally,
+}
+
+/// Read-only projection of O9 questions, not a generic approval object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRow {
+    pub ticket: QuestionTicket,
+    pub severity: String,
+    pub sensor: String,
+    pub uid: Option<u32>,
+    pub cgroup_kid: Option<u64>,
+    pub asked_unix: i64,
+    pub expires_unix: i64,
+}
+
+/// Honest owner status: queued work is not a running model or a verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxPage {
+    pub owner_epoch: String,
+    pub source_current: bool,
+    pub coverage_gap: bool,
+    pub skipped_unattributed: u64,
+    pub queued: u32,
+    pub in_flight: u32,
+    pub pending_total: u32,
+    pub as_of_unix: i64,
+    pub questions: Vec<QuestionRow>,
+}
+
+impl InboxPage {
+    pub fn validate(&self) -> Result<(), crate::PortError> {
+        let invalid = || crate::PortError::Protocol("invalid DoD inbox".into());
+        if !uuid_v4(&self.owner_epoch) || self.questions.len() > MAX_QUESTIONS
+            || self.pending_total > 256 || self.pending_total < self.questions.len() as u32
+            || (!self.source_current && !self.questions.is_empty())
+        { return Err(invalid()); }
+        let mut revisions = std::collections::BTreeSet::new();
+        for row in &self.questions {
+            if !row.ticket.valid() || row.ticket.owner_epoch != self.owner_epoch
+                || !revisions.insert(row.ticket.revision)
+                || row.asked_unix > self.as_of_unix || row.expires_unix < self.as_of_unix
+                || !matches!(row.severity.as_str(), "info" | "low" | "medium" | "high" | "critical")
+                || row.sensor.is_empty() || row.sensor.len() > 64
+                || !row.sensor.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            { return Err(invalid()); }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerRequest {
+    pub request_id: String,
+    pub ticket: QuestionTicket,
+    pub answer: TriageAnswer,
+}
+
+impl AnswerRequest {
+    pub fn validate(&self) -> Result<(), crate::PortError> {
+        if !uuid_v4(&self.request_id) || !self.ticket.valid() {
+            return Err(crate::PortError::Protocol("invalid DoD answer".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerDisposition {
+    SkippedCurrentTriage,
+    TriageQueued,
+    TriageNotQueued,
+}
+
+/// A durable receipt for an operator's triage-routing answer only.
+/// It does not claim that a model ran or any defense was executed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerReceipt {
+    pub request: AnswerRequest,
+    pub accepted_unix: i64,
+    pub disposition: AnswerDisposition,
+}
+
+impl AnswerReceipt {
+    pub fn validate(&self) -> Result<(), crate::PortError> {
+        self.request.validate()?;
+        let valid = match self.request.answer {
+            TriageAnswer::AllowCurrent | TriageAnswer::TreatAsLow =>
+                self.disposition == AnswerDisposition::SkippedCurrentTriage,
+            TriageAnswer::TreatNormally =>
+                self.disposition != AnswerDisposition::SkippedCurrentTriage,
+        };
+        if !valid { return Err(crate::PortError::Protocol("invalid DoD answer receipt".into())); }
         Ok(())
     }
 }
@@ -182,6 +318,8 @@ pub struct Snapshot {
     pub feed_head: Option<FeedCursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<FeedPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<InboxPage>,
 }
 
 impl Snapshot {
@@ -233,6 +371,7 @@ impl Snapshot {
                 previous = row.sequence;
             }
         }
+        if let Some(inbox) = &self.inbox { inbox.validate()?; }
         let replay_rows = self.feed.as_ref().map_or(&[][..], |page| page.rows.as_slice());
         if self.feed_head.as_ref().is_some_and(|cursor| !cursor.valid())
             || ((self.feed_head.is_some() || self.feed.is_some())
@@ -275,7 +414,7 @@ mod tests {
             health_written_unix: None, health_stale: None, sensors: Vec::new(),
             probes: None, findings_state: ReadState::Missing,
             findings_complete: false, findings: Vec::new(), verdicts: None,
-            feed_head: None, feed: None,
+            feed_head: None, feed: None, inbox: None,
         }
     }
 
@@ -288,6 +427,22 @@ mod tests {
         snapshot.findings_complete = false;
         snapshot.health_stale = Some(false);
         assert!(snapshot.validate().is_err());
+    }
+
+    #[test]
+    fn answer_ticket_and_request_are_strict() {
+        let ticket = QuestionTicket {
+            owner_epoch: "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(),
+            finding_id: "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d".into(),
+            record_digest: "ab".repeat(32), revision: 1,
+        };
+        let request = AnswerRequest { request_id: ticket.finding_id.clone(), ticket, answer: TriageAnswer::TreatNormally };
+        assert!(request.validate().is_ok());
+        let mut changed = request.clone();
+        changed.ticket.revision = 0;
+        assert!(changed.validate().is_err());
+        let receipt = AnswerReceipt { request, accepted_unix: 1, disposition: AnswerDisposition::SkippedCurrentTriage };
+        assert!(receipt.validate().is_err());
     }
 
     #[test]

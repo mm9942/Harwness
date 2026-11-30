@@ -88,7 +88,7 @@ pub const MAX_SUMMARY_RULES: usize = 32;
 
 /// Highest export line schema version this reader knows.
 ///
-/// Versions `1..=3` are parsed with every check of this module; a higher
+/// Versions `1..=4` are parsed with every check of this module; a higher
 /// version is still accepted, but unknown enum values and unknown
 /// `evidence_card` keys are then ignored (see the module documentation).
 pub const EXPORT_SCHEMA_VERSION: u32 = 4;
@@ -1845,7 +1845,7 @@ mod tests {
     #[test]
     fn newer_writers_may_add_fields_and_enum_values() -> TestResult {
         let future = [
-            ("schema_version", json!(4)),
+            ("schema_version", json!(5)),
             ("kind", json!("verdict")),
             ("hardness", json!("sensed")),
             ("future_field", json!({"x": 1})),
@@ -1853,7 +1853,7 @@ mod tests {
         ]
         .into_iter()
         .fold(v3_value(), |value, (key, field)| with(value, key, field));
-        let line = parse_finding_line(&future.to_string()).ok_or("v4 line must parse")?;
+        let line = parse_finding_line(&future.to_string()).ok_or("v5 line must parse")?;
         assert_eq!(line.kind, None);
         assert_eq!(line.hardness, None);
         assert_eq!(line.evidence_card.and_then(|card| card.uid), Some(5));

@@ -20,6 +20,7 @@
 | M5 connected notifications | source committed; isolated JVM smoke 5/5 | foreground connection service polls bounded verified replay; generation-scoped private notifications, no durable phone cursor/FCM; Android integration pending |
 | M3 exact question contract | source patch + tests written | persisted dispatcher occurrence revision, digest-bound resolve, expiry, stale/reopened/duplicate answer tests; no remote authority |
 | M1 dispatch source attribution | source patch + tests written | v4 only when all triggers agree on sensor; explicit uid/loopback, v1-v3 still readable; no inferred attribution |
+| M3 inbox/answer DTOs | source patch + tests written | bounded explicit owner epoch, exact question ticket, typed answer and durable-receipt contract; no Warden authority |
 | M1 dispatcher owner/M3/M6–M8 | planned | atomic owner store and host lock, source adapter, actual inbox/answer route, FCM, multi-node, defense |
 | V1 | not run | CI, physical Android, VM acceptance |
 

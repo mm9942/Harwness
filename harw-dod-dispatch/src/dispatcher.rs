@@ -635,6 +635,9 @@ pub struct PendingQuestion {
     /// Inclusive deadline, as in the dispatcher's existing TTL rule.
     pub expires_at_unix: i64,
     pub severity: Severity,
+    pub sensor: String,
+    pub uid: Option<u32>,
+    pub cgroup_kid: Option<u64>,
 }
 
 /// A stale or expired answer never reaches the ordinary triage path.
@@ -1212,6 +1215,9 @@ impl Dispatcher {
                 asked_at_unix: ask.asked_at_unix,
                 expires_at_unix,
                 severity: ask.finding.effective_severity(),
+                sensor: ask.finding.sensor.clone(),
+                uid: ask.finding.uid,
+                cgroup_kid: ask.finding.cgroup_kid,
             })
         }).collect()
     }
