@@ -622,30 +622,43 @@ pub(crate) struct PendingAsk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AskTicket {
+    /// Original validated finding identifier.
     pub finding_id: String,
+    /// Digest of the retained record, not provided anew by the operator.
     pub record_digest: String,
+    /// Unique question occurrence within one dispatcher epoch.
     pub revision: u64,
 }
 
 /// Read-only projection of an open, versioned O9 question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingQuestion {
+    /// Exact occurrence and evidence fence.
     pub ticket: AskTicket,
+    /// Time the question was created.
     pub asked_at_unix: i64,
     /// Inclusive deadline, as in the dispatcher's existing TTL rule.
     pub expires_at_unix: i64,
+    /// Effective severity at dispatch time.
     pub severity: Severity,
+    /// Validated originating sensor identifier.
     pub sensor: String,
+    /// Attributed actor UID, when known.
     pub uid: Option<u32>,
+    /// Attributed kernel cgroup identifier, when known.
     pub cgroup_kid: Option<u64>,
 }
 
 /// A stale or expired answer never reaches the ordinary triage path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AskRefusal {
+    /// The question is no longer pending.
     Missing,
+    /// The occurrence revision or original record digest differs.
     Stale,
+    /// The question exceeded its inclusive deadline.
     Expired,
+    /// Current time precedes the question's creation time.
     ClockRegressed,
 }
 

@@ -169,11 +169,21 @@ impl Header {
         }
     }
 
-    fn recent_journal(&self) -> wire::DispatchJournalPage {
+    fn journal_page(&self, after: Option<&wire::DispatchJournalCursor>) -> wire::DispatchJournalPage {
+        let oldest = self.journal.first().map_or(0, |row| row.sequence.saturating_sub(1));
+        let continuous = after.filter(|cursor| cursor.owner_epoch == self.epoch
+            && cursor.sequence >= oldest && cursor.sequence <= self.journal_head);
+        let gap = after.is_some() && continuous.is_none();
+        let start = continuous.map_or_else(
+            || self.journal.len().saturating_sub(wire::MAX_RECENT_DISPATCH),
+            |cursor| self.journal.partition_point(|row| row.sequence <= cursor.sequence),
+        );
+        let rows: Vec<_> = self.journal.iter().skip(start).take(wire::MAX_RECENT_DISPATCH).cloned().collect();
+        let next_sequence = rows.last().map_or(self.journal_head, |row| row.sequence);
         wire::DispatchJournalPage {
             retained_total: self.journal.len() as u32,
             head_sequence: self.journal_head,
-            rows: self.journal.iter().skip(self.journal.len().saturating_sub(wire::MAX_RECENT_DISPATCH)).cloned().collect(),
+            next_sequence, gap, more: next_sequence < self.journal_head, rows,
         }
     }
 }
@@ -413,9 +423,24 @@ impl DodWatch {
         let result = (|| {
             let path = trusted_export(self.uid, self.home_uid)?;
             let now = OffsetDateTime::now_utc();
-            let tail = read_findings_tail(&path, MAX_TAIL_BYTES, now).map_err(|_| invalid())?;
-            trusted_export(self.uid, self.home_uid)?;
-            self.ingest(tail, now.unix_timestamp())
+            match read_findings_tail(&path, MAX_TAIL_BYTES, now) {
+                Ok(tail) => {
+                    trusted_export(self.uid, self.home_uid)?;
+                    self.ingest(tail, now.unix_timestamp())
+                }
+                Err(error) if error.is_not_found() => {
+                    // A first startup before any export exists must not
+                    // baseline away the first actual finding. Only two
+                    // verified absent files can establish this empty start.
+                    trusted_export(self.uid, self.home_uid)?;
+                    let rotated = path.with_file_name(format!("{FINDINGS_FILE}.1"));
+                    if [path.as_path(), rotated.as_path()].into_iter().any(|p|
+                        !fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+                    { return Err(invalid()); }
+                    self.ingest_with_source(FindingsTail { lines: Vec::new(), truncated: false }, now.unix_timestamp(), false)
+                }
+                Err(_) => Err(invalid()),
+            }
         })();
         if result.is_err() {
             if let Ok(mut live) = self.live.lock() {
@@ -427,9 +452,14 @@ impl DodWatch {
     }
 
     fn ingest(&self, tail: FindingsTail, now: i64) -> io::Result<()> {
+        self.ingest_with_source(tail, now, true)
+    }
+
+    fn ingest_with_source(&self, tail: FindingsTail, now: i64, readable: bool) -> io::Result<()> {
         let mut live = self.live.lock().map_err(|_| invalid())?;
         if live.poisoned { return Err(invalid()); }
         self.ns.confirm()?;
+        if !readable && live.header.initialized { live.last_poll = None; return Ok(()); }
         let head = tail.lines.iter().rev().find_map(FindingsCursor::of);
         let mut changed = false;
         if !live.header.initialized {
@@ -478,7 +508,7 @@ impl DodWatch {
                 return Err(error);
             }
         }
-        live.last_poll = Some(Instant::now());
+        live.last_poll = readable.then(Instant::now);
         Ok(())
     }
 
@@ -487,6 +517,11 @@ impl DodWatch {
     }
 
     pub fn inbox(&self, now: i64) -> Result<wire::InboxPage, PortError> {
+        self.inbox_after(now, None)
+    }
+
+    pub fn inbox_after(&self, now: i64, after: Option<&wire::DispatchJournalCursor>) -> Result<wire::InboxPage, PortError> {
+        if after.is_some_and(|cursor| !cursor.valid()) { return Err(denied()); }
         self.ns.confirm().map_err(|_| unavailable())?;
         let live = self.live.lock().map_err(|_| unavailable())?;
         if live.poisoned { return Err(unavailable()); }
@@ -511,7 +546,7 @@ impl DodWatch {
             pending_total, as_of_unix: now, questions,
             recent_answers: live.header.receipts.iter().rev().take(wire::MAX_RECENT_ANSWERS)
                 .map(|row| row.result.clone()).collect(),
-            journal: Some(live.header.recent_journal()),
+            journal: Some(live.header.journal_page(after)),
         };
         page.validate()?;
         Ok(page)
@@ -642,7 +677,7 @@ mod tests {
         let live = restored.live.lock().map_err(|_| invalid())?;
         assert_eq!(live.dispatcher.pending_questions(103).len(), 0);
         assert_eq!(live.dispatcher.queue_len(), 1);
-        let journal = live.header.recent_journal();
+        let journal = live.header.journal_page(None);
         assert!(journal.valid());
         assert!(journal.rows.iter().any(|row| row.kind == wire::DispatchEventKind::QuestionOpened));
         assert!(journal.rows.iter().any(|row| row.kind == wire::DispatchEventKind::Queued));
@@ -665,16 +700,43 @@ mod tests {
     }
 
     #[test]
+    fn missing_initial_export_does_not_skip_first_new_finding() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let owner = fixture(temp.path())?;
+        owner.ingest_with_source(tail(Vec::new()), 100, false)?;
+        assert!(!owner.inbox(100)?.source_current);
+        owner.ingest(tail(vec![line(1, 4)?]), 101)?;
+        let inbox = owner.inbox(101)?;
+        assert!(inbox.source_current && !inbox.coverage_gap);
+        assert_eq!(inbox.questions.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn journal_retains_bounded_suffix_and_monotonic_head() {
         let mut header = Header::fresh(12345);
         for n in 0..(wire::MAX_DISPATCH_HISTORY + 10) {
             header.record(n as i64, wire::DispatchEventKind::SourceGap, None, None, None, None, None, None);
         }
         assert_eq!(header.journal.len(), wire::MAX_DISPATCH_HISTORY);
-        let page = header.recent_journal();
+        let page = header.journal_page(None);
         assert!(page.valid());
         assert_eq!(page.head_sequence, (wire::MAX_DISPATCH_HISTORY + 10) as u64);
         assert_eq!(page.rows.len(), wire::MAX_RECENT_DISPATCH);
+        let reset = header.journal_page(Some(&wire::DispatchJournalCursor { owner_epoch: header.epoch.clone(), sequence: 0 }));
+        assert!(reset.valid() && reset.gap && !reset.more);
+        let mut cursor = wire::DispatchJournalCursor { owner_epoch: header.epoch.clone(), sequence: 10 };
+        let mut received = 0;
+        loop {
+            let next = header.journal_page(Some(&cursor));
+            assert!(next.valid() && !next.gap);
+            received += next.rows.len();
+            cursor.sequence = next.next_sequence;
+            if !next.more { break; }
+        }
+        assert_eq!(received, wire::MAX_DISPATCH_HISTORY);
+        let caught_up = header.journal_page(Some(&cursor));
+        assert!(caught_up.valid() && caught_up.rows.is_empty() && !caught_up.more);
     }
 
     #[test]

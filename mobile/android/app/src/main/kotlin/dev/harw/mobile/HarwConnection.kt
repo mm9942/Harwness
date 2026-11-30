@@ -1275,7 +1275,8 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     /** Read only from this exact enrolled Cloud connection. No shared command cache. */
     suspend fun readDod(expectedGeneration: Long, includeVerdicts: Boolean = false,
-        feed: uniffi.harw_mobile_ffi.MobileDodFeedRequest? = null, includeInbox: Boolean = false): DodReadResult {
+        feed: uniffi.harw_mobile_ffi.MobileDodFeedRequest? = null, includeInbox: Boolean = false,
+        journalAfter: uniffi.harw_mobile_ffi.MobileDodJournalCursor? = null): DodReadResult {
         val native = core ?: return DodReadResult.Unavailable
         fun current() = !localBackend && gate.generation == expectedGeneration && core === native &&
             state.value.online && state.value.generation == expectedGeneration
@@ -1283,7 +1284,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val result = try {
             withContext(Dispatchers.IO) {
                 if (!native.dodReadSupported()) DodReadResult.Unsupported
-                else DodReadResult.Ready(native.dodSnapshot(includeVerdicts, feed, includeInbox), native.dodFeedSupported(), native.dodAnswerSupported())
+                else DodReadResult.Ready(native.dodSnapshot(includeVerdicts, feed, includeInbox, journalAfter), native.dodFeedSupported(), native.dodAnswerSupported())
             }
         } catch (error: Exception) {
             if (error is CancellationException) throw error

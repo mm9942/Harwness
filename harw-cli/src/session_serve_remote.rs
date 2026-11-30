@@ -2798,7 +2798,7 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
         feed,
         inbox: if request.include_inbox {
             Some(owner.ok_or_else(|| harw_protocol::PortError::Denied("DoD inbox unavailable".into()))?
-                .inbox(time::OffsetDateTime::now_utc().unix_timestamp())?)
+                .inbox_after(time::OffsetDateTime::now_utc().unix_timestamp(), request.journal_after.as_ref())?)
         } else { None },
     };
     result.validate()?;

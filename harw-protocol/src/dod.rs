@@ -57,6 +57,9 @@ pub struct SnapshotRequest {
     pub feed: Option<FeedRequest>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_inbox: bool,
+    /// Owner-journal replay, not a Sentinel cursor. Zero means before the first event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_after: Option<DispatchJournalCursor>,
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -102,6 +105,9 @@ impl SnapshotRequest {
     pub fn validate(&self) -> Result<(), crate::PortError> {
         if self.feed.as_ref().and_then(|feed| feed.after.as_ref()).is_some_and(|cursor| !cursor.valid()) {
             return Err(crate::PortError::Protocol("invalid DoD feed cursor".into()));
+        }
+        if self.journal_after.as_ref().is_some_and(|cursor| !self.include_inbox || !cursor.valid()) {
+            return Err(crate::PortError::Protocol("invalid DoD journal cursor".into()));
         }
         Ok(())
     }
@@ -205,20 +211,42 @@ impl DispatchEventRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchJournalCursor {
+    pub owner_epoch: String,
+    pub sequence: u64,
+}
+impl DispatchJournalCursor {
+    pub fn valid(&self) -> bool { uuid_v4(&self.owner_epoch) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchJournalPage {
     /// Retained window only, not a complete audit trail.
     pub retained_total: u32,
     pub head_sequence: u64,
+    pub next_sequence: u64,
+    /// Cursor did not belong to the retained history; returned a recent reset page.
+    pub gap: bool,
+    pub more: bool,
     pub rows: Vec<DispatchEventRow>,
 }
 
 impl DispatchJournalPage {
     pub fn valid(&self) -> bool {
+        let retained = u64::from(self.retained_total);
+        let oldest = self.head_sequence.saturating_sub(retained).saturating_add(1);
         self.retained_total as usize <= MAX_DISPATCH_HISTORY
             && self.rows.len() <= MAX_RECENT_DISPATCH
-            && self.rows.len() == (self.retained_total as usize).min(MAX_RECENT_DISPATCH)
-            && self.head_sequence >= u64::from(self.retained_total)
-            && self.rows.last().map_or(self.head_sequence == 0, |row| row.sequence == self.head_sequence)
+            && self.rows.len() <= self.retained_total as usize
+            && self.head_sequence >= retained
+            && (retained != 0 || self.head_sequence == 0)
+            && self.next_sequence <= self.head_sequence
+            && self.more == (self.next_sequence < self.head_sequence)
+            && (!self.more || !self.rows.is_empty())
+            && (!self.gap || !self.more)
+            && self.rows.first().is_none_or(|row| row.sequence >= oldest)
+            && self.rows.last().map_or(self.next_sequence == self.head_sequence, |row| row.sequence == self.next_sequence)
             && self.rows.iter().all(DispatchEventRow::valid)
             && self.rows.windows(2).all(|pair| pair[0].sequence.checked_add(1) == Some(pair[1].sequence))
     }

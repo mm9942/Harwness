@@ -126,10 +126,19 @@ pub struct MobileDodDispatchEvent {
     pub severity: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodJournalCursor {
+    pub owner_epoch: String,
+    pub sequence: u64,
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodJournal {
     pub retained_total: u32,
     pub head_sequence: u64,
+    pub next_sequence: u64,
+    pub gap: bool,
+    pub more: bool,
     pub rows: Vec<MobileDodDispatchEvent>,
 }
 
@@ -137,6 +146,7 @@ impl From<dod::DispatchJournalPage> for MobileDodJournal {
     fn from(v: dod::DispatchJournalPage) -> Self {
         Self {
             retained_total: v.retained_total, head_sequence: v.head_sequence,
+            next_sequence: v.next_sequence, gap: v.gap, more: v.more,
             rows: v.rows.into_iter().map(|row| MobileDodDispatchEvent {
                 sequence: row.sequence, at_unix: row.at_unix,
                 kind: match row.kind {
@@ -344,10 +354,13 @@ impl MobileCore {
     }
 
     /// Fixed read request, no client-provided path, identity or command.
-    pub fn dod_snapshot(&self, include_verdicts: bool, feed: Option<MobileDodFeedRequest>, include_inbox: bool) -> Result<MobileDodSnapshot, MobileError> {
+    pub fn dod_snapshot(&self, include_verdicts: bool, feed: Option<MobileDodFeedRequest>, include_inbox: bool, journal_after: Option<MobileDodJournalCursor>) -> Result<MobileDodSnapshot, MobileError> {
         let request = dod::SnapshotRequest {
             include_verdicts: include_verdicts && self.feature_granted(features::DOD_VERDICTS_V1),
             include_inbox: include_inbox && self.feature_granted(features::DOD_INBOX_V1),
+            journal_after: if include_inbox && self.feature_granted(features::DOD_INBOX_V1) {
+                journal_after.map(|cursor| dod::DispatchJournalCursor { owner_epoch: cursor.owner_epoch, sequence: cursor.sequence })
+            } else { None },
             feed: if self.feature_granted(features::DOD_FEED_V1) {
                 feed.map(|request| dod::FeedRequest { after: request.after.map(|cursor| dod::FeedCursor { instance: cursor.instance, sequence: cursor.sequence }) })
             } else { None },
