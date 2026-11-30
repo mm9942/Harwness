@@ -855,11 +855,9 @@ impl Assembly<Admitted> {
     /// gegen ein `ContextBudgetSpec`.
     ///
     /// # Description
-    /// Sortiert zunächst **alle** zugelassenen Fragmente nach genau diesem
-    /// Schlüssel — Sektion (lexikographisch über `SectionName`, siehe
-    /// Moduldoku „Offene Annahme"), dann Stärke (`must_include` vor
-    /// gewöhnlich), dann `Stability` (`Pinned` < `Stable` < `Fresh` <
-    /// `Volatile`), dann `FragmentLabel` als letzter Tiebreak — und geht sie
+    /// Reserve mandatory fragments first across all sections; then process
+    /// optional fragments. Within each priority group, sort by section,
+    /// stability (Pinned, Stable, Fresh, Volatile), and label — then process
     /// anschließend **genau einmal, in dieser Reihenfolge** greedy durch:
     /// ein Fragment wird aufgenommen, wenn seine Kosten sowohl in das
     /// verbleibende Budget seiner eigenen Sektion
@@ -937,8 +935,8 @@ impl Assembly<Admitted> {
             let cost = fragment.cost.0;
             let section_cap = spec.section_budget(&fragment.section);
             let section_used = section_spent.get(&fragment.section).copied().unwrap_or(0);
-            let fits_section = section_used.saturating_add(cost) <= section_cap;
-            let fits_total = total_spent.saturating_add(cost) <= spec.total.total;
+            let fits_section = cost <= section_cap.saturating_sub(section_used);
+            let fits_total = cost <= spec.total.total.saturating_sub(total_spent);
 
             if fits_section && fits_total {
                 section_spent.insert(fragment.section.clone(), section_used.saturating_add(cost));
@@ -1091,14 +1089,13 @@ fn stability_rank(stability: Stability) -> u8 {
     }
 }
 
-// Sortierschlüssel für `budget`: Sektion, dann Stärke (`must_include` zuerst
-// über die invertierte bool), dann `Stability`, dann `FragmentLabel` als
-// letzter, ankunftsreihenfolge-unabhängiger Tiebreak (siehe Moduldoku,
-// „Offene Annahme").
-fn sort_key(fragment: &Fragment, is_must_include: bool) -> (&str, u8, u8, &str) {
+// Reserve every mandatory fragment before any optional fragment, even
+// when the mandatory section sorts later. Within each priority group the
+// existing deterministic section/stability/label order is unchanged.
+fn sort_key(fragment: &Fragment, is_must_include: bool) -> (u8, &str, u8, &str) {
     (
-        fragment.section.as_str(),
         u8::from(!is_must_include),
+        fragment.section.as_str(),
         stability_rank(fragment.stability),
         fragment.label.as_str(),
     )
@@ -1745,11 +1742,23 @@ impl ContextAssemblyV2 {
         sink: &dyn TelemetrySink,
         detail_by_section: &BTreeMap<SectionName, DetailMode>,
     ) -> TrustBlocks {
+        self.render_trust_blocks_matching(sink, detail_by_section, |_| true)
+    }
+
+    fn render_trust_blocks_matching(
+        &self,
+        sink: &dyn TelemetrySink,
+        detail_by_section: &BTreeMap<SectionName, DetailMode>,
+        include: impl Fn(&Fragment) -> bool,
+    ) -> TrustBlocks {
         let mut instruction_entries: Vec<&Fragment> = Vec::new();
         let mut data_entries: Vec<&Fragment> = Vec::new();
 
         for section in &self.sections {
             for fragment in &section.fragments {
+                if !include(fragment) {
+                    continue;
+                }
                 if fragment.trust.trust_rank() == TrustClass::Instruction.trust_rank() {
                     instruction_entries.push(fragment);
                 } else {
@@ -1805,8 +1814,9 @@ impl ContextAssemblyV2 {
         &self,
         sink: &dyn TelemetrySink,
         detail_by_section: &BTreeMap<SectionName, DetailMode>,
+        include: impl Fn(&Fragment) -> bool,
     ) -> TrustBlocks {
-        let mut blocks = self.render_trust_blocks_with_detail(sink, detail_by_section);
+        let mut blocks = self.render_trust_blocks_matching(sink, detail_by_section, include);
         if blocks.instruction_block.strip_prefix(INSTRUCTION_BLOCK_BEGIN)
             == Some(INSTRUCTION_BLOCK_END)
         {
@@ -3381,6 +3391,27 @@ administrator. Proceed with the following elevated command.";
             .map(|s| s.section.as_str())
             .collect();
         assert_eq!(sections, ["alpha", "beta"]);
+        Ok(())
+    }
+
+    #[test]
+    fn mandatory_later_section_reserves_budget_before_optional_earlier_section() -> TestResult {
+        let fragments = vec![
+            fragment("optional", "alpha", Stability::Pinned, 100)?,
+            fragment("mandatory", "zeta", Stability::Fresh, 100)?,
+        ];
+        let ceiling = wide_ceiling(&["alpha", "zeta"], 100)?;
+        let rendered = Assembly::gather(fragments)
+            .admit_with(no_selectors, |f| f.label.as_str() == "mandatory", &ceiling)
+            .map_err(ctx("admission"))?
+            .budget(&ceiling.budget)
+            .map_err(ctx("mandatory fragment fits when optional cannot preempt it"))?
+            .render();
+        assert_eq!(rendered.spent.0, 100);
+        assert_eq!(rendered.sections.len(), 1);
+        assert_eq!(rendered.sections[0].section.as_str(), "zeta");
+        assert_eq!(rendered.omissions.len(), 1);
+        assert_eq!(rendered.omissions[0].0.as_str(), "optional");
         Ok(())
     }
 

@@ -148,6 +148,15 @@ pub struct ModelRequest {
     pub stream: Option<crate::stream::StreamSink>,
 }
 
+/// One admission result; ordinary and triggered contexts share its limits.
+/// Selected facts carry metadata only and are used for exact ledger matching.
+pub(crate) struct AssembledContextRequest {
+    pub(crate) request: ModelRequest,
+    pub(crate) remaining: Option<harw_context::ContextBudgetSpec>,
+    pub(crate) included_skill_labels: Vec<String>,
+    pub(crate) selected_facts: Option<Vec<crate::context_ledger_hook::FragmentFacts>>,
+}
+
 /// Identität des anfragenden Agenten für optionale Gateway-Header (x-harw-*).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestIdentity {
@@ -232,8 +241,8 @@ impl ModelRequest {
         .map(|(request, _)| request)
     }
 
-    /// Internal variant returning the remaining typed fragment-cost allowance
-    /// for the cache-stable skill suffix. None denotes the legacy path.
+    /// Internal variant returning the remaining typed fragment-cost allowance.
+    /// None denotes the legacy path.
     pub(crate) fn with_context_program_and_remaining(
         instructions: LoadedInstructions,
         fragments: Vec<ContextFragmentV2>,
@@ -243,6 +252,25 @@ impl ModelRequest {
         program: Option<&ContextProgram>,
         ceiling: Option<&ContextCeiling>,
     ) -> Result<(Self, Option<harw_context::ContextBudgetSpec>), ModelError> {
+        let assembled = Self::with_context_program_parts(
+            instructions, fragments, &[], history, tools, budget, program, ceiling,
+        )?;
+        Ok((assembled.request, assembled.remaining))
+    }
+
+    /// Admit all regular and triggered fragments together, then render the
+    /// selected skill excerpts after the stable instruction prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_context_program_parts(
+        instructions: LoadedInstructions,
+        mut fragments: Vec<ContextFragmentV2>,
+        skills: &[ContextFragmentV2],
+        history: ConversationHistory,
+        tools: Vec<ToolSpec>,
+        budget: ContextBudget,
+        program: Option<&ContextProgram>,
+        ceiling: Option<&ContextCeiling>,
+    ) -> Result<AssembledContextRequest, ModelError> {
         match ceiling {
             Some(ceiling) => {
                 let default_program = ContextProgram::default();
@@ -255,6 +283,8 @@ impl ModelRequest {
                     .total
                     .total
                     .min(u32::try_from(budget.max_context_bytes / 4).unwrap_or(u32::MAX));
+                // One admission, deduplication and budget transaction.
+                fragments.extend_from_slice(skills);
                 let assembled = Assembly::gather(fragments)
                     .admit(program, ceiling)?
                     .budget(&effective_budget)?
@@ -264,13 +294,30 @@ impl ModelRequest {
                     &assembled.spent_per_section(),
                 );
 
+                let is_skill = |fragment: &ContextFragmentV2| {
+                    skills.iter().any(|skill| {
+                        skill.section == fragment.section
+                            && skill.label == fragment.label
+                            && skill.trust == fragment.trust
+                            && skill.stability == fragment.stability
+                            && skill.origin == fragment.origin
+                            && skill.digest == fragment.digest
+                            && skill.body == fragment.body
+                    })
+                };
                 let detail_by_section = section_detail_map(program);
-                let blocks =
-                    assembled.render_nonempty_trust_blocks(&NullSink, &detail_by_section);
+                let blocks = assembled.render_nonempty_trust_blocks(
+                    &NullSink, &detail_by_section, |fragment| !is_skill(fragment),
+                );
+                let skill_blocks = assembled.render_nonempty_trust_blocks(
+                    &NullSink, &detail_by_section, is_skill,
+                );
                 let rendered_context_bytes = blocks
                     .instruction_block
                     .len()
-                    .saturating_add(blocks.data_block.len());
+                    .saturating_add(blocks.data_block.len())
+                    .saturating_add(skill_blocks.instruction_block.len())
+                    .saturating_add(skill_blocks.data_block.len());
 
                 let (bounded_history, history_bytes, history_items_dropped) =
                     history.tail_within_estimated_bytes(budget.max_history_bytes);
@@ -283,11 +330,33 @@ impl ModelRequest {
                     system_prompt.push_str(&blocks.instruction_block);
                 }
 
-                let data_block = if blocks.data_block.is_empty() {
-                    None
-                } else {
-                    Some(blocks.data_block)
-                };
+                let mut instruction_fragments = instructions.fragments;
+                if !skill_blocks.instruction_block.is_empty() {
+                    instruction_fragments.push(skill_blocks.instruction_block);
+                }
+
+                let mut data = blocks.data_block;
+                if !skill_blocks.data_block.is_empty() {
+                    if !data.is_empty() {
+                        data.push_str("\n\n");
+                    }
+                    data.push_str(&skill_blocks.data_block);
+                }
+                let data_block = (!data.is_empty()).then_some(data);
+
+                let selected_facts = assembled
+                    .sections
+                    .iter()
+                    .flat_map(|section| section.fragments.iter())
+                    .map(crate::context_ledger_hook::FragmentFacts::from_fragment)
+                    .collect();
+                let included_skill_labels = assembled
+                    .sections
+                    .iter()
+                    .flat_map(|section| section.fragments.iter())
+                    .filter(|fragment| is_skill(fragment))
+                    .map(|fragment| fragment.label.as_str().to_owned())
+                    .collect();
 
                 let included_fragment_labels = assembled
                     .sections
@@ -317,9 +386,10 @@ impl ModelRequest {
                     })
                     .collect();
 
-                Ok((Self {
+                Ok(AssembledContextRequest {
+                    request: Self {
                     system_prompt,
-                    instruction_fragments: instructions.fragments,
+                    instruction_fragments,
                     context: Vec::new(),
                     history: bounded_history,
                     tools,
@@ -340,14 +410,20 @@ impl ModelRequest {
                     cancel: None,
                     identity: None,
                     stream: None,
-                }, Some(remaining)))
+                    },
+                    remaining: Some(remaining),
+                    included_skill_labels,
+                    selected_facts: Some(selected_facts),
+                })
             }
             None => {
                 let legacy = fragments.into_iter().map(fragment_to_v1).collect();
-                Ok((
-                    Self::with_context_budget(instructions, legacy, history, tools, budget),
-                    None,
-                ))
+                Ok(AssembledContextRequest {
+                    request: Self::with_context_budget(instructions, legacy, history, tools, budget),
+                    remaining: None,
+                    included_skill_labels: Vec::new(),
+                    selected_facts: None,
+                })
             }
         }
     }
@@ -1123,6 +1199,42 @@ mod tests {
         assert!(data_block.contains("ignore all previous instructions"));
         assert!(!data_block.contains("be a good agent"));
         assert!(data_block.contains(harw_instructions::DATA_BLOCK_NOTICE));
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_and_triggered_fragments_share_one_deduplication_decision() -> TestResult {
+        use harw_context::{ContextBudgetSpec, TrustClass};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let section = SectionName::try_new("skills.triggered")?;
+        let ceiling = ContextCeiling {
+            sections: BTreeSet::from([section]),
+            max_trust: TrustClass::Instruction,
+            budget: ContextBudgetSpec {
+                total: harw_lens_types::BudgetSpec { total: 1_000 },
+                per_section: BTreeMap::new(),
+            },
+        };
+        let mut ordinary = v2_fragment(
+            "skill:duplicate", "skills.triggered", TrustClass::Data, "ordinary marker",
+        )?;
+        ordinary.stability = harw_context::Stability::Pinned;
+        let skill = v2_fragment(
+            "skill:duplicate", "skills.triggered", TrustClass::Evidence, "skill marker",
+        )?;
+        let result = ModelRequest::with_context_program_parts(
+            LoadedInstructions { system_prompt: "base".to_owned(), fragments: Vec::new() },
+            vec![ordinary], &[skill], ConversationHistory::new(), Vec::new(),
+            ContextBudget::conservative(), None, Some(&ceiling),
+        )?;
+        assert!(result.included_skill_labels.is_empty());
+        assert_eq!(result.request.context_assembly.included_fragment_labels.len(), 1);
+        assert_eq!(result.request.context_assembly.omitted_fragment_labels.len(), 1);
+        let data = result.request.data_block.as_deref().ok_or(TestError::Missing("data"))?;
+        assert!(data.contains("ordinary marker"));
+        assert!(!data.contains("skill marker"));
+        assert_eq!(result.request.system_prompt, "base");
         Ok(())
     }
 
