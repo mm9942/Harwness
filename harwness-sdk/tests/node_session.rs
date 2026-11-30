@@ -357,6 +357,84 @@ async fn acknowledged_create_retains_its_reference_when_attach_fails() -> TestRe
     Ok(())
 }
 
+#[tokio::test]
+async fn authenticated_terminal_frames_stop_buffered_submits() -> TestResult {
+    use RemoteCallErrorKind::{AuthorityRevoked, Transport};
+    use fixture::{Fixture, TurnFault};
+
+    for (fault, expected) in [
+        (TurnFault::BufferedRevocation, AuthorityRevoked),
+        (TurnFault::BufferedDraining, Transport),
+    ] {
+        let fixture = Fixture::start_for_turn(fault).await?;
+        let profile = fixture.direct_profile(None)?;
+        let context = fixture::context(1, 1, std::slice::from_ref(&profile))?;
+        let client = consumer::direct(&context, &profile).await?;
+        let listed = client.sessions().await?[0].session_ref();
+        let mut session = client.attach_ref(&listed).await?;
+
+        // This response arrives after the marker on the same connection. The
+        // fixture keeps the WebSocket open while the consumer calls send.
+        assert_eq!(client.sessions().await?.len(), 1);
+        let first = session.send("first prompt").await.unwrap_err();
+        assert_eq!(
+            fixture.submits(),
+            0,
+            "a buffered terminal marker must stop submit"
+        );
+        assert_eq!(first, SdkError::RemoteCall(expected));
+
+        assert_eq!(
+            session.send("second prompt").await.unwrap_err(),
+            SdkError::RemoteCall(expected),
+        );
+        assert_eq!(fixture.submits(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_draining_after_submit_keeps_typed_transport_error() -> TestResult {
+    use fixture::{Fixture, TurnFault};
+
+    let fixture = Fixture::start_for_turn(TurnFault::DrainingAfterSubmit).await?;
+    let profile = fixture.direct_profile(None)?;
+    let context = fixture::context(1, 1, std::slice::from_ref(&profile))?;
+    let client = consumer::direct(&context, &profile).await?;
+    let listed = client.sessions().await?[0].session_ref();
+    let mut session = client.attach_ref(&listed).await?;
+
+    assert_eq!(
+        session.send("acknowledged prompt").await.unwrap_err(),
+        SdkError::RemoteCall(RemoteCallErrorKind::Transport),
+    );
+    assert_eq!(fixture.submits(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_clean_stream_end_stops_submit_with_typed_transport_error() -> TestResult {
+    use fixture::{CreateFault, Fixture};
+
+    let fixture = Fixture::start("turn-host", 7, CreateFault::Refused).await?;
+    let profile = fixture.direct_profile(None)?;
+    let context = fixture::context(1, 1, std::slice::from_ref(&profile))?;
+    let client = consumer::direct(&context, &profile).await?;
+    let listed = client.sessions().await?[0].session_ref();
+    let mut displaced = client.attach_ref(&listed).await?;
+    let _replacement = client.attach_ref(&listed).await?;
+
+    assert_eq!(
+        displaced
+            .send("prompt for a closed attachment")
+            .await
+            .unwrap_err(),
+        SdkError::RemoteCall(RemoteCallErrorKind::Transport),
+    );
+    assert_eq!(fixture.submits(), 0);
+    Ok(())
+}
+
 #[cfg(feature = "onion")]
 #[path = "node_session/live_onion.rs"]
 mod live_onion;

@@ -379,6 +379,7 @@ impl RemoteHarwness {
             compact: self.compact,
             turn_timeout: self.turn_timeout,
             source: Some(source),
+            stream_end: None,
             tracker: StreamTracker::new(ack.head),
             resume: None,
             may_approve: ack.granted.approve,
@@ -407,6 +408,8 @@ pub struct RemoteSession {
     compact: bool,
     turn_timeout: Option<Duration>,
     source: Option<Box<dyn FrameSource>>,
+    // The terminal reason of this authenticated attachment survives stream exhaustion.
+    stream_end: Option<RemoteCallErrorKind>,
     /// Welche Ereignisse neu sind und welche Wiedergabe (siehe
     /// [`StreamTracker`]: ein Ereignis **auf** dem Stand des Anhängens ist neu,
     /// Wiedergabe liegt davor).
@@ -457,7 +460,9 @@ impl RemoteSession {
     /// [`SdkError::Turn`], wenn der Host ablehnt, die Warteschlange voll ist
     /// oder die Zeitgrenze überschritten wird; [`SdkError::Session`] bei
     /// einem Verbindungsfehler; [`SdkError::Approval`], wenn eine
-    /// Entscheidung nicht zugestellt werden kann.
+    /// Entscheidung nicht zugestellt werden kann. Fehler von Aufrufen oder
+    /// Ereignisströmen authentifizierter Knotenverbindungen werden als
+    /// [`SdkError::RemoteCall`] gemeldet.
     pub async fn send(&mut self, text: impl Into<String>) -> Result<TurnReport> {
         self.send_with(text, |_| {}).await
     }
@@ -494,7 +499,8 @@ impl RemoteSession {
     /// der Host merkt es erst, wenn der Strom bricht.
     ///
     /// # Fehler
-    /// [`SdkError::Session`], wenn der Host das Abhängen nicht bestätigt.
+    /// [`SdkError::Session`] oder [`SdkError::RemoteCall`], wenn der Host
+    /// das Abhängen nicht bestätigt.
     pub async fn detach(mut self) -> Result<()> {
         self.source = None;
         self.port
@@ -506,7 +512,8 @@ impl RemoteSession {
     /// Bricht den laufenden Turn ab.
     ///
     /// # Fehler
-    /// [`SdkError::Turn`], wenn der Host ablehnt (etwa mangels Recht).
+    /// [`SdkError::Turn`] oder [`SdkError::RemoteCall`], wenn der Host
+    /// ablehnt oder die Verbindung fehlschlägt.
     pub async fn cancel(&self) -> Result<()> {
         self.port
             .interrupt(InterruptParams {
@@ -526,7 +533,7 @@ impl RemoteSession {
         text: String,
         on_event: &mut dyn FnMut(&SdkEvent),
     ) -> Result<TurnReport> {
-        self.drain().await;
+        self.drain().await?;
         let ahead = self.submit(text).await?;
         // Die Ereignisse der Turns davor gehören nicht zu diesem Turn.
         let mut run = Run {
@@ -555,12 +562,31 @@ impl RemoteSession {
 
     /// Verbraucht bereits wartende Frames (Wiedergabe beim Anhängen, Ereignisse
     /// anderer Clients) und merkt sich ihre Position.
-    async fn drain(&mut self) {
-        let Some(source) = self.source.as_mut() else {
-            return;
-        };
-        while let Ok(Ok(Some(envelope))) = tokio::time::timeout(Duration::ZERO, source.next()).await
-        {
+    async fn drain(&mut self) -> Result<()> {
+        if let Some(kind) = self.stream_end {
+            return Err(SdkError::RemoteCall(kind));
+        }
+        let authenticated = !self.origin.is_local();
+        while let Some(source) = self.source.as_mut() {
+            let envelope = match tokio::time::timeout(Duration::ZERO, source.next()).await {
+                Ok(Ok(Some(envelope))) => envelope,
+                Ok(Err(error)) if authenticated => {
+                    return Err(self.end_stream(RemoteCallErrorKind::from_port(error)));
+                }
+                Ok(Ok(None)) if authenticated => {
+                    // A queued Lagged marker will reattach this subscription.
+                    if self
+                        .stash
+                        .back()
+                        .is_some_and(|frame| matches!(frame.frame, SessionFrame::Lagged { .. }))
+                    {
+                        break;
+                    }
+                    return Err(self.end_stream(RemoteCallErrorKind::Transport));
+                }
+                _ => break,
+            };
+            self.check_terminal_frame(&envelope.frame)?;
             match envelope.frame {
                 SessionFrame::Turn(_) | SessionFrame::Child { .. } => {
                     self.tracker
@@ -574,6 +600,25 @@ impl RemoteSession {
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    fn check_terminal_frame(&mut self, frame: &SessionFrame) -> Result<()> {
+        if self.origin.is_local() {
+            return Ok(());
+        }
+        let kind = match frame {
+            SessionFrame::Revoked => RemoteCallErrorKind::AuthorityRevoked,
+            SessionFrame::HostDraining { .. } => RemoteCallErrorKind::Transport,
+            _ => return Ok(()),
+        };
+        Err(self.end_stream(kind))
+    }
+
+    fn end_stream(&mut self, kind: RemoteCallErrorKind) -> SdkError {
+        self.source = None;
+        self.stream_end = Some(kind);
+        SdkError::RemoteCall(kind)
     }
 
     /// Sendet den Prompt; wiederholt bei veraltetem Stand (derselbe Schlüssel).
@@ -627,6 +672,12 @@ impl RemoteSession {
         })?;
         match source.next().await {
             Ok(Some(envelope)) => Ok(envelope),
+            Ok(None) if !self.origin.is_local() => {
+                Err(self.end_stream(RemoteCallErrorKind::Transport))
+            }
+            Err(error) if !self.origin.is_local() => {
+                Err(self.end_stream(RemoteCallErrorKind::from_port(error)))
+            }
             Ok(None) => {
                 self.source = None;
                 Err(SdkError::Session {
@@ -635,7 +686,7 @@ impl RemoteSession {
             }
             Err(error) => {
                 self.source = None;
-                Err(call_error(&self.origin, error, session_error))
+                Err(session_error(error))
             }
         }
     }
@@ -672,6 +723,7 @@ impl RemoteSession {
         run: &mut Run,
         on_event: &mut dyn FnMut(&SdkEvent),
     ) -> Result<()> {
+        self.check_terminal_frame(&envelope.frame)?;
         let identity = frame_identity(&envelope.frame);
         match envelope.frame {
             SessionFrame::Turn(event) if self.tracker.accept_event(&envelope.cursor, &identity) => {
@@ -717,9 +769,6 @@ impl RemoteSession {
                 run.tally.apply_snapshot(&assistant_text);
             }
             SessionFrame::ApprovalRequested(request) => self.approve(&request, run).await?,
-            SessionFrame::Revoked if !self.origin.is_local() => {
-                return Err(call_error(&self.origin, PortError::Revoked, session_error));
-            }
             SessionFrame::Resync { head, .. } => self.reattach(Some(head)).await?,
             SessionFrame::Lagged { resume_from } => self.reattach(Some(resume_from)).await?,
             _ => {}
@@ -1018,6 +1067,7 @@ mod tests {
             compact: false,
             turn_timeout: None,
             source: Some(Box::new(QueueSource(queue))),
+            stream_end: None,
             tracker: StreamTracker::new(head),
             resume: None,
             may_approve: true,
@@ -1146,7 +1196,7 @@ mod tests {
             },
         );
         let mut session = scripted(vec![waiting], vec![at(0, 0, 1, done())], head);
-        session.drain().await;
+        session.drain().await?;
         assert_eq!(session.stash.len(), 1, "the frame is stashed, not dropped");
         let next = session.next_frame().await?;
         assert!(matches!(next.frame, SessionFrame::Lagged { .. }));
