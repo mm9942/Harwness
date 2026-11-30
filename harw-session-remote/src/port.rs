@@ -342,9 +342,22 @@ impl SessionPort for RemotePort {
             if request.include_verdicts && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_VERDICTS_V1) {
                 return Err(harw_protocol::PortError::Denied("DoD verdicts not negotiated".into()));
             }
+            if (request.question_after.is_some() || request.receipt_request_id.is_some())
+                && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_INBOX_PAGES_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD inbox paging not negotiated".into()));
+            }
+            if request.receipt_request_id.is_some()
+                && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD receipt read unavailable".into()));
+            }
             let snapshot: harw_protocol::dod::Snapshot = self.connection.call(
                 harw_protocol::methods::METHOD_DOD_SNAPSHOT, &request, Effect::None).await?;
             snapshot.validate()?;
+            if snapshot.inbox.as_ref().and_then(|inbox| inbox.receipt.as_ref())
+                .is_some_and(|receipt| request.receipt_request_id.as_deref() != Some(receipt.request.request_id.as_str()))
+            {
+                return Err(harw_protocol::PortError::Protocol("DoD receipt query mismatch".into()));
+            }
             Ok(snapshot)
         })
     }

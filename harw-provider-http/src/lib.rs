@@ -520,6 +520,18 @@ pub fn build_exact_one_shot_backend(
     resolver: &dyn SecretResolver,
     account_scope: Option<&str>,
 ) -> HttpProviderResult<Box<dyn ModelProvider>> {
+    build_exact_backend(config, provider_name, home, Some(resolver), account_scope)
+}
+
+/// Build the pinned backend for a consumer that owns retry and budget accounting.
+/// The provider sends each request once and retains the configured rate limits.
+pub fn build_exact_backend(
+    config: &harw_config::ResolvedConfig,
+    provider_name: &str,
+    home: &Path,
+    resolver: Option<&dyn SecretResolver>,
+    account_scope: Option<&str>,
+) -> HttpProviderResult<Box<dyn ModelProvider>> {
     let model = config.harness.default_model.as_deref().ok_or_else(|| {
         HttpProviderError::MissingDefault { what: "default_model".to_owned() }
     })?;
@@ -531,7 +543,7 @@ pub fn build_exact_one_shot_backend(
     }
     let mut scoped = config.clone();
     scoped.auth.credential_pool.clear();
-    let sources = SecretSources { env_layer: &scoped.env_layer, resolver: Some(resolver), home: Some(home), endpoint: None };
+    let sources = SecretSources { env_layer: &scoped.env_layer, resolver, home: Some(home), endpoint: None };
     let (backend, _) = build_named_provider(
         provider_name,
         provider,

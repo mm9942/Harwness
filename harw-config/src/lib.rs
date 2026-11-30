@@ -68,7 +68,7 @@ pub use discovery::{
 };
 pub use dod_home::{ensure_dod_defaults, set_dod_triage_model};
 pub use dod_toml::{
-    DodApproveSection, DodSection, DodTriageSection, DodWatchMode, DodWatchSection,
+    DodApproveSection, DodDispatchSection, DodSection, DodTriageSection, DodWatchMode, DodWatchSection,
     parse_triage_model,
 };
 pub use dotenv::{

@@ -393,20 +393,34 @@ impl VerdictSink for VerdictStore {
 pub struct ObservedVerdictSink {
     store: VerdictStore,
     metrics: Arc<DispatchMetrics>,
+    attempt: Option<ContentDigest>,
 }
 
 impl ObservedVerdictSink {
     /// Use the trusted host's verdict store and the active dispatch route.
     #[must_use]
     pub fn new(store: VerdictStore, metrics: Arc<DispatchMetrics>) -> Self {
-        Self { store, metrics }
+        Self { store, metrics, attempt: None }
     }
+
+    /// Scope the sink to the attempt recorded by the trusted dispatch owner.
+    #[must_use]
+    pub fn with_attempt(mut self, attempt: ContentDigest) -> Self {
+        self.attempt = Some(attempt);
+        self
+    }
+
 }
 
 impl VerdictSink for ObservedVerdictSink {
     fn persist(&self, verdict: &NewVerdict) -> VerdictStoreResult<VerdictRef> {
-        let reference = self.store.append(verdict)?;
-        self.metrics.verdict_recorded();
+        let (reference, newly_written) = match self.attempt {
+            Some(attempt) => self.store.append_attempt(verdict, attempt)?,
+            None => (self.store.append(verdict)?, true),
+        };
+        if newly_written {
+            self.metrics.verdict_recorded();
+        }
         Ok(reference)
     }
 

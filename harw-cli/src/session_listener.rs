@@ -414,6 +414,7 @@ pub async fn start_from_config(
     home: &Path,
     cwd: &Path,
     model: Arc<dyn ModelProvider>,
+    #[cfg(target_os = "linux")] dod_watch: Option<Arc<harw_runtime::dod_watch::DodWatch>>,
 ) -> Result<RemoteIngress, String> {
     let plan = plan(section)?;
     let direct_owner_status_instance = DirectOwnerStatusInstance::from_gateway_environment()?;
@@ -454,6 +455,10 @@ pub async fn start_from_config(
     );
 
     let mut config = RemoteServeConfig::new(state_dir, home, cwd);
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    { config.dod_watch = dod_watch; }
+    #[cfg(all(target_os = "linux", not(feature = "onion")))]
+    let _ = dod_watch;
     config.tier = plan.tier;
     config.approval_device = plan.approval_device;
     config.provider_link_device = plan.provider_link_device;
@@ -852,6 +857,8 @@ mod tests {
             temp.path(),
             temp.path(),
             model,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .await;
         assert!(result.is_err());

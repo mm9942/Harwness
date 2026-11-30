@@ -185,6 +185,16 @@ pub struct DodSection {
     /// `[dod.watch]` — Watch-Modus und Gateway-Autoconnect der User-Unit
     /// `harw-dod-watch` (O5). Nie aus einem nicht vertrauten Repo-Layer.
     pub watch: DodWatchSection,
+    /// Gateway dispatch ownership, set only by a trusted local configuration layer.
+    pub dispatch: DodDispatchSection,
+}
+
+/// Opt-in to the single host-scoped dispatch owner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DodDispatchSection {
+    /// Whether this gateway should acquire the installed host owner's lease.
+    pub owner: bool,
 }
 
 /// Raw TOML shape of `[dod]`: the same keys, defaults and
@@ -212,6 +222,8 @@ struct DodSectionToml {
     approve: DodApproveSection,
     #[serde(default)]
     watch: DodWatchSection,
+    #[serde(default)]
+    dispatch: DodDispatchSection,
 }
 
 impl TryFrom<DodSectionToml> for DodSection {
@@ -234,6 +246,7 @@ impl TryFrom<DodSectionToml> for DodSection {
             triage,
             approve,
             watch,
+            dispatch,
         } = raw;
         let section = Self {
             kill_requires_human,
@@ -245,6 +258,7 @@ impl TryFrom<DodSectionToml> for DodSection {
             triage,
             approve,
             watch,
+            dispatch,
         };
         section.validate()?;
         Ok(section)
@@ -263,6 +277,7 @@ impl Default for DodSection {
             triage: DodTriageSection::default(),
             approve: DodApproveSection::default(),
             watch: DodWatchSection::default(),
+            dispatch: DodDispatchSection::default(),
         }
     }
 }
