@@ -191,7 +191,7 @@ use harw_dod_warden_proto::{
 use jiff::{SignedDuration, Timestamp};
 
 use crate::action_ledger::{LedgerEntry, LedgerEvent};
-use crate::audit::{AuditEvent, AuditSink};
+use crate::audit::{AuditEvent, AuditLedgerPhase, AuditSink};
 use crate::containment::{ContainmentEntry, ContainmentMarkers, MarkerCreation, MarkerDir};
 use crate::error::{WardenError, WardenResult};
 use crate::executor::{CgroupFreezer, CgroupThawer, NetworkIsolator, ProcessTreeKiller};
@@ -750,9 +750,9 @@ impl Warden {
         let action = verified.action();
         let attempt = LedgerEntry::for_authorization(LedgerEvent::Attempt, verified);
         if self.state.actions().append(now, &attempt).is_err() {
-            self.audit.record(AuditEvent::Unavailable {
+            self.audit.record(AuditEvent::ActionLedgerWriteFailed {
                 action: action.clone(),
-                reason: "action ledger not writable; nothing executed",
+                phase: AuditLedgerPhase::Attempt,
             });
             return WardenOutcome::Unavailable;
         }
@@ -858,9 +858,9 @@ impl Warden {
         let target = verified.target();
         let attempt = LedgerEntry::for_authorization(LedgerEvent::Attempt, verified);
         if self.state.actions().append(now, &attempt).is_err() {
-            self.audit.record(AuditEvent::Unavailable {
+            self.audit.record(AuditEvent::ActionLedgerWriteFailed {
                 action: action.clone(),
-                reason: "action ledger not writable; nothing executed",
+                phase: AuditLedgerPhase::Attempt,
             });
             return WardenOutcome::Unavailable;
         }
@@ -942,9 +942,9 @@ impl Warden {
     fn record_outcome(&self, now: Timestamp, verified: &VerifiedAuthorization, event: LedgerEvent) {
         let entry = LedgerEntry::for_authorization(event, verified);
         if self.state.actions().append(now, &entry).is_err() {
-            self.audit.record(AuditEvent::Unavailable {
+            self.audit.record(AuditEvent::ActionLedgerWriteFailed {
                 action: verified.action().clone(),
-                reason: "action ledger not writable; outcome not recorded",
+                phase: AuditLedgerPhase::Outcome,
             });
         }
     }
@@ -1447,9 +1447,9 @@ impl Warden {
             .append(now, &LedgerEntry::for_hold(LedgerEvent::Attempt, hold))
             .is_err()
         {
-            self.audit.record(AuditEvent::Unavailable {
+            self.audit.record(AuditEvent::ActionLedgerWriteFailed {
                 action: action.clone(),
-                reason: "action ledger not writable; hold thaw postponed",
+                phase: AuditLedgerPhase::Attempt,
             });
             return self.retry_hold(hold, &action, now);
         }
@@ -1620,9 +1620,9 @@ impl Warden {
             .append(now, &LedgerEntry::for_hold(event, hold))
             .is_err()
         {
-            self.audit.record(AuditEvent::Unavailable {
+            self.audit.record(AuditEvent::ActionLedgerWriteFailed {
                 action: action.clone(),
-                reason: "action ledger not writable; hold outcome not recorded",
+                phase: AuditLedgerPhase::Outcome,
             });
         }
     }
@@ -1667,7 +1667,7 @@ mod tests {
         WardenOutcome, WardenParts,
     };
     use crate::action_ledger::{LedgerEvent, LedgerOrigin, read_verified};
-    use crate::audit::{AuditEvent, RecordingAuditSink};
+    use crate::audit::{AuditEvent, AuditLedgerPhase, RecordingAuditSink};
     use crate::containment::{
         CONTAINMENT_FILE, ContainmentEntry, ContainmentMarkers, ContainmentStore, MAX_CONTAINMENTS,
     };
@@ -2133,6 +2133,35 @@ mod tests {
     }
 
     // -- Ausführung und Ledger ---------------------------------------------------
+
+    #[test]
+    fn test_ledger_write_failure_refuses_action_and_reports_dedicated_audit_evidence() -> TestResult
+    {
+        let fixture = Fixture::new()?;
+        let parts = fixture.default_parts()?;
+        parts
+            .state
+            .actions()
+            .replace_writer_with_read_only_fixture(fixture.dir.path())
+            .map_err(ctx("set up unwritable ledger"))?;
+        let warden = Warden::new(parts);
+        let action = freeze()?;
+        let outcome = warden.handle(
+            &request(&action, EscalationStage::RuleTriggered, None, 1)?,
+            at(1)?,
+        );
+        assert_eq!(outcome, WardenOutcome::Unavailable);
+        assert!(fixture.calls.calls().is_empty());
+        assert!(ledger_events(&fixture)?.is_empty());
+        assert!(matches!(
+            fixture.audit.events().as_slice(),
+            [AuditEvent::ActionLedgerWriteFailed {
+                phase: AuditLedgerPhase::Attempt,
+                ..
+            }]
+        ));
+        Ok(())
+    }
 
     #[test]
     fn test_verified_freeze_is_executed_after_ledger_attempt() -> TestResult {

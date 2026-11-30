@@ -130,7 +130,11 @@ use harw_dod_signals::{
     parse_and_validate_verdict, validate_verdict,
 };
 use harw_macros::HarwError;
-use harw_observe::{Cardinality, MetricKey, MetricKind, NullCounter, NullSink, Unit};
+use std::sync::Arc;
+
+use harw_observe::{
+    Cardinality, DispatchMetrics, MetricKey, MetricKind, NullCounter, NullSink, Unit,
+};
 use harw_session_store::{
     NewVerdict, StoredClassification, StoredResponse, StoredSeverity, VerdictRef, VerdictStore,
     VerdictStoreError, VerdictStoreResult, sanitize_rationale,
@@ -365,6 +369,10 @@ pub trait VerdictSink: Send + Sync {
     /// # Errors
     /// `VerdictStoreError` der Ablage.
     fn persist(&self, verdict: &NewVerdict) -> VerdictStoreResult<VerdictRef>;
+
+    /// Observe that digest binding refused a verdict. The hook receives no
+    /// model content, finding identifier, or digest.
+    fn record_unbound(&self) {}
 }
 
 /// Die verkettete, segmentierte Ablage ist die Senke im Betrieb.
@@ -378,6 +386,32 @@ pub trait VerdictSink: Send + Sync {
 impl VerdictSink for VerdictStore {
     fn persist(&self, verdict: &NewVerdict) -> VerdictStoreResult<VerdictRef> {
         self.append(verdict)
+    }
+}
+
+/// Durable verdict sink paired with the caller's existing dispatch metrics.
+pub struct ObservedVerdictSink {
+    store: VerdictStore,
+    metrics: Arc<DispatchMetrics>,
+}
+
+impl ObservedVerdictSink {
+    /// Use the trusted host's verdict store and the active dispatch route.
+    #[must_use]
+    pub fn new(store: VerdictStore, metrics: Arc<DispatchMetrics>) -> Self {
+        Self { store, metrics }
+    }
+}
+
+impl VerdictSink for ObservedVerdictSink {
+    fn persist(&self, verdict: &NewVerdict) -> VerdictStoreResult<VerdictRef> {
+        let reference = self.store.append(verdict)?;
+        self.metrics.verdict_recorded();
+        Ok(reference)
+    }
+
+    fn record_unbound(&self) {
+        self.metrics.unbound_verdict();
     }
 }
 
@@ -782,7 +816,10 @@ pub fn accept_security_verdict(
     let verdict = parse_and_validate_verdict(raw)?;
     verdict
         .binds(&expected.finding_id, expected.record_digest)
-        .map_err(|_| unbound(expected))?;
+        .map_err(|_| {
+            sink.record_unbound();
+            unbound(expected)
+        })?;
     let verdict = sanitize(&verdict)?;
     let record = NewVerdict {
         finding_id: expected.finding_id.clone(),
@@ -1086,6 +1123,94 @@ mod tests {
         assert!(latest.model_authored());
         assert_eq!(accepted.classification(), VerdictClassification::Confirmed);
         assert!(accepted.model_authored());
+        Ok(())
+    }
+
+    #[test]
+    fn observed_verdict_sink_reports_only_persisted_and_digest_mismatched_results() -> TestResult {
+        use harw_observe::{FieldName, FieldValue, MetricValue, RoutingSink, TelemetrySink};
+
+        #[derive(Debug, Default)]
+        struct Capture(Mutex<Vec<(&'static str, MetricValue)>>);
+
+        impl TelemetrySink for Capture {
+            fn record(&self, key: &MetricKey, value: MetricValue, _: &[(FieldName, FieldValue)]) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((key.name, value));
+            }
+
+            fn flush(&self) {}
+
+            fn name(&self) -> &'static str {
+                "test"
+            }
+        }
+
+        let home = temp_home("observed")?;
+        let local = Arc::new(Capture::default());
+        let additional = Arc::new(Capture::default());
+        let mut routes = RoutingSink::new(local.clone());
+        routes.route("app.", additional.clone());
+        let (_, metrics) = DispatchMetrics::install(routes).map_err(ctx("dispatch metrics"))?;
+        let metrics = Arc::new(metrics);
+        let sink = ObservedVerdictSink::new(VerdictStore::new(&home), Arc::clone(&metrics));
+        let expected = binding()?;
+        let clock = clock()?;
+        let mismatched = raw_verdict(
+            FINDING,
+            ContentDigest::of(b"other exported evidence"),
+            VerdictClassification::Benign,
+            "fixture rationale",
+            "security-egress-triage",
+        )?;
+        let valid = valid_raw("bound rationale")?;
+        assert!(matches!(
+            accept_security_verdict(&mismatched, &expected, None, &clock, &sink),
+            Err(VerdictAcceptError::Unbound)
+        ));
+        assert!(matches!(
+            accept_security_verdict("garbled", &expected, None, &clock, &sink),
+            Err(VerdictAcceptError::Invalid(_))
+        ));
+        let accepted = accept_security_verdict(&valid, &expected, None, &clock, &sink)
+            .map_err(ctx("persist bound verdict"))?;
+        let latest = VerdictStore::new(&home)
+            .latest_for(&expected.finding_id)
+            .map_err(ctx("read verdict"))?
+            .ok_or_else(missing("stored verdict"))?;
+        assert_eq!(latest.reference(), accepted.verdict_ref());
+        assert_eq!(latest.record_digest(), expected.record_digest);
+        let not_a_directory = home.join("blocked");
+        std::fs::write(&not_a_directory, b"").map_err(ctx("blocked verdict store fixture"))?;
+        let blocked = ObservedVerdictSink::new(VerdictStore::new(&not_a_directory), metrics);
+        assert!(matches!(
+            accept_security_verdict(&valid, &expected, None, &clock, &blocked),
+            Err(VerdictAcceptError::Store(_))
+        ));
+        std::fs::remove_dir_all(&home).map_err(ctx("remove verdict fixture"))?;
+
+        for target in [local, additional] {
+            let points = target
+                .0
+                .lock()
+                .map_err(|_| TestError::Missing("metric capture"))?;
+            let counts = |name| {
+                points
+                    .iter()
+                    .filter_map(|(key, value)| (*key == name).then_some(*value))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                counts("dod_triage_verdicts_total"),
+                [MetricValue::Count(0), MetricValue::Count(1)]
+            );
+            assert_eq!(
+                counts("unbound_verdict_total"),
+                [MetricValue::Count(0), MetricValue::Count(1)]
+            );
+        }
         Ok(())
     }
 

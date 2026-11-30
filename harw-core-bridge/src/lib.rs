@@ -84,8 +84,8 @@ pub use harw_core::child_controller::AGENT_RESULT_TOOL;
 // PL-100 WP 2.3.
 pub use security_verdict::{
     AcceptedVerdict, BOUND_FIELD, FINDING_WITHHELD_FIELD, ISSUED_BY_WITHHELD, MODEL_AUTHORED_FIELD,
-    RATIONALE_WITHHELD_FIELD, ScreenedVerdict, UNBOUND_VERDICT, VerdictAcceptError,
-    VerdictAcceptResult, VerdictBinding, VerdictSink, accept_security_verdict,
+    ObservedVerdictSink, RATIONALE_WITHHELD_FIELD, ScreenedVerdict, UNBOUND_VERDICT,
+    VerdictAcceptError, VerdictAcceptResult, VerdictBinding, VerdictSink, accept_security_verdict,
     screen_security_verdict,
 };
 

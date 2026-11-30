@@ -37,20 +37,24 @@
 //! wohlgeformt angenommen hat.
 //!
 //! # Nebenläufigkeit
-//! [`TracingAuditSink`] trägt keinen inneren Zustand — `record` schreibt
+//! [`TracingAuditSink`] zählt Ledger-Schreibfehler pro Prozess. `record` schreibt
 //! ausschließlich an `tracing`, das selbst für Nebenläufigkeit sorgt. Sicher
 //! aus mehreren Threads gleichzeitig aufrufbar (jeder von
 //! [`crate::ipc::serve_forever`] gestartete Verbindungs-Thread ruft
 //! potenziell gleichzeitig auf).
 
-use harw_dod_warden::{AuditEvent, AuditSink};
+use std::sync::Mutex;
+
+use harw_dod_warden::{AuditEvent, AuditLedgerPhase, AuditSink};
 
 /// Schreibt jeden Audit-Eintrag als strukturiertes `tracing`-Ereignis.
 ///
 /// # Description
-/// Siehe Moduldoku. Zustandslos — jede Instanz verhält sich identisch.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct TracingAuditSink;
+/// Emits process-local ledger failure evidence through the operator journal.
+#[derive(Debug, Default)]
+pub struct TracingAuditSink {
+    ledger_failures: Mutex<u64>,
+}
 
 impl TracingAuditSink {
     /// Baut einen neuen Sink.
@@ -59,7 +63,7 @@ impl TracingAuditSink {
     /// Einen [`TracingAuditSink`].
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -83,6 +87,25 @@ impl AuditSink for TracingAuditSink {
     /// - `event` (`AuditEvent`): der aufzuzeichnende Eintrag.
     fn record(&self, event: AuditEvent) {
         match event {
+            AuditEvent::ActionLedgerWriteFailed { action, phase } => {
+                let mut total = self
+                    .ledger_failures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *total = total.saturating_add(1);
+                let (phase, effect) = match phase {
+                    AuditLedgerPhase::Attempt => ("attempt", "action_blocked"),
+                    AuditLedgerPhase::Outcome => ("outcome", "outcome_not_recorded"),
+                };
+                tracing::error!(
+                    target: "harw::dod::warden_audit",
+                    warden_unaudited_actions = *total,
+                    phase,
+                    effect,
+                    kind = action.kind_name(),
+                    "warden action ledger append failed"
+                );
+            }
             AuditEvent::Attempting { action } => {
                 tracing::info!(
                     kind = action.kind_name(),
@@ -187,7 +210,7 @@ mod tests {
 
     use super::TracingAuditSink;
     use crate::test_support::{TestError, TestResult, ctx};
-    use harw_dod_warden::{AuditEvent, AuditSink};
+    use harw_dod_warden::{AuditEvent, AuditLedgerPhase, AuditSink};
     use harw_dod_warden_proto::{Denial, WardenAction};
     use harw_types::CgroupId;
 
@@ -258,6 +281,36 @@ mod tests {
     }
 
     #[test]
+    fn test_ledger_failure_journal_counts_attempts_and_outcomes_without_target_paths() -> TestResult
+    {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let action = WardenAction::FreezeCgroup {
+            cgroup: cgroup("harw.slice/private-workload")?,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let sink = TracingAuditSink::new();
+            for phase in [AuditLedgerPhase::Attempt, AuditLedgerPhase::Outcome] {
+                sink.record(AuditEvent::ActionLedgerWriteFailed {
+                    action: action.clone(),
+                    phase,
+                });
+            }
+        });
+        let text = capture.text()?;
+        assert!(text.contains("warden_unaudited_actions=1"), "{text}");
+        assert!(text.contains("warden_unaudited_actions=2"), "{text}");
+        assert!(text.contains("action_blocked"), "{text}");
+        assert!(text.contains("outcome_not_recorded"), "{text}");
+        assert!(!text.contains("private-workload"), "{text}");
+        Ok(())
+    }
+
+    #[test]
     fn test_record_does_not_panic_for_every_event_variant() -> TestResult {
         let sink = TracingAuditSink::new();
         let action = WardenAction::FreezeCgroup {
@@ -271,6 +324,10 @@ mod tests {
         });
         sink.record(AuditEvent::ExecutionFailed {
             action: action.clone(),
+        });
+        sink.record(AuditEvent::ActionLedgerWriteFailed {
+            action: action.clone(),
+            phase: AuditLedgerPhase::Attempt,
         });
         sink.record(AuditEvent::Denied {
             action: action.clone(),
