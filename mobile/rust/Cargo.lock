@@ -2947,6 +2947,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-dod-dispatch"
+version = "0.10.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harw-dod-encrypt"
 version = "0.10.0"
 dependencies = [
@@ -3870,6 +3878,7 @@ dependencies = [
  "harw-core",
  "harw-core-bridge",
  "harw-dod-client",
+ "harw-dod-dispatch",
  "harw-explorer",
  "harw-extension-api",
  "harw-fsutil",

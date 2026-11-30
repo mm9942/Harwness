@@ -203,6 +203,43 @@ pub struct MobileDodInbox {
     pub question_gap: bool,
     pub receipt: Option<MobileDodAnswerReceipt>,
     pub answer_scope: Option<String>,
+    pub terminal_committed: Option<MobileDodCursor>,
+    pub terminal: Vec<MobileDodTerminalRow>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodTerminalRow {
+    pub position: MobileDodCursor,
+    pub finding_id: String,
+    pub record_digest: Option<String>,
+    pub state: String,
+    pub representative: Option<String>,
+    pub verdict_sequence: Option<u64>,
+    pub verdict_digest: Option<String>,
+}
+
+impl From<dod::TerminalRow> for MobileDodTerminalRow {
+    fn from(row: dod::TerminalRow) -> Self {
+        use dod::TerminalDisposition;
+        let (state, representative, reference) = match row.disposition {
+            TerminalDisposition::Notice => ("notice", None, None),
+            TerminalDisposition::Dropped => ("dropped", None, None),
+            TerminalDisposition::Withdrawn => ("withdrawn", None, None),
+            TerminalDisposition::Failed => ("failed", None, None),
+            TerminalDisposition::Verdict { reference } => ("verdict", None, Some(reference)),
+            TerminalDisposition::Grouped { representative, reference } =>
+                ("grouped", Some(representative), reference),
+        };
+        Self {
+            position: cursor(row.position),
+            finding_id: row.finding_id,
+            record_digest: row.record_digest,
+            state: state.into(),
+            representative,
+            verdict_sequence: reference.as_ref().map(|reference| reference.sequence),
+            verdict_digest: reference.map(|reference| reference.verdict_digest),
+        }
+    }
 }
 
 impl From<dod::QuestionTicket> for MobileDodTicket {
@@ -267,6 +304,8 @@ impl From<dod::InboxPage> for MobileDodInbox {
             question_gap: v.question_gap,
             receipt: v.receipt.map(Into::into),
             answer_scope: v.answer_scope,
+            terminal_committed: v.terminal_committed.map(cursor),
+            terminal: v.terminal.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -290,6 +329,7 @@ pub struct MobileDodSnapshot {
     pub feed: Option<MobileDodFeedPage>,
     pub inbox: Option<MobileDodInbox>,
     pub verified_empty: bool,
+    pub owner_status: Option<String>,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -339,6 +379,7 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             findings_state: read_state(value.findings_state),
             findings_complete: value.findings_complete,
             verified_empty: value.verified_empty,
+            owner_status: value.owner_status,
             findings: value.findings.into_iter().map(finding).collect(),
             inbox: value.inbox.map(Into::into),
             feed_head: value.feed_head.map(cursor),
