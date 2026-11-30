@@ -94,9 +94,10 @@ impl Header {
             || self.dispatcher_digest != ContentDigest::of(dispatcher).to_string()
             || self.receipts.len() > wire::MAX_RECEIPTS
             || (!self.initialized && (self.ingest.is_some() || !self.receipts.is_empty()))
-            || self.ingest.as_ref().is_some_and(|c| !wire::FeedCursor {
-                instance: c.instance.clone(), sequence: c.seq,
-            }.valid())
+            || self.ingest.as_ref().is_some_and(|c| {
+                let cursor = wire::FeedCursor { instance: c.instance.clone(), sequence: c.seq };
+                !cursor.valid()
+            })
         {
             return Err(invalid());
         }
@@ -301,9 +302,14 @@ pub struct DodWatch {
 
 impl DodWatch {
     pub fn open(home: &Path) -> io::Result<Self> {
-        let (ns, created) = Namespace::claim(home)?;
-        let home_uid = ns.home.metadata()?.uid();
+        // Refuse an unavailable system deployment before creating state.
+        let resolved = home.canonicalize()?;
+        let home_file = File::from(open_dir_nofollow(&resolved)?);
+        ensure_owned_directory(&home_file)?;
+        let home_uid = home_file.metadata()?.uid();
         let uid = installed_uid(home_uid)?;
+        let (ns, created) = Namespace::claim(&resolved)?;
+        if ns.home.metadata()?.uid() != home_uid { return Err(invalid()); }
         Self::open_claimed(ns, created, uid, home_uid)
     }
 
@@ -426,6 +432,8 @@ impl DodWatch {
             coverage_gap: live.header.coverage_gap, skipped_unattributed: live.header.skipped_unattributed,
             queued: live.dispatcher.queue_len() as u32, in_flight: live.dispatcher.in_flight_len() as u32,
             pending_total, as_of_unix: now, questions,
+            recent_answers: live.header.receipts.iter().rev().take(wire::MAX_RECENT_ANSWERS)
+                .map(|row| row.result.clone()).collect(),
         };
         page.validate()?;
         Ok(page)

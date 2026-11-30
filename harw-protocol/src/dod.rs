@@ -109,6 +109,7 @@ impl SnapshotRequest {
 
 pub const MAX_QUESTIONS: usize = 64;
 pub const MAX_RECEIPTS: usize = 256;
+pub const MAX_RECENT_ANSWERS: usize = 16;
 
 /// The occurrence fence belongs to one persistent dispatcher owner.
 /// It is not a Warden authorization or evidence supplied by a client.
@@ -169,6 +170,8 @@ pub struct InboxPage {
     pub pending_total: u32,
     pub as_of_unix: i64,
     pub questions: Vec<QuestionRow>,
+    #[serde(default)]
+    pub recent_answers: Vec<AnswerReceipt>,
 }
 
 impl InboxPage {
@@ -177,6 +180,10 @@ impl InboxPage {
         if !uuid_v4(&self.owner_epoch) || self.questions.len() > MAX_QUESTIONS
             || self.pending_total > 256 || self.pending_total < self.questions.len() as u32
             || (!self.source_current && !self.questions.is_empty())
+        { return Err(invalid()); }
+        if self.recent_answers.len() > MAX_RECENT_ANSWERS
+            || self.recent_answers.iter().any(|receipt| receipt.validate().is_err()
+                || receipt.request.ticket.owner_epoch != self.owner_epoch)
         { return Err(invalid()); }
         let mut revisions = std::collections::BTreeSet::new();
         for row in &self.questions {

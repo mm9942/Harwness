@@ -333,6 +333,9 @@ impl SessionPort for RemotePort {
                 return Err(harw_protocol::PortError::Denied("DoD read not negotiated".into()));
             }
             request.validate()?;
+            if request.include_inbox && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_INBOX_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD inbox not negotiated".into()));
+            }
             if request.feed.is_some() && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_FEED_V1) {
                 return Err(harw_protocol::PortError::Denied("DoD feed not negotiated".into()));
             }
@@ -343,6 +346,21 @@ impl SessionPort for RemotePort {
                 harw_protocol::methods::METHOD_DOD_SNAPSHOT, &request, Effect::None).await?;
             snapshot.validate()?;
             Ok(snapshot)
+        })
+    }
+
+    fn dod_answer(&self, request: harw_protocol::dod::AnswerRequest)
+        -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD answer not negotiated".into()));
+            }
+            request.validate()?;
+            let receipt: harw_protocol::dod::AnswerReceipt = self.connection.call(
+                harw_protocol::methods::METHOD_DOD_ASK_ANSWER, &request, Effect::None).await?;
+            receipt.validate()?;
+            if receipt.request != request { return Err(harw_protocol::PortError::Protocol("DoD receipt mismatch".into())); }
+            Ok(receipt)
         })
     }
 

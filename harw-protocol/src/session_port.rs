@@ -186,6 +186,11 @@ pub trait SessionPort: Send + Sync {
         unsupported(crate::methods::METHOD_DOD_SNAPSHOT)
     }
 
+    /// Independently granted triage-routing answer, not a tool/defense approval.
+    fn dod_answer(&self, _request: crate::dod::AnswerRequest) -> PortFuture<'_, crate::dod::AnswerReceipt> {
+        unsupported(crate::methods::METHOD_DOD_ASK_ANSWER)
+    }
+
     /// Read-only file operations bound to an admitted Onion session.
     fn cloud_files(&self, _command: crate::cloud_files::FilesCommand) -> PortFuture<'_, crate::cloud_files::FilesReply> {
         unsupported(crate::methods::METHOD_CLOUD_FILES)

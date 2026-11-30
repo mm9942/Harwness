@@ -1,12 +1,13 @@
 //! Explicit host-wide DoD observation grant, independent of file and chat
 //! rights. Only an authenticated Onion ingress can bind this service.
 use std::sync::Arc;
-use harw_protocol::{PortError, dod::{Snapshot, SnapshotRequest}};
+use harw_protocol::{PortError, dod::{AnswerReceipt, AnswerRequest, Snapshot, SnapshotRequest}};
 use harw_types::{AuthStrength, PermissionTier, TrustZone};
 use crate::ClientIdentity;
 
 /// Immutable startup grant. Removal requires restarting this host; device
 /// revocation, pin-policy change and role demotion are checked on each read.
+#[derive(PartialEq, Eq)]
 pub struct DodReadGrant {
     tenant: String,
     device: String,
@@ -41,6 +42,13 @@ impl DodReadGrant {
         Some(Self { tenant: tenant.into(), device: device.into(), peer_node: peer_node.into(), key })
     }
 
+    /// Stable audit identity derived from the exact grant, not user input.
+    pub(crate) fn answer_actor(&self) -> String {
+        let mut material = format!("harw.dod.answer/v1\n{}\n{}\n{}\n", self.tenant, self.device, self.peer_node).into_bytes();
+        material.extend_from_slice(&self.key);
+        harw_types::ContentDigest::of(&material).to_string()
+    }
+
     pub(crate) fn admits(&self, id: &ClientIdentity) -> bool {
         id.zone == TrustZone::Remote && id.strength == AuthStrength::MutualTls
             && id.agent.is_none() && id.principal.tier() == PermissionTier::Owner
@@ -56,9 +64,18 @@ impl DodReadGrant {
 /// receives a user-selected file path, shell argument or model identity.
 pub type DodReadProvider = Arc<dyn Fn(SnapshotRequest) -> Result<Snapshot, PortError> + Send + Sync>;
 
+pub type DodAnswerProvider = Arc<dyn Fn(&str, AnswerRequest, Arc<dyn Fn() -> bool + Send + Sync>) -> Result<AnswerReceipt, PortError> + Send + Sync>;
+
+pub(crate) struct DodAnswerService {
+    pub grant: DodReadGrant,
+    pub answer: DodAnswerProvider,
+}
+
 pub(crate) struct DodReadService {
     pub grant: DodReadGrant,
     pub read: DodReadProvider,
+    pub inbox: bool,
+    pub answer: Option<DodAnswerService>,
 }
 
 #[cfg(test)]

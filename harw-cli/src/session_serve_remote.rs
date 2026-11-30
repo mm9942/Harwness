@@ -1087,8 +1087,28 @@ async fn start_remote_composed(
             let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
                 .ok_or_else(|| "invalid HARW_DOD_MOBILE_READ_GRANT".to_owned())?;
             let home = config.home.clone();
-            host.install_dod_read(grant, Arc::new(move |request| mobile_dod_snapshot(&home, request)))
-                .map_err(|error| format!("DoD read service: {error}"))?;
+            let watch = if std::env::var("HARW_DOD_WATCH_OWNER").as_deref() == Ok("1") {
+                Some(Arc::new(harw_runtime::dod_watch::DodWatch::open(&home)
+                    .map_err(|_| "DoD dispatcher owner unavailable".to_owned())?))
+            } else { None };
+            let answer = match std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT") {
+                Ok(raw) => {
+                    let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
+                        .ok_or_else(|| "invalid HARW_DOD_MOBILE_ANSWER_GRANT".to_owned())?;
+                    let owner = watch.as_ref().cloned().ok_or("DoD answer requires an explicit dispatcher owner")?;
+                    let answer: harw_session_host::dod_read::DodAnswerProvider = Arc::new(move |actor, request, current| {
+                        owner.answer(actor, request, || current())
+                    });
+                    Some((grant, answer))
+                }
+                Err(std::env::VarError::NotPresent) => None,
+                Err(_) => return Err("invalid DoD answer grant encoding".into()),
+            };
+            let source = watch.clone();
+            host.install_dod_owner(grant, Arc::new(move |request| {
+                mobile_dod_snapshot(&home, request, source.as_deref())
+            }), watch.is_some(), answer).map_err(|error| format!("DoD read service: {error}"))?;
+            if let Some(owner) = watch { owner.start(); }
         }
         let files = remote_dir.join("cloud-files-v1");
         if files.try_exists().unwrap_or(false) {
@@ -2664,7 +2684,8 @@ mod tests {
 /// Project the existing bounded DoD reader into a dedicated phone DTO.
 /// No request-derived path, raw evidence, configuration or Warden authority.
 #[cfg(all(target_os = "linux", feature = "onion"))]
-fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::SnapshotRequest) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
+fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::SnapshotRequest,
+    owner: Option<&harw_runtime::dod_watch::DodWatch>) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
     use harw_dod_client::{DodClientContext, ExportState, SensorHealthState};
     use harw_protocol::dod as wire;
     let now = time::OffsetDateTime::now_utc();
@@ -2775,6 +2796,10 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
         verdicts,
         feed_head,
         feed,
+        inbox: if request.include_inbox {
+            Some(owner.ok_or_else(|| harw_protocol::PortError::Denied("DoD inbox unavailable".into()))?
+                .inbox(time::OffsetDateTime::now_utc().unix_timestamp())?)
+        } else { None },
     };
     result.validate()?;
     Ok(result)
