@@ -657,9 +657,12 @@ roots. `/proc` remains a read root.
 
 The released filesystem probe uses the compatibility command and a skipped,
 unprivileged unit. `coverage.filesystem` is `unsupported` in Sentinel health.
-Existing `[probe_fs]` configuration remains parseable. On upgrades from a
-version with the privileged probe, stop its running unit before replacing it.
-The new condition also handles old `target.wants` links on future starts.
+Existing `[probe_fs]` configuration remains parseable. The host installer
+(`sudo make -C harw-dod install-existing`) stops a running legacy probe and
+verifies that its unit is inactive before replacing the package files.
+When upgrading through another installer, stop `harw-probe-fs.service` and
+verify it is inactive before replacing the files. The compatibility unit
+follows target stops and its start condition handles old `target.wants` links.
 
 Re-enabling collection requires a descriptor-free source with metadata-only
 scope and Linux VM evidence. The kernel fixture must demonstrate that a
@@ -824,9 +827,8 @@ target list).
    started and `install` reports that failure after the files are in
    place. `sudo make -C harw-dod install-existing` installs already built
    artifacts without the enable step. `DESTDIR=/path/to/stage make -C harw-dod
-   stage` runs the same `install` target into a staging root; it, too,
-   ends with the enable step (flagged in PL-97 §8.4 against the "no silent
-   services" policy, still open).
+   stage` builds and installs the artifacts into a staging root with no host
+   service operations.
 
 4. **Configure.** Copy the shipped example and choose exactly one profile:
    ```sh

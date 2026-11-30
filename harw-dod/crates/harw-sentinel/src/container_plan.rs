@@ -260,16 +260,25 @@ impl UnsupportedLayout {
     }
 
     fn probe(self, cgroup_root: &Path) -> std::io::Result<bool> {
+        use std::io::ErrorKind;
+
         match std::fs::symlink_metadata(cgroup_root.join(self.cgroup_dir())) {
             Ok(meta) => Ok(meta.is_dir()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if std::fs::metadata(cgroup_root)?.is_dir() {
+                    Ok(false)
+                } else {
+                    Err(ErrorKind::NotADirectory.into())
+                }
+            }
             Err(error) => Err(error),
         }
     }
 }
 
-/// Tracks unsupported layouts across existing Sentinel polls. One metadata
-/// probe per known layout, no recursive walk or additional Landlock roots.
+/// Tracks unsupported layouts across existing Sentinel polls. When a layout
+/// is missing, a second metadata probe verifies that the cgroup root exists.
+/// No recursive walk or additional Landlock roots are needed.
 #[derive(Debug)]
 pub struct UnsupportedLayoutWatch {
     enabled: bool,

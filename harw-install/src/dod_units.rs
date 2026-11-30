@@ -461,6 +461,23 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_review_d1_filesystem_probe_follows_target_stop_without_a_start_edge() -> TestResult {
+        let probe = parse_unit(service_text("harw-probe-fs.service")?);
+        assert_eq!(probe.last_value("Unit", "PartOf"), Some("harw-dod.target"));
+        assert_eq!(probe.last_value("Unit", "ConditionPathExists"), Some("!/"));
+        assert!(probe.values("Install", "WantedBy").is_empty());
+        let target = parse_unit(service_text("harw-dod.target")?);
+        for directive in ["Wants", "Requires"] {
+            assert!(!target.values("Unit", directive).iter().any(|value| {
+                value
+                    .split_ascii_whitespace()
+                    .any(|unit| unit == "harw-probe-fs.service")
+            }));
+        }
+        Ok(())
+    }
+
     /// PL-100 WP1.8: die Audit-Netlink-Sonde hat eine eigene Klasse mit
     /// genau `CAP_AUDIT_READ`, und ihre Unit gewährt genau das — keine
     /// Steuer- oder Schreibfähigkeit des Audit-Subsystems.

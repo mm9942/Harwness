@@ -47,6 +47,8 @@ use std::sync::Mutex;
 
 use harw_dod_warden::{AuditEvent, AuditLedgerPhase, AuditSink};
 
+const AUDIT_SOURCE: &str = "harw::dod::warden_audit";
+
 /// Schreibt jeden Audit-Eintrag als strukturiertes `tracing`-Ereignis.
 ///
 /// # Description
@@ -98,8 +100,9 @@ impl AuditSink for TracingAuditSink {
                     AuditLedgerPhase::Outcome => ("outcome", "outcome_not_recorded"),
                 };
                 tracing::error!(
-                    target: "harw::dod::warden_audit",
-                    warden_unaudited_actions = *total,
+                    target: AUDIT_SOURCE,
+                    source = %AUDIT_SOURCE,
+                    warden_action_ledger_append_failures_total = *total,
                     phase,
                     effect,
                     kind = action.kind_name(),
@@ -281,11 +284,10 @@ mod tests {
     }
 
     #[test]
-    fn test_ledger_failure_journal_counts_attempts_and_outcomes_without_target_paths() -> TestResult
-    {
+    fn test_review_d1_ledger_failure_journal_counts_attempts_and_outcomes() -> TestResult {
         let capture = Capture::default();
         let writer = capture.clone();
-        let subscriber = tracing_subscriber::fmt()
+        let subscriber = crate::journal_formatter(crate::cli::LogLevel::Info)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
@@ -302,11 +304,25 @@ mod tests {
             }
         });
         let text = capture.text()?;
-        assert!(text.contains("warden_unaudited_actions=1"), "{text}");
-        assert!(text.contains("warden_unaudited_actions=2"), "{text}");
-        assert!(text.contains("action_blocked"), "{text}");
-        assert!(text.contains("outcome_not_recorded"), "{text}");
-        assert!(!text.contains("private-workload"), "{text}");
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        for (line, total, phase, effect) in [
+            (lines.first(), 1, "attempt", "action_blocked"),
+            (lines.get(1), 2, "outcome", "outcome_not_recorded"),
+        ] {
+            let line = line.ok_or(TestError::Missing("ledger failure log line"))?;
+            assert!(line.contains("source=harw::dod::warden_audit"), "{line}");
+            assert!(
+                line.contains(&format!(
+                    "warden_action_ledger_append_failures_total={total}"
+                )),
+                "{line}"
+            );
+            assert!(line.contains(&format!("phase=\"{phase}\"")), "{line}");
+            assert!(line.contains(&format!("effect=\"{effect}\"")), "{line}");
+            assert!(!line.contains("warden_unaudited_actions"), "{line}");
+            assert!(!line.contains("private-workload"), "{line}");
+        }
         Ok(())
     }
 

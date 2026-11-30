@@ -23,17 +23,11 @@
 //! unabhängigen Deskriptor) bleibt hier keine Lücke zwischen Typprüfung und
 //! Lesen.
 //!
-//! # Bewusste Ausnahme von „kein direkter `std::fs`-Zugriff“
-//! Das Öffnen geschieht über `std::fs::OpenOptions`, nicht über
-//! `ReadScope::open`, weil Letzteres keine Öffnungsflags annimmt. Die
-//! Bereichsentscheidung bleibt vollständig bei `ReadScope::resolve`;
-//! geöffnet wird nur dessen geprüftes, kanonisches Ergebnis — genau wie in
-//! `ReadScope::open`.
-//!
-//! # Warum das Literal `0o4000`
-//! `O_NONBLOCK` ist auf Linux (x86_64, aarch64; `asm-generic`) ABI-stabil
-//! `0o4000`. Dieselbe Begründung wie in `harw-dod-scanreport`: keine neue
-//! Abhängigkeit für eine plattformweit feste Konstante.
+//! # Öffnungsflags und Lesebereich
+//! `rustix` liefert die Öffnungsflags für das Unix-Zielsystem, da
+//! `ReadScope::open` keine Öffnungsflags annimmt. `ReadScope::resolve`
+//! bestimmt weiterhin den Lesebereich und liefert den geprüften,
+//! kanonischen Pfad.
 //!
 //! # Restrisiko
 //! Zwischen `resolve` und dem Öffnen kann ein Angreifer mit Schreibrecht auf
@@ -55,16 +49,14 @@
 //! let content = read_regular_file(&scope, Path::new("/srv/projekt/Cargo.lock"))?;
 //! ```
 
+use std::fs::File;
 use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use harw_dod_cap::{ReadScope, SensorError};
+use rustix::fs::{Mode, OFlags};
 
 use crate::fault::SourceFault;
-
-/// `O_NONBLOCK` (Linux), siehe Moduldoku für das Literal.
-const O_NONBLOCK: i32 = 0o4000;
 
 /// Liest eine reguläre Datei im Lesebereich vollständig als UTF-8.
 ///
@@ -95,11 +87,13 @@ pub(crate) fn read_regular_file(scope: &ReadScope, path: &Path) -> Result<String
         _ => SourceFault::Unreadable,
     })?;
 
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open(canonical)
-        .map_err(|_| SourceFault::Unreadable)?;
+    let fd = rustix::fs::open(
+        canonical,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| SourceFault::Unreadable)?;
+    let file = File::from(fd);
     let metadata = file.metadata().map_err(|_| SourceFault::Unreadable)?;
     if !metadata.file_type().is_file() {
         return Err(SourceFault::NotRegularFile);

@@ -3551,6 +3551,7 @@ dependencies = [
  "harw-types",
  "harw-untrusted-text",
  "jiff 0.2.37",
+ "rustix 1.1.5",
  "semver",
  "serde",
  "serde_json",

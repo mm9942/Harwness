@@ -1,10 +1,11 @@
 //! An update witness supplied by the administrator's database updater.
 
+use std::fs::File;
 use std::io::{ErrorKind, Read as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 
 use harw_dod_cap::{ReadScope, SensorError};
 use jiff::{SignedDuration, Timestamp};
+use rustix::fs::{Mode, OFlags};
 
 use crate::config::AdvisoryConfig;
 use crate::sensor::STALE_DATABASE_AGE;
@@ -14,8 +15,6 @@ use crate::sensor::STALE_DATABASE_AGE;
 pub const DATABASE_FRESHNESS_FILE: &str = ".harw-advisory-updated-at";
 
 const MAX_WITNESS_BYTES: u64 = 64;
-const O_NONBLOCK: i32 = 0o4000;
-const O_NOFOLLOW: i32 = 0o400000;
 
 /// Freshness of the configured database according to its independent updater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,13 +64,13 @@ impl AdvisoryConfig {
             Err(error) if error.kind() == ErrorKind::NotFound => return DatabaseFreshness::Missing,
             _ => return DatabaseFreshness::Degraded,
         }
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK | O_NOFOLLOW)
-            .open(root.join(DATABASE_FRESHNESS_FILE))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return DatabaseFreshness::Missing,
+        let file = match rustix::fs::open(
+            root.join(DATABASE_FRESHNESS_FILE),
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return DatabaseFreshness::Missing,
             Err(_) => return DatabaseFreshness::Degraded,
         };
         if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
@@ -101,5 +100,36 @@ impl AdvisoryConfig {
         } else {
             DatabaseFreshness::Fresh(age)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Fixture, TestResult, ctx};
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn test_review_d1_fresh_witness_must_be_a_regular_file() -> TestResult {
+        let fixture = Fixture::new()?;
+        let config = AdvisoryConfig {
+            db_path: fixture.db(),
+            lockfiles: Vec::new(),
+            max_advisories: 1,
+        };
+        fs::create_dir_all(config.db_path.join("crates")).map_err(ctx("advisory database"))?;
+        let now = Timestamp::from_second(1_700_000_000).map_err(ctx("clock"))?;
+        let witness = config.db_path.join(DATABASE_FRESHNESS_FILE);
+        fs::write(&witness, "2023-11-14T22:13:20Z\n").map_err(ctx("write fresh witness"))?;
+        assert_eq!(
+            config.database_freshness(now),
+            DatabaseFreshness::Fresh(SignedDuration::ZERO)
+        );
+
+        let target = config.db_path.join("actual-witness");
+        fs::rename(&witness, &target).map_err(ctx("move valid witness"))?;
+        symlink(&target, &witness).map_err(ctx("link to valid witness"))?;
+        assert_eq!(config.database_freshness(now), DatabaseFreshness::Degraded);
+        Ok(())
     }
 }

@@ -4216,7 +4216,7 @@ egress_allow_cidrs = []
     }
 
     #[test]
-    fn test_coverage_reports_probe_and_advisory_state_without_findings() -> TestResult {
+    fn test_review_d1_coverage_reports_probe_and_advisory_state_without_findings() -> TestResult {
         use harw_dod_client::{CoverageState, SourceCoverage};
         let home = tempfile::tempdir().map_err(ctx("fixture"))?;
         let db_path = home.path().join("advisories");
@@ -4226,7 +4226,9 @@ egress_allow_cidrs = []
             db_path,
             max_advisories: 1,
         };
-        let plan = container_plan::plan(ContainerSensorMode::Auto, home.path(), home.path());
+        let cgroup_root = home.path().join("cgroup");
+        std::fs::create_dir(&cgroup_root).map_err(ctx("cgroup root"))?;
+        let plan = container_plan::plan(ContainerSensorMode::Auto, &cgroup_root, home.path());
         let mut watch = container_plan::UnsupportedLayoutWatch::from_plan(&plan);
         let health_path = home.path().join("health.json");
         let mut health =
@@ -4265,9 +4267,10 @@ egress_allow_cidrs = []
             CoverageState::Missing
         );
 
-        std::fs::create_dir(home.path().join("docker")).map_err(ctx("late layout"))?;
+        let docker = cgroup_root.join("docker");
+        std::fs::create_dir(&docker).map_err(ctx("late layout"))?;
         assert_eq!(
-            watch.poll(home.path()),
+            watch.poll(&cgroup_root),
             [container_plan::UnsupportedLayout::DockerCgroupfs]
         );
         let witness = advisory
@@ -4301,12 +4304,37 @@ egress_allow_cidrs = []
             report(&watch, None, true)?.docker_cgroupfs,
             CoverageState::Degraded
         );
-        std::fs::remove_dir(home.path().join("docker"))
-            .map_err(ctx("remove unsupported layout"))?;
-        assert!(watch.poll(home.path()).is_empty());
+        let moved_root = home.path().join("moved-cgroup");
+        std::fs::rename(&cgroup_root, &moved_root).map_err(ctx("remove cgroup root"))?;
+        assert!(watch.poll(&cgroup_root).is_empty());
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::Degraded
+        );
+        std::fs::rename(&moved_root, &cgroup_root).map_err(ctx("restore cgroup root"))?;
+        assert!(
+            watch.poll(&cgroup_root).is_empty(),
+            "the layout's return continues the same impaired episode"
+        );
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::Unsupported
+        );
+        std::fs::remove_dir(&docker).map_err(ctx("remove unsupported layout"))?;
+        assert!(watch.poll(&cgroup_root).is_empty());
         assert_eq!(
             report(&watch, None, true)?.docker_cgroupfs,
             CoverageState::NotDetected
+        );
+        std::fs::remove_dir(&cgroup_root).map_err(ctx("remove empty cgroup root"))?;
+        assert_eq!(
+            watch.poll(&cgroup_root),
+            [container_plan::UnsupportedLayout::DockerCgroupfs],
+            "confirmed absence re-arms the degraded finding"
+        );
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::Degraded
         );
         Ok(())
     }

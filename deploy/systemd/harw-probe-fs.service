@@ -6,6 +6,7 @@ Description=Harw-DoD filesystem probe (unavailable)
 Documentation=man:harw-probe-fs(1)
 ConditionPathExists=!/
 After=harw-sentinel.service
+PartOf=harw-dod.target
 
 [Service]
 Type=simple
