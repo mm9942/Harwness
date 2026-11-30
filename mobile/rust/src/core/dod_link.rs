@@ -47,6 +47,18 @@ impl DodLink {
     }
 }
 
+impl Drop for DodLink {
+    fn drop(&mut self) {
+        retire(self.port.get_mut());
+    }
+}
+
+fn retire(slot: &mut Option<RemotePort>) {
+    if let Some(port) = slot.take() {
+        port.connection().abort_transport();
+    }
+}
+
 fn has_feature(hello: &HelloAck, feature: &str) -> bool {
     hello.features.iter().any(|name| name == feature)
 }
@@ -134,6 +146,7 @@ impl MobileCore {
                 if hello.host_epoch != link.backend.host_epoch()
                     || !has_feature(hello, features::DOD_READ_V1)
                 {
+                    connected.abort_transport();
                     return Err(denied());
                 }
                 *slot = Some(RemotePort::new(connected));
@@ -155,18 +168,19 @@ impl MobileCore {
                 // This RPC error can describe just the optional feature.
                 Ok(Err(PortError::Revoked)) => Err(denied()),
                 Ok(Err(error @ (PortError::Transport(_) | PortError::Protocol(_)))) => {
-                    *slot = None;
+                    retire(&mut slot);
                     Err(error.into())
                 }
                 Ok(Err(error)) => Err(error.into()),
                 Err(_) => {
                     // Dropping the optional stream bounds pending allocations
                     // without deleting live request IDs from the main session.
-                    *slot = None;
+                    retire(&mut slot);
                     Err(unavailable())
                 }
             };
             if !shared.state().same_link(&link) {
+                retire(&mut slot);
                 return Err(MobileError::Disconnected);
             }
             result

@@ -156,9 +156,9 @@ internal fun DodScreen(
                 DodSection.Incidents -> incidents(inbox) { journalAfter = it }
                 DodSection.Decisions -> decisions(snapshot) { journalAfter = it }
                 DodSection.Inbox -> operatorInbox(
-                    inbox, ready?.value?.pagingSupported == true,
-                    ready?.value?.answerSupported == true && inbox?.answerScope != null, answer,
-                    confirmationError, ready?.receiptRequested, !loading && !authorization.busy && scope != null && snapshot.healthStale == false &&
+                    inbox, ready.value.pagingSupported,
+                    ready.value.answerSupported && inbox?.answerScope != null, answer,
+                    confirmationError, ready.receiptRequested, !loading && !authorization.busy && scope != null && snapshot.healthStale == false &&
                         snapshot.source == "system", questionAfter, { questionAfter = it },
                     onRefresh = { refresh++ },
                     onAcknowledge = { pending -> scope?.let { connection.dodAnswers.acknowledgeUnknown(it, pending) } },

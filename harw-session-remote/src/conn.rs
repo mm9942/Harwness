@@ -59,6 +59,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::RemoteError;
@@ -462,6 +463,7 @@ impl Drop for RemoteFrames {
 pub struct RemoteConnection {
     shared: Arc<Shared>,
     out: mpsc::Sender<RequestEnvelope>,
+    driver: AbortHandle,
     hello: HelloAck,
     // Only set by the successful NodeTransport upgrade, never from a hello
     // field, a Unix socket, or a caller-provided raw I/O stream.
@@ -497,6 +499,13 @@ impl RemoteConnection {
     #[must_use]
     pub fn peer_revoked(&self) -> bool {
         self.shared.peer_revoked.load(Ordering::Acquire)
+    }
+
+    /// Retire an optional isolated stream without waiting for its peer to
+    /// acknowledge a close frame. Resolve its pending calls and attachments.
+    pub fn abort_transport(&self) {
+        self.shared.finish(&PortError::Transport("connection retired locally".to_owned()));
+        self.driver.abort();
     }
 
     pub(crate) fn require_cloud_files(&self) -> Result<(), PortError> {
@@ -724,10 +733,11 @@ where
         };
         task_shared.finish(&end);
     }));
-
+    let driver = supervisor.abort_handle();
     let mut connection = RemoteConnection {
         shared,
         out,
+        driver,
         hello: HelloAck {
             wire_minor: 0,
             features: Vec::new(),
@@ -755,14 +765,15 @@ where
     if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR {
         connection.hello.features.retain(|f| f != features::CLOUD_FILES_V1);
     }
-    // After hello the socket supervisor has the normal connection lifetime.
-    // Before then a dropped or refused attempt must tear down the transport.
+    // Before hello, the RAII supervisor aborts a canceled or failed attempt.
+    // After hello, retain an explicit abort handle for bounded optional-stream retirement.
     drop(supervisor.detach());
     Ok(connection)
 }
 
 fn hello_error(error: PortError) -> RemoteError {
     RemoteError::Connect(format!("session.hello failed: {error}"))
+
 }
 
 fn upgrade_error(error: UpgradeError) -> RemoteError {
@@ -1020,6 +1031,47 @@ mod tests {
         assert!(shared.on_response(ok_response("c1".into(), Value::Null)).is_ok());
         assert!(matches!(shared.on_response(ok_response("c1".into(), Value::Null)), Err(PortError::Protocol(_))));
         assert!(matches!(shared.on_response(ok_response("c99".into(), Value::Null)), Err(PortError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn retiring_an_isolated_transport_resolves_its_pending_request() -> Result<(), Box<dyn std::error::Error>> {
+        use harw_session_ws::codec::{encode_response, ok_response};
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let (received, pending) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(hello, &WsLimits::default()).map_err(|_| "decode hello")? else {
+                return Err("expected hello");
+            };
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: Vec::new(),
+                host_epoch: 0,
+                granted: ClientCaps::OBSERVE,
+            };
+            let response = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "encode hello ack")?);
+            server.send(encode_response(&response).map_err(|_| "encode response")?).await.map_err(|_| "write hello")?;
+            server.next().await.ok_or("missing pending call")?.map_err(|_| "read pending call")?;
+            received.send(()).map_err(|_| "missing request observer")?;
+            assert!(!matches!(server.next().await, Some(Ok(harw_session_ws::Message::Text(_)))));
+            Ok::<_, &'static str>(())
+        });
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let connection = start(ws, &ConnectOptions::new("DoD fixture"), None, false).await?;
+        let request = connection.request("dod.snapshot", Value::Null, Effect::None);
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => panic!("unexpected early result: {}", result.err().map_or_else(|| "success".into(), |err| err.to_string())),
+            result = pending => result?,
+        }
+        connection.abort_transport();
+        assert!(matches!(request.await, Err(PortError::Transport(_))));
+        assert!(!connection.peer_revoked());
+        assert!(lock(&connection.shared.state).pending.is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
+        Ok(())
     }
 
     #[tokio::test]
