@@ -16,7 +16,11 @@ use rustix::net::{
 };
 
 pub(crate) const PROBE: u8 = b'P';
-pub(crate) const OPEN: u8 = b'O';
+pub(crate) const PREPARE: u8 = b'T';
+pub(crate) const PREPARED: u8 = b'W';
+pub(crate) const COMMIT: u8 = b'M';
+pub(crate) const CANCEL: u8 = b'X';
+pub(crate) const STARTED: u8 = b'S';
 pub(crate) const RECOVER: u8 = b'R';
 pub(crate) const CLOSE: u8 = b'C';
 pub(crate) const READY: u8 = b'Y';
@@ -91,33 +95,93 @@ pub(crate) struct Lease {
     closing: bool,
 }
 
-impl Lease {
-    pub(crate) fn open(
+/// A stopped, uncommitted lease. Dropping this socket cancels it.
+pub(crate) struct PreparedLease {
+    pub(crate) id: String,
+    socket: UnixStream,
+}
+
+impl PreparedLease {
+    pub(crate) fn prepare(
         path: &Path,
         uid: u32,
         authority: &LauncherIdentity,
-        id: &str,
         size: TerminalSize,
     ) -> io::Result<Self> {
         let mut socket = connect(path, uid)?;
-        let mut request = Vec::with_capacity(69);
-        request.push(OPEN);
+        let mut request = Vec::with_capacity(37);
+        request.push(PREPARE);
         request.extend_from_slice(authority);
-        request.extend_from_slice(id.as_bytes());
         request.extend_from_slice(&size.rows.to_be_bytes());
         request.extend_from_slice(&size.cols.to_be_bytes());
         socket.write_all(&request)?;
-        let master = receive_pty(&socket)?;
-        socket.set_nonblocking(true)?;
-        Ok(Self {
+        let (marker, id) = receive_prepared(&mut socket)?;
+        if marker != PREPARED || !crate::state::valid_id(&id) {
+            return Err(io::Error::other(
+                "terminal launcher did not prepare a lease",
+            ));
+        }
+        Ok(Self { id, socket })
+    }
+
+    /// Write only the commit byte, at the caller's live authority decision.
+    pub(crate) fn commit(&mut self) -> io::Result<()> {
+        let count = rustix::net::send(
+            &self.socket,
+            &[COMMIT],
+            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+        )?;
+        if count == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::other("terminal commit byte was not accepted"))
+        }
+    }
+
+    pub(crate) fn cancel(mut self) {
+        let _ = self.socket.write_all(&[CANCEL]);
+    }
+
+    pub(crate) fn started(mut self) -> io::Result<Lease> {
+        let master = receive_pty(&self.socket)?;
+        let mut marker = [0];
+        self.socket.read_exact(&mut marker)?;
+        if marker != [STARTED] {
+            return Err(io::Error::other(
+                "terminal launcher could not release the exec image",
+            ));
+        }
+        self.socket.set_nonblocking(true)?;
+        Ok(Lease {
             master: master.into(),
-            socket,
+            socket: self.socket,
             exit: [0; 6],
             exit_read: 0,
             closing: false,
         })
     }
+}
 
+fn receive_prepared(socket: &mut UnixStream) -> io::Result<(u8, String)> {
+    let mut marker = [0];
+    socket.read_exact(&mut marker)?;
+    if marker != [PREPARED] {
+        return Err(io::Error::other("terminal launcher refused prepare"));
+    }
+    let mut id = [0; 32];
+    socket.read_exact(&mut id)?;
+    Ok((
+        marker[0],
+        String::from_utf8(id.to_vec()).map_err(io::Error::other)?,
+    ))
+}
+
+pub(crate) fn send_prepared(mut socket: &UnixStream, id: &str) -> io::Result<()> {
+    socket.write_all(&[PREPARED])?;
+    socket.write_all(id.as_bytes())
+}
+
+impl Lease {
     pub(crate) fn close(&mut self) -> io::Result<()> {
         if !self.closing {
             self.socket.write_all(&[CLOSE])?;

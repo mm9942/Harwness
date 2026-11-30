@@ -10,6 +10,7 @@ publish.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 blake3 = { workspace = true }
+cap-std = { workspace = true }
 harw-protocol = { path = "../harw-protocol" }
 harw-types = { path = "../harw-types" }
 harw-job-core = { path = "../harw-job-core" }

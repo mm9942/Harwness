@@ -1,6 +1,7 @@
 //! Fixed-profile launcher. Run under the provisioned, unprivileged shell UID.
 
 mod cgroup;
+mod leases;
 
 use std::fs::Permissions;
 use std::io::{self, Read as _, Write as _};
@@ -11,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use harw_job_core::{EnforcementState, ExitOutcome};
-use harw_job_exec::{CgroupJoin, ExecPlanV1, TerminalSetup, TrampolineCommand};
+use harw_job_exec::{CgroupJoin, ExecPlanV1, TerminalSetup, TerminalTrace, TrampolineCommand};
 use harw_job_linux::{LinuxProcess, RlimitResource, RlimitSet, RlimitValue, SignalKind};
 use harw_protocol::terminal::TerminalSize;
 use rustix::event::{PollFd, PollFlags, poll};
@@ -25,6 +26,7 @@ use serde::Deserialize;
 
 use crate::{local, state};
 use cgroup::{Cgroups, OwnedCgroup};
+use leases::Leases;
 
 const MAX_WORKERS: usize = 12;
 const MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
@@ -38,6 +40,7 @@ struct Config {
     account: String,
     program: PathBuf,
     args: Vec<String>,
+    probe_args: Vec<String>,
     workspace: PathBuf,
     cgroup_root: PathBuf,
     state_dir: PathBuf,
@@ -61,11 +64,9 @@ impl Config {
             || config.gateway_uid == 0
             || config.gateway_uid == caller
             || !state::valid_profile(&config.account)
-            || config.args.len() > 8
-            || config
-                .args
-                .iter()
-                .any(|arg| arg.len() > 256 || arg.contains('\0'))
+            || !valid_args(&config.args)
+            || config.probe_args.is_empty()
+            || !valid_args(&config.probe_args)
             || config.workspace.canonicalize()? != config.workspace
             || !workspace.is_dir()
             || workspace.uid() != caller
@@ -98,7 +99,7 @@ struct Launcher {
     authority: local::LauncherIdentity,
     healthy: AtomicBool,
     sessions: AtomicUsize,
-    starting: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    leases: std::sync::Mutex<Leases>,
 }
 
 /// Serve the one fixed profile defined in the root-owned configuration file.
@@ -113,14 +114,18 @@ pub fn serve(config: &Path) -> io::Result<()> {
             "terminal launcher capabilities were not dropped",
         ));
     }
-    let cgroups = Cgroups::open(&config.cgroup_root, config.state_dir.clone())?;
+    let cgroups = Cgroups::open(
+        &config.cgroup_root,
+        &config.workspace,
+        config.state_dir.clone(),
+    )?;
     let launcher = Arc::new(Launcher {
         authority: cgroups.authority()?,
         config,
         cgroups,
         healthy: AtomicBool::new(true),
         sessions: AtomicUsize::new(0),
-        starting: Default::default(),
+        leases: std::sync::Mutex::new(Leases::new()),
     });
     launcher.probe()?;
     let socket = &launcher.config.socket;
@@ -168,12 +173,13 @@ impl Drop for Slot<'_> {
 impl Launcher {
     fn probe(&self) -> io::Result<()> {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let mut process = self.launch(
+        let (mut process, trace) = self.prepare(
             &id,
             TerminalSize { rows: 24, cols: 80 },
-            Path::new("/usr/bin/true"),
-            &[],
+            &self.config.probe_args,
         )?;
+        trace.confirm_exec(Duration::from_secs(1))?;
+        trace.release()?;
         let passed = process
             .child
             .wait_timeout(Duration::from_secs(1))
@@ -181,7 +187,9 @@ impl Launcher {
             == Some(ExitOutcome::Exited(0));
         process.finish()?;
         if !passed {
-            return Err(io::Error::other("terminal sandbox startup probe failed"));
+            return Err(io::Error::other(
+                "configured terminal program failed its sandbox startup probe",
+            ));
         }
         Ok(())
     }
@@ -203,21 +211,18 @@ impl Launcher {
         if authority != self.authority {
             return Err(io::Error::other("terminal launcher custody changed"));
         }
-        let mut id = [0; 32];
-        socket.read_exact(&mut id)?;
-        let id = std::str::from_utf8(&id).map_err(other)?;
-        if !state::valid_id(id) {
-            return Err(io::Error::other("invalid terminal lease"));
-        }
         if opcode == [local::RECOVER] {
-            let current = self.starting.lock().map_err(other)?;
-            return socket.write_all(&[if !current.contains(id) && self.cgroups.cleaned(id) {
-                local::READY
-            } else {
-                local::FAILED
-            }]);
+            let mut id = [0; 32];
+            socket.read_exact(&mut id)?;
+            let id = std::str::from_utf8(&id).map_err(other)?;
+            if !state::valid_id(id) {
+                return Err(io::Error::other("invalid terminal lease"));
+            }
+            let mut leases = self.leases.lock().map_err(other)?;
+            let cleaned = !leases.cancel_active(id) && self.cgroups.cleaned(id);
+            return socket.write_all(&[if cleaned { local::READY } else { local::FAILED }]);
         }
-        if opcode != [local::OPEN] {
+        if opcode != [local::PREPARE] {
             return Err(io::Error::other("invalid terminal launcher request"));
         }
         let mut dimensions = [0; 4];
@@ -228,28 +233,46 @@ impl Launcher {
         }
         .validate()
         .map_err(other)?;
-        {
-            let mut active = self.starting.lock().map_err(other)?;
-            if !self.cgroups.cleaned(id) || !active.insert(id.to_owned()) {
-                return Err(io::Error::other("terminal lease id already owned"));
-            }
-        }
-        let result = self.run_lease(socket, id, size);
-        self.starting.lock().map_err(other)?.remove(id);
-        if !self.cgroups.cleaned(id) {
+        let id = self.leases.lock().map_err(other)?.prepare(socket)?;
+        let result = self.run_lease(socket, &id, size);
+        let mut leases = self.leases.lock().map_err(other)?;
+        if !self.cgroups.cleaned(&id) {
             self.healthy.store(false, Ordering::Release);
             tracing::error!(
                 terminal_id = id,
                 "terminal launcher requires exact cgroup recovery"
             );
         }
+        leases.retire(&id);
         result
     }
 
-    fn run_lease(&self, socket: &UnixStream, id: &str, size: TerminalSize) -> io::Result<()> {
-        let mut process = self.launch(id, size, &self.config.program, &self.config.args)?;
+    fn run_lease(&self, mut socket: &UnixStream, id: &str, size: TerminalSize) -> io::Result<()> {
+        if !self.cgroups.cleaned(id) {
+            return Err(io::Error::other("terminal lease id already owned"));
+        }
+        let (mut process, trace) = self.prepare(id, size, &self.config.args)?;
         let readiness = process.child.readiness_fd().map_err(other)?;
+        local::send_prepared(socket, id)?;
+        let mut decision = [0];
+        socket.read_exact(&mut decision)?;
+        if decision == [local::CANCEL] {
+            process.finish()?;
+            return Ok(());
+        }
+        if decision != [local::COMMIT] || socket_disconnected(socket)? {
+            return Err(io::Error::other("terminal lease was not committed"));
+        }
+        self.leases.lock().map_err(other)?.commit(id)?;
+        trace.confirm_exec(Duration::from_secs(1))?;
+        if socket_disconnected(socket)? {
+            return Err(io::Error::other(
+                "terminal lease disconnected before exec release",
+            ));
+        }
         local::send_pty(socket, &process.master)?;
+        trace.release()?;
+        socket.write_all(&[local::STARTED])?;
         let mut descriptors = [
             PollFd::new(socket, PollFlags::IN),
             PollFd::new(&readiness, PollFlags::IN),
@@ -270,14 +293,14 @@ impl Launcher {
         local::send_outcome(socket, outcome)
     }
 
-    fn launch(
+    fn prepare(
         &self,
         id: &str,
         size: TerminalSize,
-        program: &Path,
         args: &[String],
-    ) -> io::Result<Process<'_>> {
+    ) -> io::Result<(Process<'_>, TerminalTrace)> {
         let group = self.cgroups.create(id)?;
+        let workspace = group.workspace()?;
         let (master, slave) = open_pty(size)?;
         let mut limits = RlimitSet::new();
         limits.set(RlimitResource::Core, RlimitValue::fixed(0));
@@ -286,8 +309,8 @@ impl Launcher {
             RlimitResource::FileSize,
             RlimitValue::fixed(256 * 1024 * 1024),
         );
-        let mut plan = ExecPlanV1::new(program)
-            .with_args(args)
+        let mut plan = ExecPlanV1::new(&self.config.program)
+            .with_args(shell_arguments(&self.config.program, args))
             .with_rlimits(limits)
             .with_cgroup(CgroupJoin {
                 root: self.cgroups.root().into(),
@@ -296,8 +319,10 @@ impl Launcher {
             });
         plan.terminal = Some(TerminalSetup {
             uid: self.config.uid,
-            cgroup_kernel_id: group.inode,
-            workspace: self.config.workspace.clone(),
+            supervisor_pid: std::process::id(),
+            cgroup: group.placement.clone(),
+            workspace: workspace.clone(),
+            workspace_identity: group.workspace_identity()?,
         });
         let mut launch =
             TrampolineCommand::new(&self.config.trampoline, &plan, self.cgroups.state_dir())
@@ -308,49 +333,70 @@ impl Launcher {
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("LANG", "C.UTF-8")
-                .env("HOME", &self.config.workspace)
-                .env("TMPDIR", &self.config.workspace)
+                .env("HOME", &workspace)
+                .env("TMPDIR", &workspace)
+                .env("HISTFILE", "/dev/null")
+                .env("HISTSIZE", "0")
+                .env("HISTFILESIZE", "0")
                 .env("USER", &self.config.account)
                 .env("LOGNAME", &self.config.account)
                 .env("TERM", "xterm-256color")
-                .current_dir(&self.config.workspace)
+                .current_dir(&workspace)
                 .stdin(Stdio::from(slave.try_clone()?))
                 .stdout(Stdio::from(slave.try_clone()?))
                 .stderr(Stdio::from(slave));
             let (child, _) = LinuxProcess::spawn(command).map_err(other)?;
-            let mut process = Process {
+            let process = Process {
                 master,
                 child,
                 group,
                 finished: false,
             };
-            let deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                if launch.read_report().map_err(other)?.is_some_and(|report| {
-                    [
-                        report.filesystem,
-                        report.resource_limits,
-                        report.no_new_privs,
-                        report.capabilities,
-                        report.network,
-                    ]
-                    .iter()
-                    .all(|state| *state == EnforcementState::Enforced)
-                }) {
-                    return Ok(process);
-                }
-                if process.child.try_status().map_err(other)?.is_some()
-                    || Instant::now() >= deadline
-                {
-                    return Err(io::Error::other("terminal trampoline did not prove setup"));
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            let trace = TerminalTrace::wait_prepared(&process.child, Duration::from_secs(1))?;
+            let fully_enforced = launch.read_report().map_err(other)?.is_some_and(|report| {
+                [
+                    report.filesystem,
+                    report.resource_limits,
+                    report.no_new_privs,
+                    report.capabilities,
+                    report.network,
+                ]
+                .iter()
+                .all(|state| *state == EnforcementState::Enforced)
+            });
+            if !fully_enforced {
+                return Err(io::Error::other("terminal trampoline did not prove setup"));
             }
+            Ok((process, trace))
         })();
         launch.discard_plan();
         launch.remove_report();
         result
     }
+}
+
+fn valid_args(args: &[String]) -> bool {
+    args.len() <= 8
+        && args
+            .iter()
+            .all(|arg| arg.len() <= 256 && !arg.contains('\0'))
+}
+
+fn shell_arguments(program: &Path, args: &[String]) -> Vec<String> {
+    let mut configured = Vec::new();
+    if program.file_name().is_some_and(|name| name == "bash") {
+        configured.extend(["--noprofile".into(), "--norc".into()]);
+    }
+    configured.extend(args.iter().cloned());
+    configured
+}
+
+fn socket_disconnected(socket: &UnixStream) -> io::Result<bool> {
+    let mut fds = [PollFd::new(socket, PollFlags::RDHUP)];
+    poll(&mut fds, Some(&rustix::event::Timespec::default()))?;
+    Ok(fds[0]
+        .revents()
+        .intersects(PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL))
 }
 
 struct Process<'a> {

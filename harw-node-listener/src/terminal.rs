@@ -20,7 +20,7 @@ use harw_types::{AuthStrength, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
@@ -34,15 +34,11 @@ const OUTPUT_TURN: Duration = Duration::from_millis(25);
 #[derive(Clone)]
 pub(crate) struct TerminalRoute {
     service: Arc<TerminalService>,
-    slots: Arc<Semaphore>,
 }
 
 impl TerminalRoute {
     pub(crate) fn new(service: Arc<TerminalService>) -> Self {
-        Self {
-            service,
-            slots: Arc::new(Semaphore::new(32)),
-        }
+        Self { service }
     }
 
     pub(crate) async fn upgrade<B: Send + 'static>(
@@ -88,9 +84,6 @@ impl TerminalRoute {
         {
             return upgrade::rejection_response(&error);
         }
-        let Ok(slot) = self.slots.try_acquire_owned() else {
-            return status(StatusCode::SERVICE_UNAVAILABLE, "");
-        };
         let Ok(port) = handler.host.connect(identity) else {
             return status(StatusCode::FORBIDDEN, "");
         };
@@ -116,9 +109,17 @@ impl TerminalRoute {
             key_fingerprint,
             node: self.service.node().clone(),
         };
-        let Ok(access) = blocking(move || self.service.access(terminal_identity, current)).await
-        else {
-            return status(StatusCode::FORBIDDEN, "");
+        let service = self.service;
+        let (access, slot) = match blocking(move || {
+            let access = service.access(terminal_identity, current)?;
+            let slot = access.reserve_socket()?;
+            Ok((access, slot))
+        })
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(Refusal::Denied) => return status(StatusCode::FORBIDDEN, ""),
+            Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, ""),
         };
         let config = WebSocketConfig::default()
             .read_buffer_size(MAX_TERMINAL_BINARY_BYTES)

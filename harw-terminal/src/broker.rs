@@ -1,6 +1,6 @@
 //! The gateway owns grant checks, the generation fence and bounded I/O.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,8 @@ const LIMITS: TerminalLimits = TerminalLimits {
 };
 const MAX_RECORDS: usize = 32;
 const MAX_LISTED: usize = 8;
+const TERMINAL_SOCKETS_PER_DEVICE: u8 = 4;
+const TERMINAL_SOCKETS_PER_NODE: u8 = 32;
 const MAX_PROFILES: usize = 8;
 const MAX_GRANTS: usize = 128;
 const MAX_CONFIG_BYTES: u64 = 128 * 1024;
@@ -81,6 +83,18 @@ impl GrantPolicy {
         }
         Ok(())
     }
+
+    fn revision_for(&self, identity: &TerminalIdentity, profile: &str) -> Option<u64> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        self.grants
+            .iter()
+            .any(|grant| {
+                &grant.identity == identity
+                    && grant.profile == profile
+                    && now < grant.expires_unix_secs
+            })
+            .then_some(self.revision)
+    }
 }
 
 /// Terminal grants managed independently from session roles and file grants.
@@ -128,6 +142,36 @@ impl TerminalGrantTable {
 
     fn revision(&self, identity: &TerminalIdentity, profile: &str) -> Option<u64> {
         let mut policy = self.policy.lock().ok()?;
+        self.revision_of(&mut policy, identity, profile)
+    }
+
+    fn commit_at_revision<T>(
+        &self,
+        identity: &TerminalIdentity,
+        profile: &str,
+        expected: u64,
+        current: impl FnOnce() -> bool,
+        commit: impl FnOnce() -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let mut policy = self.policy.lock().map_err(|_| Refusal::Denied)?;
+        if self.revision_of(&mut policy, identity, profile) != Some(expected)
+            || !current()
+            || policy.revision_for(identity, profile) != Some(expected)
+        {
+            return Err(Refusal::Denied);
+        }
+        // Serialize in-process replacement with the final enrollment check and
+        // the one-byte nonblocking launcher commit. No disk or setup follows
+        // the final authorization check before that send.
+        commit()
+    }
+
+    fn revision_of(
+        &self,
+        policy: &mut GrantPolicy,
+        identity: &TerminalIdentity,
+        profile: &str,
+    ) -> Option<u64> {
         if let Some(file) = &self.file {
             let next: GrantPolicy = load_trusted(file).ok()?;
             next.validate().ok()?;
@@ -138,16 +182,7 @@ impl TerminalGrantTable {
             }
             *policy = next;
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        policy
-            .grants
-            .iter()
-            .any(|grant| {
-                &grant.identity == identity
-                    && grant.profile == profile
-                    && now < grant.expires_unix_secs
-            })
-            .then_some(policy.revision)
+        policy.revision_for(identity, profile)
     }
 }
 
@@ -363,6 +398,7 @@ pub struct TerminalService {
     grants: Arc<TerminalGrantTable>,
     state: state::State,
     sessions: Mutex<BTreeMap<String, Session>>,
+    route_sockets: Mutex<HashMap<DeviceId, u8>>,
 }
 
 impl TerminalService {
@@ -436,6 +472,7 @@ impl TerminalService {
             grants: config.grants,
             state,
             sessions: Mutex::new(sessions),
+            route_sockets: Mutex::new(HashMap::new()),
         });
         let weak = Arc::downgrade(&broker);
         std::thread::Builder::new()
@@ -584,6 +621,25 @@ fn tick(session: &mut Session) -> bool {
     false
 }
 
+/// Retains one terminal socket slot for the lifetime of an upgraded route.
+pub struct TerminalSocketPermit {
+    broker: Arc<TerminalService>,
+    device: DeviceId,
+}
+
+impl Drop for TerminalSocketPermit {
+    fn drop(&mut self) {
+        if let Ok(mut sockets) = self.broker.route_sockets.lock()
+            && let Some(count) = sockets.get_mut(&self.device)
+        {
+            *count -= 1;
+            if *count == 0 {
+                sockets.remove(&self.device);
+            }
+        }
+    }
+}
+
 /// A transport-verified connection's authority. Attachments retain its current-identity fence.
 #[derive(Clone)]
 pub struct TerminalAccess {
@@ -601,6 +657,37 @@ impl TerminalAccess {
             .grants
             .revision(&self.identity, profile)
             .ok_or(Refusal::Denied)
+    }
+
+    fn eligible(&self) -> bool {
+        self.broker
+            .profiles
+            .keys()
+            .any(|id| self.revision(id).is_ok())
+    }
+
+    /// Recheck eligibility before taking a bounded slot for the entire socket.
+    /// Launcher health is negotiated in the separate Ready exchange.
+    pub fn reserve_socket(&self) -> Result<TerminalSocketPermit, Refusal> {
+        if !self.eligible() {
+            return Err(Refusal::Denied);
+        }
+        let mut sockets = self
+            .broker
+            .route_sockets
+            .lock()
+            .map_err(|_| Refusal::Unavailable)?;
+        let device = self.identity.device.clone();
+        if sockets.get(&device).copied().unwrap_or(0) >= TERMINAL_SOCKETS_PER_DEVICE
+            || sockets.values().copied().sum::<u8>() >= TERMINAL_SOCKETS_PER_NODE
+        {
+            return Err(Refusal::Busy);
+        }
+        *sockets.entry(device.clone()).or_default() += 1;
+        Ok(TerminalSocketPermit {
+            broker: Arc::clone(&self.broker),
+            device,
+        })
     }
 
     pub fn ready(&self) -> Result<(Vec<TerminalProfileInfo>, TerminalLimits), Refusal> {
@@ -686,47 +773,75 @@ impl TerminalAccess {
                 .map_err(|_| Refusal::Unavailable)?;
             sessions.remove(&id);
         }
-        // Probe before committing the request. The launcher compares its
-        // current custody against this exact witness again on Open.
-        let launcher = local::probe(&profile.socket, profile.launcher_uid)
-            .map_err(|_| Refusal::Unavailable)?;
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        if sessions.contains_key(&id) {
+        let reserved = uuid::Uuid::new_v4().simple().to_string();
+        if sessions.contains_key(&reserved) {
             return Err(Refusal::Unavailable);
         }
-        let handle = TerminalHandle {
-            id: id.clone(),
-            epoch: 1,
-        };
-        let snapshot = TerminalSnapshot {
-            handle: handle.clone(),
-            profile: profile.id.clone(),
-            open_request_id: request_id.into(),
-            state: TerminalState::Attached,
-            size,
-            input_offset: 0,
-            output_start: 0,
-            output_end: 0,
-            exit_code: None,
-            signal: None,
-        };
         let record = Record {
             owner: self.identity.clone(),
             revision,
             request_digest,
-            launcher,
+            launcher: [0; 32],
             boot: self.broker.boot.clone(),
-            snapshot: snapshot.clone(),
+            snapshot: TerminalSnapshot {
+                handle: TerminalHandle {
+                    id: reserved.clone(),
+                    epoch: 1,
+                },
+                profile: profile.id.clone(),
+                open_request_id: request_id.into(),
+                state: TerminalState::Attached,
+                size,
+                input_offset: 0,
+                output_start: 0,
+                output_end: 0,
+                exit_code: None,
+                signal: None,
+            },
         };
-        self.broker
-            .state
-            .put(&id, &record)
-            .map_err(|_| Refusal::Unavailable)?;
         let mut session = Session::new(record, None, Some(Arc::clone(&self.current)));
         session.opening = true;
+        sessions.insert(reserved.clone(), session);
+        drop(sessions);
+        let prepared = local::probe(&profile.socket, profile.launcher_uid).and_then(|authority| {
+            local::PreparedLease::prepare(&profile.socket, profile.launcher_uid, &authority, size)
+                .map(|prepared| (authority, prepared))
+        });
+        let mut sessions = self
+            .broker
+            .sessions
+            .lock()
+            .map_err(|_| Refusal::Unavailable)?;
+        let mut session = sessions.remove(&reserved).ok_or(Refusal::Unavailable)?;
+        let (authority, mut prepared) = prepared.map_err(|_| Refusal::Unavailable)?;
+        let id = prepared.id.clone();
+        if sessions.contains_key(&id) {
+            return Err(Refusal::Unavailable);
+        }
+        session.record.launcher = authority;
+        session.snapshot_mut().handle.id = id.clone();
+        // The launcher already reserved this ID. Persist the receipt before it
+        // can receive COMMIT. A failed journal write only cancels preparation.
+        self.broker
+            .state
+            .put(&id, &session.record)
+            .map_err(|_| Refusal::Unavailable)?;
         sessions.insert(id.clone(), session);
         drop(sessions);
-        let lease = local::Lease::open(&profile.socket, profile.launcher_uid, &launcher, &id, size);
+        let result = self.broker.grants.commit_at_revision(
+            &self.identity,
+            &profile.id,
+            revision,
+            || (self.current)(),
+            || prepared.commit().map_err(|_| Refusal::Unavailable),
+        );
+        let started = match result {
+            Ok(()) => prepared.started().map_err(|_| Refusal::Unavailable),
+            Err(refusal) => {
+                prepared.cancel();
+                Err(refusal)
+            }
+        };
         let mut sessions = self
             .broker
             .sessions
@@ -734,21 +849,29 @@ impl TerminalAccess {
             .map_err(|_| Refusal::Unavailable)?;
         let session = sessions.get_mut(&id).ok_or(Refusal::Unavailable)?;
         session.opening = false;
-        session.lease = lease.ok();
-        if session.lease.is_none() {
-            session.recovery_pending = true;
-            session.close_state = TerminalState::Lost;
-            session.snapshot_mut().state = TerminalState::Closing;
-            return Err(Refusal::Unavailable);
+        match started {
+            Ok(lease) => session.lease = Some(lease),
+            Err(refusal) => {
+                session.recovery_pending = true;
+                session.close_state = if refusal == Refusal::Denied {
+                    TerminalState::Revoked
+                } else {
+                    TerminalState::Lost
+                };
+                session.snapshot_mut().state = TerminalState::Closing;
+                self.broker.persist(session);
+                return Err(refusal);
+            }
         }
         if self.revision(&profile.id) != Ok(revision) {
             session.start_close(TerminalState::Revoked);
             return Err(Refusal::Denied);
         }
+        let snapshot = session.snapshot().clone();
         Ok((
             Some(TerminalAttachment {
                 access: self.clone(),
-                handle,
+                handle: snapshot.handle.clone(),
             }),
             snapshot,
         ))

@@ -71,6 +71,7 @@ fn fixture(
         profiles: BTreeMap::from([(PROFILE.into(), profile)]),
         grants: Arc::clone(&grants),
         state,
+        route_sockets: Mutex::new(HashMap::new()),
         sessions: Mutex::new(BTreeMap::from([(
             ID.into(),
             Session::new(record(owner.clone()), None, None),
@@ -194,5 +195,55 @@ fn ring_eviction_reports_the_first_retained_application_byte() -> Test {
         matches!(writer.output(first_retained)?, TerminalOutput::Block(block)
         if block.offset == first_retained && block.bytes == vec![1; MAX_TERMINAL_BLOCK_BYTES])
     );
+    Ok(())
+}
+
+#[test]
+fn revoked_revision_never_runs_the_commit_operation() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, grants) = fixture(dir.path())?;
+    assert!(access.eligible());
+    let observed = access.revision(PROFILE)?;
+    grants.replace(2, vec![])?;
+    assert!(!access.eligible());
+    let issued = std::cell::Cell::new(false);
+    let result = grants.commit_at_revision(
+        &access.identity,
+        PROFILE,
+        observed,
+        || true,
+        || {
+            issued.set(true);
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err(Refusal::Denied));
+    assert!(!issued.get());
+    Ok(())
+}
+
+#[test]
+fn terminal_socket_pool_is_reserved_only_by_eligible_bounded_devices() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (phone, grants) = fixture(dir.path())?;
+    let laptop = TerminalIdentity {
+        device: DeviceId::try_from_str("laptop")?,
+        ..phone.identity.clone()
+    };
+    let laptop = phone.broker.access(laptop, Arc::new(|| true))?;
+    for _ in 0..TERMINAL_SOCKETS_PER_NODE {
+        assert!(matches!(laptop.reserve_socket(), Err(Refusal::Denied)));
+    }
+    grants.replace(2, vec![grant(&phone.identity), grant(&laptop.identity)])?;
+    let mut held = Vec::new();
+    for _ in 0..TERMINAL_SOCKETS_PER_DEVICE {
+        held.push(phone.reserve_socket()?);
+    }
+    assert!(matches!(phone.reserve_socket(), Err(Refusal::Busy)));
+    let _laptop_slot = laptop.reserve_socket()?;
+    drop(held.pop());
+    held.push(phone.reserve_socket()?);
+    grants.replace(3, vec![grant(&laptop.identity)])?;
+    assert!(matches!(phone.reserve_socket(), Err(Refusal::Denied)));
     Ok(())
 }

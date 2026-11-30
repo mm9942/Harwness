@@ -5614,6 +5614,7 @@ name = "harw-terminal"
 version = "0.10.0"
 dependencies = [
  "blake3",
+ "cap-std",
  "harw-job-core",
  "harw-job-exec",
  "harw-job-linux",

@@ -500,6 +500,11 @@ impl CgroupV2Fs {
         &self.enabled
     }
 
+    /// Duplicate the already verified delegated directory for exact-FD operations.
+    pub fn duplicate_root_fd(&self) -> io::Result<std::os::fd::OwnedFd> {
+        self.root.as_fd().try_clone_to_owned()
+    }
+
     /// Root path (diagnostics only; no authority).
     #[must_use]
     pub fn root_path(&self) -> &Path {

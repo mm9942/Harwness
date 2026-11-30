@@ -1,7 +1,10 @@
 //! Additional controls for the fixed, unprivileged terminal launcher.
 
+use rustix::fs::{Mode, OFlags, fstat, open, openat};
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt as _;
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use harw_job_core::EnforcementState;
@@ -11,15 +14,113 @@ use landlock::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{CgroupMembership, ExecError, ExecPlanV1};
+use crate::{CgroupJoin, CgroupMembership, ExecError, ExecPlanV1};
+
+/// The exact directory pinned by the terminal launcher in this boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalDirectoryIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl TerminalDirectoryIdentity {
+    pub fn from_fd(fd: impl AsFd) -> io::Result<Self> {
+        let meta = fstat(fd)?;
+        Ok(Self {
+            device: meta.st_dev as u64,
+            inode: meta.st_ino as u64,
+        })
+    }
+}
+
+/// Pinned delegated root and lease leaf, plus the observed membership path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalCgroup {
+    pub root: TerminalDirectoryIdentity,
+    pub leaf: TerminalDirectoryIdentity,
+    pub proc_path: PathBuf,
+}
+
+/// The fixed limits written and read back for each terminal lease.
+pub const TERMINAL_CGROUP_LIMITS: [(&str, &str); 3] = [
+    ("memory.max", "536870912"),
+    ("cpu.max", "100000 100000"),
+    ("pids.max", "64"),
+];
+
+impl TerminalCgroup {
+    pub(crate) fn attach_self(&self, join: &CgroupJoin) -> Result<(), ExecError> {
+        self.attach_pinned(join).map_err(|error| ExecError::Cgroup {
+            message: error.to_string(),
+        })
+    }
+
+    fn attach_pinned(&self, join: &CgroupJoin) -> io::Result<()> {
+        let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let root = open(&join.root, directory, Mode::empty())?;
+        if TerminalDirectoryIdentity::from_fd(&root)? != self.root {
+            return Err(io::Error::other("terminal delegated root identity changed"));
+        }
+        let leaf = openat(&root, &join.relative, directory, Mode::empty())?;
+        if TerminalDirectoryIdentity::from_fd(&leaf)? != self.leaf {
+            return Err(io::Error::other("terminal cgroup identity changed"));
+        }
+        let procfile = |flags| {
+            openat(
+                &leaf,
+                "cgroup.procs",
+                flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+        };
+        File::from(procfile(OFlags::WRONLY)?).write_all(b"0")?;
+        let mut pids = String::new();
+        File::from(procfile(OFlags::RDONLY)?)
+            .take(4096)
+            .read_to_string(&mut pids)?;
+        let own = std::process::id().to_string();
+        if !pids.lines().any(|pid| pid == own) {
+            return Err(io::Error::other(
+                "terminal pid did not join the pinned cgroup",
+            ));
+        }
+        for (name, expected) in TERMINAL_CGROUP_LIMITS {
+            let fd = openat(
+                &leaf,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )?;
+            let mut value = String::new();
+            File::from(fd).take(128).read_to_string(&mut value)?;
+            if value.trim() != expected {
+                return Err(io::Error::other("terminal cgroup limit changed"));
+            }
+        }
+        let mut membership = String::new();
+        File::open(crate::PROC_SELF_CGROUP)?
+            .take(8192)
+            .read_to_string(&mut membership)?;
+        crate::CgroupVerify {
+            expected_proc_path: self.proc_path.clone(),
+            limits: join.limits,
+        }
+        .check(&membership)
+        .map_err(io::Error::other)
+    }
+}
 
 /// Enabled only by the standalone terminal launcher. This plan stays private.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalSetup {
     pub uid: u32,
-    pub cgroup_kernel_id: u64,
+    pub supervisor_pid: u32,
+    pub cgroup: TerminalCgroup,
     pub workspace: PathBuf,
+    pub workspace_identity: TerminalDirectoryIdentity,
 }
 
 fn refused(error: impl std::fmt::Display) -> ExecError {
@@ -31,7 +132,9 @@ fn refused(error: impl std::fmt::Display) -> ExecError {
 impl TerminalSetup {
     pub(crate) fn validate(&self, plan: &ExecPlanV1) -> Result<(), ExecError> {
         if self.uid == 0
-            || self.cgroup_kernel_id == 0
+            || self.supervisor_pid == 0
+            || self.cgroup.root.inode == 0
+            || self.cgroup.leaf.inode == 0
             || !plan.program.is_absolute()
             || !self.workspace.is_absolute()
             || self.workspace == Path::new("/")
@@ -81,10 +184,15 @@ impl TerminalSetup {
     fn contain(&self) -> Result<(), ExecError> {
         const ABI_VERSION: ABI = ABI::V6;
         let work = self.workspace.canonicalize().map_err(refused)?;
-        let metadata = work.metadata().map_err(refused)?;
-        if !metadata.is_dir()
-            || metadata.uid() != self.uid
-            || metadata.mode() & 0o077 != 0
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let work_directory = open(&work, flags, Mode::empty()).map_err(refused)?;
+        let cwd = open(".", flags, Mode::empty()).map_err(refused)?;
+        let metadata = fstat(&work_directory).map_err(refused)?;
+        if metadata.st_uid != self.uid
+            || metadata.st_mode & 0o077 != 0
+            || TerminalDirectoryIdentity::from_fd(&work_directory).map_err(refused)?
+                != self.workspace_identity
+            || TerminalDirectoryIdentity::from_fd(&cwd).map_err(refused)? != self.workspace_identity
             || work != self.workspace
             || std::env::current_dir().map_err(refused)? != work
             || [
@@ -108,10 +216,7 @@ impl TerminalSetup {
             | AccessFs::Execute;
         let exe_access = AccessFs::from_read(ABI_VERSION) | AccessFs::Execute;
         rules = rules
-            .add_rule(PathBeneath::new(
-                PathFd::new(work).map_err(refused)?,
-                work_access,
-            ))
+            .add_rule(PathBeneath::new(work_directory, work_access))
             .map_err(refused)?;
         // Distribution-managed code and terminfo, plus exact passive runtime files.
         for path in ["/usr", "/bin", "/lib", "/lib64"] {

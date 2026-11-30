@@ -95,6 +95,9 @@ where
 {
     let args = TrampolineArgs::parse(args)?;
     let plan = load_plan(&args.plan)?;
+    if let Some(terminal) = &plan.terminal {
+        crate::terminal_trace::trace_me(terminal.supervisor_pid)?;
+    }
     // Created while still unrestricted (see crate docs).
     let report_file = match &args.report {
         Some(path) => Some((create_report_file(path)?, path.as_path())),
@@ -115,6 +118,7 @@ where
         } else {
             return Err(ExecError::InvalidPlan { reason: "terminal setup needs a report".into() });
         }
+        crate::terminal_trace::stop_before_exec()?;
         return Err(exec_job(&plan));
     }
     let written = match report_file {
@@ -382,22 +386,14 @@ fn verify_cgroup(verify: &CgroupVerify) -> Result<(), ExecError> {
 }
 
 fn join_cgroup(join: &CgroupJoin, terminal: Option<&crate::TerminalSetup>) -> Result<(), ExecError> {
+    if let Some(terminal) = terminal {
+        return terminal.cgroup.attach_self(join);
+    }
     let cgroup_error = |error: harw_job_linux::CgroupError| ExecError::Cgroup {
         message: error.to_string(),
     };
     let backend = CgroupV2Fs::open(&join.root).map_err(cgroup_error)?;
     let handle = backend.reopen(&join.relative).map_err(cgroup_error)?;
-    if let Some(terminal) = terminal {
-        if backend.kernel_id(&handle).map_err(cgroup_error)? != terminal.cgroup_kernel_id {
-            return Err(ExecError::Cgroup { message: "terminal cgroup identity changed".into() });
-        }
-        backend.attach_self(&handle).map_err(cgroup_error)?;
-        verify_cgroup(&CgroupVerify {
-            expected_proc_path: handle.proc_path().into(),
-            limits: join.limits,
-        })?;
-        return Ok(());
-    }
     backend.attach_self(&handle).map_err(cgroup_error)
 }
 
