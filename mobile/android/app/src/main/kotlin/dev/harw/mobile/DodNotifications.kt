@@ -20,6 +20,8 @@ private const val HighChannel = "dod_high"
 private const val CoverageChannel = "dod_coverage"
 private const val HighId = 1101
 private const val CoverageId = 1102
+private const val QuestionChannel = "dod_questions"
+private const val QuestionId = 1103
 
 internal data class DodAlertScope(val profile: String, val device: String, val generation: Long) {
     fun token(): String {
@@ -44,14 +46,16 @@ internal fun dodAlertScope(state: WorkspaceState): DodAlertScope? {
 internal suspend fun observeDodAlerts(service: Service, connection: HarwConnection, manager: NotificationManager) {
     manager.createNotificationChannel(NotificationChannel(HighChannel, "DoD high priority", NotificationManager.IMPORTANCE_HIGH))
     manager.createNotificationChannel(NotificationChannel(CoverageChannel, "DoD sensor and coverage health", NotificationManager.IMPORTANCE_DEFAULT))
+    manager.createNotificationChannel(NotificationChannel(QuestionChannel, "DoD operator questions", NotificationManager.IMPORTANCE_HIGH))
     connection.state.map(::dodAlertScope).distinctUntilChanged().collectLatest { scope ->
         if (scope == null) return@collectLatest
         val tracker = DodAlertTracker()
+        val questions = DodQuestionTracker()
         try {
             var catchup = 0
             while (dodAlertScope(connection.state.value) == scope) {
                 val request = if (tracker.established) MobileDodFeedRequest(tracker.cursor) else null
-                val result = connection.readDod(scope.generation, feed = request)
+                val result = connection.readDod(scope.generation, feed = request, includeInbox = true)
                 if (dodAlertScope(connection.state.value) != scope) break
                 val update = when (result) {
                     is DodReadResult.Ready -> if (result.feedSupported) {
@@ -70,6 +74,20 @@ internal suspend fun observeDodAlerts(service: Service, connection: HarwConnecti
                         manager.cancel(scope.tag(), HighId)
                         tracker.unavailable()
                     }
+                }
+                val inbox = (result as? DodReadResult.Ready)?.snapshot?.inbox
+                val questionUpdate = questions.update(inbox?.let {
+                    DodQuestionFrame(it.ownerEpoch, it.sourceCurrent, it.pendingTotal,
+                        it.questions.map { question -> question.ticket.revision }.toSet())
+                })
+                if (questionUpdate.cancel) manager.cancel(scope.tag(), QuestionId)
+                if (manager.areNotificationsEnabled() && questionUpdate.post &&
+                    dodAlertScope(connection.state.value) == scope) {
+                    runCatching { postDodQuestion(service, manager, scope) }
+                        .onFailure { questions.invalidateDelivery() }
+                } else if (questionUpdate.post) {
+                    // Permission may be granted while the same question remains open.
+                    questions.invalidateDelivery()
                 }
                 if (manager.areNotificationsEnabled()) {
                     for (notice in update.notices) {
@@ -90,6 +108,7 @@ internal suspend fun observeDodAlerts(service: Service, connection: HarwConnecti
         } finally {
             manager.cancel(scope.tag(), HighId)
             manager.cancel(scope.tag(), CoverageId)
+            manager.cancel(scope.tag(), QuestionId)
         }
     }
 }
@@ -117,4 +136,27 @@ private fun postDodNotice(service: Service, manager: NotificationManager, scope:
         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
         .build()
     manager.notify(scope.tag(), id, notification)
+}
+
+private fun postDodQuestion(service: Service, manager: NotificationManager, scope: DodAlertScope) {
+    val open = PendingIntent.getActivity(
+        service, QuestionId,
+        Intent(service, MainActivity::class.java)
+            .setAction(OpenDodAction)
+            .setData(Uri.Builder().scheme("harw-alert").authority("dod").appendPath(scope.token()).appendPath(QuestionId.toString()).build())
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            .putExtra(ExtraDodScope, scope.token())
+            .putExtra(ExtraDodInbox, true),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+    val notification = NotificationCompat.Builder(service, QuestionChannel)
+        .setSmallIcon(R.drawable.ic_harw_notification)
+        .setContentTitle("Harw operator question")
+        .setContentText("A security question is waiting. Open the DoD inbox.")
+        .setContentIntent(open)
+        .setAutoCancel(true)
+        .setCategory(NotificationCompat.CATEGORY_STATUS)
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .build()
+    manager.notify(scope.tag(), QuestionId, notification)
 }
