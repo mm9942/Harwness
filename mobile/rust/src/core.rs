@@ -2451,6 +2451,7 @@ fn requested_features() -> Vec<String> {
         features::EXACT_TURN_INTERRUPT_V1,
         features::CLOUD_LIBRARY_V1,
         features::DOD_READ_V1,
+        features::DOD_VERDICTS_V1,
         features::MANUAL_CLOUD_WORK_V1,
     ]
     .iter()

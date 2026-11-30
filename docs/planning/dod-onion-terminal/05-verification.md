@@ -15,7 +15,8 @@
 | U1 | planned | typed clients and negative scope tests |
 | M2 DoD snapshot | source committed | 26bcd021: bounded typed read, exact startup grant, pinned Onion ingress; tests pending |
 | M4 Android read view | source patch + UI | UniFFI, generation-fenced read, third home destination, real sensors/findings; no answer/feed yet |
-| M1/M3/M5–M8 | planned | durable source/inbox, answers, alerts, FCM, multi-node, defense |
+| M1 stored model verdicts | source patch + tests written | separately negotiated bounded verified VerdictStore page, Android Decisions; not dispatcher journal |
+| M1 dispatcher owner/M3/M5–M8 | planned | durable dispatcher inbox, answers, alerts, FCM, multi-node, defense |
 | V1 | not run | CI, physical Android, VM acceptance |
 
 ## Verification commands (run at exact PR head)

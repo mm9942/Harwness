@@ -34,6 +34,27 @@ pub struct MobileDodProbeCounters {
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodVerdict {
+    pub sequence: u64,
+    pub finding_id: String,
+    pub classification: String,
+    pub severity: String,
+    pub suggested_response: Option<String>,
+    pub rationale: String,
+    pub model: Option<String>,
+    pub created_unix: i64,
+    pub record_digest: String,
+    pub verdict_digest: String,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodVerdictPage {
+    pub state: String,
+    pub retained_total: Option<u64>,
+    pub rows: Vec<MobileDodVerdict>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodSnapshot {
     pub as_of_unix: i64,
     pub source: String,
@@ -47,6 +68,7 @@ pub struct MobileDodSnapshot {
     pub findings_state: String,
     pub findings_complete: bool,
     pub findings: Vec<MobileDodFinding>,
+    pub verdicts: Option<MobileDodVerdictPage>,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -100,6 +122,16 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
                 observed_unix: row.observed_unix, summary: row.summary,
                 instance: row.instance, sequence: row.sequence,
             }).collect(),
+            verdicts: value.verdicts.map(|page| MobileDodVerdictPage {
+                state: read_state(page.state), retained_total: page.retained_total,
+                rows: page.rows.into_iter().map(|row| MobileDodVerdict {
+                    sequence: row.sequence, finding_id: row.finding_id,
+                    classification: row.classification, severity: row.severity,
+                    suggested_response: row.suggested_response, rationale: row.rationale,
+                    model: row.model, created_unix: row.created_unix,
+                    record_digest: row.record_digest, verdict_digest: row.verdict_digest,
+                }).collect(),
+            }),
         }
     }
 }
@@ -112,8 +144,9 @@ impl MobileCore {
     }
 
     /// Fixed read request, no client-provided path, identity or command.
-    pub fn dod_snapshot(&self) -> Result<MobileDodSnapshot, MobileError> {
-        self.manage_call(features::DOD_READ_V1, |port| port.dod_snapshot(dod::SnapshotRequest {}))
+    pub fn dod_snapshot(&self, include_verdicts: bool) -> Result<MobileDodSnapshot, MobileError> {
+        let request = dod::SnapshotRequest { include_verdicts: include_verdicts && self.feature_granted(features::DOD_VERDICTS_V1) };
+        self.manage_call(features::DOD_READ_V1, move |port| port.dod_snapshot(request))
             .map(Into::into)
     }
 }

@@ -1087,7 +1087,7 @@ async fn start_remote_composed(
             let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
                 .ok_or_else(|| "invalid HARW_DOD_MOBILE_READ_GRANT".to_owned())?;
             let home = config.home.clone();
-            host.install_dod_read(grant, Arc::new(move || mobile_dod_snapshot(&home)))
+            host.install_dod_read(grant, Arc::new(move |request| mobile_dod_snapshot(&home, request)))
                 .map_err(|error| format!("DoD read service: {error}"))?;
         }
         let files = remote_dir.join("cloud-files-v1");
@@ -2664,7 +2664,7 @@ mod tests {
 /// Project the existing bounded DoD reader into a dedicated phone DTO.
 /// No request-derived path, raw evidence, configuration or Warden authority.
 #[cfg(all(target_os = "linux", feature = "onion"))]
-fn mobile_dod_snapshot(home: &std::path::Path) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
+fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::SnapshotRequest) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
     use harw_dod_client::{DodClientContext, ExportState, SensorHealthState};
     use harw_protocol::dod as wire;
     let now = time::OffsetDateTime::now_utc();
@@ -2708,6 +2708,28 @@ fn mobile_dod_snapshot(home: &std::path::Path) -> Result<harw_protocol::dod::Sna
             sequence: position.map(|(_, seq)| seq),
         }
     }).collect()).unwrap_or_default();
+    let verdicts = request.include_verdicts.then(|| {
+        let store = harw_session_store::dod_verdict::VerdictStore::new(home);
+        match store.recent_records(wire::MAX_VERDICTS) {
+            Ok((summary, rows)) => wire::VerdictPage {
+                state: wire::ReadState::Readable,
+                retained_total: Some(summary.records),
+                rows: rows.iter().map(|record| wire::VerdictRow {
+                    sequence: record.seq(),
+                    finding_id: bounded(record.finding_id().as_str(), wire::MAX_LABEL_BYTES),
+                    record_digest: record.record_digest().to_string(),
+                    verdict_digest: record.record_hash().to_string(),
+                    classification: record.classification().as_str().into(),
+                    severity: record.severity().as_str().into(),
+                    suggested_response: record.suggested_response().map(|r| r.as_str().into()),
+                    rationale: bounded(record.rationale(), wire::MAX_SUMMARY_BYTES),
+                    model: record.model().map(|m| bounded(m, wire::MAX_LABEL_BYTES)),
+                    created_unix: record.created_at().as_second(),
+                }).collect(),
+            },
+            Err(_) => wire::VerdictPage { state: wire::ReadState::Unreadable, retained_total: None, rows: Vec::new() },
+        }
+    });
     let result = wire::Snapshot {
         as_of_unix: now.unix_timestamp(),
         source: if status.export_verified() { wire::ExportSource::System } else { wire::ExportSource::Unverified },
@@ -2719,7 +2741,7 @@ fn mobile_dod_snapshot(home: &std::path::Path) -> Result<harw_protocol::dod::Sna
         },
         health: state(&status.health_export),
         health_written_unix: status.health.as_ref().map(|r| r.written_at.unix_timestamp()),
-        health_stale: status.health.as_ref().map(|r| r.is_stale(now, std::time::Duration::from_secs(60))),
+        health_stale: status.health.as_ref().map(|r| r.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)),
         sensors,
         probes: status.health.as_ref().and_then(|r| r.ipc).map(|i| wire::ProbeCounters {
             connected: i.probes_connected, events: i.events_total, dropped: i.dropped_total,
@@ -2730,6 +2752,7 @@ fn mobile_dod_snapshot(home: &std::path::Path) -> Result<harw_protocol::dod::Sna
             else { state(&status.findings_export) },
         findings_complete: snapshot.findings.as_ref().is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
         findings,
+        verdicts,
     };
     result.validate()?;
     Ok(result)

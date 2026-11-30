@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_SENSORS: usize = 64;
 pub const MAX_FINDINGS: usize = 64;
+pub const MAX_VERDICTS: usize = 16;
 pub const MAX_LABEL_BYTES: usize = 256;
 pub const MAX_SUMMARY_BYTES: usize = 1024;
 pub const WIRE_MINOR: u32 = 5;
@@ -48,7 +49,36 @@ pub enum WardenState {
 /// No caller-supplied path, tenant, device or node selector.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SnapshotRequest {}
+pub struct SnapshotRequest {
+    /// Read the bounded model verdict page on demand, not on every poll.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_verdicts: bool,
+}
+
+fn is_false(value: &bool) -> bool { !*value }
+
+/// Read-only model annotation, never a human approval or defense result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictRow {
+    pub sequence: u64,
+    pub finding_id: String,
+    pub record_digest: String,
+    pub verdict_digest: String,
+    pub classification: String,
+    pub severity: String,
+    pub suggested_response: Option<String>,
+    pub rationale: String,
+    pub model: Option<String>,
+    pub created_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictPage {
+    pub state: ReadState,
+    /// None when chain verification failed. Counts only retained records.
+    pub retained_total: Option<u64>,
+    pub rows: Vec<VerdictRow>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SensorRow {
@@ -96,6 +126,8 @@ pub struct Snapshot {
     /// False for truncated/rotated tails or a bounded recent page.
     pub findings_complete: bool,
     pub findings: Vec<FindingRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdicts: Option<VerdictPage>,
 }
 
 impl Snapshot {
@@ -130,6 +162,23 @@ impl Snapshot {
                 return Err(invalid());
             }
         }
+        if let Some(page) = &self.verdicts {
+            if page.rows.len() > MAX_VERDICTS
+                || (page.state != ReadState::Readable && (page.retained_total.is_some() || !page.rows.is_empty()))
+                || (page.state == ReadState::Readable && page.retained_total.is_none_or(|n| n < page.rows.len() as u64))
+            { return Err(invalid()); }
+            let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+            let mut previous = 0;
+            for row in &page.rows {
+                if row.sequence <= previous || !label(&row.finding_id) || !digest(&row.record_digest)
+                    || !digest(&row.verdict_digest) || !label(&row.classification) || !label(&row.severity)
+                    || row.rationale.len() > MAX_SUMMARY_BYTES
+                    || row.suggested_response.as_deref().is_some_and(|s| !label(s))
+                    || row.model.as_ref().is_some_and(|s| s.len() > MAX_LABEL_BYTES)
+                { return Err(invalid()); }
+                previous = row.sequence;
+            }
+        }
         for row in &self.findings {
             if !label(&row.id) || !label(&row.rule) || !label(&row.severity)
                 || row.summary.len() > MAX_SUMMARY_BYTES
@@ -154,7 +203,7 @@ mod tests {
             warden: WardenState::Unknown, health: ReadState::Missing,
             health_written_unix: None, health_stale: None, sensors: Vec::new(),
             probes: None, findings_state: ReadState::Missing,
-            findings_complete: false, findings: Vec::new(),
+            findings_complete: false, findings: Vec::new(), verdicts: None,
         }
     }
 
@@ -173,5 +222,6 @@ mod tests {
     fn request_cannot_select_another_tenant() {
         assert!(serde_json::from_str::<SnapshotRequest>(r#"{"tenant":"other"}"#).is_err());
         assert!(serde_json::from_str::<SnapshotRequest>("{}").is_ok());
+        assert_eq!(serde_json::to_value(SnapshotRequest::default()).ok(), Some(serde_json::json!({})));
     }
 }

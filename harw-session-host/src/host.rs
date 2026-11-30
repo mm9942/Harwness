@@ -164,6 +164,7 @@ const HOST_FEATURES: &[&str] = &[
     features::EXACT_TURN_INTERRUPT_V1,
     features::CLOUD_FILES_V1,
     features::DOD_READ_V1,
+    features::DOD_VERDICTS_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
@@ -598,6 +599,7 @@ impl SessionHost {
             files_session: None,
             cloud_files: AtomicBool::new(false),
             dod_read_negotiated: AtomicBool::new(false),
+            dod_verdicts_negotiated: AtomicBool::new(false),
             dod_read_current: None,
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
@@ -1885,6 +1887,7 @@ pub struct HostConnection {
     files_session: Option<FilesSession>,
     cloud_files: AtomicBool,
     dod_read_negotiated: AtomicBool,
+    dod_verdicts_negotiated: AtomicBool,
     dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
@@ -2257,6 +2260,9 @@ impl HostConnection {
                         && self.host.user_memberships.get().is_some(),
                     features::DOD_READ_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
                         && caps.observe && self.dod_read_admitted(),
+                    features::DOD_VERDICTS_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
+                        && caps.observe && self.dod_read_admitted()
+                        && params.features.iter().any(|name| name == features::DOD_READ_V1),
                     features::CLOUD_FILES_V1 => wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
                         && self.cloud_files_admitted(),
                     features::CLOUD_LIBRARY_V1 => wire_minor >= CLOUD_LIBRARY_WIRE_MINOR
@@ -2344,6 +2350,8 @@ impl HostConnection {
             .any(|feature| feature == features::MANUAL_CLOUD_WORK_V1), Ordering::SeqCst);
         self.dod_read_negotiated.store(granted_features.iter()
             .any(|feature| feature == features::DOD_READ_V1), Ordering::Release);
+        self.dod_verdicts_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_VERDICTS_V1), Ordering::Release);
         self.cloud_files.store(granted_features.iter()
             .any(|feature| feature == features::CLOUD_FILES_V1), Ordering::SeqCst);
         self.cloud_library.store(granted_features.iter()
@@ -4646,13 +4654,16 @@ fn port<T: Send + 'static>(result: Result<T, HostError>) -> PortFuture<'static, 
 }
 
 impl SessionPort for HostConnection {
-    fn dod_snapshot(&self, _request: harw_protocol::dod::SnapshotRequest)
+    fn dod_snapshot(&self, request: harw_protocol::dod::SnapshotRequest)
         -> PortFuture<'_, harw_protocol::dod::Snapshot> {
         Box::pin(async move {
             let caps = self.granted()?;
             if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
                 || !self.dod_read_admitted() || self.host.is_draining() {
                 return Err(PortError::Denied("DoD read unavailable".into()));
+            }
+            if request.include_verdicts && !self.dod_verdicts_negotiated.load(Ordering::Acquire) {
+                return Err(PortError::Denied("DoD verdicts not negotiated".into()));
             }
             // Fixed global limit; no unbounded blocking workers on slow exports.
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -4661,7 +4672,7 @@ impl SessionPort for HostConnection {
             let read = Arc::clone(&service.read);
             let snapshot = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                read()
+                read(request)
             }).await.map_err(|_| PortError::Busy("DoD read failed".into()))??;
             self.granted()?;
             if !self.dod_read_admitted() || self.host.is_draining() {

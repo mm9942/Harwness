@@ -1,7 +1,7 @@
 //! Explicit host-wide DoD observation grant, independent of file and chat
 //! rights. Only an authenticated Onion ingress can bind this service.
 use std::sync::Arc;
-use harw_protocol::{PortError, dod::Snapshot};
+use harw_protocol::{PortError, dod::{Snapshot, SnapshotRequest}};
 use harw_types::{AuthStrength, PermissionTier, TrustZone};
 use crate::ClientIdentity;
 
@@ -53,8 +53,8 @@ impl DodReadGrant {
 }
 
 /// Read-only source installed by the application composition root. Never
-/// receives a user request, file path, shell argument or model identity.
-pub type DodReadProvider = Arc<dyn Fn() -> Result<Snapshot, PortError> + Send + Sync>;
+/// receives a user-selected file path, shell argument or model identity.
+pub type DodReadProvider = Arc<dyn Fn(SnapshotRequest) -> Result<Snapshot, PortError> + Send + Sync>;
 
 pub(crate) struct DodReadService {
     pub grant: DodReadGrant,

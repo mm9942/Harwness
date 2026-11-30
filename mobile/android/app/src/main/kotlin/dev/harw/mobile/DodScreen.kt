@@ -61,11 +61,11 @@ internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, modifi
     var section by remember { mutableStateOf(DodSection.Overview) }
     var refresh by remember { mutableStateOf(0) }
     var loading by remember(generation, state.online) { mutableStateOf(false) }
-    LaunchedEffect(connection, state.profile, state.deviceNodeId, generation, state.online, refresh) {
+    LaunchedEffect(connection, state.profile, state.deviceNodeId, generation, state.online, refresh, section) {
         if (!state.online || generation == null) return@LaunchedEffect
         while (true) {
             loading = true
-            read = connection.readDod(generation)
+            read = connection.readDod(generation, includeVerdicts = section == DodSection.Decisions)
             loading = false
             delay(15_000)
         }
@@ -141,10 +141,35 @@ internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, modifi
                     if (snapshot.findings.isEmpty()) item { DodCard { Text("No findings in this page (${snapshot.findingsState}).") } }
                     items(snapshot.findings) { DodFindingCard(it) }
                 }
-                DodSection.Decisions -> item { DodCard {
-                    Text("Decision feed not offered by this node.")
-                    Text("Warden enablement: ${snapshot.warden}. No containment outcome inferred.")
-                } }
+                DodSection.Decisions -> {
+                    item { DodCard {
+                        Text("Warden enablement: ${snapshot.warden}. No containment outcome inferred.")
+                        Text("Model verdicts are annotations, never approval or enforcement.")
+                    } }
+                    val page = snapshot.verdicts
+                    if (page == null) item { DodCard { Text("Verdict history not offered or still loading.") } }
+                    else if (page.state != "readable") item { DodCard { Text("Verdict chain unavailable or failed verification.") } }
+                    else {
+                        item { DodCard { Text("Showing ${page.rows.size} of ${page.retainedTotal ?: 0uL} retained model verdicts.") } }
+                        if (page.rows.isEmpty()) item { DodCard { Text("No persisted model verdicts. Triage may be unavailable.") } }
+                        items(page.rows.asReversed(), key = { it.sequence.toString() }) { verdict ->
+                            var expanded by remember(verdict.verdictDigest) { mutableStateOf(false) }
+                            DodCard {
+                                Text("Model authored · ${verdict.classification}", style = MaterialTheme.typography.titleMedium)
+                                Text("Model severity: ${verdict.severity}")
+                                Text("Finding: ${verdict.findingId}")
+                                verdict.suggestedResponse?.let { Text("Suggested response (not executed): $it") }
+                                Text(dodTime(verdict.createdUnix))
+                                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide rationale" else "Show rationale") }
+                                if (expanded) {
+                                    Text(verdict.model ?: "Model unknown")
+                                    Text(verdict.rationale)
+                                    Text("Record: ${verdict.recordDigest}", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
                 DodSection.Inbox -> item { DodCard {
                     Text("Operator question feed not offered.")
                     Text("Answers and privileged actions are not enabled in the read-only protocol.")
