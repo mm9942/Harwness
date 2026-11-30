@@ -1,0 +1,35 @@
+# Verification and migration ledger
+
+| Work | Status | Evidence / next gate |
+|---|---|---|
+| A0 baseline pinned | done | a6da2591, stacked base, dev unchanged |
+| D1 F6 | source patch + tests written | cargo test -p harw-sentinel listener_history and listener_state; actual results pending |
+| T1 bounded frame primitives | source patch + tests written | cargo test -p harw-protocol terminal; no endpoint/feature negotiation |
+| D1 other findings/D2 | planned | review F1/F3/F7/F8, fixtures, real host |
+| D3 | planned | dispatcher consumer + durable verdict tests |
+| D4 | planned | Escalator, polkit, Warden factory, architecture gates, VM |
+| T1 PTY/T2/T3 | planned | dependency and privilege review, Linux e2e |
+| C1/R1/R2 | planned | independently admitted command and agent paths |
+| U1 | planned | typed clients and negative scope tests |
+| V1 | not run | CI, physical Android, VM acceptance |
+
+## Verification commands (run at exact PR head)
+cargo fmt --all -- --check
+cargo test --locked -p harw-protocol terminal
+cargo test --locked -p harw-sentinel listener_history
+cargo test --locked -p harw-sentinel listener_state
+cargo test --locked -p harw-dod-rules listener_new
+cargo check --locked -p harw-cli
+Then repository-native xtask architecture/privilege/operator-decision gates and existing CI workflows (discover exact command from current xtask docs). cargo deny, target/feature dependency review. No claims of green until logs exist.
+
+## Mandatory acceptance
+- Old client works against new server with terminal feature absent; no route advertised until mounted and authorized.
+- Wrong pin, foreign tenant, missing grant, device demotion/revocation, stale generation and expired session refuse. Cloud Files grant alone is insufficient. Model principal cannot use human terminal; human device cannot fabricate agent principal; no default root.
+- PTY resize/alternate-screen/SIGINT/EOF, input backpressure, output gap, bounded memory, multiple streams, no unsafe first-party code. Network switch and abrupt disconnect never replay input. Revocation terminates active and detached process, verified cgroup cleanup. Restart cannot target reused PID/cgroup. Real VM tests, no live host mutation.
+- Command duplicates/ambiguous ack, cancellation and result placement; no execution on alternate target. Remote tools cannot widen sandbox or invoke privileged defense. No unapproved secret recording.
+- Sentinel loss/overflow/degraded status visible; corrupted baseline emits finding before learning; fixture and kernel verification. Warden cannot target protected cgroup; stale target/nonce/digest/approval refuses; freeze/thaw/isolation/kill separately verified with disposable cgroups; rollback and audit failure tests.
+- Physical Android: chat + Cloud Files + terminal concurrently, app background/foreground, rotation, reconnect, keyboard/resize, revoke, no stale window data. Test Linux CLI/TUI raw mode restore.
+- Review PR diff, verify all tests, reconcile stacked base, independent security review; only then ready-to-merge. Do not automatically deploy or enable.
+
+## Open decisions
+PTY foundation and terminal emulator after dependency inspection; explicit non-root account mapping; exact session lifetime and quota defaults; root access excluded from v1; independent mobile defense approval deferred; trusted agent identity issuance; definitive protocol minor/feature only when route mounts. All proposed defaults are reviewable, not existing configuration.
