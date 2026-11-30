@@ -9,7 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion-files"]
+live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion"]
 onion-files = ["dep:harw-onion", "harw-session-host/onion-files"]
 
 [dependencies]

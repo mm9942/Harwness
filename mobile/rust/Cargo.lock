@@ -4011,6 +4011,7 @@ dependencies = [
  "harw-protocol",
  "harw-session-ws",
  "harw-types",
+ "hex",
  "http",
  "http-body-util",
  "hyper",
@@ -4019,6 +4020,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

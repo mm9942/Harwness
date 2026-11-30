@@ -26,7 +26,7 @@ path = "src/main.rs"
 default = []
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
-onion = ["harw-node-listener/onion-files", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
+onion = ["harw-session-remote/onion", "harw-node-listener/onion-files", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
 # Optional exact Root-Hub placement and owner process proof. Default-off at startup.
 direct-owner-placement = [
     "dep:harw-cloud-gateway",

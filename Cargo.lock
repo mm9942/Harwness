@@ -5513,6 +5513,7 @@ dependencies = [
 name = "harw-session-remote"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "futures-util",
  "harw-fsutil",
@@ -5522,6 +5523,7 @@ dependencies = [
  "harw-session-host",
  "harw-session-ws",
  "harw-types",
+ "hex",
  "http",
  "http-body-util",
  "hyper",
@@ -5531,6 +5533,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
+ "tower-service",
  "tracing",
 ]
 
@@ -10715,6 +10719,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
