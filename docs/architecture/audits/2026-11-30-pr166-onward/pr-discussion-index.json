@@ -1,0 +1,1889 @@
+[
+  {
+    "pr": 166,
+    "id": 4436064459,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436064459",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:34:31Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436064464,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436064464",
+    "path": "docs/design/channel-ingress-comnet.md",
+    "created_at": "2026-11-01T14:34:31Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436064467,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436064467",
+    "path": "docs/design/channel-ingress-comnet.md",
+    "created_at": "2026-11-01T14:34:31Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436064470,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436064470",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:34:31Z"
+  },
+  {
+    "pr": 166,
+    "id": 5728635981,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728635981",
+    "created_at": "2026-11-01T14:34:31Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436068480,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436068480",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:35:53Z",
+    "in_reply_to_id": 4436064459
+  },
+  {
+    "pr": 166,
+    "id": 5728640398,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728640398",
+    "created_at": "2026-11-01T14:35:53Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436068631,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436068631",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:35:56Z",
+    "in_reply_to_id": 4436064470
+  },
+  {
+    "pr": 166,
+    "id": 5728640574,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728640574",
+    "created_at": "2026-11-01T14:35:56Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436068766,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436068766",
+    "path": "docs/design/channel-ingress-comnet.md",
+    "created_at": "2026-11-01T14:35:59Z",
+    "in_reply_to_id": 4436064467
+  },
+  {
+    "pr": 166,
+    "id": 5728640710,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728640710",
+    "created_at": "2026-11-01T14:35:59Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436068888,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436068888",
+    "path": "docs/design/channel-ingress-comnet.md",
+    "created_at": "2026-11-01T14:36:02Z",
+    "in_reply_to_id": 4436064464
+  },
+  {
+    "pr": 166,
+    "id": 5728640861,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728640861",
+    "created_at": "2026-11-01T14:36:02Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436077712,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436077712",
+    "path": "docs/design/channel-ingress-comnet.md",
+    "created_at": "2026-11-01T14:38:52Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436077717,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436077717",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "line": 237,
+    "created_at": "2026-11-01T14:38:52Z"
+  },
+  {
+    "pr": 166,
+    "id": 5728650460,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728650460",
+    "created_at": "2026-11-01T14:38:52Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436077722,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436077722",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:38:53Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436083760,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436083760",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "line": 237,
+    "created_at": "2026-11-01T14:40:51Z",
+    "in_reply_to_id": 4436077717
+  },
+  {
+    "pr": 166,
+    "id": 5728657086,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728657086",
+    "created_at": "2026-11-01T14:40:51Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436084009,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436084009",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:40:56Z",
+    "in_reply_to_id": 4436077722
+  },
+  {
+    "pr": 166,
+    "id": 5728657367,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728657367",
+    "created_at": "2026-11-01T14:40:56Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436084191,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436084191",
+    "path": "docs/design/channel-ingress-comnet.md",
+    "created_at": "2026-11-01T14:40:59Z",
+    "in_reply_to_id": 4436077712
+  },
+  {
+    "pr": 166,
+    "id": 5728657568,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728657568",
+    "created_at": "2026-11-01T14:40:59Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436093165,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436093165",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:43:47Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436093168,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436093168",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:43:47Z"
+  },
+  {
+    "pr": 166,
+    "id": 5728667440,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728667440",
+    "created_at": "2026-11-01T14:43:47Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436100253,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436100253",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:45:52Z",
+    "in_reply_to_id": 4436093165
+  },
+  {
+    "pr": 166,
+    "id": 5728676219,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728676219",
+    "created_at": "2026-11-01T14:45:52Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436100523,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436100523",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:45:56Z",
+    "in_reply_to_id": 4436093168
+  },
+  {
+    "pr": 166,
+    "id": 5728676568,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728676568",
+    "created_at": "2026-11-01T14:45:56Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436107183,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436107183",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:48:07Z"
+  },
+  {
+    "pr": 166,
+    "id": 5728683846,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728683846",
+    "created_at": "2026-11-01T14:48:07Z"
+  },
+  {
+    "pr": 166,
+    "id": 4436108416,
+    "url": "https://github.com/mm9942/Harwness/pull/166#discussion_r4436108416",
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "created_at": "2026-11-01T14:48:32Z",
+    "in_reply_to_id": 4436107183
+  },
+  {
+    "pr": 166,
+    "id": 5728685196,
+    "url": "https://github.com/mm9942/Harwness/pull/166#pullrequestreview-5728685196",
+    "created_at": "2026-11-01T14:48:32Z"
+  },
+  {
+    "pr": 166,
+    "id": 7045635081,
+    "url": "https://github.com/mm9942/Harwness/pull/166#issuecomment-7045635081",
+    "created_at": "2026-11-20T17:05:53Z"
+  },
+  {
+    "pr": 166,
+    "id": 7099346172,
+    "url": "https://github.com/mm9942/Harwness/pull/166#issuecomment-7099346172",
+    "created_at": "2026-11-23T11:16:13Z"
+  },
+  {
+    "pr": 166,
+    "id": 7099347183,
+    "url": "https://github.com/mm9942/Harwness/pull/166#issuecomment-7099347183",
+    "created_at": "2026-11-23T11:16:15Z"
+  },
+  {
+    "pr": 166,
+    "id": 7099348778,
+    "url": "https://github.com/mm9942/Harwness/pull/166#issuecomment-7099348778",
+    "created_at": "2026-11-23T11:16:18Z"
+  },
+  {
+    "pr": 167,
+    "id": 4436168650,
+    "url": "https://github.com/mm9942/Harwness/pull/167#discussion_r4436168650",
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "created_at": "2026-11-01T15:07:56Z"
+  },
+  {
+    "pr": 167,
+    "id": 4436168661,
+    "url": "https://github.com/mm9942/Harwness/pull/167#discussion_r4436168661",
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "created_at": "2026-11-01T15:07:56Z"
+  },
+  {
+    "pr": 167,
+    "id": 5728750245,
+    "url": "https://github.com/mm9942/Harwness/pull/167#pullrequestreview-5728750245",
+    "created_at": "2026-11-01T15:07:56Z"
+  },
+  {
+    "pr": 167,
+    "id": 4436176214,
+    "url": "https://github.com/mm9942/Harwness/pull/167#discussion_r4436176214",
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "created_at": "2026-11-01T15:10:21Z",
+    "in_reply_to_id": 4436168650
+  },
+  {
+    "pr": 167,
+    "id": 5728758400,
+    "url": "https://github.com/mm9942/Harwness/pull/167#pullrequestreview-5728758400",
+    "created_at": "2026-11-01T15:10:21Z"
+  },
+  {
+    "pr": 167,
+    "id": 4436176369,
+    "url": "https://github.com/mm9942/Harwness/pull/167#discussion_r4436176369",
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "created_at": "2026-11-01T15:10:25Z",
+    "in_reply_to_id": 4436168661
+  },
+  {
+    "pr": 167,
+    "id": 5728758594,
+    "url": "https://github.com/mm9942/Harwness/pull/167#pullrequestreview-5728758594",
+    "created_at": "2026-11-01T15:10:25Z"
+  },
+  {
+    "pr": 167,
+    "id": 4436179460,
+    "url": "https://github.com/mm9942/Harwness/pull/167#discussion_r4436179460",
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "line": 830,
+    "created_at": "2026-11-01T15:11:26Z"
+  },
+  {
+    "pr": 167,
+    "id": 5728761935,
+    "url": "https://github.com/mm9942/Harwness/pull/167#pullrequestreview-5728761935",
+    "created_at": "2026-11-01T15:11:26Z"
+  },
+  {
+    "pr": 167,
+    "id": 4436182241,
+    "url": "https://github.com/mm9942/Harwness/pull/167#discussion_r4436182241",
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "line": 830,
+    "created_at": "2026-11-01T15:12:19Z",
+    "in_reply_to_id": 4436179460
+  },
+  {
+    "pr": 167,
+    "id": 5728764904,
+    "url": "https://github.com/mm9942/Harwness/pull/167#pullrequestreview-5728764904",
+    "created_at": "2026-11-01T15:12:19Z"
+  },
+  {
+    "pr": 167,
+    "id": 4436187462,
+    "url": "https://github.com/mm9942/Harwness/pull/167#discussion_r4436187462",
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "line": 840,
+    "created_at": "2026-11-01T15:13:56Z"
+  },
+  {
+    "pr": 167,
+    "id": 5728770355,
+    "url": "https://github.com/mm9942/Harwness/pull/167#pullrequestreview-5728770355",
+    "created_at": "2026-11-01T15:13:56Z"
+  },
+  {
+    "pr": 167,
+    "id": 4436189988,
+    "url": "https://github.com/mm9942/Harwness/pull/167#discussion_r4436189988",
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "line": 840,
+    "created_at": "2026-11-01T15:14:43Z",
+    "in_reply_to_id": 4436187462
+  },
+  {
+    "pr": 167,
+    "id": 5728773130,
+    "url": "https://github.com/mm9942/Harwness/pull/167#pullrequestreview-5728773130",
+    "created_at": "2026-11-01T15:14:43Z"
+  },
+  {
+    "pr": 167,
+    "id": 7045626393,
+    "url": "https://github.com/mm9942/Harwness/pull/167#issuecomment-7045626393",
+    "created_at": "2026-11-20T17:05:30Z"
+  },
+  {
+    "pr": 167,
+    "id": 7099390256,
+    "url": "https://github.com/mm9942/Harwness/pull/167#issuecomment-7099390256",
+    "created_at": "2026-11-23T11:17:38Z"
+  },
+  {
+    "pr": 167,
+    "id": 7099391229,
+    "url": "https://github.com/mm9942/Harwness/pull/167#issuecomment-7099391229",
+    "created_at": "2026-11-23T11:17:40Z"
+  },
+  {
+    "pr": 167,
+    "id": 7099392416,
+    "url": "https://github.com/mm9942/Harwness/pull/167#issuecomment-7099392416",
+    "created_at": "2026-11-23T11:17:42Z"
+  },
+  {
+    "pr": 168,
+    "id": 5815582759,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5815582759",
+    "created_at": "2026-11-07T23:36:11Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504172181,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504172181",
+    "path": "harw-core/src/turn_loop.rs",
+    "created_at": "2026-11-07T23:36:12Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504172186,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504172186",
+    "path": "harw-core/src/turn_loop.rs",
+    "created_at": "2026-11-07T23:36:12Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504198977,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504198977",
+    "path": "harw-core/src/turn_loop.rs",
+    "created_at": "2026-11-07T23:45:55Z",
+    "in_reply_to_id": 4504172181
+  },
+  {
+    "pr": 168,
+    "id": 5815611041,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5815611041",
+    "created_at": "2026-11-07T23:45:55Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504199198,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504199198",
+    "path": "harw-core/src/turn_loop.rs",
+    "created_at": "2026-11-07T23:45:59Z",
+    "in_reply_to_id": 4504172186
+  },
+  {
+    "pr": 168,
+    "id": 5815611318,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5815611318",
+    "created_at": "2026-11-07T23:45:59Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504207239,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504207239",
+    "path": "harw-core/src/turn_loop.rs",
+    "created_at": "2026-11-07T23:48:44Z"
+  },
+  {
+    "pr": 168,
+    "id": 5815619975,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5815619975",
+    "created_at": "2026-11-07T23:48:44Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504213442,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504213442",
+    "path": "harw-core/src/turn_loop.rs",
+    "created_at": "2026-11-07T23:51:11Z",
+    "in_reply_to_id": 4504207239
+  },
+  {
+    "pr": 168,
+    "id": 5815626825,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5815626825",
+    "created_at": "2026-11-07T23:51:11Z"
+  },
+  {
+    "pr": 168,
+    "id": 5815637586,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5815637586",
+    "created_at": "2026-11-07T23:54:25Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504222608,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504222608",
+    "path": "harw-core/src/turn_loop.rs",
+    "line": 1602,
+    "created_at": "2026-11-07T23:54:26Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504232812,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504232812",
+    "path": "harw-core/src/turn_loop.rs",
+    "line": 1602,
+    "created_at": "2026-11-07T23:57:58Z",
+    "in_reply_to_id": 4504222608
+  },
+  {
+    "pr": 168,
+    "id": 5815649065,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5815649065",
+    "created_at": "2026-11-07T23:57:58Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504362899,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504362899",
+    "path": "docs/planning/99-cloud-hub-mtls-tor/THREAT-MODEL.md",
+    "created_at": "2026-11-08T00:42:58Z"
+  },
+  {
+    "pr": 168,
+    "id": 5815795916,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5815795916",
+    "created_at": "2026-11-08T00:42:58Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504368789,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504368789",
+    "path": "docs/planning/99-cloud-hub-mtls-tor/THREAT-MODEL.md",
+    "created_at": "2026-11-08T00:44:33Z",
+    "in_reply_to_id": 4504362899
+  },
+  {
+    "pr": 168,
+    "id": 5815804043,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5815804043",
+    "created_at": "2026-11-08T00:44:33Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504697409,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504697409",
+    "path": "docs/planning/100-dod-ai-integration/README.md",
+    "created_at": "2026-11-08T02:39:38Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816179957,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816179957",
+    "created_at": "2026-11-08T02:39:38Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504730728,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504730728",
+    "path": "docs/planning/100-dod-ai-integration/README.md",
+    "created_at": "2026-11-08T02:54:39Z",
+    "in_reply_to_id": 4504697409
+  },
+  {
+    "pr": 168,
+    "id": 5816216246,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816216246",
+    "created_at": "2026-11-08T02:54:39Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504762567,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504762567",
+    "path": "harw-dod/crates/harw-dod-rules/Cargo.toml",
+    "created_at": "2026-11-08T03:04:59Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816249305,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816249305",
+    "created_at": "2026-11-08T03:04:59Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504792776,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504792776",
+    "path": "harw-dod/crates/harw-dod-rules/Cargo.toml",
+    "created_at": "2026-11-08T03:11:35Z",
+    "in_reply_to_id": 4504762567
+  },
+  {
+    "pr": 168,
+    "id": 5816286679,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816286679",
+    "created_at": "2026-11-08T03:11:35Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816316763,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816316763",
+    "created_at": "2026-11-08T03:15:04Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504812137,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504812137",
+    "path": "harw-dod-client/src/findings.rs",
+    "line": 94,
+    "created_at": "2026-11-08T03:15:05Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504830510,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504830510",
+    "path": "harw-dod-client/src/findings.rs",
+    "line": 94,
+    "created_at": "2026-11-08T03:19:04Z",
+    "in_reply_to_id": 4504812137
+  },
+  {
+    "pr": 168,
+    "id": 5816348305,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816348305",
+    "created_at": "2026-11-08T03:19:04Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504844156,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504844156",
+    "path": "harw-dod-client/src/findings.rs",
+    "line": 94,
+    "created_at": "2026-11-08T03:22:28Z",
+    "in_reply_to_id": 4504812137
+  },
+  {
+    "pr": 168,
+    "id": 5816373592,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816373592",
+    "created_at": "2026-11-08T03:22:28Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504868446,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504868446",
+    "path": "harw-observe/src/zero_registry.rs",
+    "line": 466,
+    "created_at": "2026-11-08T03:28:55Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504868449,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504868449",
+    "path": "harw-security-hub/src/findings.rs",
+    "line": 375,
+    "created_at": "2026-11-08T03:28:55Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816420792,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816420792",
+    "created_at": "2026-11-08T03:28:55Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504892733,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504892733",
+    "path": "harw-security-hub/src/findings.rs",
+    "line": 375,
+    "created_at": "2026-11-08T03:38:21Z",
+    "in_reply_to_id": 4504868449
+  },
+  {
+    "pr": 168,
+    "id": 5816459022,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816459022",
+    "created_at": "2026-11-08T03:38:21Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504896419,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504896419",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "created_at": "2026-11-08T03:39:42Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504896422,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504896422",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "line": 718,
+    "created_at": "2026-11-08T03:39:42Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504896423,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504896423",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "created_at": "2026-11-08T03:39:42Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816463155,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816463155",
+    "created_at": "2026-11-08T03:39:42Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504896837,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504896837",
+    "path": "harw-security-hub/src/findings.rs",
+    "line": 375,
+    "created_at": "2026-11-08T03:39:53Z",
+    "in_reply_to_id": 4504868449
+  },
+  {
+    "pr": 168,
+    "id": 5816463623,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816463623",
+    "created_at": "2026-11-08T03:39:53Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504910212,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504910212",
+    "path": "harw-dod/crates/harw-sentinel/src/main.rs",
+    "created_at": "2026-11-08T03:46:07Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816478463,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816478463",
+    "created_at": "2026-11-08T03:46:07Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504911835,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504911835",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "line": 718,
+    "created_at": "2026-11-08T03:46:50Z",
+    "in_reply_to_id": 4504896422
+  },
+  {
+    "pr": 168,
+    "id": 5816480095,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816480095",
+    "created_at": "2026-11-08T03:46:51Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504912166,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504912166",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "created_at": "2026-11-08T03:46:58Z",
+    "in_reply_to_id": 4504896419
+  },
+  {
+    "pr": 168,
+    "id": 5816480366,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816480366",
+    "created_at": "2026-11-08T03:46:58Z"
+  },
+  {
+    "pr": 168,
+    "id": 4504998786,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504998786",
+    "path": "harw-dod/crates/harw-dod-rules/Cargo.toml",
+    "created_at": "2026-11-08T04:17:53Z",
+    "in_reply_to_id": 4504762567
+  },
+  {
+    "pr": 168,
+    "id": 5816581591,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816581591",
+    "created_at": "2026-11-08T04:17:53Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015296,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015296",
+    "path": "harw-dod/crates/harw-sentinel/src/main.rs",
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015300,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015300",
+    "path": "harw-sandbox/src/host_permit_session.rs",
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015302,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015302",
+    "path": "harw-dod/crates/harw-probe-bpf/src/main.rs",
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015303,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015303",
+    "path": "harw-tool-job/src/tools.rs",
+    "line": 1415,
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015304,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015304",
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2279,
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015305,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015305",
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2498,
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015308,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015308",
+    "path": "harw-infra-client/src/posture.rs",
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015314,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015314",
+    "path": "harw-config/src/discovery.rs",
+    "line": 1143,
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015316,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015316",
+    "path": "harw-tool-sys/src/provider.rs",
+    "line": 68,
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015318,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015318",
+    "path": "harw-killer/src/process.rs",
+    "line": 452,
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015321,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015321",
+    "path": "harw-cli/src/agent_cmd.rs",
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015322,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015322",
+    "path": "harw-dod/bpf/Makefile",
+    "line": 81,
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505015323,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505015323",
+    "path": "xtask/src/gate_operator_decision.rs",
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816599222,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816599222",
+    "created_at": "2026-11-08T04:25:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505019100,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505019100",
+    "path": "harw-killer/src/process.rs",
+    "line": 452,
+    "created_at": "2026-11-08T04:27:29Z",
+    "in_reply_to_id": 4505015318
+  },
+  {
+    "pr": 168,
+    "id": 5816603237,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816603237",
+    "created_at": "2026-11-08T04:27:29Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505052563,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505052563",
+    "path": "harw-observe/src/zero_registry.rs",
+    "line": 466,
+    "created_at": "2026-11-08T04:43:05Z",
+    "in_reply_to_id": 4504868446
+  },
+  {
+    "pr": 168,
+    "id": 5816639387,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816639387",
+    "created_at": "2026-11-08T04:43:06Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505068974,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505068974",
+    "path": "harw-core-bridge/src/agent_tool.rs",
+    "created_at": "2026-11-08T04:50:17Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505068976,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505068976",
+    "path": "harw-runtime/src/permission_rules.rs",
+    "line": 916,
+    "created_at": "2026-11-08T04:50:17Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505068977,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505068977",
+    "path": "harw-core-bridge/Cargo.toml",
+    "line": 34,
+    "created_at": "2026-11-08T04:50:17Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505068978,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505068978",
+    "path": "harw-session-store/src/dod_verdict.rs",
+    "created_at": "2026-11-08T04:50:17Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505068981,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505068981",
+    "path": "harw-session-store/src/dod_verdict.rs",
+    "created_at": "2026-11-08T04:50:17Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505068983,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505068983",
+    "path": "harw-dod/crates/harw-sentinel/src/spool_writer.rs",
+    "created_at": "2026-11-08T04:50:17Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816657391,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816657391",
+    "created_at": "2026-11-08T04:50:17Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505079580,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505079580",
+    "path": "harw-core-bridge/Cargo.toml",
+    "line": 34,
+    "created_at": "2026-11-08T04:53:50Z",
+    "in_reply_to_id": 4505068977
+  },
+  {
+    "pr": 168,
+    "id": 5816669752,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816669752",
+    "created_at": "2026-11-08T04:53:50Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505120973,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505120973",
+    "path": "harw-dod/crates/harw-dod-rules/src/rules/structure_drift.rs",
+    "created_at": "2026-11-08T05:08:49Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816716185,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816716185",
+    "created_at": "2026-11-08T05:08:49Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505131525,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505131525",
+    "path": "harw-runtime/src/permission_rules.rs",
+    "line": 916,
+    "created_at": "2026-11-08T05:13:59Z",
+    "in_reply_to_id": 4505068976
+  },
+  {
+    "pr": 168,
+    "id": 5816727892,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816727892",
+    "created_at": "2026-11-08T05:13:59Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505134122,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505134122",
+    "path": "harw-dod/crates/harw-probe-bpf/src/main.rs",
+    "created_at": "2026-11-08T05:15:17Z",
+    "in_reply_to_id": 4505015302
+  },
+  {
+    "pr": 168,
+    "id": 5816730788,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816730788",
+    "created_at": "2026-11-08T05:15:17Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505134403,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505134403",
+    "path": "harw-dod/bpf/Makefile",
+    "line": 81,
+    "created_at": "2026-11-08T05:15:23Z",
+    "in_reply_to_id": 4505015322
+  },
+  {
+    "pr": 168,
+    "id": 5816731054,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816731054",
+    "created_at": "2026-11-08T05:15:23Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505138457,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505138457",
+    "path": "harw-dod/crates/harw-dod-rules/src/rules/structure_drift.rs",
+    "created_at": "2026-11-08T05:17:29Z",
+    "in_reply_to_id": 4505120973
+  },
+  {
+    "pr": 168,
+    "id": 5816735730,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816735730",
+    "created_at": "2026-11-08T05:17:29Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505143578,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505143578",
+    "path": "harw-infra-client/src/posture.rs",
+    "created_at": "2026-11-08T05:19:59Z",
+    "in_reply_to_id": 4505015308
+  },
+  {
+    "pr": 168,
+    "id": 5816741282,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816741282",
+    "created_at": "2026-11-08T05:19:59Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505143763,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505143763",
+    "path": "harw-config/src/discovery.rs",
+    "line": 1143,
+    "created_at": "2026-11-08T05:20:05Z",
+    "in_reply_to_id": 4505015314
+  },
+  {
+    "pr": 168,
+    "id": 5816741522,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816741522",
+    "created_at": "2026-11-08T05:20:05Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505143946,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505143946",
+    "path": "harw-cli/src/agent_cmd.rs",
+    "created_at": "2026-11-08T05:20:10Z",
+    "in_reply_to_id": 4505015321
+  },
+  {
+    "pr": 168,
+    "id": 5816741723,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816741723",
+    "created_at": "2026-11-08T05:20:11Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505144102,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505144102",
+    "path": "xtask/src/gate_operator_decision.rs",
+    "created_at": "2026-11-08T05:20:16Z",
+    "in_reply_to_id": 4505015323
+  },
+  {
+    "pr": 168,
+    "id": 5816741934,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816741934",
+    "created_at": "2026-11-08T05:20:16Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505151438,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505151438",
+    "path": "harw-sandbox/src/host_permit_session.rs",
+    "created_at": "2026-11-08T05:23:37Z",
+    "in_reply_to_id": 4505015300
+  },
+  {
+    "pr": 168,
+    "id": 5816749342,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816749342",
+    "created_at": "2026-11-08T05:23:37Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505153640,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505153640",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "created_at": "2026-11-08T05:24:39Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816751801,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816751801",
+    "created_at": "2026-11-08T05:24:39Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505196829,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505196829",
+    "path": "harw-dod-dispatch/src/dispatcher.rs",
+    "created_at": "2026-11-08T05:44:51Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816799383,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816799383",
+    "created_at": "2026-11-08T05:44:51Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505202784,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505202784",
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2279,
+    "created_at": "2026-11-08T05:47:48Z",
+    "in_reply_to_id": 4505015304
+  },
+  {
+    "pr": 168,
+    "id": 5816805937,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816805937",
+    "created_at": "2026-11-08T05:47:48Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505203400,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505203400",
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2498,
+    "created_at": "2026-11-08T05:47:58Z",
+    "in_reply_to_id": 4505015305
+  },
+  {
+    "pr": 168,
+    "id": 5816806609,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816806609",
+    "created_at": "2026-11-08T05:47:58Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505223360,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505223360",
+    "path": "deploy/systemd/harw-probe-netlink.service",
+    "line": 43,
+    "created_at": "2026-11-08T05:55:59Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505223365,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505223365",
+    "path": "harw-dod/crates/harw-dod-advisory/src/lib.rs",
+    "line": 5,
+    "created_at": "2026-11-08T05:55:59Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816827546,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816827546",
+    "created_at": "2026-11-08T05:55:59Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505223642,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505223642",
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2279,
+    "created_at": "2026-11-08T05:56:07Z",
+    "in_reply_to_id": 4505015304
+  },
+  {
+    "pr": 168,
+    "id": 5816827864,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816827864",
+    "created_at": "2026-11-08T05:56:07Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505245460,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505245460",
+    "path": "harw-core-bridge/src/agent_tool.rs",
+    "created_at": "2026-11-08T06:07:12Z",
+    "in_reply_to_id": 4505068974
+  },
+  {
+    "pr": 168,
+    "id": 5816852255,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816852255",
+    "created_at": "2026-11-08T06:07:12Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505256692,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505256692",
+    "path": "harw-retention/src/classes.rs",
+    "line": 88,
+    "created_at": "2026-11-08T06:12:38Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816864829,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816864829",
+    "created_at": "2026-11-08T06:12:38Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505271374,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505271374",
+    "path": "harw-session-store/src/dod_verdict.rs",
+    "created_at": "2026-11-08T06:19:31Z",
+    "in_reply_to_id": 4505068978
+  },
+  {
+    "pr": 168,
+    "id": 5816880347,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816880347",
+    "created_at": "2026-11-08T06:19:31Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505271570,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505271570",
+    "path": "harw-session-store/src/dod_verdict.rs",
+    "created_at": "2026-11-08T06:19:36Z",
+    "in_reply_to_id": 4505068981
+  },
+  {
+    "pr": 168,
+    "id": 5816880559,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816880559",
+    "created_at": "2026-11-08T06:19:36Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505276993,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505276993",
+    "path": "harw-dod/crates/harw-warden/src/warden_factory.rs",
+    "line": 112,
+    "created_at": "2026-11-08T06:22:09Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816886435,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816886435",
+    "created_at": "2026-11-08T06:22:09Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505278011,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505278011",
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2279,
+    "created_at": "2026-11-08T06:22:36Z",
+    "in_reply_to_id": 4505015304
+  },
+  {
+    "pr": 168,
+    "id": 5816887496,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816887496",
+    "created_at": "2026-11-08T06:22:36Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505281357,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505281357",
+    "path": "harw-dod/crates/harw-warden/src/warden_factory.rs",
+    "line": 112,
+    "created_at": "2026-11-08T06:24:03Z",
+    "in_reply_to_id": 4505276993
+  },
+  {
+    "pr": 168,
+    "id": 5816890990,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816890990",
+    "created_at": "2026-11-08T06:24:03Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505289886,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505289886",
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2279,
+    "created_at": "2026-11-08T06:28:04Z",
+    "in_reply_to_id": 4505015304
+  },
+  {
+    "pr": 168,
+    "id": 5816900271,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816900271",
+    "created_at": "2026-11-08T06:28:04Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505303218,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505303218",
+    "path": "harw-dod-dispatch/src/dispatcher.rs",
+    "created_at": "2026-11-08T06:34:40Z",
+    "in_reply_to_id": 4505196829
+  },
+  {
+    "pr": 168,
+    "id": 5816915090,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816915090",
+    "created_at": "2026-11-08T06:34:40Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505317704,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505317704",
+    "path": "harw-dod-dispatch/src/dispatcher.rs",
+    "created_at": "2026-11-08T06:40:45Z",
+    "in_reply_to_id": 4505196829
+  },
+  {
+    "pr": 168,
+    "id": 5816931555,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816931555",
+    "created_at": "2026-11-08T06:40:45Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505340178,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505340178",
+    "path": "harw-ops/src/retention_job.rs",
+    "created_at": "2026-11-08T06:49:38Z"
+  },
+  {
+    "pr": 168,
+    "id": 5816954440,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5816954440",
+    "created_at": "2026-11-08T06:49:38Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505388119,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505388119",
+    "path": "harw-retention/src/classes.rs",
+    "line": 88,
+    "created_at": "2026-11-08T07:12:29Z",
+    "in_reply_to_id": 4505256692
+  },
+  {
+    "pr": 168,
+    "id": 5817006098,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817006098",
+    "created_at": "2026-11-08T07:12:29Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505440668,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505440668",
+    "path": "harw-ops/src/retention_job.rs",
+    "created_at": "2026-11-08T07:36:19Z",
+    "in_reply_to_id": 4505340178
+  },
+  {
+    "pr": 168,
+    "id": 5817062930,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817062930",
+    "created_at": "2026-11-08T07:36:19Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505445990,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505445990",
+    "path": "harw-tool-sys/src/provider.rs",
+    "line": 68,
+    "created_at": "2026-11-08T07:38:29Z",
+    "in_reply_to_id": 4505015316
+  },
+  {
+    "pr": 168,
+    "id": 5817068642,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817068642",
+    "created_at": "2026-11-08T07:38:29Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505458993,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505458993",
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2279,
+    "created_at": "2026-11-08T07:44:13Z",
+    "in_reply_to_id": 4505015304
+  },
+  {
+    "pr": 168,
+    "id": 5817082641,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817082641",
+    "created_at": "2026-11-08T07:44:14Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505485685,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505485685",
+    "path": "harw-tui/src/jobs_panel.rs",
+    "line": 152,
+    "created_at": "2026-11-08T07:54:47Z"
+  },
+  {
+    "pr": 168,
+    "id": 5817110821,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817110821",
+    "created_at": "2026-11-08T07:54:47Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505529353,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505529353",
+    "path": "harw-dod-dispatch/src/dispatcher.rs",
+    "created_at": "2026-11-08T08:13:54Z",
+    "in_reply_to_id": 4505196829
+  },
+  {
+    "pr": 168,
+    "id": 5817159027,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817159027",
+    "created_at": "2026-11-08T08:13:54Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505570287,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505570287",
+    "path": "xtask/src/gate_arch.rs",
+    "line": 1077,
+    "created_at": "2026-11-08T08:30:38Z"
+  },
+  {
+    "pr": 168,
+    "id": 5817203186,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817203186",
+    "created_at": "2026-11-08T08:30:38Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505582501,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505582501",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "created_at": "2026-11-08T08:35:42Z",
+    "in_reply_to_id": 4504896419
+  },
+  {
+    "pr": 168,
+    "id": 5817216634,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817216634",
+    "created_at": "2026-11-08T08:35:42Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505582635,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505582635",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "line": 718,
+    "created_at": "2026-11-08T08:35:45Z",
+    "in_reply_to_id": 4504896422
+  },
+  {
+    "pr": 168,
+    "id": 5817216780,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817216780",
+    "created_at": "2026-11-08T08:35:46Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505582806,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505582806",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "created_at": "2026-11-08T08:35:50Z",
+    "in_reply_to_id": 4504896423
+  },
+  {
+    "pr": 168,
+    "id": 5817216980,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817216980",
+    "created_at": "2026-11-08T08:35:50Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505582963,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505582963",
+    "path": "harw-dod/crates/harw-sentinel/src/main.rs",
+    "created_at": "2026-11-08T08:35:54Z",
+    "in_reply_to_id": 4504910212
+  },
+  {
+    "pr": 168,
+    "id": 5817217163,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817217163",
+    "created_at": "2026-11-08T08:35:54Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505583103,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505583103",
+    "path": "harw-dod/crates/harw-sentinel/src/main.rs",
+    "created_at": "2026-11-08T08:35:58Z",
+    "in_reply_to_id": 4505015296
+  },
+  {
+    "pr": 168,
+    "id": 5817217319,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817217319",
+    "created_at": "2026-11-08T08:35:58Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505583273,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505583273",
+    "path": "harw-dod/crates/harw-sentinel/src/spool_writer.rs",
+    "created_at": "2026-11-08T08:36:01Z",
+    "in_reply_to_id": 4505068983
+  },
+  {
+    "pr": 168,
+    "id": 5817217501,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817217501",
+    "created_at": "2026-11-08T08:36:02Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505583484,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505583484",
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "created_at": "2026-11-08T08:36:07Z",
+    "in_reply_to_id": 4505153640
+  },
+  {
+    "pr": 168,
+    "id": 5817217749,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817217749",
+    "created_at": "2026-11-08T08:36:07Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505593969,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505593969",
+    "path": "harw-tui/src/jobs_panel.rs",
+    "line": 152,
+    "created_at": "2026-11-08T08:40:31Z",
+    "in_reply_to_id": 4505485685
+  },
+  {
+    "pr": 168,
+    "id": 5817229460,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817229460",
+    "created_at": "2026-11-08T08:40:31Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505602814,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505602814",
+    "path": "deploy/systemd/harw-probe-netlink.service",
+    "line": 43,
+    "created_at": "2026-11-08T08:43:53Z",
+    "in_reply_to_id": 4505223360
+  },
+  {
+    "pr": 168,
+    "id": 5817238799,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817238799",
+    "created_at": "2026-11-08T08:43:53Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505605375,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505605375",
+    "path": "harw-dod/crates/harw-probe-fs/src/source.rs",
+    "line": 326,
+    "created_at": "2026-11-08T08:44:51Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505605377,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505605377",
+    "path": "harw-dod/crates/harw-sentinel/src/listener_state.rs",
+    "line": 216,
+    "created_at": "2026-11-08T08:44:51Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505605380,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505605380",
+    "path": "harw-dod-client/src/health.rs",
+    "line": 196,
+    "created_at": "2026-11-08T08:44:51Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505605382,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505605382",
+    "path": "harw-dod/crates/harw-sentinel/src/container_plan.rs",
+    "line": 321,
+    "created_at": "2026-11-08T08:44:51Z"
+  },
+  {
+    "pr": 168,
+    "id": 5817241479,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817241479",
+    "created_at": "2026-11-08T08:44:51Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505611312,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505611312",
+    "path": "harw-tool-job/src/tools.rs",
+    "line": 1415,
+    "created_at": "2026-11-08T08:47:16Z",
+    "in_reply_to_id": 4505015303
+  },
+  {
+    "pr": 168,
+    "id": 5817248117,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817248117",
+    "created_at": "2026-11-08T08:47:16Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505619827,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505619827",
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2498,
+    "created_at": "2026-11-08T08:50:03Z",
+    "in_reply_to_id": 4505015305
+  },
+  {
+    "pr": 168,
+    "id": 5817257023,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817257023",
+    "created_at": "2026-11-08T08:50:03Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505634058,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505634058",
+    "path": "harw-dod/scripts/install.sh",
+    "created_at": "2026-11-08T08:54:49Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505634061,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505634061",
+    "path": "harw-dod-client/src/status.rs",
+    "line": 40,
+    "created_at": "2026-11-08T08:54:49Z"
+  },
+  {
+    "pr": 168,
+    "id": 5817270844,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817270844",
+    "created_at": "2026-11-08T08:54:49Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505677238,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505677238",
+    "path": "harw-dod/crates/harw-dod-warden/src/warden.rs",
+    "created_at": "2026-11-08T09:11:29Z"
+  },
+  {
+    "pr": 168,
+    "id": 4505677240,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505677240",
+    "path": "docs/planning/100-dod-ai-integration/README.md",
+    "created_at": "2026-11-08T09:11:29Z"
+  },
+  {
+    "pr": 168,
+    "id": 5817315401,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5817315401",
+    "created_at": "2026-11-08T09:11:29Z"
+  },
+  {
+    "pr": 168,
+    "id": 7046306626,
+    "url": "https://github.com/mm9942/Harwness/pull/168#issuecomment-7046306626",
+    "created_at": "2026-11-20T17:35:46Z"
+  },
+  {
+    "pr": 168,
+    "id": 5996888073,
+    "url": "https://github.com/mm9942/Harwness/pull/168#pullrequestreview-5996888073",
+    "created_at": "2026-11-20T17:36:15Z"
+  },
+  {
+    "pr": 168,
+    "id": 4645681715,
+    "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4645681715",
+    "path": "harw-tui/src/dod_view.rs",
+    "line": 470,
+    "created_at": "2026-11-20T17:36:16Z"
+  },
+  {
+    "pr": 169,
+    "id": 7045489296,
+    "url": "https://github.com/mm9942/Harwness/pull/169#issuecomment-7045489296",
+    "created_at": "2026-11-20T16:59:20Z"
+  },
+  {
+    "pr": 170,
+    "id": 4650740968,
+    "url": "https://github.com/mm9942/Harwness/pull/170#discussion_r4650740968",
+    "path": "mobile/android/app/src/main/kotlin/dev/harw/mobile/DeviceStore.kt",
+    "created_at": "2026-11-21T05:20:17Z"
+  },
+  {
+    "pr": 170,
+    "id": 4650740975,
+    "url": "https://github.com/mm9942/Harwness/pull/170#discussion_r4650740975",
+    "path": "mobile/android/app/src/main/kotlin/dev/harw/mobile/HarwConnection.kt",
+    "created_at": "2026-11-21T05:20:17Z"
+  },
+  {
+    "pr": 170,
+    "id": 6003065188,
+    "url": "https://github.com/mm9942/Harwness/pull/170#pullrequestreview-6003065188",
+    "created_at": "2026-11-21T05:20:17Z"
+  },
+  {
+    "pr": 170,
+    "id": 4650878901,
+    "url": "https://github.com/mm9942/Harwness/pull/170#discussion_r4650878901",
+    "path": "harw-node-listener/src/lib.rs",
+    "created_at": "2026-11-21T05:41:30Z"
+  },
+  {
+    "pr": 170,
+    "id": 6003226503,
+    "url": "https://github.com/mm9942/Harwness/pull/170#pullrequestreview-6003226503",
+    "created_at": "2026-11-21T05:41:30Z"
+  },
+  {
+    "pr": 170,
+    "id": 7072317823,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7072317823",
+    "created_at": "2026-11-22T01:36:56Z"
+  },
+  {
+    "pr": 170,
+    "id": 7103444715,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7103444715",
+    "created_at": "2026-11-23T14:04:34Z"
+  },
+  {
+    "pr": 170,
+    "id": 7103445358,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7103445358",
+    "created_at": "2026-11-23T14:04:36Z"
+  },
+  {
+    "pr": 170,
+    "id": 7103448207,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7103448207",
+    "created_at": "2026-11-23T14:04:43Z"
+  },
+  {
+    "pr": 170,
+    "id": 7115771519,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7115771519",
+    "created_at": "2026-11-23T22:27:15Z"
+  },
+  {
+    "pr": 170,
+    "id": 7115960423,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7115960423",
+    "created_at": "2026-11-23T22:36:18Z"
+  },
+  {
+    "pr": 170,
+    "id": 7116011694,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7116011694",
+    "created_at": "2026-11-23T22:38:49Z"
+  },
+  {
+    "pr": 170,
+    "id": 7116130496,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7116130496",
+    "created_at": "2026-11-23T22:44:46Z"
+  },
+  {
+    "pr": 170,
+    "id": 7116162172,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7116162172",
+    "created_at": "2026-11-23T22:46:20Z"
+  },
+  {
+    "pr": 170,
+    "id": 7116452736,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7116452736",
+    "created_at": "2026-11-23T23:00:58Z"
+  },
+  {
+    "pr": 170,
+    "id": 7116496850,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7116496850",
+    "created_at": "2026-11-23T23:03:15Z"
+  },
+  {
+    "pr": 170,
+    "id": 7116516043,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7116516043",
+    "created_at": "2026-11-23T23:04:15Z"
+  },
+  {
+    "pr": 170,
+    "id": 7167145339,
+    "url": "https://github.com/mm9942/Harwness/pull/170#issuecomment-7167145339",
+    "created_at": "2026-11-25T15:38:06Z"
+  },
+  {
+    "pr": 171,
+    "id": 7148264138,
+    "url": "https://github.com/mm9942/Harwness/pull/171#issuecomment-7148264138",
+    "created_at": "2026-11-25T00:12:30Z"
+  },
+  {
+    "pr": 172,
+    "id": 7167455360,
+    "url": "https://github.com/mm9942/Harwness/pull/172#issuecomment-7167455360",
+    "created_at": "2026-11-25T15:56:54Z"
+  },
+  {
+    "pr": 172,
+    "id": 7167567082,
+    "url": "https://github.com/mm9942/Harwness/pull/172#issuecomment-7167567082",
+    "created_at": "2026-11-25T16:04:18Z"
+  },
+  {
+    "pr": 172,
+    "id": 7175618556,
+    "url": "https://github.com/mm9942/Harwness/pull/172#issuecomment-7175618556",
+    "created_at": "2026-11-25T21:51:02Z"
+  },
+  {
+    "pr": 172,
+    "id": 7175806505,
+    "url": "https://github.com/mm9942/Harwness/pull/172#issuecomment-7175806505",
+    "created_at": "2026-11-25T21:59:54Z"
+  },
+  {
+    "pr": 172,
+    "id": 7176441669,
+    "url": "https://github.com/mm9942/Harwness/pull/172#issuecomment-7176441669",
+    "created_at": "2026-11-25T22:30:12Z"
+  },
+  {
+    "pr": 173,
+    "id": 7171470198,
+    "url": "https://github.com/mm9942/Harwness/pull/173#issuecomment-7171470198",
+    "created_at": "2026-11-25T18:50:19Z"
+  },
+  {
+    "pr": 174,
+    "id": 7177998025,
+    "url": "https://github.com/mm9942/Harwness/pull/174#issuecomment-7177998025",
+    "created_at": "2026-11-25T23:45:06Z"
+  },
+  {
+    "pr": 175,
+    "id": 7230003939,
+    "url": "https://github.com/mm9942/Harwness/pull/175#issuecomment-7230003939",
+    "created_at": "2026-11-27T23:15:52Z"
+  },
+  {
+    "pr": 176,
+    "id": 7276781151,
+    "url": "https://github.com/mm9942/Harwness/pull/176#issuecomment-7276781151",
+    "created_at": "2026-11-30T11:15:52Z"
+  },
+  {
+    "pr": 177,
+    "id": 7292882636,
+    "url": "https://github.com/mm9942/Harwness/pull/177#issuecomment-7292882636",
+    "created_at": "2026-11-30T21:46:40Z"
+  }
+]

@@ -1,0 +1,42 @@
+{
+  "base": "a6da2591d5f6de605b2a994f6061d95d794c90d9",
+  "head": "3bc6815dff7f3a94d4dd7eec04e6a121c5c1420e",
+  "commits": [
+    {
+      "sha": "e3aed502d8797901b1c299775ce8a5069c91130b",
+      "prs": [
+        177
+      ],
+      "subject": "fix(dod): evaluate rejected listener history before learning",
+      "disposition": "source_fix_pending_acceptance",
+      "rationale": "Rejected persisted listener baseline is primed empty before rules evaluate, preserving first-install semantics. Existing tests now expect degradation plus listener-new; deletion vs first boot still needs durable witness, being completed in DoD lane."
+    },
+    {
+      "sha": "7a152bf91633f8e986eaf0ea2f12ff75914e7abd",
+      "prs": [
+        177
+      ],
+      "subject": "feat(protocol): draft terminal framing and plan DoD and distributed execution",
+      "disposition": "protocol_primitives_and_programme",
+      "rationale": "Bounded terminal dimensions and block-offset validation plus six D/T/C/R/U/V programme documents. No terminal service or endpoint delivered by this commit; full programme now explicitly authorized by user."
+    },
+    {
+      "sha": "4cc0f143f136abe7caab8713f64a2e20c939b066",
+      "prs": [
+        177
+      ],
+      "subject": "fix(dod): monitor unsupported container layouts on each poll",
+      "disposition": "source_fix_pending_acceptance",
+      "rationale": "Runtime bounded unsupported-container layout watcher replaces startup-only observation, reports new/recovered episodes. Probe-I/O unavailable vs actual detected layout distinction requires D1 verification."
+    },
+    {
+      "sha": "3bc6815dff7f3a94d4dd7eec04e6a121c5c1420e",
+      "prs": [
+        177
+      ],
+      "subject": "fix(xtask): inspect resolved target dependencies in TCB architecture gates",
+      "disposition": "source_fix_pending_acceptance",
+      "rationale": "TCB internal allowlist and native dependency hull now use resolved manifest target/build edges, with alias and transitive target tests. Actual architecture checks remain in DoD lane."
+    }
+  ]
+}

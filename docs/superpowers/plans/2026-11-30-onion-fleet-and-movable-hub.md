@@ -56,22 +56,22 @@
 
 **Interfaces:** Preserve existing `NodeTransportServer` public signatures. Both TCP `serve_upgradable` and generic `serve_upgradable_io` must retain capacity until upgraded I/O is dropped. Existing connection-bound proof liveness must be checked for the same lifetime issue.
 
-- [ ] Add a failing behavioral regression using `max_connections = 1`, a live authenticated upgraded connection and a second connection attempt. Prove the first stream remains usable during refusal and capacity becomes available after it closes.
-- [ ] Cover generic established I/O as well as TCP, split upgraded handles and dropped/aborted handlers. Exercise an existing connection-bound witness if the HTTP upgrade currently invalidates it.
-- [ ] Implement lifetime ownership in the real socket path, including handshake failures and cancellation. Avoid changing wire protocol or spawning an unbounded waiter per stream.
-- [ ] Run `cargo test -p harw-node-transport --test upgrade_loopback` and any focused stream/witness tests touched by the implementation. Record RED and GREEN evidence, self-review, commit.
+- [x] Add a failing behavioral regression using `max_connections = 1`, a live authenticated upgraded connection and a second connection attempt. Prove the first stream remains usable during refusal and capacity becomes available after it closes.
+- [x] Cover generic established I/O as well as TCP, split upgraded handles and dropped/aborted handlers. Exercise an existing connection-bound witness if the HTTP upgrade currently invalidates it.
+- [x] Implement lifetime ownership in the real socket path, including handshake failures and cancellation. Avoid changing wire protocol or spawning an unbounded waiter per stream.
+- [x] Run `cargo test -p harw-node-transport --test upgrade_loopback` and any focused stream/witness tests touched by the implementation. Record RED and GREEN evidence, self-review, commit.
 
 ### Task 2: Shared validated profile and authenticated Onion connector
 
-**Files:** `harw-session-remote/src/profile.rs`, `connector.rs`, `lib.rs`, `Cargo.toml`, `harw-cli/src/attach_cmd.rs`, `gateway_control_cmd.rs`, public-profile tests.
+**Files:** `harw-session-remote/src/profile.rs`, `connector.rs`, `lib.rs`, `Cargo.toml`, `harw-cli/src/attach_cmd.rs`, `gateway_control_cmd.rs`, `harw-node-transport/src/identity.rs` for read-only exact-pin consistency, public-profile tests.
 
 **Interfaces:** Add `ConnectionProfile` as the validated public v1 node profile, `RoutePolicy`, `ConnectStage`, `ConnectFailure`, `OnionConnector` with reusable Arti ownership and a connection wrapper retaining its runtime. Constructors accept the existing local signing and peer-verification abstractions. Expose a connector operation producing `RemoteConnection`; final signatures must be recorded in the ledger for downstream tasks.
 
-- [ ] Test normalization and validation for exact node ID, ML-DSA key length, Onion v3 host/port, explicit direct address, conflicting endpoints and profile limits. Preserve exported v1 JSON compatibility.
-- [ ] Test two independently selected peers, route-policy enforcement, pin mismatch classification, cancellation and retention of runtime ownership after builder drop.
-- [ ] Reuse existing Arti and TLS/node/session composition. Keep one Arti client per connector storage/network context, with per-target and Session/Files purpose isolation.
-- [ ] Replace duplicated CLI attachment and gateway-control connection composition with the common connector while preserving profile-scoped pins and AuthHub custody.
-- [ ] Run focused profile/connector tests and compile the affected CLI feature paths once. Commit and record exported signatures.
+- [x] Test normalization and validation for exact node ID, ML-DSA key length, Onion v3 host/port, explicit direct address, conflicting endpoints and profile limits. Preserve exported v1 JSON compatibility.
+- [x] Test two independently selected peers, route-policy enforcement, pin mismatch classification, cancellation and retention of runtime ownership after builder drop.
+- [x] Reuse existing Arti and TLS/node/session composition. Keep one Arti client per connector storage/network context, with per-target and Session/Files purpose isolation.
+- [x] Replace duplicated CLI attachment and gateway-control connection composition with the common connector while preserving profile-scoped pins and AuthHub custody.
+- [x] Run focused profile/connector tests and compile the affected CLI feature paths once. Commit and record exported signatures.
 
 ### Task 3: Stable public SDK Onion entry and source-bound handles
 
@@ -180,7 +180,7 @@
 
 - [ ] Test distinct device/hub/owner keys, durable restart, revoked role and key-loss handling.
 - [ ] Compose portable inbound authenticated hub publication and role authority on Android. Keep private role seed under platform custody and ensure no-backup state handling matches existing credentials.
-- [ ] Implement protected relay networking and route changes for inbound service, separate from the outbound session dialer.
+- [ ] Implement protected relay networking and route changes for inbound service, separate from the outbound session dialer. Bind ordinary Android network callbacks and native dial attempts to a network generation; cancel stale/lost-network attempts without discarding unrelated peer connections. Preserve typed stage/failure information across the bridge.
 - [ ] Verify mobile Rust feature/bridge paths and independent inbound authenticated worker fixture, with VPN routing adapters exercised. Commit.
 
 ### Task 13: Android foreground lifecycle and Fleet UI
@@ -191,16 +191,18 @@
 
 - [ ] Test backgrounding, process recreation, explicit withdrawal, denied service startup and persisted uncertain transition.
 - [ ] Implement service notification and restart/recovery behavior with confirmed role readiness. Scope open sessions, routes and notifications to execution workers.
+- [ ] Fix existing backup recovery gaps before shipping the mobile changes. Apply divergent-history assignment filtering even when no current chat-uias.json exists. Preserve local original-file attachment bytes/manifests needed by restored chats within the encrypted backup's explicit bounds, or reject an incomplete backup with an actionable result. Keep private role credentials and vault data excluded. Test fresh-install restore, conflicting local history with absent assignments, attachment round-trip, limits and older backup compatibility.
 - [ ] Add Fleet UI for workers, active hub, local candidacy and per-worker adoption, using existing design components.
 - [ ] Verify Android build and connected-device behavior when a device is available. Record physical verification separately from emulator/static evidence. Commit.
 
 ### Task 14: Product feature profiles and public end-to-end acceptance
 
-**Files:** `.github/workflows/release.yml`, CLI/SDK/mobile feature manifests, deployment/user docs, multi-node acceptance fixtures and examples.
+**Files:** `.github/workflows/release.yml`, `Makefile` release recipes, CLI/SDK/mobile feature manifests, deployment/user docs, multi-node acceptance fixtures and examples.
 
 **Interfaces:** Packaged client/worker/hub products expose declared Onion capabilities on supported targets. Diagnostics identify actual version, peer, route and confirmed authority without disclosing credentials.
 
 - [ ] Select correct target features in release builds and test the actual packaged binary's supported commands.
+- [ ] Ship the Linux harw-cloud-files administration helper through make install, release package staging, bundle verification and binary/source installation. Verify the packaged Cloud Files administration entry point and preserve supported older archive compatibility. Include the helper in build, update and rollback contracts where applicable.
 - [ ] Run a topology containing current hub, two independent workers and second candidate through public SDK, CLI and TUI. Include Android candidate lifecycle and inbound networking in the mobile milestone.
 - [ ] Cover identity change, tenant/revocation, unread events, lost acknowledgments, actual workloads, handover during execution and crash recovery. Verify Owner-only root files remain enforced.
 - [ ] Complete branch review, exact change validation and usage/recovery documentation. Build/sign release artifacts only after implementation acceptance and preserve the established OTA channel/signing identity for the authorized rollout.

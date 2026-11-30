@@ -1,0 +1,5665 @@
+{
+  "base": "78b224088bfbdb3ae0a0560c7f85a4fb0d055485",
+  "pinned_head": "47be19e20b2a9c983126d43605803d67ac8638af",
+  "coverage": 230,
+  "method": "Each non-merge parent patch and each merge combined patch examined by hunk/path. Merge-only assignments cross-checked against git remerge resolution. Per-path evidence includes hunk context, introduced declarations/checks, example body lines, approximate same-path line survival against pinned archive and one current line where available. Line overlap alone does not establish a callable feature. The report traces product claims independently. Signature/example capture is sampled, not a verbatim copy of each full diff; use git show on the recorded SHA. The two bases of a merge can contribute code even when there is no resolution patch. Test names are static evidence only.",
+  "dispositions": {
+    "clean integration": 33,
+    "historical contract": 9,
+    "present": 126,
+    "maintenance": 21,
+    "partially wired": 8,
+    "superseded": 16,
+    "integration resolution": 9,
+    "historical build metadata": 8
+  },
+  "commits": [
+    {
+      "sha": "39eb97b696b3c176661f77539aaed3de456e49b7",
+      "prs": [
+        170
+      ],
+      "subject": "Merge PR #168: PL-98 root orchestrator (incl. #169) + PL-99/PL-100 DoD x AI integration",
+      "parents": [
+        "78b224088bfbdb3ae0a0560c7f85a4fb0d055485",
+        "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "547b7dd785032b5b1b6945d6cb7ff53ef0c442de",
+      "prs": [
+        170
+      ],
+      "subject": "Merge PR #165: release 0.10.0 readiness gates",
+      "parents": [
+        "39eb97b696b3c176661f77539aaed3de456e49b7",
+        "a2e5666ed42952317c831a74a4d3844b6c0ec07e"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "05874c95f348a045a9c0be24bbfd1d3bd1808bf6",
+      "prs": [
+        170
+      ],
+      "subject": "Merge PR #166: KMS user crypto + comnet channel contract drafts",
+      "parents": [
+        "547b7dd785032b5b1b6945d6cb7ff53ef0c442de",
+        "c125c3dce452a83f1660aac8111969dd1c19b70d"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "100fb9b024dfedd6176caa988cfe95001e6c51f1",
+      "prs": [
+        170
+      ],
+      "subject": "Merge PR #167: harw-edge onion/mTLS adapter plan",
+      "parents": [
+        "05874c95f348a045a9c0be24bbfd1d3bd1808bf6",
+        "de271f31eda65ce2ca1a513f22d5400433638bfa"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "7037a4f81ef3aca2fd16deef99c573c47cca066f",
+      "prs": [
+        170
+      ],
+      "subject": "docs(planning): renumber onion edge adapter plan PL-98 -> PL-101",
+      "parents": [
+        "100fb9b024dfedd6176caa988cfe95001e6c51f1"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "0b9882c67fa6dcce4eceab799ae324491fe521895c0f2d3594c727c306bfedbd",
+      "disposition": "historical contract",
+      "rationale": "Renumbered the edge adapter plan and cross-references. Transport work now lives in harw-onion and node admission. An edge contract is distinct from SDK fleet membership.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "4f08980a62c50963c6364d65c2ee51d58e871f6e",
+      "prs": [
+        170
+      ],
+      "subject": "fix(tui): wrap DoD view rows so degradation warnings survive portrait widths",
+      "parents": [
+        "7037a4f81ef3aca2fd16deef99c573c47cca066f"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "cbd5b84baa39f6e9dcbf8ac6522009dfb543918aac144f6a67741738a1676205",
+      "disposition": "present",
+      "rationale": "Portrait wrapping and indentation cover warning text. The regression belongs to the DoD/TUI consolidation.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "7c69e00adeb3a351250b0f2feaea77cecbc2529b",
+      "prs": [
+        170
+      ],
+      "subject": "style(sentinel): fix the two clippy 1.98 errors in harw-sentinel itself",
+      "parents": [
+        "4f08980a62c50963c6364d65c2ee51d58e871f6e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "7237603c1cdad2c42dfe25fc1f2d74ffe476b713ec9dc6bd4b3d568b3c7fcd2d",
+      "disposition": "maintenance",
+      "rationale": "Adjusted sentinel rule-key and sandbox-print code around lint findings. No fleet obligation.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "94a3b2da59362770cf06b9d0affc38a22d2ab413",
+      "prs": [
+        170
+      ],
+      "subject": "feat(dod-sentinel): wire harw-dod-advisory into the production sentinel",
+      "parents": [
+        "7c69e00adeb3a351250b0f2feaea77cecbc2529b"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "3f8985c25c57d6b0183c672e1c5eeffd71bdbcb6f7dd1682a16ef3b62661f2af",
+      "disposition": "present",
+      "rationale": "The sentinel startup phase wires bounded lockfile discovery to the advisory rule cycle and extends sandbox read roots. This resolves the scanner wiring part of the preceding DoD review.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "2ab5b130f211c14267fc012be46518401a6af314",
+      "prs": [
+        170
+      ],
+      "subject": "docs(planning): PL-100/PL-98 status lines and OPEN-FINDINGS for PR #168",
+      "parents": [
+        "94a3b2da59362770cf06b9d0affc38a22d2ab413"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "536c1e3cdce1a506270af1410eee9c3a6125eeb426d8415ae50460726de214ce",
+      "disposition": "historical contract",
+      "rationale": "Explicit OPEN-FINDINGS inventory includes unresolved owner decisions. Earlier audit owns independent head-status checks of F1–F10.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "9b230db904456af15619998e07908aae041b3d3c",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/pr168-findings into consolidate/2026-11",
+      "parents": [
+        "7037a4f81ef3aca2fd16deef99c573c47cca066f",
+        "2ab5b130f211c14267fc012be46518401a6af314"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "25d144239f254052e551dc5ec8936991c99190c1",
+      "prs": [
+        170
+      ],
+      "subject": "fix(core): run approved delegation tools through delegation_step; auto-approve agents.catalog",
+      "parents": [
+        "7037a4f81ef3aca2fd16deef99c573c47cca066f"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "1609c32d9947b8a442b25f76683aaca89873349a5a34b7867e5f6fdc148f3bcb",
+      "disposition": "present",
+      "rationale": "Approval dispatch uses delegation_step and tests explicit agents.catalog approval and AlwaysAsk. This is local agent operation authority.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "bd17817021867d84a7e34f6af5dba52f222c1d31",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/b5-approval into consolidate/2026-11",
+      "parents": [
+        "9b230db904456af15619998e07908aae041b3d3c",
+        "25d144239f254052e551dc5ec8936991c99190c1"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "85af37d0eab2717005d2625be7c834cb9e15486b",
+      "prs": [
+        170
+      ],
+      "subject": "feat(jobs): honest end notifications for detached jobs",
+      "parents": [
+        "7037a4f81ef3aca2fd16deef99c573c47cca066f"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "2c35094ab4fed0e08f13f7c439a923e22ab867d56b9b98197513530f19623ae4",
+      "disposition": "present",
+      "rationale": "Detached job watch/finalization emits final notifications. Later suspend and stale-stop fixes refine the initial liveness predicate.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "8a686323e5fe7f3a33bf7af23b07ee769350235b",
+      "prs": [
+        170
+      ],
+      "subject": "fix(jobs): never report a suspended detached job as ended while it may live",
+      "parents": [
+        "85af37d0eab2717005d2625be7c834cb9e15486b"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d5392022c8ef6c99a443444f1724a87efd9fa01edb2130e764184b87799f20ae",
+      "disposition": "present",
+      "rationale": "Liveness check distinguishes suspended or unverifiable detached processes before reporting completion. Negative notification tests accompany manager changes.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "93460dbcc8af5016001a57329e6c19b20a01d870",
+      "prs": [
+        170
+      ],
+      "subject": "docs(job-runtime): status annotations for recovery sections + h23 cross-reference",
+      "parents": [
+        "8a686323e5fe7f3a33bf7af23b07ee769350235b"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "470053f2bb2387c6d59f74be570107448816e3b6b28d5bb3cf9b090fa86b243d",
+      "disposition": "historical contract",
+      "rationale": "Job recovery notes separate restart detection, notification and guarantees. Do not equate detached recovery with moving job data during hub handover.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "c4738f64111dbf4427074ba157bb46a85a32117c",
+      "prs": [
+        170
+      ],
+      "subject": "chore(jobs): drop unused MetadataExt import in freeze tests",
+      "parents": [
+        "93460dbcc8af5016001a57329e6c19b20a01d870"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "1c89c4090990e7a953b8e33ceca34e4570a346a2201f930490589323ef9d29b3",
+      "disposition": "maintenance",
+      "rationale": "Removed unused import in freeze tests.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "5fe5393436e9e0ad0984893ac36976042ae325cc",
+      "prs": [
+        170
+      ],
+      "subject": "fix(jobs): a stale stop mark never hides the end of a detached job",
+      "parents": [
+        "c4738f64111dbf4427074ba157bb46a85a32117c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "0c4df995d16920caabb13ebba82b325b5b5236ab6cd569e71c7ce8eebe8d2857",
+      "disposition": "present",
+      "rationale": "Introduces observed stop-state and restart regression for a dead detached process with a stale stop mark.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "ea7b9282ce89bde1a745fa460642217fd29ebe25",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/b7-jobstatus into consolidate/2026-11",
+      "parents": [
+        "bd17817021867d84a7e34f6af5dba52f222c1d31",
+        "5fe5393436e9e0ad0984893ac36976042ae325cc"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "d218cfa138561b4427e98d0b84237026fe769ca2",
+      "prs": [
+        170
+      ],
+      "subject": "feat(research): role reducer for research children; default research_web to open",
+      "parents": [
+        "7037a4f81ef3aca2fd16deef99c573c47cca066f"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "188b421388f36d5c81e5edd54a5f4ef6f195f002e4df21c95652dd3a7b764fd7",
+      "disposition": "present",
+      "rationale": "Research child role uses a constrained reducer and fetch-path tests limit HTTP request behavior. Default config behavior is qualified by commit 23931d1f.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "23931d1f5e1b102efc7dee709e6f238302c2f051",
+      "prs": [
+        170
+      ],
+      "subject": "fix(research): address review findings for open research_web default",
+      "parents": [
+        "d218cfa138561b4427e98d0b84237026fe769ca2"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "120704f52839cb9e535f094819f605f246b203a33035316d364f2c5ca0446375",
+      "disposition": "present",
+      "rationale": "Trusted explicit networking configuration retains the allowlist when research_web itself is omitted. Adds targeted discovery coverage.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "e8ef197ecad74c2bb5796e4cec70f23d447497a4",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/b6-research into consolidate/2026-11",
+      "parents": [
+        "ea7b9282ce89bde1a745fa460642217fd29ebe25",
+        "23931d1f5e1b102efc7dee709e6f238302c2f051"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "f450f704d7e77fa017f2d4fb11f2510d1a115961",
+      "prs": [
+        170
+      ],
+      "subject": "feat(install): use native Termux cargo and pass CARGO to make install",
+      "parents": [
+        "7037a4f81ef3aca2fd16deef99c573c47cca066f"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "7bf8c9fe09c0f056275bcf1ca150c623af8beb75086236511ef8e697a8c18cd6",
+      "disposition": "present",
+      "rationale": "Installer selects Termux-provided cargo and forwards CARGO to Make. Test installer path separately on a supported device.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "1d1fa0c682e6c30c66195213a2287e132f3e8fb8",
+      "prs": [
+        170
+      ],
+      "subject": "feat(tui): add opt-in agent counts footer ([tui] footer_counts)",
+      "parents": [
+        "f450f704d7e77fa017f2d4fb11f2510d1a115961"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "37817c8cfcd7660178f36eae3d87d3f7c4acb62c8271052959981cd3f94fa593",
+      "disposition": "present",
+      "rationale": "TUI footer counts are opt-in and honor display budget. Agent failure accounting covered at reducer and render boundaries.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "b136244f3aa4b0b2128d1ccf070a8870bd2d6c73",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/b6-install-footer into consolidate/2026-11",
+      "parents": [
+        "e8ef197ecad74c2bb5796e4cec70f23d447497a4",
+        "1d1fa0c682e6c30c66195213a2287e132f3e8fb8"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "1410236f9d78a8ad365ea751ac6f9405ada46bde",
+      "prs": [
+        170
+      ],
+      "subject": "feat(tui): B8 Activity as default tool verbosity, /verbose cycles Activity<->Verbose",
+      "parents": [
+        "7037a4f81ef3aca2fd16deef99c573c47cca066f"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "437bc0f46249654edc898130087757dbd6ea44ab31e342f8b6d7ddf55dfc9668",
+      "disposition": "present",
+      "rationale": "TUI starts with Activity tooling and toggles verbose, preserving detailed views for explicit requests.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "10889bb2ed63cc71f851ec434cd8167007351e6b",
+      "prs": [
+        170
+      ],
+      "subject": "fix(tui): mark failed tool cells with a text glyph in Activity view; add default-mode tests",
+      "parents": [
+        "1410236f9d78a8ad365ea751ac6f9405ada46bde"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ff3f7d3a5b2625bc9867ec4d5bb03b8404dd41557e14707fee9cd8fce9502351",
+      "disposition": "present",
+      "rationale": "Failed tool cells gain a textual mark in activity mode. Resume hydration and default-mode assertions cover the behavior.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "82f4901471fc85d9bf7412cee5b19e66be9d7c96",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/b8-tui-activity into consolidate/2026-11",
+      "parents": [
+        "b136244f3aa4b0b2128d1ccf070a8870bd2d6c73",
+        "10889bb2ed63cc71f851ec434cd8167007351e6b"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "46668ad2005578775ffbb51224ff02650ae5b99f",
+      "prs": [
+        170
+      ],
+      "subject": "docs(readme): restore cargo xtask alias and port lost README sections",
+      "parents": [
+        "7037a4f81ef3aca2fd16deef99c573c47cca066f"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "92afc113904bdfcb9d53c64bbef88e57ec033e2971c6ec290e11e476a6ff8a61",
+      "disposition": "present",
+      "rationale": "Restores Cargo xtask alias and README sections. Documentation flow later revised by PR175.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "1a61b7b2503e92924fc15f544bf81ea526e9534c",
+      "prs": [
+        170
+      ],
+      "subject": "docs(readme): restore root-command password window wording",
+      "parents": [
+        "46668ad2005578775ffbb51224ff02650ae5b99f"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "97f3f119f08fdaeeaf443a1af7548b4ed7a091c7af843d93b35adaafc65c2b52",
+      "disposition": "historical contract",
+      "rationale": "Restores operator password-window wording for privileged root actions.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "a315e79bf7c17d170e8e73d56bfc960b88b2efdf",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/b9-xtask-readme into consolidate/2026-11",
+      "parents": [
+        "82f4901471fc85d9bf7412cee5b19e66be9d7c96",
+        "1a61b7b2503e92924fc15f544bf81ea526e9534c"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "ceb52f11dcdc3c90431b9043d6c190cfec368b6b",
+      "prs": [
+        170
+      ],
+      "subject": "feat(site): add harw.dev website sources, make site targets and deploy/site gateway files",
+      "parents": [
+        "7037a4f81ef3aca2fd16deef99c573c47cca066f"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "b81d63b6f75a9a29e20ab37291777a6f0ce956b764d2fa2e3201c1d22481f7a5",
+      "disposition": "present",
+      "rationale": "Adds website source/assets, Make and deployment config. Source presence establishes no deployed-site revision.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "0763becc9891dcdb908215b0e6418e4b87768bd1",
+      "prs": [
+        170
+      ],
+      "subject": "fix(install): exempt deploy/site/ from DEPLOYMENT_ASSETS parity test",
+      "parents": [
+        "ceb52f11dcdc3c90431b9043d6c190cfec368b6b"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "23fd04efab5e87e229a11b562eb36c2ed9a04c0e4ac74966e6d8fb0a77e0c86c",
+      "disposition": "maintenance",
+      "rationale": "Installer parity test accounts for site-specific assets that are deployed separately.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "7cc921920f293baf8e2ad103f42c74f86c98b544",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/b10-site-deploy into consolidate/2026-11",
+      "parents": [
+        "a315e79bf7c17d170e8e73d56bfc960b88b2efdf",
+        "0763becc9891dcdb908215b0e6418e4b87768bd1"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "6998c96226e69f98041fcd85ff6b59a0ed1ca8a2",
+      "prs": [
+        170
+      ],
+      "subject": "Add Android client and gateway support for shared cloud sessions",
+      "parents": [
+        "7cc921920f293baf8e2ad103f42c74f86c98b544"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "c8dccb907716245c8143a99046dfa083aee43eb9eab539128fe3028b87c521b4",
+      "disposition": "partially wired",
+      "rationale": "Initial Android enrollment, Rust connector/project, gateway account link and APK/env scripts. Gateway-owned OAuth host identity remains partial. Later session, Onion and local-host work supersedes this initial scope.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "f43483ae91d7e6e76b1af6612ef5e5843eb78427",
+      "prs": [
+        170
+      ],
+      "subject": "Harden account disconnect and Android pairing cleanup",
+      "parents": [
+        "6998c96226e69f98041fcd85ff6b59a0ed1ca8a2"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "58777cea9a923d4eb0373c5d9299afd28a9f98278286417d0893709337becabc",
+      "disposition": "present",
+      "rationale": "Provider disconnect unregisters credentials and Android discards pairing photos. Multi-phone OAuth identity remains separate.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "e389007166327fcb9660ba370a4122615699fda9",
+      "prs": [
+        170
+      ],
+      "subject": "Connect enrolled phones over the gateway’s assigned Tailscale address",
+      "parents": [
+        "f43483ae91d7e6e76b1af6612ef5e5843eb78427"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "06e18643f7b739dd19264035d97b922a590a574031182db70f721f194b72520a",
+      "disposition": "present",
+      "rationale": "Bootstrap profile builder derives advertised Tailscale address with fixture coverage. Explicit direct profiles remain compatibility paths; the fleet uses Onion.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "0ba862da9c0f3f51c2604f4a5db778c5d93a832e",
+      "prs": [
+        170
+      ],
+      "subject": "Expose active local and node listeners on the shared session host",
+      "parents": [
+        "e389007166327fcb9660ba370a4122615699fda9"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "987fdf7394e24552e9ede446bfb3d532134b3dd3092dc19a10fc398c130a9557",
+      "disposition": "superseded",
+      "rationale": "Initial local/node listener switches are later enforced before node handshake in transport upgrade and checked again at request dispatch.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "2539932cc6cf83cdd09d8d38a44df9ca87478a7f",
+      "prs": [
+        170
+      ],
+      "subject": "wip(mobile): mission projection state (partial, unverified)",
+      "parents": [
+        "0ba862da9c0f3f51c2604f4a5db778c5d93a832e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "0097a51a5f21734fe77062ead178a18d38c081a902dafae24b715a9ccbe250b4",
+      "disposition": "superseded",
+      "rationale": "Partial Mission projection structures mature into root/agent/job reducer and Kotlin MissionDock in 7a2dc14c and later fixes.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "c8d3d078d0a53fb3d0e3034dacc34391a050c484",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/wpf-android-core into wip/android-mission",
+      "parents": [
+        "0ba862da9c0f3f51c2604f4a5db778c5d93a832e",
+        "2539932cc6cf83cdd09d8d38a44df9ca87478a7f"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "7a2dc14ce1dbb2b422c5c6c975b041e08b8002a3",
+      "prs": [
+        170
+      ],
+      "subject": "wip(mobile): mission header (types, projection, Compose dock) — phase 1, uncompiled",
+      "parents": [
+        "c8d3d078d0a53fb3d0e3034dacc34391a050c484"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "2ca7ec7b0cce2ab8c0a1ea5dfbee13df358b7cd3b36ec328654916cf310384ab",
+      "disposition": "present",
+      "rationale": "Projection feeds bounded reasoning plus Agents/Jobs cards in session UI. Initial root model refined by cb4185d2.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "cb4185d2ffc3b8ef4fbe8173ae27f74cbe6f6246",
+      "prs": [
+        170
+      ],
+      "subject": "wip(mobile): mission header compiles; root agent always present; test fixtures updated",
+      "parents": [
+        "7a2dc14ce1dbb2b422c5c6c975b041e08b8002a3"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "5f09ae0644dca1ee698f0a0908f0b84641ece550f48da96595559d7e8cee2a56",
+      "disposition": "present",
+      "rationale": "Root entry is initialized consistently and fixtures cover empty mission. Current-device layout remains a visual acceptance case.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "9152f684885197c0bd162f7c52cba39cabbd7713",
+      "prs": [
+        170
+      ],
+      "subject": "wip(session): child/job frames for remote clients, CompactReasoning profile — phase 1, uncompiled",
+      "parents": [
+        "0ba862da9c0f3f51c2604f4a5db778c5d93a832e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ee6aa10274fe067764b2ea506b4005a397d076ca6b12877bd6e49b7043d595e0",
+      "disposition": "present",
+      "rationale": "Bridge forwards child/job events via the live sink and compact-reasoning fanout selection. Later caps/filter fixes are in 9928143d.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "3ceefede9f9f40e51b1c5ace3b8b8081bfe23bff",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/child-job-frames into wip/android-mission",
+      "parents": [
+        "cb4185d2ffc3b8ef4fbe8173ae27f74cbe6f6246",
+        "9152f684885197c0bd162f7c52cba39cabbd7713"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "b316cfe73b992dfba3bd3b1fe58364e7510cf827",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile,session): mission header in the app; child/job frames and CompactReasoning for remote clients",
+      "parents": [
+        "3ceefede9f9f40e51b1c5ace3b8b8081bfe23bff"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ede2fdcd8d0937807ee11ab758ebbd170bc63db555e83fd3378820afd1ad15cc",
+      "disposition": "present",
+      "rationale": "Negotiation and bridge connect UI header to session events and request compact reasoning. Supersedes uncompiled phase markers.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "65577580b75fc709feb5231be6d3f3bb1b3f2a53",
+      "prs": [
+        170
+      ],
+      "subject": "wip(onion): arti onion connector — phase 1, uncompiled",
+      "parents": [
+        "b316cfe73b992dfba3bd3b1fe58364e7510cf827"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "9dfd5ac1658f5665e630d7719caa766087471e9948a42b822a9fc6be8a60d894",
+      "disposition": "superseded",
+      "rationale": "Initial Arti client/server, route profile, virtual port and authenticated stream integration. Module split, same-identity supervisor and separate dial budgets are now present.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "c3b46d63cbdb93ef354904e20ad7f32fb60c0c59",
+      "prs": [
+        170
+      ],
+      "subject": "style(onion): cargo fmt",
+      "parents": [
+        "65577580b75fc709feb5231be6d3f3bb1b3f2a53"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ee573f0002acd84d2366118a4aa7b7b86cead030dc755f001e9bd9229188bbfa",
+      "disposition": "maintenance",
+      "rationale": "Formatting-only listener startup adjustment.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "9928143d2efd24f89528ef07d178cf3988932298",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile,session): review fixes for the mission header and child/job frames",
+      "parents": [
+        "b316cfe73b992dfba3bd3b1fe58364e7510cf827"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "6bfaf1f91df65085b6143ae30b195f33647d0ca3cfe19f19f1765eea54c6f303",
+      "disposition": "present",
+      "rationale": "Projection ring tracks live frames and host filters side frames. Tests cover root state and idle periods.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "97742b7e1a23197898a69e0b4ba8f49f93b90633",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/android-mission (review fixes) into wip/onion",
+      "parents": [
+        "c3b46d63cbdb93ef354904e20ad7f32fb60c0c59",
+        "9928143d2efd24f89528ef07d178cf3988932298"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "38e66308ecc9479a6097ea1531dd309de6a30351",
+      "prs": [
+        170
+      ],
+      "subject": "style(onion): cargo fmt, lockfile update for arti",
+      "parents": [
+        "97742b7e1a23197898a69e0b4ba8f49f93b90633"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "aa4144a70dfd9e8f56377557eaaeff7ae2bfd1ae71e9c97689e54067625a6a78",
+      "disposition": "maintenance",
+      "rationale": "Arti dependency graph and formatting synced across workspace and mobile build. No independent publication claim.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "9614bf574012c40f5543ed3cb0ea2440182b6f11",
+      "prs": [
+        170
+      ],
+      "subject": "fix: make consolidate/2026-11 clippy/fmt clean on toolchain 1.98.1",
+      "parents": [
+        "7cc921920f293baf8e2ad103f42c74f86c98b544"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ab8d894a44f8cbffa61b768f280182be1bf6364120989bf44147d5c79cbd1204",
+      "disposition": "maintenance",
+      "rationale": "Workspace lint/format repairs across 22 paths, including test helper types. Evidence applies to that historical source.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "353d76d0280ed89b335536eb4da5a0c670b9a1f0",
+      "prs": [
+        170
+      ],
+      "subject": "test(registry-defaults): re-bless golden agent IR after PL-100 triage/job tool changes",
+      "parents": [
+        "9614bf574012c40f5543ed3cb0ea2440182b6f11"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d205f6230f30727859622de68bb97134d3f5c5e989d9d34bbe33bce253f00a01",
+      "disposition": "maintenance",
+      "rationale": "Regenerated golden agent tool surfaces for DoD triage and jobs. Generated contents captured per path in ledger.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "f6ed721d2d10d71313d03603428cf138ddaf3f4c",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/fix-golden-ir into consolidate/2026-11",
+      "parents": [
+        "9614bf574012c40f5543ed3cb0ea2440182b6f11",
+        "353d76d0280ed89b335536eb4da5a0c670b9a1f0"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "1f1733104750e8414d09af9c817eab02f1c3bdd8",
+      "prs": [
+        170
+      ],
+      "subject": "test(config): update merge-rule control sum for PL-100 WP0.12 retention classes",
+      "parents": [
+        "9614bf574012c40f5543ed3cb0ea2440182b6f11"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "2248bd7bd180142197638271cd1e54a51b2c7dadceb76902b287d2f465df6881",
+      "disposition": "superseded",
+      "rationale": "Config-table cardinality test was rebased again after new listener/mobile fields. Count is a fixture at this SHA.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "492ee9ac6ce5f799ca346fc34b3c287ab4eafa70",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/fix-config-scope into consolidate/2026-11",
+      "parents": [
+        "f6ed721d2d10d71313d03603428cf138ddaf3f4c",
+        "1f1733104750e8414d09af9c817eab02f1c3bdd8"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "e6e62c51b00b9099237439b0e8acd84698c1f43b",
+      "prs": [
+        170
+      ],
+      "subject": "fix(harw-install): align warden capability class and deploy comments with PL-100 (#168)",
+      "parents": [
+        "9614bf574012c40f5543ed3cb0ea2440182b6f11"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "8a430b734f6c415c05bbc78fd1e00da78665658a19edc51e3a4e9fb8cdc7280e",
+      "disposition": "present",
+      "rationale": "Warden capability class, deployment unit comments and embedded asset expectations reconciled.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "1c0aaa55ee2dd88a12ff8cb3d0b4df29d155bf20",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/fix-install into consolidate/2026-11",
+      "parents": [
+        "492ee9ac6ce5f799ca346fc34b3c287ab4eafa70",
+        "e6e62c51b00b9099237439b0e8acd84698c1f43b"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "95a381e18bf65a4131311cc0f231814f90797e40",
+      "prs": [
+        170
+      ],
+      "subject": "test(warden-ipc): give ipc tests a containment marker index",
+      "parents": [
+        "9614bf574012c40f5543ed3cb0ea2440182b6f11"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "cfd3833f5bf5ecc8dad64667f12fc205dff3b432670150b363d8cfdb6959be6b",
+      "disposition": "present",
+      "rationale": "Marker-aware Warden IPC fixture includes refusal when marker lookup is unavailable.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "b1b9f65dc4afaafe8454d39df379ea3d7e7ac0b9",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/fix-warden-ipc into consolidate/2026-11",
+      "parents": [
+        "1c0aaa55ee2dd88a12ff8cb3d0b4df29d155bf20",
+        "95a381e18bf65a4131311cc0f231814f90797e40"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "ab181a642201dffa3faaa6543f58d42813b700d3",
+      "prs": [
+        170
+      ],
+      "subject": "test(cli): raise Full-root tool-spec budget to 100 KiB; merged PL-100/agents.catalog/job.suspend tools and larger sys.* specs grew root to 98,635 B",
+      "parents": [
+        "9614bf574012c40f5543ed3cb0ea2440182b6f11"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d643585ad94c12019f362247929bbb3371696ae95428ba4602fb7ba878d623d7",
+      "disposition": "maintenance",
+      "rationale": "Raises the asserted Full-root tool spec budget after new tools. No change to endpoint authorization.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "b2eca326e59486c1c42c8dd9e704652408e25ff9",
+      "prs": [
+        170
+      ],
+      "subject": "docs(cli): correct Full-root budget doc comment (headroom 3.7 KB, not 1.7 KB; job.* not on root surface)",
+      "parents": [
+        "ab181a642201dffa3faaa6543f58d42813b700d3"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "06267b4320ce0b82faf42c6c1419f14ebe0239a4dd1811fa63fe487d04071b91",
+      "disposition": "maintenance",
+      "rationale": "Corrects explanation of measured budget headroom in the CLI test source.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "4a15b226ccc4a20ae2081bc1941d0ce37dfc84ad",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/fix-cli-budget into consolidate/2026-11",
+      "parents": [
+        "b1b9f65dc4afaafe8454d39df379ea3d7e7ac0b9",
+        "b2eca326e59486c1c42c8dd9e704652408e25ff9"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "7a855163453abe640abb6ebd8e04086aaaa1e4a8",
+      "prs": [
+        170
+      ],
+      "subject": "test(tool-job): wait for sleep exec before capturing identity",
+      "parents": [
+        "4a15b226ccc4a20ae2081bc1941d0ce37dfc84ad"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d89bd76f9d832e8e862264786d5173f83f5129c4528e18327e11f718d60d14ab",
+      "disposition": "maintenance",
+      "rationale": "Fixture waits for sleep exec before snapshotting identity, removing the fixture race.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "63d3eaca3c56c488db0d3ed110a8fed5f43a8658",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/wp0-flaky-job-test into wip/portrait",
+      "parents": [
+        "4a15b226ccc4a20ae2081bc1941d0ce37dfc84ad",
+        "7a855163453abe640abb6ebd8e04086aaaa1e4a8"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "82c6865e1ae37c96e33bf0500120e7911f7aecc1",
+      "prs": [
+        170
+      ],
+      "subject": "feat(config): add [tui] cell_aspect with range validation",
+      "parents": [
+        "4a15b226ccc4a20ae2081bc1941d0ce37dfc84ad"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "99583c86b7af7fd476130e24b9dcbe01fd210146349e4e9fa3d382ddf4a7504c",
+      "disposition": "present",
+      "rationale": "Adds cell-aspect validation and profile merge tests used by portrait layout.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "38d555a767a50cbcc665b00fa3be1f2932985068",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/wpb-cell-aspect-config into wip/portrait",
+      "parents": [
+        "63d3eaca3c56c488db0d3ed110a8fed5f43a8658",
+        "82c6865e1ae37c96e33bf0500120e7911f7aecc1"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "6f21521a75b8207ce83c916af99b70c98bd8ae03",
+      "prs": [
+        170
+      ],
+      "subject": "docs(tui): portrait square-stack Mission Control layout (owner decision 2026-11-22)",
+      "parents": [
+        "4a15b226ccc4a20ae2081bc1941d0ce37dfc84ad"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "6257028fc1efd13f0edc8e6b59ed7988a51c1bb9317053e6404cb3aa8009a20c",
+      "disposition": "historical contract",
+      "rationale": "Specifies square Agents/Jobs plus separate reasoning/finished views. Geometry and UI implementations follow.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "ca1d8d2ff54218e15ab0d22ed72fa1ae2fda80aa",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/wpe-docs into wip/portrait",
+      "parents": [
+        "38d555a767a50cbcc665b00fa3be1f2932985068",
+        "6f21521a75b8207ce83c916af99b70c98bd8ae03"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "b46bd1e8d669756970554dbe4f7b8581c96409f4",
+      "prs": [
+        170
+      ],
+      "subject": "feat(tui-layout): portrait square stack (agents | jobs squares, boxed live, finished below)",
+      "parents": [
+        "4a15b226ccc4a20ae2081bc1941d0ce37dfc84ad"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "4f548fd825be00b669fd656e61c0770b7774acc2c4ee3b9d48dbb2e84a966abc",
+      "disposition": "present",
+      "rationale": "Adds portrait split geometry and bounds in harw-tui-layout. Tiny viewport behavior is tested with downstream rendering.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "c5278daf1108c32b6becdd307e2c7a97d853aff9",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/wpa-portrait-geometry into wip/portrait",
+      "parents": [
+        "ca1d8d2ff54218e15ab0d22ed72fa1ae2fda80aa",
+        "b46bd1e8d669756970554dbe4f7b8581c96409f4"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "3bd7bdca473fd88521c2bbd24e239198f29c0329",
+      "prs": [
+        170
+      ],
+      "subject": "wip(tui): agent lists without previews, uncapped root-orchestrator block (partial, unverified)",
+      "parents": [
+        "4a15b226ccc4a20ae2081bc1941d0ce37dfc84ad"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "b78d2f51977f577fca084a1538053a2aec5cb41f95194bda047335423d9a4f69",
+      "disposition": "present",
+      "rationale": "Removes previews from agent lists and uncaps root live block. Portrait layout later bounds visible content with scroll handling.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "4f7d60bf1ab0c18bfb55f9bf1e6d62a32d8afb27",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/wpc2-lists-root-uncapped into wip/portrait",
+      "parents": [
+        "c5278daf1108c32b6becdd307e2c7a97d853aff9",
+        "3bd7bdca473fd88521c2bbd24e239198f29c0329"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "49e5b15ab29b0f03a6d9b81b921a32d0a84d86d5",
+      "prs": [
+        170
+      ],
+      "subject": "wip(tui): portrait reasoning window, feed, cell aspect wiring — phase 1, uncompiled",
+      "parents": [
+        "4f7d60bf1ab0c18bfb55f9bf1e6d62a32d8afb27"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ba9b615d24337b2f8eaa07d9f9aa815317c2685b561dbd4b481c76653a77770a",
+      "disposition": "present",
+      "rationale": "Wires cell aspect, mixed reasoning feed and root pane to app layout. Hardcoded WIP status is superseded by test changes.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "9c19f18b6fe09ae353caa88128304bb6578f499a",
+      "prs": [
+        170
+      ],
+      "subject": "feat(tui): portrait mission layout — square Agents | Jobs, boxed mixed Reasoning window, FINISHED below",
+      "parents": [
+        "49e5b15ab29b0f03a6d9b81b921a32d0a84d86d5"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "e54cad48603949d814d6c7b3962d705c054c6ddeae61b4b18c0a0a0eddca3f8d",
+      "disposition": "present",
+      "rationale": "Portrait geometry, resize snapshots and reasoning rendering integrated, including 46x78.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "d46bf0caf6869fae9b41e106cb2391da27d3d28f",
+      "prs": [
+        170
+      ],
+      "subject": "fix(tui): review fixes for the portrait Reasoning window and the uncapped root block",
+      "parents": [
+        "9c19f18b6fe09ae353caa88128304bb6578f499a"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "98896f8b284936f1954ace6835cfe460f25558c38fec80ee9fa26cc17e13bcec",
+      "disposition": "present",
+      "rationale": "Wrap/scroll fixes in reasoning feed and child stream and cap_offset regression test.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "73f5c2e9cefc94225530f95e0f645fac3f18a77e",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/portrait (consolidation fixes + portrait mission layout) into feature/cloud-android-phone-test",
+      "parents": [
+        "9928143d2efd24f89528ef07d178cf3988932298",
+        "d46bf0caf6869fae9b41e106cb2391da27d3d28f"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "integration resolution",
+      "rationale": "Four historical comment/test alias conflicts in rule/routing/permit/shell kept existing wording; remerge records their deletions.",
+      "paths": []
+    },
+    {
+      "sha": "d8e43900aae170bf836e2c124a52fec74be3a1e0",
+      "prs": [
+        170
+      ],
+      "subject": "Merge feature/cloud-android-phone-test (PR #170: TUI portrait layout, consolidation fixes) into wip/onion",
+      "parents": [
+        "38e66308ecc9479a6097ea1531dd309de6a30351",
+        "73f5c2e9cefc94225530f95e0f645fac3f18a77e"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "c09c5518dd843df79ef7d53cd933bc1801573e4b13abab7d4d1941988c8af6b4",
+      "disposition": "integration resolution",
+      "rationale": "Reconciles independent changes to the config field-scope cardinality fixture;  bfc8d881 subsequently rebases the exact count.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "b4da111bb5400fe5b7718375adf85b53d3add707",
+      "prs": [
+        170
+      ],
+      "subject": "fix(onion): review and lint fixes for the arti connector (uncompiled)",
+      "parents": [
+        "d8e43900aae170bf836e2c124a52fec74be3a1e0"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d796822340c62092e3e26dbc4dee16f66cd5ee5b89de0c357872c4c5098710f4",
+      "disposition": "present",
+      "rationale": "Arti review covers listener identity/signer boundary, terminal failure and fallback diagnostics, policy validation. Later verified-ingress strengthening is retained.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "bfc8d881367cf12f38e3f38da5a0a4532f60d78c",
+      "prs": [
+        170
+      ],
+      "subject": "fix(config,onion): field-table counts match the merged table (223 rows, GlobalOnly 25); collapse nested if in live test",
+      "parents": [
+        "b4da111bb5400fe5b7718375adf85b53d3add707"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "3c4e2c1b4c3e54b3af375e446193d7b371ee10eae3e9b862c00c424dc8668277",
+      "disposition": "maintenance",
+      "rationale": "Updates merged field counts and live-Onion lint/test fixture. No successful live run inferred.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "ddb989a81d81dfce1e584aee9fa06d4c49efcee0",
+      "prs": [
+        170
+      ],
+      "subject": "fix(uia,onion): decisions go through the ask_user dialog; onion_dir rejects dot segments on the raw text",
+      "parents": [
+        "bfc8d881367cf12f38e3f38da5a0a4532f60d78c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "c044819c50d998fe948bd41234264d53ce6fbbf5c4b9783c1bd7677f7521cb44",
+      "disposition": "present",
+      "rationale": "User decisions go through ask_user; raw Onion directory text rejects dot segments. Separate registry golden updated in 92dd4161.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "9ca132f3526f0b42122e466104d84372204f6af6",
+      "prs": [
+        170
+      ],
+      "subject": "mobile: A4 session/mission UX (stale banner, approval countdown, collapsible dock, empty/error states)",
+      "parents": [
+        "bfc8d881367cf12f38e3f38da5a0a4532f60d78c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "093a36956275d9dd88475e6a874a5ec36db0bfec5abec6d323a6e70a5f4b2d59",
+      "disposition": "present",
+      "rationale": "Offline/stale UI, approval countdown and collapsible dock tied to online generation rather than cached rows alone.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "dc5bd8e93572cde82cfc0c66815a80c3928dee87",
+      "prs": [
+        170
+      ],
+      "subject": "mobile: A1 connector reconnects when the network returns",
+      "parents": [
+        "9ca132f3526f0b42122e466104d84372204f6af6"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "c7213c820804821fbf45c471dec327538363b33abdd90aa859472ac47f0610e5",
+      "disposition": "partially wired",
+      "rationale": "Native connectivity wake handles failed/backoff states without lifting revocation. No ordinary-client in-flight network-generation fencing found.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "4e08cf2f26f836b8872abaaee4789106f5e3ad84",
+      "prs": [
+        170
+      ],
+      "subject": "Merge feature/android-apk (A4 session/mission UX) into wip/onion",
+      "parents": [
+        "ddb989a81d81dfce1e584aee9fa06d4c49efcee0",
+        "dc5bd8e93572cde82cfc0c66815a80c3928dee87"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "92dd41617bad307acc059a841b4eb3ce227ada29",
+      "prs": [
+        170
+      ],
+      "subject": "test(tool-plan): golden surface follows the extended ask_user description",
+      "parents": [
+        "4e08cf2f26f836b8872abaaee4789106f5e3ad84"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "fb1d6571a3edf5d32186e533d72f993b7c41e084fb1ff8eb577b8b288828f9ac",
+      "disposition": "maintenance",
+      "rationale": "Golden tool description tracks longer ask_user contract.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "cd2c859d2db37774670bd19ab0605f090d1aba7c",
+      "prs": [
+        170
+      ],
+      "subject": "mobile: A2 network callback, reconnect attempt in notification, battery hint",
+      "parents": [
+        "dc5bd8e93572cde82cfc0c66815a80c3928dee87"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "9a0bf0affba06b8434c812e4b8a70f61f59fa3f9d0b7ffcf4ca093d19e03a800",
+      "disposition": "partially wired",
+      "rationale": "Kotlin default-network callback signals reconnect and foreground status. Availability-only ordinary route remains insufficient for loss/validated-migration fencing.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "2eb5748dc5d097aab8c9e040ac5da2f8ec1d997e",
+      "prs": [
+        170
+      ],
+      "subject": "Merge feature/android-apk into wip/onion (cd2c859d)",
+      "parents": [
+        "92dd41617bad307acc059a841b4eb3ce227ada29",
+        "cd2c859d2db37774670bd19ab0605f090d1aba7c"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "531d3373b021fdcb1b792bad0aad7aacfed63af8",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): projects first on the phone (wire minor 3 client, project list, sessions per project, holder/busy, alerts)",
+      "parents": [
+        "2eb5748dc5d097aab8c9e040ac5da2f8ec1d997e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "78a97e68982d76efcc175f134452335b7748134750cf11946cc4bd9aed1b76a7",
+      "disposition": "present",
+      "rationale": "Version-gated project/session listing and holder/busy reporting integrated; old-server compatibility is a field test.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "4cee223e639cc260e58a8ee24ba3ed6d04036d8d",
+      "prs": [
+        170
+      ],
+      "subject": "feat(standalone): round 1 of the phone standalone mode (uncompiled)",
+      "parents": [
+        "73f5c2e9cefc94225530f95e0f645fac3f18a77e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "e88f2c7563b9a8f771e569ad06e587a11d590eec094665f0c0816b74d5b7fde0",
+      "disposition": "superseded",
+      "rationale": "First standalone provider store, private home and local owner host. Follow-up commits reach actual APK and switchable backend.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "0bcdcbf322033b9eb916d594a3db1720e340006e",
+      "prs": [
+        170
+      ],
+      "subject": "Merge wip/onion into wip/standalone (arti connector, PR #170 state)",
+      "parents": [
+        "4cee223e639cc260e58a8ee24ba3ed6d04036d8d",
+        "bfc8d881367cf12f38e3f38da5a0a4532f60d78c"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "93751ecfab7e631370832ebf62ca9395e933735fb9be088465bc7ed2413bf7d3",
+      "disposition": "integration resolution",
+      "rationale": "Mobile Cargo feature graph combines standalone plus Onion dependencies; clean automatic remerge keeps both parent changes.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "09b11247523f495e75b0f80770e3f81de096428c",
+      "prs": [
+        170
+      ],
+      "subject": "Merge feature/android-apk (A4, A1, A2) into wip/mobile-next",
+      "parents": [
+        "0bcdcbf322033b9eb916d594a3db1720e340006e",
+        "cd2c859d2db37774670bd19ab0605f090d1aba7c"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "1583485685ac68a1a75698fb27e3a47ce5dce346",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): round 2 of the phone app: core listener, backend abstraction, local binding, model manager, device tools, read-only screens (uncompiled)",
+      "parents": [
+        "09b11247523f495e75b0f80770e3f81de096428c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "fe97906cc766d802698b46cbaaf96352377e3c41d9e1e1d7a57dcaf3b49922ac",
+      "disposition": "present",
+      "rationale": "Listener/backend abstraction, device interfaces, model lifecycle and Termux access introduce native/local functionality. Physical provider/permission acceptance remains separate.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "71a3c9fe61a1f7c6454378c6885d47c5086d81b4",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): pre-compile check of round 2 (small corrections, formatting of re-exports)",
+      "parents": [
+        "1583485685ac68a1a75698fb27e3a47ce5dce346"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "bfaf6c1f267ac4ddf7de629e9ef3c06fec99564694847b5a6c9e916fa5f497c8",
+      "disposition": "maintenance",
+      "rationale": "Callback signatures, re-exports and Termux bridge corrections make the preceding API consistent.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "714dd252dd8c101bbfbad72a8e43d76685172bad",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): model store (Documents/.harw, Qwen3.5-4B pinned download, import/re-import), central fixes",
+      "parents": [
+        "71a3c9fe61a1f7c6454378c6885d47c5086d81b4"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "b69adf97a2374bc17d44bc3b3683862115f51e485cfd6ebe4d89e5cc3923e172",
+      "disposition": "present",
+      "rationale": "Pinned model downloads, origin/verification metadata and import manager are implemented. Custom/vision lifecycle follows.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "d06fd305fe7175907ec45307685c638e69cafa00",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/mobile-next' into wip/apk-next",
+      "parents": [
+        "531d3373b021fdcb1b792bad0aad7aacfed63af8",
+        "714dd252dd8c101bbfbad72a8e43d76685172bad"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "a7498622cf8c702c651ebf22db5392bc2cfaf4068b6da43ff7637a117f63656e",
+      "disposition": "integration resolution",
+      "rationale": "Merges QR/project and local integration baseline, reconciling Rust session types/core with Kotlin connection state and strings.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "c4628017039593b8a25278319376c7bde3bd5b85",
+      "prs": [
+        170
+      ],
+      "subject": "wip(mobile): A3 pairing QR natively in Rust, live scanner (in progress, uncompiled)",
+      "parents": [
+        "cd2c859d2db37774670bd19ab0605f090d1aba7c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "3f39d3c0d26416c914e63274197d140819cf6cbfcc38a403c8d87c1edb043829",
+      "disposition": "superseded",
+      "rationale": "Initial CameraX/QR parser changes superseded by 46fa7bc7, retaining Rust ownership of profile decode.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "46fa7bc796aeaac290f42e2cb556c2f2c5de1977",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): A3 pairing QR decoded natively in Rust, live CameraX scanner (checked per file, uncompiled)",
+      "parents": [
+        "c4628017039593b8a25278319376c7bde3bd5b85"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "f720b013af815219d4f49f3237844dce78b231473785d0e0f49a0c9d86493bba",
+      "disposition": "present",
+      "rationale": "Adds bounded validated pairing decode and scanner test vectors, with Rust parser reused by camera/clipboard.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "428be7616844f97e24de97d4fba5faa46ce3d3d1",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/a3' into wip/apk-next",
+      "parents": [
+        "d06fd305fe7175907ec45307685c638e69cafa00",
+        "46fa7bc796aeaac290f42e2cb556c2f2c5de1977"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "6205575422db36ad5b7346511bff3ed3742af9515321b307b5f95302f8cd9b2b",
+      "disposition": "integration resolution",
+      "rationale": "Reconciles Android camera declarations, bridge exports, mobile lockfile and UI connection entry points on merging native scanner support.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "3f01d807efae02c8598cb0f18cf97f2d53ae03be",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile,node-listener): say why ChatGPT linking is unavailable instead of one generic failure (uncompiled)",
+      "parents": [
+        "4e08cf2f26f836b8872abaaee4789106f5e3ad84"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "8919da9c4158872217b266985730eebf3b8d4d1d15a763890a9c302445064aea",
+      "disposition": "present",
+      "rationale": "Provider-link unavailable header and differentiated Kotlin user reasons. Disconnected/denied/absent cases differ.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "381ee0c24510cdeb1ac4da6092dadfa15c2e4c8d",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): pre-compile check of the ChatGPT link change (header constants crate-private)",
+      "parents": [
+        "3f01d807efae02c8598cb0f18cf97f2d53ae03be"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "42946a0dcbeeaf18a93b5ba1fa9a4f1e1170ceff8b83faa86fc0139a0eb421c9",
+      "disposition": "maintenance",
+      "rationale": "Restricts visibility of internal provider protocol header constants.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "42a317109cf54b78821646931d57afd008daa860",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/chatgpt-link' into wip/apk-next",
+      "parents": [
+        "428be7616844f97e24de97d4fba5faa46ce3d3d1",
+        "381ee0c24510cdeb1ac4da6092dadfa15c2e4c8d"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "b666d5492930fcd1e3a37df95ac9e0e4c3dbaa89e1a4dbf4b7cf730977604c4c",
+      "disposition": "integration resolution",
+      "rationale": "Combines ChatGPT availability diagnostics with APK dependencies and Rust mobile re-exports; INTERFACE and lockfile overlap resolved.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "ffc43e70085c3eb68b4dedcd1c1ffd2f7301ce1d",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): integrate projects with the backend port of the standalone core, busy refusal kind",
+      "parents": [
+        "42a317109cf54b78821646931d57afd008daa860"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "012cb2d29192ab107951337e34bf2649c4b470eef23d39437d84e3291590319e",
+      "disposition": "present",
+      "rationale": "Integrates projects capability into the backend port; busy responses stay typed.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "72318ec38f7964e290e9137e32c5f30cb3671e33",
+      "prs": [
+        170
+      ],
+      "subject": "wip(manage): wave 3 edits (remote command metadata, provider management, step-up, url guard, write-only secrets), uncompiled",
+      "parents": [
+        "2eb5748dc5d097aab8c9e040ac5da2f8ec1d997e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "915572e6b0150fb94d3d7110dd3f4232b62947f2a2c3999ab8597a37fb6f71e5",
+      "disposition": "present",
+      "rationale": "Adds typed command catalog, remote effect/grant metadata and guarded write-only secrets. Full local/remote feature parity remains separate.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "b57096cb012669fe154093d9fd045664c13f364b",
+      "prs": [
+        170
+      ],
+      "subject": "feat(sessions): share profile sessions with remote clients (lease, profile index, wire minor 3 projects), central fixes in progress",
+      "parents": [
+        "2eb5748dc5d097aab8c9e040ac5da2f8ec1d997e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "7ec3be61c80dfeda7e9a001c7d8e762b6240efd5d98db9e607d2b3477befdb2c",
+      "disposition": "present",
+      "rationale": "Session sharing, profile index and lease files add a host source of project/session truth. Investigate optional offline legacy backfill separately.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "e482076fc6cfcdd7ca7bb95dfd72928b19658219",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/sessions-share' into wip/manage",
+      "parents": [
+        "72318ec38f7964e290e9137e32c5f30cb3671e33",
+        "b57096cb012669fe154093d9fd045664c13f364b"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "1dd4389918c3d9f481b2672213cbf3069a2bc4db",
+      "prs": [
+        170
+      ],
+      "subject": "wip(manage): wave 3 wire and gateway ops port (in progress, uncompiled)",
+      "parents": [
+        "e482076fc6cfcdd7ca7bb95dfd72928b19658219"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "26947f6b4c4a1771e2292e2aa04d61c58cd39836b900605e439804d9eae7020e",
+      "disposition": "present",
+      "rationale": "Minor-4 typed command/catalog/config/secret operations and step-up, including compatibility fixtures.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "3e0c17afc9b79d913fc811b68da9da47e4fc59b9",
+      "prs": [
+        170
+      ],
+      "subject": "wip(manage): wave 3 wire minor 4 (commands, catalog, config, secret.put, step-up) and hosted ops port, uncompiled",
+      "parents": [
+        "1dd4389918c3d9f481b2672213cbf3069a2bc4db"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "c9ba0fcaa62f112d13b8fba7325be276c928cb9deb17f76b0220c5bb895c0bac",
+      "disposition": "present",
+      "rationale": "HostedOps builds server-scoped context for allowed operation effects. Follow-up host wiring in 63c51e54.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "ded49ecaf04563c0e344e6a17ce8121ffc913455",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/manage' into feature/cloud-android-phone-test",
+      "parents": [
+        "ffc43e70085c3eb68b4dedcd1c1ffd2f7301ce1d",
+        "3e0c17afc9b79d913fc811b68da9da47e4fc59b9"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "4ade88bcdb1d56cb481b767cec90c9832f4b7729c40a1154429377535b75a366",
+      "disposition": "integration resolution",
+      "rationale": "Hosted session serving/management share protocol, port, dispatch and serve entrypoints; combined diff retains service composition. Later host operations and step-up integration verified in inventory.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "63c51e54b52d060c8491a55e1ffdb878bcfed37e",
+      "prs": [
+        170
+      ],
+      "subject": "feat(manage): wire minor 4 host side and phone manage screens (commands, settings hub, cloud models, providers with write-only keys, step-up), uncompiled",
+      "parents": [
+        "ded49ecaf04563c0e344e6a17ce8121ffc913455"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "581dbb6aac5b0ce54124b2bfc7bb410a1717dc4b69eae2748e29aa5eed0924a1",
+      "disposition": "present",
+      "rationale": "Gateway operations and Android settings/catalog/provider screens installed with caps. Only operations exposed by active port can run.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "cffa14c051a3156ad6b029c573a7602fcae8d41a",
+      "prs": [
+        170
+      ],
+      "subject": "style: cargo fmt; fix(provider-http): discovery base binding; fix(mobile): import ConnectionPhase",
+      "parents": [
+        "63c51e54b52d060c8491a55e1ffdb878bcfed37e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ccd62d719ad70d364286411df298fb97794738fb7388bf8b3d4ae27a168b4c8a",
+      "disposition": "maintenance",
+      "rationale": "Formatting plus provider discovery binding and incorrect Kotlin import fixed.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "454b8f2ee4c03b5fdf07bb4793fbcebf492b6391",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): standalone reachable (local-host in APK build, providers/agents/jobs/local models routes, start on this device)",
+      "parents": [
+        "cffa14c051a3156ad6b029c573a7602fcae8d41a"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "38274eff8a1818c644b43c53bad71f794ccad3a73dd7156df05aaecf543a69a5",
+      "disposition": "present",
+      "rationale": "Build profile enables local host and UI routes expose providers/agents/jobs/models. Requires matching APK/native features.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "fdf10526b586662f8305a05da93f465ddb199602",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): port kit app features (24 provider presets, chip picker, files, termux, first run, collapsible reasoning)",
+      "parents": [
+        "454b8f2ee4c03b5fdf07bb4793fbcebf492b6391"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "959d29517fafb1469f72f9156f8d85c01feeb3cf5927b8cbc61b5498114b220a",
+      "disposition": "present",
+      "rationale": "Provider presets, bounded file editing/preview and first-run/Termux surfaces. These are local files, separate from read-only Cloud Files exports.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "f5148e048682552927ec157910f4a23c5aa9316c",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): stop agents and cancel jobs from the phone; images in the prompt (additive wire feature images)",
+      "parents": [
+        "fdf10526b586662f8305a05da93f465ddb199602"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "39332a876532402928d89805b1b2c08212b46a78db6d84ace8f5f8e74041fe41",
+      "disposition": "present",
+      "rationale": "Agent/job stop requests and image submit feature wired to core. Historical image-limit behavior evolves in 46c3e961 and cc2ebcea.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "9c5f1b463b8f22dcea861fdf6b16976f87332e56",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): device tools registration, files import/export/editor, termux launchers (agent tool provider pending)",
+      "parents": [
+        "fdf10526b586662f8305a05da93f465ddb199602"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "5f430a307a1de46e1393e901cf9a6f6b6c7a30daa00dcbd26ba743a40e28cdce",
+      "disposition": "superseded",
+      "rationale": "Device capability callbacks, editor and import/export are followed by bc51bb3f which installs the agent tools. Rollout requires Android permissions.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "0b2718646b83281310e8b5194a1443866e600aa2",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/local-tools' into wip/kit-port",
+      "parents": [
+        "f5148e048682552927ec157910f4a23c5aa9316c",
+        "9c5f1b463b8f22dcea861fdf6b16976f87332e56"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "ee147fdda09d4af60d0b5bf0a439604d81b07e28",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): ChatGPT direct sign-in in standalone mode, UIA profiles (create/activate/delete)",
+      "parents": [
+        "fdf10526b586662f8305a05da93f465ddb199602"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "3e5ec0d48e1ac1b7d08aa1f4dda75354998abb3817f129a0705a3e918a699df7",
+      "disposition": "present",
+      "rationale": "Standalone OAuth direct flow and UIA profiles have distinct storage/scope from gateway links. Actual account sign-in remains unverified.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "209de56440abfb47b1481b7c406b942a96cb1885",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/local-auth' into wip/kit-port",
+      "parents": [
+        "0b2718646b83281310e8b5194a1443866e600aa2",
+        "ee147fdda09d4af60d0b5bf0a439604d81b07e28"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "179278fc2f0297a2736820f885328c1391eefbdb5b9cb0f4f45fa4d8fffaa547",
+      "disposition": "integration resolution",
+      "rationale": "Android activity composes local-login UI with existing kit screens; no extra hand-written remerge patch.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "f8f87c7e7b5b12ffa60a1d95e050d3606b0ce371",
+      "prs": [
+        170
+      ],
+      "subject": "feat(oauth): OIDC device-code login library with ID-token verification and owner allow-list (not wired)",
+      "parents": [
+        "fdf10526b586662f8305a05da93f465ddb199602"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "7471f934c4b9d174045f06d21073934dd19d9651281b2290f2ea4deb7e92c275",
+      "disposition": "partially wired",
+      "rationale": "Adds reusable OIDC/device verification and allowlist. Inspect consumer paths independently of sign-in UI. This patch alone exposes no gateway login deployment.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "a340ee4a398da61e90e3dd192bee491c87a22bba",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/harw-oauth' into wip/kit-port",
+      "parents": [
+        "209de56440abfb47b1481b7c406b942a96cb1885",
+        "f8f87c7e7b5b12ffa60a1d95e050d3606b0ce371"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "db20ed3635e525b6f349e9c715a47440ccbdb76f",
+      "prs": [
+        170
+      ],
+      "subject": "feat(llama): on-device Qwen3.5 via llama-cpp-2 as provider 'On this device', model activation in the app",
+      "parents": [
+        "454b8f2ee4c03b5fdf07bb4793fbcebf492b6391"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "6ba8ba45cbcdc4ac80e17f89ee26fc112381d9b1555467ec997c52dd7845fd31",
+      "disposition": "present",
+      "rationale": "llama-cpp provider integrates local GGUF activation and token splitting. Actual device inference and peak memory must be measured.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "723613f9965b6710520bf6cb941f317d4cdc91ef",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/qwen' into wip/kit-port",
+      "parents": [
+        "a340ee4a398da61e90e3dd192bee491c87a22bba",
+        "db20ed3635e525b6f349e9c715a47440ccbdb76f"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "4c03f029d8f0456cd403d7a0e903c93e90f86b21a050f435e3115a464703de85",
+      "disposition": "integration resolution",
+      "rationale": "Resolves local app-home API overlap when composing local GGUF provider; later route/selection changes operate on this representation.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "bc51bb3f28faf735f797a121f387af0716b93efa",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): device tools for the on-device agent, Codex and Claude sign-in on the phone, German UI",
+      "parents": [
+        "723613f9965b6710520bf6cb941f317d4cdc91ef"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "0c2910fb2184aeb0eb1d0df7e66cb1fb94081e72984711ff1ce3b1d0ae8e0148",
+      "disposition": "present",
+      "rationale": "Agent-side device tool adapters, Codex/Claude direct UI/auth modules and locale strings. Historical existence does not establish a successful real login.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "a761c8732a8c058256d6751d93e167fc8938564a",
+      "prs": [
+        170
+      ],
+      "subject": "fix: first full build of the merged app (command_meta name clash, const literal, android stat types)",
+      "parents": [
+        "bc51bb3f28faf735f797a121f387af0716b93efa"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "8bb9d4f21ea71ff15cf6c7d8f81271602f7b04bd14e988e03b810ee1e0cc6b28",
+      "disposition": "maintenance",
+      "rationale": "Fixes command metadata naming, literals, Android stat handling and dependency locks in merged app.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "d9664724f8f39773d66b2e15764ee88a9aa7ea02",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): home switch Lokal|Cloud, new chat sheet with place and project, new project dialog",
+      "parents": [
+        "a761c8732a8c058256d6751d93e167fc8938564a"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ade0db940e4734e8235e0ecec2897641d1a8f2dbd2489aa4f6c22c9b58c2c829",
+      "disposition": "superseded",
+      "rationale": "Local/cloud and project chooser originally switch/disconnect. Two simultaneous cores and later draft UI replace that lifecycle.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "16d29e01699acf805014a43c0fa96fef5ec62ab5",
+      "prs": [
+        170
+      ],
+      "subject": "feat(sessions): create new projects from remote clients under share_new_project_root",
+      "parents": [
+        "d9664724f8f39773d66b2e15764ee88a9aa7ea02"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "84a1fa40065cf246195c406f8ade111ebbf5b19cf8cc5addb9966807830eff4b",
+      "disposition": "present",
+      "rationale": "Server-owned new-project root and capability restrictions added to profile index. Explicit grants govern creation.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "a8f2a59444f6bcafc13864eaa6639c61805a6b70",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): cloud and local connected at the same time (two cores), toggle only switches the view",
+      "parents": [
+        "16d29e01699acf805014a43c0fa96fef5ec62ab5"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "edd01719a4238968e74242f1872462f678b8d4adbf89856e89c22142240a2983",
+      "disposition": "present",
+      "rationale": "Independent local/cloud cores, shared storage mutex and separate views. Fleet handover must respect per-profile connections.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "7c7b6b652046b68cc633fb44908bd0ad969f68b9",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): manage/projects always via cloud core, lean local tool surface, n_ctx 16384; mission windows two thirds high (TUI + app)",
+      "parents": [
+        "a8f2a59444f6bcafc13864eaa6639c61805a6b70"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "aecad6b128e44c8359da13f4da40eb48db29d20ce898e463dd43a2d33c07769e",
+      "disposition": "present",
+      "rationale": "Cloud management tied to intended core; local tool surface narrowed and GGUF context constrained. Portrait window proportions adjusted.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "9a013d352c4a303360e9ae42e9b208e5e9a6edd1",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): models and providers with Lokal|Cloud tabs, import providers from the cloud catalog",
+      "parents": [
+        "7c7b6b652046b68cc633fb44908bd0ad969f68b9"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "08cbd4fe725d7262f4c14084e99211e4e6372802e35cda3193206f7960581696",
+      "disposition": "present",
+      "rationale": "Separate model/provider tabs and explicit server-catalog import into local configuration.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "9f29b61e2a0f3263a566e961972fede41aeb5f6a",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): in-chat two-step model picker, switching model applies to the running local host, active model always shown",
+      "parents": [
+        "9a013d352c4a303360e9ae42e9b208e5e9a6edd1"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "a5113d0d1e8fe486f78464f219b4bd68f987587ff22e565aef56f34a00f40d10",
+      "disposition": "superseded",
+      "rationale": "Original chat picker changed the global route. Session assignments and per-turn resolution in b8bdc583/0621075a supersede that behavior.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "04403cbc1aa03ce950089516fbbbf0eaadae9861",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): local projects (folder index), models folder setting, two-step model switch in cloud chats",
+      "parents": [
+        "9f29b61e2a0f3263a566e961972fede41aeb5f6a"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "e96961e11bafa2ee8361a0682f7e438ffcf0a4318161b6baa97f602da8c766e9",
+      "disposition": "present",
+      "rationale": "Folder project index and local model directory/UI plus cloud session model switch. Current cloud changes remain gateway-authorized.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "fc907e939aa3fe90eb8999e54df24e0ff3f9737d",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): Qwen3.5 9B (IQ4_XS, IQ4_NL, Q4_K_M, UD-Q4_K_XL) and 4B Q6_K in the catalog; local runtime starts automatically",
+      "parents": [
+        "04403cbc1aa03ce950089516fbbbf0eaadae9861"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "456cbed88ed636dec46680dab10bf58a048bf55344b207e886bf2233d5f39acc",
+      "disposition": "present",
+      "rationale": "Pinned 4B/9B catalog and automatic local-runtime start. APK/hardware compatibility is a distinct release gate.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "19f466a0e2219ff73e50a95daff9b546dbd5f063",
+      "prs": [
+        170
+      ],
+      "subject": "fix(local-host): media store for prompt images in the on-device runtime",
+      "parents": [
+        "fc907e939aa3fe90eb8999e54df24e0ff3f9737d"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "b740f4c3481cc46070e6ede0cf1bf11d3b51b2233437faca977b1bf6c36ac575",
+      "disposition": "present",
+      "rationale": "LocalHost now passes a media store to the runtime to resolve on-device prompt images.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "fc43a90d019f4ada539c55a79d9ddbc0bd37656c",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): type and attach while a turn runs (only send blocked); ignore stale gateway holder on idle sessions",
+      "parents": [
+        "19f466a0e2219ff73e50a95daff9b546dbd5f063"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "97fb98b1df45f2f251abafc05d4e612247abbf620d838f377a5daa7b39fd4d14",
+      "disposition": "present",
+      "rationale": "Compose keeps typing/attachment controls available during active turns; idle/stale holder rules gate sending.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "7b7d935cba4ffee6d0be051fafc545fc3a37b830",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): pick several images at once (up to 3 per message)",
+      "parents": [
+        "fc43a90d019f4ada539c55a79d9ddbc0bd37656c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "6bbba8720ffa3292e0df0d162a9c35de8c5d18c44833a0094e79d11841c3f20b",
+      "disposition": "superseded",
+      "rationale": "Initial three-image picker ceiling was changed later. Direct GGUF four-new-image admission and batch caption limits differ.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "226964cdbd7d7c2398714adf4ab08551fc3f28b4",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): new chat opens a draft chat (place, model, project on top, composer with images from the start); image thumbnails in the feed",
+      "parents": [
+        "7b7d935cba4ffee6d0be051fafc545fc3a37b830"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "fe6cabeb774368377219bb28af4732143a792bc14f18e045369c7ab674db6754",
+      "disposition": "present",
+      "rationale": "Unsent draft captures place/project/model plus images before session creation. Current exact attachment contracts further restrict scope.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "496a0277f8abc9e1e9bbc24a02e8c93b65e998f7",
+      "prs": [
+        170
+      ],
+      "subject": "feat: image thumbnails in composer and history (media.get), auto-resume interrupted sessions with Fortsetzen button",
+      "parents": [
+        "226964cdbd7d7c2398714adf4ab08551fc3f28b4"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "f3a1c0255aa50e215f6aaefe02906d5024268aad6c18658d9204f37832fb5f1d",
+      "disposition": "present",
+      "rationale": "Media.get, thumbnails and explicit resume action installed; scoped occurrence previews and durable replay now handle newer clients.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "48c29428272bf40f321ef21f8c32d7ffc355b381",
+      "prs": [
+        170
+      ],
+      "subject": "feat: global agents and jobs views (overview wire feature), Tor route end to end (onion build, locator via config.get, Auto direct first)",
+      "parents": [
+        "496a0277f8abc9e1e9bbc24a02e8c93b65e998f7"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "bb099893cfac043e39d6532eb36b2bd564b79bb9a268169c77e3ffacadd3a7c3",
+      "disposition": "present",
+      "rationale": "Global overview negotiation, agents/jobs and locators now reach mobile; choose strict Onion separately from Auto mode.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "60924188b8c5548417697ba67f10bb7ade39bf95",
+      "prs": [
+        170
+      ],
+      "subject": "feat(llama): Qwen3.5 vision on the phone (mtmd, pinned mmproj add-ons per model)",
+      "parents": [
+        "48c29428272bf40f321ef21f8c32d7ffc355b381"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "335158ae0de554f7b78424a6b502f4a96db131ee7f08b894abd91e22515ba7ae",
+      "disposition": "present",
+      "rationale": "MTMD projector support in engine plus per-model projector catalog. Real loaded model/projector pair needs on-device verification.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "81b020ecfd198f4bd86ffae48876016cf2c26e04",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): load vision add-on from the chat, local holder badge wording",
+      "parents": [
+        "60924188b8c5548417697ba67f10bb7ade39bf95"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "39551f363a269dd747099682bc699f1a4a0f7dbe12e7ee32da65116c2fb89d51",
+      "disposition": "present",
+      "rationale": "Chat exposes projector add-on and scope-correct local holder label.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "c46a382b1ccfda8b200937df2bc7ee40e3ac90c8",
+      "prs": [
+        170
+      ],
+      "subject": "fix(local): vision projector reload and real vision status, numbered images, earlier images reach the model",
+      "parents": [
+        "81b020ecfd198f4bd86ffae48876016cf2c26e04"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "53271509c5cd00c6e615da74f19f7d0f7dd138872d772b472a0862e8e6965206",
+      "disposition": "present",
+      "rationale": "Projector load errors, numbered/historical images and model readiness are plumbed through model manager and provider.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "2e99ca80ebdb6673e9f6b927c33e1af79a7ccfd4",
+      "prs": [
+        170
+      ],
+      "subject": "feat(admin): harw admin account and appadm self-service device enrollment; fix(session-host): record tenant from the creating connection",
+      "parents": [
+        "60924188b8c5548417697ba67f10bb7ade39bf95"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "0be0c35b45db701081fe12f0f7e3f651cce34b44c6569cebb0ba1e89fc52e4a9",
+      "disposition": "present",
+      "rationale": "Admin account enrollment and server-derived tenant state, web session limiter and approval. Two-device pending/TTL deployment scenario unverified.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "1daa6bdee40afb654188362b1fce0b1e40fa487c",
+      "prs": [
+        170
+      ],
+      "subject": "Merge branch 'wip/kit-port' into wip/vision-hint",
+      "parents": [
+        "c46a382b1ccfda8b200937df2bc7ee40e3ac90c8",
+        "2e99ca80ebdb6673e9f6b927c33e1af79a7ccfd4"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "fb53b9479b625f60177b2991ed043afbb9e0afb2",
+      "prs": [
+        170
+      ],
+      "subject": "feat(local): projector for imported and finetuned Qwen models, HF projector download, partial per-image description pipeline",
+      "parents": [
+        "1daa6bdee40afb654188362b1fce0b1e40fa487c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "db416cda7dcb5808543d4a16cfd28646587f50b981d71d1a914f223880f6a886",
+      "disposition": "present",
+      "rationale": "Validates compatible custom/imported projector metadata and partial per-image descriptions. Content/projection correctness is a device case.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "46c3e961a1441b2daf68a034d991feddc6f997ea",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): regenerate button under own messages, parallel image description setting, image count limits removed",
+      "parents": [
+        "fb53b9479b625f60177b2991ed043afbb9e0afb2"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d95858d4fc1e85531c8957d8480ae41f659ac4d8a97c10ca14bc7ef251893f4b",
+      "disposition": "superseded",
+      "rationale": "Parallel description/regen choices expanded by adaptive API/local scheduling and scoped per-chat vision policy. Multiple queues have different caps.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "c1292c676e6fc3a48fb5d869052e22cffb5b8533",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): Azure OpenAI/Foundry chat presets usable through the OpenAI-compatible core",
+      "parents": [
+        "46c3e961a1441b2daf68a034d991feddc6f997ea"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "3abd926d051fca3b170b8b60d0e335a294f8ee73ffbfb9f7b73d07329ef1a6ab",
+      "disposition": "present",
+      "rationale": "Preset compatibility with OpenAI-compatible Azure endpoints and admin TOTP cleanup. Actual provider requests depend on runtime credentials.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "d764f2c1e48d252eaf8f951e98c71f961cfaee6e",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): editable model list per provider with provider probe",
+      "parents": [
+        "c1292c676e6fc3a48fb5d869052e22cffb5b8533"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "9bb3e300ca1845419954d98312a621277642569a2b30cbb9dc90876ed33f40be",
+      "disposition": "present",
+      "rationale": "Provider editor saves model IDs and probes bounded discovery. Tests/device matrix should verify restart and import.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "07b6859db9455d98054c3be135d1ea22cc7f3ce4",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): chat model picker lists only saved provider models",
+      "parents": [
+        "d764f2c1e48d252eaf8f951e98c71f961cfaee6e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "69d4d0b3ed94117271cf3e0df0294c4acd5f18187de21df412f6e60886bbe186",
+      "disposition": "present",
+      "rationale": "Picker now uses explicitly saved model catalog. No automatic arbitrary remote route creation.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "15608225d76f58892486f7b4aeffc29f4249704b",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): tap image previews to view full screen with close button",
+      "parents": [
+        "07b6859db9455d98054c3be135d1ea22cc7f3ce4"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "48fc2642269761d6be4c1293129403755d75d496acf3a261e307efa198526404",
+      "disposition": "present",
+      "rationale": "Full-screen image viewer present; authorized media retrieval and Android rendering are separate layers.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "fb0bc25305346b3e947b0d148f5289b21a66d28e",
+      "prs": [
+        170
+      ],
+      "subject": "fix(admin): accept Origin null with Sec-Fetch-Site same-origin",
+      "parents": [
+        "15608225d76f58892486f7b4aeffc29f4249704b"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "348879eb00d008f195547944121dc3740ee49a1870a1205c88057cbd25985466",
+      "disposition": "present",
+      "rationale": "Web admin Origin null behavior narrowed by same-origin fetch context.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "ea6c80ea391d6241ef2cdd212e7ff58c3d442b1a",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): in-app update flow (upd.harw.dev manifest, SSE, notification, install dialog); bump 0.3.0",
+      "parents": [
+        "fb0bc25305346b3e947b0d148f5289b21a66d28e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "a669bfd86296aff5d54795a2406c53b360a07f7594e5a28c8f23792dccee99f6",
+      "disposition": "present",
+      "rationale": "Update manifest, notifications, SSE and installer entry points exist. Historical version bump alone has no shipping evidence.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "e39dc0e7e3ebe26ca1f7883ff2103432ee0170fe",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): make release-apk bumps version and publishes changed APK to the update channel",
+      "parents": [
+        "ea6c80ea391d6241ef2cdd212e7ff58c3d442b1a"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "c5e03398ab89fd8e868f4c7915d05f703dd16751b1db3926ec0333c09b988475",
+      "disposition": "present",
+      "rationale": "Make/release and server-side publishing helpers added. Later release admission/authorization remains required.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "02720850b8e18f2ce9bb0e2a6a8a87d835f6ac02",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): FCM push for update notices (topic updates), server sender",
+      "parents": [
+        "e39dc0e7e3ebe26ca1f7883ff2103432ee0170fe"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "aa3c510bfdb510f5c4104a78419bab6e1e86465c4dd969a8ce05d65ed0e6ebff",
+      "disposition": "present",
+      "rationale": "FCM send/receive is scoped to update notices. Chat push is still a separate product/transport feature.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "6679d7940bc89abe8c2d233868747109b6e18227",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): auto-connect (switch, retry, respects manual disconnect); update download percent",
+      "parents": [
+        "02720850b8e18f2ce9bb0e2a6a8a87d835f6ac02"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ce1baf9fde22ead180095fdd3dfdb962e0cb62cc1d94e8e55d7206b2f7b86d44",
+      "disposition": "present",
+      "rationale": "Manual disconnect suppresses auto-connect; download progress included. Physical OS process-reclaim behavior remains unverified.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "78b5654882e95a281018a573d7c23df85d58e6a1",
+      "prs": [
+        170
+      ],
+      "subject": "feat(onion): automatic identity backup/restore at onion start; explicit rotation via harw admin onion-rotate --yes",
+      "parents": [
+        "6679d7940bc89abe8c2d233868747109b6e18227"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "66193449e0b3568361cd6d28c511608038f32572dd50ca6778943e1015256cf1",
+      "disposition": "present",
+      "rationale": "Persists and restores gateway Onion identity; explicit confirmed rotate procedure. Distinct from transferring a hub role or copying owner keys.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "a3020c6682d6cd897eee96ac337c12f19778f8ea",
+      "prs": [
+        170
+      ],
+      "subject": "fix(core,provider): model errors no longer wedge the session; retry HTTP 400 without optional fields; show xAI/Azure error text",
+      "parents": [
+        "78b5654882e95a281018a573d7c23df85d58e6a1"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "5dc4587141808cf49a4ffa25c1d415a5fa5252bc9e38d9b2b78ca517342db6c5",
+      "disposition": "present",
+      "rationale": "Core recovers after model errors and provider HTTP optional-field retry reduced on rejected requests. Separate replay/retry tests apply.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "977bf87b419d37b43c4a1add5d348f3d2ee81ed6",
+      "prs": [
+        170
+      ],
+      "subject": "fix(core): a new message recovers a Failed session instead of being rejected",
+      "parents": [
+        "a3020c6682d6cd897eee96ac337c12f19778f8ea"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "184f31516347ec6e17e235ef53859ea6b57782a0620c05711e7dd1cc45518397",
+      "disposition": "present",
+      "rationale": "AgentSession permits a fresh message following Failed; it does not authorize replaying an in-flight turn.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "fb3bea937be848dcd913d8c57f8401a97f1b01aa",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): UIA name anchor in system prompt; local model: repetition penalty and text end-marker filter",
+      "parents": [
+        "977bf87b419d37b43c4a1add5d348f3d2ee81ed6"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "e73db2e5a8bb9e1414abbed441a36ce53b20080b431a01629b99c174c066b7d0",
+      "disposition": "present",
+      "rationale": "Adds local UIA identity anchor and local model token/end filters. Lean prompt treatment strengthened in f8660ec6.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "710a21f7f8d1dfb1f3dea6fd869663a35415f789",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): icon-only regenerate and fork buttons; fork continues in a new chat from a message",
+      "parents": [
+        "fb3bea937be848dcd913d8c57f8401a97f1b01aa"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "a0eb65e6827ca50a0f01518c1eb4645278177fcbf8fb0e2077f3e1b8988705a0",
+      "disposition": "superseded",
+      "rationale": "Initial synthetic text/draft fork replaced by server clone and later authenticated, inclusive, receipt-bound fork paths.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "ad0e02eaf1ed99331ae0c3bcba6f48a15f78fc1b",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): show the active UIA name instead of Harw on local assistant messages",
+      "parents": [
+        "710a21f7f8d1dfb1f3dea6fd869663a35415f789"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "18e81916bbe0b1c852332c3edfc66ace6ea853430c6728b0545b3d57a47775fa",
+      "disposition": "present",
+      "rationale": "Display label obtains active local UIA name in transcript; effective persona now also enters lean inference.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "6ff72827f02887304bbe730d7de728697c5b08cf",
+      "prs": [
+        170
+      ],
+      "subject": "feat: resend replaces the message (turn.submit rewind_before): history cut before the message, one entry in chat and agent history",
+      "parents": [
+        "ad0e02eaf1ed99331ae0c3bcba6f48a15f78fc1b"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "7697d33f687a3c498c90b845b8d241ccbebc53187e4b9466a97181c57e3a379e",
+      "disposition": "present",
+      "rationale": "Edit requests carry rewind fence to the host; canonical history replacement and receipts strengthen restart behavior later.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "f7a598ccc1b434900bd388668019e74f3f99e2c4",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): UIA per chat and per project (task-local session id for per-chat persona), agent chip and name per chat",
+      "parents": [
+        "6ff72827f02887304bbe730d7de728697c5b08cf"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "0cc819dde247fec3636b9918ce426c5229113f3e34c39cc82fa99ade964b950e",
+      "disposition": "present",
+      "rationale": "Task-local session ID resolves per-chat/project UIA. Later per-session model and prompt checks close related gaps.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "6c52d5ab7af062daab4b0c6bdfeee56087901dac",
+      "prs": [
+        170
+      ],
+      "subject": "chore(mobile): release 0.3.7",
+      "parents": [
+        "f7a598ccc1b434900bd388668019e74f3f99e2c4"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d76d99f281d53240dfe8bf2513fa4af4101371f49b5e81cae55fd8cca064c571",
+      "disposition": "historical build metadata",
+      "rationale": "Gradle versionCode/versionName only. Retained as provenance; current metadata supersedes this pair. No signing, distribution or physical installation can be inferred.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "1cdfdff91c35fbd297b63f85362659f3e332fbd7",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): settings row to check/install app updates; prefer Tor (onion) route by default",
+      "parents": [
+        "6c52d5ab7af062daab4b0c6bdfeee56087901dac"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "557b8804777e731182dade7826aca3fecbdfb6d83464f279fc92ae395ee16159",
+      "disposition": "present",
+      "rationale": "Settings update check and Onion-first route selection. Fleet's Onion-only transport prohibits the Auto profile's explicit direct compatibility policy.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "999f630f00fe667b0359db4a2a1ab4f3a0000b68",
+      "prs": [
+        170
+      ],
+      "subject": "chore(mobile): release 0.3.8",
+      "parents": [
+        "1cdfdff91c35fbd297b63f85362659f3e332fbd7"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "85624fe0b9fcb64a395a3cb68c2c59952603bd9b4b5c85b72b7e2ae55a7aae81",
+      "disposition": "historical build metadata",
+      "rationale": "Gradle versionCode/versionName only. Retained as provenance; current metadata supersedes this pair. No signing, distribution or physical installation can be inferred.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "c99e7df8f52bc59725e34c6c7baefa5b75675883",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): edit message with version history (previous versions viewable), icons reordered",
+      "parents": [
+        "999f630f00fe667b0359db4a2a1ab4f3a0000b68"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "76984c916040c84ec019db1f3ca0c433f4505edd3d7ca6acde0613a4bf2f391d",
+      "disposition": "present",
+      "rationale": "Visible message version navigation and stored suffixes. Later retained host proofs are required to fork those old rows.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "7119cbdfa25e3e7c32be7ad58486776c375d7185",
+      "prs": [
+        170
+      ],
+      "subject": "chore(mobile): release 0.3.9",
+      "parents": [
+        "c99e7df8f52bc59725e34c6c7baefa5b75675883"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "72423224ae0d41f7559b71a808e519e52a3bed498f55958a8fd8f5212ab614ad",
+      "disposition": "historical build metadata",
+      "rationale": "Gradle versionCode/versionName only. Retained as provenance; current metadata supersedes this pair. No signing, distribution or physical installation can be inferred.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "375ac94b35e0a1e0ba5fe055d284e8e9bc180779",
+      "prs": [
+        170
+      ],
+      "subject": "feat: no auto-created projects; project rename/sort/suggestions; dedupe identical consecutive user messages (core + view)",
+      "parents": [
+        "7119cbdfa25e3e7c32be7ad58486776c375d7185"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "466dc1604d43954cd845a8f4b6d5e32117d12c67b5490791ac38b5a1ebdda80b",
+      "disposition": "present",
+      "rationale": "Explicit project association, ordering and unassigned lists. Early content-based dedup was superseded by canonical identity equality.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "bdacda3d8c30b6ba0e656b9f2e69d5fbb79d80e3",
+      "prs": [
+        170
+      ],
+      "subject": "chore(mobile): release 0.3.10",
+      "parents": [
+        "375ac94b35e0a1e0ba5fe055d284e8e9bc180779"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "a1588ceee6e13775088a315e1357746d07d2ddabb0127b95d3f1e026d6301953",
+      "disposition": "historical build metadata",
+      "rationale": "Gradle versionCode/versionName only. Retained as provenance; current metadata supersedes this pair. No signing, distribution or physical installation can be inferred.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "b801d171a025df5ee4c3c1935de8a39bcafa739c",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): history-replaced frames no longer force reattach (caused replay loop and empty chat); only after own resend",
+      "parents": [
+        "bdacda3d8c30b6ba0e656b9f2e69d5fbb79d80e3"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "a2c84717b0ce8deab0322d0575b3582940ab823873c0e62301a72fb47f3ef046",
+      "disposition": "present",
+      "rationale": "History replacement only triggers reattach when expected, preventing client replay loops. Later durable replay state remains relevant.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "0d0bf86eeff82f7d3b47ad65a745e89a9ee3bd73",
+      "prs": [
+        170
+      ],
+      "subject": "chore(mobile): release 0.3.11",
+      "parents": [
+        "b801d171a025df5ee4c3c1935de8a39bcafa739c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d0b34a7b8662977f9ae670c047622455d10732ee7ae6ec7796302b926d122008",
+      "disposition": "historical build metadata",
+      "rationale": "Gradle versionCode/versionName only. Retained as provenance; current metadata supersedes this pair. No signing, distribution or physical installation can be inferred.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "4b2b7ec071274f0722ba9f5e9ddf3466d5e8b082",
+      "prs": [
+        170
+      ],
+      "subject": "feat: real fork (session.create fork_from copies history before a user message); app fork button uses it",
+      "parents": [
+        "0d0bf86eeff82f7d3b47ad65a745e89a9ee3bd73"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "6da451059498167037123597a0778c6d6e0bbc08d013adb0b96faeaa97d642b9",
+      "disposition": "superseded",
+      "rationale": "Legacy ForkFrom clones the exclusive prefix; distinct negotiated inclusive/retained paths now cover visible message forks.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "713a9b806f721c72dd0dc779cde5dabab1c38a65",
+      "prs": [
+        170
+      ],
+      "subject": "chore(mobile): release 0.3.12",
+      "parents": [
+        "4b2b7ec071274f0722ba9f5e9ddf3466d5e8b082"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "a9309d918c056a9665e40a64ae1002a6f5cbfa7ad353e8760472925131363d81",
+      "disposition": "historical build metadata",
+      "rationale": "Gradle versionCode/versionName only. Retained as provenance; current metadata supersedes this pair. No signing, distribution or physical installation can be inferred.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "a344a7a5e4c1d178858488bff1cb7aae0015de9d",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): settings screen for memory, diary, workbench, goals (server commands)",
+      "parents": [
+        "713a9b806f721c72dd0dc779cde5dabab1c38a65"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "c8b95450500e611531b73b404a356fd86a3a592a24ff910021b9ec2d2e78965e",
+      "disposition": "partially wired",
+      "rationale": "Knowledge screen maps server commands/read availability. Local PhoneReadOps still only exposes six admitted read forms. Full local knowledge/goal execution needs scoped services.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "72cab39f415449f711b3bc3560ae5071cb01bd91",
+      "prs": [
+        170
+      ],
+      "subject": "chore(mobile): release 0.3.13",
+      "parents": [
+        "a344a7a5e4c1d178858488bff1cb7aae0015de9d"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "53333333b5f4e54aa7bfdad947a30feade0954df095e81f926b6dfeef591db23",
+      "disposition": "historical build metadata",
+      "rationale": "Gradle versionCode/versionName only. Retained as provenance; current metadata supersedes this pair. No signing, distribution or physical installation can be inferred.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "5c36adbddbf203223a5f129f513f6892f5825250",
+      "prs": [
+        170
+      ],
+      "subject": "feat(mobile): per-provider context window (model files) so unknown models are not compacted at 32k",
+      "parents": [
+        "72cab39f415449f711b3bc3560ae5071cb01bd91"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "46d2ce319d6a2367610fdc9e5362e828e241060c410be68b32c178642870f489",
+      "disposition": "present",
+      "rationale": "Provider per-model context metadata persists for explicit budgets in provider store. Backup model sidecar now included.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "47d0a4ce903692dde3dea66778788d1fca56d9a8",
+      "prs": [
+        170
+      ],
+      "subject": "chore(mobile): release 0.3.14",
+      "parents": [
+        "5c36adbddbf203223a5f129f513f6892f5825250"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "c8095b93303cfcbb1de7ed3670e4a33ce75464377800ab5ee9ff437e984c4bd0",
+      "disposition": "historical build metadata",
+      "rationale": "Gradle versionCode/versionName only. Retained as provenance; current metadata supersedes this pair. No signing, distribution or physical installation can be inferred.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "7c7f5889fee9b4da68927daab2b9a28c33c31ee3",
+      "prs": [
+        170
+      ],
+      "subject": "Prepare Harw Android 0.3.15 streaming and vision update",
+      "parents": [
+        "47d0a4ce903692dde3dea66778788d1fca56d9a8"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "af669481f30672392958a5c3c4c9fa4be734c4bff10f47218b6c3fb3441b7e2d",
+      "disposition": "present",
+      "rationale": "Streaming/partial completions, media/vision and adaptive settings across 51 files. Later SSE finish and selected-model raw-vision fixes supersede early behavior.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "912b5f8c4be0a12419cb1fe8dc8ffe9fe1e7bc1d",
+      "prs": [
+        170
+      ],
+      "subject": "Merge dev into the verified Android baseline",
+      "parents": [
+        "7c7f5889fee9b4da68927daab2b9a28c33c31ee3",
+        "d89485ab2e8dda6d146d9218db59c0e6d3b92d05"
+      ],
+      "delta_basis": "combined diff (merge resolution)",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "disposition": "clean integration",
+      "rationale": "Combined patch and automatic remerge delta are empty. Carries the listed parents; substantive changes are credited to the individual history rows.",
+      "paths": []
+    },
+    {
+      "sha": "997772578f1e5117a72f9d986910c1c62b7d5f02",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): validate update credentials and model download cleanup",
+      "parents": [
+        "912b5f8c4be0a12419cb1fe8dc8ffe9fe1e7bc1d"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "79566bcd23fda438e35779b3a47d9957fa177123c7084c8a7bcbbfa8fbabdab8",
+      "disposition": "present",
+      "rationale": "Credential checks and incomplete model download cleanup include negative fixtures. No release inferred.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "a2b7b752eada7f6179bbbc13fc8d5d7db985fac7",
+      "prs": [
+        170
+      ],
+      "subject": "Integrate Harwness Android, Cloud, and Sonar review fixes",
+      "parents": [
+        "997772578f1e5117a72f9d986910c1c62b7d5f02"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d3ab60bcdcb2a5ff8ddfae131aab311da5a4cb950553cfff6aba9f256db2ce02",
+      "disposition": "partially wired",
+      "rationale": "482-path consolidation introduces owner ingress/proofs/placement, private/Cloud rooms, archived forks, Android read ops, vision scheduling and release guards. Core/mobile cases and narrow remaining duties are detailed in report A01–A16. Routing and full-device vault parity remain partial.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "9fb8648b11949091dd6606c7507d60814031125e",
+      "prs": [
+        170
+      ],
+      "subject": "Sync the Android Rust lockfile with workspace dependencies",
+      "parents": [
+        "a2b7b752eada7f6179bbbc13fc8d5d7db985fac7"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "554d38ef00a231a6a9aa191f9c7318eca87e6d7dbc7cd760dbc2444e253d89bd",
+      "disposition": "maintenance",
+      "rationale": "Mobile lockfile reflects consolidated dependency graph.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "04c2f837a80c92c9cc06e3c356e963bffb29cb4a",
+      "prs": [
+        170
+      ],
+      "subject": "Fix retained-fork guard typing and handle cleanup failures",
+      "parents": [
+        "9fb8648b11949091dd6606c7507d60814031125e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d10a7f63c6d6cae08710c6574da479fd9de8d7df98de90b129416e6c45413f17",
+      "disposition": "present",
+      "rationale": "Retained-fork guard signature, cleanup status/reporting and staged files corrected. Device upgrade/fork scenarios still require acceptance.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "e28b9ae40060c679523ce7674577e8d25b3b3524",
+      "prs": [
+        170
+      ],
+      "subject": "Fix Android vision constants and UIA completion payload typing",
+      "parents": [
+        "04c2f837a80c92c9cc06e3c356e963bffb29cb4a"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "636e136825ebe862a902b63f3a5813b25902014218bb7b70c87cdac47e2d2a96",
+      "disposition": "maintenance",
+      "rationale": "Fixes bounded vision constants and sealed private-room completion typing.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "2378247cc13490a162c3dc3036966e9329b84961",
+      "prs": [
+        170
+      ],
+      "subject": "Use public Android APIs to sync registration storage",
+      "parents": [
+        "e28b9ae40060c679523ce7674577e8d25b3b3524"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ed2b8a371af08c441523c06f884a1c6b367c98adfba1d3abc102e98fd9f00572",
+      "disposition": "present",
+      "rationale": "Atomic registration storage sync switches to public Android APIs; gateway identifier still phone-owned.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "1643fb619406b22e56f257d9c2d88a6ac7cf9bde",
+      "prs": [
+        170
+      ],
+      "subject": "fix(mobile): retry stalled Onion dials with a fresh circuit",
+      "parents": [
+        "2378247cc13490a162c3dc3036966e9329b84961"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "626424ef5ea3b0de1f22d1d2752fbce9e6b84092aabf03836ac2b2a68a2c0500",
+      "disposition": "superseded",
+      "rationale": "Fresh circuit isolation retry is retained; later split separate bootstrap and rendezvous budgets. Does not recreate the ordinary runtime on network generation changes.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "afa01433dcd3427160ed1eb300873ace7b45e542",
+      "prs": [
+        170
+      ],
+      "subject": "fix(android): restore biometric unlock and recover interrupted connections",
+      "parents": [
+        "1643fb619406b22e56f257d9c2d88a6ac7cf9bde"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d87c96d988342848fcedc816ebf51867f6e5c725aac7545a362860159eb700c2",
+      "disposition": "present",
+      "rationale": "App-entry/vault scopes, biometric fallback and sticky restoration. Actual KeyStore/LMK behavior is a physical gate.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "fe20fd5021c6c3a6f7cb6d6fe567ae7611950fa6",
+      "prs": [
+        170
+      ],
+      "subject": "fix(android): accept per-use biometric keys and serialize Tor startup",
+      "parents": [
+        "afa01433dcd3427160ed1eb300873ace7b45e542"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "b3cef92ffee40a21f9bb175fb0b1dca21520db8ed0ad724211d2e813ab34ebfa",
+      "disposition": "present",
+      "rationale": "Per-use biometric keys and serialized Tor client startup with persisted-state live test fixture. Does not establish independent gateway readiness.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "aee5240eca4ae8f8a2406ca0962f06a8d842d9a0",
+      "prs": [
+        170
+      ],
+      "subject": "docs(android): hand off PIN and biometric unlock verification",
+      "parents": [
+        "fe20fd5021c6c3a6f7cb6d6fe567ae7611950fa6"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "95891dffc6f2a4ed117234088ed1210f357bf8cb1a5f062da07c44ce4336bbc7",
+      "disposition": "historical contract",
+      "rationale": "Explicit PIN/biometric recovery handoff and device scenarios; no fresh handset evidence.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "4e6b2aa90eff1553615c276b6027f55dc684d6d1",
+      "prs": [
+        170
+      ],
+      "subject": "Fix embedded Onion identity recovery and mobile reconnects",
+      "parents": [
+        "aee5240eca4ae8f8a2406ca0962f06a8d842d9a0"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "a27628beb66c4608f3a6fccabdd11ae8eada3576cbe543da9c0f4a871aabdece",
+      "disposition": "present",
+      "rationale": "Splits server/client modules, identity verification, typed Onion errors and persisted-identity supervisor. Supersedes Phase B omission in #171 description, with external probe still outstanding.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "09dab3e6d87668c3b16be0309b271443913c9588",
+      "prs": [
+        170
+      ],
+      "subject": "Enable model selection and vision in Android Assistant and Library",
+      "parents": [
+        "4e6b2aa90eff1553615c276b6027f55dc684d6d1"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "b2bc316e84e2297d29fa4263b6e569737e474b69d4aa051bd44ffcb5d59edfdf",
+      "disposition": "present",
+      "rationale": "Private Assistant and Library choose model and captions; initial native retries included. Later gateway allowlist and lease fences refine this.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "27278bcb7699d2b10626ec7d0f12c15b0b552c47",
+      "prs": [
+        170
+      ],
+      "subject": "Document Android Onion setup and model selection",
+      "parents": [
+        "09dab3e6d87668c3b16be0309b271443913c9588"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "2792ee8dac82a57f7084016de92836b8cf1a53bffe19f558e3dad966cf2ab1f9",
+      "disposition": "historical contract",
+      "rationale": "README device setup and model selection. PR-reported build40 tests are historical evidence, not acceptance at pin.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "a984fd2760ceaa1d9f1e47c97a76744da0fce594",
+      "prs": [
+        171
+      ],
+      "subject": "Record redacted onion attempt failures and explicit cancellations",
+      "parents": [
+        "fe20fd5021c6c3a6f7cb6d6fe567ae7611950fa6"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "de1f84697b17db32d0727c90a42c68b92c0a263779595181df7c0bf5b617106e",
+      "disposition": "present",
+      "rationale": "Redacted typed diagnostic labels plus explicit failed/cancelled events. Underlying mobile transport classification still uses formatted error prefixes.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "92e7a207b4e5f6a97b62e33f1bbb46501b4c6901",
+      "prs": [
+        171
+      ],
+      "subject": "Unify bounded initial Onion recovery with native connection driver",
+      "parents": [
+        "a984fd2760ceaa1d9f1e47c97a76744da0fce594"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "25de663ef8426ee0cf15e039fddb80c64541dbf3030e2484f7ecc252e3b7f11d",
+      "disposition": "present",
+      "rationale": "Bounded native initial Onion retries and direct/terminal refusal distinction. Network wake does not remove independent initial cap.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "363af321df773a239a6c088b8a970b1d34dc543a",
+      "prs": [
+        171
+      ],
+      "subject": "Delegate sticky service recovery to native Onion retry owner",
+      "parents": [
+        "92e7a207b4e5f6a97b62e33f1bbb46501b4c6901"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "8e03fd883e3c30d3ce2fc93e151f746cd5c24e38546fdaeb40ab057947c4e57c",
+      "disposition": "present",
+      "rationale": "Sticky service delegates first retries to one native run. Manual disconnect/profile transitions still win.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "226f330c3cd753b78df1cde45c54c32f0a70b663",
+      "prs": [
+        171
+      ],
+      "subject": "Remove Android error-string retry gate and expose initial retry progress",
+      "parents": [
+        "363af321df773a239a6c088b8a970b1d34dc543a"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "eea92f20c91d22a7c47add1007529b3410c6e87704eec343d63ab5eab9c07910",
+      "disposition": "present",
+      "rationale": "Removes Kotlin error-string restart gate and surfaces retry time/attempt. Rust error mapping remains partially stringly typed.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "4ce070870265e06e39506181ebbb13b56e143cc8",
+      "prs": [
+        171
+      ],
+      "subject": "Track embedded gateway Onion service reachability throughout its lifetime",
+      "parents": [
+        "226f330c3cd753b78df1cde45c54c32f0a70b663"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "0521e1d14bf15fbc8a191f8ce8ada5c76b8c5d9d0b7dd73c5719feac3e7cd48b",
+      "disposition": "superseded",
+      "rationale": "Initial lifetime service-reachability watcher superseded by structured status/supervisor. Published ≠ independent authenticated session proof.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "c0f3b8cb2077b705f14544f624dc5a9949e73e2d",
+      "prs": [
+        171
+      ],
+      "subject": "Document Android Onion incident history and end-to-end recovery contract",
+      "parents": [
+        "4ce070870265e06e39506181ebbb13b56e143cc8"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "a4c030c106c98b93f947e5476ac199dbc43e85d57c9308f744e9ce53a8e1be92",
+      "disposition": "historical contract",
+      "rationale": "Device/gateway acceptance matrix, historical incident evidence and recovery phases. Superseded implementation assumptions reconciled in report.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "4760c6ba6e06971a8e97cba8b0034ce06dacda81",
+      "prs": [
+        172
+      ],
+      "subject": "Add bounded Harw VPN core and per-UID routing policy",
+      "parents": [
+        "42b85317b15bc2baef362ebd00b51239d7c89324"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "de6c971ebe96256e6f79c8913df5c49ed42fb15f2fb4c796b62f666f57f416bc",
+      "disposition": "present",
+      "rationale": "Bounded VPN queues, principal/UID rules and flow buffers form base of later Android service.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "e2bff999da9e96a7c2d086970b9ad50a7cd37ca4",
+      "prs": [
+        172
+      ],
+      "subject": "Use validated v3 Onion fixture in VPN policy test",
+      "parents": [
+        "4760c6ba6e06971a8e97cba8b0034ce06dacda81"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "598e7b257c8dd174fcbbaf2c40d2c8579b4001550bdd912f34b67dabbb732e4f",
+      "disposition": "maintenance",
+      "rationale": "Correct v3 Onion fixture exercises policy on a valid locator.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "29d551766bca44f1294345872bf73f2951ba2fe6",
+      "prs": [
+        172
+      ],
+      "subject": "Validate dual-stack TUN packets and bound VPN dial admission",
+      "parents": [
+        "e2bff999da9e96a7c2d086970b9ad50a7cd37ca4"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "f749e12a96240c2512a8909aa95a8697bc4570b219c8c81625740c5b1521fcf1",
+      "disposition": "present",
+      "rationale": "Validates dual-stack input before admission and bounds opening/dial tickets. No device isolation claim.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "a15e21fb3ff8379f4ea4909aaec440ffac8da0cc",
+      "prs": [
+        172
+      ],
+      "subject": "Resolve VPN names locally with bounded synthetic DNS leases",
+      "parents": [
+        "29d551766bca44f1294345872bf73f2951ba2fe6"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "b670a38a83f5dc626a865e48100ee778ac73c578eac9d9d40bd05dff35b6aee3",
+      "disposition": "present",
+      "rationale": "Bounded synthetic local DNS leases for IPv4/IPv6 using reserved ranges. Later worker restart quarantine.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "978ff2087815eb82c5b5ba397288cda50c823a3c",
+      "prs": [
+        172
+      ],
+      "subject": "Route TUN ingress through local DNS and per-UID TCP admission",
+      "parents": [
+        "a15e21fb3ff8379f4ea4909aaec440ffac8da0cc"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "a505c40b0dc0a64047993d3752f9476d3cede05e40d464032584655b896e6039",
+      "disposition": "present",
+      "rationale": "PacketRouter enters local DNS or authorized per-UID TCP admission and refuses unsupported ingress.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "e464371bb1b71d4e18cc682d3171c359736290f0",
+      "prs": [
+        172
+      ],
+      "subject": "Add bounded dual-stack TCP translation with smoltcp",
+      "parents": [
+        "978ff2087815eb82c5b5ba397288cda50c823a3c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "ef3bf716ddd6bb6cc38a063cb5a786a9f31bb31508a18a44112bedf028236fdd",
+      "disposition": "present",
+      "rationale": "smoltcp-based TCP translation bounds socket buffers/flows and exposes TCP state to runner.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "c716419043e1c3b146c9999eb15a5491a96bb1aa",
+      "prs": [
+        172
+      ],
+      "subject": "Protect embedded Arti relay sockets for VPN transport",
+      "parents": [
+        "e464371bb1b71d4e18cc682d3171c359736290f0"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "1b036b13bb8967f21093ba08dfdb658bed2182983db57f9394ee6a0df1826568",
+      "disposition": "present",
+      "rationale": "Protected Arti runtime applies Android socket protector to relay sockets, with separate Hub and application circuit scopes.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "ffbdb3416e6e84d2593dbcaa978b964d91efe79b",
+      "prs": [
+        172
+      ],
+      "subject": "Drive VPN TCP flows and local DNS over TCP",
+      "parents": [
+        "c716419043e1c3b146c9999eb15a5491a96bb1aa"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d9b3f8d78c9d3d895f57e098fd992ffa7c1b006685b90d7a4d141d0f5188addf",
+      "disposition": "present",
+      "rationale": "Engine pumps flow packets and handles local DNS over TCP, distinct from public upstream resolution.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "93190efddb5af26643646c5917daec6edd486713",
+      "prs": [
+        172
+      ],
+      "subject": "Run VPN packet and stream I/O with bounded asynchronous flow handling",
+      "parents": [
+        "ffbdb3416e6e84d2593dbcaa978b964d91efe79b"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "5628d69e21088e1ab1583208276fed1c822834c8442cfe86e0bdb926784d7257",
+      "disposition": "present",
+      "rationale": "Async runner bounds reads/writes and stream tasks rather than spawning unlimited packet work.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "6c33fee2319a88be2cb5f1b9c952d0f29e0ad4f5",
+      "prs": [
+        172
+      ],
+      "subject": "Attach Android TUN ownership and relay protection through JNI",
+      "parents": [
+        "93190efddb5af26643646c5917daec6edd486713"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "dd47a360bd2f705d59b0743389fb7029a7f789527907432b5e3b7845105212a8",
+      "disposition": "present",
+      "rationale": "JNI TUN ownership and callbacks protect Arti relay sockets. Device/API behavior is not covered by host compilation.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "88fd67c7f26bb56bc84c4905b1010d009923b7b6",
+      "prs": [
+        172
+      ],
+      "subject": "Run Android VPN as a foreground service with signed app rules",
+      "parents": [
+        "6c33fee2319a88be2cb5f1b9c952d0f29e0ad4f5"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "f8acbab174b466a3c2dd60f133c628f43d103c055773c7b50e3b44a46ea07abf",
+      "disposition": "present",
+      "rationale": "Foreground VPN service, app UID/signature revalidation and per-profile route scope; test rejects re-signed apps.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "149e6fe855c9c7faf462e66fd3e897caa7761ba2",
+      "prs": [
+        172
+      ],
+      "subject": "Hand off the Harw hub to the protected VPN Arti client",
+      "parents": [
+        "88fd67c7f26bb56bc84c4905b1010d009923b7b6"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "6217841ab1be555504d8376cbb57623abd40b93d9107f2d75d5a43a0ffe19869",
+      "disposition": "present",
+      "rationale": "Hub connector attaches to protected VPN client with distinct isolation and direct fallback guard. Does not provide incoming Android hub publication.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "4f7f5ba48cdcfa940424b23bed5be97f68ec2826",
+      "prs": [
+        172
+      ],
+      "subject": "Expose per-profile Harw VPN and Android lockdown settings",
+      "parents": [
+        "149e6fe855c9c7faf462e66fd3e897caa7761ba2"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d7b93c843e635e64f5decd9af87ef2c0bb1537c376d5dd6b09e5097e9ce43532",
+      "disposition": "present",
+      "rationale": "Per-profile VPN UI, Android lockdown settings link and scope labels. Device Always-on/lockdown behavior remains open.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "b3ef2cfea009a28f6758a6ce5a49fe72b281b954",
+      "prs": [
+        172
+      ],
+      "subject": "Preserve DNS leases across VPN worker restarts and quarantine old address blocks",
+      "parents": [
+        "4f7f5ba48cdcfa940424b23bed5be97f68ec2826"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "8c6420bde35df032c429ef7e4bcc7f3ced127513b821bc9d7a9430ccd6218701",
+      "disposition": "present",
+      "rationale": "DNS leases survive handovers and obsolete synthetic address namespaces are quarantined. Physical handover still needed.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "10c0db185f6fd74bfd53bde0dc0d6c8c56859d03",
+      "prs": [
+        172
+      ],
+      "subject": "Set a VPN Arti memory budget and verify Android JNI exports",
+      "parents": [
+        "b3ef2cfea009a28f6758a6ce5a49fe72b281b954"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "7f280a712e7c119eaf27b14a7910a5af9d5f7cc2df14eae80eb0f53fb4a79294",
+      "disposition": "present",
+      "rationale": "Approximate Arti memory reclamation budget and build-time JNI export verification. Actual peak RSS alongside GGUF requires measurement.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "bb0997331a223acc62d0fb2542f1334688eb9014",
+      "prs": [
+        172
+      ],
+      "subject": "Add VPN DNS presets and encrypted custom resolvers over Tor",
+      "parents": [
+        "10c0db185f6fd74bfd53bde0dc0d6c8c56859d03"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "461bb62aa47759c48b9bd3eeeee9da01f5a599215b015d59e113788b9bc003fb",
+      "disposition": "present",
+      "rationale": "Per-profile encrypted DNS resolver and DoH/DoT upstream over embedded Tor, Onion addressing kept local.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "8754eb0478d18b5e19bcb0c3ffa73c79cb019f35",
+      "prs": [
+        172
+      ],
+      "subject": "Verify encrypted DNS framing and version the Android VPN start symbol",
+      "parents": [
+        "bb0997331a223acc62d0fb2542f1334688eb9014"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "04054f0e87e713518ca58e627c7fa8e315832517fb3804a3eaf40a259b1f4744",
+      "disposition": "present",
+      "rationale": "Framing tests and versioned JNI symbol align Kotlin/FFI/native library. #172 reports narrow green build at this SHA.",
+      "paths": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "4a06331dfd1a02a7681e336f797d405311777a2c",
+      "prs": [
+        172
+      ],
+      "subject": "Restore Android session controls and model persistence, and add an OTA beta channel",
+      "parents": [
+        "8754eb0478d18b5e19bcb0c3ffa73c79cb019f35"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "7463b35ffef294c1876cc99c182df3cca8995266553aac5a48cc7ac09d7c7468",
+      "disposition": "present",
+      "rationale": "Backup settings and AES-GCM allowlist archive, per-provider model persistence and beta OTA channel. Distinguish from encrypted whole-profile backup.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "e9e4d1704b5e2aa718f8c58c6179c279a8c20c0c",
+      "prs": [
+        172
+      ],
+      "subject": "Keep the session settings callback stable during recomposition",
+      "parents": [
+        "4a06331dfd1a02a7681e336f797d405311777a2c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "39ece5e7693175738ce62e84e39ea5c30783e31dea141b6cf612d24f241e73a0",
+      "disposition": "present",
+      "rationale": "Stabilizes session settings callback across Compose updates. Actual visibility across screen sizes remains unverified.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "f8660ec662999b8fb24fc2c54a5adb946ea45041",
+      "prs": [
+        172
+      ],
+      "subject": "fix(android): preserve the selected UIA in lean GGUF chat requests",
+      "parents": [
+        "e9e4d1704b5e2aa718f8c58c6179c279a8c20c0c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "290f1a9d70e51e6f2e30498d47227e4753ed6ab864e7a51b98bca73020608330",
+      "disposition": "present",
+      "rationale": "Lean persona is reapplied to effective inference prompt; coverage checks identity/policy. Device inference pending.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "b8bdc583e8794c7a96a030ccd42a4455dba6f47c",
+      "prs": [
+        172
+      ],
+      "subject": "fix(android): persist independent local session model routes",
+      "parents": [
+        "f8660ec662999b8fb24fc2c54a5adb946ea45041"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "55ec7a5348b9a745314d03335093b00b9c28c1d5fd9025e10cbb7f22f8368218",
+      "disposition": "present",
+      "rationale": "Session-scoped model assignments and migration are separate from global default; provider remap/projector fingerprints checked.",
+      "paths": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "0621075ae9e9198bdf4aaf13cf7424887b07884e",
+      "prs": [
+        172
+      ],
+      "subject": "fix(android): bind chat and draft pickers to independent model and UIA choices",
+      "parents": [
+        "b8bdc583e8794c7a96a030ccd42a4455dba6f47c"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "1fce3f7940ca407152b2feade09dc2616e713a031b1696b957e3d1ef1e51f277",
+      "disposition": "present",
+      "rationale": "Draft and live chat selectors bind independent model/UIA state. Real interleaved turns on two sessions remain a verification gate.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "cc2ebcea96b197caea1217b60f2348f5eeb32971",
+      "prs": [
+        172
+      ],
+      "subject": "fix(android): restore direct multimodal GGUF chat input with scoped vision policy",
+      "parents": [
+        "0621075ae9e9198bdf4aaf13cf7424887b07884e"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "c5f555d67dc683d9e16cc383d6a7ec5337c9b7126c751f7f6f136fbd3d4f6516",
+      "disposition": "present",
+      "rationale": "Direct GGUF multimodal input and per-chat direct/caption policy reintroduced with max-four-new-images admission, separate from batch captions.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "5ac509ae43c61ae685b92fa5fd7987300ef02e7b",
+      "prs": [
+        172
+      ],
+      "subject": "fix(android): choose installed local vision models for Cloud Library captions",
+      "parents": [
+        "cc2ebcea96b197caea1217b60f2348f5eeb32971"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d6d046925c025e7c5c30aa2ad1274b8e7f1e5f92223de0004fa326d1c604ed85",
+      "disposition": "present",
+      "rationale": "Library selects installed model/projector for captioning. Verify cancel/profile change and external consent on device.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "dfff8fa8f7853645f0beff6cb6fb52653a518663",
+      "prs": [
+        172
+      ],
+      "subject": "feat(android): negotiate gateway-authorized Cloud Assistant model selection",
+      "parents": [
+        "5ac509ae43c61ae685b92fa5fd7987300ef02e7b"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "6720c73c9e8cbc22a570b99b9c2cc79c01e06524ee80e5a652ea1081a3eddd2a",
+      "disposition": "present",
+      "rationale": "Gateway model allowlist plus feature negotiation and selected answer port for device Cloud Assistant. Shared room retains default, as scoped.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "c83eb6a7548f4e4181d636d80bc1f5d9c3635a17",
+      "prs": [
+        172
+      ],
+      "subject": "fix(android): retain private Assistant model across Library navigation and fence remaps",
+      "parents": [
+        "dfff8fa8f7853645f0beff6cb6fb52653a518663"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "992c8c041b0e480cee1c80c101e05d5f5f09615f5d69649eb26253c6bfc5542b",
+      "disposition": "present",
+      "rationale": "Private Assistant selected model retained during same room lease across Library navigation; denial when remapped and active policy fences.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "6bd6b984adcc5d941561d1b55d4206321f36f2d3",
+      "prs": [
+        172
+      ],
+      "subject": "docs: plan mobile file attachments and extension management end to end",
+      "parents": [
+        "c83eb6a7548f4e4181d636d80bc1f5d9c3635a17"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "834ec3b774bff7a5ff9e04a281ae73fabf8b4638ebc9104dedcc579765f41b4f",
+      "disposition": "partially wired",
+      "rationale": "Attachment and extension E2E roadmap. Ordinary session upload/download/projection added subsequently; private-vault files, artifact/extraction expansion and typed extension management are separate.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "f48d1918de7315061176d32368cd39a161aece51",
+      "prs": [
+        173
+      ],
+      "subject": "Align Android local backup controls with the settings layout",
+      "parents": [
+        "42b85317b15bc2baef362ebd00b51239d7c89324"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "9b9edc31a987d4f03d81ae42048c4a87563c3bd8a2a2b30fc4214b57e2b4467b",
+      "disposition": "present",
+      "rationale": "Allowlisted local backup plus matching settings UI and reflow. Later per-model metadata and chat assignment conflict merge are present; device layout/restore pending.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "378fd899964f0715878622c6e07093cf98a2c2c0",
+      "prs": [
+        174
+      ],
+      "subject": "refactor(core,tui): extract turn and app subsystems into module directories",
+      "parents": [
+        "6bd6b984adcc5d941561d1b55d4206321f36f2d3"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "8a0f2be17ae28eb394ab19e026c7bf336c02f4bc6604f4319d2028d957caf6bf",
+      "disposition": "partially wired",
+      "rationale": "28-path structural split moves existing engines and tests into module directories. Later subdivisions exist; current main drivers still large, state ownership/matrix open.",
+      "paths": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "55b53b5079ff65cfbd4f570380fd31ab072f8273",
+      "prs": [
+        174
+      ],
+      "subject": "docs(architecture): record 180-crate bottom-up modularity audit and roadmap",
+      "parents": [
+        "378fd899964f0715878622c6e07093cf98a2c2c0"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "7cb526378951573522f28b93aba221f97965d189e8bc85ced929cbce8762828f",
+      "disposition": "historical contract",
+      "rationale": "180-member baseline dependency inventory, W0–W7 priorities, scope of transitions and test gates. Historical crate/size counts must be regenerated for current work.",
+      "paths": [
+        null,
+        null
+      ]
+    },
+    {
+      "sha": "22754e2b50347ced9d73d7b4380bcf4c29d65b1a",
+      "prs": [
+        175
+      ],
+      "subject": "docs: present Harwness as a Rust toolkit for building custom harnesses",
+      "parents": [
+        "42b85317b15bc2baef362ebd00b51239d7c89324"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "0973aa57a1cdd85376c4a9a47f8de08492ceaee2af02f1b8c2fe6a5757b9e0eb",
+      "disposition": "present",
+      "rationale": "README establishes modular toolkit boundary with declarative and embedded examples; no registry-publishing promise.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "b1a8cd166045a75bbb167d3917e529decc284df4",
+      "prs": [
+        175
+      ],
+      "subject": "Show workspace scale and a CLI-free SDK quickstart",
+      "parents": [
+        "22754e2b50347ced9d73d7b4380bcf4c29d65b1a"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "6b152e3b865f4f1ede3b132db5e6e8f8c5d83e4d9c32d047f2ca7f77f5d8333e",
+      "disposition": "present",
+      "rationale": "Adds local path-dependency no-CLI quickstart and offline example pointer. Remote SDK at pin only accepts a Unix socket.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "4c89a4ee362ed005a8e05860392487243585a7fb",
+      "prs": [
+        175
+      ],
+      "subject": "Match the README badge banner to CryptGuard",
+      "parents": [
+        "b1a8cd166045a75bbb167d3917e529decc284df4"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "d208496261536057892e1d15161e20576355a360889f0d58527450af83a20bfe",
+      "disposition": "maintenance",
+      "rationale": "README badge styling and URLs only.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "bd3e41106fc9b1e9f2218fc5f4512f4f12127760",
+      "prs": [
+        175
+      ],
+      "subject": "Lead with a linked, versioned heading above the README badges",
+      "parents": [
+        "4c89a4ee362ed005a8e05860392487243585a7fb"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "691071754b11c77b1f2c3fb8735ced7b4a6ddb7fe525821dccf5e85945770704",
+      "disposition": "maintenance",
+      "rationale": "README versioned heading and linked badges only.",
+      "paths": [
+        null
+      ]
+    },
+    {
+      "sha": "168e4703a5f21e6116115f729a3a362416fa892f",
+      "prs": [
+        176
+      ],
+      "subject": "docs: specify Onion-only Cloud Files for Harwness Mobile",
+      "parents": [
+        "42b85317b15bc2baef362ebd00b51239d7c89324"
+      ],
+      "delta_basis": "parent to commit patch",
+      "diff_sha256": "c56fdb6ece7946ae833c6aa60288ac928c96fb91cddb46dad7b0e64016596613",
+      "disposition": "superseded",
+      "rationale": "Design-only commit remains accurate as history, but later pinned source implements read-only Linux publication, authenticated Onion protocol and Android handoff. Shipping gates remain.",
+      "paths": [
+        null
+      ]
+    }
+  ]
+}

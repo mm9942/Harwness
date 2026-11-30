@@ -1,0 +1,51 @@
+# PR177 completion and parallel integration
+
+**Goal:** Complete PR177's Detect/Defend, authenticated Onion terminal, separately authorized operator commands and remote tools, common clients and acceptance, while continuing the existing movable-fleet plan.
+
+**Authority:** User explicitly requested a parallel subagent wave for PR177 and continuation of the existing work. All new subagents use GPT-6.2-Sol. The user's parallel instruction overrides the earlier sequential implementation preference.
+
+**Specification:** The six documents at `docs/planning/dod-onion-terminal/` in PR177 head `3bc6815dff7f3a94d4dd7eec04e6a121c5c1420e`, plus the referenced PL97/100/65/99 and R18 contracts. The original fleet plan remains active.
+
+## Binding constraints
+
+- Bei Cargo-Builds und -Tests kein Log-Tailing und keine regelmäßigen Statusabfragen. Auf das Prozessende warten. Erst bei einem Fehler die relevante Fehlermeldung einmal gezielt lesen.
+- Preserve unsafe_code=forbid, the Warden TCB, independent human approval and existing signing-purpose restrictions.
+- Human terminal, operator command, agent tools, security read and defense approval are separate grants. Owner or Cloud Files access grants no terminal authority.
+- Linux terminal starts under an explicitly configured non-root account. No client-supplied UID, executable, environment or root path; no implicit root/sudo. No first-party unsafe/pre_exec.
+- Authenticate exact tenant, node, device/key, session and policy generation; revoke active and detached resources. Preserve original-worker session and file authority.
+- Terminal input is never automatically replayed after ambiguous disconnect. Output/input are bounded with consumed offsets, one writer and explicit output gaps.
+- No PTY pipes fallback. Attach/verify the exact owned cgroup before user code. Cleanup cannot target a reused numeric PID.
+- Feature advertisement requires mounted, usable and authorized composition. No successful placeholder endpoints or fake readiness.
+- DoD remains independent of model/terminal authority. No automatic defense, broad isolation or live privileged deployment. VM acceptance uses disposable delegated cgroups.
+- No production deployment or APK publication before PR177 V1 acceptance. Private keys and terminal bytes never enter logs/model context by default.
+- Each lane uses an isolated worktree. Parent integrates reviewed commits; agents commit only their lane. No nested subagents.
+- Focused regression tests during work, appropriate affected suite once per finished slice, no repeated workspace suites. Preserve exact test evidence and limits.
+
+## Parallel lanes and interfaces
+
+| Lane | Ownership | Outputs and acceptance |
+| --- | --- | --- |
+| Existing connector/fleet | `/root/harw-wt/chat-file-attachments`, `feature/onion-sdk-hub` | Finish Task2 review corrections, then public SDK/reconnect/TUI and fleet authority from the existing plan. Its shared profile, pinned connector and typed failures are the common client integration boundary. |
+| PR177 DoD | `/root/harw-wt/pr177-dod`, `feature/pr177-dod-completion` | D1–D4, starting with exact-head F6/F7/F8 verification and remaining sensor truth/health. Continue event coverage, durable triage owner and independent Escalator/Warden composition. Own DoD crates, DoD observation adapters, privilege/architecture gates and deployment source. No terminal/protocol/client edits. |
+| PR177 terminal | `/root/harw-wt/pr177-terminal`, `feature/pr177-terminal-completion` | T1/T2 real PTY backend, scoped grant/admission, bounded typed protocol/stream, revocation/recovery and service composition. Own terminal modules/crate, protocol terminal module, focused job-exec extensions and terminal listener adapters. Preserve existing file/chat APIs. |
+| PR177 commands/tools/clients | scheduled as a slot frees | C1/R1/R2, then T3/U1 via separate tasks with clear frontend/backend ownership. Consume terminal/source contracts and existing R18 owners. Include CLI/TUI/SDK/UniFFI/Android, explicit local/remote selection and read-only Security Center. |
+
+Shared manifest/lock edits occur only in each lane's isolated checkout; parent resolves them during integration. New public interfaces and wire fields must be written to the shared reports directory before dependent work begins. No competing implementation of the common Onion connector.
+
+## Work queue and completion evidence
+
+- [ ] A0. Review and integrate all four PR177 commits against the existing branch, preserving prior448-commit audit and adding the four-commit/source addendum.
+- [ ] D1. Correct rejected-history/deletion witness, runtime container transitions, target-aware TCB checks, safe fanotify boundary, genuine metrics/verdict/Warden evidence and advisory freshness. Verify each named negative case; privileged foundation stays disabled until real kernel proof.
+- [ ] D2. Existing real sensor and application metadata events reach rules/export with attribution and overflow accounting. No terminal keystrokes or credential capture.
+- [ ] D3. One durable bounded DodWatch/triage owner, exact digest-bound verdicts, cursor/retry/restart and notify behavior without an explicit model. No model-issued defense authority.
+- [ ] D4. Independent Escalator UID/service, root-owned policy and independent presentation/approval; replay/expiry/target checks; approved nft backend with atomic readback/reconciliation and VM/syscall evidence. Protected cgroups never targeted.
+- [ ] T1. Safe real PTY, controlling terminal/process group, resize/signals/EOF, cgroup-before-exec, quotas/backpressure, one writer, output gap and restart-lost semantics.
+- [ ] T2. Negotiated Onion-only terminal routes, explicit current grants, identity/revocation, source selection, detached lifetime and verified cleanup. Existing clients work with feature absent.
+- [ ] T3. CLI raw-mode RAII, real rich TUI terminal ownership and Android VT/ANSI emulator/lifecycle, safe escape handling, multiple source-bound windows, exact resize/reconnect without input replay.
+- [ ] C1. Separate human operator-command port with exact target/argv/cwd admission, bounded streamed results, durable request digest/outcome, cancellation and explicit result-to-chat action.
+- [ ] R1. Trusted issuance/revocation of genuine agent principals, read-only scoped ToolHost/R18 first; no device-as-agent bypass or privileged endpoints. Shell lane only after actual sandbox/approval/cancellation proof.
+- [ ] R2. Mixed local/remote registry composition with scoped deterministic descriptors and schema projection, no fallback, model capability/budget checks and unchanged private-room boundaries.
+- [ ] U1. Common source/security/client views and trustworthy job/process correlation; unknown association stays unknown. Independent defense presentation remains distinct.
+- [ ] V1. Exact-head tests/gates, independent code/security review, Linux VM kernel/process/PTY/defense acceptance and physical Android concurrency/lifecycle matrix. Reconcile all branches and artifact provenance before any authorized release.
+
+The goal remains incomplete until all queue items and their evidence are satisfied. Partial patches, disabled features or compile-only fixtures do not establish finished terminal/defense behavior. Agent reports must identify actual implemented behavior, test results, open dependencies and exact public interfaces.

@@ -1,0 +1,623 @@
+[
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybWuz",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "line": null,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybWu3",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/design/channel-ingress-comnet.md",
+    "line": null,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybWu6",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/design/channel-ingress-comnet.md",
+    "line": null,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybWu7",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "line": null,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybYx3",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/design/channel-ingress-comnet.md",
+    "line": null,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybYx7",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "line": 237,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybYx-",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "line": null,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybbHG",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "line": null,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybbHI",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "line": null,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 166,
+    "id": "PRRT_kwDOUZPFT86ybdTV",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/30-crypto-infrastructure/kms-user-crypto-contract.md",
+    "line": null,
+    "head_sha": "c125c3dce452a83f1660aac8111969dd1c19b70d"
+  },
+  {
+    "pr": 167,
+    "id": "PRRT_kwDOUZPFT86ybmmw",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "line": null,
+    "head_sha": "de271f31eda65ce2ca1a513f22d5400433638bfa"
+  },
+  {
+    "pr": 167,
+    "id": "PRRT_kwDOUZPFT86ybmm3",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "line": null,
+    "head_sha": "de271f31eda65ce2ca1a513f22d5400433638bfa"
+  },
+  {
+    "pr": 167,
+    "id": "PRRT_kwDOUZPFT86yboPA",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "line": 830,
+    "head_sha": "de271f31eda65ce2ca1a513f22d5400433638bfa"
+  },
+  {
+    "pr": 167,
+    "id": "PRRT_kwDOUZPFT86ybpd1",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "docs/planning/98-onion-edge-adapter/README.md",
+    "line": 840,
+    "head_sha": "de271f31eda65ce2ca1a513f22d5400433638bfa"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8607yOF",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-core/src/turn_loop.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8607yOI",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-core/src/turn_loop.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86073m_",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-core/src/turn_loop.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860756f",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-core/src/turn_loop.rs",
+    "line": 1602,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8608PhF",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/99-cloud-hub-mtls-tor/THREAT-MODEL.md",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8609Dfp",
+    "is_resolved": false,
+    "is_outdated": true,
+    "path": "docs/planning/100-dod-ai-integration/README.md",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8609NjH",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-dod-rules/Cargo.toml",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8609VLo",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-dod-client/src/findings.rs",
+    "line": 94,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8609dwF",
+    "is_resolved": false,
+    "is_outdated": false,
+    "path": "harw-observe/src/zero_registry.rs",
+    "line": 466,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8609dwH",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-security-hub/src/findings.rs",
+    "line": 375,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8609h_C",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8609h_D",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "line": 718,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8609h_E",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT8609kBZ",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-sentinel/src/main.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090eo",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-sentinel/src/main.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090er",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-sandbox/src/host_permit_session.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090et",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-probe-bpf/src/main.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090eu",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-tool-job/src/tools.rs",
+    "line": 1415,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090ev",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2279,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090ew",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-tool-job/src/manager.rs",
+    "line": 2498,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090ey",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-infra-client/src/posture.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090e0",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-config/src/discovery.rs",
+    "line": 1143,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090e1",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-tool-sys/src/provider.rs",
+    "line": 68,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090e3",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-killer/src/process.rs",
+    "line": 452,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090e5",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-cli/src/agent_cmd.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090e6",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-dod/bpf/Makefile",
+    "line": 81,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86090e7",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "xtask/src/gate_operator_decision.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86098i4",
+    "is_resolved": false,
+    "is_outdated": true,
+    "path": "harw-core-bridge/src/agent_tool.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86098i5",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-runtime/src/permission_rules.rs",
+    "line": 916,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86098i6",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-core-bridge/Cargo.toml",
+    "line": 34,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86098i7",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-session-store/src/dod_verdict.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86098i9",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-session-store/src/dod_verdict.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT86098i-",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-sentinel/src/spool_writer.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860-Er1",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-dod-rules/src/rules/structure_drift.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860-JkZ",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-sentinel/src/findings.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860-QMr",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod-dispatch/src/dispatcher.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860-UWa",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "deploy/systemd/harw-probe-netlink.service",
+    "line": 43,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860-UWd",
+    "is_resolved": false,
+    "is_outdated": false,
+    "path": "harw-dod/crates/harw-dod-advisory/src/lib.rs",
+    "line": 5,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860-ZWF",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-retention/src/classes.rs",
+    "line": 88,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860-cZ5",
+    "is_resolved": false,
+    "is_outdated": false,
+    "path": "harw-dod/crates/harw-warden/src/warden_factory.rs",
+    "line": 112,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860-mEH",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-ops/src/retention_job.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860-8Cz",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-tui/src/jobs_panel.rs",
+    "line": 152,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860_IsR",
+    "is_resolved": false,
+    "is_outdated": true,
+    "path": "xtask/src/gate_arch.rs",
+    "line": 1077,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860_N8n",
+    "is_resolved": false,
+    "is_outdated": false,
+    "path": "harw-dod/crates/harw-probe-fs/src/source.rs",
+    "line": 326,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860_N8p",
+    "is_resolved": false,
+    "is_outdated": false,
+    "path": "harw-dod/crates/harw-sentinel/src/listener_state.rs",
+    "line": 216,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860_N8r",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-dod-client/src/health.rs",
+    "line": 196,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860_N8t",
+    "is_resolved": false,
+    "is_outdated": false,
+    "path": "harw-dod/crates/harw-sentinel/src/container_plan.rs",
+    "line": 321,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860_SYF",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/scripts/install.sh",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860_SYI",
+    "is_resolved": true,
+    "is_outdated": false,
+    "path": "harw-dod-client/src/status.rs",
+    "line": 40,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860_Y68",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "harw-dod/crates/harw-dod-warden/src/warden.rs",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT860_Y69",
+    "is_resolved": true,
+    "is_outdated": true,
+    "path": "docs/planning/100-dod-ai-integration/README.md",
+    "line": null,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 168,
+    "id": "PRRT_kwDOUZPFT866GbsI",
+    "is_resolved": false,
+    "is_outdated": false,
+    "path": "harw-tui/src/dod_view.rs",
+    "line": 470,
+    "head_sha": "86ff17c5fcd1d8b01d686d929d3bef6cebff9a21"
+  },
+  {
+    "pr": 170,
+    "id": "PRRT_kwDOUZPFT866SI9B",
+    "is_resolved": false,
+    "is_outdated": true,
+    "path": "mobile/android/app/src/main/kotlin/dev/harw/mobile/DeviceStore.kt",
+    "line": null,
+    "head_sha": "27278bcb7699d2b10626ec7d0f12c15b0b552c47"
+  },
+  {
+    "pr": 170,
+    "id": "PRRT_kwDOUZPFT866SI9I",
+    "is_resolved": false,
+    "is_outdated": true,
+    "path": "mobile/android/app/src/main/kotlin/dev/harw/mobile/HarwConnection.kt",
+    "line": null,
+    "head_sha": "27278bcb7699d2b10626ec7d0f12c15b0b552c47"
+  },
+  {
+    "pr": 170,
+    "id": "PRRT_kwDOUZPFT866Sc6P",
+    "is_resolved": false,
+    "is_outdated": true,
+    "path": "harw-node-listener/src/lib.rs",
+    "line": null,
+    "head_sha": "27278bcb7699d2b10626ec7d0f12c15b0b552c47"
+  }
+]

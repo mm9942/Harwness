@@ -1,0 +1,763 @@
+[
+  {
+    "sha": "6c88c1592166480656ef1834c799415dd52e721f",
+    "disposition": "partial",
+    "review": "Release separates preparation from explicitly requested publication. Exact tagged SHA, repository, successful full manual CI jobs/steps, stable tag/dated notes, native Linux and source bundles, installer/runner smoke and mirror byte readback are wired through the release workflow and scripts. Current CI names correspond to the required gate. test_release.py covers incomplete evidence, corrupt/missing archives and failed mirror promotion with fixtures.",
+    "source": [
+      ".github/workflows/release.yml",
+      ".github/workflows/ci.yml",
+      "Makefile",
+      "scripts/release_gate.py",
+      "scripts/release_bundle.py",
+      "scripts/package-release.sh",
+      "scripts/install.sh",
+      "scripts/smoke-release.sh",
+      "scripts/smoke-source-release.sh",
+      "scripts/mirror-release.sh",
+      "scripts/tests/test_release.py",
+      "CHANGELOG.md"
+    ],
+    "remaining": [
+      "0.10.0 still has an Upcoming header at the pin. Makefile release and native workflow use feature-empty harw-cli. The documented admin binary is absent from both installation paths and bundle validation. Build and independently execute exact fleet candidates before any publication decision."
+    ]
+  },
+  {
+    "sha": "a7a09628308c8c3352a79ecedac36624e4bad6f8",
+    "disposition": "present_with_superseded_intermediate_steps",
+    "review": "Read complete follow-up patch and current release_gate.py/release_bundle.py. Canonical decimal prefix, tree archive validation and final checks remain; intermediate fresh-header implementation replaced by final validated git tree archive.",
+    "source": [
+      "scripts/release_bundle.py",
+      "scripts/release_gate.py",
+      ".github/workflows/release.yml"
+    ],
+    "remaining": [
+      "Exact-candidate packaged execution and remote publication evidence remain separate gates.",
+      "Release CLI must select promised Onion/fleet features."
+    ]
+  },
+  {
+    "sha": "d9a4f1f2d7af5ae84ff3026ae840c23c68b58a5a",
+    "disposition": "present_with_superseded_intermediate_steps",
+    "review": "Read complete follow-up patch and current release_gate.py/release_bundle.py. Canonical decimal prefix, tree archive validation and final checks remain; intermediate fresh-header implementation replaced by final validated git tree archive.",
+    "source": [
+      "scripts/release_bundle.py",
+      "scripts/release_gate.py",
+      ".github/workflows/release.yml"
+    ],
+    "remaining": [
+      "Exact-candidate packaged execution and remote publication evidence remain separate gates.",
+      "Release CLI must select promised Onion/fleet features."
+    ]
+  },
+  {
+    "sha": "af0b63fb1d0591c148cc77495d32ba9de61c9952",
+    "disposition": "present_with_superseded_intermediate_steps",
+    "review": "Read complete follow-up patch and current release_gate.py/release_bundle.py. Canonical decimal prefix, tree archive validation and final checks remain; intermediate fresh-header implementation replaced by final validated git tree archive.",
+    "source": [
+      "scripts/release_bundle.py",
+      "scripts/release_gate.py",
+      ".github/workflows/release.yml"
+    ],
+    "remaining": [
+      "Exact-candidate packaged execution and remote publication evidence remain separate gates.",
+      "Release CLI must select promised Onion/fleet features."
+    ]
+  },
+  {
+    "sha": "a2e5666ed42952317c831a74a4d3844b6c0ec07e",
+    "disposition": "present_with_superseded_intermediate_steps",
+    "review": "Read complete follow-up patch and current release_gate.py/release_bundle.py. Canonical decimal prefix, tree archive validation and final checks remain; intermediate fresh-header implementation replaced by final validated git tree archive.",
+    "source": [
+      "scripts/release_bundle.py",
+      "scripts/release_gate.py",
+      ".github/workflows/release.yml"
+    ],
+    "remaining": [
+      "Exact-candidate packaged execution and remote publication evidence remain separate gates.",
+      "Release CLI must select promised Onion/fleet features."
+    ]
+  },
+  {
+    "sha": "ac5c68126bfc5922a36a4dfe74507036998ee47e",
+    "disposition": "structural_merge_no_additional_resolution",
+    "review": "Inspected remerge-diff: metadata only, no resolution patch. Both parents are included in complete448-commit inventory. Parent feature verification is assigned to relevant audit owner; this row verifies merge introduces no separate manual resolution.",
+    "parents": [
+      "78b224088bfbdb3ae0a0560c7f85a4fb0d055485",
+      "c125c3dce452a83f1660aac8111969dd1c19b70d"
+    ],
+    "remaining": [
+      "Parent source/acceptance obligations remain covered in their owning review."
+    ]
+  },
+  {
+    "sha": "8a3a125ca473b24bbd4bc368512523cd5e9e3208",
+    "disposition": "structural_merge_no_additional_resolution",
+    "review": "Inspected remerge-diff: metadata only, no resolution patch. Both parents are included in complete448-commit inventory. Parent feature verification is assigned to relevant audit owner; this row verifies merge introduces no separate manual resolution.",
+    "parents": [
+      "ac5c68126bfc5922a36a4dfe74507036998ee47e",
+      "de271f31eda65ce2ca1a513f22d5400433638bfa"
+    ],
+    "remaining": [
+      "Parent source/acceptance obligations remain covered in their owning review."
+    ]
+  },
+  {
+    "sha": "d89485ab2e8dda6d146d9218db59c0e6d3b92d05",
+    "disposition": "structural_merge_no_additional_resolution",
+    "review": "Inspected remerge-diff: metadata only, no resolution patch. Both parents are included in complete448-commit inventory. Parent feature verification is assigned to relevant audit owner; this row verifies merge introduces no separate manual resolution.",
+    "parents": [
+      "8a3a125ca473b24bbd4bc368512523cd5e9e3208",
+      "a2e5666ed42952317c831a74a4d3844b6c0ec07e"
+    ],
+    "remaining": [
+      "Parent source/acceptance obligations remain covered in their owning review."
+    ]
+  },
+  {
+    "sha": "42b85317b15bc2baef362ebd00b51239d7c89324",
+    "disposition": "structural_merge_no_additional_resolution",
+    "review": "Inspected remerge-diff: metadata only, no resolution patch. Both parents are included in complete448-commit inventory. Parent feature verification is assigned to relevant audit owner; this row verifies merge introduces no separate manual resolution.",
+    "parents": [
+      "d89485ab2e8dda6d146d9218db59c0e6d3b92d05",
+      "27278bcb7699d2b10626ec7d0f12c15b0b552c47"
+    ],
+    "remaining": [
+      "Parent source/acceptance obligations remain covered in their owning review."
+    ]
+  },
+  {
+    "sha": "44cef14e87f6901d8cc6b4413b759ca5df9d87e6",
+    "disposition": "present",
+    "review": "Read complete projector-map patch. Read errors propagate before map mutation, imported projector file is retained on failed mapping and deleting a model preserves another model sharing its projector. Tests assert catalog deletion clears only its mapping.",
+    "source": [
+      "mobile/rust/src/models/projector.rs",
+      "mobile/rust/src/models.rs"
+    ],
+    "remaining": [
+      "Physical projector import/model deletion compatibility remains platform acceptance."
+    ]
+  },
+  {
+    "sha": "917ff66e15b550bd351222f7042540d472a1ea2d",
+    "disposition": "superseded_by_integrated_per_chat_path",
+    "review": "Read full historical patch in chunks and remerge resolution9c61d843. Current provider uses apply_lean_chat_persona plus SwitchingModel effective_session_persona and per-session selected settings; historical signature intentionally replaced.",
+    "source": [
+      "harw-llama/src/provider.rs:524",
+      "mobile/rust/src/local.rs:812"
+    ],
+    "remaining": [
+      "Physical on-device model/persona/vision switching acceptance remains distinct."
+    ]
+  },
+  {
+    "sha": "d2b7ad742b7290cdb5d36194806ca33ef810f6f6",
+    "disposition": "present",
+    "review": "Read complete64-line patch. Current HarwConnection.exactRewindAvailable retains requireReceipt defaulttrue, separates known exact rewind from uncertain receipt resolution and SessionConversation/MainActivity gate original window/generation.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/HarwConnection.kt:2398",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/SessionConversation.kt"
+    ],
+    "remaining": [
+      "Physical edit/resend recovery under interrupted acknowledgments remains an acceptance case."
+    ]
+  },
+  {
+    "sha": "9c61d843ae7a88cf48458a787657fde957ea3c34",
+    "disposition": "present_source_traced",
+    "review": "Remerge resolution of d2b7ad74 + 6bd6b984 reconciles the overlapping prepare/provider signatures. SwitchingModel resolves current-session provider, UIA and direct-vision choices. respond_with_chat_options supplies bounded lean persona per ordinary request, while the private image path supplies explicit bytes and no persona. lean_chat_persona_is_per_request_for_text_and_vision and direct image-slot tests remain.",
+    "source": [
+      "harw-llama/src/provider.rs",
+      "mobile/rust/src/local.rs"
+    ],
+    "remaining": [
+      "Device/model-specific private vision and session-switch behavior require runtime evidence."
+    ]
+  },
+  {
+    "sha": "cdaf0742fde9fcd827934a7ed55f52fc924b2c62",
+    "disposition": "structural_merge_no_additional_resolution",
+    "review": "Inspected remerge-diff: metadata only, no resolution patch. Both parents are included in complete448-commit inventory. Parent feature verification is assigned to relevant audit owner; this row verifies merge introduces no separate manual resolution.",
+    "parents": [
+      "9c61d843ae7a88cf48458a787657fde957ea3c34",
+      "55b53b5079ff65cfbd4f570380fd31ab072f8273"
+    ],
+    "remaining": [
+      "Parent source/acceptance obligations remain covered in their owning review."
+    ]
+  },
+  {
+    "sha": "680109852f25bd65f4f2281c21b9420864cd32db",
+    "disposition": "present_source_traced",
+    "review": "Remerge of cdaf0742 + c0f3b8cb retains watch-based health::observe and accept-loop events. Supervisor pins expected_locator, stops/joins failing publisher and retries bounded backoff except identity/configuration/compatibility. Active streams receive grace. The discarded alternative logged changes without feeding supervisor state.",
+    "source": [
+      "harw-onion/src/server/mod.rs",
+      "harw-onion/src/server/health.rs",
+      "harw-onion/src/server/supervisor.rs",
+      "harw-cli/src/session_listener.rs"
+    ],
+    "remaining": [
+      "Verify same-identity recovery via independent remote rendezvous while a chat connection is active."
+    ]
+  },
+  {
+    "sha": "26e6f8667212eceb69a0a8b3a3c8bca8664acfd6",
+    "disposition": "formatting_only",
+    "review": "Only terminal blank lines in crate inventory and turn driver were removed. The patch changes no driver, test, or public interface.",
+    "source": [
+      "docs/planning/modular-architecture/crate-inventory.md",
+      "harw-core/src/turn_loop/mod.rs"
+    ],
+    "remaining": []
+  },
+  {
+    "sha": "3c16090d85377cfd792b9ebc7376ff5b3e1c2bf6",
+    "disposition": "planned_missing_consumer",
+    "review": "Read complete documentation patch and searched current harw-mcp-client/mobile for skills/list and server/discover. No implemented client discovery/import path found. This is separate extension-management roadmap and must preserve proposal review/connector scope.",
+    "source": [
+      "docs/planning/mobile-attachments-extensions/README.md",
+      "harw-mcp-client"
+    ],
+    "remaining": [
+      "MCP Skills beta negotiation, bounded discovery/get/resource resolution, proposal review/import, connector-scoped catalogs/digests and Android management UI."
+    ]
+  },
+  {
+    "sha": "67da4a6705bec70a7d3cc74a943ca586548df22f",
+    "disposition": "present_test_source",
+    "review": "Read full backup fixture patch. It checks per-session UIA/model/caption_chats survive backup; model metadata and restore conflicts receive later follow-ups. No test rerun in audit.",
+    "source": [
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/LocalBackupTest.kt"
+    ],
+    "remaining": [
+      "Physical backup layout/restore acceptance remains distinct."
+    ]
+  },
+  {
+    "sha": "7e1d5d8992b21372d86f44a8b1733891a145953c",
+    "disposition": "present_with_followup",
+    "review": "Read full TUN recovery patch. Adds bounded retries, selection/network reset, ready-time reset and descriptor replacement request. Later3662cba6 moves retry accounting into a tested policy and77a94342 clears failed Hub state.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/HarwVpnService.kt"
+    ],
+    "remaining": [
+      "Physical TUN failure/recovery, network handover, lockdown and memory acceptance."
+    ]
+  },
+  {
+    "sha": "3662cba6bd3a34b1191898e4bbe67587d7145bbc",
+    "disposition": "present_source_traced",
+    "review": "Service calls TunRetryBudget from TUN recovery, resets on selection/network transitions, schedules 1, 2 and 4 second delays, and resets after a minute of ready time. The JVM test covers exhaustion and the 59,999/60,000 ms boundary.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/HarwVpnService.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/VpnProfileSettingsTest.kt"
+    ],
+    "remaining": [
+      "Verify real worker exits, retry exhaustion and recovery on Android."
+    ]
+  },
+  {
+    "sha": "6375ecc6fa840195140c09abc6a8db05d5ecce9a",
+    "disposition": "superseded_metadata",
+    "review": "Only Gradle metadata was changed to 0.4.4-beta.2 (42). The pinned file declares 0.4.8 (50) after subsequent changes.",
+    "source": [
+      "mobile/android/app/build.gradle.kts"
+    ],
+    "remaining": [
+      "No artifact, signature, device or rollout evidence follows from this increment."
+    ]
+  },
+  {
+    "sha": "db0eb7b88c0a66f090064d94abaebd1d23254921",
+    "disposition": "present_source_traced",
+    "review": "Whole-file comparison shows approval-arming and child-info tests moved from the nested test module into sibling #[cfg(test)] modules, retaining use super::* against the original app scope. Terminal imports move to their actual owner. Assertions cover early key handling, host permit prompts and expiry rendering.",
+    "source": [
+      "harw-tui/src/app/approval_arming_tests/mod.rs",
+      "harw-tui/src/app/child_info_render_tests/mod.rs",
+      "harw-tui/src/app/mod.rs",
+      "harw-tui/src/app/terminal/mod.rs",
+      "harw-tui/src/app/tests/mod.rs"
+    ],
+    "remaining": [
+      "Historical cargo check --tests only compiles these modules. Obtain exact-candidate TUI execution when this code is changed."
+    ]
+  },
+  {
+    "sha": "a0c9694fe18bae531a17ad196e88b9ce87344936",
+    "disposition": "historical_evidence_only",
+    "review": "Architecture note records the then-branch locked harw-core/harw-tui check with --tests and names gaps. Later note separately reports 854 Core unit tests after wave 2. Neither report supplies an exact-pin TUI/workspace test run.",
+    "source": [
+      "docs/planning/modular-architecture/README.md"
+    ],
+    "remaining": [
+      "Modularization verification and subsequent waves stay on the separate architecture roadmap."
+    ]
+  },
+  {
+    "sha": "5408cbb16042baab15bcb199e36ad193a57352bc",
+    "disposition": "present_source_traced",
+    "review": "The extracted completion module owns cancellation, unfinished tool-call/result pairing, refusal/truncation and exhausted-tool-budget termination. Diff retains bodies and ordering of persistence/observer events. drive_turn and resume invoke the extracted functions at their existing decision sites.",
+    "source": [
+      "docs/planning/modular-architecture/README.md",
+      "harw-core/src/turn_loop/completion/mod.rs",
+      "harw-core/src/turn_loop/mod.rs"
+    ],
+    "remaining": [
+      "Preserve behavior when the fleet adds remote turn routing. General module decomposition is separate."
+    ]
+  },
+  {
+    "sha": "962d75452e61b717c7296a97fe6760312ed88176",
+    "disposition": "present_source_traced",
+    "review": "The extracted dispatch module retains admission permits, ordered approval preflight, parallel worker execution and ordered result delivery. Parent calls it for parallel turns and shares admit_tool_call with sequential/resumed paths. Existing tracing target is explicit after the move.",
+    "source": [
+      "docs/planning/modular-architecture/README.md",
+      "harw-core/src/turn_loop/dispatch/mod.rs",
+      "harw-core/src/turn_loop/mod.rs"
+    ],
+    "remaining": [
+      "Existing parallel/cancel/approval fixtures are source evidence only in this audit."
+    ]
+  },
+  {
+    "sha": "371f25a7bd196c5ab2f874930addf9852aeb2528",
+    "disposition": "present_source_traced",
+    "review": "Backup allowlist includes provider--model TOML under models/. restoresProviderModelCapabilitiesAndContextWindows checks context window and modality data, excludes unqualified TOML and GGUF weights. Current LocalBackup.encode and restoreInto share the allowlist.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/LocalBackup.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/LocalBackupTest.kt"
+    ],
+    "remaining": [
+      "This scope covers metadata. Keep artifact and backup claims scoped to the files actually copied."
+    ]
+  },
+  {
+    "sha": "786fc2956a7ff21f0e5a035a5d8207e20759480b",
+    "disposition": "partial",
+    "review": "restoreInto detects conflicting transcript/host records, then mergeChatSelections preserves local UIA/model/caption entries and imports unaffected entries. Its fixture creates a local chat-uias.json. In the actual restore path filtering is conditional on that file already existing.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/LocalBackup.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/LocalBackupTest.kt"
+    ],
+    "remaining": [
+      "Filter incoming assignments and enforce the size limit also when no assignment file exists. Add a conflicting-history fixture with implicit local defaults."
+    ]
+  },
+  {
+    "sha": "21520e239e60b60e3d898e58f6df0f742ddaaef7",
+    "disposition": "present_source_traced",
+    "review": "Replaces assertions that non-retryable refusal/quota terminalize the session. Tests now check Idle, a non-retryable error record and successful different subsequent request after refusal, including resumed approval refusal. No production behavior was changed by this patch.",
+    "source": [
+      "docs/planning/modular-architecture/README.md",
+      "harw-core/src/turn_loop/tests/mod.rs"
+    ],
+    "remaining": [
+      "Reported 854 Core tests are historical evidence. Exercise error/receipt replay in reconnect acceptance."
+    ]
+  },
+  {
+    "sha": "7bbc4938c9baef1bb10577937b6c790b7829e948",
+    "disposition": "partial",
+    "review": "Recovery doc accurately names model TOML and UIA/model/vision data, but its conflict guarantee exceeds the no-local-selection-file case in restoreInto.",
+    "source": [
+      "mobile/FEATURE-RECOVERY.md",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/LocalBackup.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/LocalBackupTest.kt"
+    ],
+    "remaining": [
+      "Correct the no-file conflict case and add a pinpoint restore fixture. Clarify separately what happens to original-file attachments in restored chats."
+    ]
+  },
+  {
+    "sha": "5b6efc5f266d6da59aa30050cc4cb610433d48d9",
+    "disposition": "partial",
+    "review": "build-native records explicit features, lockfile, generated library and bindings. release-apk runs verify-apk and writes SHA, signer, variant, channel and optional native provenance. Reused native record is compared with staged library and bindings. The APK member hash is separately recorded, with no check relating it to nativeBuild, and the script labels tests as not run.",
+    "source": [
+      "mobile/scripts/apk-provenance.py",
+      "mobile/scripts/build-native",
+      "mobile/scripts/release-apk",
+      "mobile/scripts/verify-apk",
+      "mobile/RELEASE-APK.md"
+    ],
+    "remaining": [
+      "Require a trace from packaged ELF to expected native build (account for legitimate strip transforms), compare exact source/features/bindings and verify actual installed APK for release acceptance."
+    ]
+  },
+  {
+    "sha": "319d8f878cb15f8dfe375c321f7f4e597888fba8",
+    "disposition": "present_source_traced",
+    "review": "Changed expected portrait pane rectangles/cursor position and restored the English command popup snapshot read by command_catalog.rs. Compared fixture-only hunks including panes.rs tests with the render path. No new layout or fleet action implemented.",
+    "source": [
+      "harw-tui/src/app/mission_landscape_tests.rs",
+      "harw-tui/src/app/tests/mod.rs",
+      "harw-tui/src/panes.rs",
+      "harw-tui/tests/data/command_popup_en.snap",
+      "harw-tui/src/command_catalog.rs"
+    ],
+    "remaining": [
+      "Run snapshot/TUI regressions when adding fleet commands."
+    ]
+  },
+  {
+    "sha": "2cbb9b1bf5607bed0b0b4dd4f2b7ecb89eeac32e",
+    "disposition": "superseded_metadata",
+    "review": "Only Gradle metadata was changed to 0.4.4-beta.3 (43). The pinned file declares 0.4.8 (50) after subsequent changes.",
+    "source": [
+      "mobile/android/app/build.gradle.kts"
+    ],
+    "remaining": [
+      "No artifact, signature, device or rollout evidence follows from this increment."
+    ]
+  },
+  {
+    "sha": "1eb8090dc6136e41f8f73f68869ad100dadc92bc",
+    "disposition": "present_source_traced",
+    "review": "FakeTun signals when a bounded output queue is full. stop_cancels_a_blocked_tun_write starts a tunnel, waits for a write, cancels and joins under a deadline. Test-only change covers shutdown while an output write is blocked.",
+    "source": [
+      "harw-vpn/src/vpn/runner.rs"
+    ],
+    "remaining": [
+      "Verify TUN/foreground shutdown with Android OS descriptors on device."
+    ]
+  },
+  {
+    "sha": "ed9cb57216b8d1ab86c54d4d976caf22c7d9aae4",
+    "disposition": "present_source_traced",
+    "review": "JNI worker selects between tunnel termination and bootstrap/Hub registration. Successful bootstrap with rejected attach_hub returns TOR_FAILED; successful registration stays pending while tunnel runs. This prevents a live TUN worker that failed Hub registration.",
+    "source": [
+      "mobile/rust/src/android_vpn_jni.rs"
+    ],
+    "remaining": [
+      "Exercise replaced/revoked hub token, protected socket and recovery over Android network changes."
+    ]
+  },
+  {
+    "sha": "77a94342240a751c4a243a62ebf4cd7ed47ea4cf",
+    "disposition": "present_source_traced",
+    "review": "HarwVpnService handles NATIVE_STOPPED, TUN_FAILED and TOR_FAILED, releases Hub registration on these exits, clears stale connection state for blocked outcomes and permits retry when worker is absent. Shared clearHubConnection is also called by recovery.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/HarwVpnService.kt"
+    ],
+    "remaining": [
+      "Device acceptance should cover reconnect with selection change and failed bootstrap; this service implements VPN/client lifecycle."
+    ]
+  },
+  {
+    "sha": "5f030dcdbf4cd03367fc805a124ca114c5c41e92",
+    "disposition": "superseded_metadata",
+    "review": "Only Gradle metadata was changed to 0.4.4-beta.4 (44). The pinned file declares 0.4.8 (50) after subsequent changes.",
+    "source": [
+      "mobile/android/app/build.gradle.kts"
+    ],
+    "remaining": [
+      "No artifact, signature, device or rollout evidence follows from this increment."
+    ]
+  },
+  {
+    "sha": "55e5c7dfd85e0e8efd7beab73f6005a1a8cfc798",
+    "disposition": "present_source_traced",
+    "review": "Moves /export request parsing, Markdown/JSON construction and file/dialog delivery into app/session_export. Existing command/event and overlay entry points call these functions; test-only imports retain access to builders. No new transfer or archival format added.",
+    "source": [
+      "harw-tui/src/app/mod.rs",
+      "harw-tui/src/app/session_export/mod.rs"
+    ],
+    "remaining": [
+      "Keep existing export and terminal regressions in the TUI suite as remote backend changes."
+    ]
+  },
+  {
+    "sha": "382e0db5af977be1e21165112445b00531e4ec0b",
+    "disposition": "present_source_traced",
+    "review": "ChatAgents serializes assignment writes, closes UiaStore and reports save failures while propagating cancellation. LocalUiaDevRoute distinguishes loading, failure and empty results for local models, selecting a currently installed ID.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/ChatAgents.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/LocalUiaDevRoute.kt"
+    ],
+    "remaining": [
+      "UI behavior and localized user-visible strings need target-device coverage if this picker is changed."
+    ]
+  },
+  {
+    "sha": "98028e2bae6cf25dd266d4a673413a9795d04829",
+    "disposition": "present_source_traced",
+    "review": "SessionConversation closes ProviderStore handles with use for selection reads, catalog listing, activation, and clearing overrides. Route-model lookup errors now propagate to the outer picker failure path instead of yielding an empty model list.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/SessionConversation.kt"
+    ],
+    "remaining": [
+      "Exercise picker changes and failures on device during Android regressions."
+    ]
+  },
+  {
+    "sha": "9b7e45bed785c763881b6375de19047f8144bf4c",
+    "disposition": "superseded_metadata",
+    "review": "Only Gradle metadata was changed to 0.4.4-beta.5 (45). The pinned file declares 0.4.8 (50) after subsequent changes.",
+    "source": [
+      "mobile/android/app/build.gradle.kts"
+    ],
+    "remaining": [
+      "No artifact, signature, device or rollout evidence follows from this increment."
+    ]
+  },
+  {
+    "sha": "d372e8fa8b7ee7d99c7d5c7c784e714d25a42e4b",
+    "disposition": "present_patch_equivalent",
+    "review": "Reviewed publisher runtime ownership and failed-bootstrap fixture. This commit and 7eb04cf8 share stable patch ID 2f37aa890a1eb3b0821895e3a774b70f440a92c8 on separate histories. Dedicated two-worker Tokio runtime owns Arti background activity and shuts down on drop. Test repeatedly checks dir.lock release after timeouts. One logical change is present at the pin.",
+    "source": [
+      "harw-onion/Cargo.toml",
+      "harw-onion/src/server/mod.rs"
+    ],
+    "remaining": [
+      "Measure actual independent descriptor reachability and lock reacquisition on service rotation."
+    ]
+  },
+  {
+    "sha": "7eb04cf8e4a3422be104a1c38c583b693574ec4d",
+    "disposition": "present_patch_equivalent",
+    "review": "Reviewed publisher runtime ownership and failed-bootstrap fixture. This commit and d372e8fa share stable patch ID 2f37aa890a1eb3b0821895e3a774b70f440a92c8 on separate histories. Dedicated two-worker Tokio runtime owns Arti background activity and shuts down on drop. Test repeatedly checks dir.lock release after timeouts. One logical change is present at the pin.",
+    "source": [
+      "harw-onion/Cargo.toml",
+      "harw-onion/src/server/mod.rs"
+    ],
+    "remaining": [
+      "Measure actual independent descriptor reachability and lock reacquisition on service rotation."
+    ]
+  },
+  {
+    "sha": "f8289838cf042f417f0fa7270fb637b362a9f1f2",
+    "disposition": "structural_merge_no_additional_resolution",
+    "review": "Inspected remerge-diff: metadata only, no resolution patch. Both parents are included in complete448-commit inventory. Parent feature verification is assigned to relevant audit owner; this row verifies merge introduces no separate manual resolution.",
+    "parents": [
+      "9b7e45bed785c763881b6375de19047f8144bf4c",
+      "7eb04cf8e4a3422be104a1c38c583b693574ec4d"
+    ],
+    "remaining": [
+      "Parent source/acceptance obligations remain covered in their owning review."
+    ]
+  },
+  {
+    "sha": "ea97216e1033fc87381d1914988fe269aecd3f37",
+    "disposition": "partial",
+    "review": "Reconstructed resolution of f8289838 + f48d1918 keeps models TOML allowlist, Gson assignment merging/fixtures and existing EN/DE VPN resources alongside backup settings resources. The conflict was manually resolved, and the inherited no-local-assignment defect remains.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/LocalBackup.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/LocalBackupTest.kt",
+      "mobile/android/app/src/main/res/values/strings.xml",
+      "mobile/android/app/src/main/res/values-de/strings.xml"
+    ],
+    "remaining": [
+      "Fix the 786fc295 restore edge case. The merge itself provides no new signed build or device evidence."
+    ]
+  },
+  {
+    "sha": "2003924b1d43fb523877475d49248e811b2af543",
+    "disposition": "structural_merge_no_additional_resolution",
+    "review": "Inspected remerge-diff: metadata only, no resolution patch. Both parents are included in complete448-commit inventory. Parent feature verification is assigned to relevant audit owner; this row verifies merge introduces no separate manual resolution.",
+    "parents": [
+      "ea97216e1033fc87381d1914988fe269aecd3f37",
+      "bd3e41106fc9b1e9f2218fc5f4512f4f12127760"
+    ],
+    "remaining": [
+      "Parent source/acceptance obligations remain covered in their owning review."
+    ]
+  },
+  {
+    "sha": "3bbcb5d55017b8001a374f6ce52486784cf759a0",
+    "disposition": "structural_merge_no_additional_resolution",
+    "review": "Inspected remerge-diff: metadata only, no resolution patch. Both parents are included in complete448-commit inventory. Parent feature verification is assigned to relevant audit owner; this row verifies merge introduces no separate manual resolution.",
+    "parents": [
+      "d372e8fa8b7ee7d99c7d5c7c784e714d25a42e4b",
+      "2003924b1d43fb523877475d49248e811b2af543"
+    ],
+    "remaining": [
+      "Parent source/acceptance obligations remain covered in their owning review."
+    ]
+  },
+  {
+    "sha": "ba03cb3e4f8705b704d7769559600cae17dad365",
+    "disposition": "partial",
+    "review": "Traced picker/drafts, public UniFFI stage/submit/save, SessionPort/WS, steering admission, atomic manifests, tenant store, hashes, canonical row/offset reads, bounded UTF-8 prompt data and optional wire metadata. File-only and mixed rows survive reopen in fixtures. Host/driver/core/replay paths and the first-message owner/generation checks are wired. Companion c5644734 supplies referenced window request types. FCM publishing check is conditional on service key presence.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/ChatFileControls.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/ChatFiles.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/MainActivity.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/ChatFilesTest.kt",
+      "mobile/rust/src/core/chat_files.rs",
+      "mobile/rust/src/tests.rs",
+      "harw-session-host/src/host/session_files.rs",
+      "harw-session-host/src/host/tests.rs",
+      "harw-session-host/src/replay.rs",
+      "harw-local-host/src/lib.rs",
+      "harw-protocol/src/items.rs",
+      "harw-session-ws/src/dispatch.rs",
+      "harw-core/src/history.rs",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/LocalBackup.kt",
+      "mobile/scripts/publish-update"
+    ],
+    "remaining": [
+      "Verify actual SAF selection/save and mixed files against independent hosts under reconnect/hub change. Local backup stores transcripts, omits the original session-files-v1 manifests/bytes; define and test original-file restoration or document this boundary."
+    ]
+  },
+  {
+    "sha": "c5644734c8deff8240d2c2ea772e02b32bf8f0c8",
+    "disposition": "present_source_traced",
+    "review": "Completes missing Android window request implementation used by its parent. Picker UUID, owner/slot and generation must match. Save binds project, canonical user row/index and head generation, validates download before CreateDocument, consumes once, cancels jobs and removes temp files. Retained window model spans Activity recreation.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/ChatFileRequests.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/ChatFileControls.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/MainActivity.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/ChatFilesTest.kt"
+    ],
+    "remaining": [
+      "Run a real SAF rotation/profile-switch/cancel flow and compare saved bytes; process death drops in-memory requests by design."
+    ]
+  },
+  {
+    "sha": "262964af392be00aa23f72376a5488df6455f43d",
+    "disposition": "present_source_traced",
+    "review": "Enables std on the qrcode dev dependency for test fixtures using its standard error implementation. This affects test compilation only; it does not change profile verification or QR scanning in the Android app.",
+    "source": [
+      "mobile/rust/Cargo.toml"
+    ],
+    "remaining": []
+  },
+  {
+    "sha": "d44d33e7bb834de6f58198cf3627ef24905268d3",
+    "disposition": "present_source_traced",
+    "review": "Local test-host factory supplies the default ToolSurface. Public mobile round-trip fixture waits on projection readiness, includes stage in errors and uses a valid mixed image fixture. Shared check tests byte equality, file-only send, stale scope and wrong digest on both local and remote paths.",
+    "source": [
+      "mobile/rust/src/local.rs",
+      "mobile/rust/src/tests.rs",
+      "mobile/rust/src/core/chat_files.rs"
+    ],
+    "remaining": [
+      "Rust harness remote fixture and Android file-provider UX require distinct evidence."
+    ]
+  },
+  {
+    "sha": "f65970d8cacfc914a9e430c0e0a863ade7c7c187",
+    "disposition": "present_source_traced",
+    "review": "VpnAuthorization separates Setup consent from Start(profile,settings), consumes the callback once, ignores duplicate pending actions and downgrades a changed-profile callback to setup only. Settings registers Android prepare/activity-result, rechecks actual permission and observes profile changes. JVM fixtures cover setup, denial and stale profile.",
+    "source": [
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/VpnAuthorization.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/VpnProfileSettings.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/VpnSettingsScreen.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/MainActivity.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/VpnAuthorizationTest.kt"
+    ],
+    "remaining": [
+      "Real Android consent, existing/always-on VPN, process/activity recreation and network lifecycle need device acceptance. This starts no fleet publisher."
+    ]
+  },
+  {
+    "sha": "38ed4b92d68eb392c1b15a0655eef2647a31c166",
+    "disposition": "structural_merge_no_additional_resolution",
+    "review": "Inspected remerge-diff: metadata only, no resolution patch. Both parents are included in complete448-commit inventory. Parent feature verification is assigned to relevant audit owner; this row verifies merge introduces no separate manual resolution.",
+    "parents": [
+      "f65970d8cacfc914a9e430c0e0a863ade7c7c187",
+      "168e4703a5f21e6116115f729a3a362416fa892f"
+    ],
+    "remaining": [
+      "Parent source/acceptance obligations remain covered in their owning review."
+    ]
+  },
+  {
+    "sha": "f959e6d9dc8e551f017031e4e3f86c8ae6825396",
+    "disposition": "partial",
+    "review": "Read the Linux admin/policy/boundary/browse changes and followed authenticated accepted stream + channel witness through listener, enrolled identity/pin, host negotiation and per-operation checks into bounded binary replies. Android opens a pinned per-source Onion link, uses protected transport when held, checks current selection and verifies whole-transfer length/digest before temporary viewing or explicit save. Multiple sources are manually selected profiles.",
+    "source": [
+      "harw-cloud-files/src/admin.rs",
+      "harw-cloud-files/src/policy.rs",
+      "harw-cloud-files/src/boundary.rs",
+      "harw-cloud-files/src/browse.rs",
+      "harw-cloud-files/src/browse/tests.rs",
+      "harw-node-listener/src/lib.rs",
+      "harw-cli/src/session_serve_remote.rs",
+      "harw-session-host/src/host.rs",
+      "harw-session-remote/src/conn.rs",
+      "harw-session-ws/src/file_chunk.rs",
+      "harw-node-listener/tests/listener_identity/live_files.rs",
+      "mobile/rust/src/core/cloud_files.rs",
+      "mobile/rust/src/core/route.rs",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/AndroidCloudFilesSources.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/CloudFilesScreen.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/CloudFileHandoff.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/CloudFileTransferTest.kt",
+      "mobile/CLOUD-FILES.md"
+    ],
+    "remaining": [
+      "Ship documented admin path with product build, validate independent peers, device UI and protected-network behavior. Keep per-source grant and storage checks when adding fleet discovery and movable coordinator; prove read denial for forged/direct ingress and mid-stream revocation."
+    ]
+  },
+  {
+    "sha": "6e69efd60098fc99a0c6c8cbf1d76df30fda6fe7",
+    "disposition": "present_source_traced",
+    "review": "Explicit owner_root CLI mode requires actual UID 0 with /root account home. Gateway only selects owner-root publisher when store exists and opt-in equals 1. Host requires current Owner on bind, maps tenant/device/key through enrollment/policy and repeats checks around each request. Unit and ignored live tests cover demotion between chunks and new Operator connection.",
+    "source": [
+      "harw-cli/src/session_serve_remote.rs",
+      "harw-cloud-files/src/admin.rs",
+      "harw-cloud-files/src/boundary.rs",
+      "harw-cloud-files/src/browse.rs",
+      "harw-cloud-files/src/browse/tests.rs",
+      "harw-session-host/src/host.rs",
+      "harw-node-listener/src/identity.rs",
+      "harw-node-listener/src/lib.rs",
+      "harw-node-listener/tests/listener_identity/live_files.rs",
+      "mobile/CLOUD-FILES.md"
+    ],
+    "remaining": [
+      "Real deployed grants, environment, restart/rollback, phone transfer and nonowner denial require independently authorized operational evidence. Keep root grants on the exact source during handover."
+    ]
+  },
+  {
+    "sha": "e6ed5ff7014c136eb64056cf39f535fc4f721f9e",
+    "disposition": "present_source_traced",
+    "review": "Ordinary and protected dialers assign locator + purpose to isolate files from session circuits. AcceptedIo owns an admission permit and close sender over 101 handoff, including split read/write halves or aborted monitor. Unit tests cover final drop; ignored real Tor fixture queries chat before and after idle while opening files.",
+    "source": [
+      "harw-onion/src/client/isolation.rs",
+      "harw-onion/src/client/mod.rs",
+      "harw-onion/src/client/vpn.rs",
+      "harw-onion/src/server/accept.rs",
+      "harw-onion/src/server/mod.rs",
+      "harw-node-listener/tests/listener_identity/live_files.rs"
+    ],
+    "remaining": [
+      "Execute that ignored network fixture on supported target plus protected Android route after shared connector integration."
+    ]
+  },
+  {
+    "sha": "a6da2591d5f6de605b2a994f6061d95d794c90d9",
+    "disposition": "present_source_traced",
+    "review": "Gradle declares 0.4.8 (50); connection screen uses generated VERSION_NAME/VERSION_CODE. Anchored legacy Harw Tor x.y.z display normalization is reused by QR, connection, assistant and file source surfaces; stable key/scope/pins use raw identity fields. Tests retain arbitrary user labels.",
+    "source": [
+      "mobile/android/app/build.gradle.kts",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/ConnectionScreen.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/ServerProfileScope.kt",
+      "mobile/android/app/src/main/kotlin/dev/harw/mobile/AndroidCloudFilesSources.kt",
+      "mobile/android/app/src/test/kotlin/dev/harw/mobile/ServerProfileScopeTest.kt"
+    ],
+    "remaining": [
+      "Artifact version and successful installed/update-channel operation need independent readback if claimed."
+    ]
+  },
+  {
+    "sha": "23aba9f75fc0b297887440fc9952da0ea82b37ed",
+    "disposition": "planning_implementation_in_progress",
+    "review": "Controller authored and self-reviewed14-task design/plan, verified ordered tasks and source links. These507 documentation lines define uncompleted implementation, not delivered fleet behavior.",
+    "source": [
+      "docs/superpowers/plans/2026-11-30-onion-fleet-and-movable-hub.md"
+    ],
+    "remaining": [
+      "Tasks2–14 remain open."
+    ]
+  },
+  {
+    "sha": "47be19e20b2a9c983126d43605803d67ac8638af",
+    "disposition": "present_verified_task",
+    "review": "Complete task-scoped independent code/spec review in task-1-review.md, RED/GREEN in task-1-report.md and56 affected transport tests passing. Slot follows actual upgraded I/O; witness intentionally expires on upgrade.",
+    "source": [
+      "harw-node-transport/src/server/connection_io.rs",
+      "harw-node-transport/tests/upgrade_loopback.rs"
+    ],
+    "remaining": []
+  }
+]
