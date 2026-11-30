@@ -1,0 +1,14 @@
+//! A Linux PTY launcher's supervisor and the gateway's terminal broker.
+
+#![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
+
+mod broker;
+pub mod launcher;
+mod local;
+mod state;
+
+pub use broker::{
+    TerminalAccess, TerminalAttachment, TerminalGrant, TerminalGrantTable, TerminalIdentity,
+    TerminalOutput, TerminalProfile, TerminalService, TerminalServiceConfig,
+};

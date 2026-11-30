@@ -100,6 +100,12 @@ impl NodeTransportServer {
         })
     }
 
+    /// Local node identity proved by this transport's handshakes.
+    #[must_use]
+    pub fn node_id(&self) -> &harw_types::NodeId {
+        self.inner.local.node_id()
+    }
+
     /// Serves `service` on `listener` until an accept error that is not
     /// per-connection. Every request handed to `service` carries an
     /// [`AuthenticatedPeer`] extension.

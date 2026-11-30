@@ -27,7 +27,11 @@ serde_json = { workspace = true }
 harw-job-linux = { path = "../harw-job-linux", features = ["linux-sandbox", "linux-cgroup-v2"] }
 # fs:      open(2) with O_NOFOLLOW/O_EXCL for the plan and report files.
 # process: geteuid for the plan-file ownership check.
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process", "termios", "thread", "pty"] }
+landlock = { workspace = true }
+seccompiler = { workspace = true }
+libc = "0.2"
+nix = { version = "0.31.3", default-features = false, features = ["user"] }
 
 [dev-dependencies]
 harw-test-support = { path = "../harw-test-support" }

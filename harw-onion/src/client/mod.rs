@@ -188,6 +188,28 @@ impl OnionClient {
             .map(|stream| crate::DialedOnionStream(self.retain_stream(stream.into_io())))
     }
 
+    /// Dial the pinned service on its separate Terminal circuit group.
+    pub async fn dial_terminal(
+        &self,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
+        self.dial_inner(locator, isolation::Purpose::Terminal, bootstrap_timeout, true, Some(dial_timeout))
+            .await.map(crate::DialedTerminalOnionStream)
+    }
+
+    /// Keep the Arti runtime alive across the terminal HTTP upgrade.
+    pub async fn dial_terminal_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
+        self.dial_terminal(locator, bootstrap_timeout, dial_timeout).await
+            .map(|stream| crate::DialedTerminalOnionStream(self.retain_stream(stream.into_io())))
+    }
+
     fn retain_stream(self: &Arc<Self>, io: OnionStream) -> OnionStream {
         Box::pin(RetainedOnionStream { io, _client: Arc::clone(self) })
     }

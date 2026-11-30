@@ -1,0 +1,198 @@
+use std::os::unix::fs::PermissionsExt as _;
+
+use super::*;
+
+const ID: &str = "f123456789abcdef0123456789abcdef";
+const REQUEST: &str = "1123456789abcdef0123456789abcdef";
+const PROFILE: &str = "test-profile";
+const SIZE: TerminalSize = TerminalSize { rows: 24, cols: 80 };
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+
+fn owner() -> Result<TerminalIdentity, Box<dyn std::error::Error>> {
+    Ok(TerminalIdentity {
+        tenant: TenantId::try_from_str("tenant-a")?,
+        device: DeviceId::try_from_str("phone")?,
+        peer_node: NodeId::try_from_str("peer-a")?,
+        key_fingerprint: [1; 32],
+        node: NodeId::try_from_str("node-a")?,
+    })
+}
+
+fn grant(owner: &TerminalIdentity) -> TerminalGrant {
+    TerminalGrant {
+        identity: owner.clone(),
+        profile: PROFILE.into(),
+        expires_unix_secs: u64::MAX,
+    }
+}
+
+fn record(owner: TerminalIdentity) -> Record {
+    Record {
+        owner,
+        revision: 1,
+        request_digest: open_digest(PROFILE, SIZE),
+        launcher: [1; 32],
+        boot: String::new(),
+        snapshot: TerminalSnapshot {
+            handle: TerminalHandle {
+                id: ID.into(),
+                epoch: 1,
+            },
+            profile: PROFILE.into(),
+            open_request_id: REQUEST.into(),
+            state: TerminalState::Detached,
+            size: SIZE,
+            input_offset: 5,
+            output_start: 0,
+            output_end: 0,
+            exit_code: None,
+            signal: None,
+        },
+    }
+}
+
+fn fixture(
+    dir: &Path,
+) -> Result<(TerminalAccess, Arc<TerminalGrantTable>), Box<dyn std::error::Error>> {
+    let owner = owner()?;
+    let grants = Arc::new(TerminalGrantTable::new(1, vec![grant(&owner)])?);
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let state = state::State::open(dir.canonicalize()?)?;
+    let profile = TerminalProfile {
+        id: PROFILE.into(),
+        account: "test-account".into(),
+        launcher_uid: 12345,
+        socket: dir.join("nonexistent.sock"),
+    };
+    let broker = Arc::new(TerminalService {
+        node: owner.node.clone(),
+        boot: String::new(),
+        profiles: BTreeMap::from([(PROFILE.into(), profile)]),
+        grants: Arc::clone(&grants),
+        state,
+        sessions: Mutex::new(BTreeMap::from([(
+            ID.into(),
+            Session::new(record(owner.clone()), None, None),
+        )])),
+    });
+    let access = broker.access(owner, Arc::new(|| true))?;
+    Ok((access, grants))
+}
+
+#[test]
+fn exact_grant_differs_from_role_and_binds_all_identity_fields() -> Test {
+    let owner = owner()?;
+    let grants = TerminalGrantTable::new(1, vec![grant(&owner)])?;
+    assert_eq!(grants.revision(&owner, PROFILE), Some(1));
+    assert_eq!(grants.revision(&owner, "other"), None);
+    for different in [
+        TerminalIdentity {
+            tenant: TenantId::try_from_str("tenant-b")?,
+            ..owner.clone()
+        },
+        TerminalIdentity {
+            device: DeviceId::try_from_str("laptop")?,
+            ..owner.clone()
+        },
+        TerminalIdentity {
+            peer_node: NodeId::try_from_str("peer-b")?,
+            ..owner.clone()
+        },
+        TerminalIdentity {
+            key_fingerprint: [2; 32],
+            ..owner.clone()
+        },
+        TerminalIdentity {
+            node: NodeId::try_from_str("node-b")?,
+            ..owner.clone()
+        },
+    ] {
+        assert_eq!(grants.revision(&different, PROFILE), None);
+    }
+    grants.replace(2, vec![])?;
+    assert_eq!(grants.revision(&owner, PROFILE), None);
+    assert!(grants.replace(1, vec![grant(&owner)]).is_err());
+    Ok(())
+}
+
+#[test]
+fn detached_generation_has_one_writer_and_never_resets_input_offset() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, grants) = fixture(dir.path())?;
+    let original = TerminalHandle {
+        id: ID.into(),
+        epoch: 1,
+    };
+    let (first, attached) = access.attach(&original, 0)?;
+    assert_eq!(attached.handle.epoch, 2);
+    assert_eq!(attached.input_offset, 5);
+    assert!(matches!(access.attach(&original, 0), Err(Refusal::Stale)));
+    assert!(matches!(
+        access.attach(&attached.handle, 0),
+        Err(Refusal::Busy)
+    ));
+    let detached = first.detach()?;
+    let (second, attached) = access.attach(&detached.handle, 0)?;
+    drop(first);
+    assert_eq!(access.status(&original)?.state, TerminalState::Attached);
+    assert_eq!(attached.input_offset, 5);
+    assert_eq!(attached.handle.epoch, 3);
+    grants.replace(2, vec![grant(&access.identity)])?;
+    assert!(matches!(second.resize(SIZE), Err(Refusal::Denied)));
+    Ok(())
+}
+
+#[test]
+fn matching_open_receipt_never_launches_another_shell() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    let (writer, session) = access.open(REQUEST, PROFILE, SIZE)?;
+    assert!(writer.is_none());
+    assert_eq!(session.handle.id, ID);
+    assert_eq!(session.open_request_id, REQUEST);
+    assert!(matches!(
+        access.open(REQUEST, PROFILE, TerminalSize { rows: 25, cols: 80 }),
+        Err(Refusal::Invalid)
+    ));
+    assert!(matches!(
+        access.open("aabbccddeeff00112233445566778811", PROFILE, SIZE),
+        Err(Refusal::Unavailable)
+    ));
+    Ok(())
+}
+
+#[test]
+fn ring_eviction_reports_the_first_retained_application_byte() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    {
+        let mut sessions = access
+            .broker
+            .sessions
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?;
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        for byte in 0..=16 {
+            session.push_output(&vec![byte; MAX_TERMINAL_BLOCK_BYTES])?;
+        }
+        assert_eq!(session.output.len(), LIMITS.output_buffer_bytes as usize);
+    }
+    let (writer, snapshot) = access.attach(
+        &TerminalHandle {
+            id: ID.into(),
+            epoch: 1,
+        },
+        0,
+    )?;
+    let first_retained = MAX_TERMINAL_BLOCK_BYTES as u64;
+    assert_eq!(snapshot.output_start, first_retained);
+    assert!(
+        matches!(writer.output(0)?, TerminalOutput::Gap { from: 0, to } if to == first_retained)
+    );
+    assert!(
+        matches!(writer.output(first_retained)?, TerminalOutput::Block(block)
+        if block.offset == first_retained && block.bytes == vec![1; MAX_TERMINAL_BLOCK_BYTES])
+    );
+    Ok(())
+}
