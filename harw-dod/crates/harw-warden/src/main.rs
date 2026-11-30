@@ -271,6 +271,16 @@ fn main() -> ExitCode {
 /// erreichbar, wenn diese Funktion zweimal aufgerufen wird — ein
 /// Programmierfehler).
 fn init_tracing(level: cli::LogLevel) {
+    journal_formatter(level).with_writer(std::io::stderr).init();
+}
+
+fn journal_formatter(
+    level: cli::LogLevel,
+) -> tracing_subscriber::fmt::SubscriberBuilder<
+    tracing_subscriber::fmt::format::DefaultFields,
+    tracing_subscriber::fmt::format::Format,
+    tracing_subscriber::EnvFilter,
+> {
     use tracing_subscriber::EnvFilter;
 
     let filter =
@@ -278,8 +288,6 @@ fn init_tracing(level: cli::LogLevel) {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
-        .with_writer(std::io::stderr)
-        .init();
 }
 
 /// Führt den eigentlichen Durchsetzerbetrieb aus.

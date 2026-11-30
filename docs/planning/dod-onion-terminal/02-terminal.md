@@ -1,0 +1,24 @@
+# T1–T3: authenticated Onion terminal
+
+## Reuse and scope
+- harw-onion + harw-node-transport + harw-node-listener: authenticated peer, pinned node/device identity and existing revocation; no raw direct TCP fallback.
+- Cloud Files already separates Onion stream activity from chat; reuse route/circuit separation, source selection, bounded transfers and revocation patterns, not file grants or file identifiers.
+- harw-job-runtime coordinator/executor: AttemptContext, AttemptEvent, StdioHandoff, lease and recovery. Existing pipe handoff is not a PTY.
+- harw-job-linux process/group: pidfd live authority, cgroup ownership. harw-job-exec trampoline already supports pre-exec cgroup attach/verify, rlimits and enforcement report; reuse this, do not move uncontained children after running user code.
+- harw-mobile-term is a line-oriented chat client, not a terminal emulator. harw-tui app/terminal is the local renderer guard, not a remote PTY.
+
+## Contract
+A distinct optional terminal feature (proposed terminal_v1) negotiated only when server composition and grant checks are live. Do not advertise in current slice. Open takes an opaque operator-configured profile ID and size, not uid, user, executable, env, root path or arbitrary identity. Server resolves exact OS account, shell, cwd, environment policy, lifetime, limits from root/operator-owned config. No client supplied OS identity. No implicit root, sudo authorization or inherited Cloud Files grant. Initially run dedicated non-root service account or explicitly mapped non-root account in a reviewed helper; multi-user privilege switching is gated separately. No arbitrary privileged launcher in node listener.
+
+Separate feature and grants for terminal, noninteractive commands, agent tools, DoD observation, and independent defense approvals. Bind each to authenticated tenant/device/key fingerprint/node plus policy revision. Current Owner is not an implicit shell grant. Deny missing/changed/revoked grants; revalidate before accepting input and during detached lifetime. Do not attach via another device unless explicit independently authorized transfer is implemented. No agent access to the human terminal or its input stream.
+
+## Stream and lifecycle
+Control messages: open -> opened(handle, epoch, limits), resize, detach, attach, close, status. Binary channels: input/output with monotonic byte offsets, bounded blocks and flow control. Validate envelope size before decode; apply backpressure, bounded queues and scrollback, no base64 amplification; don't log bytes. Offset advancement only after actual consumption, not receipt; ambiguous input after disconnect is never automatically replayed. Explicit output gap indication if buffer evicted. Terminal dimensions bounded; no unbounded PTY allocation. Limit sessions per device/node, input rate, output buffer, idle and absolute lifetime; proposed defaults 2/device, 8/node, 16 KiB block, 256 KiB output ring, idle 15 min, detached grace 60 sec (review and load-test).
+
+State: Opening -> Attached -> Detached -> Attached or Closing -> Exited; revoke -> Closing. Server process owns PTY master and generation fence; exactly one input writer. Close/cancel is idempotent and kills/reaps the exact owned cgroup, never numeric PID alone. Distinguish client disconnect, explicit detach, process exit, node restart. v1 server restart terminates/marks terminal lost after verified cleanup; don't claim durable PTY reconstruction. Session owner and policy fence rechecked before reattach. Retain no transcript by default. Audit metadata only. Input/output treated as untrusted display data.
+
+## PTY backend
+Research existing lockfile safe Unix primitives for openpty/setsid/controlling tty/resize; validate actual dependency versions and native/unsafe boundary before selecting. Reuse reviewed safe foundation, or dedicated minimal launcher executable; no first-party unsafe/pre_exec. Keep PTY backend separate from Warden and model runtime. Attach cgroup before shell code executes; verify foreground process group/signals, tty ownership and cleanup; no silent pipes-only fallback. Linux first; Darwin distinct backend after verification. Dedicated test process only; no production service exposed before negative tests.
+
+## UI
+CLI raw terminal mode with RAII restore, exact resize and exit. TUI terminal view suspends/redraws Ratatui ownership safely. Android terminal emulator must support VT/ANSI, alternate screen, resize, keyboard modifiers, scrolling, copy/paste, multiple node tabs and reconnection. Review emulator dependency/license and escape handling: disable OSC clipboard/file/URL side effects by default, explicit consent for any supported host integration. Distinguish local device from remote account; visible target and grant identity. No raw PTY output rendered as chat markdown or model instructions.

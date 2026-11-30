@@ -7,7 +7,7 @@
 //! braucht.
 //!
 //! Die DoD-Binaries: `harw-sentinel` (unprivilegiert), `harw-probe-fs`
-//! (`CAP_SYS_ADMIN`), `harw-probe-bpf` (`CAP_BPF`), seit PL-100 WP1.8
+//! (unverfügbar, ohne Capabilities), `harw-probe-bpf` (`CAP_BPF`), seit PL-100 WP1.8
 //! `harw-probe-netlink` (`CAP_AUDIT_READ`) und `harw-warden`
 //! (systemd-Socket, kein Netz). Dazu seit R10 Wave 4 ein
 //! Produkt-Workspace-Binary außerhalb der DoD-Capability-Domäne:
@@ -253,9 +253,6 @@ impl RequiredPrivilege {
 pub enum BinaryBudget {
     /// `harw-sentinel`: keine einzige erhöhte Fähigkeit.
     Unprivileged,
-    /// `harw-probe-fs`: `CAP_SYS_ADMIN`, die einzige Fähigkeit, die
-    /// `fanotify_mark` auf beliebigen Zielen erlaubt.
-    CapSysAdmin,
     /// `harw-probe-bpf`: `CAP_BPF` allein.
     CapBpf,
     /// `harw-probe-netlink`: `CAP_AUDIT_READ` allein — die Fähigkeit, die
@@ -289,7 +286,6 @@ impl BinaryBudget {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Unprivileged => "unprivilegiert",
-            Self::CapSysAdmin => "CAP_SYS_ADMIN",
             Self::CapBpf => "CAP_BPF",
             Self::CapAuditRead => "CAP_AUDIT_READ",
             Self::SystemdSocketNoNet => "systemd-Socket, kein Netz",
@@ -300,8 +296,7 @@ impl BinaryBudget {
     ///
     /// # Description
     /// Jedes Budget erlaubt [`RequiredPrivilege::Unprivileged`] uneingeschränkt.
-    /// `CapSysAdmin` erlaubt zusätzlich [`RequiredPrivilege::FileWatch`] (die
-    /// Fähigkeit, für die `harw-probe-fs` existiert); `CapBpf` zusätzlich
+    /// `CapBpf` erlaubt zusätzlich
     /// [`RequiredPrivilege::Bpf`]; `CapAuditRead` zusätzlich
     /// [`RequiredPrivilege::Netlink`] (die Fähigkeit, für die
     /// `harw-probe-netlink` existiert: die Socket-Crate `harw-dod-netlink`,
@@ -326,8 +321,7 @@ impl BinaryBudget {
     ///
     /// # Examples
     /// ```text
-    /// BinaryBudget::CapSysAdmin.allows(RequiredPrivilege::FileWatch) == true
-    /// BinaryBudget::CapSysAdmin.allows(RequiredPrivilege::Bpf) == false
+    /// BinaryBudget::Unprivileged.allows(RequiredPrivilege::FileWatch) == false
     /// BinaryBudget::CapAuditRead.allows(RequiredPrivilege::Netlink) == true
     /// ```
     #[must_use]
@@ -336,10 +330,6 @@ impl BinaryBudget {
             Self::Unprivileged | Self::SystemdSocketNoNet => {
                 matches!(required, RequiredPrivilege::Unprivileged)
             }
-            Self::CapSysAdmin => matches!(
-                required,
-                RequiredPrivilege::Unprivileged | RequiredPrivilege::FileWatch
-            ),
             Self::CapBpf => matches!(
                 required,
                 RequiredPrivilege::Unprivileged | RequiredPrivilege::Bpf
@@ -397,7 +387,7 @@ pub const MONITORED_BINARIES: &[MonitoredBinary] = &[
     },
     MonitoredBinary {
         name: "harw-probe-fs",
-        budget: BinaryBudget::CapSysAdmin,
+        budget: BinaryBudget::Unprivileged,
         unlisted_policy: UnlistedCratePolicy::Violation,
     },
     MonitoredBinary {
@@ -1037,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn test_evaluate_cap_sys_admin_allows_filewatch_is_green() {
+    fn test_evaluate_unavailable_filesystem_probe_has_no_filewatch_budget() {
         let g = graph(vec![
             node("harw-probe-fs", &["harw-dod-fsmon"]),
             node("harw-dod-fsmon", &[]),
@@ -1045,12 +1035,12 @@ mod tests {
 
         let report = evaluate(&g);
 
-        assert!(report.is_green(), "{:?}", report.violations);
+        assert!(!report.is_green(), "{:?}", report.violations);
         assert_eq!(report.checked, MONITORED_BINARIES.len());
     }
 
     #[test]
-    fn test_evaluate_cap_sys_admin_reaching_bpf_is_a_violation() {
+    fn test_evaluate_filesystem_probe_reaching_bpf_is_a_violation() {
         let g = graph(vec![
             node("harw-probe-fs", &["harw-dod-bpf"]),
             node("harw-dod-bpf", &[]),
@@ -1063,7 +1053,7 @@ mod tests {
             report
                 .violations
                 .iter()
-                .any(|v| v.contains("harw-probe-fs (CAP_SYS_ADMIN)") && v.contains("CAP_BPF")),
+                .any(|v| v.contains("harw-probe-fs (unprivilegiert)") && v.contains("CAP_BPF")),
             "{:?}",
             report.violations
         );
@@ -1204,7 +1194,6 @@ mod tests {
     #[test]
     fn test_binary_budget_labels_match_the_task_table() {
         assert_eq!(BinaryBudget::Unprivileged.label(), "unprivilegiert");
-        assert_eq!(BinaryBudget::CapSysAdmin.label(), "CAP_SYS_ADMIN");
         assert_eq!(BinaryBudget::CapBpf.label(), "CAP_BPF");
         assert_eq!(BinaryBudget::CapAuditRead.label(), "CAP_AUDIT_READ");
         assert_eq!(
@@ -1217,7 +1206,6 @@ mod tests {
     fn test_binary_budget_allows_unprivileged_everywhere() {
         for budget in [
             BinaryBudget::Unprivileged,
-            BinaryBudget::CapSysAdmin,
             BinaryBudget::CapBpf,
             BinaryBudget::CapAuditRead,
             BinaryBudget::SystemdSocketNoNet,
@@ -1233,7 +1221,6 @@ mod tests {
         assert!(BinaryBudget::CapAuditRead.allows(RequiredPrivilege::Netlink));
         for budget in [
             BinaryBudget::Unprivileged,
-            BinaryBudget::CapSysAdmin,
             BinaryBudget::CapBpf,
             BinaryBudget::SystemdSocketNoNet,
         ] {

@@ -170,6 +170,46 @@ where
     Ok(Option::<LandlockOutcome>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// A separate source coverage or freshness observation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageState {
+    /// The local listener could be bound.
+    Available,
+    /// An independent updater successfully refreshed the current database.
+    Fresh,
+    /// The named unsupported layout was absent when checked.
+    NotDetected,
+    /// Explicitly disabled or opted out.
+    Disabled,
+    /// No source or freshness witness exists.
+    Missing,
+    /// The layout or collection backend is unsupported.
+    Unsupported,
+    /// The source or its evidence could not be verified.
+    Degraded,
+    /// An update witness exceeds its freshness window.
+    Stale,
+    /// The sentinel did not report this field or wrote a newer state.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Fixed source coverage fields from the sentinel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceCoverage {
+    /// Filesystem metadata collection backend.
+    pub filesystem: CoverageState,
+    /// Freshness witness for the opt-in advisory database.
+    pub advisory_db: CoverageState,
+    /// Newly or persistently observed Docker cgroupfs layout.
+    pub docker_cgroupfs: CoverageState,
+    /// IPC bind status, independent of probe connections.
+    pub ipc_listener: CoverageState,
+}
+
 /// The parsed, sanitized health report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
@@ -194,6 +234,9 @@ pub struct HealthReport {
     /// a sentinel that predates the field or did not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landlock: Option<LandlockHealth>,
+    /// Source coverage for sentinels that report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<SourceCoverage>,
 }
 
 impl HealthReport {

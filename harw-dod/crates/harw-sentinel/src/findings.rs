@@ -751,6 +751,11 @@ impl RuleCycle {
                     } else {
                         Vec::new()
                     };
+                // A rejected persisted baseline is not a trusted first boot.
+                // Evaluate the recovered empty baseline before learning this delta.
+                if let Some(listener) = self.listener.as_mut() {
+                    listener.prepare_for_evaluation(now);
+                }
                 let inputs = RuleInputs {
                     listener_history: self.listener.as_ref().map(ListenerState::history),
                     rule_config: self.rule_config.as_ref(),

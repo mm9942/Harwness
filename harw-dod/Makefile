@@ -183,13 +183,15 @@ _run_install = \
 # packaging.  This keeps install/stage from silently reusing stale files in
 # target/release or bpf/ after source changes.
 #
-# After installing the files, enable and start the DoD observation target.
+# On a host, after installing the files, enable and start the observation target.
 # The first sudo prompt covers both the file installation and the service
 # activation.
 install: ensure-bpf-toolchain build
 	@set -eu; \
 	$(_run_install); \
-	$(PRIV_ESC) CONFIG='$(SYSCONFDIR)/config.toml' scripts/service.sh enable
+	if [ -z '$(DESTDIR)' ]; then \
+		$(PRIV_ESC) CONFIG='$(SYSCONFDIR)/config.toml' scripts/service.sh enable; \
+	fi
 
 install-existing:
 	@set -eu; $(_run_install)
