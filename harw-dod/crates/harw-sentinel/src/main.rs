@@ -870,8 +870,8 @@ fn plan_container_sensors(
 /// # Description
 /// Läuft wie der Landlock- und der Listener-Historien-Fall vor dem ersten
 /// [`poll_once`], damit die Regel `sensor-degraded` die Blindheit im
-/// ersten Zyklus meldet (Befund und Exportzeile) — einmal je Start, denn
-/// die Anordnung ändert sich nicht während des Laufs.
+/// ersten Zyklus meldet (Befund und Exportzeile). Der Laufzeit-Watcher
+/// reicht weitere Degradationsepisoden vor dem jeweiligen Poll nach.
 ///
 /// # Arguments
 /// - `unsupported` (`&[container_plan::UnsupportedLayout]`): aus dem Plan.
@@ -1216,6 +1216,7 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // PL-100 WP1.8: nicht unterstützte Container-Anordnungen ebenso (keine
     // stille Blindheit).
     record_unsupported_container_layouts(&containers.unsupported, &mut sentinel, Timestamp::now());
+    let mut container_watch = container_plan::UnsupportedLayoutWatch::from_plan(&containers);
 
     let mut resolver = cgroup_resolve::CgroupResolver::new(cli.cgroup_root.clone());
 
@@ -1225,6 +1226,8 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     record_listener_load_failure(&rules, &mut sentinel, Timestamp::now());
 
     loop {
+        let newly_degraded = container_watch.poll(&cli.cgroup_root);
+        record_unsupported_container_layouts(&newly_degraded, &mut sentinel, Timestamp::now());
         poll_once(
             &mut sentinel,
             inbox.as_ref(),
