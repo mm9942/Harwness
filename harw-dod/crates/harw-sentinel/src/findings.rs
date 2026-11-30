@@ -915,7 +915,7 @@ pub fn report_findings(
     let provenance = attribute_provenance(&findings, &evidence.events, now, inputs, cgroup_kids);
 
     let mut reported = 0_usize;
-    for ((finding, finding_scope), Provenance { origin, triggers }) in
+    for ((finding, finding_scope), Provenance { origin, triggers, complete }) in
         findings.iter().zip(&scopes).zip(&provenance)
     {
         sink.record(
@@ -989,7 +989,9 @@ pub fn report_findings(
         // Export v3 (PL-100 WP0.12): Stempel, Herkunft, Record und Karte.
         if let Some(exporter) = outputs.exporter.as_deref_mut() {
             let card = EvidenceCard::from_events(&trigger_events);
-            let dispatch = DispatchOrigin::from_events(&trigger_events);
+            let dispatch = (*complete && trigger_events.len() == triggers.len())
+                .then(|| DispatchOrigin::from_events(&trigger_events))
+                .flatten();
             let fields = LineFields {
                 scope: finding_scope.as_deref(),
                 cgroup_kid: origin.cgroup_kid,
@@ -1099,6 +1101,8 @@ struct Provenance {
     /// Indices into the delta's events whose single-event run produces the
     /// finding's signature, in delta order, at most [`MAX_TRIGGER_EVENTS`].
     triggers: Vec<usize>,
+    /// Whether this bounded trigger list covers the whole unambiguous set.
+    complete: bool,
 }
 
 /// Derives the [`Provenance`] of each finding (see the module
@@ -1140,10 +1144,12 @@ fn attribute_provenance(
                     let (count, pooled) = slot.get_mut();
                     *count = count.saturating_add(1);
                     pooled.origin.merge(&origin, raw.summary());
-                    if pooled.triggers.len() < MAX_TRIGGER_EVENTS
-                        && pooled.triggers.last() != Some(&index)
-                    {
-                        pooled.triggers.push(index);
+                    if pooled.triggers.last() != Some(&index) {
+                        if pooled.triggers.len() < MAX_TRIGGER_EVENTS {
+                            pooled.triggers.push(index);
+                        } else {
+                            pooled.complete = false;
+                        }
                     }
                 }
                 Entry::Vacant(slot) => {
@@ -1152,6 +1158,7 @@ fn attribute_provenance(
                         Provenance {
                             origin: origin.clone(),
                             triggers: vec![index],
+                            complete: true,
                         },
                     ));
                 }
@@ -1177,12 +1184,14 @@ fn attribute_provenance(
                 if in_full_run.get(signature) != Some(count) {
                     provenance.origin.uid = None;
                     provenance.origin.cgroup_kid = None;
+                    provenance.complete = false;
                 }
                 provenance
             }
             None => Provenance {
                 origin: FindingOrigin::unattributed(finding.summary()),
                 triggers: Vec::new(),
+                complete: false,
             },
         })
         .collect()
@@ -1325,6 +1334,39 @@ mod tests {
             reported, 1,
             "the structure-drift event must trigger exactly one finding"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_trigger_evidence_cannot_export_complete_dispatch_attribution() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let host = harw_types::HostId::try_from_str("host-a").map_err(ctx("host id"))?;
+        let mut exporter = FindingsExporter::new(path.clone(), host);
+        let mut events = vec![structure_drift_event(); MAX_TRIGGER_EVENTS];
+        let mut different_source = structure_drift_event();
+        different_source.sensor = SensorId::from_str("workspace-drift-0001");
+        events.push(different_source);
+        let evidence = SecurityEvidence::capture(vec![], events, Timestamp::UNIX_EPOCH)
+            .map_err(ctx("capture trigger set"))?;
+        let reported = report_findings(
+            &harw_observe::NullSink,
+            &evidence,
+            &[],
+            Timestamp::UNIX_EPOCH,
+            RuleInputs::scope_only(&NetworkScope::empty()),
+            &CgroupKids::default(),
+            None,
+            ReportOutputs { exporter: Some(&mut exporter), ..ReportOutputs::default() },
+        );
+        assert_eq!(reported, MAX_TRIGGER_EVENTS + 1);
+        let contents = std::fs::read_to_string(path).map_err(ctx("read export"))?;
+        assert_eq!(contents.lines().count(), reported);
+        for line in contents.lines() {
+            let row = serde_json::from_str::<serde_json::Value>(line).map_err(ctx("decode export"))?;
+            assert_eq!(row["schema_version"], 3);
+            assert!(row.get("dispatch").is_none());
+        }
         Ok(())
     }
 
