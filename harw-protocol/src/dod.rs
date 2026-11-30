@@ -110,6 +110,8 @@ impl SnapshotRequest {
 pub const MAX_QUESTIONS: usize = 64;
 pub const MAX_RECEIPTS: usize = 256;
 pub const MAX_RECENT_ANSWERS: usize = 16;
+pub const MAX_DISPATCH_HISTORY: usize = 256;
+pub const MAX_RECENT_DISPATCH: usize = 64;
 
 /// The occurrence fence belongs to one persistent dispatcher owner.
 /// It is not a Warden authorization or evidence supplied by a client.
@@ -158,6 +160,70 @@ pub struct QuestionRow {
     pub expires_unix: i64,
 }
 
+/// Durable routing history; never an enforcement outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchEventKind {
+    Notice, Queued, QuestionOpened, QuestionWithdrawn, Dropped, Starved,
+    Grouped, Merged, AnswerSaved, Unattributed, SourceGap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchEventRow {
+    pub sequence: u64,
+    pub at_unix: i64,
+    pub kind: DispatchEventKind,
+    pub finding_id: Option<String>,
+    pub job_id: Option<u64>,
+    pub related_job_id: Option<u64>,
+    pub incident_id: Option<u64>,
+    pub detail: Option<String>,
+    pub severity: Option<String>,
+}
+
+impl DispatchEventRow {
+    pub fn valid(&self) -> bool {
+        let label = |s: &str| !s.is_empty() && s.len() <= 128 &&
+            s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if self.sequence == 0 || self.finding_id.as_ref().is_some_and(|id| !uuid_v4(id))
+            || self.job_id == Some(0) || self.related_job_id == Some(0) || self.incident_id == Some(0)
+            || self.detail.as_ref().is_some_and(|s| !label(s))
+            || self.severity.as_deref().is_some_and(|s| !matches!(s, "info" | "low" | "medium" | "high" | "critical"))
+        { return false; }
+        match self.kind {
+            DispatchEventKind::Queued => self.job_id.is_some() && self.detail.is_some(),
+            DispatchEventKind::Merged => self.job_id.is_some() && self.related_job_id.is_some() && self.job_id != self.related_job_id,
+            DispatchEventKind::Grouped => self.incident_id.is_some() && self.finding_id.is_some(),
+            DispatchEventKind::Notice => self.severity.is_some() && self.detail.is_some(),
+            DispatchEventKind::QuestionOpened | DispatchEventKind::QuestionWithdrawn | DispatchEventKind::AnswerSaved =>
+                self.finding_id.is_some(),
+            DispatchEventKind::Dropped | DispatchEventKind::Starved => self.detail.is_some(),
+            DispatchEventKind::Unattributed | DispatchEventKind::SourceGap => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchJournalPage {
+    /// Retained window only, not a complete audit trail.
+    pub retained_total: u32,
+    pub head_sequence: u64,
+    pub rows: Vec<DispatchEventRow>,
+}
+
+impl DispatchJournalPage {
+    pub fn valid(&self) -> bool {
+        self.retained_total as usize <= MAX_DISPATCH_HISTORY
+            && self.rows.len() <= MAX_RECENT_DISPATCH
+            && self.rows.len() == (self.retained_total as usize).min(MAX_RECENT_DISPATCH)
+            && self.head_sequence >= u64::from(self.retained_total)
+            && self.rows.last().map_or(self.head_sequence == 0, |row| row.sequence == self.head_sequence)
+            && self.rows.iter().all(DispatchEventRow::valid)
+            && self.rows.windows(2).all(|pair| pair[0].sequence.checked_add(1) == Some(pair[1].sequence))
+    }
+}
+
 /// Honest owner status: queued work is not a running model or a verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxPage {
@@ -172,6 +238,8 @@ pub struct InboxPage {
     pub questions: Vec<QuestionRow>,
     #[serde(default)]
     pub recent_answers: Vec<AnswerReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<DispatchJournalPage>,
 }
 
 impl InboxPage {
@@ -185,6 +253,7 @@ impl InboxPage {
             || self.recent_answers.iter().any(|receipt| receipt.validate().is_err()
                 || receipt.request.ticket.owner_epoch != self.owner_epoch)
         { return Err(invalid()); }
+        if self.journal.as_ref().is_some_and(|page| !page.valid()) { return Err(invalid()); }
         let mut revisions = std::collections::BTreeSet::new();
         for row in &self.questions {
             if !row.ticket.valid() || row.ticket.owner_epoch != self.owner_epoch

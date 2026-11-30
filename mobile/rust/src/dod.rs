@@ -114,6 +114,53 @@ pub struct MobileDodQuestion {
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodDispatchEvent {
+    pub sequence: u64,
+    pub at_unix: i64,
+    pub kind: String,
+    pub finding_id: Option<String>,
+    pub job_id: Option<u64>,
+    pub related_job_id: Option<u64>,
+    pub incident_id: Option<u64>,
+    pub detail: Option<String>,
+    pub severity: Option<String>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodJournal {
+    pub retained_total: u32,
+    pub head_sequence: u64,
+    pub rows: Vec<MobileDodDispatchEvent>,
+}
+
+impl From<dod::DispatchJournalPage> for MobileDodJournal {
+    fn from(v: dod::DispatchJournalPage) -> Self {
+        Self {
+            retained_total: v.retained_total, head_sequence: v.head_sequence,
+            rows: v.rows.into_iter().map(|row| MobileDodDispatchEvent {
+                sequence: row.sequence, at_unix: row.at_unix,
+                kind: match row.kind {
+                    dod::DispatchEventKind::Notice => "notice",
+                    dod::DispatchEventKind::Queued => "queued",
+                    dod::DispatchEventKind::QuestionOpened => "question-opened",
+                    dod::DispatchEventKind::QuestionWithdrawn => "question-withdrawn",
+                    dod::DispatchEventKind::Dropped => "dropped",
+                    dod::DispatchEventKind::Starved => "starved",
+                    dod::DispatchEventKind::Grouped => "grouped",
+                    dod::DispatchEventKind::Merged => "merged",
+                    dod::DispatchEventKind::AnswerSaved => "answer-saved",
+                    dod::DispatchEventKind::Unattributed => "unattributed",
+                    dod::DispatchEventKind::SourceGap => "source-gap",
+                }.into(),
+                finding_id: row.finding_id, job_id: row.job_id,
+                related_job_id: row.related_job_id, incident_id: row.incident_id,
+                detail: row.detail, severity: row.severity,
+            }).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodInbox {
     pub owner_epoch: String,
     pub source_current: bool,
@@ -125,6 +172,7 @@ pub struct MobileDodInbox {
     pub as_of_unix: i64,
     pub questions: Vec<MobileDodQuestion>,
     pub recent_answers: Vec<MobileDodAnswerReceipt>,
+    pub journal: Option<MobileDodJournal>,
 }
 
 impl From<dod::QuestionTicket> for MobileDodTicket {
@@ -181,7 +229,8 @@ impl From<dod::InboxPage> for MobileDodInbox {
                 uid: q.uid, cgroup_kid: q.cgroup_kid, asked_unix: q.asked_unix,
                 expires_unix: q.expires_unix,
             }).collect(),
-            recent_answers: v.recent_answers.into_iter().map(Into::into).collect() }
+            recent_answers: v.recent_answers.into_iter().map(Into::into).collect(),
+            journal: v.journal.map(Into::into) }
     }
 }
 

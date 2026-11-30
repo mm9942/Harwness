@@ -77,6 +77,10 @@ struct Header {
     skipped_unattributed: u64,
     dispatcher_digest: String,
     receipts: Vec<Receipt>,
+    #[serde(default)]
+    journal_head: u64,
+    #[serde(default)]
+    journal: Vec<wire::DispatchEventRow>,
 }
 
 impl Header {
@@ -85,6 +89,7 @@ impl Header {
             format: 1, epoch: FindingId::new().to_string(), sentinel_uid: uid,
             initialized: false, ingest: None, coverage_gap: false,
             skipped_unattributed: 0, dispatcher_digest: String::new(), receipts: Vec::new(),
+            journal_head: 0, journal: Vec::new(),
         }
     }
 
@@ -93,6 +98,12 @@ impl Header {
         if self.format != 1 || !epoch.valid() || self.sentinel_uid != uid
             || self.dispatcher_digest != ContentDigest::of(dispatcher).to_string()
             || self.receipts.len() > wire::MAX_RECEIPTS
+            || self.journal.len() > wire::MAX_DISPATCH_HISTORY
+            || self.journal_head >= u64::MAX - 1_000_000
+            || self.journal_head < self.journal.len() as u64
+            || self.journal.last().map_or(self.journal_head != 0, |row| row.sequence != self.journal_head)
+            || self.journal.iter().any(|row| !row.valid())
+            || self.journal.windows(2).any(|pair| pair[0].sequence.checked_add(1) != Some(pair[1].sequence))
             || (!self.initialized && (self.ingest.is_some() || !self.receipts.is_empty()))
             || self.ingest.as_ref().is_some_and(|c| {
                 let cursor = wire::FeedCursor { instance: c.instance.clone(), sequence: c.seq };
@@ -109,6 +120,61 @@ impl Header {
             { return Err(invalid()); }
         }
         Ok(())
+    }
+
+    fn record(&mut self, now: i64, kind: wire::DispatchEventKind, finding: Option<&str>,
+        job: Option<u64>, related: Option<u64>, incident: Option<u64>,
+        detail: Option<&str>, severity: Option<&str>) {
+        // Loading rejects the exhaustion boundary; one poll is bounded.
+        // On reaching the boundary save fails and poisons the owner.
+        self.journal_head = self.journal_head.saturating_add(1);
+        if self.journal.len() == wire::MAX_DISPATCH_HISTORY { self.journal.remove(0); }
+        self.journal.push(wire::DispatchEventRow {
+            sequence: self.journal_head, at_unix: now, kind,
+            finding_id: finding.filter(|id| harw_dod_dispatch::is_uuid_v4(id)).map(str::to_owned),
+            job_id: job, related_job_id: related, incident_id: incident,
+            detail: detail.map(str::to_owned), severity: severity.map(str::to_owned),
+        });
+    }
+
+    fn record_actions(&mut self, now: i64, trigger: Option<&str>, actions: &[DispatchAction]) {
+        use wire::DispatchEventKind as K;
+        for action in actions {
+            match action {
+                DispatchAction::Notify { finding_id, severity, rule_id } =>
+                    self.record(now, K::Notice, Some(finding_id), None, None, None, Some(rule_id), Some(severity.as_str())),
+                DispatchAction::EnqueuedTriage { job_id, role } =>
+                    self.record(now, K::Queued, trigger, Some(job_id.as_u64()), None, None, Some(role.role_name()), None),
+                DispatchAction::AskUser { finding_id } =>
+                    self.record(now, K::QuestionOpened, Some(finding_id), None, None, None, None, None),
+                DispatchAction::AskWithdrawn { finding_id } =>
+                    self.record(now, K::QuestionWithdrawn, Some(finding_id), None, None, None, None, None),
+                DispatchAction::Dropped { finding_id, reason } =>
+                    self.record(now, K::Dropped, Some(finding_id), None, None, None, Some(reason.as_str()), None),
+                DispatchAction::Starved { cause, .. } => {
+                    let detail = match cause {
+                        harw_dod_dispatch::StarvedCause::Breaker => "breaker",
+                        harw_dod_dispatch::StarvedCause::PartitionBudget => "partition-budget",
+                        harw_dod_dispatch::StarvedCause::UidReserve => "uid-reserve",
+                        harw_dod_dispatch::StarvedCause::GlobalBudget => "global-budget",
+                        harw_dod_dispatch::StarvedCause::ReserveExhausted => "reserve-exhausted",
+                    };
+                    self.record(now, K::Starved, trigger, None, None, None, Some(detail), Some("high"));
+                }
+                DispatchAction::Grouped { incident_id, finding_id } =>
+                    self.record(now, K::Grouped, Some(finding_id), None, None, Some(incident_id.as_u64()), None, None),
+                DispatchAction::Merged { from, into } =>
+                    self.record(now, K::Merged, trigger, Some(from.as_u64()), Some(into.as_u64()), None, None, None),
+            }
+        }
+    }
+
+    fn recent_journal(&self) -> wire::DispatchJournalPage {
+        wire::DispatchJournalPage {
+            retained_total: self.journal.len() as u32,
+            head_sequence: self.journal_head,
+            rows: self.journal.iter().skip(self.journal.len().saturating_sub(wire::MAX_RECENT_DISPATCH)).cloned().collect(),
+        }
     }
 }
 
@@ -370,6 +436,9 @@ impl DodWatch {
             // On first enable, baseline existing history rather than ask
             // about old loopback traffic. Expose that missing coverage.
             live.header.coverage_gap = tail.truncated || !tail.lines.is_empty();
+            if live.header.coverage_gap {
+                live.header.record(now, wire::DispatchEventKind::SourceGap, None, None, None, None, Some("initial-baseline"), None);
+            }
             live.header.ingest = head;
             live.header.initialized = true;
             changed = true;
@@ -379,21 +448,29 @@ impl DodWatch {
                 // Unknown history cannot reopen old questions or charge a
                 // partition again. Preserve the gap and start at a new head.
                 live.header.coverage_gap = true;
+                live.header.record(now, wire::DispatchEventKind::SourceGap, None, None, None, None, Some("cursor-gap"), None);
                 live.header.ingest = head;
                 changed = true;
             } else if !page.lines.is_empty() {
                 for line in &page.lines {
                     if let Some(finding) = project(line) {
-                        let _actions = live.dispatcher.offer(finding, now);
+                        let trigger = finding.finding_id.clone();
+                        let actions = live.dispatcher.offer(finding, now);
+                        live.header.record_actions(now, Some(&trigger), &actions);
                     } else {
                         live.header.skipped_unattributed = live.header.skipped_unattributed.saturating_add(1);
+                        live.header.record(now, wire::DispatchEventKind::Unattributed, Some(line.finding_id.as_str()), None, None, None, None, None);
                     }
                 }
                 live.header.ingest = page.cursor;
                 changed = true;
             }
         }
-        if !live.dispatcher.expire_questions(now).is_empty() { changed = true; }
+        let expired = live.dispatcher.expire_questions(now);
+        if !expired.is_empty() {
+            live.header.record_actions(now, None, &expired);
+            changed = true;
+        }
         if changed {
             if let Err(error) = self.ns.save(&live.header, &live.dispatcher) {
                 live.poisoned = true;
@@ -434,6 +511,7 @@ impl DodWatch {
             pending_total, as_of_unix: now, questions,
             recent_answers: live.header.receipts.iter().rev().take(wire::MAX_RECENT_ANSWERS)
                 .map(|row| row.result.clone()).collect(),
+            journal: Some(live.header.recent_journal()),
         };
         page.validate()?;
         Ok(page)
@@ -494,6 +572,13 @@ impl DodWatch {
         let receipt = wire::AnswerReceipt { request, accepted_unix: now, disposition };
         receipt.validate()?;
         let mut header = live.header.clone();
+        header.record_actions(now, Some(&receipt.request.ticket.finding_id), &actions);
+        let detail = match receipt.disposition {
+            wire::AnswerDisposition::SkippedCurrentTriage => "skipped-current-triage",
+            wire::AnswerDisposition::TriageQueued => "triage-queued",
+            wire::AnswerDisposition::TriageNotQueued => "triage-not-queued",
+        };
+        header.record(now, wire::DispatchEventKind::AnswerSaved, Some(&receipt.request.ticket.finding_id), None, None, None, Some(detail), None);
         if header.receipts.len() == wire::MAX_RECEIPTS { header.receipts.remove(0); }
         header.receipts.push(Receipt { actor: actor.to_owned(), result: receipt.clone() });
         if !authorized() { return Err(denied()); }
@@ -557,6 +642,11 @@ mod tests {
         let live = restored.live.lock().map_err(|_| invalid())?;
         assert_eq!(live.dispatcher.pending_questions(103).len(), 0);
         assert_eq!(live.dispatcher.queue_len(), 1);
+        let journal = live.header.recent_journal();
+        assert!(journal.valid());
+        assert!(journal.rows.iter().any(|row| row.kind == wire::DispatchEventKind::QuestionOpened));
+        assert!(journal.rows.iter().any(|row| row.kind == wire::DispatchEventKind::Queued));
+        assert!(journal.rows.iter().any(|row| row.kind == wire::DispatchEventKind::AnswerSaved));
         Ok(())
     }
 
@@ -572,6 +662,19 @@ mod tests {
         owner.ingest(tail(vec![line(3, 4)?, line(4, 3)?]), 102)?;
         assert_eq!(owner.inbox(102)?.skipped_unattributed, 1);
         Ok(())
+    }
+
+    #[test]
+    fn journal_retains_bounded_suffix_and_monotonic_head() {
+        let mut header = Header::fresh(12345);
+        for n in 0..(wire::MAX_DISPATCH_HISTORY + 10) {
+            header.record(n as i64, wire::DispatchEventKind::SourceGap, None, None, None, None, None, None);
+        }
+        assert_eq!(header.journal.len(), wire::MAX_DISPATCH_HISTORY);
+        let page = header.recent_journal();
+        assert!(page.valid());
+        assert_eq!(page.head_sequence, (wire::MAX_DISPATCH_HISTORY + 10) as u64);
+        assert_eq!(page.rows.len(), wire::MAX_RECENT_DISPATCH);
     }
 
     #[test]

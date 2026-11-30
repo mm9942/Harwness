@@ -27,6 +27,7 @@ import uniffi.harw_mobile_ffi.MobileDodAnswer
 import uniffi.harw_mobile_ffi.MobileDodAnswerRequest
 import uniffi.harw_mobile_ffi.MobileDodAnswerReceipt
 import uniffi.harw_mobile_ffi.MobileDodDisposition
+import uniffi.harw_mobile_ffi.MobileDodDispatchEvent
 import uniffi.harw_mobile_ffi.MobileDodQuestion
 import uniffi.harw_mobile_ffi.MobileDodSnapshot
 import uniffi.harw_mobile_ffi.MobileDodSensor
@@ -62,7 +63,7 @@ internal fun HomeDestinationSwitch(selected: HomeDestination, enabled: Boolean, 
     }
 }
 
-private enum class DodSection { Overview, Sensors, Findings, Decisions, Inbox }
+private enum class DodSection { Overview, Sensors, Findings, Incidents, Decisions, Inbox }
 
 @Composable
 internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, authorization: ApprovalAuthorization, startInInbox: Boolean = false, modifier: Modifier = Modifier) {
@@ -85,7 +86,7 @@ internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, author
         while (true) {
             loading = true
             read = connection.readDod(generation, includeVerdicts = section == DodSection.Decisions,
-                includeInbox = section == DodSection.Inbox || section == DodSection.Decisions || section == DodSection.Overview)
+                includeInbox = section in setOf(DodSection.Inbox, DodSection.Decisions, DodSection.Overview, DodSection.Incidents))
             loading = false
             delay(15_000)
         }
@@ -206,6 +207,23 @@ internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, author
                     if (snapshot.findings.isEmpty()) item { DodCard { Text("No findings in this page (${snapshot.findingsState}).") } }
                     items(snapshot.findings) { DodFindingCard(it) }
                 }
+                DodSection.Incidents -> {
+                    val journal = inbox?.journal
+                    val groups = journal?.rows.orEmpty().filter { it.kind == "grouped" && it.incidentId != null }.groupBy { it.incidentId }
+                    item { DodCard {
+                        Text("Recent incident membership", style = MaterialTheme.typography.titleMedium)
+                        Text("Derived only from retained dispatcher group events. Not an open/closed incident inventory.")
+                        if (journal == null) Text("Dispatcher history unavailable.")
+                        if (groups.isEmpty() && journal != null) Text("No incident membership events in this page.")
+                    } }
+                    items(groups.entries.toList().asReversed(), key = { "incident:" + it.key }) { (id, rows) ->
+                        DodCard {
+                            Text("Incident ${id}", style = MaterialTheme.typography.titleMedium)
+                            rows.mapNotNull { it.findingId }.distinct().forEach { Text("Finding: $it") }
+                            Text("Last membership event: ${dodTime(rows.last().atUnix)}")
+                        }
+                    }
+                }
                 DodSection.Decisions -> {
                     item { DodCard {
                         Text("Warden enablement: ${snapshot.warden}. No containment outcome inferred.")
@@ -214,6 +232,14 @@ internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, author
                     inbox?.recentAnswers?.takeIf { it.isNotEmpty() }?.let { receipts ->
                         item { DodCard { Text("Recent operator answers", style = MaterialTheme.typography.titleMedium) } }
                         items(receipts, key = { "answer:" + it.request.requestId }) { DodReceiptCard(it) }
+                    }
+                    inbox?.journal?.let { journal ->
+                        item { DodCard {
+                            Text("Dispatcher history", style = MaterialTheme.typography.titleMedium)
+                            Text("Showing ${journal.rows.size} of ${journal.retainedTotal} retained events · head ${journal.headSequence}")
+                            Text("Bounded routing history; older events may be missing.")
+                        } }
+                        items(journal.rows.asReversed(), key = { "dispatch:" + it.sequence }) { DodDispatchCard(it) }
                     }
                     val page = snapshot.verdicts
                     if (page == null) item { DodCard { Text("Verdict history not offered or still loading.") } }
@@ -345,5 +371,19 @@ private fun DodReceiptCard(receipt: MobileDodAnswerReceipt) {
         Text(answerLabel(receipt.request.answer))
         Text("Finding: ${receipt.request.ticket.findingId}", style = MaterialTheme.typography.bodySmall)
         Text(dodTime(receipt.acceptedUnix), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun DodDispatchCard(row: MobileDodDispatchEvent) {
+    DodCard {
+        Text(row.kind.replace('-', ' '), style = MaterialTheme.typography.titleMedium)
+        row.detail?.let { Text(it) }
+        row.severity?.let { Text("Severity: $it") }
+        row.findingId?.let { Text("Finding: $it") }
+        row.jobId?.let { Text("Job: $it") }
+        row.relatedJobId?.let { Text("Merged into: $it") }
+        row.incidentId?.let { Text("Incident: $it") }
+        Text(dodTime(row.atUnix), style = MaterialTheme.typography.bodySmall)
     }
 }
