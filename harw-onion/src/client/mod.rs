@@ -7,9 +7,9 @@
 
 mod isolation;
 mod retry;
+pub(crate) mod runtime;
 #[cfg(all(feature = "vpn-client", unix))]
 pub(super) mod vpn;
-pub(crate) mod runtime;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -108,7 +108,8 @@ impl OnionClient {
         locator: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, timeout, false, None).await
+        self.dial_inner(locator, isolation::Purpose::Session, timeout, false, None)
+            .await
     }
 
     /// Opens a Tor stream with one fresh-circuit retry for a transient error
@@ -118,7 +119,8 @@ impl OnionClient {
         locator: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, timeout, true, None).await
+        self.dial_inner(locator, isolation::Purpose::Session, timeout, true, None)
+            .await
     }
 
     /// Bounds cold bootstrap and circuit establishment independently.
@@ -128,21 +130,38 @@ impl OnionClient {
         bootstrap_timeout: Duration,
         dial_timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, bootstrap_timeout, true, Some(dial_timeout))
-            .await
+        self.dial_inner(
+            locator,
+            isolation::Purpose::Session,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
     }
 
     /// Dials the selected v3 service and preserves its route provenance.
     pub async fn dial_files(
-        &self, locator: &OnionLocator, bootstrap_timeout: Duration, dial_timeout: Duration,
+        &self,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
     ) -> Result<crate::DialedOnionStream, OnionError> {
-        self.dial_with_bootstrap_budget(locator, bootstrap_timeout, dial_timeout)
-            .await.map(crate::DialedOnionStream)
+        self.dial_inner(
+            locator,
+            isolation::Purpose::Files,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(crate::DialedOnionStream)
     }
 
     async fn dial_inner(
         &self,
         locator: &OnionLocator,
+        purpose: isolation::Purpose,
         timeout: Duration,
         retry: bool,
         dial_timeout: Option<Duration>,
@@ -150,7 +169,7 @@ impl OnionClient {
         let deadline = Instant::now() + timeout;
         let attempt = |deadline: Instant| async move {
             let connect = |fresh| async move {
-                let prefs = isolation::preferences(locator, fresh);
+                let prefs = isolation::preferences(locator, purpose, fresh);
                 if fresh {
                     tracing::debug!(onion = %locator.redacted(), "retrying with a fresh onion circuit");
                 }

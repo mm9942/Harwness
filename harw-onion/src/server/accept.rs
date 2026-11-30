@@ -2,11 +2,17 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
-use futures::{Stream, StreamExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use futures::{FutureExt, Stream, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
-use tor_cell::relaycell::msg::Connected;
+use tor_cell::relaycell::msg::{Connected, End, EndReason};
 use tor_hsservice::{RendRequest, StreamRequest};
 use tor_proto::stream::IncomingStreamRequest;
 use tracing::debug;
@@ -23,7 +29,7 @@ pub(super) struct AcceptCtx<H> {
     pub(super) stream_slots: Arc<Semaphore>,
 }
 
-/// Why a stream request closes its circuit.
+/// Why a stream request cannot be admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Refusal {
     /// BEGIN_DIR, RESOLVE or another non-BEGIN request.
@@ -146,7 +152,7 @@ async fn serve_circuit<H, F>(
 /// Accepts one stream request or shuts the circuit down. Returns `false`
 /// when the circuit was shut down.
 async fn admit_stream<H, F>(
-    ctx: &AcceptCtx<H>,
+    ctx: &Arc<AcceptCtx<H>>,
     handlers: &mut JoinSet<()>,
     request: StreamRequest,
 ) -> bool
@@ -158,37 +164,151 @@ where
         IncomingStreamRequest::Begin(begin) => Some(begin.port()),
         _ => None,
     };
-    let admitted = stream_verdict(
+    let decision = stream_verdict(
         begin_port,
         ctx.virtual_port,
         handlers.len(),
         ctx.limits.max_streams_per_circuit,
-    )
-    .map_err(Refusal::as_str)
-    .and_then(|()| {
-        Arc::clone(&ctx.stream_slots)
-            .try_acquire_owned()
-            .map_err(|_| "global stream limit reached")
-    });
-    let stream_permit = match admitted {
-        Ok(permit) => permit,
-        Err(reason) => {
-            debug!(reason, "closing onion circuit");
-            let _ = request.shutdown_circuit();
-            return false;
-        }
+    );
+    if let Err(reason @ (Refusal::NotBegin | Refusal::WrongPort)) = decision {
+        debug!(reason = reason.as_str(), "closing onion circuit");
+        let _ = request.shutdown_circuit();
+        return false;
+    }
+    let permit = decision
+        .ok()
+        .and_then(|()| Arc::clone(&ctx.stream_slots).try_acquire_owned().ok());
+    let Some(permit) = permit else {
+        debug!("rejecting excess Onion stream");
+        let _ = request
+            .reject(End::new_with_reason(EndReason::RESOURCELIMIT))
+            .await;
+        return true;
     };
+
     match request.accept(Connected::new_empty()).await {
         Ok(data_stream) => {
             let stream: OnionStream = Box::pin(data_stream);
-            let work = (ctx.handler)(stream);
-            handlers.spawn(async move {
-                work.await;
-                drop(stream_permit);
-            });
+            handlers.spawn(serve_stream(Arc::clone(ctx), stream, permit));
             debug!("onion stream accepted");
         }
         Err(e) => debug!(error = %e, "onion stream accept failed"),
     }
     true
+}
+
+// A handler can transfer ownership to another task (HTTP 101 does this).
+// Keep the circuit's request receiver and admission slot alive until the
+// upgraded socket, including any split read/write halves, is actually gone.
+struct AcceptedIo {
+    stream: OnionStream,
+    _closed: oneshot::Sender<()>,
+    _slot: Arc<OwnedSemaphorePermit>,
+}
+
+impl AsyncRead for AcceptedIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.stream.as_mut().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for AcceptedIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.stream.as_mut().poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream.as_mut().poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream.as_mut().poll_shutdown(cx)
+    }
+}
+
+async fn serve_stream<H, F>(ctx: Arc<AcceptCtx<H>>, io: OnionStream, slot: OwnedSemaphorePermit)
+where
+    H: Fn(OnionStream) -> F + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let slot = Arc::new(slot);
+    let (closed, wait_for_close) = oneshot::channel();
+    let stream = Box::pin(AcceptedIo {
+        stream: io,
+        _closed: closed,
+        _slot: Arc::clone(&slot),
+    });
+    // Keep the per-circuit task alive if a handler unwinds after handing off
+    // the socket. Propagate the original panic when the socket has closed.
+    let handler = std::panic::AssertUnwindSafe(async move { (ctx.handler)(stream).await });
+    let result = handler.catch_unwind().await;
+    let _ = wait_for_close.await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    async fn upgraded_socket()
+    -> TestResult<(Arc<Semaphore>, tokio::task::JoinHandle<()>, OnionStream)> {
+        let slots = Arc::new(Semaphore::new(1));
+        let (send, mut recv) = tokio::sync::mpsc::channel(1);
+        let ctx = Arc::new(AcceptCtx {
+            handler: move |stream| {
+                let send = send.clone();
+                async move {
+                    let _ = send.send(stream).await;
+                }
+            },
+            limits: AcceptLimits::default(),
+            virtual_port: 443,
+            stream_slots: slots.clone(),
+        });
+        let (io, _peer) = tokio::io::duplex(64);
+        let handler = tokio::spawn(serve_stream(
+            ctx,
+            Box::pin(io),
+            slots.clone().try_acquire_owned()?,
+        ));
+        let socket = recv.recv().await.ok_or("upgrade failed")?;
+        Ok((slots, handler, socket))
+    }
+
+    #[tokio::test]
+    async fn upgraded_socket_owns_admission_until_last_half_drops() -> TestResult {
+        let (slots, handler, socket) = upgraded_socket().await?;
+        let (read, write) = tokio::io::split(socket);
+        drop(read);
+        assert_eq!(slots.available_permits(), 0);
+        assert!(!handler.is_finished());
+        drop(write);
+        tokio::time::timeout(Duration::from_secs(2), handler).await??;
+        assert_eq!(slots.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upgraded_socket_owns_admission_after_monitor_aborts() -> TestResult {
+        let (slots, handler, socket) = upgraded_socket().await?;
+        handler.abort();
+        assert!(handler.await.is_err_and(|error| error.is_cancelled()));
+        assert_eq!(slots.available_permits(), 0);
+        drop(socket);
+        assert_eq!(slots.available_permits(), 1);
+        Ok(())
+    }
 }

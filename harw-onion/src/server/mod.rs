@@ -41,11 +41,9 @@ pub struct AcceptLimits {
     /// Maximum number of concurrent rendezvous circuits; further rendezvous
     /// requests are rejected before any circuit is built.
     pub max_circuits: usize,
-    /// Maximum number of concurrent streams on one circuit; one more closes
-    /// the circuit (also configured in arti).
+    /// Maximum accepted streams on one circuit; excess requests receive END.
     pub max_streams_per_circuit: u32,
-    /// Maximum number of concurrent streams over all circuits; when exhausted
-    /// the requesting circuit is closed.
+    /// Maximum accepted streams across all circuits; excess requests receive END.
     pub max_streams: usize,
     /// A circuit without live streams for this long is dropped.
     pub circuit_idle: Duration,
@@ -138,14 +136,19 @@ const _: () = {
 impl OnionServer {
     /// Launch a service whose handler receives proof of actual Onion ingress.
     pub async fn launch_verified<P, H, F>(
-        config: OnionServerConfig, progress: P, handler: H,
+        config: OnionServerConfig,
+        progress: P,
+        handler: H,
     ) -> Result<Self, OnionError>
     where
         P: FnMut(&BootstrapProgress) + Send + 'static,
         H: Fn(crate::AcceptedOnionStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::launch(config, progress, move |stream| handler(crate::AcceptedOnionStream(stream))).await
+        Self::launch(config, progress, move |stream| {
+            handler(crate::AcceptedOnionStream(stream))
+        })
+        .await
     }
 
     /// Bootstraps Tor, launches the onion service and starts accepting.
@@ -316,9 +319,18 @@ impl Drop for OnionServer {
 pub(crate) fn service_config(config: &OnionServerConfig) -> Result<OnionServiceConfig, OnionError> {
     let nickname = HsNickname::new(config.nickname.clone())
         .map_err(|e| OnionError::Config(format!("onion service nickname: {e}")))?;
+    const PENDING_STREAM_HEADROOM: u32 = 16;
     OnionServiceConfigBuilder::default()
         .nickname(nickname)
-        .max_concurrent_streams_per_circuit(config.limits.max_streams_per_circuit)
+        // Arti's filter counts queued BEGINs before accept.rs can respond and
+        // closes the circuit at its limit. Allow a bounded rejection queue
+        // above the accepted-stream quota. Arti still cuts an excessive burst.
+        .max_concurrent_streams_per_circuit(
+            config
+                .limits
+                .max_streams_per_circuit
+                .saturating_add(PENDING_STREAM_HEADROOM),
+        )
         .build()
         .map_err(|e| OnionError::Config(e.to_string()))
 }

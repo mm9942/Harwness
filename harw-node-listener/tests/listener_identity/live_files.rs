@@ -8,7 +8,7 @@ use aws_lc_rs::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
-use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
+use harw_onion::{AcceptLimits, OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
 use harw_protocol::{ClientCaps, SessionPort, cloud_files::*, session_wire::features};
 use harw_session_remote::{
     ConnectOptions, NodeEndpoint, RemotePort, connect_node, connect_node_onion_over,
@@ -127,6 +127,20 @@ impl Source {
         std::net::SocketAddr,
         tokio::sync::oneshot::Sender<()>,
     )> {
+        self.serve_with_limits(phone, fingerprint, AcceptLimits::default())
+            .await
+    }
+
+    async fn serve_with_limits(
+        &self,
+        phone: &TestNode,
+        fingerprint: [u8; 32],
+        limits: AcceptLimits,
+    ) -> TestResult<(
+        OnionServer,
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+    )> {
         let dir = self.root.path();
         let host = open_host(dir)?;
         if self.owner_root {
@@ -166,7 +180,8 @@ impl Source {
                 })
                 .await
         });
-        let config = OnionServerConfig::new(dir.join("tor-state"), dir.join("tor-cache"));
+        let mut config = OnionServerConfig::new(dir.join("tor-state"), dir.join("tor-cache"));
+        config.limits = limits;
         let onion = OnionServer::launch_verified(
             config,
             |_| {},
@@ -572,5 +587,93 @@ async fn live_owner_root_cloud_files() -> TestResult {
             .await
             .is_err()
     );
+    Ok(())
+}
+
+async fn connect_chat(
+    tor: &OnionClient,
+    onion: &OnionServer,
+    source: &Source,
+    phone: &TestNode,
+) -> TestResult<RemotePort> {
+    let stream = tor
+        .dial_with_bootstrap_budget(onion.locator(), NETWORK, SESSION)
+        .await?;
+    let mut pins = PinnedPeers::new();
+    pins.pin_identity(&source.node.identity)?;
+    let mut chat_options = ConnectOptions::new("active chat");
+    chat_options.limits.hello_timeout = SESSION;
+    Ok(RemotePort::new(
+        harw_session_remote::conn::connect_node_over(
+            stream,
+            &source.node.id,
+            &phone.local,
+            &pins,
+            chat_options,
+            &ClientOptions {
+                handshake_timeout: SESSION,
+                ..ClientOptions::default()
+            },
+        )
+        .await?,
+    ))
+}
+
+/// The Android chat and file browser reuse one Arti client and signer, and
+/// operate independent Session websockets against the same Onion locator.
+#[ignore = "requires real Tor and the unprivileged temporary publisher fixture"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_chat_survives_second_files_stream_after_circuit_idle() -> TestResult {
+    let admin =
+        PathBuf::from(std::env::var_os("HARW_FILES_TEST_ADMIN").ok_or("missing fixture binary")?);
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("missing home")?);
+    let phone = new_node("concurrent-phone")?;
+    let key =
+        harw_node_transport::node_key_fingerprint(&phone.identity.public_key).ok_or("bad pin")?;
+    let source = Source::new("concurrent-source", 1, &admin, &home)?;
+    let tor = OnionClient::launch(&OnionClientConfig::new(
+        source.root.path().join("client-state"),
+        source.root.path().join("client-cache"),
+    ))?;
+    let idle = Duration::from_secs(2);
+    let (onion, _, _stop) = source
+        .serve_with_limits(
+            &phone,
+            key,
+            AcceptLimits {
+                circuit_idle: idle,
+                max_streams_per_circuit: 2,
+                max_streams: 3,
+                ..AcceptLimits::default()
+            },
+        )
+        .await?;
+    let chat = connect_chat(&tor, &onion, &source, &phone).await?;
+    chat.list().await?;
+    tokio::time::sleep(idle * 2).await;
+    // A second session-purpose stream on the original circuit is the path
+    // used by existing clients. A third BEGIN exceeds this fixture's quota.
+    let held = connect_chat(&tor, &onion, &source, &phone).await?;
+    assert!(tor.dial(onion.locator(), SESSION).await.is_err());
+    chat.list().await?;
+    let files = connect_files(&tor, &onion, &source.node, &phone).await;
+    let chat_after_open = tokio::time::timeout(SESSION, chat.list()).await?;
+    let files = files
+        .map_err(|error| format!("file dial: {error}; original chat RPC: {chat_after_open:?}"))?;
+    chat_after_open?;
+    let (catalog, _) = tokio::try_join!(files.cloud_files(FilesCommand::ListExports), chat.list())?;
+    assert!(matches!(catalog, FilesReply::Exports {exports} if exports.is_empty()));
+    // Chat and the held stream occupy the session circuit. Files reached
+    // the same source on its own circuit and filled the last global slot.
+    assert!(
+        tor.dial_files(onion.locator(), NETWORK, SESSION)
+            .await
+            .is_err()
+    );
+    chat.list().await?;
+    drop(held);
+    drop(files);
+    tokio::time::sleep(idle * 2).await;
+    chat.list().await?;
     Ok(())
 }

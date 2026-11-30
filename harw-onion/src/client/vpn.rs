@@ -19,6 +19,7 @@ use tor_rtcompat::{
     CompoundRuntime, NetStreamListener, NetStreamProvider, RuntimeSubstExt, StreamOps,
 };
 
+use super::isolation::{Purpose, preferences};
 use super::runtime::{client_config_builder, install_crypto_provider, map_arti_error};
 use crate::{BootstrapProgress, OnionClientConfig, OnionError, OnionLocator, OnionStream};
 
@@ -84,7 +85,7 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        let preferences = super::isolation::preferences(target, false);
+        let preferences = preferences(target, Purpose::Session, false);
         self.dial(
             &self.hub,
             target.host(),
@@ -97,9 +98,20 @@ impl ProtectedOnionClient {
 
     /// Preserves the authenticated Onion route for the session adapter.
     pub async fn dial_hub_files(
-        &self, target: &OnionLocator, timeout: Duration,
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
     ) -> Result<crate::DialedOnionStream, OnionError> {
-        self.dial_hub(target, timeout).await.map(crate::DialedOnionStream)
+        let preferences = preferences(target, Purpose::Files, false);
+        self.dial(
+            &self.hub,
+            target.host(),
+            target.port(),
+            preferences,
+            timeout,
+        )
+        .await
+        .map(crate::DialedOnionStream)
     }
 
     pub async fn dial_app_onion(
