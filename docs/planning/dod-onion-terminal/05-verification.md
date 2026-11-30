@@ -6,7 +6,8 @@
 | D1 F6 | source patch + tests written | cargo test -p harw-sentinel listener_history and listener_state; actual results pending |
 | T1 bounded frame primitives | source patch + tests written | cargo test -p harw-protocol terminal; no endpoint/feature negotiation |
 | D1 F7 | source patch + tests written | bounded runtime layout watch; CI/real host pending |
-| D1 other findings/D2 | planned | review F1/F3/F8, fixtures, real host |
+| D1 F8 | source patch + tests written | resolved target/build TCB allowlist and native dependency hull; full gate pending |
+| D1 other findings/D2 | planned | review F1/F3, fixtures, real host |
 | D3 | planned | dispatcher consumer + durable verdict tests |
 | D4 | planned | Escalator, polkit, Warden factory, architecture gates, VM |
 | T1 PTY/T2/T3 | planned | dependency and privilege review, Linux e2e |
