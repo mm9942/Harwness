@@ -1224,10 +1224,20 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // PL-100 WP1.6: eine verworfene Listener-Historie wird nie still neu
     // gelernt (vor dem ersten Zyklus, wie der Landlock-Fall).
     record_listener_load_failure(&rules, &mut sentinel, Timestamp::now());
+    let advisory = cli.advisory_config();
 
     loop {
         let newly_degraded = container_watch.poll(&cli.cgroup_root);
-        record_unsupported_container_layouts(&newly_degraded, &mut sentinel, Timestamp::now());
+        let now = Timestamp::now();
+        record_unsupported_container_layouts(&newly_degraded, &mut sentinel, now);
+        if let Some(health) = health.as_mut() {
+            health.note_coverage(source_coverage(
+                &container_watch,
+                advisory.as_ref(),
+                inbox.is_some(),
+                now,
+            ));
+        }
         poll_once(
             &mut sentinel,
             inbox.as_ref(),
@@ -1242,6 +1252,36 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
             return Ok(());
         }
         std::thread::sleep(timing.interval());
+    }
+}
+
+fn source_coverage(
+    containers: &container_plan::UnsupportedLayoutWatch,
+    advisory: Option<&harw_dod_advisory::AdvisoryConfig>,
+    ipc_listener: bool,
+    now: Timestamp,
+) -> health_export::Coverage {
+    use container_plan::{LayoutCoverage, UnsupportedLayout};
+    use harw_dod_advisory::DatabaseFreshness;
+
+    let advisory_db = match advisory.map(|config| config.database_freshness(now)) {
+        None => "disabled",
+        Some(DatabaseFreshness::Missing) => "missing",
+        Some(DatabaseFreshness::Degraded) => "degraded",
+        Some(DatabaseFreshness::Stale(_)) => "stale",
+        Some(DatabaseFreshness::Fresh(_)) => "fresh",
+    };
+    let docker_cgroupfs = match containers.coverage(UnsupportedLayout::DockerCgroupfs) {
+        LayoutCoverage::Disabled => "disabled",
+        LayoutCoverage::NotDetected => "not_detected",
+        LayoutCoverage::Unsupported => "unsupported",
+        LayoutCoverage::Degraded => "degraded",
+    };
+    health_export::Coverage {
+        filesystem: "unsupported",
+        advisory_db,
+        docker_cgroupfs,
+        ipc_listener: if ipc_listener { "available" } else { "missing" },
     }
 }
 
@@ -1595,6 +1635,10 @@ fn run_print_sandbox(
     let state_files = [
         ("throttle", throttle_state_path(&home)),
         ("listener-history", listener_state_path(&home)),
+        (
+            "listener-installation-witness",
+            home.join(listener_state::INSTALLATION_WITNESS_FILE_NAME),
+        ),
     ];
     write_sandbox_report(out, &prepared, &peers, peer_source, &state_files)?;
     let (containers, container_source) =
@@ -1882,9 +1926,10 @@ fn check_export_destinations(cli: &Cli, home: &Path) -> Result<(), export::Expor
         })?;
     let throttle_state = throttle_state_path(&state_dir);
     let listener_history = listener_state_path(&state_dir);
+    let listener_witness = state_dir.join(listener_state::INSTALLATION_WITNESS_FILE_NAME);
     let socket = ipc_socket_path(cli, &state_dir);
     let health = cli.resolved_health_export();
-    let mut destinations = Vec::with_capacity(5);
+    let mut destinations = Vec::with_capacity(6);
     if let Some(findings) = cli.findings_export.as_deref() {
         destinations.push(export::Destination::findings(findings));
     }
@@ -1898,6 +1943,10 @@ fn check_export_destinations(cli: &Cli, home: &Path) -> Result<(), export::Expor
     destinations.push(export::Destination::state(
         "listener history",
         &listener_history,
+    ));
+    destinations.push(export::Destination::state(
+        "listener installation witness",
+        &listener_witness,
     ));
     export::validate_export_path("ipc socket", &socket)?;
     if socket
@@ -2494,6 +2543,11 @@ mod tests {
              closing a oneshot channel\n",
         )
         .map_err(ctx("write advisory"))?;
+        std::fs::write(
+            db.join(harw_dod_advisory::DATABASE_FRESHNESS_FILE),
+            format!("{}\n", Timestamp::now()),
+        )
+        .map_err(ctx("write database update witness"))?;
         let project = base.join("project");
         std::fs::create_dir(&project).map_err(ctx("project dir"))?;
         let lockfile = project.join("Cargo.lock");
@@ -4126,6 +4180,135 @@ egress_allow_cidrs = []
     /// Ein JSON-Wert unter `path` (Objektschlüssel), ohne Indexoperator.
     fn json_at<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a serde_json::Value> {
         path.iter().try_fold(value, |value, key| value.get(*key))
+    }
+
+    #[test]
+    fn test_deleted_listener_history_is_not_a_first_install() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("home"))?;
+        let export_dir = home.path().join("export");
+        std::fs::create_dir(&export_dir).map_err(ctx("export dir"))?;
+        let findings = export_dir.join("findings.jsonl");
+        let cli = export_cli(home.path(), &findings)?;
+        let settings = DodSettings::builtin_defaults();
+
+        let first = start_with(
+            &cli,
+            &settings,
+            home.path(),
+            vec![listener_opened(22)],
+            None,
+        )?;
+        assert_eq!(first.written(), 0, "a first installation learns quietly");
+        std::fs::remove_file(listener_state_path(home.path())).map_err(ctx("delete history"))?;
+
+        start_with(
+            &cli,
+            &settings,
+            home.path(),
+            vec![listener_opened(4444)],
+            None,
+        )?;
+        let lines = client_lines(&findings)?;
+        assert!(lines.iter().any(|line| line.rule_id == "listener-new"));
+        assert!(lines.iter().any(|line| line.rule_id == "sensor-degraded"));
+        assert!(stored_listener_history(home.path())?.is_primed());
+        Ok(())
+    }
+
+    #[test]
+    fn test_coverage_reports_probe_and_advisory_state_without_findings() -> TestResult {
+        use harw_dod_client::{CoverageState, SourceCoverage};
+        let home = tempfile::tempdir().map_err(ctx("fixture"))?;
+        let db_path = home.path().join("advisories");
+        std::fs::create_dir_all(db_path.join("crates")).map_err(ctx("database fixture"))?;
+        let advisory = harw_dod_advisory::AdvisoryConfig {
+            lockfiles: Vec::new(),
+            db_path,
+            max_advisories: 1,
+        };
+        let plan = container_plan::plan(ContainerSensorMode::Auto, home.path(), home.path());
+        let mut watch = container_plan::UnsupportedLayoutWatch::from_plan(&plan);
+        let health_path = home.path().join("health.json");
+        let mut health =
+            health_export::HealthExporter::new(health_path.clone(), Default::default());
+        let now = Timestamp::from_second(1_700_000_000).map_err(ctx("clock"))?;
+        let mut report = |watch: &container_plan::UnsupportedLayoutWatch,
+                          advisory: Option<&harw_dod_advisory::AdvisoryConfig>,
+                          ipc|
+         -> TestResult<SourceCoverage> {
+            health.note_coverage(source_coverage(watch, advisory, ipc, now));
+            assert!(health.record_cycle(
+                &harw_observe::NullSink,
+                &[],
+                &[],
+                Default::default(),
+                Default::default(),
+                now,
+            ));
+            harw_dod_client::read_health(&health_path)
+                .map_err(ctx("parse health export"))?
+                .and_then(|report| report.coverage)
+                .ok_or(TestError::Missing("source coverage"))
+        };
+
+        assert_eq!(
+            report(&watch, None, false)?,
+            SourceCoverage {
+                filesystem: CoverageState::Unsupported,
+                advisory_db: CoverageState::Disabled,
+                docker_cgroupfs: CoverageState::NotDetected,
+                ipc_listener: CoverageState::Missing,
+            }
+        );
+        assert_eq!(
+            report(&watch, Some(&advisory), true)?.advisory_db,
+            CoverageState::Missing
+        );
+
+        std::fs::create_dir(home.path().join("docker")).map_err(ctx("late layout"))?;
+        assert_eq!(
+            watch.poll(home.path()),
+            [container_plan::UnsupportedLayout::DockerCgroupfs]
+        );
+        let witness = advisory
+            .db_path
+            .join(harw_dod_advisory::DATABASE_FRESHNESS_FILE);
+        std::fs::write(&witness, "2023-10-01T00:00:00Z\n").map_err(ctx("stale witness"))?;
+        assert_eq!(
+            report(&watch, Some(&advisory), true)?,
+            SourceCoverage {
+                filesystem: CoverageState::Unsupported,
+                advisory_db: CoverageState::Stale,
+                docker_cgroupfs: CoverageState::Unsupported,
+                ipc_listener: CoverageState::Available,
+            }
+        );
+        std::fs::write(&witness, "2023-11-14T22:13:21Z\n").map_err(ctx("future witness"))?;
+        assert_eq!(
+            report(&watch, Some(&advisory), true)?.advisory_db,
+            CoverageState::Degraded
+        );
+        std::fs::write(&witness, "2023-11-14T22:13:20Z\n").map_err(ctx("fresh witness"))?;
+        assert_eq!(
+            report(&watch, Some(&advisory), true)?.advisory_db,
+            CoverageState::Fresh
+        );
+        assert!(
+            watch.poll(&witness).is_empty(),
+            "one impaired episode does not repeat the finding"
+        );
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::Degraded
+        );
+        std::fs::remove_dir(home.path().join("docker"))
+            .map_err(ctx("remove unsupported layout"))?;
+        assert!(watch.poll(home.path()).is_empty());
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::NotDetected
+        );
+        Ok(())
     }
 
     /// PL-100 WP1.6: eine unbrauchbare gespeicherte Historie bricht den

@@ -4,20 +4,14 @@
 # byte-identically into harw-install (`deployment::DEPLOYMENT_ASSETS`) and
 # installed by harw-dod/scripts/install.sh. There is no second copy.
 #
-# Pulls up the observation units only: the unprivileged sentinel, the eBPF
-# probe and the fanotify probe. Deliberately no edge to
-# harw-warden.service/.socket (enforcement is a separate, explicit opt-in:
-# `make -C harw-dod enable-warden`).
-#
-# PL-100 WP1.6: harw-probe-fs belongs to the target since its watch scope
-# comes from /etc/harw-dod/config.toml ([probe_fs]) or its built-in defaults
-# (the persistence locations of the persistence-write rule) instead of a
-# placeholder --scope-root.
+# Pulls up the unprivileged Sentinel and eBPF probe.
+# The filesystem probe is unavailable pending a descriptor-free source.
+# The Warden has its own explicit activation path.
 
 [Unit]
 Description=Harw-DoD observation
-Wants=harw-sentinel.service harw-probe-bpf.service harw-probe-fs.service
-After=harw-sentinel.service harw-probe-bpf.service harw-probe-fs.service
+Wants=harw-sentinel.service harw-probe-bpf.service
+After=harw-sentinel.service harw-probe-bpf.service
 
 [Install]
 WantedBy=multi-user.target

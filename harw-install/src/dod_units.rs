@@ -15,7 +15,7 @@
 //! | Binary | Klasse | Fähigkeiten dieser Unit |
 //! |---|---|---|
 //! | `harw-sentinel` | unprivilegiert | keine (`CapabilityBoundingSet=` leer) |
-//! | `harw-probe-fs` | fanotify | genau `CAP_SYS_ADMIN` |
+//! | `harw-probe-fs` | unverfügbar (PL-100 F1) | keine |
 //! | `harw-probe-bpf` | eBPF | genau `CAP_BPF CAP_PERFMON` |
 //! | `harw-probe-netlink` | Audit-Netlink (lesend) | genau `CAP_AUDIT_READ` |
 //! | `harw-warden` | systemd-Socket, kein IP | genau `CAP_DAC_OVERRIDE` (`CAP_NET_ADMIN` nur per Isolations-Drop-in) |
@@ -121,7 +121,7 @@ pub const UNIT_CLASSES: &[UnitClass] = &[
     UnitClass {
         binary: "harw-probe-fs",
         service_file: "harw-probe-fs.service",
-        expected_capabilities: &["CAP_SYS_ADMIN"],
+        expected_capabilities: &[],
     },
     UnitClass {
         binary: "harw-probe-bpf",

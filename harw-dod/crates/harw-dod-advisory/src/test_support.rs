@@ -62,8 +62,13 @@ impl Fixture {
         file_name: &str,
         content: &str,
     ) -> TestResult<PathBuf> {
-        let dir = self.db().join("crates").join(krate);
+        let db = self.db();
+        let dir = db.join("crates").join(krate);
         fs::create_dir_all(&dir).map_err(ctx("Crate-Verzeichnis anlegen"))?;
+        let witness = db.join(crate::DATABASE_FRESHNESS_FILE);
+        if !witness.exists() {
+            fs::write(witness, "2023-11-14T22:13:20Z\n").map_err(ctx("write witness"))?;
+        }
         let path = dir.join(file_name);
         fs::write(&path, content).map_err(ctx("Advisory schreiben"))?;
         Ok(path)
