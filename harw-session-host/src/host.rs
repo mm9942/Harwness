@@ -163,6 +163,7 @@ const HOST_FEATURES: &[&str] = &[
     features::EXACT_REWIND_RECEIPT_V1,
     features::EXACT_TURN_INTERRUPT_V1,
     features::CLOUD_FILES_V1,
+    features::DOD_READ_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
@@ -282,6 +283,7 @@ struct HostInner {
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
     cloud_library: std::sync::OnceLock<Arc<CloudLibrary>>,
+    dod_read: std::sync::OnceLock<crate::dod_read::DodReadService>,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     revoked_devices: Mutex<HashSet<DeviceId>>,
     revoked_connections: Mutex<HashSet<ConnectionId>>,
@@ -396,6 +398,7 @@ impl SessionHost {
                 #[cfg(all(target_os = "linux", feature = "onion-files"))]
                 cloud_files: std::sync::OnceLock::new(),
                 cloud_library: std::sync::OnceLock::new(),
+                dod_read: std::sync::OnceLock::new(),
                 slots: Mutex::new(HashMap::new()),
                 revoked_devices: Mutex::new(HashSet::new()),
                 revoked_connections: Mutex::new(HashSet::new()),
@@ -594,6 +597,8 @@ impl SessionHost {
             #[cfg(all(target_os = "linux", feature = "onion-files"))]
             files_session: None,
             cloud_files: AtomicBool::new(false),
+            dod_read_negotiated: AtomicBool::new(false),
+            dod_read_current: None,
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
             direct_owner_status: None,
@@ -1879,6 +1884,8 @@ pub struct HostConnection {
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     files_session: Option<FilesSession>,
     cloud_files: AtomicBool,
+    dod_read_negotiated: AtomicBool,
+    dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
     direct_owner_status: Option<owner_relay::DirectOwnerStatus>,
@@ -2021,6 +2028,20 @@ impl HostConnection {
         let tenant = slot.lock()?.record.tenant.clone();
         admit(&self.identity, granted, tenant.as_ref(), need)?;
         Ok(slot)
+    }
+
+    /// Bind an explicit DoD read grant only on a verified accepted Onion stream.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn bind_dod_read(&mut self, _ingress: &harw_onion::AcceptedOnionIngress,
+        current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        if self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity)) && current() {
+            self.dod_read_current = Some(current);
+        }
+    }
+
+    fn dod_read_admitted(&self) -> bool {
+        self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity))
+            && self.dod_read_current.as_ref().is_some_and(|current| current())
     }
 
     /// Bind only the session derived from this exact accepted Onion stream.
@@ -2234,6 +2255,8 @@ impl HostConnection {
                         && caps.observe && self.host.direct_owner_placement.get().is_none()
                         && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::is_live)
                         && self.host.user_memberships.get().is_some(),
+                    features::DOD_READ_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
+                        && caps.observe && self.dod_read_admitted(),
                     features::CLOUD_FILES_V1 => wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
                         && self.cloud_files_admitted(),
                     features::CLOUD_LIBRARY_V1 => wire_minor >= CLOUD_LIBRARY_WIRE_MINOR
@@ -2319,6 +2342,8 @@ impl HostConnection {
             .any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1), Ordering::SeqCst);
         self.manual_cloud_work.store(granted_features.iter()
             .any(|feature| feature == features::MANUAL_CLOUD_WORK_V1), Ordering::SeqCst);
+        self.dod_read_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_READ_V1), Ordering::Release);
         self.cloud_files.store(granted_features.iter()
             .any(|feature| feature == features::CLOUD_FILES_V1), Ordering::SeqCst);
         self.cloud_library.store(granted_features.iter()
@@ -4621,6 +4646,32 @@ fn port<T: Send + 'static>(result: Result<T, HostError>) -> PortFuture<'static, 
 }
 
 impl SessionPort for HostConnection {
+    fn dod_snapshot(&self, _request: harw_protocol::dod::SnapshotRequest)
+        -> PortFuture<'_, harw_protocol::dod::Snapshot> {
+        Box::pin(async move {
+            let caps = self.granted()?;
+            if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
+                || !self.dod_read_admitted() || self.host.is_draining() {
+                return Err(PortError::Denied("DoD read unavailable".into()));
+            }
+            // Fixed global limit; no unbounded blocking workers on slow exports.
+            static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD read busy".into()))?;
+            let service = self.host.dod_read.get().ok_or(PortError::NotFound)?;
+            let read = Arc::clone(&service.read);
+            let snapshot = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                read()
+            }).await.map_err(|_| PortError::Busy("DoD read failed".into()))??;
+            self.granted()?;
+            if !self.dod_read_admitted() || self.host.is_draining() {
+                return Err(PortError::Denied("DoD read no longer admitted".into()));
+            }
+            snapshot.validate()?;
+            Ok(snapshot)
+        })
+    }
+
     fn manual_cloud_work(
         &self, command: harw_protocol::session_wire::ManualCloudWorkCommandV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::ManualCloudWorkReplyV1> {
@@ -5963,5 +6014,14 @@ mod share_tests {
         assert_eq!(files_below(fx.state.path())?, before);
         assert!(files_below(fx.profile.path())?.is_empty());
         Ok(())
+    }
+}
+
+impl SessionHost {
+    /// Install one explicitly scoped read provider; never grants execution.
+    pub fn install_dod_read(&self, grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider) -> Result<(), HostError> {
+        self.inner.dod_read.set(crate::dod_read::DodReadService { grant, read })
+            .map_err(|_| HostError::Denied("DoD read already installed".into()))
     }
 }

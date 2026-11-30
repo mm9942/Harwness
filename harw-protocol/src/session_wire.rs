@@ -159,6 +159,8 @@ pub mod features {
     pub const EXACT_TURN_INTERRUPT_V1: &str = "exact_turn_interrupt_v1";
     /// Read-only file exports on a pinned v3 Onion connection.
     pub const CLOUD_FILES_V1: &str = "cloud_files.v1";
+    /// Independently admitted, read-only security snapshot on Onion.
+    pub const DOD_READ_V1: &str = "dod_read_v1";
     /// Explicitly installed, gateway-owned profile-bound encrypted Library.
     pub const CLOUD_LIBRARY_V1: &str = "cloud_library_v1";
     /// Explicit device-owner empty Cloud work publication with durable operation receipts.

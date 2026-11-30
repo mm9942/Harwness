@@ -326,6 +326,19 @@ impl SessionPort for RemotePort {
         })
     }
 
+    fn dod_snapshot(&self, request: harw_protocol::dod::SnapshotRequest)
+        -> PortFuture<'_, harw_protocol::dod::Snapshot> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_READ_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD read not negotiated".into()));
+            }
+            let snapshot: harw_protocol::dod::Snapshot = self.connection.call(
+                harw_protocol::methods::METHOD_DOD_SNAPSHOT, &request, Effect::None).await?;
+            snapshot.validate()?;
+            Ok(snapshot)
+        })
+    }
+
     fn cloud_files(
         &self, command: harw_protocol::cloud_files::FilesCommand,
     ) -> PortFuture<'_, harw_protocol::cloud_files::FilesReply> {

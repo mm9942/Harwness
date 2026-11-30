@@ -61,6 +61,9 @@ pub trait IdentityMapper: Send + Sync {
 
     /// Verify a current Owner role as well as the enrolled file recipient.
     fn files_owner_current(&self, _identity: &ClientIdentity) -> bool { false }
+
+    /// Revalidate current pinned Owner identity, not a DoD or file grant.
+    fn dod_owner_current(&self, _identity: &ClientIdentity) -> bool { false }
 }
 
 /// One enrolled device of the registry.

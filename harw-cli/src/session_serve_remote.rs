@@ -630,6 +630,12 @@ impl IdentityMapper for PolicyIdentityMapper {
         self.files_current(identity) && self.mapper.enrolled_owner_for_files(identity)
     }
 
+    fn dod_owner_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        // Identity/pin revalidation only; the independently installed DoD grant
+        // is checked in the host, never inherited from Cloud Files.
+        self.files_owner_current(identity)
+    }
+
     fn map(
         &self,
         peer: &harw_node_transport::AuthenticatedPeer,
@@ -1075,6 +1081,15 @@ async fn start_remote_composed(
     }
     #[cfg(all(target_os = "linux", feature = "onion"))]
     {
+        // Explicit startup opt-in, exact enrolled Owner and pinned key. No
+        // DoD provider is mounted by default or on a direct TCP connection.
+        if let Ok(raw) = std::env::var("HARW_DOD_MOBILE_READ_GRANT") {
+            let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
+                .ok_or_else(|| "invalid HARW_DOD_MOBILE_READ_GRANT".to_owned())?;
+            let home = config.home.clone();
+            host.install_dod_read(grant, Arc::new(move || mobile_dod_snapshot(&home)))
+                .map_err(|error| format!("DoD read service: {error}"))?;
+        }
         let files = remote_dir.join("cloud-files-v1");
         if files.try_exists().unwrap_or(false) {
             let install = if std::env::var("HARW_CLOUD_FILES_OWNER_ROOT").as_deref() == Ok("1") {
@@ -2644,4 +2659,78 @@ mod tests {
         assert!(open_share(&config).is_err());
         Ok(())
     }
+}
+
+/// Project the existing bounded DoD reader into a dedicated phone DTO.
+/// No request-derived path, raw evidence, configuration or Warden authority.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn mobile_dod_snapshot(home: &std::path::Path) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
+    use harw_dod_client::{DodClientContext, ExportState, SensorHealthState};
+    use harw_protocol::dod as wire;
+    let now = time::OffsetDateTime::now_utc();
+    let ctx = DodClientContext::new(home, now);
+    let snapshot = harw_ops::dod::read_snapshot(&ctx);
+    let status = &snapshot.status;
+    let bounded = |raw: &str, max: usize| -> String {
+        let mut out = String::new();
+        for c in raw.chars() {
+            if out.len() + c.len_utf8() > max { break; }
+            out.push(if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { ' ' } else { c });
+        }
+        out
+    };
+    let state = |state: &ExportState| match state {
+        ExportState::Readable => wire::ReadState::Readable,
+        ExportState::Missing => wire::ReadState::Missing,
+        ExportState::Unreadable { .. } => wire::ReadState::Unreadable,
+    };
+    let sensors = status.health.as_ref().map(|report| report.sensors.iter().take(wire::MAX_SENSORS).map(|row| wire::SensorRow {
+        id: bounded(&row.id, wire::MAX_LABEL_BYTES),
+        state: match row.health {
+            SensorHealthState::Bound => wire::SensorState::Bound,
+            SensorHealthState::Retrying => wire::SensorState::Retrying,
+            SensorHealthState::Degraded => wire::SensorState::Degraded,
+            SensorHealthState::Unknown => wire::SensorState::Unknown,
+        },
+        last_ok_unix: row.last_ok_at.map(|t| t.unix_timestamp()),
+        readings: row.readings_total,
+        errors: row.errors_total,
+        reason: row.degrade_reason.as_deref().map(|s| bounded(s, wire::MAX_LABEL_BYTES)),
+    }).collect()).unwrap_or_default();
+    let findings = snapshot.findings.as_ref().map(|tail| tail.lines.iter().rev().take(wire::MAX_FINDINGS).map(|row| {
+        let position = row.instance.as_ref().zip(row.seq);
+        wire::FindingRow {
+            id: bounded(row.finding_id.as_str(), wire::MAX_LABEL_BYTES),
+            rule: bounded(&row.rule_id, wire::MAX_LABEL_BYTES),
+            severity: row.severity.to_string(), observed_unix: row.observed_at.unix_timestamp(),
+            summary: bounded(&row.summary, wire::MAX_SUMMARY_BYTES),
+            instance: position.map(|(instance, _)| instance.clone()),
+            sequence: position.map(|(_, seq)| seq),
+        }
+    }).collect()).unwrap_or_default();
+    let result = wire::Snapshot {
+        as_of_unix: now.unix_timestamp(),
+        source: if status.export_verified() { wire::ExportSource::System } else { wire::ExportSource::Unverified },
+        installed: status.suite_installed(),
+        warden: match status.warden {
+            harw_dod_client::WardenState::Enabled => wire::WardenState::Enabled,
+            harw_dod_client::WardenState::Disabled => wire::WardenState::Disabled,
+            harw_dod_client::WardenState::Unknown => wire::WardenState::Unknown,
+        },
+        health: state(&status.health_export),
+        health_written_unix: status.health.as_ref().map(|r| r.written_at.unix_timestamp()),
+        health_stale: status.health.as_ref().map(|r| r.is_stale(now, std::time::Duration::from_secs(60))),
+        sensors,
+        probes: status.health.as_ref().and_then(|r| r.ipc).map(|i| wire::ProbeCounters {
+            connected: i.probes_connected, events: i.events_total, dropped: i.dropped_total,
+            rejected: i.peers_rejected_total, decode_errors: i.decode_errors_total,
+        }),
+        findings_state: if snapshot.findings.is_some() { wire::ReadState::Readable }
+            else if status.findings_export == ExportState::Readable { wire::ReadState::Unreadable }
+            else { state(&status.findings_export) },
+        findings_complete: snapshot.findings.as_ref().is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
+        findings,
+    };
+    result.validate()?;
+    Ok(result)
 }
