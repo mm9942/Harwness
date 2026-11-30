@@ -18,7 +18,8 @@
 | M1 stored model verdicts | source patch + tests written | separately negotiated bounded verified VerdictStore page, Android Decisions; not dispatcher journal |
 | M1 Sentinel cursor replay | source patch + tests written | bounded pages and explicit gaps, independently negotiated feed; no dispatcher journal |
 | M5 connected notifications | source patch + JVM tests written | foreground connection service polls bounded verified replay; generation-scoped private notifications, no durable phone cursor/FCM |
-| M1 dispatcher owner/M3/M6–M8 | planned | durable dispatcher inbox, answers, FCM, multi-node, defense |
+| M3 exact question contract | source patch + tests written | persisted dispatcher occurrence revision, digest-bound resolve, expiry, stale/reopened/duplicate answer tests; no remote authority |
+| M1 dispatcher owner/M3/M6–M8 | planned | atomic owner store and host lock, source adapter, actual inbox/answer route, FCM, multi-node, defense |
 | V1 | not run | CI, physical Android, VM acceptance |
 
 ## Verification commands (run at exact PR head)

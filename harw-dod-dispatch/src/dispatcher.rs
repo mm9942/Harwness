@@ -610,7 +610,42 @@ pub(crate) struct PendingAsk {
     finding: DispatchFinding,
     // Zeitpunkt der Rückfrage.
     asked_at_unix: i64,
+    // Persisted occurrence fence. Older snapshots have no remotely
+    // answerable ticket; the existing local answer API remains compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
 }
+
+/// Selector for one exact occurrence of a dispatcher question. This is
+/// neither authentication nor a Warden authorization. A host owner must
+/// additionally bind it to its durable epoch and authenticated operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskTicket {
+    pub finding_id: String,
+    pub record_digest: String,
+    pub revision: u64,
+}
+
+/// Read-only projection of an open, versioned O9 question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingQuestion {
+    pub ticket: AskTicket,
+    pub asked_at_unix: i64,
+    /// Inclusive deadline, as in the dispatcher's existing TTL rule.
+    pub expires_at_unix: i64,
+    pub severity: Severity,
+}
+
+/// A stale or expired answer never reaches the ordinary triage path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskRefusal {
+    Missing,
+    Stale,
+    Expired,
+    ClockRegressed,
+}
+
 
 // Ein vergebener Auftrag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1159,6 +1194,66 @@ impl Dispatcher {
         self.pending_asks.len()
     }
 
+    /// Bounded read-only inbox; expired and legacy unversioned questions
+    /// are not remotely answerable. Does not prune or change dispatch state.
+    #[must_use]
+    pub fn pending_questions(&self, now_unix: i64) -> Vec<PendingQuestion> {
+        self.pending_asks.values().filter_map(|ask| {
+            let expires_at_unix = ask.asked_at_unix.saturating_add(i64::from(self.config.known_key_ttl_secs));
+            if now_unix < ask.asked_at_unix || now_unix > expires_at_unix {
+                return None;
+            }
+            Some(PendingQuestion {
+                ticket: AskTicket {
+                    finding_id: ask.finding.finding_id.clone(),
+                    record_digest: ask.finding.record_digest.clone()?,
+                    revision: ask.revision?,
+                },
+                asked_at_unix: ask.asked_at_unix,
+                expires_at_unix,
+                severity: ask.finding.effective_severity(),
+            })
+        }).collect()
+    }
+
+    /// Withdraw expired questions even when no new findings are arriving.
+    /// The owner persists the state and publishes these actions together.
+    pub fn expire_questions(&mut self, now_unix: i64) -> Vec<DispatchAction> {
+        self.known.prune(now_unix);
+        let expired = self.prune_asks(now_unix);
+        let mut actions = Vec::new();
+        self.withdraw_asks(&mut actions, expired);
+        actions
+    }
+
+    /// Resolve exactly the question shown to the operator, using the
+    /// dispatcher's retained evidence. Caller serializes access, checks
+    /// actor/grant and durable owner epoch, and commits state plus receipt
+    /// before acknowledging. This pure method grants no authority.
+    ///
+    /// # Errors
+    /// The occurrence disappeared, changed, expired, or time regressed.
+    pub fn resolve_ask_exact(
+        &mut self,
+        ticket: &AskTicket,
+        answer: AskAnswer,
+        now_unix: i64,
+    ) -> Result<Vec<DispatchAction>, AskRefusal> {
+        let ask = self.pending_asks.get(&ticket.finding_id).ok_or(AskRefusal::Missing)?;
+        if ask.revision != Some(ticket.revision) || ticket.revision == 0
+            || ask.finding.record_digest.as_deref() != Some(ticket.record_digest.as_str())
+        {
+            return Err(AskRefusal::Stale);
+        }
+        if now_unix < ask.asked_at_unix {
+            return Err(AskRefusal::ClockRegressed);
+        }
+        if now_unix.saturating_sub(ask.asked_at_unix) > i64::from(self.config.known_key_ttl_secs) {
+            return Err(AskRefusal::Expired);
+        }
+        Ok(self.resolve_ask(&ticket.finding_id, answer, now_unix))
+    }
+
     /// Ob die Markierung „Sensoren degradiert" gilt.
     ///
     /// # Arguments
@@ -1692,9 +1787,12 @@ impl Dispatcher {
         // Jede Rückfrage trägt einen Befund, der die Prüfung von `offer`
         // besteht und wirklich gefragt worden wäre (Loopback-Egress). Ihre
         // Zahl hat Stufe 1 begrenzt.
+        let mut ask_revisions = std::collections::BTreeSet::new();
         let asks_ok = pending_asks.iter().all(|(finding_id, ask)| {
             let finding = &ask.finding;
             *finding_id == finding.finding_id
+                && ask.revision.is_none_or(|revision| revision > 0 && revision < u64::MAX
+                    && revision <= counters.asked_user && ask_revisions.insert(revision))
                 && finding.loopback
                 && routes.canonical_rule_id(&finding.rule_id) == Some(RULE_EGRESS_FLOW)
                 && admit(finding, routes.lookup(&finding.rule_id)).is_ok_and(Route::is_ai)
@@ -2225,6 +2323,7 @@ impl Dispatcher {
             PendingAsk {
                 finding: finding.clone(),
                 asked_at_unix: now_unix,
+                revision: self.counters.asked_user.checked_add(1).filter(|revision| *revision < u64::MAX),
             },
         );
         evicted
