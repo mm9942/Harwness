@@ -1026,7 +1026,9 @@ mod tests {
         use harw_session_ws::codec::ok_response;
         let shared = Shared::new();
         let (reply, waiter) = oneshot::channel();
-        lock(&shared.state).pending.insert("c1".into(), Pending { reply, effect: Effect::None });
+        lock(&shared.state).pending.insert("c1".into(), Pending {
+            method: "dod.snapshot", reply, effect: Effect::None,
+        });
         drop(waiter);
         assert!(shared.on_response(ok_response("c1".into(), Value::Null)).is_ok());
         assert!(matches!(shared.on_response(ok_response("c1".into(), Value::Null)), Err(PortError::Protocol(_))));
