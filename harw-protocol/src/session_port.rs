@@ -192,6 +192,22 @@ pub trait SessionPort: Send + Sync {
     fn projects(&self, _params: ProjectsParams) -> PortFuture<'_, ProjectsResult> {
         unsupported(METHOD_SESSION_PROJECTS)
     }
+    fn file_begin(&self, _params: crate::session_wire::FileBeginParams) -> PortFuture<'_, crate::session_wire::FileUploadState> {
+        unsupported(crate::methods::METHOD_FILE_BEGIN)
+    }
+
+    fn file_chunk(&self, _params: crate::session_wire::FileChunkParams) -> PortFuture<'_, crate::session_wire::FileUploadState> {
+        unsupported(crate::methods::METHOD_FILE_CHUNK)
+    }
+
+    fn file_finish(&self, _params: crate::session_wire::FileFinishParams) -> PortFuture<'_, crate::session_wire::SessionFileRef> {
+        unsupported(crate::methods::METHOD_FILE_FINISH)
+    }
+
+    fn file_read(&self, _params: crate::session_wire::FileReadParams) -> PortFuture<'_, crate::session_wire::FileReadResult> {
+        unsupported(crate::methods::METHOD_FILE_READ)
+    }
+
     /// Read bounded parts from one exact, authorized session attachment.
     fn session_media_preview(
         &self,

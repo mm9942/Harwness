@@ -151,13 +151,17 @@ impl TurnDriver for Driver {
     ) -> DriverFuture<'_, TurnOutcome> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut content = vec![ContentPart::Text { text: input.text.clone() }];
+            content.extend(input.images.iter().map(|image| ContentPart::ImageUrl {
+                url: format!("data:{};base64,{}", image.mime, image.data_b64), detail: None,
+            }));
             self.persist(
                 &input.session_id,
                 &TurnItem::UserMessage(UserMessageItem {
                     id: ItemId::new(),
-                    content: vec![ContentPart::Text {
-                        text: input.text.clone(),
-                    }],
+                    content,
+                    files: input.files.clone(),
+                    file_context: input.file_context.clone(),
                 }),
             )?;
             let turn_id = TurnId::new();
@@ -1050,4 +1054,99 @@ async fn active_host_names_the_remote_server() -> TestResult {
     fixture.core.disconnect();
     assert_eq!(fixture.core.active_host(), Some(host(false)));
     Ok(())
+}
+
+pub(super) const CHAT_FILE_MARKER: &str = "UTF-8-Grüße aus dem Original • HARW-93c6ab";
+
+/// Exercises the same public UniFFI methods for an authenticated remote host and for the phone host.
+pub(super) async fn check_chat_files_roundtrip(
+    core: &MobileCore,
+    profile: Option<ServerProfile>,
+    dir: &std::path::Path,
+) -> TestResult {
+    use aws_lc_rs::digest::{SHA256, digest};
+    use harw_protocol::session_wire::SESSION_FILE_CHUNK_BYTES;
+
+    assert!(core.supports_chat_files());
+    let id = core.create_session(None)?.session_id;
+    core.open_session(id.clone())?;
+    let head = wait_for(core, &id, |view| view.can_submit).await?.head.ok_or("session head")?;
+    let scope = core.chat_file_scope(profile.clone(), id.clone())?;
+    let bytes: Vec<u8> = (0..SESSION_FILE_CHUNK_BYTES + 701).map(|n| (n % 251) as u8).collect();
+    let source = dir.join("source");
+    let empty = dir.join("empty");
+    let txt = dir.join("note");
+    std::fs::write(&txt, CHAT_FILE_MARKER)?;
+    std::fs::write(&source, &bytes)?;
+    std::fs::write(&empty, [])?;
+    let stage = |path: &std::path::Path, name: &str| {
+        core.stage_chat_file(
+            scope.clone(), path.to_string_lossy().into_owned(),
+            name.into(), "application/octet-stream".into(),
+        )
+    };
+    let attachment = stage(&source, "Original.bin")?;
+    let empty_attachment = stage(&empty, "Leer.bin")?;
+    let note = core.stage_chat_file(
+        scope.clone(), txt.to_string_lossy().into_owned(), "Notiz.txt".into(), "text/plain".into(),
+    )?;
+    let other = core.create_session(None)?.session_id;
+    core.open_session(other.clone())?;
+    let other_head = wait_for(core, &other, |v| v.can_submit).await?.head.ok_or("second head")?;
+    let other_scope = core.chat_file_scope(profile.clone(), other)?;
+    assert!(core.submit_chat_files(other_scope, String::new(), other_head, "cross-session".into(),
+        vec![], vec![attachment.clone()], None).is_err());
+    let receipt = core.submit_chat_files(
+        scope.clone(), String::new(), head, "file-only".into(),
+        vec![], vec![attachment, empty_attachment, note], None,
+    )?;
+    assert_eq!(receipt.outcome, SubmitOutcome::Accepted);
+    let has_files = |view: &SessionSnapshot| view.online && view.can_submit && view.running_turn_id.is_none()
+        && view.transcript.iter().any(|entry| entry.kind == TranscriptKind::Assistant)
+        && view.transcript.iter().any(|entry| entry.files.len() == 3 && !entry.id.starts_with("mobile-"));
+    wait_for(core, &id, has_files).await?;
+    core.detach_session(id.clone())?;
+    core.open_session(id.clone())?;
+    let history = wait_for(core, &id, has_files).await?;
+    let row = history.transcript.iter().find(|entry| entry.files.len() == 3).ok_or("missing file row")?;
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let first = &row.files[0];
+    assert_eq!(first.name, "Original.bin");
+    assert_eq!(first.size_bytes, bytes.len() as u64);
+    assert_eq!(first.sha256, hex::encode(digest(&SHA256, &bytes)));
+    assert!(core.save_chat_file(scope, row.id.clone(), 0, first.clone(), path("stale")).is_err());
+    let reopened = core.chat_file_scope(profile, id.clone())?;
+    let mut wrong = first.clone();
+    wrong.sha256 = "0".repeat(64);
+    assert!(core.save_chat_file(reopened.clone(), row.id.clone(), 0, wrong, path("wrong")).is_err());
+    assert!(!dir.join("wrong").exists());
+    core.save_chat_file(reopened.clone(), row.id.clone(), 0, first.clone(), path("retrieved"))?;
+    assert_eq!(std::fs::read(dir.join("retrieved"))?, bytes);
+    std::fs::write(dir.join("existing"), b"previous data")?;
+    assert!(core.save_chat_file(reopened.clone(), row.id.clone(), 0, first.clone(), path("existing")).is_err());
+    assert_eq!(std::fs::read(dir.join("existing"))?, b"previous data");
+    core.save_chat_file(reopened.clone(), row.id.clone(), 1, row.files[1].clone(), path("retrieved-empty"))?;
+    assert_eq!(std::fs::metadata(dir.join("retrieved-empty"))?.len(), 0);
+    core.save_chat_file(reopened.clone(), row.id.clone(), 2, row.files[2].clone(), path("retrieved-note"))?;
+    assert_eq!(std::fs::read_to_string(dir.join("retrieved-note"))?, CHAT_FILE_MARKER);
+    assert_eq!(row.files[2].sha256, hex::encode(digest(&SHA256, CHAT_FILE_MARKER.as_bytes())));
+
+    let resumed = core.stage_chat_file(reopened.clone(), path("source"), first.name.clone(), first.mime.clone())?;
+    let image = PromptImage {
+        mime: "image/png".into(),
+        data_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQAAAABJRU5ErkJggg==".into(),
+    };
+    let mixed = core.submit_chat_files(reopened, "mixed".into(), history.head.ok_or("reopened head")?,
+        "mixed-file".into(), vec![image], vec![resumed], None)?;
+    assert_eq!(mixed.outcome, SubmitOutcome::Accepted);
+    wait_for(core, &id, |view| view.transcript.iter().any(|row| row.files.len() == 1
+        && row.user_presentation.as_ref().is_some_and(|it| it.text == "mixed" && it.image_count == 1))).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_chat_files_roundtrip() -> TestResult {
+    let fixture = HostFixture::start().await?;
+    fixture.core.connect(fixture.profile.clone())?;
+    check_chat_files_roundtrip(&fixture.core, Some(fixture.profile.clone()), fixture.dir.path()).await
 }

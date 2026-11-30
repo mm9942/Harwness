@@ -938,6 +938,9 @@ internal fun SessionConversation(
                 }
             }
             val mediaProject = window.projectKey
+            val fileOwner = ChatFileOwner.of(state)
+            val fileSlot = ChatFileSlot(fileOwner, sessionId)
+            val saveFile = rememberChatFileSaver(window, connection, fileSlot, generation, snapshot?.head?.generation)
             ConversationFeed(
                 agentName = agentName,
                 entries = displayedEntries,
@@ -945,6 +948,7 @@ internal fun SessionConversation(
                     connection, state.profile, state.deviceNodeId, generation, sessionId, mediaProject,
                     snapshot?.head?.generation,
                 ),
+                onSaveFile = saveFile.takeIf { active && snapshot?.head != null },
                 fetchMedia = { itemId, index, media, mode ->
                     connection.sessionMediaPreview(
                         state.profile, state.deviceNodeId, generation, snapshot?.head?.generation,
@@ -1079,12 +1083,11 @@ internal fun SessionConversation(
                 access == ConversationAccess.Writable && turnId == null && !sendPending && !interruptPending
             }
             val sendEnabled = sendHead != null
-            val queuedFirst = window.firstMessage(sessionId)
-            LaunchedEffect(sessionId, queuedFirst, sendEnabled, generation) {
+            val queuedFirst = window.firstMessageFor(sessionId, fileOwner)
+            LaunchedEffect(fileSlot, queuedFirst, sendEnabled, generation) {
                 if (queuedFirst != null && generation != null && sendHead != null) {
-                    window.takeFirstMessage(sessionId)
-                    window.edit(sessionId, queuedFirst)
-                    window.submit(connection, sessionId, generation, sendHead)
+                    window.takeFirstMessage(sessionId, fileOwner) ?: return@LaunchedEffect
+                    window.submit(connection, fileSlot, generation, sendHead)
                 }
             }
             val imagesSupported by produceState(false, state.online, state.generation) {
@@ -1220,7 +1223,11 @@ internal fun SessionConversation(
                 }
                 action
             } else null
+            val fileComposer = chatFileComposer(window, connection, state, fileSlot) {
+                galleryCurrent() && !resolvingLibrarySend
+            }
             PromptComposer(
+                files = fileComposer,
                 draft = draft,
                 beforeInput = { if (showQuickPickers) ChatQuickPickerRow(archiveMenu.quickPickers, state.local) },
                 showStop = active && (turnId != null || sendPending || draft.sending || interruptPending),
@@ -1240,16 +1247,17 @@ internal fun SessionConversation(
                 hasDeferredAttachment = selectedCloudImage != null,
                 onEdit = { window.edit(sessionId, it) },
                 onReview = { transcriptJump++ },
-                onDiscard = { window.discardUncertainDraft(sessionId) },
+                onDiscard = { window.discardUncertainDraft(sessionId, fileSlot) },
                 onSend = {
                     if (generation != null && head != null) {
                         val picked = cloudLibraryItem
                         if (picked == null) {
-                            if (!resolvingLibrarySend) window.submit(connection, sessionId, generation, head)
+                            if (!resolvingLibrarySend) window.submit(connection, fileSlot, generation, head)
                         } else if (!resolvingLibrarySend && picked.target == cloudLibraryReady &&
                             libraryTargetCurrent(picked.target, picked.target.scope)
                         ) {
                             val originalDraft = window.draft(sessionId)
+                            val originalFiles = fileComposer.files
                             resolvingLibrarySend = true
                             scope.launch {
                                 try {
@@ -1264,7 +1272,7 @@ internal fun SessionConversation(
                                         currentCoroutineContext().ensureActive()
                                         val finalScope = connection.cloudLibraryScope()
                                         val current = connection.state.value.windows[sessionId]?.snapshot?.head
-                                        if (payload.assetId != picked.assetId ||
+                                        if (fileComposer.files != originalFiles || payload.assetId != picked.assetId ||
                                             !libraryTargetCurrent(picked.target, finalScope) ||
                                             !sameCloudLibrarySend(picked, cloudLibraryItem, originalDraft, window.draft(sessionId), head, current) ||
                                             !window.submitCloudLibraryImage(connection, picked.target, finalScope, originalDraft, head, payload.jpeg)
@@ -1425,6 +1433,7 @@ private fun ConversationFeed(
     agentName: String,
     entries: List<TranscriptEntry>,
     mediaScope: Any,
+    onSaveFile: ((ChatFileDownload) -> Unit)?,
     fetchMedia: suspend (String, UInt, String, uniffi.harw_mobile_ffi.MobileMediaPreviewMode) ->
         uniffi.harw_mobile_ffi.MobileMediaPreview,
     resolveHistoricalMedia: suspend (HistoricalForkSelection, ULong, Int) -> VerifiedHistoricalMedia?,
@@ -1548,6 +1557,11 @@ private fun ConversationFeed(
                 val forkSelection = selectedForkRow(shown, index, readOnlyFrom).takeIf { exactRow }
                 MessageBlock(
                     label, shownText, entry.kind, imageCount = count,
+                    fileStrip = if (entry.files.isEmpty()) null else ({
+                        ChatFileLinks(entry.files, if (onSaveFile != null && canAct && exactRow && isDurableRewriteItemId(entry.id)) {
+                            { ordinal, file -> onSaveFile(ChatFileDownload(entry.id, ordinal.toUInt(), file)) }
+                        } else null)
+                    }),
                     mediaStrip = {
                         if (canAct && exactRow) {
                             SessionMediaPreviewStrip(
@@ -1622,6 +1636,7 @@ private fun MessageBlock(
     kind: TranscriptKind,
     imageCount: Int = 0,
     mediaStrip: (@Composable () -> Unit)? = null,
+    fileStrip: (@Composable () -> Unit)? = null,
     onRegenerate: (() -> Unit)? = null,
     onFork: (() -> Unit)? = null,
     onEdit: ((String) -> Unit)? = null,
@@ -1647,7 +1662,8 @@ private fun MessageBlock(
             Column(Modifier.padding(horizontal = 13.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 if (imageCount > 0) mediaStrip?.invoke()
-                if (imageCount == 0 || text.isNotBlank()) SelectionContainer {
+                fileStrip?.invoke()
+                if (text.isNotBlank() || (fileStrip == null && imageCount == 0)) SelectionContainer {
                     if (rendersMarkdown(kind)) {
                         // MarkdownText (A8) behandelt Code-Blöcke, Listen, Links und Kopieren selbst.
                         MarkdownText(text = text, modifier = Modifier.fillMaxWidth())
@@ -1851,6 +1867,7 @@ internal fun PromptComposer(
     onDetachImage: (Int) -> Unit = {},
     onImageError: (String) -> Unit = {},
     hasDeferredAttachment: Boolean = false,
+    files: ChatFileComposer? = null,
     showStop: Boolean = false,
     onInterrupt: (() -> Unit)? = null,
     onExportTranscript: (() -> Unit)? = null,
@@ -1964,6 +1981,7 @@ internal fun PromptComposer(
         if (preparingImages > 0) {
             Text("Bilder vorbereiten: ${preparedImages}/${preparingImages}", style = MaterialTheme.typography.labelSmall)
         }
+        if (files != null) ChatFileDraftRows(files, enabled && !busy && !draft.sending && !draft.uncertain)
         if (draft.images.isNotEmpty()) {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1979,6 +1997,7 @@ internal fun PromptComposer(
             if (onCommands != null) {
                 IconButton(onClick = onCommands) { Icon(Icons.Outlined.Terminal, "Befehle") }
             }
+            if (files != null) ChatFilePicker(files, enabled && !busy && !draft.sending && !draft.uncertain)
             if (onAttachImage != null) {
                 IconButton(
                     enabled = preparingImages == 0 && galleryRequest == null && galleryAllowed &&
@@ -2028,8 +2047,8 @@ internal fun PromptComposer(
                         }
                     },
                     enabled = preparingImages == 0 && enabled && !draft.uncertain &&
-                        (if (slashCommand != null) !busy else canSend &&
-                            (draft.text.isNotBlank() || draft.images.isNotEmpty() || hasDeferredAttachment)),
+                        (if (slashCommand != null) !busy else canSend && files?.canSend != false &&
+                            (draft.text.isNotBlank() || draft.images.isNotEmpty() || hasDeferredAttachment || files?.files?.isNotEmpty() == true)),
                 ) {
                     if (busy) {
                         CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)

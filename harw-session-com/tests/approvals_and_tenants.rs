@@ -204,6 +204,7 @@ async fn two_clients_race_for_one_approval_and_exactly_one_wins() -> TestResult 
 
     let submitted = a
         .submit(SubmitParams {
+            files: Vec::new(),
             session_id: session.clone(),
             text: "do it".into(),
             expect_head: ack.head,
@@ -261,6 +262,7 @@ async fn an_observer_can_watch_but_not_answer_or_submit() -> TestResult {
 
     let denied = observer
         .submit(SubmitParams {
+            files: Vec::new(),
             session_id: session.clone(),
             text: "x".into(),
             expect_head: Cursor::default(),
@@ -274,6 +276,7 @@ async fn an_observer_can_watch_but_not_answer_or_submit() -> TestResult {
 
     operator
         .submit(SubmitParams {
+            files: Vec::new(),
             session_id: session.clone(),
             text: "run".into(),
             expect_head: ack.head,
@@ -382,6 +385,7 @@ async fn remote_answers_an_approval(opt_in: bool) -> TestResult<Result<RespondRe
     let (ack, mut frames) = remote.attach(attach(&session)).await?;
     remote
         .submit(SubmitParams {
+            files: Vec::new(),
             session_id: session.clone(),
             text: "run".into(),
             expect_head: ack.head,

@@ -21,7 +21,7 @@ use harw_protocol::media::{ImageDetail, MediaRef};
 use harw_protocol::session_wire::{
     ArchiveRowLocatorV1, ArchiveVerifiedRowV1, ArchiveVisibleRoleV1, ArchivedDisplayedPrefixV1,
     DisplayedForkRoleV1, DisplayedForkRowV1, DISPLAYED_FORK_MAX_ROWS, archived_displayed_prefix_v1,
-    displayed_fork_body_v1,
+    displayed_fork_body_with_files_v1,
 };
 use harw_session_store::{
     RecordKind, SessionStoreError, TranscriptReader, TranscriptRecord, TranscriptStore,
@@ -93,7 +93,13 @@ struct ExportRowV1 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 enum ExportMessageV1 {
-    User { content: Vec<ExportUserPartV1> },
+    User {
+        content: Vec<ExportUserPartV1>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        files: Vec<harw_protocol::session_wire::SessionFileRef>,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        file_context: String,
+    },
     Assistant { text: Vec<String> },
 }
 
@@ -307,7 +313,7 @@ pub(crate) fn page_checkpoint_v1(
 impl ExportRowV1 {
     fn into_wire_row(self) -> ArchiveVerifiedRowV1 {
         let (role, text_parts, image_count) = match self.message {
-            ExportMessageV1::User { content } => {
+            ExportMessageV1::User { content, .. } => {
                 let mut image_count = 0_u32;
                 let mut text_parts = Vec::new();
                 for part in content {
@@ -473,7 +479,7 @@ impl ArchivedPrefixV1 {
         for row in &self.rows[start..] {
             let mut refs = Vec::new();
             let (role, text) = match &row.message {
-                ExportMessageV1::User { content } => {
+                ExportMessageV1::User { content, .. } => {
                     let mut parts = Vec::with_capacity(content.len());
                     for part in content {
                         match part {
@@ -490,7 +496,11 @@ impl ArchivedPrefixV1 {
                     (DisplayedForkRoleV1::Assistant, text.join("\n"))
                 }
             };
-            let body = displayed_fork_body_v1(&text, &refs)
+            let files = match &row.message {
+                ExportMessageV1::User { files, .. } => files.as_slice(),
+                ExportMessageV1::Assistant { .. } => &[],
+            };
+            let body = displayed_fork_body_with_files_v1(&text, &refs, files)
                 .map_err(|_| ArchivedForkError::InvalidJournal)?;
             visible.push(DisplayedForkRowV1 {
                 item_id: row.id.as_str().to_owned(),
@@ -512,7 +522,7 @@ impl ArchivedPrefixV1 {
         self.rows
             .iter()
             .flat_map(|row| match &row.message {
-                ExportMessageV1::User { content } => content.iter(),
+                ExportMessageV1::User { content, .. } => content.iter(),
                 ExportMessageV1::Assistant { .. } => [].iter(),
             })
             .filter_map(|part| match part {
@@ -523,7 +533,7 @@ impl ArchivedPrefixV1 {
 
     pub(crate) fn first_user_text(&self) -> Option<String> {
         self.rows.iter().find_map(|row| match &row.message {
-            ExportMessageV1::User { content } => Some(
+            ExportMessageV1::User { content, .. } => Some(
                 content
                     .iter()
                     .find_map(|part| match part {
@@ -539,8 +549,10 @@ impl ArchivedPrefixV1 {
     pub(crate) fn into_seed(self) -> impl ExactSizeIterator<Item = (jiff::Timestamp, TurnItem)> {
         self.rows.into_iter().map(|row| {
             let item = match row.message {
-                ExportMessageV1::User { content } => {
+                ExportMessageV1::User { content, files, file_context } => {
                     TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
+                        files,
+                        file_context,
                         id: row.id,
                         content: content
                             .into_iter()
@@ -617,7 +629,7 @@ impl RecordedItem {
                 if content.is_empty() {
                     return None;
                 }
-                (user.id, ExportMessageV1::User { content })
+                (user.id, ExportMessageV1::User { content, files: user.files, file_context: user.file_context })
             }
             TurnItem::AssistantMessage(assistant) => {
                 let text: Vec<_> = assistant

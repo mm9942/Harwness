@@ -437,6 +437,7 @@ impl View<'_> {
             return Ok(false);
         }
         let params = SubmitParams {
+            files: Vec::new(),
             session_id: self.session.clone(),
             text: line.to_owned(),
             expect_head: self.head,

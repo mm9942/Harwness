@@ -226,6 +226,7 @@ internal data class NewChatDraft(
     val text: String = "",
     val images: List<DraftImage> = emptyList(),
     val error: String? = null,
+    val draftId: String = java.util.UUID.randomUUID().toString(),
 )
 
 /**
@@ -235,6 +236,8 @@ internal data class NewChatDraft(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun NewChatScreen(
+    window: HarwWindowModel,
+    fileSlot: ChatFileSlot,
     draft: NewChatDraft,
     targetState: WorkspaceState,
     cloudState: WorkspaceState,
@@ -387,7 +390,14 @@ internal fun NewChatScreen(
                 StatusMessage(if (draft.local) stringResource(R.string.directory_local_offline) else stringResource(R.string.directory_cloud_offline), error = true)
             }
         }
+        val fileComposer = chatFileComposer(window, connection, targetState, fileSlot) {
+            val current = window.newChat
+            current?.draftId == draft.draftId && current.local == draft.local && !connection.state.value.creating
+        }
         PromptComposer(
+            files = fileComposer,
+            attachmentIdentity = listOf(fileSlot, targetState.generation),
+            galleryOwnerCurrent = fileComposer.current,
             draft = SessionDraft(text = draft.text, images = draft.images, error = draft.error, sending = busy),
             enabled = !busy,
             canSend = targetState.online && targetState.canCreate && !busy,

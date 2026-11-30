@@ -845,10 +845,12 @@ impl TurnDriver for CoreTurnDriver {
             self.remember_control(&input.session_id, control.clone())?;
             let (tx, rx) = mpsc::unbounded_channel();
             let media = self.ingest_images(&input.images).map_err(HostError::from)?;
-            let core_input = CoreTurnInput::user(input.text)
+            let mut core_input = CoreTurnInput::user(input.text)
                 .with_images(media)
                 .with_rewind_before(input.rewind_before.clone())
                 .with_control(control);
+            core_input.files = input.files;
+            core_input.file_context = input.file_context;
             self.runtime
                 .bind_live_sink(&input.session_id, Arc::clone(&sink));
             let leg = self.runtime.run_turn(&input.session_id, core_input, tx);
@@ -2017,6 +2019,8 @@ mod live_events {
         )?;
         let session = SessionId::new();
         let input = TurnInput {
+            files: Vec::new(),
+            file_context: String::new(),
             session_id: session.clone(),
             text: "hello".to_owned(),
             images: Vec::new(),

@@ -39,6 +39,7 @@ use crate::{
 pub(crate) mod archive;
 pub(crate) mod media_preview;
 pub(crate) mod cloud_library;
+pub(crate) mod chat_files;
 pub(crate) mod manual_cloud_work;
 pub(crate) mod route;
 mod owner_status;
@@ -937,7 +938,7 @@ impl MobileCore {
             let mut current = actual.transcript.iter();
             for row in &displayed {
                 let exact = current.find(|candidate| candidate.id == row.id).ok_or_else(stale)?;
-                if exact.kind != row.kind || exact.text != row.text || exact.images != row.images
+                if exact.kind != row.kind || exact.text != row.text || exact.images != row.images || exact.files != row.files
                     || row.id.starts_with("mobile-")
                 { return Err(stale()); }
             }
@@ -2437,6 +2438,7 @@ fn requested_features() -> Vec<String> {
         features::STEPUP,
         features::IMAGES,
         features::MEDIA,
+        features::SESSION_FILES_V1,
         features::SESSION_MEDIA_PREVIEW_V1,
         features::OVERVIEW,
         features::ARCHIVE_CHECKPOINT_V1,
@@ -2836,6 +2838,11 @@ fn end_attachment(shared: &Shared, id: &SessionId, link: &Arc<Link>, detail: &st
 enum SubmitRoute {
     Normal { rewind_before: Option<String> },
     CloudLibrary { link: Arc<Link> },
+    Files {
+        scope: Arc<chat_files::MobileChatFileScope>,
+        files: Vec<harw_protocol::session_wire::SessionFileRef>,
+        library: Option<cloud_library::MobileCloudLibraryScope>,
+    },
 }
 
 async fn submit(
@@ -2847,9 +2854,10 @@ async fn submit(
     client_message_id: String,
     route: SubmitRoute,
 ) -> Result<SubmitReceipt, MobileError> {
-    let (rewind_before, pinned_cloud_library_link) = match route {
-        SubmitRoute::Normal { rewind_before } => (rewind_before, None),
-        SubmitRoute::CloudLibrary { link } => (None, Some(link)),
+    let (rewind_before, pinned_cloud_library_link, file_scope, files) = match route {
+        SubmitRoute::Normal { rewind_before } => (rewind_before, None, None, Vec::new()),
+        SubmitRoute::CloudLibrary { link } => (None, Some(link), None, Vec::new()),
+        SubmitRoute::Files { scope, files, library } => (None, None, Some((scope, library)), files),
     };
     let submission_id = (id.clone(), client_message_id.clone());
     let fingerprint = {
@@ -2858,7 +2866,7 @@ async fn submit(
             hasher.update(&(bytes.len() as u64).to_be_bytes());
             hasher.update(bytes);
         }
-        if pinned_cloud_library_link.is_some() {
+        if pinned_cloud_library_link.is_some() || file_scope.as_ref().is_some_and(|(_, library)| library.is_some()) {
             field(&mut hasher, b"cloud-library");
         } else {
             field(&mut hasher, b"conversation");
@@ -2876,11 +2884,23 @@ async fn submit(
             field(&mut hasher, image.mime.as_bytes());
             field(&mut hasher, image.data_b64.as_bytes());
         }
+        if !files.is_empty() {
+            field(&mut hasher, b"session-files-v1");
+            for file in &files {
+                field(&mut hasher, file.file_id.as_bytes());
+            }
+        }
         hasher.finalize()
     };
     let (link, head, profile_epoch, may_resume) = {
         let mut state = shared.state();
         let link = state.active()?;
+        if let Some((scope, library)) = &file_scope {
+            scope.check(&state, &link, true)?;
+            if library.as_ref().is_some_and(|expected| cloud_library::scope_for(&state, &link).as_ref() != Some(expected)) {
+                return Err(session_error("Cloud Library conversation changed"));
+            }
+        }
         if pinned_cloud_library_link.as_ref().is_some_and(|expected| !Arc::ptr_eq(expected, &link)) {
             return Err(MobileError::Denied { detail: "Cloud Library conversation changed".into() });
         }
@@ -2940,13 +2960,14 @@ async fn submit(
         client_msg_id: client_message_id.clone(),
         force: false,
         images,
+        files: files.iter().map(|file| file.file_id.clone()).collect(),
         rewind_before: rewind_before.clone(),
     };
     let mut result = link
         .request(link.backend.port().submit(params.clone()))
         .await;
     // A host restart left the session interrupted: resume it and send once more.
-    if may_resume && pinned_cloud_library_link.is_none()
+    if may_resume && pinned_cloud_library_link.is_none() && file_scope.is_none()
         && matches!(&result, Ok(SubmitResult::Denied { reason }) if reason.contains("session.resume"))
         && link
             .request(link.backend.port().resume(id.clone()))
@@ -2985,7 +3006,7 @@ async fn submit(
                 && let Ok(session) = state.session_mut(&id)
             {
                 if rewind_before.is_none() {
-                    session.echo_prompt(&id, displayed, &client_message_id, text);
+                    session.echo_prompt(&id, displayed, &client_message_id, text, files);
                 }
                 shared.notifier.session(id.as_str());
             }
@@ -3051,7 +3072,11 @@ fn validate_images(images: Vec<PromptImage>) -> Result<Vec<SubmitImage>, MobileE
 }
 
 fn validate_submission(text: &str, id: &str) -> Result<(), MobileError> {
-    if text.trim().is_empty() || text.len() > MAX_SUBMISSION_BYTES {
+    validate_submission_parts(text, id, false)
+}
+
+fn validate_submission_parts(text: &str, id: &str, attached: bool) -> Result<(), MobileError> {
+    if (!attached && text.trim().is_empty()) || text.len() > MAX_SUBMISSION_BYTES {
         return Err(session_error(
             "Prompt must contain text and fit within 256 KiB",
         ));
@@ -3453,7 +3478,7 @@ fn displayed_fork_rows(
 ) -> Result<Vec<harw_protocol::session_wire::DisplayedForkRowV1>, MobileError> {
     use crate::TranscriptKind;
     use harw_protocol::session_wire::{
-        DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1, DisplayedForkRowV1, displayed_fork_body_v1,
+        DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1, DisplayedForkRowV1, displayed_fork_body_with_files_v1,
     };
     let stale = || MobileError::Denied {
         detail: "The displayed rows cannot be verified; nothing was copied".into(),
@@ -3464,7 +3489,11 @@ fn displayed_fork_rows(
     let mut ids = std::collections::HashSet::with_capacity(displayed.len());
     let total = displayed.iter().try_fold(0usize, |bytes, entry| {
         let bytes = bytes.checked_add(entry.text.len())?;
-        entry.images.iter().try_fold(bytes, |bytes, image| bytes.checked_add(image.len()))
+        let bytes = entry.images.iter().try_fold(bytes, |bytes, image| bytes.checked_add(image.len()))?;
+        entry.files.iter().try_fold(bytes, |n, file| {
+            n.checked_add(file.name.len())?.checked_add(file.mime.len())?
+                .checked_add(file.sha256.len())?.checked_add(file.file_id.len())?.checked_add(8)
+        })
     });
     if total.is_none_or(|bytes| bytes > 2 * 1024 * 1024) {
         return Err(MobileError::Denied { detail: "The displayed chat exceeds the fork limit; nothing was copied".into() });
@@ -3483,7 +3512,8 @@ fn displayed_fork_rows(
             .collect::<Result<Vec<_>, _>>().map_err(|_| MobileError::Denied {
                 detail: "A displayed attachment could not be verified; nothing was copied".into(),
             })?;
-        let wire = displayed_fork_body_v1(&entry.text, &media).map_err(|_| stale())?;
+        let files = entry.files.into_iter().map(Into::into).collect::<Vec<_>>();
+        let wire = displayed_fork_body_with_files_v1(&entry.text, &media, &files).map_err(|_| stale())?;
         rows.push(DisplayedForkRowV1 { item_id: entry.id, role, body_digest: *blake3::hash(&wire).as_bytes() });
     }
     Ok(rows)

@@ -92,6 +92,8 @@ pub struct Entry {
     pub kind: EntryKind,
     /// Stored images of a user message (from `ContentPart::Media`), in order.
     pub media: Vec<harw_protocol::MediaRef>,
+    /// Original files attached to this user message, in their submitted order.
+    pub files: Vec<harw_protocol::session_wire::SessionFileRef>,
     /// Typed presentation when the flattened user row would contain an image marker.
     /// The existing flattened text stays unchanged for exact displayed-fork proofs.
     pub user_presentation: Option<UserPresentation>,
@@ -238,9 +240,11 @@ impl SessionView {
     /// Add the chat entry of `item` unless one with its key exists.
     fn item(&mut self, item: &TurnItem) {
         let mut media = Vec::new();
+        let mut files = Vec::new();
         let mut user_presentation = None;
         let (key, kind) = match item {
             TurnItem::UserMessage(m) => {
+                files.clone_from(&m.files);
                 media = m
                     .content
                     .iter()
@@ -298,6 +302,7 @@ impl SessionView {
             key: key.to_owned(),
             kind,
             media,
+            files,
             user_presentation,
         });
         if self.transcript.len() > KEEP_TRANSCRIPT {
@@ -586,6 +591,8 @@ mod tests {
         let mut view = SessionView::new();
         let user = TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
             id: harw_types::ItemId::from_str("u1"),
+            files: Vec::new(),
+            file_context: String::new(),
             content: vec![ContentPart::Text {
                 text: "hi".to_owned(),
             }],
@@ -602,6 +609,31 @@ mod tests {
                 ],
             "two entries, the replayed message is not doubled",
         )
+    }
+
+    #[test]
+    fn file_only_row_preserves_references_on_replay() {
+        let file = harw_protocol::session_wire::SessionFileRef {
+            file_id: "attachment-1".into(),
+            name: "notes.txt".into(),
+            mime: "text/plain".into(),
+            size_bytes: 5,
+            sha256: "ab".repeat(32),
+        };
+        let message = item(1, TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
+            id: harw_types::ItemId::from_str("file-message"),
+            content: Vec::new(),
+            files: vec![file.clone()],
+            file_context: "model-visible text".into(),
+        }));
+        let mut view = SessionView::new();
+        view.apply(&message);
+        view.apply(&message);
+        let rows = view.transcript();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key(), "file-message");
+        assert_eq!(rows[0].kind, EntryKind::User(String::new()));
+        assert_eq!(rows[0].files, vec![file]);
     }
 
     #[test]

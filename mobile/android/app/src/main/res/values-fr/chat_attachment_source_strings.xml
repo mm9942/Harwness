@@ -16,4 +16,21 @@
     <string name="chat_attachment_library_loading">Chargement de %1$s pour ce message…</string>
     <string name="chat_attachment_remove">Retirer</string>
     <string name="chat_media_close_picker">Fermer</string>
+    <string name="chat_file_attach">Joindre des fichiers</string>
+    <string name="chat_file_count_limit">Choisissez au maximum 16 fichiers par message.</string>
+    <string name="chat_file_unsupported">Cet hôte ne prend pas en charge les fichiers joints aux messages.</string>
+    <string name="chat_file_open_failed">Impossible d’ouvrir le sélecteur de documents.</string>
+    <string name="chat_file_reconnect">La connexion a changé. Confirmez de nouveau le fichier.</string>
+    <string name="chat_file_reading">Lecture…</string>
+    <string name="chat_file_ready">Prêt à envoyer</string>
+    <string name="chat_file_uploading">Transfert…</string>
+    <string name="chat_file_uploaded">Transféré</string>
+    <string name="chat_file_failed">Échec</string>
+    <string name="chat_file_retry">Réessayer</string>
+    <string name="chat_file_save">Enregistrer %1$s (%2$s)</string>
+    <string name="chat_file_save_failed">Impossible d’enregistrer le fichier vérifié.</string>
+    <string name="chat_file_saved">Fichier enregistré.</string>
+    <string name="chat_file_save_busy">Un autre fichier est en cours d’enregistrement.</string>
+    <string name="chat_file_owner_changed">La discussion ou la connexion a changé. Sélectionnez de nouveau les fichiers.</string>
+    <string name="chat_file_downloading">Téléchargement de %1$s…</string>
 </resources>

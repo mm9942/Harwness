@@ -21,6 +21,15 @@ NAME="$(sed -E "s/.*versionName='([^']*)'.*/\1/" <<<"$B")"
     { echo "Invalid Harw APK metadata" >&2; exit 1; }
 SIGNER="${AAPT%/*}/apksigner"
 "$SIGNER" verify "$APK"
+if [[ -f "${HARW_FCM_KEY:-$ROOT/fcm-service-account.json}" ]]; then
+    resources=$("$AAPT" dump resources "$APK" | awk '$1 == "resource" {print $3}')
+    for required in google_app_id google_api_key gcm_defaultSenderId project_id; do
+        if ! grep -Fxq "string/$required" <<<"$resources"; then
+            echo "Firebase-Ressource $required fehlt in der APK. OTA-Push benötigt die Android-App-Konfiguration." >&2
+            exit 1
+        fi
+    done
+fi
 if [[ "$CHANNEL" == beta && -f "$ROOT/latest.json" ]]; then
     python3 -I - "$ROOT" "$SIGNER" "$APK" <<'PY_SIGN'
 import json, pathlib, re, subprocess, sys

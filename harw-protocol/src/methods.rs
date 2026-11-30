@@ -34,6 +34,10 @@ pub const METHOD_GATEWAY_TOOLS_GRANT: &str = "gateway.tools.grant";
 pub const METHOD_GATEWAY_TOOLS_NARROW: &str = "gateway.tools.narrow";
 
 // Feature `media`.
+pub const METHOD_FILE_BEGIN: &str = "session.file.begin";
+pub const METHOD_FILE_CHUNK: &str = "session.file.chunk";
+pub const METHOD_FILE_FINISH: &str = "session.file.finish";
+pub const METHOD_FILE_READ: &str = "session.file.read";
 pub const METHOD_SESSION_MEDIA_PREVIEW: &str = "session.media.preview";
 pub const METHOD_MEDIA_GET: &str = "media.get";
 
@@ -203,6 +207,7 @@ mod tests {
             .chain(ARCHIVE_RETAINED_REWRITE_METHODS)
             .chain(MEDIA_METHODS)
             .chain(SESSION_MEDIA_PREVIEW_METHODS)
+            .chain([METHOD_FILE_BEGIN, METHOD_FILE_CHUNK, METHOD_FILE_FINISH, METHOD_FILE_READ].iter())
             .chain(MANAGE_METHODS)
             .chain(STEPUP_METHODS)
             .chain(OVERVIEW_METHODS)

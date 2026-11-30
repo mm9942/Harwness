@@ -69,6 +69,8 @@ pub struct TurnInput {
     /// Images attached to the prompt (base64, size-checked by the host; the
     /// driver decodes and stores them).
     pub images: Vec<harw_protocol::session_wire::SubmitImage>,
+    pub files: Vec<harw_protocol::session_wire::SessionFileRef>,
+    pub file_context: String,
     pub client_msg_id: String,
     /// Presence label of the submitting client (audit/log only).
     pub submitted_by: String,

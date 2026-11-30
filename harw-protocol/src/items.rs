@@ -18,6 +18,12 @@ pub enum TurnItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserMessageItem {
+    /// Original files submitted on this message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<crate::session_wire::SessionFileRef>,
+    /// Bounded host-built file context for the model's user message.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file_context: String,
     pub id: ItemId,
     pub content: Vec<ContentPart>,
 }
@@ -275,6 +281,26 @@ mod tests {
     };
     use crate::test_support::{TestError, TestResult, ctx};
     use serde_json::json;
+
+    #[test]
+    fn session_file_metadata_is_optional_for_old_user_message_readers() -> Result<(), serde_json::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
+        enum OldTurnItem { UserMessage(OldUserMessage) }
+        #[derive(serde::Deserialize)]
+        struct OldUserMessage { id: harw_types::ItemId, content: Vec<super::ContentPart> }
+
+        let old = json!({"type":"user_message", "id":"u", "content":[{"type":"text","text":"hello"}]});
+        let new: TurnItem = serde_json::from_value(old.clone())?;
+        assert_eq!(serde_json::to_value(&new)?, old);
+        let mut attached = old;
+        attached["files"] = json!([{"file_id":"f","name":"a.pdf","mime":"application/pdf","size_bytes":5,"sha256":"s"}]);
+        attached["file_context"] = json!("attachment metadata");
+        let OldTurnItem::UserMessage(user) = serde_json::from_value(attached)?;
+        assert_eq!(user.id.as_str(), "u");
+        assert_eq!(user.content.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn test_result_trust_default_is_untrusted() {

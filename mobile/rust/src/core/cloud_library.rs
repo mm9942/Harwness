@@ -326,7 +326,7 @@ impl MobileCore {
     }
 }
 
-fn scope_for(state: &CoreState, link: &Arc<Link>) -> Option<MobileCloudLibraryScope> {
+pub(super) fn scope_for(state: &CoreState, link: &Arc<Link>) -> Option<MobileCloudLibraryScope> {
     if link.backend.kind() != BackendKind::Remote
         || link.backend.ack().wire_minor < CLOUD_LIBRARY_WIRE_MINOR
         || !link.backend.granted().observe || !link.backend.granted().steer

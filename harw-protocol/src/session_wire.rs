@@ -126,6 +126,7 @@ pub mod features {
     pub const IMAGES: &str = "images";
     /// The host serves `media.get`: the stored bytes of a prompt image of a session the caller may observe. A client calls it only when the host granted this feature.
     pub const MEDIA: &str = "media";
+    pub const SESSION_FILES_V1: &str = "session_files_v1";
     pub const SESSION_MEDIA_PREVIEW_V1: &str = "session_media_preview_v1";
     /// Global jobs and agents views (`jobs.list`, `jobs.get`, `jobs.cancel`, `jobs.retry`,
     /// `agents.list`, `agents.stop`). Additive; needs no session.
@@ -1038,6 +1039,13 @@ pub fn displayed_fork_body_v1(text: &str, media: &[crate::MediaRef]) -> Result<V
     serde_json::to_vec(&("harw/displayed-fork-body/v1", text, media))
 }
 
+/// Body proof for a displayed row with original-file attachments. Rows without
+/// files preserve their historical digest across client versions.
+pub fn displayed_fork_body_with_files_v1(text: &str, media: &[crate::MediaRef], files: &[SessionFileRef]) -> Result<Vec<u8>, serde_json::Error> {
+    if files.is_empty() { return displayed_fork_body_v1(text, media); }
+    serde_json::to_vec(&("harw/displayed-fork-body/session-files/v1", text, media, files))
+}
+
 /// Default number of durable items sent on an attach without a cursor.
 pub const DEFAULT_TAIL_ITEMS: u32 = 200;
 
@@ -1256,12 +1264,79 @@ pub struct SubmitParams {
     /// Images attached to the prompt (feature `images`). Empty = none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SubmitImage>,
+    /// Immutable, completed uploads scoped to this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     /// Item id of an earlier user message of this session: the history is cut before it and replaced,
     /// then `text` runs as a new turn, retaining the original stored media. For
     /// negotiated `exact_rewind_v1`, empty text retries the entire old prompt,
     /// and client image payloads are not allowed when a rewind target is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewind_before: Option<String>,
+}
+
+pub const SESSION_FILE_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_SESSION_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SUBMIT_FILES: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionFileRef {
+    pub file_id: String,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileBeginParams {
+    pub session_id: SessionId,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileUploadState {
+    pub file_id: String,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileChunkParams {
+    pub session_id: SessionId,
+    pub file_id: String,
+    pub offset: u64,
+    pub data_b64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileFinishParams {
+    pub session_id: SessionId,
+    pub file_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileReadParams {
+    pub session_id: SessionId,
+    pub item_id: harw_types::ItemId,
+    pub attachment_index: u32,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileReadResult {
+    pub file: SessionFileRef,
+    pub offset: u64,
+    pub data_b64: String,
 }
 
 /// Largest image (stored bytes) `media.get` returns; bigger ones are refused so the answer fits the 1 MiB transport message.

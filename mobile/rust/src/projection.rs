@@ -619,6 +619,7 @@ impl SessionState {
         displayed: Cursor,
         client_id: &str,
         text: String,
+        files: Vec<harw_protocol::session_wire::SessionFileRef>,
     ) {
         let Some(head) = self.head else { return };
         if self.ready
@@ -633,6 +634,8 @@ impl SessionState {
                     item: TurnItem::UserMessage(UserMessageItem {
                         id: ItemId::from_str(format!("mobile-{client_id}")),
                         content: vec![ContentPart::Text { text }],
+                        files,
+                        file_context: String::new(),
                     }),
                 }),
             });
@@ -687,6 +690,14 @@ impl SessionState {
 
     pub fn can_submit(&self) -> bool {
         self.ready && self.granted.steer && !self.readonly
+    }
+
+    pub(super) fn chat_file_attachment(&self) -> Option<(u32, CancellationToken)> {
+        if !self.ready || self.closed || !self.granted.observe {
+            return None;
+        }
+        let stop = &self.worker.as_ref()?.stop;
+        (!stop.is_cancelled()).then_some((self.head?.generation, stop.clone()))
     }
 
     pub fn can_approve(&self) -> bool {
@@ -903,6 +914,7 @@ fn project_entry(entry: &harw_mobile_core::Entry) -> TranscriptEntry {
             text: present.text.clone(),
             image_count: present.image_count,
         }),
+        files: entry.files.iter().map(crate::MobileChatFile::from).collect(),
         images: entry
             .media
             .iter()

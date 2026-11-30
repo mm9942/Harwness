@@ -16,4 +16,21 @@
     <string name="chat_attachment_library_loading">Loading %1$s for this message…</string>
     <string name="chat_attachment_remove">Remove</string>
     <string name="chat_media_close_picker">Close</string>
+    <string name="chat_file_attach">Attach files</string>
+    <string name="chat_file_count_limit">Choose up to 16 files per message.</string>
+    <string name="chat_file_unsupported">This host does not support chat files.</string>
+    <string name="chat_file_open_failed">Could not open the document picker.</string>
+    <string name="chat_file_reconnect">Connection changed. Confirm this file again.</string>
+    <string name="chat_file_reading">Reading…</string>
+    <string name="chat_file_ready">Ready to send</string>
+    <string name="chat_file_uploading">Uploading…</string>
+    <string name="chat_file_uploaded">Uploaded</string>
+    <string name="chat_file_failed">Failed</string>
+    <string name="chat_file_retry">Retry</string>
+    <string name="chat_file_save">Save %1$s (%2$s)</string>
+    <string name="chat_file_save_failed">Could not save the verified file.</string>
+    <string name="chat_file_saved">File saved.</string>
+    <string name="chat_file_save_busy">Another file is being saved.</string>
+    <string name="chat_file_owner_changed">The chat or connection changed. Select the files again.</string>
+    <string name="chat_file_downloading">Downloading %1$s…</string>
 </resources>

@@ -118,6 +118,8 @@ impl ConversationHistory {
     pub fn push_user_text(&mut self, text: impl Into<String>) -> ItemId {
         let id = ItemId::new();
         self.items.push(TurnItem::UserMessage(UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
             id: id.clone(),
             content: vec![ContentPart::Text { text: text.into() }],
         }));
@@ -132,6 +134,16 @@ impl ConversationHistory {
         text: impl Into<String>,
         images: impl IntoIterator<Item = harw_protocol::MediaRef>,
     ) -> ItemId {
+        self.push_attached_user_message(text, images, Vec::new(), String::new())
+    }
+
+    pub(crate) fn push_attached_user_message(
+        &mut self,
+        text: impl Into<String>,
+        images: impl IntoIterator<Item = harw_protocol::MediaRef>,
+        files: Vec<harw_protocol::session_wire::SessionFileRef>,
+        file_context: String,
+    ) -> ItemId {
         let id = ItemId::new();
         let mut content: Vec<ContentPart> = images
             .into_iter()
@@ -145,6 +157,8 @@ impl ConversationHistory {
             content.push(ContentPart::Text { text });
         }
         self.items.push(TurnItem::UserMessage(UserMessageItem {
+            files,
+            file_context,
             id: id.clone(),
             content,
         }));
@@ -197,6 +211,8 @@ impl ConversationHistory {
             .iter()
             .map(|item| match item {
                 TurnItem::UserMessage(m) => TurnItem::UserMessage(UserMessageItem {
+                    files: m.files.clone(),
+                    file_context: m.file_context.clone(),
                     id: m.id.clone(),
                     content: m
                         .content
@@ -400,7 +416,16 @@ impl ConversationHistory {
             }
             match item {
                 TurnItem::UserMessage(m) => out.push(ModelMessage::User {
-                    text: flatten_text(&m.content),
+                    text: {
+                        let mut text = flatten_text(&m.content);
+                        if !m.file_context.is_empty() {
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str(&m.file_context);
+                        }
+                        text
+                    },
                     images: m
                         .content
                         .iter()
@@ -1084,6 +1109,8 @@ mod tests {
 
     fn user(text: &str) -> TurnItem {
         TurnItem::UserMessage(UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
             id: ItemId::new(),
             content: vec![ContentPart::Text {
                 text: text.to_owned(),
@@ -1848,6 +1875,8 @@ mod tests {
     fn a_url_image_is_never_forwarded_and_says_so() {
         let mut history = ConversationHistory::new();
         history.push(TurnItem::UserMessage(UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
             id: ItemId::new(),
             content: vec![
                 ContentPart::ImageUrl {

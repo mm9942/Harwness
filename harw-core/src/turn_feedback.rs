@@ -68,6 +68,8 @@ mod tests {
 
     fn user(text: &str) -> TurnItem {
         TurnItem::UserMessage(UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
             id: ItemId::new(),
             content: vec![ContentPart::Text {
                 text: text.to_owned(),

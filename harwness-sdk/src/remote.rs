@@ -459,6 +459,7 @@ impl RemoteSession {
             let result = self
                 .port
                 .submit(SubmitParams {
+                    files: Vec::new(),
                     session_id: self.wire_id.clone(),
                     text: text.clone(),
                     expect_head: self.tracker.expect_head(),

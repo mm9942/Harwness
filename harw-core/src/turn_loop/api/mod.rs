@@ -10,6 +10,8 @@ pub struct TurnInput {
     /// Gespeicherte Bilder, die mit dem User-Text in dieselbe Nachricht gehen
     /// (siehe `harw-media`). Leer = kein Bild.
     pub user_images: Vec<harw_protocol::MediaRef>,
+    pub files: Vec<harw_protocol::session_wire::SessionFileRef>,
+    pub file_context: String,
     /// Metadaten, die dem `TurnInputContext` mitgegeben werden.
     pub metadata: serde_json::Value,
     /// Steuerblock (Abbruch, Grenzwerte, Uhr, Zähler) dieses Turns.
@@ -25,6 +27,8 @@ impl TurnInput {
         Self {
             user_text: Some(text.into()),
             user_images: Vec::new(),
+            files: Vec::new(),
+            file_context: String::new(),
             metadata: serde_json::Value::Null,
             control: TurnControl::new(),
             rewind_before: None,

@@ -242,6 +242,8 @@ pub struct TranscriptEntry {
     pub images: Vec<String>,
     /// Kept separate from the flattened text required by displayed-fork proofs.
     pub user_presentation: Option<UserTranscriptPresentation>,
+    #[uniffi(default = [])]
+    pub files: Vec<crate::MobileChatFile>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]

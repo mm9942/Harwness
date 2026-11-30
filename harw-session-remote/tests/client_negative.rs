@@ -210,6 +210,7 @@ fn attach_params(session: &SessionId) -> AttachParams {
 
 fn submit_params(session: &SessionId, text: String, head: harw_protocol::Cursor) -> SubmitParams {
     SubmitParams {
+        files: Vec::new(),
         session_id: session.clone(),
         text,
         expect_head: head,

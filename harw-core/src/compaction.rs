@@ -1008,7 +1008,7 @@ fn content_bytes(parts: &[ContentPart]) -> u64 {
 /// Nutzlast-Bytes eines Items, wie sie [`estimate_history_bytes`] zählt.
 fn model_item_bytes(item: &TurnItem) -> u64 {
     let payload = match item {
-        TurnItem::UserMessage(message) => content_bytes(&message.content),
+        TurnItem::UserMessage(message) => content_bytes(&message.content).saturating_add(message.file_context.len() as u64),
         TurnItem::AssistantMessage(message) => content_bytes(&message.content),
         TurnItem::ToolCall(call) => (call.call_id.as_str().len() as u64)
             .saturating_add(call.tool_name.len() as u64)
@@ -2062,6 +2062,8 @@ mod tests {
 
     fn user(text: &str) -> TurnItem {
         TurnItem::UserMessage(UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
             id: ItemId::new(),
             content: vec![ContentPart::Text {
                 text: text.to_owned(),

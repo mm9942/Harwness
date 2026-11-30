@@ -719,6 +719,7 @@ mod tests {
             .await?;
         let submitted = first
             .submit(SubmitParams {
+                files: Vec::new(),
                 session_id: session.clone(),
                 text: "hi".to_owned(),
                 expect_head: ack.head,

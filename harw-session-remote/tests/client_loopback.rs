@@ -189,7 +189,6 @@ fn titled(title: &str) -> CreateParams {
     CreateParams {
         workspace: None,
         title: Some(title.to_owned()),
-    fork_from: None,
         fork_from: None,
     }
 }
@@ -328,6 +327,7 @@ async fn attach_submit_receives_turn_events_then_detach_ends_the_stream() -> Tes
 
     let submitted = port
         .submit(SubmitParams {
+            files: Vec::new(),
             session_id: session.clone(),
             text: "hi".into(),
             expect_head: ack.head,
@@ -367,6 +367,7 @@ async fn many_sessions_share_one_connection() -> TestResult {
     for (name, session, head, _) in &attached {
         let result = port
             .submit(SubmitParams {
+                files: Vec::new(),
                 session_id: session.clone(),
                 text: (*name).to_owned(),
                 expect_head: *head,
@@ -403,6 +404,7 @@ async fn responses_correlate_under_interleaving() -> TestResult {
             .map(|_| ())
     });
     port.submit(SubmitParams {
+        files: Vec::new(),
         session_id: busy.session_id.clone(),
         text: "flood".into(),
         expect_head: ack.head,

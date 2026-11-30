@@ -81,8 +81,14 @@ impl FakeDriver {
     }
 
     fn append_item(&self, session: &SessionId, text: &str) {
+        self.append_user_files(session, text, Vec::new(), String::new());
+    }
+
+    fn append_user_files(&self, session: &SessionId, text: &str, files: Vec<harw_protocol::session_wire::SessionFileRef>, file_context: String) {
         let head = self.transcripts.head(session).unwrap_or(0);
         let item = TurnItem::UserMessage(UserMessageItem {
+            files,
+            file_context,
             id: ItemId::new(),
             content: vec![ContentPart::Text { text: text.into() }],
         });
@@ -148,7 +154,7 @@ impl TurnDriver for FakeDriver {
                 turn_id: turn_id.clone(),
                 thread_id: ThreadId::new(),
             }));
-            self.append_item(&input.session_id, &input.text);
+            self.append_user_files(&input.session_id, &input.text, input.files, input.file_context);
             sink.emit(DriverEvent::DurableAdvanced);
             sink.emit(DriverEvent::Turn(TurnEvent::AssistantDelta {
                 turn_id: turn_id.clone(),
@@ -258,6 +264,7 @@ async fn connect(host: &SessionHost, identity: ClientIdentity) -> TestResult<Hos
 
 fn submit(session: &SessionId, text: &str, msg: &str, head: Cursor) -> SubmitParams {
     SubmitParams {
+        files: Vec::new(),
         session_id: session.clone(),
         text: text.into(),
         expect_head: head,
@@ -1493,5 +1500,56 @@ async fn compact_drops_child_reasoning_but_compact_reasoning_keeps_it() -> TestR
     })
     .await?;
     assert!(!saw_reasoning.get(), "compact must drop child reasoning");
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_file_requires_steering_and_a_canonical_message_in_the_reader_session() -> TestResult {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use harw_protocol::session_wire::{features, FileBeginParams, FileChunkParams, FileFinishParams, FileReadParams};
+    use sha2::{Digest, Sha256};
+
+    let fx = fixture()?;
+    let tenant = TenantId::from_str("first");
+    let other = TenantId::from_str("second");
+    let connection = fx.host.connect(scoped(1, PermissionTier::Operator, &tenant))?;
+    let hello_files = HelloParams {
+        client_label: "files".into(), wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+        requested_caps: None, features: vec![features::SESSION_FILES_V1.into()],
+    };
+    assert!(connection.hello(hello_files.clone()).await?.features.iter().any(|f| f == features::SESSION_FILES_V1));
+    let session = connection.create(CreateParams::default()).await?.session_id;
+    let different = connection.create(CreateParams::default()).await?.session_id;
+    let old = connect(&fx.host, scoped(2, PermissionTier::Operator, &tenant)).await?;
+    let observer = fx.host.connect(scoped(3, PermissionTier::Operator, &tenant))?;
+    observer.hello(HelloParams { requested_caps: Some(ClientCaps::OBSERVE), ..hello_files.clone() }).await?;
+    let foreign = fx.host.connect(scoped(4, PermissionTier::Operator, &other))?;
+    foreign.hello(hello_files).await?;
+    let bytes = b"TXT contents forwarded as file data";
+    let begin = FileBeginParams { session_id: session.clone(), name: "note.txt".into(), mime: "text/plain".into(),
+        sha256: super::session_files::digest_hex(&Sha256::digest(bytes)), size_bytes: bytes.len() as u64 };
+    assert!(old.file_begin(begin.clone()).await.is_err());
+    assert!(observer.file_begin(begin.clone()).await.is_err());
+    assert!(foreign.file_begin(begin.clone()).await.is_err());
+    let file = connection.file_begin(begin).await?;
+    let mut prompt = submit(&session, "", "file-only", Cursor::default());
+    prompt.files.push(file.file_id.clone());
+    assert!(connection.submit(prompt.clone()).await.is_err());
+    connection.file_chunk(FileChunkParams { session_id: session.clone(), file_id: file.file_id.clone(), offset: 0,
+        data_b64: STANDARD.encode(bytes) }).await?;
+    let reference = connection.file_finish(FileFinishParams { session_id: session.clone(), file_id: file.file_id }).await?;
+    assert!(connection.submit(SubmitParams { session_id: different.clone(), ..prompt.clone() }).await.is_err());
+    assert!(matches!(connection.submit(prompt).await?, SubmitResult::Accepted { .. }));
+    wait_idle(&connection, &session).await?;
+    let records = fx.driver.transcripts.read_from(&session, 0, 10)?;
+    let user: TurnItem = serde_json::from_value(records.first().ok_or("missing file prompt")?.payload.clone())?;
+    let TurnItem::UserMessage(user) = user else { return Err("wrong prompt type".into()); };
+    assert_eq!(user.files, vec![reference]);
+    assert!(user.file_context.contains("TXT contents forwarded as file data"));
+    let wanted = FileReadParams { session_id: session, item_id: user.id, attachment_index: 0, offset: 0 };
+    assert_eq!(observer.file_read(wanted.clone()).await?.data_b64, STANDARD.encode(bytes));
+    assert!(old.file_read(wanted.clone()).await.is_err());
+    assert!(foreign.file_read(wanted.clone()).await.is_err());
+    assert!(observer.file_read(FileReadParams { session_id: different, ..wanted }).await.is_err());
     Ok(())
 }

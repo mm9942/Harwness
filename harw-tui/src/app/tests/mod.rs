@@ -2218,6 +2218,8 @@ fn durable_history_hydrates_core_and_redacts_non_text_visible_content() -> TestR
     let call_id = ToolCallId::new();
     let mut history = ConversationHistory::new();
     history.push(TurnItem::UserMessage(UserMessageItem {
+        files: Vec::new(),
+        file_context: String::new(),
         id: ItemId::new(),
         content: vec![
             ContentPart::Text {

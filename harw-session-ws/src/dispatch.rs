@@ -502,6 +502,22 @@ pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispa
             Ok(params) => encode(id, port.projects(params).await),
             Err(response) => *response,
         },
+        harw_protocol::methods::METHOD_FILE_BEGIN => match decode::<harw_protocol::session_wire::FileBeginParams>(&id, params) {
+            Ok(params) => encode(id, port.file_begin(params).await),
+            Err(response) => *response,
+        },
+        harw_protocol::methods::METHOD_FILE_CHUNK => match decode::<harw_protocol::session_wire::FileChunkParams>(&id, params) {
+            Ok(params) => encode(id, port.file_chunk(params).await),
+            Err(response) => *response,
+        },
+        harw_protocol::methods::METHOD_FILE_FINISH => match decode::<harw_protocol::session_wire::FileFinishParams>(&id, params) {
+            Ok(params) => encode(id, port.file_finish(params).await),
+            Err(response) => *response,
+        },
+        harw_protocol::methods::METHOD_FILE_READ => match decode::<harw_protocol::session_wire::FileReadParams>(&id, params) {
+            Ok(params) => encode(id, port.file_read(params).await),
+            Err(response) => *response,
+        },
         harw_protocol::methods::METHOD_SESSION_MEDIA_PREVIEW => {
             match decode::<harw_protocol::session_wire::SessionMediaPreviewV1>(&id, params) {
                 Ok(params) => encode(id, port.session_media_preview(params).await),

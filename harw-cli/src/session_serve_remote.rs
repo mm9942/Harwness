@@ -2320,6 +2320,8 @@ mod tests {
         }];
         if user {
             TurnItem::UserMessage(UserMessageItem {
+                files: Vec::new(),
+                file_context: String::new(),
                 id: harw_types::ItemId::new(),
                 content,
             })
@@ -2456,6 +2458,7 @@ mod tests {
         assert!(ack.head.durable > 0, "the TUI transcript is readable");
         let submitted = mobile
             .submit(SubmitParams {
+                files: Vec::new(),
                 session_id: id.clone(),
                 text: "continue-from-phone".to_owned(),
                 expect_head: ack.head,

@@ -295,6 +295,8 @@ fn cancel_pair() -> (watch::Sender<bool>, CancelSignal) {
 impl Rig {
     fn input(&self) -> TurnInput {
         TurnInput {
+            files: Vec::new(),
+            file_context: String::new(),
             session_id: self.session.clone(),
             text: "do it".to_owned(),
             images: Vec::new(),

@@ -1045,6 +1045,7 @@ mod tests {
         port.hello(hello()).await?;
         let source = port.create(CreateParams::default()).await?.session_id;
         let submit = |text: &str, head| SubmitParams {
+            files: Vec::new(),
             session_id: source.clone(),
             text: text.to_owned(),
             expect_head: head,
@@ -1202,6 +1203,107 @@ mod tests {
         history.push_user_text("offline fixture");
         factory.archive_state_store().ok_or("factory omitted its writer")?.save_history(&session, &history).await?;
         assert_eq!(driver.archive_published_head(&session)?.map(std::num::NonZeroU64::get), Some(3));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_files_reach_the_model_as_bounded_user_data_and_survive_restart() -> TestResult {
+        use harw_protocol::{SessionFrame, SessionEvent, StreamProfile, TurnEvent};
+        use harw_protocol::session_wire::{
+            AttachParams, FileBeginParams, FileChunkParams, FileFinishParams, FileReadParams,
+            SubmitParams, SubmitResult, features,
+        };
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<harw_core::ModelMessage>>);
+        impl ModelProvider for Capture {
+            fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+                Box::pin(async move {
+                    *self.0.lock().expect("capture request") = request.history.to_model_messages();
+                    Ok(harw_core::ModelResponse::text("done"))
+                })
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let model = Arc::new(Capture::default());
+        let host = LocalHost::open_with_surface(
+            config.clone(), model.clone(), Vec::new(), Some(ToolSurface::default()),
+        )?;
+        let port = host.connect_owner()?;
+        let hello = HelloParams { features: vec![features::SESSION_FILES_V1.into()], ..hello() };
+        assert!(port.hello(hello.clone()).await?.features.contains(&features::SESSION_FILES_V1.to_owned()));
+        let id = port.create(CreateParams::default()).await?.session_id;
+        let attach = AttachParams { session_id: id.clone(), from: None, profile: StreamProfile::Full, tail_items: 200 };
+        let (ack, mut frames) = port.attach(attach.clone()).await?;
+        // The 4-byte UTF-8 scalar starts one byte before the excerpt limit.
+        let samples = [
+            ("notes.txt", 4099, "c472ef6d81c2aec586cc97894641d46a81bf0672b65f0231e1ba9b7152645a1b", "YWJj".repeat(1365) + "8J+SoQ=="),
+            ("app.apk", 18, "259e360a7265fddd009c7d38cef5525ee72c93a60caa3d3917c7ea5d7c642ed5", "UEsDBGJpbmFyeS1zZWNyZXQA".into()),
+            ("invalid.txt", 19, "cd084d29cd958f4d27458166f622f15faa01fe747e990df2c02ba0b407ecc34b", "dW5kZWNvZGFibGUtc2VjcmV0/w==".into()),
+        ];
+        let mut refs = Vec::new();
+        for (name, size_bytes, digest, data) in &samples {
+            let start = port.file_begin(FileBeginParams { session_id: id.clone(), name: name.to_string(),
+                mime: "application/octet-stream".into(), size_bytes: *size_bytes, sha256: digest.to_string() }).await?;
+            port.file_chunk(FileChunkParams { session_id: id.clone(), file_id: start.file_id.clone(),
+                offset: 0, data_b64: data.clone() }).await?;
+            refs.push(port.file_finish(FileFinishParams { session_id: id.clone(), file_id: start.file_id }).await?);
+        }
+        assert!(matches!(port.submit(SubmitParams {
+            session_id: id.clone(), text: String::new(), expect_head: ack.head, client_msg_id: "file-only".into(),
+            files: refs.iter().map(|f| f.file_id.clone()).collect(), images: vec![], force: false, rewind_before: None,
+        }).await?, SubmitResult::Accepted { .. }));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(frame) = frames.next().await? {
+                match frame.frame {
+                    SessionFrame::Session(SessionEvent::SessionError { message, .. }) =>
+                        return Err::<(), Box<dyn std::error::Error + Send + Sync>>(message.into()),
+                    SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => return Ok(()),
+                    _ => {}
+                }
+            }
+            Err("no completed file turn".into())
+        }).await??;
+        {
+            let messages = model.0.lock().map_err(|_| "capture poisoned")?;
+            let user = messages.iter().find_map(|m| match m {
+                harw_core::ModelMessage::User { text, .. } if text.contains("notes.txt") => Some(text),
+                _ => None,
+            }).ok_or("model did not receive user file data")?;
+            assert!(user.contains(&"abc".repeat(1365)));
+            assert!(user.contains("\"truncated\":true"));
+            assert!(!user.contains('💡') && !user.contains('�'));
+            assert!(user.contains("app.apk") && user.contains("invalid.txt"));
+            assert!(!user.contains("binary-secret") && !user.contains("undecodable-secret"));
+            assert!(!user.contains(&samples[1].3));
+        }
+        drop(frames);
+        drop(port);
+        host.shutdown();
+        drop(host);
+
+        let host = LocalHost::open(config, echo_model())?;
+        let port = host.connect_owner()?;
+        port.hello(hello).await?;
+        let (_, mut history) = port.attach(attach).await?;
+        let message = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(frame) = history.next().await? {
+                if let SessionFrame::Turn(TurnEvent::ItemAdded {
+                    item: harw_protocol::TurnItem::UserMessage(message), ..
+                }) = frame.frame { return Ok::<_, harw_protocol::PortError>(message); }
+            }
+            Err(harw_protocol::PortError::NotFound)
+        }).await??;
+        assert_eq!(message.files, refs);
+        for (index, sample) in samples.iter().enumerate() {
+            let original = port.file_read(FileReadParams { session_id: id.clone(),
+                item_id: message.id.clone(), attachment_index: index as u32, offset: 0 }).await?;
+            assert_eq!(original.file, refs[index]);
+            assert_eq!(original.data_b64, sample.3);
+        }
+        host.shutdown();
         Ok(())
     }
 

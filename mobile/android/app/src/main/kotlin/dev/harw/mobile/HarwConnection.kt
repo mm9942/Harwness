@@ -53,6 +53,7 @@ import uniffi.harw_mobile_ffi.MobileSessionRow
 import uniffi.harw_mobile_ffi.MobileShareInfo
 import uniffi.harw_mobile_ffi.RoutePreference
 import uniffi.harw_mobile_ffi.ScannedProfile
+import uniffi.harw_mobile_ffi.MobileStagedChatFile
 import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.SessionCursor
 import uniffi.harw_mobile_ffi.SessionSnapshot
@@ -2393,21 +2394,72 @@ internal class HarwConnection(private val context: Context, private val localBac
             }
     }
 
+    suspend fun supportsChatFiles(): Boolean {
+        val native = core ?: return false
+        return withContext(Dispatchers.IO) { native.supportsChatFiles() }
+    }
+
+    suspend fun saveChatFile(slot: ChatFileSlot, generation: Long, row: ChatFileDownload, destination: java.io.File) {
+        val native = core ?: error("Nicht verbunden.")
+        check(!slot.newChat && gate.generation == generation && ChatFileOwner.of(state.value) == slot.owner)
+        val pinned = native.chatFileScope(slot.owner.profile, slot.id)
+        try {
+            withContext(Dispatchers.IO) {
+                native.saveChatFile(pinned, row.itemId, row.index, row.file, destination.absolutePath)
+            }
+        } finally {
+            pinned.destroy()
+        }
+    }
+
     fun submit(
         sessionId: String, generation: Long, attempt: DraftAttempt,
         cloudLibraryScope: uniffi.harw_mobile_ffi.MobileCloudLibraryScope? = null,
+        files: List<DraftChatFile> = emptyList(),
+        fileSlot: ChatFileSlot? = null,
+        fileProgress: (String, ChatFilePhase, String?) -> Unit = { _, _, _ -> },
         result: (DraftResult) -> Unit,
     ): Boolean =
         runAction(sessionId, generation, SessionActionKind.Send, failure = { error ->
             result(DraftResult.Rejected(error.displayMessage(), error is MobileException.Ambiguous))
-        }) {
-            val receipt = withContext(Dispatchers.IO) {
+        }) { native ->
+            val receipt = if (files.isNotEmpty()) {
+                val slot = requireNotNull(fileSlot)
+                check(!slot.newChat && slot.id == sessionId && gate.generation == generation &&
+                    ChatFileOwner.of(state.value) == slot.owner && files.readyFor(generation) && attempt.rewindBefore == null)
+                val pinned = native.chatFileScope(slot.owner.profile, sessionId)
+                val staged = mutableListOf<MobileStagedChatFile>()
+                try {
+                    for (file in files) {
+                        fileProgress(file.id, ChatFilePhase.Uploading, null)
+                        try {
+                            val source = requireNotNull(file.localCopy)
+                            staged += withContext(Dispatchers.IO) {
+                                native.stageChatFile(pinned, source.absolutePath, file.name, file.mime)
+                            }
+                            fileProgress(file.id, ChatFilePhase.Uploaded, null)
+                        } catch (error: Exception) {
+                            if (error is CancellationException) throw error
+                            val detail = error.displayMessage()
+                            fileProgress(file.id, ChatFilePhase.Failed, detail)
+                            // Only submit can leave the delivery of a message uncertain.
+                            throw IllegalStateException(detail, error)
+                        }
+                    }
+                    withContext(Dispatchers.IO) {
+                        native.submitChatFiles(pinned, attempt.text, attempt.head, attempt.id, attempt.images, staged, cloudLibraryScope)
+                    }
+                } finally {
+                    staged.forEach { it.destroy() }
+                    pinned.destroy()
+                }
+            } else withContext(Dispatchers.IO) {
                 if (cloudLibraryScope != null) {
-                    it.submitCloudLibraryImages(cloudLibraryScope, sessionId, attempt.text, attempt.head, attempt.id, attempt.images)
+                    native.submitCloudLibraryImages(cloudLibraryScope, sessionId, attempt.text, attempt.head, attempt.id, attempt.images)
                 } else if (attempt.images.isEmpty() && attempt.rewindBefore == null) {
-                    it.submit(sessionId, attempt.text, attempt.head, attempt.id)
+                    native.submit(sessionId, attempt.text, attempt.head, attempt.id)
                 } else {
-                    it.submitEdit(sessionId, attempt.text, attempt.head, attempt.id, attempt.images, attempt.rewindBefore)
+                    native.submitEdit(sessionId, attempt.text, attempt.head, attempt.id, attempt.images, attempt.rewindBefore)
                 }
             }
             val outcome = when (receipt.outcome) {

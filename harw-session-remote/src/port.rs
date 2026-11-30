@@ -350,6 +350,9 @@ impl SessionPort for RemotePort {
 
     fn submit(&self, params: SubmitParams) -> PortFuture<'_, SubmitResult> {
         Box::pin(async move {
+            if !params.files.is_empty() && !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
+                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
+            }
             self.connection
                 .call(METHOD_TURN_SUBMIT, &params, Effect::None)
                 .await
@@ -416,6 +419,42 @@ impl SessionPort for RemotePort {
             self.connection
                 .call(METHOD_SESSION_PROJECTS, &params, Effect::None)
                 .await
+        })
+    }
+
+    fn file_begin(&self, params: harw_protocol::session_wire::FileBeginParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
+                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
+            }
+            self.connection.call(harw_protocol::methods::METHOD_FILE_BEGIN, &params, Effect::None).await
+        })
+    }
+
+    fn file_chunk(&self, params: harw_protocol::session_wire::FileChunkParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
+                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
+            }
+            self.connection.call(harw_protocol::methods::METHOD_FILE_CHUNK, &params, Effect::None).await
+        })
+    }
+
+    fn file_finish(&self, params: harw_protocol::session_wire::FileFinishParams) -> PortFuture<'_, harw_protocol::session_wire::SessionFileRef> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
+                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
+            }
+            self.connection.call(harw_protocol::methods::METHOD_FILE_FINISH, &params, Effect::None).await
+        })
+    }
+
+    fn file_read(&self, params: harw_protocol::session_wire::FileReadParams) -> PortFuture<'_, harw_protocol::session_wire::FileReadResult> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::SESSION_FILES_V1) {
+                return Err(harw_protocol::PortError::Protocol("session files unsupported".into()));
+            }
+            self.connection.call(harw_protocol::methods::METHOD_FILE_READ, &params, Effect::None).await
         })
     }
 

@@ -84,6 +84,7 @@ pub use core::cloud_assistant::{
 };
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
 pub use core::MobileCore;
+pub use core::chat_files::{MobileChatFile, MobileChatFileScope, MobileStagedChatFile};
 pub use core::manual_cloud_work::ManualCloudWorkAccess;
 pub use core::local_assistant_sessions::LocalAssistantSessionAccess;
 pub use core::media_preview::{MobileMediaPreview, MobileMediaPreviewMode, MobileMediaScope};

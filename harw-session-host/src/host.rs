@@ -155,6 +155,7 @@ const HOST_FEATURES: &[&str] = &[
     features::IMAGES,
     features::MEDIA,
     features::SESSION_MEDIA_PREVIEW_V1,
+    features::SESSION_FILES_V1,
     features::OVERVIEW,
     features::ARCHIVE_CHECKPOINT_V1,
     features::ARCHIVE_RETAINED_REWRITE_V1,
@@ -565,6 +566,8 @@ impl SessionHost {
             existing_project_assignment: AtomicBool::new(false),
             archive_checkpoints: AtomicBool::new(false),
             media_preview: media_preview::PreviewState::new(),
+            session_files: AtomicBool::new(false),
+            file_read_cache: Mutex::new(None),
             archive_retained_rewrites: AtomicBool::new(false),
             exact_rewind: AtomicBool::new(false),
             cloud_library: AtomicBool::new(false),
@@ -1845,6 +1848,8 @@ pub struct HostConnection {
     /// Optional V5 durable checkpoint issue/describe was negotiated.
     archive_checkpoints: AtomicBool,
     media_preview: media_preview::PreviewState,
+    session_files: AtomicBool,
+    file_read_cache: Mutex<Option<session_files::CachedRead>>,
     archive_retained_rewrites: AtomicBool,
     exact_rewind: AtomicBool,
     cloud_library: AtomicBool,
@@ -2102,6 +2107,7 @@ impl HostConnection {
                         && self.host.user_memberships.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
                         && params.features.iter().any(|name| name == features::CLOUD_ASSISTANT_V1),
+                    features::SESSION_FILES_V1 => caps.observe && self.identity.agent.is_none(),
                     features::SESSION_MEDIA_PREVIEW_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && caps.observe && self.identity.agent.is_none()
                         && self.host.driver.archive_media_store().is_some(),
@@ -2204,6 +2210,7 @@ impl HostConnection {
             granted_features.iter().any(|feature| feature == features::CLOUD_ASSISTANT_SHARED_V1),
             Ordering::SeqCst,
         );
+        self.session_files.store(granted_features.iter().any(|f| f == features::SESSION_FILES_V1), Ordering::Release);
         self.media_preview.set_negotiated(granted_features.iter()
             .any(|feature| feature == features::SESSION_MEDIA_PREVIEW_V1));
         self.archive_checkpoints.store(granted_features.iter()
@@ -2659,12 +2666,15 @@ impl HostConnection {
         if let Some(reason) = refuse_images(&params.images) {
             return Ok((SubmitResult::Denied { reason }, None));
         }
+        let (files, file_context) = self.submitted_files(&params)?;
         let mut state = slot.lock()?;
         let client_msg_id = params.client_msg_id;
         let input = TurnInput {
             session_id: params.session_id.clone(),
             text: params.text,
             images: params.images,
+            files,
+            file_context,
             client_msg_id: client_msg_id.clone(),
             submitted_by: self.identity.label.clone(),
             title_seed_human: self.identity.agent.is_none(),
@@ -2760,6 +2770,9 @@ impl HostConnection {
         let SlotState { arbiter, record, .. } = &mut *state;
         let result = arbiter.submit_reserved(input, params.expect_head, params.force, head, |input, fingerprint| {
             if input.rewind_before.is_none() {
+                if !input.files.is_empty() {
+                    session_files::retain_files(&self.files_root(record.tenant.as_ref()), input)?;
+                }
                 return Ok(());
             }
             const RECEIPT_WINDOW: usize = 64;
@@ -4778,6 +4791,22 @@ impl SessionPort for HostConnection {
         port(self.projects_sync(&params))
     }
 
+    fn file_begin(&self, params: harw_protocol::session_wire::FileBeginParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+        Box::pin(async move { self.session_file_begin(params).await }.map_err_port())
+    }
+
+    fn file_chunk(&self, params: harw_protocol::session_wire::FileChunkParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+        Box::pin(async move { self.session_file_chunk(params).await }.map_err_port())
+    }
+
+    fn file_finish(&self, params: harw_protocol::session_wire::FileFinishParams) -> PortFuture<'_, harw_protocol::session_wire::SessionFileRef> {
+        Box::pin(async move { self.session_file_finish(params).await }.map_err_port())
+    }
+
+    fn file_read(&self, params: harw_protocol::session_wire::FileReadParams) -> PortFuture<'_, harw_protocol::session_wire::FileReadResult> {
+        Box::pin(async move { self.session_file_read(params).await }.map_err_port())
+    }
+
     fn session_media_preview(
         &self,
         params: harw_protocol::session_wire::SessionMediaPreviewV1,
@@ -4980,6 +5009,7 @@ where
 #[allow(dead_code, reason = "archived fork is an internal host capability, not negotiated by wire")]
 mod manual_cloud_work;
 mod media_preview;
+mod session_files;
 mod owner_relay;
 pub use owner_relay::{
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, OwnerObservationScope,
@@ -5332,6 +5362,7 @@ mod share_tests {
 
     fn submit(session: &SessionId) -> SubmitParams {
         SubmitParams {
+            files: Vec::new(),
             session_id: session.clone(),
             text: "weiter".into(),
             expect_head: Cursor {

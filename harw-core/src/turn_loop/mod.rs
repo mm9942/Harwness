@@ -2430,8 +2430,10 @@ async fn replace_prompt(
     }) {
         return Err(CoreError::TurnRejected("rewind replacement identity already exists".to_owned()));
     }
+    let files = original.files.clone();
+    let file_context = original.file_context.clone();
     history.truncate(index);
-    history.extend([TurnItem::UserMessage(UserMessageItem { id, content })]);
+    history.extend([TurnItem::UserMessage(UserMessageItem { id, content, files, file_context })]);
     store.save_history_with_rewind_boundary(session.id(), &history, Some(target)).await
         .map_err(|error| state_store_error(error, "rewind history save"))?;
     *session.history_mut() = history;
@@ -2500,7 +2502,7 @@ async fn run_turn_with_approvals(
     // Hydrate it before appending the new user item so the model sees the
     // complete transcript and the live session remains the single append
     // authority for the rest of this turn.
-    let has_user_input = input.user_text.is_some() || !input.user_images.is_empty();
+    let has_user_input = input.user_text.is_some() || !input.user_images.is_empty() || !input.files.is_empty();
     if has_user_input && session.history().is_empty() {
         let history = match store.load_history(session.id()).await {
             Ok(history) => history,
@@ -2537,12 +2539,12 @@ async fn run_turn_with_approvals(
             session.set_active_turn_control(control.clone());
         }
         let text = input.user_text.unwrap_or_default();
-        if input.user_images.is_empty() {
+        if input.user_images.is_empty() && input.files.is_empty() {
             session.history_mut().push_user_text(text);
         } else {
             session
                 .history_mut()
-                .push_user_message(text, input.user_images);
+                .push_attached_user_message(text, input.user_images, input.files, input.file_context);
         }
         // Request replay is handled by the transport's submission ID. Equal
         // content is not equal identity: collapsing legitimately repeated

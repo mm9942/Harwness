@@ -45,6 +45,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import java.util.UUID
@@ -218,6 +219,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey) ?: false
         refreshStartupPin()
         approvalAuthorization.restoreCredentialState(savedInstanceState?.getBoolean(AwaitingCredentialKey) == true)
         lifecycleScope.launch {
@@ -390,6 +392,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(SelectedLocalBackendKey, viewLocal)
         outState.putBoolean(AwaitingCredentialKey, approvalAuthorization.awaitingCredential)
         super.onSaveInstanceState(outState)
     }
@@ -933,7 +936,10 @@ internal open class MainActivity : HarwLocaleActivity() {
                         cloud.refreshCatalog(null)
                     }
                 }
+                val fileSlot = ChatFileSlot(ChatFileOwner.of(targetState), draft.draftId, newChat = true)
                 NewChatScreen(
+                    window = window,
+                    fileSlot = fileSlot,
                     draft = draft,
                     targetState = targetState,
                     cloudState = cloudState,
@@ -950,20 +956,29 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onSend = {
                         val message = draft.text.trim()
                         val images = draft.images
-                        if (message.isNotBlank() || images.isNotEmpty()) {
+                        val files = window.chatFiles[fileSlot]
+                        val epoch = targetState.generation
+                        if (window.newChat == draft && ChatFileOwner.of(target.state.value) == fileSlot.owner &&
+                            epoch != null && epoch == target.state.value.generation && files.readyFor(epoch) &&
+                            (message.isNotBlank() || images.isNotEmpty() || files.isNotEmpty())) {
                             target.startChat(
                                 projectKey = draft.projectKey,
                                 model = draft.model,
                                 uiaId = draft.uiaId.takeIf { draft.local },
-                                opened = { id, assigned ->
+                                opened = opened@{ id, assigned ->
+                                    if (window.newChat != draft || window.chatFiles[fileSlot] != files) return@opened
+                                    val sessionSlot = ChatFileSlot(fileSlot.owner, id)
+                                    window.chatFiles.move(fileSlot, sessionSlot)
                                     viewChosen = true
                                     viewLocal = draft.local
-                                    window.queueFirstMessage(id, message, images.map { it.image })
+                                    window.queueFirstMessage(id, message, images.map { it.image }, fileSlot.owner)
                                     window.finishNewChat()
                                     window.openLink(DeepLink(assigned, id))
                                 },
                                 notice = { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() },
-                                onConfigurationFailed = { id, assigned ->
+                                onConfigurationFailed = failed@{ id, assigned ->
+                                    if (window.newChat != draft || window.chatFiles[fileSlot] != files) return@failed
+                                    window.chatFiles.move(fileSlot, ChatFileSlot(fileSlot.owner, id))
                                     viewChosen = true
                                     viewLocal = draft.local
                                     window.edit(id, message)
@@ -1265,6 +1280,16 @@ internal data class SessionDraft(
 
 internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewModel() {
     val chatNotices = ChatNoticeLedger()
+    val chatFiles = ChatFileDrafts(viewModelScope)
+    val chatFileRequests = ChatFileRequests(viewModelScope)
+    private data class FirstMessage(
+        val text: String, val owner: ChatFileOwner, val images: List<DraftImage>,
+    )
+    override fun onCleared() {
+        chatFileRequests.discardWhere { true }
+        chatFiles.clearAll()
+        super.onCleared()
+    }
     var sessionId by mutableStateOf(
         if (savedState.contains(SelectedSessionKey)) savedState.get<String>(SelectedSessionKey)
         else savedState.get<String>(InitialSessionKey),
@@ -1278,31 +1303,40 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     var projectKey by mutableStateOf(savedState.get<String>(SelectedProjectKey))
         private set
     private var drafts by mutableStateOf<Map<String, SessionDraft>>(emptyMap())
-    private var firstMessages by mutableStateOf<Map<String, String>>(emptyMap())
+    private var firstMessages by mutableStateOf<Map<String, FirstMessage>>(emptyMap())
 
     /** Ungesendeter neuer Chat (Entwurf ohne Session); `null` = keiner offen. */
     var newChat by mutableStateOf<NewChatDraft?>(null)
         private set
     private var lastNewChatText = ""
 
+    private fun clearNewChatFiles(id: String) {
+        chatFileRequests.discardWhere { it.newChat && it.id == id }
+        chatFiles.clearNew(id)
+    }
+
     fun openNewChat(local: Boolean, projectKey: String?) {
+        newChat?.let { clearNewChatFiles(it.draftId) }
         newChat = NewChatDraft(local = local, projectKey = projectKey, text = lastNewChatText)
     }
 
     /** Verwirft den Entwurf; der getippte Text bleibt fuer den naechsten neuen Chat erhalten. */
     fun closeNewChat() {
+        newChat?.let { clearNewChatFiles(it.draftId) }
         lastNewChatText = newChat?.text.orEmpty()
         newChat = null
     }
 
     /** Die Session ist angelegt: der Entwurf geht in der echten Unterhaltung auf. */
     fun finishNewChat() {
+        newChat?.let { clearNewChatFiles(it.draftId) }
         lastNewChatText = ""
         newChat = null
     }
 
     fun newChatBackend(local: Boolean) {
-        newChat = newChat?.let { if (it.local == local) it else it.copy(local = local, projectKey = null, model = null, uiaId = null, error = null) }
+        newChat?.takeIf { it.local != local }?.let { clearNewChatFiles(it.draftId) }
+        newChat = newChat?.let { if (it.local == local) it else it.copy(local = local, draftId = UUID.randomUUID().toString(), projectKey = null, model = null, uiaId = null, error = null) }
     }
 
     fun newChatProject(key: String?) { newChat = newChat?.copy(projectKey = key) }
@@ -1324,34 +1358,47 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     /** Erste Nachricht eines neuen Chats; die Unterhaltung sendet sie, sobald die Session bereit ist. */
-    fun queueFirstMessage(id: String, text: String, images: List<uniffi.harw_mobile_ffi.PromptImage> = emptyList()) {
-        firstMessages = firstMessages + (id to text)
-        if (images.isNotEmpty()) drafts = drafts + (id to SessionDraft(images = images.mapIndexed { i, img -> DraftImage("Bild ${i + 1}", img, img.dataB64.length * 3 / 4) }))
+    fun queueFirstMessage(
+        id: String, text: String, images: List<uniffi.harw_mobile_ffi.PromptImage>, owner: ChatFileOwner,
+    ) {
+        val selected = images.mapIndexed { i, img -> DraftImage("Bild ${i + 1}", img, img.dataB64.length * 3 / 4) }
+        firstMessages = firstMessages + (id to FirstMessage(text, owner, selected))
     }
 
-    fun firstMessage(id: String): String? = firstMessages[id]
+    fun firstMessage(id: String): String? = firstMessages[id]?.text
 
-    fun takeFirstMessage(id: String): String? {
-        val text = firstMessages[id] ?: return null
+    fun firstMessageFor(id: String, owner: ChatFileOwner): String? =
+        firstMessages[id]?.takeIf { it.owner == owner }?.text
+
+    fun takeFirstMessage(id: String, owner: ChatFileOwner): String? {
+        val message = firstMessages[id]?.takeIf { it.owner == owner } ?: return null
         firstMessages = firstMessages - id
-        return text
+        drafts = drafts + (id to SessionDraft(message.text, images = message.images))
+        return message.text
     }
     private var sessionResetEpoch = 0L
 
     fun useProfile(key: String?) {
         val prior = savedState.get<String>(WindowProfileKey)
         if (prior != null && prior != key) {
-            drafts = emptyMap()
+            clearDraftsAfterProfileChange()
             select(null)
             selectProject(null)
         }
         savedState[WindowProfileKey] = key
     }
 
+    private fun clearDraftsAfterProfileChange() {
+        firstMessages = firstMessages.filterValues { it.owner.local }
+        drafts = emptyMap()
+        chatFileRequests.discardWhere { !it.owner.local }
+        chatFiles.clearCloud()
+    }
+
     fun observeSessionReset(epoch: Long): Boolean {
         if (epoch == sessionResetEpoch) return false
         sessionResetEpoch = epoch
-        drafts = emptyMap()
+        clearDraftsAfterProfileChange()
         savedState[WindowProfileKey] = null
         select(null)
         selectProject(null)
@@ -1367,6 +1414,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     fun select(id: String?) {
+        chatFileRequests.discardWhere { !it.newChat && it.id != id }
         alertTarget = null
         if (id != sessionId || id == null) updateCloudOnlyProfile(null)
         sessionId = id
@@ -1527,13 +1575,16 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         drafts = drafts + (id to previous.copy(error = message))
     }
 
-    fun discardUncertainDraft(id: String) {
+    fun discardUncertainDraft(id: String, slot: ChatFileSlot) {
         val draft = draft(id)
-        if (draft.uncertain && !draft.sending) drafts = drafts - id
+        if (draft.uncertain && !draft.sending) {
+            chatFiles.clear(slot)
+            drafts = drafts - id
+        }
     }
 
-    fun submit(connection: HarwConnection, id: String, generation: Long, head: SessionCursor) {
-        submitPrepared(connection, id, generation, head)
+    fun submit(connection: HarwConnection, slot: ChatFileSlot, generation: Long, head: SessionCursor) {
+        submitPrepared(connection, slot, generation, head)
     }
 
     /** Called only by the manual send path after the exact remote Library lookup. */
@@ -1561,20 +1612,25 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         ) return false
         val encoded = android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP)
         val image = uniffi.harw_mobile_ffi.PromptImage("image/jpeg", encoded)
-        return submitPrepared(connection, target.sessionId, target.generation, head, image, target.scope)
+        return submitPrepared(connection, ChatFileSlot(ChatFileOwner.of(now), target.sessionId), target.generation, head, image, target.scope)
     }
 
     private fun submitPrepared(
-        connection: HarwConnection, id: String, generation: Long, head: SessionCursor,
+        connection: HarwConnection, fileSlot: ChatFileSlot, generation: Long, head: SessionCursor,
         transientCloudImage: uniffi.harw_mobile_ffi.PromptImage? = null,
         cloudLibraryScope: uniffi.harw_mobile_ffi.MobileCloudLibraryScope? = null,
     ): Boolean {
+        val id = fileSlot.id
+        val now = connection.state.value
+        if (fileSlot.newChat || sessionId != id || ChatFileOwner.of(now) != fileSlot.owner || generation != now.generation) return false
         val current = draft(id)
-        if ((current.text.isBlank() && current.images.isEmpty() && transientCloudImage == null) ||
+        val files = chatFiles[fileSlot]
+        if (!files.readyFor(generation) || (current.text.isBlank() && current.images.isEmpty() &&
+                transientCloudImage == null && files.isEmpty()) ||
             current.sending || current.uncertain
         ) return false
         val attempt = current.attempt ?: DraftAttempt(
-            current.text.ifBlank { "(Bild)" },
+            if (files.isEmpty()) current.text.ifBlank { "(Bild)" } else current.text,
             head,
             UUID.randomUUID().toString(),
             current.images.map { it.image } + listOfNotNull(transientCloudImage),
@@ -1584,12 +1640,21 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         // Library send, never the bytes that the transport currently owns.
         val tracked = if (transientCloudImage == null) attempt else attempt.copy(images = emptyList())
         drafts = drafts + (id to current.copy(attempt = tracked, sending = true, error = null))
-        val admitted = connection.submit(id, generation, attempt, cloudLibraryScope) { result ->
+        val admitted = connection.submit(id, generation, attempt, cloudLibraryScope, files, fileSlot,
+            fileProgress = { file, phase, detail -> chatFiles.progress(fileSlot, file, phase, detail) }) { result ->
             val latest = draft(id)
             if (latest.attempt?.id != attempt.id) return@submit
             drafts = when (result) {
-                DraftResult.Accepted, is DraftResult.ExactAccepted -> drafts - id
+                DraftResult.Accepted, is DraftResult.ExactAccepted -> {
+                    chatFiles.clear(fileSlot)
+                    drafts - id
+                }
                 is DraftResult.Rejected -> {
+                    for (file in chatFiles[fileSlot]) {
+                        if (file.phase == ChatFilePhase.Uploaded || file.phase == ChatFilePhase.Uploading) {
+                            chatFiles.progress(fileSlot, file.id, ChatFilePhase.Ready)
+                        }
+                    }
                     val uncertain = latest.uncertain || result.ambiguous
                     drafts + (id to latest.copy(
                         error = result.error,
@@ -1612,6 +1677,7 @@ private const val SelectedSessionKey = "selected_session"
 private const val SelectedProjectKey = "selected_project"
 private const val WindowProfileKey = "window_profile"
 private const val CloudOnlyProfileKey = "selected_cloud_session_profile"
+private const val SelectedLocalBackendKey = "selected_local_backend"
 private const val AwaitingCredentialKey = "awaiting_approval_credential"
 
 // ---- Routen Projekte -> Sessions -> Unterhaltung (Paket A6) ----

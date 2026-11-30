@@ -6,6 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.harw_mobile_ffi.MobileToolState
 import uniffi.harw_mobile_ffi.SessionCursor
+import uniffi.harw_mobile_ffi.MobileChatFile
 import uniffi.harw_mobile_ffi.TranscriptEntry
 import uniffi.harw_mobile_ffi.TranscriptKind
 import uniffi.harw_mobile_ffi.UserTranscriptPresentation
@@ -260,7 +261,7 @@ internal object ChatVersions {
                 encoded.fill(0)
                 val first = candidate.previous.tail.first()
                 json.put("capture_complete", false)
-                    .put("tail", JSONArray().put(jsonOf(first.copy(text = "", images = emptyList(), userPresentation = null))))
+                    .put("tail", JSONArray().put(jsonOf(first.copy(text = "", images = emptyList(), files = emptyList(), userPresentation = null))))
                 encoded = json.toString().encodeToByteArray()
             }
             bytes = encoded
@@ -290,6 +291,10 @@ internal object ChatVersions {
         .put("tool", e.toolState?.name ?: JSONObject.NULL)
         .put("images", JSONArray(e.images))
         .apply {
+            if (e.files.isNotEmpty()) put("files", JSONArray().also { out ->
+                e.files.forEach { file -> out.put(JSONObject().put("id", file.fileId).put("name", file.name)
+                    .put("mime", file.mime).put("size", file.sizeBytes.toString()).put("sha256", file.sha256)) }
+            })
             e.userPresentation?.let {
                 put("userPresentation", JSONObject().put("text", it.text).put("imageCount", it.imageCount.toLong()))
             }
@@ -301,6 +306,15 @@ internal object ChatVersions {
         text = o.getString("text"),
         toolState = if (o.isNull("tool")) null else MobileToolState.valueOf(o.getString("tool")),
         images = o.optJSONArray("images")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+        files = o.optJSONArray("files")?.let { files ->
+            require(files.length() <= MaxChatFiles)
+            (0 until files.length()).map { index ->
+                val file = files.getJSONObject(index)
+                MobileChatFile(name = file.getString("name"), mime = file.getString("mime"),
+                    sizeBytes = file.getString("size").toULong(), sha256 = file.getString("sha256"),
+                    fileId = file.getString("id"))
+            }
+        }.orEmpty(),
         userPresentation = o.optJSONObject("userPresentation")?.let { data ->
             val count = data.getLong("imageCount")
             require(count in 0L..UInt.MAX_VALUE.toLong())
