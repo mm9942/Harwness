@@ -18,6 +18,8 @@
 //! | [`ApprovalHandler`], [`AutoDeny`], [`approval_fn`] | Freigaben |
 //! | [`SdkError`] | ein Fehlertyp für alles |
 //! | `RemoteHarwness` → `RemoteSession` (Feature `remote`) | dieselbe Sitzung in einem anderen Prozess, über die Control-Plane |
+//! | `ConnectionProfile` und `NodeContext` (Feature `remote`) | gepinnte Verbindungen mit eigener Schlüsselhoheit |
+//! | Feature `onion` | gepinnte Verbindungen über einen gemeinsam genutzten eingebetteten Tor-Client |
 //!
 //! # Voraussetzungen
 //! - Eine Tokio-Runtime (`rt` oder `rt-multi-thread`, mit `time`).
@@ -58,7 +60,17 @@ mod session;
 mod tool;
 
 #[cfg(feature = "remote")]
+mod node_credentials;
+#[cfg(feature = "remote")]
 mod remote;
+#[cfg(feature = "remote")]
+mod remote_error;
+#[cfg(feature = "remote")]
+mod remote_node;
+#[cfg(feature = "remote")]
+mod remote_profile;
+#[cfg(feature = "remote")]
+mod remote_source;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -83,7 +95,19 @@ pub use session::{
 pub use tool::{ContextItem, ContextSource, FnTool, Tool, ToolContext, ToolError};
 
 #[cfg(feature = "remote")]
+pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
+#[cfg(feature = "remote")]
 pub use remote::{RemoteBuilder, RemoteHarwness, RemoteSession, RemoteSessionInfo};
+#[cfg(feature = "remote")]
+pub use remote_error::{
+    RemoteCallErrorKind, RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage,
+};
+#[cfg(feature = "remote")]
+pub use remote_node::NodeContext;
+#[cfg(feature = "remote")]
+pub use remote_profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError};
+#[cfg(feature = "remote")]
+pub use remote_source::{RemoteSessionRef, RemoteSource};
 
 /// `serde_json`, in der Fassung, die die SDK-Signaturen verwenden.
 pub use serde_json;

@@ -165,6 +165,14 @@ impl DirectConnector {
         .await
     }
 
+    /// Checks the selected profile against trusted pins before initializing a dialer.
+    ///
+    /// # Errors
+    /// The selected profile has no trusted key or its pin does not match.
+    pub fn validate_profile_pin(&self, profile: &ConnectionProfile) -> Result<(), ConnectFailure> {
+        self.profile_peer(profile).map(|_| ())
+    }
+
     fn profile_peer<'a>(
         &self,
         profile: &'a ConnectionProfile,

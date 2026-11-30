@@ -21,7 +21,9 @@ browser = ["harw-runtime/browser"]
 # Entfernte Sitzungen über die Session-Control-Plane (`harw.session.v1`):
 # `RemoteHarwness`, `RemoteSession`. Aus, damit eingebettete Hosts ohne
 # Transport keinen Client mitziehen.
-remote = ["dep:harw-session-remote"]
+remote = ["dep:harw-node-transport", "dep:harw-session-remote"]
+# Authenticated remote sessions over the embedded Tor client.
+onion = ["remote", "harw-session-remote/onion"]
 # Rohe Erweiterungspunkte (eigene `ToolProvider`/`ContextProvider`/
 # `ModelProvider`, `secrets:`-Resolver). KEINE semver-Zusage.
 unstable-internals = ["dep:harw-provider-http"]
@@ -33,6 +35,7 @@ harw-extension-api = { path = "../harw-extension-api" }
 harw-home = { path = "../harw-home" }
 # Images: the media store under `<home>/media` (`media.rs`).
 harw-media = { path = "../harw-media" }
+harw-node-transport = { path = "../harw-node-transport", optional = true }
 harw-protocol = { path = "../harw-protocol" }
 harw-provider-http = { path = "../harw-provider-http", optional = true }
 harw-runtime = { path = "../harw-runtime", default-features = false }
@@ -52,11 +55,19 @@ tokio-stream = { version = "0.1.18", features = ["sync"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Authenticated SDK loopback fixture. The consuming side imports only the SDK.
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+harw-session-ws = { path = "../harw-session-ws" }
+hex = "0.4.3"
+http-body-util = "0.1"
+hyper = "1"
+tower-service = "0.3"
 harw-session-daemon = { path = "../harw-session-daemon" }
 harw-session-host = { path = "../harw-session-host" }
 jiff = { workspace = true }
 tempfile = { workspace = true }
-tokio = { version = "1.53.0", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
+tokio = { version = "1.53.0", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal", "process", "io-util"] }
 # `tests/embedded_session.rs` (#22 Welle 3A): baut ein Test-Artefakt direkt
 # über den Compiler- und Artefakt-Weg, kein Netz, keine Laufzeitkopplung.
 harw-agent-artifact = { path = "../harw-agent-artifact" }
@@ -67,6 +78,10 @@ time = "0.3.53"
 name = "remote_session"
 required-features = ["remote"]
 
+[[test]]
+name = "node_session"
+required-features = ["remote"]
+
 [[example]]
 name = "minimal_chat"
 
@@ -75,6 +90,10 @@ name = "streaming_events"
 
 [[example]]
 name = "custom_tool"
+
+[[example]]
+name = "onion_sessions"
+required-features = ["onion"]
 
 [lints]
 workspace = true

@@ -116,6 +116,17 @@ pub struct TurnReport {
     pub tool_calls: u32,
     /// Anzahl der dem [`ApprovalHandler`] vorgelegten Freigaben.
     pub approvals: u32,
+    #[cfg(feature = "remote")]
+    pub(crate) remote_session: Option<crate::RemoteSessionRef>,
+}
+
+impl TurnReport {
+    /// Source-bound session that produced this report, if remote.
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn remote_session(&self) -> Option<&crate::RemoteSessionRef> {
+        self.remote_session.as_ref()
+    }
 }
 
 /// Rolle einer gespeicherten Nachricht.
@@ -371,6 +382,8 @@ impl Session {
             usage: Usage::delta(&usage_before, self.root.total_usage()),
             tool_calls: collected.tool_calls,
             approvals,
+            #[cfg(feature = "remote")]
+            remote_session: None,
         })
     }
 
@@ -508,6 +521,8 @@ async fn decide(
         // PL-100 O1: hat der DoD-Taint des Turns gefragt, sieht der Host
         // den Grund („nach DoD-Abfrage in diesem Turn").
         reason: pending_ask_reason(session),
+        #[cfg(feature = "remote")]
+        remote_session: None,
     };
     let decision = tokio::select! {
         decided = tokio::time::timeout(assembly.approval_timeout(), approvals.decide(&request)) => {
