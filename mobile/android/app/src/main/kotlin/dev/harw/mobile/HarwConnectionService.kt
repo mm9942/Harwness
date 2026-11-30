@@ -315,9 +315,18 @@ internal class HarwConnectionService : Service() {
 
     private fun observeAlerts() {
         alertObservation = scope.launch {
-            launch { observeAlerts(connection, alertTracker) }
-            launch { observeAlerts(localConnection, localAlertTracker) }
-            launch { observeDodAlerts(this@HarwConnectionService, connection, notifications) }
+            kotlinx.coroutines.supervisorScope {
+                launch { observeAlerts(connection, alertTracker) }
+                launch { observeAlerts(localConnection, localAlertTracker) }
+                launch {
+                    try {
+                        observeDodAlerts(this@HarwConnectionService, connection, notifications)
+                    } catch (error: Exception) {
+                        if (error is kotlinx.coroutines.CancellationException) throw error
+                        android.util.Log.w("HarwDoD", "DoD notification observer stopped.")
+                    }
+                }
+            }
         }
     }
 

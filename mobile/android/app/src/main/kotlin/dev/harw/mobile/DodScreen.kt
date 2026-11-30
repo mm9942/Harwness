@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
@@ -17,12 +18,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileDodAnswer
 import uniffi.harw_mobile_ffi.MobileDodAnswerRequest
 import uniffi.harw_mobile_ffi.MobileDodAnswerReceipt
@@ -32,20 +34,24 @@ import uniffi.harw_mobile_ffi.MobileDodQuestion
 import uniffi.harw_mobile_ffi.MobileDodSnapshot
 import uniffi.harw_mobile_ffi.MobileDodSensor
 import uniffi.harw_mobile_ffi.MobileDodFinding
+import uniffi.harw_mobile_ffi.MobileDodInbox
+import uniffi.harw_mobile_ffi.MobileDodJournalCursor
+import uniffi.harw_mobile_ffi.MobileDodQuery
+import uniffi.harw_mobile_ffi.MobileDodQuestionCursor
+import uniffi.harw_mobile_ffi.MobileDodRead
+import uniffi.harw_mobile_ffi.MobileDodTicket
+import uniffi.harw_mobile_ffi.MobileDodTerminalRow
 
-internal const val OpenDodAction = "dev.harw.mobile.OPEN_DOD"
 internal enum class HomeDestination { Local, Cloud, Dod }
 
 internal sealed interface DodReadResult {
-    data class Ready(val snapshot: MobileDodSnapshot, val feedSupported: Boolean = false, val answerSupported: Boolean = false) : DodReadResult
+    data class Ready(
+        val value: MobileDodRead, val receiptRequested: String? = null,
+        val observedAt: Long = android.os.SystemClock.elapsedRealtime(),
+    ) : DodReadResult
     data object Unsupported : DodReadResult
     data object Unavailable : DodReadResult
-}
-
-internal sealed interface DodAnswerResult {
-    data class Accepted(val receipt: MobileDodAnswerReceipt) : DodAnswerResult
-    data object Unavailable : DodAnswerResult
-    data object Unknown : DodAnswerResult
+    data object Busy : DodReadResult
 }
 
 @Composable
@@ -56,7 +62,11 @@ internal fun HomeDestinationSwitch(selected: HomeDestination, enabled: Boolean, 
                 selected = selected == destination,
                 onClick = { onSelect(destination) },
                 enabled = enabled,
-                label = { Text(if (destination == HomeDestination.Dod) "DoD" else destination.name) },
+                label = { Text(when (destination) {
+                    HomeDestination.Local -> stringResource(R.string.directory_local)
+                    HomeDestination.Cloud -> stringResource(R.string.directory_cloud)
+                    HomeDestination.Dod -> "DoD"
+                }) },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -66,243 +76,354 @@ internal fun HomeDestinationSwitch(selected: HomeDestination, enabled: Boolean, 
 private enum class DodSection { Overview, Sensors, Findings, Incidents, Decisions, Inbox }
 
 @Composable
-internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, authorization: ApprovalAuthorization, startInInbox: Boolean = false, modifier: Modifier = Modifier) {
-    // No disk cache. Invalidate synchronously when the connection scope changes.
-    val generation = state.generation
-    var read by remember(state.profile, state.deviceNodeId, generation, state.online) {
+internal fun DodScreen(
+    connection: HarwConnection, state: WorkspaceState, authorization: ApprovalAuthorization,
+    route: DodRoute, modifier: Modifier = Modifier, routeCurrent: () -> Boolean,
+) {
+    val scope = dodAlertScope(state)
+    var section by remember(route.visit) { mutableStateOf(if (route.inbox) DodSection.Inbox else DodSection.Overview) }
+    var questionAfter by remember(scope, route.visit) { mutableStateOf<MobileDodQuestionCursor?>(null) }
+    var journalAfter by remember(scope, route.visit) { mutableStateOf<MobileDodJournalCursor?>(null) }
+    var refresh by remember { mutableStateOf(0) }
+    var read by remember(scope, section, journalAfter, questionAfter) {
         mutableStateOf<DodReadResult>(DodReadResult.Unavailable)
     }
-    var section by remember(startInInbox) { mutableStateOf(if (startInInbox) DodSection.Inbox else DodSection.Overview) }
-    val scope = dodAlertScope(state)
-    val jobs = rememberCoroutineScope()
-    var inFlight by remember(scope) { mutableStateOf(false) }
-    var unresolved by remember(scope) { mutableStateOf<MobileDodAnswerRequest?>(null) }
-    var lastReceipt by remember(scope) { mutableStateOf<MobileDodAnswerReceipt?>(null) }
-    var answerMessage by remember(scope) { mutableStateOf<String?>(null) }
-    var refresh by remember { mutableStateOf(0) }
-    var loading by remember(generation, state.online) { mutableStateOf(false) }
-    LaunchedEffect(connection, state.profile, state.deviceNodeId, generation, state.online, refresh, section) {
-        if (!state.online || generation == null) return@LaunchedEffect
+    var loading by remember(scope, section, journalAfter, questionAfter) { mutableStateOf(false) }
+    var confirmationError by remember(scope, route.visit) { mutableStateOf<String?>(null) }
+    val rawAnswerState by connection.dodAnswers.state.collectAsState()
+    val answer = rawAnswerState.takeIf { it.scope == scope } ?: DodAnswerStatus()
+    val currentRoute by rememberUpdatedState(routeCurrent)
+    val ready = read as? DodReadResult.Ready
+    val currentReady by rememberUpdatedState(ready)
+    val snapshot = ready?.value?.snapshot
+    val inbox = snapshot?.inbox
+    val needsInbox = section in setOf(DodSection.Inbox, DodSection.Decisions, DodSection.Overview, DodSection.Incidents)
+    val receiptRequestId = answer.receiptLookup(inbox?.answerScope)
+
+    LaunchedEffect(scope, section, questionAfter, journalAfter, refresh, receiptRequestId) {
+        if (scope == null) return@LaunchedEffect
+        val query = MobileDodQuery(
+            includeVerdicts = section == DodSection.Decisions,
+            feed = null,
+            includeInbox = needsInbox,
+            journalAfter = journalAfter.takeIf { section == DodSection.Decisions || section == DodSection.Incidents },
+            questionAfter = questionAfter.takeIf { section == DodSection.Inbox },
+            receiptRequestId = receiptRequestId,
+        )
         while (true) {
             loading = true
-            read = connection.readDod(generation, includeVerdicts = section == DodSection.Decisions,
-                includeInbox = section in setOf(DodSection.Inbox, DodSection.Decisions, DodSection.Overview, DodSection.Incidents))
-            loading = false
-            delay(15_000)
+            val result = try { connection.readDod(scope, query) } finally { loading = false }
+            if (result != DodReadResult.Busy) read = result
+            delay(if (result == DodReadResult.Busy) 1_000 else 15_000)
         }
     }
-    val snapshot = (read as? DodReadResult.Ready)?.snapshot?.takeIf { state.online && generation != null }
-    val inbox = snapshot?.inbox
-    val answerSupported = (read as? DodReadResult.Ready)?.answerSupported == true
-    LaunchedEffect(scope, inbox, unresolved) {
-        val pending = unresolved ?: return@LaunchedEffect
-        val receipt = inbox?.recentAnswers?.firstOrNull { it.request == pending } ?: return@LaunchedEffect
-        lastReceipt = receipt
-        unresolved = null
-        answerMessage = receiptDescription(receipt)
+
+    LaunchedEffect(scope, inbox, answer.pending, answer.sending) {
+        if (scope == null || inbox == null) return@LaunchedEffect
+        val receipt = answer.exactReceipt(inbox.answerScope, listOfNotNull(inbox.receipt) + inbox.recentAnswers)
+        connection.dodAnswers.reconcile(scope, inbox.answerScope, receipt)
     }
-    fun submit(request: MobileDodAnswerRequest) {
-        val expected = scope ?: return
-        if (!answerSupported || inFlight || authorization.busy || inbox?.sourceCurrent != true) return
-        authorization.confirm(answerLabel(request.answer) + " · DoD triage only") { error ->
-            if (error != null) {
-                answerMessage = error
-            } else {
-                jobs.launch {
-                    inFlight = true
-                    unresolved = request
-                    answerMessage = null
-                    try {
-                        when (val result = connection.answerDod(expected, request)) {
-                            is DodAnswerResult.Accepted -> {
-                                lastReceipt = result.receipt
-                                unresolved = null
-                                answerMessage = receiptDescription(result.receipt)
-                            }
-                            DodAnswerResult.Unavailable -> {
-                                unresolved = null
-                                answerMessage = "Answer unavailable; no new request sent."
-                            }
-                            DodAnswerResult.Unknown -> {
-                                answerMessage = "Outcome unknown. Refresh for the durable receipt; retry only this exact request."
-                            }
-                        }
-                    } finally {
-                        inFlight = false
-                        refresh++
-                    }
-                }
+
+    fun submit(question: MobileDodQuestion, choice: MobileDodAnswer) {
+        if (scope == null || !currentRoute() || !questionCurrent(currentReady, question.ticket) ||
+            !answer.loaded || answer.sending || answer.pending != null || authorization.busy) return
+        val actorScope = currentReady?.value?.snapshot?.inbox?.answerScope ?: return
+        val node = state.profile?.serverNodeId ?: return
+        val request = MobileDodAnswerRequest(java.util.UUID.randomUUID().toString(), question.ticket, choice)
+        confirmationError = null
+        authorization.confirm("$node · ${answerLabel(choice)} · ${question.ticket.findingId}", title = "Confirm DoD triage answer") { error ->
+            if (!currentRoute() || dodAlertScope(connection.state.value) != scope) return@confirm
+            when {
+                error != null -> confirmationError = error
+                !questionCurrent(currentReady, request.ticket) ||
+                    currentReady?.value?.snapshot?.inbox?.answerScope != actorScope ->
+                    confirmationError = "This exact question is no longer current."
+                else -> connection.dodAnswers.submit(scope, actorScope, request)
             }
         }
     }
+
     LazyColumn(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
-            Column(Modifier.padding(horizontal = 12.dp)) {
-                Row(Modifier.fillMaxWidth()) {
-                    Text("Detect · Orient · Defend", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = { refresh++ }, enabled = state.online && !loading) { Text("Refresh") }
-                }
-                Text(if (state.online) "Selected Cloud connection" else "Cloud disconnected")
-                DodSection.entries.chunked(3).forEach { group ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        group.forEach { tab ->
-                            FilterChip(selected = section == tab, onClick = { section = tab }, label = { Text(tab.name) })
-                        }
-                    }
-                }
+        item { DodSectionSwitcher(state, section, loading, onRefresh = { refresh++ }) { section = it } }
+        if (snapshot == null) {
+            item { DodUnavailable(state, read, loading) }
+        } else {
+            item { DodSourceCard(snapshot) }
+            when (section) {
+                DodSection.Overview -> overview(snapshot)
+                DodSection.Sensors -> sensors(snapshot)
+                DodSection.Findings -> findings(snapshot)
+                DodSection.Incidents -> incidents(inbox) { journalAfter = it }
+                DodSection.Decisions -> decisions(snapshot) { journalAfter = it }
+                DodSection.Inbox -> operatorInbox(
+                    inbox, ready?.value?.pagingSupported == true,
+                    ready?.value?.answerSupported == true && inbox?.answerScope != null, answer,
+                    confirmationError, ready?.receiptRequested, !loading && !authorization.busy && scope != null && snapshot.healthStale == false &&
+                        snapshot.source == "system", questionAfter, { questionAfter = it },
+                    onRefresh = { refresh++ },
+                    onAcknowledge = { pending -> scope?.let { connection.dodAnswers.acknowledgeUnknown(it, pending) } },
+                    onAnswer = ::submit,
+                )
             }
         }
-        if (snapshot == null) {
-            item {
-                DodCard {
-                    Text(when {
-                        loading -> "Loading security snapshot"
-                        read is DodReadResult.Unsupported -> "DoD read not offered or not granted by this node."
-                        !state.online -> "Connect an enrolled Cloud node to view DoD."
-                        else -> "Security snapshot unavailable."
-                    })
-                    Text("Unavailable is not a healthy state.", style = MaterialTheme.typography.bodySmall)
-                }
+    }
+}
+
+private fun questionCurrent(read: DodReadResult.Ready?, expected: MobileDodTicket): Boolean {
+    val ready = read ?: return false
+    val snapshot = ready.value.snapshot
+    val inbox = snapshot.inbox ?: return false
+    if (!ready.value.answerSupported || inbox.answerScope == null || !inbox.sourceCurrent || snapshot.healthStale != false ||
+        snapshot.source != "system") return false
+    val age = android.os.SystemClock.elapsedRealtime() - ready.observedAt
+    if (age !in 0L..30_000L) return false
+    return inbox.questions.any { it.ticket == expected && it.expiresUnix > inbox.asOfUnix + age / 1_000L }
+}
+
+@Composable
+private fun DodSectionSwitcher(
+    state: WorkspaceState, section: DodSection, loading: Boolean,
+    onRefresh: () -> Unit, onSelection: (DodSection) -> Unit,
+) {
+    Column(Modifier.padding(horizontal = 12.dp)) {
+        Row(Modifier.fillMaxWidth()) {
+            val node = state.profile?.serverNodeId
+            Text(if (state.online && node != null) node else "Cloud disconnected", Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = onRefresh, enabled = state.online && !loading) {
+                Text(stringResource(R.string.unified_home_refresh))
             }
-        } else {
-            item {
-                DodCard {
-                    Text("Source: ${snapshot.source}")
-                    Text("Snapshot: ${dodTime(snapshot.asOfUnix)}")
-                    if (snapshot.source != "system") Text("Unverified export", color = MaterialTheme.colorScheme.error)
-                    if (snapshot.healthStale != false) Text("Sensor health stale or unknown", color = MaterialTheme.colorScheme.error)
-                }
-            }
-            when (section) {
-                DodSection.Overview -> {
-                    item {
-                        DodCard {
-                            Text("Installation: " + if (snapshot.installed) "detected" else "not detected")
-                            Text("Warden: ${snapshot.warden} (enablement, not action outcome)")
-                            Text("Health export: ${snapshot.health}")
-                            Text("Reported sensors: ${snapshot.sensors.size}")
-                            Text("Bound: ${snapshot.sensors.count { it.state == "bound" }}")
-                            Text("Retrying / degraded / unknown: ${snapshot.sensors.count { it.state != "bound" }}")
-                            Text("Findings export: ${snapshot.findingsState}")
-                            Text("Recent findings: ${snapshot.findings.size}" + if (snapshot.findingsComplete) "" else " (partial page)")
-                            inbox?.let { Text("Operator questions: ${it.pendingTotal} · queued: ${it.queued}") }
-                            TextButton(onClick = { section = DodSection.Inbox }) { Text("Open operator inbox") }
-                        }
-                    }
-                    snapshot.probes?.let { probes ->
-                        item { DodCard {
-                            Text("Probe IPC", style = MaterialTheme.typography.titleMedium)
-                            Text("Connected: ${probes.connected}")
-                            Text("Events: ${probes.events} · Dropped: ${probes.dropped}")
-                            Text("Rejected: ${probes.rejected} · Decode errors: ${probes.decodeErrors}")
-                        } }
-                    }
-                }
-                DodSection.Sensors -> {
-                    if (snapshot.sensors.isEmpty()) item { DodCard { Text("No sensor rows reported (${snapshot.health}).") } }
-                    items(snapshot.sensors, key = { it.id }) { DodSensorCard(it, snapshot.healthStale != false) }
-                }
-                DodSection.Findings -> {
-                    if (!snapshot.findingsComplete) item { DodCard { Text("Recent bounded page; older findings may be missing.") } }
-                    if (snapshot.findings.isEmpty()) item { DodCard { Text("No findings in this page (${snapshot.findingsState}).") } }
-                    items(snapshot.findings) { DodFindingCard(it) }
-                }
-                DodSection.Incidents -> {
-                    val journal = inbox?.journal
-                    val groups = journal?.rows.orEmpty().filter { it.kind == "grouped" && it.incidentId != null }.groupBy { it.incidentId }
-                    item { DodCard {
-                        Text("Recent incident membership", style = MaterialTheme.typography.titleMedium)
-                        Text("Derived only from retained dispatcher group events. Not an open/closed incident inventory.")
-                        if (journal == null) Text("Dispatcher history unavailable.")
-                        if (groups.isEmpty() && journal != null) Text("No incident membership events in this page.")
-                    } }
-                    items(groups.entries.toList().asReversed(), key = { "incident:" + it.key }) { (id, rows) ->
-                        DodCard {
-                            Text("Incident ${id}", style = MaterialTheme.typography.titleMedium)
-                            rows.mapNotNull { it.findingId }.distinct().forEach { Text("Finding: $it") }
-                            Text("Last membership event: ${dodTime(rows.last().atUnix)}")
-                        }
-                    }
-                }
-                DodSection.Decisions -> {
-                    item { DodCard {
-                        Text("Warden enablement: ${snapshot.warden}. No containment outcome inferred.")
-                        Text("Model verdicts are annotations, never approval or enforcement.")
-                    } }
-                    inbox?.recentAnswers?.takeIf { it.isNotEmpty() }?.let { receipts ->
-                        item { DodCard { Text("Recent operator answers", style = MaterialTheme.typography.titleMedium) } }
-                        items(receipts, key = { "answer:" + it.request.requestId }) { DodReceiptCard(it) }
-                    }
-                    inbox?.journal?.let { journal ->
-                        item { DodCard {
-                            Text("Dispatcher history", style = MaterialTheme.typography.titleMedium)
-                            Text("Showing ${journal.rows.size} of ${journal.retainedTotal} retained events · head ${journal.headSequence}")
-                            Text("Bounded routing history; older events may be missing.")
-                        } }
-                        items(journal.rows.asReversed(), key = { "dispatch:" + it.sequence }) { DodDispatchCard(it) }
-                    }
-                    val page = snapshot.verdicts
-                    if (page == null) item { DodCard { Text("Verdict history not offered or still loading.") } }
-                    else if (page.state != "readable") item { DodCard { Text("Verdict chain unavailable or failed verification.") } }
-                    else {
-                        item { DodCard { Text("Showing ${page.rows.size} of ${page.retainedTotal ?: 0uL} retained model verdicts.") } }
-                        if (page.rows.isEmpty()) item { DodCard { Text("No persisted model verdicts. Triage may be unavailable.") } }
-                        items(page.rows.asReversed(), key = { it.sequence.toString() }) { verdict ->
-                            var expanded by remember(verdict.verdictDigest) { mutableStateOf(false) }
-                            DodCard {
-                                Text("Model authored · ${verdict.classification}", style = MaterialTheme.typography.titleMedium)
-                                Text("Model severity: ${verdict.severity}")
-                                Text("Finding: ${verdict.findingId}")
-                                verdict.suggestedResponse?.let { Text("Suggested response (not executed): $it") }
-                                Text(dodTime(verdict.createdUnix))
-                                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide rationale" else "Show rationale") }
-                                if (expanded) {
-                                    Text(verdict.model ?: "Model unknown")
-                                    Text(verdict.rationale)
-                                    Text("Record: ${verdict.recordDigest}", style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
-                        }
-                    }
-                }
-                DodSection.Inbox -> {
-                    item { DodCard {
-                        Text("Operator inbox", style = MaterialTheme.typography.titleMedium)
-                        if (inbox == null) Text("Inbox not offered or unavailable.")
-                        else {
-                            Text("Pending: ${inbox.pendingTotal} · queued: ${inbox.queued} · in flight: ${inbox.inFlight}")
-                            Text("Queue records are not completed model verdicts.")
-                            if (!inbox.sourceCurrent) Text("Source stale; answers disabled.", color = MaterialTheme.colorScheme.error)
-                            if (inbox.coverageGap) Text("Source coverage gap; history may be incomplete.", color = MaterialTheme.colorScheme.error)
-                            if (inbox.skippedUnattributed > 0uL) Text("Skipped unattributed findings: ${inbox.skippedUnattributed}")
-                            if (inbox.questions.size.toUInt() < inbox.pendingTotal) Text("Showing a bounded page of open questions.")
-                        }
-                        if (!answerSupported) Text("Read only: independent answer grant not negotiated.")
-                        Text("These choices affect only the current triage occurrence, not firewall policy, containment or future findings.")
-                        answerMessage?.let { Text(it) }
-                        unresolved?.let { pending ->
-                            Text("Unconfirmed request: ${pending.requestId}", style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = { submit(pending) }, enabled = !inFlight && !authorization.busy && answerSupported && inbox?.sourceCurrent == true && scope != null) {
-                                Text("Retry exact request")
-                            }
-                            TextButton(onClick = { refresh++ }, enabled = !loading && !inFlight) { Text("Check receipt") }
-                        }
-                    } }
-                    if (inbox != null) {
-                        items(inbox.questions, key = { "question:" + it.ticket.ownerEpoch + ":" + it.ticket.revision }) { question ->
-                            val alreadyAnswered = lastReceipt?.request?.ticket == question.ticket
-                            DodQuestionCard(question, answerSupported && inbox.sourceCurrent && scope != null &&
-                                !inFlight && !authorization.busy && unresolved == null && !alreadyAnswered) { answer ->
-                                submit(MobileDodAnswerRequest(java.util.UUID.randomUUID().toString(), question.ticket, answer))
-                            }
-                        }
-                        if (inbox.recentAnswers.isNotEmpty()) item { DodCard { Text("Recent durable receipts", style = MaterialTheme.typography.titleMedium) } }
-                        items(inbox.recentAnswers, key = { "receipt:" + it.request.requestId }) { DodReceiptCard(it) }
-                    }
+        }
+        DodSection.entries.chunked(3).forEach { group ->
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                group.forEach { tab ->
+                    FilterChip(selected = section == tab, onClick = { onSelection(tab) }, label = { Text(tab.name) })
                 }
             }
         }
     }
+}
+
+@Composable
+private fun DodUnavailable(state: WorkspaceState, read: DodReadResult, loading: Boolean) {
+    DodCard {
+        Text(when {
+            loading -> "Loading security snapshot"
+            !state.online -> "Connect an enrolled Cloud node to view DoD."
+            read is DodReadResult.Unsupported || state.dodLinkGeneration == null ->
+                "DoD read unavailable on this route or for this device."
+            else -> "Security snapshot unavailable."
+        })
+    }
+}
+
+@Composable
+private fun DodSourceCard(snapshot: MobileDodSnapshot) {
+    DodCard {
+        Text("Source · ${snapshot.source}")
+        Text("Snapshot · ${dodTime(snapshot.asOfUnix)}")
+        snapshot.healthWrittenUnix?.let { Text("Sensor health · ${dodTime(it)}") }
+        snapshot.ownerStatus?.let { Text("Dispatcher · $it") }
+        if (snapshot.source != "system") Text("Unverified export", color = MaterialTheme.colorScheme.error)
+        if (snapshot.healthStale != false) Text("Sensor health stale or unknown", color = MaterialTheme.colorScheme.error)
+        snapshot.inbox?.let { inbox ->
+            if (!inbox.sourceCurrent) Text("Dispatcher source stale or unavailable", color = MaterialTheme.colorScheme.error)
+            if (inbox.coverageGap) Text("Dispatcher source history has a gap", color = MaterialTheme.colorScheme.error)
+        }
+    }
+}
+
+private fun LazyListScope.overview(snapshot: MobileDodSnapshot) {
+    item {
+        DodCard {
+            Text("Installation · " + if (snapshot.installed) "detected" else "not detected")
+            Text("Warden enablement · ${snapshot.warden}")
+            Text("Health export · ${snapshot.health}")
+            Text("Reported sensors · ${snapshot.sensors.size}")
+            Text("Bound · ${snapshot.sensors.count { it.state == "bound" }}")
+            Text("Retrying, degraded or unknown · ${snapshot.sensors.count { it.state != "bound" }}")
+            Text("Findings export · ${snapshot.findingsState}")
+            Text("Recent findings · ${snapshot.findings.size}" + if (snapshot.findingsComplete) "" else " (partial page)")
+            snapshot.inbox?.let { Text("Operator questions · ${it.pendingTotal} · queued ${it.queued}") }
+        }
+    }
+    snapshot.probes?.let { probes ->
+        item { DodCard {
+            Text("Probe IPC", style = MaterialTheme.typography.titleMedium)
+            Text("Connected · ${probes.connected}")
+            Text("Events · ${probes.events} · Dropped ${probes.dropped}")
+            Text("Rejected · ${probes.rejected} · Decode errors ${probes.decodeErrors}")
+        } }
+    }
+}
+
+private fun LazyListScope.sensors(snapshot: MobileDodSnapshot) {
+    if (snapshot.sensors.isEmpty()) item { DodCard { Text("No sensor rows reported (${snapshot.health}).") } }
+    items(snapshot.sensors, key = { it.id }) { DodSensorCard(it, snapshot.healthStale != false) }
+}
+
+private fun LazyListScope.findings(snapshot: MobileDodSnapshot) {
+    if (!snapshot.findingsComplete) item { DodCard { Text("Recent bounded page. Older findings may be missing.") } }
+    if (snapshot.findings.isEmpty()) item { DodCard { Text("No findings in this page (${snapshot.findingsState}).") } }
+    items(snapshot.findings) { DodFindingCard(it) }
+}
+
+@Composable
+private fun DodJournalPaging(inbox: MobileDodInbox, onPage: (MobileDodJournalCursor?) -> Unit) {
+    val journal = inbox.journal ?: return
+    val start = journal.headSequence - journal.retainedTotal.toULong()
+    Text("Showing ${journal.rows.size} of ${journal.retainedTotal} retained routing events")
+    if (journal.gap) Text("History changed. This page was reset.", color = MaterialTheme.colorScheme.error)
+    Row {
+        TextButton(onClick = { onPage(null) }) { Text("Recent") }
+        TextButton(enabled = journal.retainedTotal > 0u,
+            onClick = { onPage(MobileDodJournalCursor(inbox.ownerEpoch, start)) }) { Text("Oldest retained") }
+        if (journal.more) TextButton(
+            onClick = { onPage(MobileDodJournalCursor(inbox.ownerEpoch, journal.nextSequence)) },
+        ) { Text("Next") }
+    }
+}
+
+private fun LazyListScope.incidents(inbox: MobileDodInbox?, onPage: (MobileDodJournalCursor?) -> Unit) {
+    val journal = inbox?.journal
+    val groups = journal?.rows.orEmpty().filter { it.kind == "grouped" && it.incidentId != null }.groupBy { it.incidentId }
+    item { DodCard {
+        Text("Recent incident membership", style = MaterialTheme.typography.titleMedium)
+        Text("Membership recorded in this routing page.")
+        if (inbox != null) DodJournalPaging(inbox, onPage)
+        if (journal == null) Text("Dispatcher history unavailable.")
+        if (groups.isEmpty() && journal != null) Text("No membership events in this page.")
+    } }
+    items(groups.entries.toList().asReversed(), key = { "incident:" + it.key }) { (id, rows) ->
+        DodCard {
+            Text("Incident $id", style = MaterialTheme.typography.titleMedium)
+            rows.mapNotNull { it.findingId }.distinct().forEach { Text("Finding · $it") }
+            Text("Last membership event · ${dodTime(rows.last().atUnix)}")
+        }
+    }
+}
+
+private fun LazyListScope.decisions(snapshot: MobileDodSnapshot, onPage: (MobileDodJournalCursor?) -> Unit) {
+    item { DodCard {
+        Text("Warden enablement · ${snapshot.warden}")
+        Text("Model verdicts are annotations. Verified containment requires independent evidence.")
+    } }
+    val inbox = snapshot.inbox
+    inbox?.recentAnswers?.takeIf { it.isNotEmpty() }?.let { receipts ->
+        item { DodCard { Text("Recent operator answers", style = MaterialTheme.typography.titleMedium) } }
+        items(receipts) { DodReceiptCard(it) }
+    }
+    inbox?.journal?.let { journal ->
+        item { DodCard {
+            Text("Dispatcher history", style = MaterialTheme.typography.titleMedium)
+            DodJournalPaging(inbox, onPage)
+        } }
+        items(journal.rows.asReversed(), key = { "dispatch:" + it.sequence }) { DodDispatchCard(it) }
+    }
+    inbox?.takeIf { it.terminalCommitted != null || it.terminal.isNotEmpty() }?.let { page ->
+        item { DodCard {
+            Text("Retained triage outcomes", style = MaterialTheme.typography.titleMedium)
+            page.terminalCommitted?.let { Text("Committed through source sequence ${it.sequence}") }
+        } }
+        items(page.terminal.asReversed(), key = { "terminal:${it.position.instance}:${it.position.sequence}" }) {
+            DodTerminalCard(it)
+        }
+    }
+    verdicts(snapshot)
+}
+
+@Composable
+private fun DodTerminalCard(row: MobileDodTerminalRow) {
+    DodCard {
+        Text(row.state, style = MaterialTheme.typography.titleMedium)
+        Text("Finding · ${row.findingId}")
+        row.recordDigest?.let { Text("Record · $it") }
+        row.representative?.let { Text("Representative finding · $it") }
+        row.verdictSequence?.let {
+            val label = if (row.representative != null) "Representative verdict" else "Model verdict"
+            Text("$label · $it")
+        }
+        row.verdictDigest?.let { Text("Verdict digest · $it", style = MaterialTheme.typography.bodySmall) }
+    }
+}
+
+private fun LazyListScope.verdicts(snapshot: MobileDodSnapshot) {
+    val page = snapshot.verdicts
+    if (page == null) {
+        item { DodCard { Text("Verdict history unavailable.") } }
+        return
+    }
+    if (page.state != "readable") {
+        item { DodCard { Text("Verdict chain unavailable or failed verification.") } }
+        return
+    }
+    item { DodCard { Text("Showing ${page.rows.size} of ${page.retainedTotal ?: 0uL} retained model verdicts.") } }
+    if (page.rows.isEmpty()) item { DodCard { Text("No persisted model verdicts. Triage may be unavailable.") } }
+    items(page.rows.asReversed(), key = { it.sequence.toString() }) { verdict ->
+        var expanded by remember(verdict.verdictDigest) { mutableStateOf(false) }
+        DodCard {
+            Text("Model authored · ${verdict.classification}", style = MaterialTheme.typography.titleMedium)
+            Text("Model severity · ${verdict.severity}")
+            Text("Finding · ${verdict.findingId}")
+            verdict.suggestedResponse?.let { Text("Suggested response · $it") }
+            Text(dodTime(verdict.createdUnix))
+            TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide rationale" else "Show rationale") }
+            if (expanded) {
+                Text(verdict.model ?: "Model unknown")
+                Text(verdict.rationale)
+                Text("Record · ${verdict.recordDigest}", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+private fun LazyListScope.operatorInbox(
+    inbox: MobileDodInbox?, pagingSupported: Boolean, answerSupported: Boolean, answer: DodAnswerStatus,
+    confirmationError: String?, receiptRequested: String?, ready: Boolean, after: MobileDodQuestionCursor?,
+    onPage: (MobileDodQuestionCursor?) -> Unit, onRefresh: () -> Unit,
+    onAcknowledge: (MobileDodAnswerRequest) -> Unit, onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
+) {
+    item { DodCard {
+        Text("Operator inbox", style = MaterialTheme.typography.titleMedium)
+        if (inbox == null) Text("Inbox unavailable.") else {
+            Text("Pending · ${inbox.pendingTotal} · queued ${inbox.queued} · in flight ${inbox.inFlight}")
+            Text("Showing ${inbox.questions.size} open questions")
+            if (!inbox.sourceCurrent) Text("Source stale. Answers disabled.", color = MaterialTheme.colorScheme.error)
+            if (inbox.skippedUnattributed > 0uL) Text("Skipped unattributed findings · ${inbox.skippedUnattributed}")
+            if (inbox.questionGap) Text("Question history changed. Select the first page.")
+            if (after != null) TextButton(onClick = { onPage(null) }) { Text("First page") }
+            val next = inbox.questionNext
+            if (next != null) TextButton(onClick = { onPage(next) }) { Text("Next page") }
+            if (!pagingSupported && inbox.questions.size.toUInt() < inbox.pendingTotal) {
+                Text("This node provides a partial page of open questions.")
+            }
+        }
+        if (!answerSupported) Text("Read only. An independent answer grant is required.")
+        Text("Answers affect triage for this occurrence.")
+        confirmationError?.let { Text(it) }
+        answer.message?.let { Text(it) }
+        answer.receipt?.let { Text(receiptDescription(it)) }
+        answer.pending?.let { pending ->
+            Text(if (answer.sending) "Saving answer…" else "Answer outcome unconfirmed")
+            if (!answer.sending) {
+                TextButton(onClick = onRefresh) { Text("Check receipt") }
+                if (inbox != null && inbox.receipt == null &&
+                    (receiptRequested == pending.requestId || inbox.answerScope != answer.pendingAnswerScope)) {
+                    Text("No exact receipt in this view. The previous answer may have been saved.")
+                    TextButton(onClick = { onAcknowledge(pending) }) { Text("Acknowledge unknown outcome") }
+                }
+            }
+        }
+    } }
+    if (inbox == null) return
+    val canAnswer = ready && answerSupported && inbox.sourceCurrent && answer.loaded && !answer.sending && answer.pending == null
+    items(inbox.questions, key = { "question:" + it.ticket.ownerEpoch + ":" + it.ticket.revision }) { question ->
+        DodQuestionCard(question, canAnswer && answer.receipt?.request?.ticket != question.ticket) { choice ->
+            onAnswer(question, choice)
+        }
+    }
+    if (inbox.recentAnswers.isNotEmpty()) item { DodCard { Text("Recent durable receipts", style = MaterialTheme.typography.titleMedium) } }
+    items(inbox.recentAnswers) { DodReceiptCard(it) }
 }
 
 @Composable

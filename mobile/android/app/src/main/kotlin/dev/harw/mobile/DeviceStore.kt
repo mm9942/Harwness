@@ -22,6 +22,7 @@ import javax.crypto.spec.GCMParameterSpec
 internal class DeviceStore(private val context: Context) {
     private val identityFile = AtomicFile(File(context.noBackupFilesDir, "identity.aes"))
     private val profileFile = AtomicFile(File(context.noBackupFilesDir, "server-profile.json"))
+    private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
     private val resetMarker = AtomicFile(File(context.noBackupFilesDir, "setup-reset.pending"))
     private val siwcHostFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-host-id"))
     private val siwcRegistrationFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-registration.json"))
@@ -71,6 +72,41 @@ internal class DeviceStore(private val context: Context) {
 
     fun saveProfile(json: String) {
         profileFile.writeAtomically(json.toByteArray(Charsets.UTF_8))
+    }
+
+    fun readDodAnswer(): ByteArray? = dodAnswerFile.readIfPresent { input ->
+        val wrapped = ByteArray(MaxDodAnswerBytes + 1 + IvBytes + TagBytes + 1)
+        var size = 0
+        while (size < wrapped.size) {
+            val read = input.read(wrapped, size, wrapped.size - size)
+            if (read < 0) break
+            size += read
+        }
+        require(size > 1 + IvBytes + TagBytes && size < wrapped.size)
+        require(wrapped[0] == FormatVersion)
+        val cipher = Cipher.getInstance(Transformation).apply {
+            init(Cipher.DECRYPT_MODE, answerKey(), GCMParameterSpec(TagBytes * 8, wrapped, 1, IvBytes))
+            updateAAD(DodAssociatedData)
+        }
+        cipher.doFinal(wrapped, 1 + IvBytes, size - 1 - IvBytes)
+    }
+
+    fun writeDodAnswer(plain: ByteArray) {
+        require(plain.size in 1..MaxDodAnswerBytes)
+        val cipher = Cipher.getInstance(Transformation).apply {
+            init(Cipher.ENCRYPT_MODE, answerKey())
+            updateAAD(DodAssociatedData)
+        }
+        check(cipher.iv.size == IvBytes)
+        val wrapped = byteArrayOf(FormatVersion) + cipher.iv + cipher.doFinal(plain)
+        dodAnswerFile.writeAtomically(wrapped, durableDirectory = true)
+    }
+
+    fun clearDodAnswer() = dodAnswerFile.deleteChecked()
+
+    private fun answerKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(KeyStoreName).apply { load(null) }
+        return checkNotNull(keyStore.getKey(KeyAlias, null) as? SecretKey)
     }
 
     fun hasSavedSetup(): Boolean = atomicFileExists(identityFile.baseFile) || atomicFileExists(profileFile.baseFile)
@@ -139,6 +175,7 @@ internal class DeviceStore(private val context: Context) {
             runCatching { identityFile.deleteChecked() }.exceptionOrNull(),
             runCatching { deleteWrappingKey() }.exceptionOrNull(),
             runCatching { profileFile.deleteChecked() }.exceptionOrNull(),
+            runCatching { clearDodAnswer() }.exceptionOrNull(),
             runCatching { siwcHostFile.deleteChecked() }.exceptionOrNull(),
             runCatching { siwcRegistrationFile.deleteChecked() }.exceptionOrNull(),
             runCatching { filePins.deleteChecked() }.exceptionOrNull(),
@@ -248,7 +285,9 @@ internal class DeviceStore(private val context: Context) {
         const val FormatVersion: Byte = 1
         const val IvBytes = 12
         const val MaxStateDocumentBytes = 1024 * 1024
+        const val MaxDodAnswerBytes = 2048
         const val TagBytes = 16
         val AssociatedData = KeyAlias.toByteArray(Charsets.UTF_8)
+        val DodAssociatedData = "$KeyAlias:exact-dod-answer-v1".encodeToByteArray()
     }
 }

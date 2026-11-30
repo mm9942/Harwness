@@ -40,6 +40,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
@@ -71,15 +73,14 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     /** Welche Liste gezeigt wird; beide Verbindungen laufen unabhaengig davon weiter. */
     private var viewLocal by mutableStateOf(false)
-    // DoD is a destination, not a third execution backend.
-    private var showDod by mutableStateOf(false)
-    private var dodOpenInbox by mutableStateOf(false)
+    private var viewChosen by mutableStateOf(false)
     private val connection get() = when (window.alertTarget?.scope?.backend) {
         SessionHomeBackend.Local -> onDevice
         SessionHomeBackend.Cloud -> cloud
         null -> if (viewLocal && window.cloudOnlyProfile == null) onDevice else cloud
     }
     private val approvalAuthorization = ApprovalAuthorization(this)
+    private val dodAuthorization = ApprovalAuthorization(this)
     private val stepUpAuthorization = StepUpAuthorization(this)
     private var themePref by mutableStateOf("system")
     private var openUpdate by mutableStateOf(false)
@@ -221,9 +222,12 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val dodIntent = intent?.takeIf { it.action == OpenDodAction }
+        // A notification is never a source of window-model initial arguments.
+        if (dodIntent != null) setIntent(Intent(Intent.ACTION_MAIN))
         super.onCreate(savedInstanceState)
         viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey) ?: false
-        showDod = savedInstanceState?.getBoolean("home.dod") == true
+        viewChosen = savedInstanceState?.getBoolean("home.backend.chosen") == true
         refreshStartupPin()
         approvalAuthorization.restoreCredentialState(savedInstanceState?.getBoolean(AwaitingCredentialKey) == true)
         lifecycleScope.launch {
@@ -267,10 +271,11 @@ internal open class MainActivity : HarwLocaleActivity() {
                     if (!setupPending) window.useProfile(profile?.windowKey())
                 }
         }
-        if (startupPin != null) deferredLink = intent
+        if (dodIntent != null) handleDodLink(dodIntent)
+        else if (startupPin != null) deferredLink = intent
         else if (savedInstanceState == null) handleLink(intent)
         enableEdgeToEdge()
-        openUpdate = intent?.getBooleanExtra(ExtraOpenUpdate, false) == true
+        openUpdate = intent?.takeUnless { it.action == OpenDodAction }?.getBooleanExtra(ExtraOpenUpdate, false) == true
         themePref = readThemePref(this)
         getSharedPreferences(UI_PREFS, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(themeListener)
         setContent {
@@ -308,7 +313,10 @@ internal open class MainActivity : HarwLocaleActivity() {
                             }
                         }
                     } else {
-                        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) { Workspace() }
+                        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                            Workspace()
+                            DodDestinationOverlay()
+                        }
                         if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null && window.cloudFiles == null) UpdateHost(openRequested = openUpdate)
                     }
                 }
@@ -318,6 +326,10 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == OpenDodAction) {
+            handleDodLink(intent)
+            return
+        }
         setIntent(intent)
         if (startupPin != null && !startupAuthenticated) {
             deferredLink = intent
@@ -346,43 +358,33 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     // Deep-Link und Benachrichtigungs-Extra sind unvertrauene Eingabe: nur geprueft navigieren.
     private fun handleLink(intent: Intent?) {
-        if (intent?.action == OpenDodAction) {
-            // Navigation only, and only for the current authenticated source.
-            // A stale notification must not select another profile or session.
-            val token = runCatching { intent.getStringExtra(ExtraDodScope) }.getOrNull()
-            val openInbox = runCatching { intent.getBooleanExtra(ExtraDodInbox, false) }.getOrDefault(false)
-            intent.removeExtra(ExtraDodScope)
-            intent.removeExtra(ExtraDodInbox)
-            intent.action = null
-            intent.data = null
-            if (token != null && token == dodAlertScope(cloud.state.value)?.token()) {
-                closeExternalSurfaces()
-                dodOpenInbox = openInbox
-                showDod = true
-            }
-            return
+        if (intent == null) return
+        when (intent.action) {
+            OpenDodAction -> handleDodLink(intent)
+            HarwConnectionService.OpenSessionAlertAction -> handleSessionAlertLink(intent)
+            else -> handleWorkspaceLink(intent)
         }
-        if (intent?.action == HarwConnectionService.OpenSessionAlertAction) {
-            val target = alertTargetFromIntent(intent)
-            intent.removeExtra(HarwConnectionService.ExtraOpenSession)
-            intent.removeExtra(HarwConnectionService.ExtraAlertBackend)
-            intent.removeExtra(HarwConnectionService.ExtraAlertProfile)
-            intent.removeExtra(HarwConnectionService.ExtraAlertKind)
-            intent.data = null
-            if (target != null) {
-                val local = target.id.scope.backend == SessionHomeBackend.Local
-                val state = (if (local) onDevice else cloud).state.value
-                if (sessionAlertDirectory(state)?.authorizes(target.id) == true &&
-                    window.selectAlertSession(target.id)
-                ) {
-                    viewLocal = local
-                    showDod = false
-                    closeExternalSurfaces()
-                }
-            }
-            return
+    }
+
+    private fun handleSessionAlertLink(intent: Intent) {
+        val target = alertTargetFromIntent(intent)
+        intent.removeExtra(HarwConnectionService.ExtraOpenSession)
+        intent.removeExtra(HarwConnectionService.ExtraAlertBackend)
+        intent.removeExtra(HarwConnectionService.ExtraAlertProfile)
+        intent.removeExtra(HarwConnectionService.ExtraAlertKind)
+        intent.data = null
+        if (target == null) return
+        val local = target.id.scope.backend == SessionHomeBackend.Local
+        val state = (if (local) onDevice else cloud).state.value
+        if (sessionAlertDirectory(state)?.authorizes(target.id) == true && window.selectAlertSession(target.id)) {
+            viewLocal = local
+            window.dodRoute = null
+            closeExternalSurfaces()
         }
-        val uri = intent?.data
+    }
+
+    private fun handleWorkspaceLink(intent: Intent) {
+        val uri = intent.data
         if (uri != null && uri.scheme == "harw" && uri.host == "profile") {
             // Rückweg der Admin-Einrichtung: unvertraute Eingabe, geprüft in installAdminProfile.
             val req = try { uri.getQueryParameter("req") } catch (_: Exception) { null }
@@ -392,11 +394,54 @@ internal open class MainActivity : HarwLocaleActivity() {
             return
         }
         val link = linkFromIntent(intent)
-        intent?.removeExtra(HarwConnectionService.ExtraOpenSession)
+        intent.removeExtra(HarwConnectionService.ExtraOpenSession)
         if (link == null) return
-        showDod = false
+        window.dodRoute = null
         window.openLink(link)
-        intent?.data = null
+        intent.data = null
+    }
+
+    private fun handleDodLink(intent: Intent) {
+        val token = runCatching { intent.getStringExtra(ExtraDodScope) }.getOrNull()
+        val inbox = runCatching { intent.getBooleanExtra(ExtraDodInbox, false) }.getOrDefault(false)
+        val route = notificationDodRoute(token, inbox, dodAlertScope(cloud.state.value)) ?: return
+        window.dodRoute = route
+    }
+
+    @Composable
+    private fun DodDestinationOverlay() {
+        val route = window.dodRoute ?: return
+        val state by cloud.state.collectAsState()
+        val active = dodAlertScope(state)
+        if (!route.current(active)) {
+            LaunchedEffect(route) { if (window.dodRoute == route) window.dodRoute = null }
+            return
+        }
+        DisposableEffect(route.visit) { onDispose { dodAuthorization.cancel() } }
+        fun close() { if (window.dodRoute == route) window.dodRoute = null }
+        Dialog(
+            onDismissRequest = ::close,
+            properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
+        ) {
+            Surface(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                    HarwHeader(title = "Security Center", onBack = ::close) { ConnectionBadge(state) }
+                    if (route.scope == null) {
+                        HomeDestinationSwitch(HomeDestination.Dod, !state.stopping) { destination ->
+                            if (destination != HomeDestination.Dod) {
+                                viewChosen = true
+                                viewLocal = destination == HomeDestination.Local
+                                close()
+                            }
+                        }
+                    }
+                    DodScreen(cloud, state, dodAuthorization, route, Modifier.weight(1f)) {
+                        window.dodRoute == route && route.current(dodAlertScope(cloud.state.value)) &&
+                            !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED
+                    }
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -409,6 +454,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         startupAuth = null
         deferredLink = null
         approvalAuthorization.cancel()
+        dodAuthorization.cancel()
         stepUpAuthorization.cancel()
         getSharedPreferences(UI_PREFS, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(themeListener)
         super.onDestroy()
@@ -416,7 +462,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean(SelectedLocalBackendKey, viewLocal)
-        outState.putBoolean("home.dod", showDod)
+        outState.putBoolean("home.backend.chosen", viewChosen)
         outState.putBoolean(AwaitingCredentialKey, approvalAuthorization.awaitingCredential)
         super.onSaveInstanceState(outState)
     }
@@ -756,7 +802,6 @@ internal open class MainActivity : HarwLocaleActivity() {
                 state.phase != ConnectionPhase.RECONNECTING && !(state.local && cloudState.sessionsLoaded)
             )
         // Ohne Cloud-Profil beginnt die Ansicht bei Lokal; die Zuordnung einer geoeffneten Session folgt ihrem Besitzer.
-        var viewChosen by rememberSaveable { mutableStateOf(false) }
         LaunchedEffect(cloudState.setupPending, cloudState.profile == null) {
             if (!cloudState.setupPending && cloudState.profile == null && !viewChosen) viewLocal = true
         }
@@ -816,7 +861,6 @@ internal open class MainActivity : HarwLocaleActivity() {
         BackHandler(window.newChat != null && settingsRoute == null) {
             if (!(if (window.newChat?.local == true) localState else cloudState).creating) window.closeNewChat()
         }
-        BackHandler(showDod) { showDod = false }
         DeviceApprovalHost()
         // Verwalten ist eine Server-Funktion: Hub, Modelle und Befehle sprechen immer mit der Cloud,
         // auch wenn gerade die Lokal-Ansicht offen ist (der On-Device-Host kennt keine Verwaltung).
@@ -857,28 +901,6 @@ internal open class MainActivity : HarwLocaleActivity() {
             )
         }
         when {
-            showDod -> {
-                // A notification may open DoD over a chat, a draft or Settings.
-                // Keep that work surface and its execution backend intact;
-                // return with Back rather than rebinding its session ID.
-                val interruptedWork = sessionId != null || projectKey != null ||
-                    window.newChat != null || settingsRoute != null
-                Column(Modifier.fillMaxSize()) {
-                    HarwHeader(title = "Security Center", onBack = { showDod = false }) {
-                        ConnectionBadge(cloudState)
-                    }
-                    if (!interruptedWork) {
-                        HomeDestinationSwitch(HomeDestination.Dod, !cloudState.stopping) { destination ->
-                            if (destination != HomeDestination.Dod) {
-                                showDod = false
-                                viewChosen = true
-                                viewLocal = destination == HomeDestination.Local
-                            }
-                        }
-                    }
-                    DodScreen(cloud, cloudState, approvalAuthorization, dodOpenInbox, Modifier.weight(1f))
-                }
-            }
             settingsRoute == SettingsRoute.Hub -> {
                 SettingsHub(
                     state = manageState,
@@ -1176,7 +1198,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                             selected = if (state.local) HomeDestination.Local else HomeDestination.Cloud,
                             enabled = !state.stopping,
                         ) { destination ->
-                            if (destination == HomeDestination.Dod) { dodOpenInbox = false; showDod = true }
+                            if (destination == HomeDestination.Dod) { window.dodRoute = DodRoute(null, inbox = false) }
                             else { viewChosen = true; viewLocal = destination == HomeDestination.Local }
                         }
                         if (showInternal && internalOpen) {
@@ -1363,6 +1385,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatNotices = ChatNoticeLedger()
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
+    var dodRoute by mutableStateOf<DodRoute?>(null)
 
     // Configuration changes keep the authorized visit, including its native link and one
     // outstanding picker request. No remote labels, selectors or URI enter SavedStateHandle.

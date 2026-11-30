@@ -17,6 +17,12 @@ internal fun ServerProfile.windowKey(): String {
     return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
 }
 
+internal fun ServerProfile.dodSourceKey(): String {
+    val identity = "harw:dod-source:v1\n${windowKey()}\n${onion.orEmpty()}"
+    val digest = MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray())
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+}
+
 /** ChatGPT installation identity follows the pinned gateway, not its selected route or endpoint. */
 internal fun ServerProfile.chatgptGatewayScope(): String =
     chatgptGatewayScope(serverNodeId, serverPublicKeyHex)

@@ -1,7 +1,9 @@
 package dev.harw.mobile
 
 internal data class DodJournalPosition(val epoch: String, val sequence: ULong)
-internal data class DodJournalEvent(val sequence: ULong, val starved: Boolean)
+internal data class DodJournalEvent(
+    val sequence: ULong, val starved: Boolean, val sourceGap: Boolean = false, val questionOpened: Boolean = false,
+)
 internal data class DodJournalFrame(
     val epoch: String,
     val current: Boolean,
@@ -11,8 +13,10 @@ internal data class DodJournalFrame(
     val more: Boolean,
     val events: List<DodJournalEvent>,
 )
-internal enum class DodJournalNotice { Starved, Gap }
-internal data class DodJournalUpdate(val notice: DodJournalNotice? = null, val more: Boolean = false)
+internal enum class DodJournalNotice { Starved, Gap, SourceGap }
+internal data class DodJournalUpdate(
+    val notices: Set<DodJournalNotice> = emptySet(), val more: Boolean = false, val questionOpened: Boolean = false,
+)
 
 /** Scoped in-memory replay of the persistent dispatcher journal.
  * Advance only on a continuous, current page; reset explicitly on loss.
@@ -31,7 +35,7 @@ internal class DodJournalTracker {
         }
         fun reset(): DodJournalUpdate {
             cursor = DodJournalPosition(frame.epoch, frame.head)
-            return DodJournalUpdate(DodJournalNotice.Gap)
+            return DodJournalUpdate(setOf(DodJournalNotice.Gap))
         }
         if (frame.epoch != previous.epoch || frame.gap || frame.head < previous.sequence ||
             frame.next < previous.sequence || frame.next > frame.head ||
@@ -44,8 +48,12 @@ internal class DodJournalTracker {
         if (expected != frame.next || (frame.more && frame.events.isEmpty())) return reset()
         cursor = DodJournalPosition(frame.epoch, frame.next)
         return DodJournalUpdate(
-            if (frame.events.any { it.starved }) DodJournalNotice.Starved else null,
+            buildSet {
+                if (frame.events.any { it.starved }) add(DodJournalNotice.Starved)
+                if (frame.events.any { it.sourceGap }) add(DodJournalNotice.SourceGap)
+            },
             frame.more,
+            frame.events.any { it.questionOpened },
         )
     }
 }

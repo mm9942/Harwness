@@ -1,0 +1,34 @@
+package dev.harw.mobile
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+import uniffi.harw_mobile_ffi.MobileDodAnswer
+import uniffi.harw_mobile_ffi.MobileDodAnswerReceipt
+import uniffi.harw_mobile_ffi.MobileDodAnswerRequest
+import uniffi.harw_mobile_ffi.MobileDodDisposition
+import uniffi.harw_mobile_ffi.MobileDodTicket
+
+class DodAnswerStatusTest {
+    private val request = MobileDodAnswerRequest("request", MobileDodTicket("epoch", "finding", "digest", 2uL),
+        MobileDodAnswer.TREAT_AS_LOW)
+    private val receipt = MobileDodAnswerReceipt(request, 42, MobileDodDisposition.SKIPPED_CURRENT_TRIAGE)
+    private val pending = DodAnswerStatus(loaded = true, pending = request, pendingAnswerScope = "actor-a")
+
+    @Test
+    fun foreignOrUnverifiedActorCannotGetLookupId() {
+        assertNull(pending.receiptLookup(null))
+        assertNull(pending.receiptLookup("actor-b"))
+        assertEquals(request.requestId, pending.receiptLookup("actor-a"))
+        assertNull(pending.copy(sending = true).receiptLookup("actor-a"))
+    }
+
+    @Test
+    fun receiptMustMatchEntirePendingRequestAndActor() {
+        val differentRevision = receipt.copy(request = request.copy(ticket = request.ticket.copy(revision = 3uL)))
+        val differentChoice = receipt.copy(request = request.copy(answer = MobileDodAnswer.ALLOW_CURRENT))
+        assertNull(pending.exactReceipt("actor-b", listOf(receipt)))
+        assertNull(pending.exactReceipt("actor-a", listOf(differentRevision, differentChoice)))
+        assertEquals(receipt, pending.exactReceipt("actor-a", listOf(differentRevision, receipt)))
+    }
+}

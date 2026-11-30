@@ -36,15 +36,15 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
         awaitingCredential = awaiting
     }
 
-    fun confirm(decisionLabel: String, result: (String?) -> Unit) {
+    fun confirm(decisionLabel: String, title: String = "Confirm Harw approval decision", result: (String?) -> Unit) {
         if (busy) return
         val request = Request(result)
         pending = request
         try {
             if (Build.VERSION.SDK_INT >= 30) {
-                useBiometricPrompt(request, decisionLabel)
+                useBiometricPrompt(request, title, decisionLabel)
             } else {
-                useDeviceCredential(request, decisionLabel)
+                useDeviceCredential(request, title, decisionLabel)
             }
         } catch (_: Exception) {
             awaitingCredential = false
@@ -59,7 +59,7 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
     }
 
     @RequiresApi(30)
-    private fun useBiometricPrompt(request: Request, decisionLabel: String) {
+    private fun useBiometricPrompt(request: Request, title: String, decisionLabel: String) {
         val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
         val biometrics = activity.getSystemService(BiometricManager::class.java)
@@ -68,7 +68,7 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
             return
         }
         val prompt = BiometricPrompt.Builder(activity)
-            .setTitle("Confirm Harw approval decision")
+            .setTitle(title)
             .setSubtitle(decisionLabel)
             .setAllowedAuthenticators(authenticators)
             .build()
@@ -84,10 +84,10 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
     }
 
     @Suppress("DEPRECATION") // The device-credential intent is the platform API on Android 9 and 10.
-    private fun useDeviceCredential(request: Request, decisionLabel: String) {
+    private fun useDeviceCredential(request: Request, title: String, decisionLabel: String) {
         val lock = activity.getSystemService(KeyguardManager::class.java)
         val intent = lock?.takeIf { it.isDeviceSecure }
-            ?.createConfirmDeviceCredentialIntent("Confirm Harw approval decision", decisionLabel)
+            ?.createConfirmDeviceCredentialIntent(title, decisionLabel)
         if (intent == null) {
             finish(request, "Set up a secure screen lock to decide approvals.")
         } else {

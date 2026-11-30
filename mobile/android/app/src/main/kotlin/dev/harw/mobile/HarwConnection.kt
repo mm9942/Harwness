@@ -18,6 +18,9 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -141,6 +144,7 @@ internal data class WorkspaceState(
     val listError: String? = null,
     val creating: Boolean = false,
     val generation: Long? = null,
+    val dodLinkGeneration: ULong? = null,
     val windows: Map<String, WindowState> = emptyMap(),
     val pendingActions: Set<SessionAction> = emptySet(),
     val sessionResetEpoch: Long = 0L,
@@ -195,6 +199,7 @@ internal data class WorkspaceState(
         manage = ManageState(),
         creating = false,
         generation = null,
+        dodLinkGeneration = null,
         activeRoute = null,
         windows = emptyMap(),
         pendingActions = emptySet(),
@@ -386,6 +391,9 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private val storageLock = SharedStorageLock
+    val dodAnswers by lazy {
+        DodAnswerStore(store, storageLock, scope, { dodAlertScope(state.value) }, ::answerDod)
+    }
     private val coreLock = Mutex()
     private val ownerStatusRead = Mutex()
     private var core: MobileCore? = null
@@ -417,6 +425,9 @@ internal class HarwConnection(private val context: Context, private val localBac
             change { it.copy(local = true, setupPending = false) }
         } else {
             loadSavedSetup()
+            scope.launch {
+                state.map(::dodAlertScope).distinctUntilChanged().collectLatest { dodAnswers.activate(it) }
+            }
         }
     }
 
@@ -1273,19 +1284,20 @@ internal class HarwConnection(private val context: Context, private val localBac
         return if (current()) list else emptyList()
     }
 
-    /** Read only from this exact enrolled Cloud connection. No shared command cache. */
-    suspend fun readDod(expectedGeneration: Long, includeVerdicts: Boolean = false,
-        feed: uniffi.harw_mobile_ffi.MobileDodFeedRequest? = null, includeInbox: Boolean = false,
-        journalAfter: uniffi.harw_mobile_ffi.MobileDodJournalCursor? = null): DodReadResult {
+    /** Read only from this exact enrolled Cloud connection and current native link. */
+    suspend fun readDod(expected: DodAlertScope, query: uniffi.harw_mobile_ffi.MobileDodQuery): DodReadResult {
         val native = core ?: return DodReadResult.Unavailable
-        fun current() = !localBackend && gate.generation == expectedGeneration && core === native &&
-            state.value.online && state.value.generation == expectedGeneration
+        fun current() = core === native && dodAlertScope(state.value) == expected
         if (!current()) return DodReadResult.Unavailable
         val result = try {
             withContext(Dispatchers.IO) {
-                if (!native.dodReadSupported()) DodReadResult.Unsupported
-                else DodReadResult.Ready(native.dodSnapshot(includeVerdicts, feed, includeInbox, journalAfter), native.dodFeedSupported(), native.dodAnswerSupported())
+                if (!current()) DodReadResult.Unavailable
+                else DodReadResult.Ready(native.dodSnapshot(expected.link, query), query.receiptRequestId)
             }
+        } catch (_: MobileException.Denied) {
+            DodReadResult.Unsupported
+        } catch (_: MobileException.Busy) {
+            DodReadResult.Busy
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             DodReadResult.Unavailable
@@ -1296,16 +1308,15 @@ internal class HarwConnection(private val context: Context, private val localBac
     /** Scoped exactly to the current authenticated device and connection.
      * A lost response is ambiguous; never silently resend a mutation.
      */
-    suspend fun answerDod(expectedScope: DodAlertScope, request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest): DodAnswerResult {
+    private suspend fun answerDod(expectedScope: DodAlertScope, request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest): DodAnswerResult {
         val native = core ?: return DodAnswerResult.Unavailable
-        fun current() = !localBackend && gate.generation == expectedScope.generation && core === native &&
-            dodAlertScope(state.value) == expectedScope
+        fun current() = core === native && dodAlertScope(state.value) == expectedScope
         if (!current()) return DodAnswerResult.Unavailable
         val result = try {
             withContext(Dispatchers.IO) {
-                if (!current() || !native.dodAnswerSupported()) DodAnswerResult.Unavailable
+                if (!current()) DodAnswerResult.Unavailable
                 else {
-                    val receipt = native.dodAnswer(request)
+                    val receipt = native.dodAnswer(expectedScope.link, request)
                     if (receipt.request == request) DodAnswerResult.Accepted(receipt)
                     else DodAnswerResult.Unknown
                 }
@@ -3055,7 +3066,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         change {
             it.connectionStatus(status.phase, status.detail, status.canCreate, gate.generation)
                 .routeStatus(status.route, status.tor)
-                .copy(attempt = status.attempt, nextRetryAtMs = status.nextRetryAtMs)
+                .copy(attempt = status.attempt, nextRetryAtMs = status.nextRetryAtMs,
+                    dodLinkGeneration = status.dodLinkGeneration)
         }
     }
 

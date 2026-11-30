@@ -21,6 +21,7 @@ internal data class DodAlertFrame(
     val hasUnpositionedHistory: Boolean,
     val dropped: ULong?,
     val replay: DodReplayObservation?,
+    val verifiedEmpty: Boolean = false,
 )
 
 internal fun dodAlertFrame(snapshot: MobileDodSnapshot): DodAlertFrame = DodAlertFrame(
@@ -41,6 +42,7 @@ internal fun dodAlertFrame(snapshot: MobileDodSnapshot): DodAlertFrame = DodAler
             },
         )
     },
+    verifiedEmpty = snapshot.source == "system" && snapshot.verifiedEmpty,
 )
 
 internal data class DodAlertUpdate(val notices: Set<DodNotice>, val more: Boolean = false)
@@ -61,42 +63,44 @@ internal class DodAlertTracker {
     private var previousDrops: ULong? = null
 
     fun update(frame: DodAlertFrame): DodAlertUpdate {
-        val notices = mutableSetOf<DodNotice>()
         failures = 0
         observed = observed || frame.installed
-        var bad = observed && (!frame.installed || !frame.verified || !frame.healthy)
-        var more = false
-        if (frame.installed && frame.verified) {
-            if (!established) {
-                cursor = frame.head
-                established = true
-                bad = bad || frame.hasUnpositionedHistory
-            } else {
-                val page = frame.replay
-                when {
-                    page == null -> bad = true
-                    page.gap || (page.count > 0 && page.next == cursor) ||
-                        (page.more && page.count == 0) -> {
-                        bad = true
-                        // Explicit coverage warning, then rebaseline to the
-                        // server head. No uncertain row is called a new alert.
-                        cursor = frame.head
-                    }
-                    else -> {
-                        if (page.high && page.count > 0) notices += DodNotice.High
-                        cursor = page.next
-                        more = page.more
-                    }
-                }
-            }
+        val sourceReadable = frame.verified || frame.verifiedEmpty
+        val replay = if (frame.installed && sourceReadable) replay(frame) else Replay()
+        val bad = replay.gap || (observed && (!frame.installed || !sourceReadable || !frame.healthy))
+        val probeLoss = newProbeLoss(frame.dropped)
+        val coverageNotice = (bad && !coverageBad) || probeLoss
+        coverageBad = bad
+        return DodAlertUpdate(buildSet {
+            if (coverageNotice) add(DodNotice.Coverage)
+            if (replay.high) add(DodNotice.High)
+        }, replay.more)
+    }
+
+    private data class Replay(val gap: Boolean = false, val high: Boolean = false, val more: Boolean = false)
+
+    private fun replay(frame: DodAlertFrame): Replay {
+        if (!established) {
+            cursor = frame.head
+            established = true
+            return Replay(gap = frame.hasUnpositionedHistory)
         }
-        val dropped = frame.dropped
+        if (frame.verifiedEmpty) return Replay(gap = cursor != null)
+        val page = frame.replay ?: return Replay(gap = true)
+        if (page.gap || (page.count > 0 && page.next == cursor) || (page.more && page.count == 0)) {
+            // Discard uncertain historical rows and explicitly rebaseline.
+            cursor = frame.head
+            return Replay(gap = true)
+        }
+        cursor = page.next
+        return Replay(high = page.high && page.count > 0, more = page.more)
+    }
+
+    private fun newProbeLoss(dropped: ULong?): Boolean {
         val oldDrops = previousDrops
         val newLoss = dropped != null && oldDrops != null && dropped > oldDrops
         if (dropped != null) previousDrops = dropped
-        if ((bad && !coverageBad) || newLoss) notices += DodNotice.Coverage
-        coverageBad = bad
-        return DodAlertUpdate(notices, more)
+        return newLoss
     }
 
     /** A transient failure is not a healthy result. Do not lose the cursor. */
