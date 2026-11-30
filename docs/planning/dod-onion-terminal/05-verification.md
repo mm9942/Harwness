@@ -13,7 +13,9 @@
 | T1 PTY/T2/T3 | planned | dependency and privilege review, Linux e2e |
 | C1/R1/R2 | planned | independently admitted command and agent paths |
 | U1 | planned | typed clients and negative scope tests |
-| M1–M8 mobile DoD | planned | 06-mobile-dod.md; event source, read port, inbox, notification delivery, Android, independent defense review |
+| M2 DoD snapshot | source committed | 26bcd021: bounded typed read, exact startup grant, pinned Onion ingress; tests pending |
+| M4 Android read view | source patch + UI | UniFFI, generation-fenced read, third home destination, real sensors/findings; no answer/feed yet |
+| M1/M3/M5–M8 | planned | durable source/inbox, answers, alerts, FCM, multi-node, defense |
 | V1 | not run | CI, physical Android, VM acceptance |
 
 ## Verification commands (run at exact PR head)

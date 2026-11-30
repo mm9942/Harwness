@@ -1273,6 +1273,24 @@ internal class HarwConnection(private val context: Context, private val localBac
         return if (current()) list else emptyList()
     }
 
+    /** Read only from this exact enrolled Cloud connection. No shared command cache. */
+    suspend fun readDod(expectedGeneration: Long): DodReadResult {
+        val native = core ?: return DodReadResult.Unavailable
+        fun current() = !localBackend && gate.generation == expectedGeneration && core === native &&
+            state.value.online && state.value.generation == expectedGeneration
+        if (!current()) return DodReadResult.Unavailable
+        val result = try {
+            withContext(Dispatchers.IO) {
+                if (!native.dodReadSupported()) DodReadResult.Unsupported
+                else DodReadResult.Ready(native.dodSnapshot())
+            }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            DodReadResult.Unavailable
+        }
+        return if (current()) result else DodReadResult.Unavailable
+    }
+
     /** Fuehrt eine Zeile aus; `onDone(null)` bei Fehler oder wenn ein Step-up offen ist. */
     fun runCommand(
         sessionId: String?,

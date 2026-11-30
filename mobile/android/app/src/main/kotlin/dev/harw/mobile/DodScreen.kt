@@ -1,0 +1,187 @@
+package dev.harw.mobile
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import uniffi.harw_mobile_ffi.MobileDodSnapshot
+import uniffi.harw_mobile_ffi.MobileDodSensor
+import uniffi.harw_mobile_ffi.MobileDodFinding
+
+internal const val OpenDodAction = "dev.harw.mobile.OPEN_DOD"
+internal enum class HomeDestination { Local, Cloud, Dod }
+
+internal sealed interface DodReadResult {
+    data class Ready(val snapshot: MobileDodSnapshot) : DodReadResult
+    data object Unsupported : DodReadResult
+    data object Unavailable : DodReadResult
+}
+
+@Composable
+internal fun HomeDestinationSwitch(selected: HomeDestination, enabled: Boolean, onSelect: (HomeDestination) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        HomeDestination.entries.forEach { destination ->
+            FilterChip(
+                selected = selected == destination,
+                onClick = { onSelect(destination) },
+                enabled = enabled,
+                label = { Text(if (destination == HomeDestination.Dod) "DoD" else destination.name) },
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+private enum class DodSection { Overview, Sensors, Findings, Decisions, Inbox }
+
+@Composable
+internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, modifier: Modifier = Modifier) {
+    // No disk cache. Invalidate synchronously when the connection scope changes.
+    val generation = state.generation
+    var read by remember(state.profile, state.deviceNodeId, generation, state.online) {
+        mutableStateOf<DodReadResult>(DodReadResult.Unavailable)
+    }
+    var section by remember { mutableStateOf(DodSection.Overview) }
+    var refresh by remember { mutableStateOf(0) }
+    var loading by remember(generation, state.online) { mutableStateOf(false) }
+    LaunchedEffect(connection, state.profile, state.deviceNodeId, generation, state.online, refresh) {
+        if (!state.online || generation == null) return@LaunchedEffect
+        while (true) {
+            loading = true
+            read = connection.readDod(generation)
+            loading = false
+            delay(15_000)
+        }
+    }
+    val snapshot = (read as? DodReadResult.Ready)?.snapshot?.takeIf { state.online && generation != null }
+    LazyColumn(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            Column(Modifier.padding(horizontal = 12.dp)) {
+                Row(Modifier.fillMaxWidth()) {
+                    Text("Detect · Orient · Defend", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = { refresh++ }, enabled = state.online && !loading) { Text("Refresh") }
+                }
+                Text(if (state.online) "Selected Cloud connection" else "Cloud disconnected")
+                DodSection.entries.chunked(3).forEach { group ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        group.forEach { tab ->
+                            FilterChip(selected = section == tab, onClick = { section = tab }, label = { Text(tab.name) })
+                        }
+                    }
+                }
+            }
+        }
+        if (snapshot == null) {
+            item {
+                DodCard {
+                    Text(when {
+                        loading -> "Loading security snapshot"
+                        read is DodReadResult.Unsupported -> "DoD read not offered or not granted by this node."
+                        !state.online -> "Connect an enrolled Cloud node to view DoD."
+                        else -> "Security snapshot unavailable."
+                    })
+                    Text("Unavailable is not a healthy state.", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        } else {
+            item {
+                DodCard {
+                    Text("Source: ${snapshot.source}")
+                    Text("Snapshot: ${dodTime(snapshot.asOfUnix)}")
+                    if (snapshot.source != "system") Text("Unverified export", color = MaterialTheme.colorScheme.error)
+                    if (snapshot.healthStale != false) Text("Sensor health stale or unknown", color = MaterialTheme.colorScheme.error)
+                }
+            }
+            when (section) {
+                DodSection.Overview -> {
+                    item {
+                        DodCard {
+                            Text("Installation: " + if (snapshot.installed) "detected" else "not detected")
+                            Text("Warden: ${snapshot.warden} (enablement, not action outcome)")
+                            Text("Health export: ${snapshot.health}")
+                            Text("Reported sensors: ${snapshot.sensors.size}")
+                            Text("Bound: ${snapshot.sensors.count { it.state == "bound" }}")
+                            Text("Retrying / degraded / unknown: ${snapshot.sensors.count { it.state != "bound" }}")
+                            Text("Findings export: ${snapshot.findingsState}")
+                            Text("Recent findings: ${snapshot.findings.size}" + if (snapshot.findingsComplete) "" else " (partial page)")
+                        }
+                    }
+                    snapshot.probes?.let { probes ->
+                        item { DodCard {
+                            Text("Probe IPC", style = MaterialTheme.typography.titleMedium)
+                            Text("Connected: ${probes.connected}")
+                            Text("Events: ${probes.events} · Dropped: ${probes.dropped}")
+                            Text("Rejected: ${probes.rejected} · Decode errors: ${probes.decodeErrors}")
+                        } }
+                    }
+                }
+                DodSection.Sensors -> {
+                    if (snapshot.sensors.isEmpty()) item { DodCard { Text("No sensor rows reported (${snapshot.health}).") } }
+                    items(snapshot.sensors, key = { it.id }) { DodSensorCard(it, snapshot.healthStale != false) }
+                }
+                DodSection.Findings -> {
+                    if (!snapshot.findingsComplete) item { DodCard { Text("Recent bounded page; older findings may be missing.") } }
+                    if (snapshot.findings.isEmpty()) item { DodCard { Text("No findings in this page (${snapshot.findingsState}).") } }
+                    items(snapshot.findings) { DodFindingCard(it) }
+                }
+                DodSection.Decisions -> item { DodCard {
+                    Text("Decision feed not offered by this node.")
+                    Text("Warden enablement: ${snapshot.warden}. No containment outcome inferred.")
+                } }
+                DodSection.Inbox -> item { DodCard {
+                    Text("Operator question feed not offered.")
+                    Text("Answers and privileged actions are not enabled in the read-only protocol.")
+                } }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DodCard(content: @Composable () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
+    }
+}
+
+@Composable
+private fun DodSensorCard(sensor: MobileDodSensor, stale: Boolean) {
+    DodCard {
+        Text(sensor.id, style = MaterialTheme.typography.titleMedium)
+        Text(if (stale) "Stale · ${sensor.state}" else sensor.state,
+            color = if (stale || sensor.state != "bound") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        Text("Readings: ${sensor.readings} · Errors: ${sensor.errors}")
+        Text("Last successful reading: ${sensor.lastOkUnix?.let(::dodTime) ?: "Unknown"}")
+        sensor.reason?.let { Text(it) }
+    }
+}
+
+@Composable
+private fun DodFindingCard(finding: MobileDodFinding) {
+    DodCard {
+        Text(finding.severity, color = if (finding.severity in setOf("high", "critical")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        Text(finding.rule, style = MaterialTheme.typography.titleMedium)
+        Text(finding.summary)
+        Text(dodTime(finding.observedUnix), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+private fun dodTime(unix: Long): String =
+    runCatching { java.time.Instant.ofEpochSecond(unix).toString() }.getOrDefault("Unknown")
