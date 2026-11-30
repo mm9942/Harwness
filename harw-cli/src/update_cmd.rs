@@ -9,6 +9,7 @@
 //!    `harw-<tag>-<target>.tar.gz` und `SHA256SUMS`, prüft die Prüfsumme,
 //!    entpackt mit dem System-`tar` in ein Staging-Verzeichnis neben den
 //!    Binaries und ersetzt `harw`, `killer`, `harw-job-exec` und (falls enthalten)
+//!    den Cloud-Files-Verwaltungshelfer `harw-cloud-files` sowie
 //!    `harw-agent-runner` per `rename`. Die vorige Fassung bleibt als
 //!    `<name>.old` liegen.
 //! 3. **Sonst Quell-Update.** Ohne veröffentlichte Release baut
@@ -73,10 +74,14 @@ const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 /// `killer` braucht Linux-procfs und pidfd und fehlt in Android-Releases,
 /// ebenso das Job-Trampolin `harw-job-exec` (PL-97 E3), das neben `harw`
 /// liegen muss (`harw doctor` meldet ein fehlendes).
-const RELEASE_BINARIES: [(&str, bool); 4] = [
+// Cloud Files is optional when consuming older archives. New Linux bundles
+// require it in release_bundle.py. An included helper shares atomic replacement
+// and the .old rollback copy; an absent one leaves the existing helper untouched.
+const RELEASE_BINARIES: [(&str, bool); 5] = [
     ("harw", true),
     ("killer", cfg!(target_os = "linux")),
     ("harw-job-exec", cfg!(target_os = "linux")),
+    ("harw-cloud-files", false),
     ("harw-agent-runner", false),
 ];
 

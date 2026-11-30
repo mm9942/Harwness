@@ -68,7 +68,7 @@ check: ## Fast type check of the whole workspace
 # rlimits; PL-97 E1). The job runtime looks for it next to the running
 # harw, so it is built and installed next to harw; it only works on Linux.
 HOST_IS_ANDROID := $(filter Android,$(shell uname -o 2>/dev/null))
-HOST_BINS = --bin harw $(if $(HOST_IS_ANDROID),,--bin killer --bin harw-job-exec)
+HOST_BINS = --bin harw $(if $(HOST_IS_ANDROID),,--bin killer --bin harw-job-exec --bin harw-cloud-files)
 # A literal comma inside $(if ...) arguments.
 comma := ,
 
@@ -79,7 +79,7 @@ HARW_FEATURES ?= $(if $(HOST_IS_ANDROID),,onion)
 HARW_FEATURE_FLAGS = $(if $(strip $(HARW_FEATURES)),--features $(subst $(space),$(comma),$(foreach f,$(strip $(HARW_FEATURES)),harw-cli/$(f))))
 space := $() $()
 
-build: ## Release-build harw (HARW_FEATURES, default onion), killer, harw-job-exec and the agent runner
+build: ## Release-build harw (HARW_FEATURES, default onion), Linux helpers and the agent runner
 	$(CARGO) build --release $(HOST_BINS) $(HARW_FEATURE_FLAGS)
 	$(CARGO) build --profile release-runner --bin harw-agent-runner
 
@@ -104,14 +104,15 @@ HARW_VERSION = $(shell awk -F'"' '/^version = /{print $$2; exit}' Cargo.toml)
 release-apk: ## Build the Android app, bump the version (VERSION=x.y.z to pin) and push a changed APK to the update channel
 	mobile/scripts/release-apk $(if $(VERSION),--version $(VERSION)) $(if $(NOTES),--notes "$(NOTES)") $(RELEASE_ARGS)
 
-install: build ## Install harw, killer, harw-job-exec and the agent runner into BINDIR (default ~/.local/bin)
+install: build ## Install harw, Linux helpers and the agent runner into BINDIR (default ~/.local/bin)
 	install -Dm755 target/release/harw $(BINDIR)/harw
 	$(if $(HOST_IS_ANDROID),,install -Dm755 target/release/killer $(BINDIR)/killer)
 	$(if $(HOST_IS_ANDROID),,install -Dm755 target/release/harw-job-exec $(BINDIR)/harw-job-exec)
+	$(if $(HOST_IS_ANDROID),,install -Dm755 target/release/harw-cloud-files $(BINDIR)/harw-cloud-files)
 	install -Dm755 target/release-runner/harw-agent-runner $(BINDIR)/harw-agent-runner
 	install -Dm755 target/release-runner/harw-agent-runner \
 		"$(HARW_HOME)/bin/.runners/$(HARW_HOST_TARGET)/$(HARW_VERSION)/harw-agent-runner"
-	@echo "Installed $(BINDIR)/harw, $(if $(HOST_IS_ANDROID),,$(BINDIR)/killer$(comma) $(BINDIR)/harw-job-exec and )$(BINDIR)/harw-agent-runner"
+	@echo "Installed $(BINDIR)/harw, $(if $(HOST_IS_ANDROID),,$(BINDIR)/killer$(comma) $(BINDIR)/harw-job-exec$(comma) $(BINDIR)/harw-cloud-files and )$(BINDIR)/harw-agent-runner"
 	@echo "Runner copy: $(HARW_HOME)/bin/.runners/$(HARW_HOST_TARGET)/$(HARW_VERSION)/harw-agent-runner"
 	@case ":$$PATH:" in \
 		*":$(BINDIR):"*) ;; \
@@ -130,10 +131,14 @@ DIST ?= dist
 
 # killer needs Linux procfs and pidfd; Android targets build harw only.
 # harw-job-exec (job sandbox trampoline) ships next to harw like killer.
-RELEASE_PACKAGES = -p harw-cli $(if $(findstring android,$(RELEASE_TARGET)),,-p harw-killer -p harw-job-exec)
+RELEASE_PACKAGES = -p harw-cli $(if $(findstring android,$(RELEASE_TARGET)),,-p harw-killer -p harw-job-exec -p harw-cloud-files)
+# A cross build follows its target, not the build host's HARW_FEATURES default.
+# Override RELEASE_FEATURES= for an explicitly Arti-free release.
+RELEASE_FEATURES ?= $(if $(findstring android,$(RELEASE_TARGET)),,onion)
+RELEASE_FEATURE_FLAGS = $(if $(strip $(RELEASE_FEATURES)),--features $(subst $(space),$(comma),$(foreach f,$(strip $(RELEASE_FEATURES)),harw-cli/$(f))))
 
 release: ## Build and package a release tarball + SHA256SUMS into $(DIST)/ (RELEASE_TARGET, RELEASE_TAG)
-	$(CARGO) build --release --locked $(RELEASE_PACKAGES) --target $(RELEASE_TARGET)
+	$(CARGO) build --release --locked $(RELEASE_PACKAGES) $(RELEASE_FEATURE_FLAGS) --target $(RELEASE_TARGET)
 	$(CARGO) build --profile release-runner --locked -p harw-agent-runner --target $(RELEASE_TARGET)
 	scripts/package-release.sh $(RELEASE_TAG) $(RELEASE_TARGET) $(DIST)
 
@@ -141,11 +146,11 @@ release-publish: ## Refuse unverified publication; use the guarded Release workf
 	@echo "Publication disabled here: use Release workflow_dispatch with publish=true and exact-commit CI evidence." >&2
 	@exit 1
 
-uninstall: ## Remove harw, killer, harw-job-exec and the agent runner from BINDIR, plus the regenerable agent-build cache
-	rm -f $(BINDIR)/harw $(BINDIR)/killer $(BINDIR)/harw-job-exec $(BINDIR)/harw-agent-runner
+uninstall: ## Remove harw and its helpers from BINDIR, plus the regenerable agent-build cache
+	rm -f $(BINDIR)/harw $(BINDIR)/killer $(BINDIR)/harw-job-exec $(BINDIR)/harw-cloud-files $(BINDIR)/harw-agent-runner
 	rm -rf "$${HARW_HOME:-$$HOME/.harw}/cache/agent-builds"
 	rm -f "$${HARW_HOME:-$$HOME/.harw}/install.toml"
-	@echo "Removed $(BINDIR)/harw, killer, harw-job-exec, harw-agent-runner and the agent-build cache (the rest of ~/.harw was left untouched)"
+	@echo "Removed $(BINDIR)/harw, killer, harw-job-exec, harw-cloud-files, harw-agent-runner and the agent-build cache (the rest of ~/.harw was left untouched)"
 
 service: install ## Install and enable the user systemd services, incl. the gateway
 	$(BINDIR)/harw service install

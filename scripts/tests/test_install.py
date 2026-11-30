@@ -136,9 +136,9 @@ esac
 
 class MirrorBinaryInstallTests(unittest.TestCase):
     TAG = "v9.9.9"
-    # Release layout of scripts/package-release.sh; harw-job-exec (PL-97 E3)
-    # is last so older releases (without it) are BINARIES[:3].
-    BINARIES = ("harw", "killer", "harw-agent-runner", "harw-job-exec")
+    # Release layout of scripts/package-release.sh; the first three entries
+    # also model older releases without either optional Linux helper.
+    BINARIES = ("harw", "killer", "harw-agent-runner", "harw-job-exec", "harw-cloud-files")
 
     def test_binary_flag_installs_mirror_release_on_x86_64(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -163,6 +163,16 @@ class MirrorBinaryInstallTests(unittest.TestCase):
                 self.assertTrue((root / "home/.local/bin" / binary).is_file(), binary)
             self.assertFalse((root / "home/.local/bin/harw-job-exec").exists())
             self.assertIn("has no harw-job-exec", result.stdout + result.stderr)
+
+    def test_binary_flag_accepts_older_release_without_cloud_files_helper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.publish(root, ["x86_64-unknown-linux-gnu"], with_cloud_files=False)
+            result, _ = self.run_installer(root, "x86_64", "--binary")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "home/.local/bin/harw-job-exec").is_file())
+            self.assertFalse((root / "home/.local/bin/harw-cloud-files").exists())
+            self.assertIn("has no harw-cloud-files", result.stdout + result.stderr)
 
     def test_binary_flag_selects_the_aarch64_tarball(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -311,7 +321,7 @@ class MirrorBinaryInstallTests(unittest.TestCase):
             self.assertFalse((root / "home/.local/bin/harw").exists())
 
     def publish(self, root, targets, source=False, manifest=False, runnable=True,
-                with_trampoline=True):
+                with_trampoline=True, with_cloud_files=True):
         """Writes the release.yml `mirror` layout for self.TAG below root/mirror.
 
         With manifest, the mirror names the tag only in version.json (written by
@@ -329,7 +339,8 @@ class MirrorBinaryInstallTests(unittest.TestCase):
                 directory = tarfile.TarInfo(name)
                 directory.type, directory.mode = tarfile.DIRTYPE, 0o755
                 tar.addfile(directory)
-                for binary in self.BINARIES if with_trampoline else self.BINARIES[:3]:
+                binaries = self.BINARIES if with_trampoline else self.BINARIES[:3]
+                for binary in (name for name in binaries if with_cloud_files or name != 'harw-cloud-files'):
                     body = (
                         '#!/bin/sh\n'
                         f'[ "$1" = --version ] && echo "harw-test {target}"\n'

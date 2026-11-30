@@ -26,7 +26,7 @@ the mirror publishes none, Harwness-main.zip. It installs Rustup with the
 stable default toolchain when needed, installs missing Linux build
 dependencies including Bubblewrap, then runs make install.
 
---binary (opt-in) installs harw, killer, harw-job-exec and harw-agent-runner from a
+--binary (opt-in) installs harw, its Linux helpers and harw-agent-runner from a
 prebuilt release and fails instead of falling back to a source build (no
 Rust toolchain): it needs glibc (x86_64 or aarch64 Linux) or Termux,
 downloads harw-<tag>-<target>.tar.gz and SHA256SUMS, refuses a tarball whose
@@ -411,6 +411,13 @@ install_binary_release() {
         binaries="$binaries harw-job-exec"
       else
         log "$name.tar.gz has no harw-job-exec; sandboxed jobs run without the Landlock trampoline (harw doctor reports it)"
+      fi
+      # Optional only for older published archives. Current Linux release
+      # verification requires it; installing it grants no export access.
+      if [ -f "$unpacked/harw-cloud-files" ]; then
+        binaries="$binaries harw-cloud-files"
+      else
+        log "$name.tar.gz has no harw-cloud-files; local Cloud Files administration helper is unavailable in this archive"
       fi
       ;;
   esac

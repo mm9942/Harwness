@@ -90,7 +90,7 @@ class BundleTests(unittest.TestCase):
         for target in self.bundle.LINUX_TARGETS:
             root = f'harw-{self.TAG}-{target}'
             self.archive(root + '.tar.gz', root,
-                         ['harw', 'killer', 'harw-job-exec', 'harw-agent-runner',
+                         ['harw', 'killer', 'harw-job-exec', 'harw-cloud-files', 'harw-agent-runner',
                           'README.md', 'LICENSE-MIT', 'LICENSE-APACHE'])
         self.archive('harwness-0.10.0-source.tar.gz', 'harwness-0.10.0',
                      ['Cargo.toml', 'Cargo.lock', 'Makefile', 'scripts/install.sh'])
@@ -135,6 +135,16 @@ class BundleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bundle.verify_bundle(self.TAG, self.dist)
 
+    def test_valid_checksum_cannot_hide_a_missing_cloud_files_helper(self):
+        target = self.bundle.LINUX_TARGETS[0]
+        root = f'harw-{self.TAG}-{target}'
+        self.archive(root + '.tar.gz', root,
+                     ['harw', 'killer', 'harw-job-exec', 'harw-agent-runner',
+                      *self.bundle.DOCUMENTS])
+        self.sums()
+        with self.assertRaises(ValueError):
+            self.bundle.verify_bundle(self.TAG, self.dist)
+
     def test_source_is_ustar_and_has_no_pax_headers(self):
         self.bundle.package_source(self.TAG, self.dist, ROOT)
         with tarfile.open(self.dist / 'harwness-0.10.0-source.tar.gz') as tar:
@@ -149,7 +159,7 @@ class BundleTests(unittest.TestCase):
         repo.mkdir()
         for name in self.bundle.DOCUMENTS:
             (repo / name).write_text(name)
-        for profile, names in [('release', ['harw', 'killer', 'harw-job-exec']),
+        for profile, names in [('release', ['harw', 'killer', 'harw-job-exec', 'harw-cloud-files']),
                                ('release-runner', ['harw-agent-runner'])]:
             directory = repo / 'target' / target / profile
             directory.mkdir(parents=True)
@@ -159,8 +169,59 @@ class BundleTests(unittest.TestCase):
                 path.chmod(0o755)
         subprocess.run(['bash', str(ROOT / 'scripts/package-release.sh'), self.TAG,
                         target, str(self.dist)], cwd=repo, check=True, capture_output=True)
+        archive = self.dist / f'harw-{self.TAG}-{target}.tar.gz'
+        with tarfile.open(archive) as tar:
+            self.assertIn(f'harw-{self.TAG}-{target}/harw-cloud-files', tar.getnames())
         self.sums()
         self.bundle.verify_bundle(self.TAG, self.dist)
+
+
+class MakePackagingTests(unittest.TestCase):
+    def dry_release(self, target, *overrides):
+        result = subprocess.run(
+            ['make', '--no-print-directory', '-n', 'release', f'RELEASE_TARGET={target}',
+             'RELEASE_TAG=v9.9.9', 'CARGO=cargo', *overrides], cwd=ROOT,
+            text=True, capture_output=True, check=True)
+        return result.stdout.splitlines()[0]
+
+    def test_linux_release_includes_onion_and_helper(self):
+        command = self.dry_release('x86_64-unknown-linux-gnu')
+        self.assertIn('-p harw-cloud-files', command)
+        self.assertIn('--features harw-cli/onion', command)
+
+    def test_android_release_does_not_inherit_linux_host_features(self):
+        command = self.dry_release('aarch64-linux-android')
+        self.assertNotIn('harw-cloud-files', command)
+        self.assertNotIn('--features', command)
+
+    def test_release_features_can_be_explicitly_disabled(self):
+        command = self.dry_release('x86_64-unknown-linux-gnu', 'RELEASE_FEATURES=')
+        self.assertNotIn('--features', command)
+
+    def test_real_make_install_delivers_cloud_files_helper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            cargo = repo / 'fixture-cargo'
+            cargo.write_text('''#!/usr/bin/env python3
+import pathlib, sys
+args = sys.argv[1:]
+profile = args[args.index('--profile') + 1] if '--profile' in args else 'release'
+for index, arg in enumerate(args):
+    if arg == '--bin':
+        path = pathlib.Path('target') / profile / args[index + 1]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\\nexit 0\\n')
+        path.chmod(0o755)
+''')
+            cargo.chmod(0o755)
+            subprocess.run(
+                ['make', '--no-print-directory', '-f', str(ROOT / 'Makefile'), 'install',
+                 f'CARGO={cargo}', f'BINDIR={repo / "bin"}', f'HARW_HOME={repo / "home"}',
+                 'HARW_VERSION=9.9.9', 'HARW_HOST_TARGET=x86_64-unknown-linux-gnu',
+                 'HOST_IS_ANDROID='], cwd=repo, capture_output=True, text=True, check=True)
+            helper = repo / 'bin/harw-cloud-files'
+            self.assertTrue(helper.is_file(), 'make install omitted the Cloud Files helper')
+            self.assertTrue(os.access(helper, os.X_OK))
 
 
 class MirrorTests(BundleTests):

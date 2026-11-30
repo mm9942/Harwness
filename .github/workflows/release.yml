@@ -124,7 +124,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          cargo build --release --locked -p harw-cli -p harw-killer -p harw-job-exec --target "$TARGET"
+          cargo build --release --locked -p harw-cli -p harw-killer -p harw-job-exec -p harw-cloud-files --features harw-cli/onion --target "$TARGET"
           cargo build --profile release-runner --locked -p harw-agent-runner --target "$TARGET"
       - name: Build experimental Android packages
         if: matrix.use_cross

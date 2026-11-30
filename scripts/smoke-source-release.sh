@@ -14,7 +14,8 @@ env HOME="$work/home" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
   HARW_SOURCES_DIR="$work/sources" HARW_RELEASES_URL='' HARW_RELEASE_TAG="$tag" \
   bash scripts/install.sh
 "$work/bin/harw" --version | grep -F "${tag#v}"
-for binary in harw killer harw-job-exec harw-agent-runner; do
+for binary in harw killer harw-job-exec harw-cloud-files harw-agent-runner; do
   [[ -x "$work/bin/$binary" ]]
 done
+"$work/bin/harw-cloud-files" --help >/dev/null
 "$work/bin/harw-agent-runner" --capabilities | python3 -m json.tool >/dev/null

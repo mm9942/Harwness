@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 
 LINUX_TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
-BINARIES = {'harw', 'killer', 'harw-job-exec', 'harw-agent-runner'}
+BINARIES = {'harw', 'killer', 'harw-job-exec', 'harw-cloud-files', 'harw-agent-runner'}
 DOCUMENTS = {'README.md', 'LICENSE-MIT', 'LICENSE-APACHE'}
 RELEASE_TAG = re.compile(r'v(\d+)\.(\d+)\.(\d+)', re.ASCII)
 

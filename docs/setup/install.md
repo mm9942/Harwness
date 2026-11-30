@@ -1,6 +1,6 @@
 # Installation
 
-> Status: implemented · Last reviewed: 2026-09-24
+> Status: implemented · Last reviewed: 2026-11-30
 
 This page covers installing Harwness (`harw`, the agent harness, and
 `killer`, its process-termination helper) on a machine, from first run
@@ -52,11 +52,12 @@ tar -xzf "harw-$tag-$target.tar.gz"
 install -Dm755 "harw-$tag-$target/harw" ~/.local/bin/harw
 install -Dm755 "harw-$tag-$target/killer" ~/.local/bin/killer
 install -Dm755 "harw-$tag-$target/harw-job-exec" ~/.local/bin/harw-job-exec
+install -Dm755 "harw-$tag-$target/harw-cloud-files" ~/.local/bin/harw-cloud-files
 install -Dm755 "harw-$tag-$target/harw-agent-runner" ~/.local/bin/harw-agent-runner
 ```
 
 The tarball holds one directory `harw-<tag>-<target>/` with `harw`,
-`killer` and `harw-job-exec` (both not in Android builds),
+`killer`, `harw-job-exec` and `harw-cloud-files` (Linux helpers),
 `harw-agent-runner`, `LICENSE-MIT`,
 `LICENSE-APACHE` and `README.md`. The same steps, checksum included, in one
 line:
@@ -90,6 +91,14 @@ until native Termux execution becomes an enforced gate. `make release` builds a
 local tarball; `make release-publish` refuses unverified publication.
 See [v0.10.0 release readiness](../releases/0.10.0-readiness.md) for the evidence
 limits and required gates.
+
+Current Linux release recipes enable the `onion` feature and include the
+`harw-cloud-files` administration helper. The binary and source release smokes
+execute its `--help` entry point after installation. Older archives without this
+helper remain installable; the installer identifies the missing helper. During
+`harw update`, an included helper receives the same atomic replacement and
+`.old` backup as the other executables. An older archive without it leaves an
+already installed helper in place.
 
 ### (b) Source installer
 
@@ -159,16 +168,25 @@ The root `Makefile` is the single build/install entry point. From a
 checkout:
 
 ```sh
-make install                 # release-build harw, killer, harw-job-exec, install into ~/.local/bin
+make install                 # release-build harw, Linux helpers and runner into ~/.local/bin
 make install BINDIR=/usr/local/bin   # or PREFIX=/usr/local (BINDIR wins if both are set)
+make install HARW_FEATURES=  # explicit build without embedded Arti
 ```
+
+Linux source builds enable Onion by default. `make release` independently chooses
+features for `RELEASE_TARGET`: Linux enables Onion, while experimental Android
+cross-builds use their existing feature set. `RELEASE_FEATURES=` explicitly
+disables optional CLI features for a custom release build. Run
+`harw-cloud-files --help` to list the local export-administration commands;
+an export still uses the
+configured source, private state directory and recipient grants.
 
 `make help` lists every target:
 
 | Target | What it does |
 |---|---|
 | `help` | Lists targets (default goal) |
-| `build` | Release-build `harw`, `killer`, `harw-job-exec` and the agent runner |
+| `build` | Release-build `harw`, Linux helpers (`killer`, `harw-job-exec`, `harw-cloud-files`) and the agent runner |
 | `install` | Build, then install the binaries into `BINDIR` |
 | `uninstall` | Remove the installed binaries (never touches `~/.harw`) |
 | `service` | Install and enable the user systemd services (`harw serve`, `harw gateway`) |
@@ -285,7 +303,8 @@ harw update --dismiss  # hide the start notice for the known newest version
   (`HARW_UPDATE_API` overrides the endpoint). If that release is newer, it
   downloads `harw-<tag>-<target>.tar.gz` and `SHA256SUMS`, refuses the
   tarball unless its checksum matches, and replaces `harw`, `killer`,
-  `harw-job-exec` and (if included) `harw-agent-runner` in the directory recorded in
+  `harw-job-exec` and (if included) `harw-cloud-files` and `harw-agent-runner`
+  in the directory recorded in
   `~/.harw/install.toml` (else next to the running `harw`). The previous
   binaries stay as `<name>.old`.
 - **Otherwise from source.** With no published release it updates the
@@ -320,9 +339,10 @@ Nothing under `~/.harw` is ever silently overwritten once you've edited it.
 ## Uninstalling
 
 ```sh
-make uninstall        # removes $(BINDIR)/harw, killer, harw-job-exec and harw-agent-runner
+make uninstall        # removes harw, Linux helpers and runner from BINDIR
 # or, if installed via scripts/install.sh:
-rm "$HARW_INSTALL_DIR/harw" "$HARW_INSTALL_DIR/killer" "$HARW_INSTALL_DIR/harw-job-exec"   # default $HOME/.local/bin
+rm "$HARW_INSTALL_DIR/harw" "$HARW_INSTALL_DIR/killer" "$HARW_INSTALL_DIR/harw-job-exec" \
+   "$HARW_INSTALL_DIR/harw-cloud-files" "$HARW_INSTALL_DIR/harw-agent-runner"   # default $HOME/.local/bin
 ```
 
 `~/.harw` (config, agent state, logs, credentials) is **kept** — uninstalling

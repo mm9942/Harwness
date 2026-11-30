@@ -18,6 +18,7 @@ env HOME="$work/home" HARW_HOME="$work/home/.harw" \
   bash scripts/install.sh --binary
 "$work/bin/harw" --version | grep -F "${tag#v}"
 "$work/bin/harw" --help >/dev/null
+"$work/bin/harw-cloud-files" --help >/dev/null
 "$work/bin/harw-agent-runner" --capabilities > "$work/capabilities.json"
 python3 -m json.tool "$work/capabilities.json" >/dev/null
 export HARW_HOME="$work/home/.harw"
