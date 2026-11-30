@@ -91,7 +91,7 @@ pub const MAX_SUMMARY_RULES: usize = 32;
 /// Versions `1..=3` are parsed with every check of this module; a higher
 /// version is still accepted, but unknown enum values and unknown
 /// `evidence_card` keys are then ignored (see the module documentation).
-pub const EXPORT_SCHEMA_VERSION: u32 = 3;
+pub const EXPORT_SCHEMA_VERSION: u32 = 4;
 
 /// Length of a v3 `dedup_key`: lowercase hex of the first 16 bytes of a
 /// BLAKE3 digest.
@@ -346,6 +346,27 @@ pub struct FindingLine {
     /// or malformed (the line itself is kept).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence_card: Option<EvidenceCard>,
+    /// v4 complete trigger-set attribution; never synthesized for v1-v3.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<DispatchOrigin>,
+}
+
+/// Exact v4 dispatch attribution from the Sentinel; not a Warden record.
+/// The owning runtime separately checks source provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchOrigin {
+    pub sensor: String,
+    pub uid: Option<u32>,
+    pub loopback: bool,
+}
+
+impl DispatchOrigin {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        !self.sensor.is_empty() && self.sensor.len() <= 64
+            && self.sensor.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
 }
 
 impl FindingLine {
@@ -400,6 +421,8 @@ struct RawFindingLine {
     scope_obfuscated: bool,
     #[serde(default)]
     evidence_card: Option<serde_json::Value>,
+    #[serde(default)]
+    dispatch: Option<serde_json::Value>,
 }
 
 /// Why a raw line was rejected.
@@ -494,6 +517,12 @@ impl TryFrom<RawFindingLine> for FindingLine {
         let evidence_card = raw
             .evidence_card
             .and_then(|value| EvidenceCard::from_export_value(value, lenient));
+        // Malformed or future attribution leaves the finding visible but
+        // cannot enter a dispatch partition or authorize a loopback question.
+        let dispatch = if raw.schema_version == Some(4) {
+            raw.dispatch.and_then(|value| serde_json::from_value::<DispatchOrigin>(value).ok())
+                .filter(DispatchOrigin::valid)
+        } else { None };
         Ok(Self {
             schema_version: raw.schema_version,
             finding_id,
@@ -514,6 +543,7 @@ impl TryFrom<RawFindingLine> for FindingLine {
             cgroup_kid: raw.cgroup_kid,
             scope_obfuscated,
             evidence_card,
+            dispatch,
         })
     }
 }
@@ -1639,6 +1669,22 @@ mod tests {
             object.remove(key);
         }
         value
+    }
+
+    #[test]
+    fn v4_dispatch_origin_is_explicit_and_bounded() -> TestResult {
+        let old = with(v3_value(), "dispatch", json!({"sensor":"probe-bpf-0","uid":1000,"loopback":true}));
+        assert!(parse_finding_line(&old.to_string()).ok_or("v3")?.dispatch.is_none());
+        let v4 = with(old, "schema_version", json!(4));
+        let origin = parse_finding_line(&v4.to_string()).ok_or("v4")?.dispatch.ok_or("origin")?;
+        assert_eq!(origin.sensor, "probe-bpf-0");
+        assert_eq!(origin.uid, Some(1000));
+        assert!(origin.loopback);
+        for bad in [json!({"sensor":"bad sensor","uid":1000,"loopback":true}), json!({"sensor":"x","loopback":true,"extra":1})] {
+            let line = with(v4.clone(), "dispatch", bad);
+            assert!(parse_finding_line(&line.to_string()).ok_or("finding remains visible")?.dispatch.is_none());
+        }
+        Ok(())
     }
 
     #[test]

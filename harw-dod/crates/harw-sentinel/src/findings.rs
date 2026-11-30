@@ -240,7 +240,7 @@ use harw_types::ContentDigest;
 use jiff::Timestamp;
 
 use crate::cgroup_resolve::CgroupKids;
-use crate::export::{EvidenceCard, FindingsExporter, LineFields};
+use crate::export::{DispatchOrigin, EvidenceCard, FindingsExporter, LineFields};
 use crate::health_export::RingCounters;
 use crate::listener_state::{ListenerHistoryHealth, ListenerState};
 use crate::rates::{RateStage, with_rates};
@@ -989,11 +989,13 @@ pub fn report_findings(
         // Export v3 (PL-100 WP0.12): Stempel, Herkunft, Record und Karte.
         if let Some(exporter) = outputs.exporter.as_deref_mut() {
             let card = EvidenceCard::from_events(&trigger_events);
+            let dispatch = DispatchOrigin::from_events(&trigger_events);
             let fields = LineFields {
                 scope: finding_scope.as_deref(),
                 cgroup_kid: origin.cgroup_kid,
                 record_digest,
                 evidence_card: card.as_ref(),
+                dispatch: dispatch.as_ref(),
                 ..LineFields::of(finding, stamp)
             };
             exporter.export(sink, &fields);
@@ -1435,7 +1437,7 @@ mod tests {
         let mut scopes = Vec::new();
         for line in text.lines() {
             let value: serde_json::Value = serde_json::from_str(line).map_err(ctx("json line"))?;
-            assert_eq!(value["schema_version"], 3);
+            assert!(matches!(value["schema_version"].as_u64(), Some(3 | 4)));
             scopes.push((
                 value["summary"].as_str().map(str::to_owned),
                 value
@@ -2287,7 +2289,10 @@ mod tests {
         );
 
         let line = only_line(&path)?;
-        assert_eq!(line["schema_version"], 3);
+        assert_eq!(line["schema_version"], 4);
+        assert_eq!(line["dispatch"]["uid"], 1000);
+        assert_eq!(line["dispatch"]["loopback"], false);
+        assert!(line["dispatch"]["sensor"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(line["record_digest"], record.digest().to_string());
         assert_eq!(line["finding_id"], record.finding_id().as_str());
         assert_eq!(line["seq"], 1);
