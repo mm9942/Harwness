@@ -29,6 +29,8 @@ pub use conn::{
     ConnectOptions, Endpoint, NodeEndpoint, RemoteConnection, RemoteFrames, connect_io,
     connect_node, connect_unix,
 };
+#[cfg(feature = "onion-files")]
+pub use conn::connect_node_onion_over;
 pub use owner_status::{
     FencedOwnerStatusLink, OwnerStatusDevice, OwnerStatusHubLink, ReservedOwnerStatus,
 };
@@ -47,6 +49,9 @@ pub enum RemoteError {
     /// Connecting or upgrading failed.
     #[error("connect: {0}")]
     Connect(String),
+    /// The peer on the selected Onion connection did not prove its pinned identity.
+    #[error("source identity could not be verified")]
+    SourceIdentity,
     /// The host violated the protocol.
     #[error("protocol: {0}")]
     Protocol(String),

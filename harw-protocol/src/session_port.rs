@@ -181,6 +181,15 @@ pub trait SessionPort: Send + Sync {
         unsupported(crate::methods::METHOD_MANUAL_CLOUD_WORK)
     }
 
+    /// Read-only file operations bound to an admitted Onion session.
+    fn cloud_files(&self, _command: crate::cloud_files::FilesCommand) -> PortFuture<'_, crate::cloud_files::FilesReply> {
+        unsupported(crate::methods::METHOD_CLOUD_FILES)
+    }
+
+    fn cloud_file_chunk(&self, _request: crate::cloud_files::ChunkRequest) -> PortFuture<'_, crate::cloud_files::FileChunk> {
+        unsupported(crate::methods::METHOD_CLOUD_FILE_CHUNK)
+    }
+
     /// Explicit Cloud Library operations, never implicit session-media access.
     fn cloud_library(
         &self, _command: crate::cloud_library::CloudLibraryCommandV1,

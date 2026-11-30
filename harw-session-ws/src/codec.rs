@@ -1,7 +1,8 @@
 //! Wire codec of the session WebSocket (W00 §3.2).
 //!
-//! One UTF-8 JSON [`WireMessage`] per text message. Binary messages are
-//! reserved and refused. Malformed input is an error value, never a panic:
+//! One UTF-8 JSON [`WireMessage`] per text message. The control codec refuses
+//! binary input. A negotiated Cloud Files client decodes correlated binary
+//! responses with [`crate::file_chunk`]. Malformed input is an error value:
 //! the connection driver maps every [`CodecError`] to a stable
 //! [`CloseReason`] or a JSON-RPC error response.
 

@@ -34,15 +34,18 @@ class HomeNavigationTest {
     @Test
     fun cloudShortcutsStayVisibleButRequireTheirOwnNegotiatedCapability() {
         assertFalse(homeShortcuts(true, true, false, privateLibrary = true, cloudLibrary = true)
-            .any { it.action == HomeAction.CloudLibrary || it.action == HomeAction.CloudAssistant })
+            .any { it.action in setOf(HomeAction.CloudLibrary, HomeAction.CloudAssistant, HomeAction.CloudFiles) })
 
         val offline = homeShortcuts(false, true, false, viewingLocal = false, cloudLibrary = true)
+        assertTrue(homeShortcuts(false, true, false, viewingLocal = false, cloudFiles = true)
+            .single { it.action == HomeAction.CloudFiles }.enabled)
+        assertFalse(offline.single { it.action == HomeAction.CloudFiles }.enabled)
         assertEquals(CloudShortcutState.Disconnected, offline.single { it.action == HomeAction.CloudLibrary }.cloudState)
         assertFalse(offline.single { it.action == HomeAction.CloudLibrary }.enabled)
 
         val online = homeShortcuts(true, true, false, viewingLocal = false, cloudLibrary = true)
         assertEquals(
-            listOf(HomeAction.CloudAssistant, HomeAction.Settings, HomeAction.CloudLibrary, HomeAction.NewSession),
+            listOf(HomeAction.CloudAssistant, HomeAction.Settings, HomeAction.CloudLibrary, HomeAction.CloudFiles, HomeAction.NewSession),
             online.map { it.action },
         )
         assertTrue(online.single { it.action == HomeAction.CloudLibrary }.enabled)

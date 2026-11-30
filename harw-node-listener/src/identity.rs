@@ -54,6 +54,10 @@ pub trait IdentityMapper: Send + Sync {
     /// unenrolled peers fail with [`ListenerError::UnknownPeer`] (default
     /// deny); the result's tenant, caps, device and actor are host-derived.
     fn map(&self, peer: &AuthenticatedPeer, connection: ConnectionId) -> MapFuture<'_>;
+
+    /// Recheck a previously authenticated file recipient against the current
+    /// enrollment and pin policy before releasing catalog metadata or bytes.
+    fn files_current(&self, _identity: &ClientIdentity) -> bool { false }
 }
 
 /// One enrolled device of the registry.
@@ -488,15 +492,23 @@ impl RegistryIdentityMapper {
         }
     }
 
+    /// Reread bounded enrollment policy for an exact mapped device and tenant.
+    pub fn enrolled_for_files(&self, identity: &ClientIdentity) -> bool {
+        let Some(node) = identity.authenticated_node.as_ref() else { return false };
+        self.resolve(node, identity.connection).is_ok_and(|current|
+            current.device == identity.device && current.tenant == identity.tenant &&
+            current.principal.id() == identity.principal.id())
+    }
+
     fn resolve(
         &self,
-        peer: &AuthenticatedPeer,
+        node: &harw_types::NodeId,
         connection: ConnectionId,
     ) -> Result<ClientIdentity, ListenerError> {
         // Unreadable registry: deny, do not surface the path or the cause.
         let record = match self.registry.scan_bounded(1024 * 1024) {
             Ok(scan) if scan.rejected.is_empty() => {
-                let mut matching = scan.records.iter().filter(|r| r.node_id == peer.node_id);
+                let mut matching = scan.records.iter().filter(|r| &r.node_id == node);
                 let Some(record) = matching.next() else {
                     return Err(ListenerError::UnknownPeer);
                 };
@@ -556,7 +568,7 @@ fn identity_of(record: &DeviceRecord, connection: ConnectionId) -> ClientIdentit
 
 impl IdentityMapper for RegistryIdentityMapper {
     fn map(&self, peer: &AuthenticatedPeer, connection: ConnectionId) -> MapFuture<'_> {
-        let result = self.resolve(peer, connection);
+        let result = self.resolve(&peer.node_id, connection);
         Box::pin(async move { result })
     }
 }

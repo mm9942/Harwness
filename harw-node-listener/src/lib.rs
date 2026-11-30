@@ -46,6 +46,11 @@ pub use identity::{
 };
 pub use revoke::{HostRevoker, LiveConnections, RevocationReport, RevocationSink};
 
+#[cfg(feature = "onion-files")]
+type OnionIngress = harw_onion::AcceptedOnionIngress;
+#[cfg(not(feature = "onion-files"))]
+enum OnionIngress {}
+
 const NODE_LISTENER: &str = "node";
 const PROOF_NEW: u8 = 0;
 const PROOF_LIVE: u8 = 1;
@@ -147,7 +152,7 @@ impl UpgradeHandler {
     where
         B: Send + 'static,
     {
-        self.handle_with_owner_status(request, peer, None).await
+        self.handle_with_owner_status(request, peer, None, None).await
     }
 
     async fn handle_with_owner_status<B>(
@@ -155,6 +160,7 @@ impl UpgradeHandler {
         request: Request<B>,
         peer: Result<AuthenticatedPeer, UpgradeError>,
         direct: Option<(Arc<OwnerProcessPin>, OwnerProcessChannelBinding)>,
+        onion: Option<(Arc<OnionIngress>, OwnerProcessChannelBinding)>,
     ) -> Response<Full<Bytes>>
     where
         B: Send + 'static,
@@ -194,15 +200,17 @@ impl UpgradeHandler {
         // accepted request; a public AuthenticatedPeer extension alone does
         // not enable the status port. Approval, grants and owner identity
         // still come from the enrolled connection and pinned SessionHost.
-        let owner_pin = direct.and_then(|(pin, witness)| {
-            let verified_key = witness.verified_peer_key_fingerprint()?;
-            let exact_origin = witness.is_live() && !witness.is_dialer()
-                && witness.peer() == &peer
-                && identity.authenticated_node.as_ref() == Some(&witness.peer().node_id)
-                && verified_key != [0; 32]
-                && identity.authenticated_key_fingerprint == Some(verified_key);
-            exact_origin.then_some(pin)
-        });
+        let same_device = |channel: &OwnerProcessChannelBinding| {
+            channel.is_live() && !channel.is_dialer() && channel.peer() == &peer
+                && identity.authenticated_node.as_ref() == Some(&peer.node_id)
+                && channel.verified_peer_key_fingerprint().is_some_and(|key|
+                    key != [0; 32] && identity.authenticated_key_fingerprint == Some(key))
+        };
+        let owner_pin = direct.and_then(|(pin, channel)| same_device(&channel).then_some(pin));
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        let files_ingress = onion.and_then(|(ingress, channel)| same_device(&channel).then_some(ingress));
+        #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
+        let _ = onion;
         let mut port = match self.host.connect(identity) {
             Ok(port) => port,
             Err(HostError::Revoked | HostError::Denied(_)) => {
@@ -213,6 +221,12 @@ impl UpgradeHandler {
                 return status(StatusCode::SERVICE_UNAVAILABLE, "host unavailable");
             }
         };
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        if let Some(ingress) = files_ingress {
+            let identity = port.identity().clone();
+            let mapper = Arc::clone(&self.mapper);
+            port.bind_cloud_files(&ingress, Arc::new(move || mapper.files_current(&identity)));
+        }
         let limits = self.limits;
         match upgrade::upgrade_server(request, limits.tungstenite_config(), move |ws| async move {
             let _guard = guard;
@@ -267,6 +281,7 @@ fn box_response(response: Response<Full<Bytes>>) -> Response<NodeBody> {
 /// injected and hands it to the [`UpgradeHandler`].
 #[derive(Clone)]
 pub struct ListenerService {
+    onion: Option<Arc<OnionIngress>>,
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
     owner_observe_proof: Option<Arc<dyn OwnerObserveProofHandler>>,
@@ -351,8 +366,10 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
             .and_then(|pin| {
                 owner_process_channel_binding_of(&request).map(|witness| (pin, witness))
             });
+        let onion = self.onion.clone().and_then(|ingress|
+            owner_process_channel_binding_of(&request).map(|binding| (ingress, binding)));
         Box::pin(async move {
-            Ok(box_response(handler.handle_with_owner_status(request, peer, direct).await))
+            Ok(box_response(handler.handle_with_owner_status(request, peer, direct, onion).await))
         })
     }
 }
@@ -439,6 +456,7 @@ impl NodeListener {
             None
         };
         ListenerService {
+            onion: None,
             provider_link: self.provider_link.clone(),
             direct_owner_status: direct,
             owner_observe_proof: signed,
@@ -545,6 +563,18 @@ pub struct StreamIntake {
 }
 
 impl StreamIntake {
+    /// Only the embedded v3 Onion service can supply this stream. Neither
+    /// direct TCP nor the generic established-stream intake carries this proof.
+    #[cfg(feature = "onion-files")]
+    pub async fn serve_onion(
+        &self, stream: harw_onion::AcceptedOnionStream, timeout: std::time::Duration,
+    ) -> Result<(), ListenerError> {
+        let (io, ingress) = stream.into_parts();
+        let mut intake = self.clone();
+        intake.service.onion = Some(Arc::new(ingress));
+        intake.serve(io, timeout).await
+    }
+
     /// Serve one connection over `io` until it ends. If the listener is not
     /// enabled, drop the stream immediately and return `Ok(())`.
     ///

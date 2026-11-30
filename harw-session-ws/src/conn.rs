@@ -104,10 +104,12 @@ where
 
     let mut attachments: HashMap<SessionId, Attachment> = HashMap::new();
     let mut in_flight_ids: HashSet<String> = HashSet::new();
+    let mut pending_file_pull = None;
     let mut next_epoch: u64 = 0;
     let mut hello_done = false;
     let mut hello_pending: Option<String> = None;
     let mut granted = ClientCaps::NONE;
+    let mut cloud_files = false;
 
     let hello_deadline = Instant::now() + limits.hello_timeout;
     let mut last_inbound = Instant::now();
@@ -143,6 +145,19 @@ where
                 last_inbound = Instant::now();
                 match decode(message, &limits) {
                     Ok(Inbound::Request(request)) => {
+                        let is_file_pull = request.method == harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK;
+                        if hello_done && !cloud_files &&
+                            (is_file_pull || request.method == harw_protocol::methods::METHOD_CLOUD_FILES) {
+                            let denied = error_response(request.id, error_codes::DENIED, "Cloud Files unavailable");
+                            if let Err(end) = send(&mut ws, encode_response(&denied)).await { break end; }
+                            continue;
+                        }
+                        if is_file_pull && pending_file_pull.is_some() {
+                            let busy = error_response(request.id, error_codes::BUSY, "another file pull is pending");
+                            if let Err(end) = send(&mut ws, encode_response(&busy)).await { break end; }
+                            continue;
+                        }
+                        let pull_id = is_file_pull.then(|| request.id.clone());
                         let outcome = admit_request(
                             request,
                             &ports,
@@ -155,6 +170,9 @@ where
                             hello_done,
                             attachments.len(),
                         );
+                        if outcome.is_none() && pull_id.is_some() {
+                            pending_file_pull = pull_id;
+                        }
                         if let Some(response) = outcome
                             && let Err(end) = send(&mut ws, encode_response(&response)).await
                         {
@@ -176,14 +194,34 @@ where
             finished = done_rx.recv() => {
                 let Some(finished) = finished else { break ConnectionEnd::Transport("dispatch channel closed".into()) };
                 in_flight_ids.remove(&finished.request_id);
+                if pending_file_pull.as_ref() == Some(&finished.request_id) {
+                    pending_file_pull = None;
+                }
                 if hello_pending.as_deref() == Some(finished.request_id.as_str()) {
                     hello_pending = None;
                     if let Dispatched::Response(response) = &finished.dispatched {
                         hello_done = response.error.is_none();
-                        granted = granted_caps(response);
+                        if let Some(ack) = hello_ack(response) {
+                            granted = ack.granted;
+                            cloud_files = ack.wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
+                                && ack.features.iter().any(|f| f == harw_protocol::session_wire::features::CLOUD_FILES_V1);
+                        }
                     }
                 }
                 let result = match finished.dispatched {
+                    Dispatched::FileChunk(chunk) => {
+                        let Ok(message) = crate::file_chunk::encode(&finished.request_id, &chunk) else {
+                            break close(&mut ws, CloseReason::Internal).await;
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.changed() => break ConnectionEnd::Closed(CloseReason::Revoked),
+                            sent = tokio::time::timeout(limits.idle_timeout, ws.send(message)) => match sent {
+                                Ok(Ok(())) => Ok(()),
+                                _ => Err(ConnectionEnd::Transport("file transfer interrupted".into())),
+                            },
+                        }
+                    }
                     Dispatched::Response(response) => send(&mut ws, encode_response(&response)).await,
                     Dispatched::Attached { response, session_id, source } => {
                         let sent = send(&mut ws, encode_response(&response)).await;
@@ -249,17 +287,15 @@ where
     end
 }
 
-/// Caps from a successful hello acknowledgement; anything else grants
-/// nothing.
-fn granted_caps(response: &harw_protocol::ResponseEnvelope) -> ClientCaps {
+/// Only a decoded acknowledgement enables optional capabilities.
+fn hello_ack(response: &harw_protocol::ResponseEnvelope) -> Option<HelloAck> {
     if response.error.is_some() {
-        return ClientCaps::NONE;
+        return None;
     }
     response
         .result
         .clone()
         .and_then(|result| serde_json::from_value::<HelloAck>(result).ok())
-        .map_or(ClientCaps::NONE, |ack| ack.granted)
 }
 
 /// Check one request against the hello gate, duplicate ids and the

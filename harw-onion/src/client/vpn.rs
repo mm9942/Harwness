@@ -95,6 +95,13 @@ impl ProtectedOnionClient {
         .await
     }
 
+    /// Preserves the authenticated Onion route for the session adapter.
+    pub async fn dial_hub_files(
+        &self, target: &OnionLocator, timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        self.dial_hub(target, timeout).await.map(crate::DialedOnionStream)
+    }
+
     pub async fn dial_app_onion(
         &self,
         target: &OnionLocator,

@@ -6,6 +6,7 @@ internal enum class HomeAction {
     Settings,
     Library,
     CloudLibrary,
+    CloudFiles,
     NewSession,
 }
 
@@ -31,11 +32,15 @@ internal fun homeShortcuts(
     online: Boolean, canCreate: Boolean, creating: Boolean,
     assistantDev: Boolean = false, privateLibrary: Boolean = false,
     viewingLocal: Boolean = true, cloudAssistant: Boolean = false, cloudLibrary: Boolean = false,
+    cloudFiles: Boolean = false,
 ): List<HomeShortcut> = buildList {
     if (viewingLocal) add(HomeShortcut(HomeAction.Assistant, enabled = assistantDev))
     else add(cloudShortcut(HomeAction.CloudAssistant, online, cloudAssistant))
     add(HomeShortcut(HomeAction.Settings, enabled = true))
     if (viewingLocal) add(HomeShortcut(HomeAction.Library, enabled = privateLibrary))
-    else add(cloudShortcut(HomeAction.CloudLibrary, online, cloudLibrary))
+    else {
+        add(cloudShortcut(HomeAction.CloudLibrary, online, cloudLibrary))
+        add(HomeShortcut(HomeAction.CloudFiles, enabled = cloudFiles))
+    }
     add(HomeShortcut(HomeAction.NewSession, enabled = online && canCreate && !creating))
 }

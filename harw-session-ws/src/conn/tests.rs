@@ -68,10 +68,19 @@ impl SessionPort for FakePort {
     fn hello(&self, params: HelloParams) -> PortFuture<'_, HelloAck> {
         Box::pin(async move {
             Ok(HelloAck {
-                wire_minor: params.wire_minor.min(1),
-                features: vec![],
+                wire_minor: params.wire_minor,
+                features: params.features.into_iter()
+                    .filter(|f| f == harw_protocol::session_wire::features::CLOUD_FILES_V1).collect(),
                 host_epoch: 1,
                 granted: self.hello_caps,
+            })
+        })
+    }
+    fn cloud_file_chunk(&self, request: harw_protocol::cloud_files::ChunkRequest)
+        -> PortFuture<'_, harw_protocol::cloud_files::FileChunk> {
+        Box::pin(async move {
+            Ok(harw_protocol::cloud_files::FileChunk {
+                offset: request.offset, bytes: vec![0, 255], final_sha256: Some([42; 32]),
             })
         })
     }
@@ -233,6 +242,33 @@ async fn say_hello(client: &mut WebSocketStream<tokio::io::DuplexStream>) -> Tes
         .await?;
     let ack = response(client).await?;
     assert!(ack.error.is_none(), "{ack:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_bytes_use_one_correlated_binary_frame_only_after_negotiation() -> TestResult {
+    use harw_protocol::{cloud_files::WIRE_MINOR, methods::METHOD_CLOUD_FILE_CHUNK, session_wire::features};
+    for enabled in [false, true] {
+        let mut rig = harness(WsLimits::default(), 0, 1).await;
+        let flags: Vec<_> = enabled.then_some(features::CLOUD_FILES_V1).into_iter().collect();
+        rig.client.send(request("hello", METHOD_SESSION_HELLO, serde_json::json!({
+            "client_label": "fixture", "wire_minor": WIRE_MINOR, "features": flags,
+        }))?).await?;
+        assert!(response(&mut rig.client).await?.error.is_none());
+        rig.client.send(request("pull", METHOD_CLOUD_FILE_CHUNK,
+            serde_json::json!({"ticket":"test","offset":8}))?).await?;
+        if enabled {
+            let frame = tokio::time::timeout(Duration::from_secs(5), rig.client.next()).await?.ok_or("closed")??;
+            let Message::Binary(data) = frame else { return Err("expected binary file response".into()) };
+            let (id, part) = crate::file_chunk::decode(&data)?;
+            assert_eq!(id, "pull");
+            assert_eq!(part.offset, 8);
+            assert_eq!(part.bytes, [0, 255]);
+            assert_eq!(part.final_sha256, Some([42; 32]));
+        } else {
+            assert_eq!(response(&mut rig.client).await?.error.ok_or("expected denial")?.code, error_codes::DENIED);
+        }
+    }
     Ok(())
 }
 

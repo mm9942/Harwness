@@ -77,6 +77,8 @@ use crate::codec::{error_response, ok_response};
 
 /// Outcome of one dispatched request.
 pub enum Dispatched {
+    /// One bounded pull. Only successful file-byte responses use binary frames.
+    FileChunk(harw_protocol::cloud_files::FileChunk),
     /// Plain response.
     Response(ResponseEnvelope),
     /// `session.attach` succeeded: send the response, then start pumping
@@ -452,6 +454,24 @@ pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispa
             match decode::<harw_protocol::session_wire::ManualCloudWorkCommandV1>(&id, params) {
                 Ok(command) => encode(id, port.manual_cloud_work(command).await),
                 Err(response) => *response,
+            }
+        }
+        harw_protocol::methods::METHOD_CLOUD_FILES => {
+            match serde_json::from_value(params) {
+                Ok(command) => encode(id, port.cloud_files(command).await),
+                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Files command"),
+            }
+        }
+        harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK => {
+            match serde_json::from_value(params) {
+                Ok(request) if !id.is_empty() && id.len() <= crate::file_chunk::MAX_ID => {
+                    match port.cloud_file_chunk(request).await {
+                        Ok(chunk) => return Dispatched::FileChunk(chunk),
+                        Err(PortError::Protocol(code)) => error_response(id, error_codes::INVALID_PARAMS, code),
+                        Err(error) => port_error(id, &error),
+                    }
+                }
+                _ => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Files pull"),
             }
         }
         harw_protocol::methods::METHOD_CLOUD_LIBRARY => {
@@ -1103,6 +1123,7 @@ mod tests {
             Dispatched::Response(response) => Ok(response),
             Dispatched::Attached { .. } => Err("unexpected Attached".into()),
             Dispatched::Detached { .. } => Err("unexpected Detached".into()),
+            Dispatched::FileChunk(_) => Err("unexpected file chunk".into()),
         }
     }
 
@@ -1187,6 +1208,7 @@ mod tests {
                 return Err(format!("unexpected response {response:?}"));
             }
             Dispatched::Detached { .. } => return Err("unexpected Detached".into()),
+            Dispatched::FileChunk(_) => return Err("unexpected file chunk".into()),
         }
         assert_eq!(port.calls(), vec!["attach"]);
         Ok(())
@@ -1209,6 +1231,7 @@ mod tests {
                 return Err(format!("unexpected response {response:?}"));
             }
             Dispatched::Attached { .. } => return Err("unexpected Attached".into()),
+            Dispatched::FileChunk(_) => return Err("unexpected file chunk".into()),
         }
         assert_eq!(port.calls(), vec!["detach"]);
         Ok(())

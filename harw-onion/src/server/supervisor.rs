@@ -19,6 +19,18 @@ pub struct OnionSupervisor {
 }
 
 impl OnionSupervisor {
+    /// Preserve verified ingress across publisher restarts.
+    pub fn start_verified<P, H, F>(
+        server: OnionServer, config: OnionServerConfig, progress: P, handler: H,
+    ) -> Self
+    where
+        P: FnMut(&BootstrapProgress) + Clone + Send + 'static,
+        H: Fn(crate::AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self::start(server, config, progress, move |stream| handler(crate::AcceptedOnionStream(stream)))
+    }
+
     /// Supervises an already-started service. A replacement must load the
     /// started service's identity and the old tasks are joined first.
     #[must_use]

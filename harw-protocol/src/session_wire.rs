@@ -157,6 +157,8 @@ pub mod features {
     pub const EXACT_REWIND_RECEIPT_V1: &str = "exact_rewind_receipt_v1";
     /// The host enforces the exact optional TurnId in session.interrupt.
     pub const EXACT_TURN_INTERRUPT_V1: &str = "exact_turn_interrupt_v1";
+    /// Read-only file exports on a pinned v3 Onion connection.
+    pub const CLOUD_FILES_V1: &str = "cloud_files.v1";
     /// Explicitly installed, gateway-owned profile-bound encrypted Library.
     pub const CLOUD_LIBRARY_V1: &str = "cloud_library_v1";
     /// Explicit device-owner empty Cloud work publication with durable operation receipts.
@@ -2648,8 +2650,9 @@ mod tests {
     }
 
     #[test]
-    fn minor_three_constants() {
-        assert_eq!(SESSION_WIRE_MINOR, 4);
+    fn supported_feature_versions() {
+        const { assert!(SESSION_WIRE_MINOR >= PROJECTS_WIRE_MINOR) };
+        const { assert!(SESSION_WIRE_MINOR >= crate::cloud_files::WIRE_MINOR) };
         assert_eq!(PROJECTS_WIRE_MINOR, 3);
         assert_eq!(features::PROJECTS, "projects");
         const { assert!(DEFAULT_PAGE_LIMIT <= MAX_PAGE_LIMIT) };

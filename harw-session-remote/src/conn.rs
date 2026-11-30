@@ -34,6 +34,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::{SinkExt, StreamExt};
+#[cfg(feature = "onion-files")]
+pub use harw_onion::DialedOnionStream;
+use harw_protocol::cloud_files::{ChunkRequest, FileChunk};
 use harw_node_transport::{
     ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, empty_body,
 };
@@ -118,14 +121,20 @@ impl ConnectOptions {
 /// What a successful response changes in the attachment map. Applied by the
 /// reader in the same step that resolves the request, so no frame sent after
 /// the response can arrive before the subscription exists.
+enum WireReply {
+    Json(Value),
+    FileChunk(FileChunk),
+}
+
 pub(crate) enum Effect {
+    FilePull(u64),
     None,
     Subscribe(SessionId, Arc<Subscription>),
     Unsubscribe(SessionId),
 }
 
 struct Pending {
-    reply: oneshot::Sender<Result<Value, PortError>>,
+    reply: oneshot::Sender<Result<WireReply, PortError>>,
     effect: Effect,
 }
 
@@ -198,6 +207,7 @@ impl Shared {
                         replaced = state.subs.remove(session);
                         state.resume_cursors.remove(session);
                     }
+                    Effect::FilePull(_) => return Err(PortError::Protocol("expected binary file chunk".into())),
                     Effect::None => {}
                 }
             }
@@ -208,10 +218,25 @@ impl Shared {
         }
         let outcome = match (error, result) {
             (Some(error), _) => Err(PortError::from_code(error.code, error.message)),
-            (None, result) => Ok(result.unwrap_or(Value::Null)),
+            (None, result) => Ok(WireReply::Json(result.unwrap_or(Value::Null))),
         };
         // The caller may have gone away; that is not an error here.
         let _ = pending.reply.send(outcome);
+        Ok(())
+    }
+
+    fn on_file_chunk(&self, data: &[u8]) -> Result<(), PortError> {
+        let (id, chunk) = harw_session_ws::file_chunk::decode(data)
+            .map_err(|_| PortError::Protocol("malformed binary file chunk".into()))?;
+        let mut state = lock(&self.state);
+        if !matches!(state.pending.get(&id).map(|p| &p.effect),
+            Some(Effect::FilePull(offset)) if *offset == chunk.offset)
+        {
+            return Err(PortError::Protocol("unexpected binary file chunk".into()));
+        }
+        if let Some(pending) = state.pending.remove(&id) {
+            let _ = pending.reply.send(Ok(WireReply::FileChunk(chunk)));
+        }
         Ok(())
     }
 
@@ -422,6 +447,7 @@ pub struct RemoteConnection {
     // field, a Unix socket, or a caller-provided raw I/O stream.
     authenticated_node: Option<NodeId>,
     offered_direct_owner_status: bool,
+    offered_onion_files: bool,
     max_message_bytes: usize,
 }
 
@@ -438,6 +464,25 @@ impl RemoteConnection {
     #[must_use]
     pub fn hello_ack(&self) -> &HelloAck {
         &self.hello
+    }
+
+    pub(crate) fn require_cloud_files(&self) -> Result<(), PortError> {
+        if !self.offered_onion_files || self.authenticated_node.is_none() ||
+            self.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR ||
+            !self.hello.features.iter().any(|f| f == features::CLOUD_FILES_V1)
+        {
+            return Err(PortError::Denied("Cloud Files requires a negotiated pinned Onion session".into()));
+        }
+        self.require_live()
+    }
+
+    pub(crate) async fn file_chunk(&self, pull: ChunkRequest) -> Result<FileChunk, PortError> {
+        self.require_cloud_files()?;
+        let params = serde_json::to_value(&pull).map_err(|_| PortError::Protocol("invalid pull".into()))?;
+        match self.request(harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK, params, Effect::FilePull(pull.offset)).await? {
+            WireReply::FileChunk(chunk) => Ok(chunk),
+            WireReply::Json(_) => Err(PortError::Protocol("expected file chunk".into())),
+        }
     }
 
     pub(crate) fn require_direct_owner_status(&self) -> Result<(), PortError> {
@@ -477,12 +522,12 @@ impl RemoteConnection {
     }
 
     /// Send one request and await its response (correlated by id).
-    pub(crate) async fn request(
+    async fn request(
         &self,
         method: &'static str,
         params: Value,
         effect: Effect,
-    ) -> Result<Value, PortError> {
+    ) -> Result<WireReply, PortError> {
         let params_len = serde_json::to_vec(&params)
             .map_err(|error| PortError::Protocol(format!("encode params: {error}")))?
             .len();
@@ -492,12 +537,19 @@ impl RemoteConnection {
                 self.max_message_bytes
             )));
         }
+        // While waiting for queue space the caller can cancel without leaving
+        // a pending request that was never handed to the writer.
+        let slot = self.out.reserve().await.map_err(|_| self.shared.end_error())?;
         let id = format!("c{}", self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let (reply, answer) = oneshot::channel();
         {
             let mut state = lock(&self.shared.state);
             if let Some(error) = &state.end {
                 return Err(error.clone());
+            }
+            if matches!(effect, Effect::FilePull(_)) &&
+                state.pending.values().any(|p| matches!(p.effect, Effect::FilePull(_))) {
+                return Err(PortError::Busy("another file pull is pending".into()));
             }
             state.pending.insert(id.clone(), Pending { reply, effect });
         }
@@ -508,10 +560,7 @@ impl RemoteConnection {
             params,
             protocol: ProtocolVersion::default(),
         };
-        if self.out.send(envelope).await.is_err() {
-            self.shared.fail_request(&id, self.shared.end_error());
-            return Err(self.shared.end_error());
-        }
+        slot.send(envelope);
         match answer.await {
             Ok(outcome) => outcome,
             Err(_) => Err(self.shared.end_error()),
@@ -531,7 +580,9 @@ impl RemoteConnection {
     {
         let params = serde_json::to_value(params)
             .map_err(|error| PortError::Protocol(format!("encode params: {error}")))?;
-        let result = self.request(method, params, effect).await?;
+        let WireReply::Json(result) = self.request(method, params, effect).await? else {
+            return Err(PortError::Protocol("unexpected file chunk".into()));
+        };
         serde_json::from_value(result)
             .map_err(|error| PortError::Protocol(format!("undecodable {method} result: {error}")))
     }
@@ -543,6 +594,7 @@ async fn start<S>(
     ws: WebSocketStream<S>,
     options: &ConnectOptions,
     authenticated_node: Option<NodeId>,
+    pinned_onion: bool,
 ) -> Result<RemoteConnection, RemoteError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -552,6 +604,8 @@ where
     let (out, mut out_rx) = mpsc::channel::<RequestEnvelope>(OUTBOUND_BUFFER);
     let (mut sink, mut stream) = ws.split();
 
+    let offered_onion_files = pinned_onion && authenticated_node.is_some()
+        && options.features.iter().any(|f| f == features::CLOUD_FILES_V1);
     let task_shared = Arc::clone(&shared);
     tokio::spawn(async move {
         let reader = async {
@@ -563,6 +617,12 @@ where
                     Ok(message) => message,
                     Err(error) => break PortError::Transport(format!("websocket: {error}")),
                 };
+                if let harw_session_ws::Message::Binary(bytes) = &message
+                    && offered_onion_files
+                {
+                    if let Err(error) = task_shared.on_file_chunk(bytes) { break error; }
+                    continue;
+                }
                 let close_detail = message.is_close().then(|| format!("{message:?}"));
                 match decode(message, &limits) {
                     Ok(Inbound::Response(response)) => {
@@ -633,6 +693,7 @@ where
             granted: ClientCaps::NONE,
         },
         authenticated_node,
+        offered_onion_files,
         offered_direct_owner_status: options.features.iter().any(|feature| {
             feature == features::DIRECT_OWNER_STATUS_V1
         }),
@@ -641,13 +702,18 @@ where
     let params = HelloParams {
         client_label: options.client_label.clone(),
         wire_minor: SESSION_WIRE_MINOR,
-        features: options.features.clone(),
+        features: options.features.iter()
+            .filter(|f| *f != features::CLOUD_FILES_V1 || offered_onion_files)
+            .cloned().collect(),
         requested_caps: options.requested_caps,
     };
     connection.hello = connection
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)
         .await
         .map_err(|error| RemoteError::Connect(format!("session.hello failed: {error}")))?;
+    if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR {
+        connection.hello.features.retain(|f| f != features::CLOUD_FILES_V1);
+    }
     Ok(connection)
 }
 
@@ -696,7 +762,7 @@ where
             Some(limits.tungstenite_config()),
         )
         .await;
-        start(ws, &options, None).await
+        start(ws, &options, None, false).await
     };
     match tokio::time::timeout(limits.hello_timeout, attempt).await {
         Ok(result) => result,
@@ -792,11 +858,48 @@ where
     bounded(options.limits.hello_timeout, attempt).await
 }
 
+/// Authenticate a dialed v3 Onion stream against the expected source key.
+#[cfg(feature = "onion-files")]
+pub async fn connect_node_onion_over(
+    io: DialedOnionStream,
+    expected_node: &NodeId,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+) -> Result<RemoteConnection, RemoteError> {
+    let attempt = async {
+        let client = NodeTransportClient::connect_over(
+            io.into_io(), local, expected_node, verifier, transport,
+        ).await.map_err(|error| match error {
+            harw_node_transport::TransportError::Handshake(
+                harw_node_transport::HandshakeError::PeerMismatch { .. }
+                | harw_node_transport::HandshakeError::Verify(_)
+            ) => RemoteError::SourceIdentity,
+            other => RemoteError::Connect(format!("node transport: {other}")),
+        })?;
+        let binding = client.owner_process_channel_binding()
+            .ok_or(RemoteError::SourceIdentity)?;
+        if !binding.is_live() || !binding.is_dialer() || &binding.peer().node_id != expected_node
+            || !binding.verified_peer_key_fingerprint().is_some_and(|key| key != [0; 32]) {
+            return Err(RemoteError::SourceIdentity);
+        }
+        upgrade_authenticated_node(client, &options, true).await
+    };
+    bounded(options.limits.hello_timeout, attempt).await
+}
+
 /// Shared tail of the node connects: upgrade request, response check,
 /// websocket framing and `session.hello`.
 pub(crate) async fn upgrade_node(
     client: NodeTransportClient,
     options: &ConnectOptions,
+) -> Result<RemoteConnection, RemoteError> {
+    upgrade_authenticated_node(client, options, false).await
+}
+
+async fn upgrade_authenticated_node(
+    client: NodeTransportClient, options: &ConnectOptions, pinned_onion: bool,
 ) -> Result<RemoteConnection, RemoteError> {
     let (request, key) = upgrade::client_request("localhost")
         .map_err(|error| RemoteError::Connect(format!("upgrade request: {error}")))?;
@@ -810,7 +913,7 @@ pub(crate) async fn upgrade_node(
         Some(options.limits.tungstenite_config()),
     )
     .await;
-    start(ws, options, Some(authenticated_node)).await
+    start(ws, options, Some(authenticated_node), pinned_onion).await
 }
 
 /// Bounds a node connect attempt by the hello timeout.
@@ -832,6 +935,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_peer_cannot_claim_onion_via_hello() -> Result<(), Box<dyn std::error::Error>> {
+        use harw_protocol::cloud_files::FilesCommand;
+        use harw_protocol::SessionPort;
+        use harw_session_ws::codec::{encode_response, ok_response};
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let peer = tokio::spawn(async move {
+            let msg = server.next().await.ok_or("missing hello")?.map_err(|_| "read")?;
+            let Inbound::Request(req) = decode(msg, &WsLimits::default()).map_err(|_| "hello")?
+            else { return Err("expected hello") };
+            let hello: HelloParams = serde_json::from_value(req.params).map_err(|_| "params")?;
+            assert!(!hello.features.iter().any(|f| f == features::CLOUD_FILES_V1));
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: vec![features::CLOUD_FILES_V1.to_owned()],
+                host_epoch: 0, granted: ClientCaps::NONE,
+            };
+            let response = ok_response(req.id, serde_json::to_value(ack).map_err(|_| "ack")?);
+            server.send(encode_response(&response).map_err(|_| "encode")?).await.map_err(|_| "write")?;
+            // Dropping the local client must be the next message. Neither a
+            // catalog selector nor a chunk ticket may be sent to this peer.
+            assert!(matches!(server.next().await, None | Some(Ok(harw_session_ws::Message::Close(_)))));
+            Ok::<_, &'static str>(())
+        });
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut options = ConnectOptions::new("files fixture");
+        options.features.push(features::CLOUD_FILES_V1.into());
+        let connection = start(ws, &options, Some(NodeId::try_from_str("source")?), false).await?;
+        assert!(!connection.hello.features.iter().any(|f| f == features::CLOUD_FILES_V1));
+        let port = crate::RemotePort::new(connection);
+        assert!(matches!(port.cloud_files(FilesCommand::ListExports).await, Err(PortError::Denied(_))));
+        assert!(matches!(port.cloud_file_chunk(ChunkRequest { ticket: "private".into(), offset: 0 }).await,
+            Err(PortError::Denied(_))));
+        drop(port);
+        tokio::time::timeout(std::time::Duration::from_secs(5), peer).await???;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn missing_socket_is_a_typed_connect_error() {

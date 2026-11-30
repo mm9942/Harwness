@@ -326,6 +326,21 @@ impl SessionPort for RemotePort {
         })
     }
 
+    fn cloud_files(
+        &self, command: harw_protocol::cloud_files::FilesCommand,
+    ) -> PortFuture<'_, harw_protocol::cloud_files::FilesReply> {
+        Box::pin(async move {
+            self.connection.require_cloud_files()?;
+            self.connection.call(harw_protocol::methods::METHOD_CLOUD_FILES, &command, Effect::None).await
+        })
+    }
+
+    fn cloud_file_chunk(
+        &self, request: harw_protocol::cloud_files::ChunkRequest,
+    ) -> PortFuture<'_, harw_protocol::cloud_files::FileChunk> {
+        Box::pin(self.connection.file_chunk(request))
+    }
+
     fn cloud_library(
         &self, command: harw_protocol::cloud_library::CloudLibraryCommandV1,
     ) -> PortFuture<'_, harw_protocol::cloud_library::CloudLibraryReplyV1> {

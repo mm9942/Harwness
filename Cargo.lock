@@ -3289,6 +3289,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-cloud-files"
+version = "0.10.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "harw-protocol",
+ "harw-untrusted-text",
+ "hex",
+ "nix 0.31.3",
+ "rusqlite",
+ "rustix 1.1.5",
+ "rustix-linux-procfs",
+ "sha2 0.11.1",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "harw-cloud-gateway"
 version = "0.10.0"
 dependencies = [
@@ -4738,8 +4756,10 @@ dependencies = [
  "futures-util",
  "harw-fsutil",
  "harw-node-transport",
+ "harw-onion",
  "harw-protocol",
  "harw-session-host",
+ "harw-session-remote",
  "harw-session-ws",
  "harw-types",
  "http",
@@ -5469,9 +5489,11 @@ dependencies = [
  "fs4",
  "getrandom 0.4.3",
  "harw-authority",
+ "harw-cloud-files",
  "harw-fsutil",
  "harw-job-core",
  "harw-media",
+ "harw-onion",
  "harw-protocol",
  "harw-sandbox",
  "harw-session-store",
@@ -5495,6 +5517,7 @@ dependencies = [
  "futures-util",
  "harw-fsutil",
  "harw-node-transport",
+ "harw-onion",
  "harw-protocol",
  "harw-session-host",
  "harw-session-ws",

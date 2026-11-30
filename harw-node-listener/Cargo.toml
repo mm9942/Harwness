@@ -8,7 +8,12 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion-files"]
+onion-files = ["dep:harw-onion", "harw-session-host/onion-files"]
+
 [dependencies]
+harw-onion = { path = "../harw-onion", optional = true }
 harw-protocol = { path = "../harw-protocol" }
 harw-types = { path = "../harw-types" }
 harw-fsutil = { path = "../harw-fsutil" }
@@ -25,6 +30,7 @@ thiserror = "2"
 tracing = { workspace = true }
 
 [dev-dependencies]
+harw-session-remote = { path = "../harw-session-remote" }
 # Test-only ML-DSA-65 signer for the stream-intake tests (same pin as harw-node-transport).
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 tempfile = { workspace = true }

@@ -305,7 +305,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         }
                     } else {
                         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) { Workspace() }
-                        if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null) UpdateHost(openRequested = openUpdate)
+                        if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null && window.cloudFiles == null) UpdateHost(openRequested = openUpdate)
                     }
                 }
             }
@@ -332,6 +332,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     private fun closeExternalSurfaces() {
+        window.closeCloudFiles()
         cloudLibrary = cloudLibrary.close()
         cloudAssistant = null
         libraryPick = null
@@ -428,6 +429,35 @@ internal open class MainActivity : HarwLocaleActivity() {
         val cloudGeneration = cloudState.generation
         val cloudEligible = !viewLocal && cloudState.online && !cloudState.stopping &&
             cloudProfile != null && cloudGeneration != null
+        val fileAuthorityEpoch = CloudFileHandoff.authorityEpoch
+        val fileOwner = remember(cloudProfile, cloudGeneration, cloudState.deviceNodeId, cloudState.sessionResetEpoch, fileAuthorityEpoch) {
+            val pinned = cloudProfile
+            val generation = cloudGeneration
+            val device = cloudState.deviceNodeId
+            val epoch = cloudState.sessionResetEpoch
+            val backend = cloud
+            val current = {
+                val now = backend.state.value
+                pinned != null && device != null && !now.stopping && !now.forgetRequired && !now.setupPending &&
+                    now.phase != ConnectionPhase.REVOKED && now.profile == pinned && now.generation == generation &&
+                    now.deviceNodeId == device && now.sessionResetEpoch == epoch && CloudFileHandoff.authorityEpoch == fileAuthorityEpoch
+            }
+            current
+        }
+        val fileBrowser = window.cloudFiles
+        if (fileBrowser != null && !viewLocal && fileBrowser.ownerCurrent()) {
+            SideEffect { preparePrivateWindow() }
+            CloudFilesScreen(fileBrowser, onBack = window::closeCloudFiles)
+            return
+        }
+        LaunchedEffect(fileBrowser, viewLocal) {
+            if (fileBrowser != null && (viewLocal || !fileBrowser.ownerCurrent())) window.closeCloudFiles()
+        }
+        fun openCloudFiles() {
+            if (viewLocal || !fileOwner()) return
+            preparePrivateWindow()
+            window.openCloudFiles(app, cloud, fileOwner)
+        }
         var availableCloudAssistant by remember(cloudEligible, cloudProfile, cloudGeneration) {
             mutableStateOf<CloudAssistantTarget?>(null)
         }
@@ -642,7 +672,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 state.online, state.canCreate, state.creating,
                 assistantDev = canOpenAssistant, privateLibrary = canOpenAssistant,
                 viewingLocal = viewLocal, cloudAssistant = availableCloudAssistant != null,
-                cloudLibrary = availableCloudLibrary != null,
+                cloudLibrary = availableCloudLibrary != null, cloudFiles = fileOwner(),
             )
         } else emptyList()
         // Automatisch verbinden: beim Start, nach Fehlern (mit Pause) und wenn ein Profil neu hinzukommt.
@@ -1082,6 +1112,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onCloudAssistant = ::openCloudPrivate,
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
+                    onCloudFiles = ::openCloudFiles,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, null) },
                     overlayShortcuts = true,
@@ -1162,6 +1193,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onCloudAssistant = ::openCloudPrivate,
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
+                    onCloudFiles = ::openCloudFiles,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, key?.takeIf { it.isNotEmpty() }) },
                 ) { modifier ->
@@ -1283,10 +1315,37 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatNotices = ChatNoticeLedger()
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
+
+    // Configuration changes keep the authorized visit, including its native link and one
+    // outstanding picker request. No remote labels, selectors or URI enter SavedStateHandle.
+    var cloudFiles by mutableStateOf<CloudFileBrowser?>(null)
+        private set
+    private var fileOwnerJob: kotlinx.coroutines.Job? = null
+
+    fun openCloudFiles(app: HarwApplication, cloud: HarwConnection, ownerCurrent: () -> Boolean) {
+        closeCloudFiles()
+        if (!ownerCurrent()) return
+        val browser = CloudFileBrowser(app, cloud.cloudFilesSources(), viewModelScope, ownerCurrent)
+        cloudFiles = browser
+        fileOwnerJob = viewModelScope.launch {
+            cloud.state.collect {
+                if (cloudFiles === browser && !ownerCurrent()) closeCloudFiles()
+            }
+        }
+    }
+
+    fun closeCloudFiles() {
+        fileOwnerJob?.cancel()
+        fileOwnerJob = null
+        val previous = cloudFiles
+        cloudFiles = null
+        previous?.close()
+    }
     private data class FirstMessage(
         val text: String, val owner: ChatFileOwner, val images: List<DraftImage>,
     )
     override fun onCleared() {
+        closeCloudFiles()
         chatFileRequests.discardWhere { true }
         chatFiles.clearAll()
         super.onCleared()

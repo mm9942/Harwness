@@ -132,6 +132,14 @@ impl OnionClient {
             .await
     }
 
+    /// Dials the selected v3 service and preserves its route provenance.
+    pub async fn dial_files(
+        &self, locator: &OnionLocator, bootstrap_timeout: Duration, dial_timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        self.dial_with_bootstrap_budget(locator, bootstrap_timeout, dial_timeout)
+            .await.map(crate::DialedOnionStream)
+    }
+
     async fn dial_inner(
         &self,
         locator: &OnionLocator,

@@ -188,6 +188,44 @@ impl Dialer {
         }
     }
 
+    /// Dedicated file service. Only a client-created v3 Onion stream can enter this handshake.
+    pub(super) async fn connect_file_source(
+        &self, anchor: &ValidatedProfile, target: &ValidatedProfile, local: &LocalNode,
+        mut options: ConnectOptions,
+    ) -> Result<RemoteConnection, super::cloud_files::CloudBrowseError> {
+        use super::cloud_files::CloudBrowseError as Error;
+        #[cfg(feature = "onion")]
+        {
+            let locator = target.onion.as_ref().ok_or(Error::OnionRequired)?;
+            #[cfg(all(feature = "android-vpn", unix))]
+            let protected = if crate::android_vpn_jni::hub_is_held() {
+                let gateway = anchor.onion.as_ref().ok_or(Error::OnionRequired)?;
+                Some(crate::android_vpn_jni::hub_client(gateway).map_err(|_| Error::Offline)?.ok_or(Error::Offline)?)
+            } else { None };
+            #[cfg(not(all(feature = "android-vpn", unix)))]
+            let _ = anchor;
+            let ordinary = || async {
+                self.tor_client().map_err(|_| Error::Offline)?
+                    .dial_files(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT).await.map_err(|_| Error::Offline)
+            };
+            #[cfg(all(feature = "android-vpn", unix))]
+            let stream = match protected {
+                Some(client) => client.dial_hub_files(locator, ONION_DIAL_TIMEOUT).await.map_err(|_| Error::Offline)?,
+                None => ordinary().await?,
+            };
+            #[cfg(not(all(feature = "android-vpn", unix)))]
+            let stream = ordinary().await?;
+            options.limits.hello_timeout = ONION_HELLO_TIMEOUT;
+            harw_session_remote::connect_node_onion_over(stream, &target.expected_node, local,
+                &target.verifier, options, &onion_transport_options()).await.map_err(|failure| match failure {
+                    harw_session_remote::RemoteError::SourceIdentity => Error::IdentityChanged,
+                    _ => Error::Offline,
+                })
+        }
+        #[cfg(not(feature = "onion"))]
+        { let _ = (anchor, target, local, &mut options); Err(Error::OnionRequired) }
+    }
+
     /// Opens an authenticated HTTP transport to the node over `route`.
     pub(crate) async fn connect_transport(
         &self,

@@ -4007,6 +4007,7 @@ dependencies = [
  "futures-util",
  "harw-fsutil",
  "harw-node-transport",
+ "harw-onion",
  "harw-protocol",
  "harw-session-ws",
  "harw-types",

@@ -162,6 +162,7 @@ const HOST_FEATURES: &[&str] = &[
     features::EXACT_REWIND_V1,
     features::EXACT_REWIND_RECEIPT_V1,
     features::EXACT_TURN_INTERRUPT_V1,
+    features::CLOUD_FILES_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
@@ -278,6 +279,8 @@ struct HostInner {
     driver: Arc<dyn TurnDriver>,
     execution_creators: Mutex<HashMap<SessionId, ClientIdentity>>,
     archive_checkpoint_storage: Mutex<()>,
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
     cloud_library: std::sync::OnceLock<Arc<CloudLibrary>>,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     revoked_devices: Mutex<HashSet<DeviceId>>,
@@ -390,6 +393,8 @@ impl SessionHost {
                 driver,
                 execution_creators: Mutex::new(HashMap::new()),
                 archive_checkpoint_storage: Mutex::new(()),
+                #[cfg(all(target_os = "linux", feature = "onion-files"))]
+                cloud_files: std::sync::OnceLock::new(),
                 cloud_library: std::sync::OnceLock::new(),
                 slots: Mutex::new(HashMap::new()),
                 revoked_devices: Mutex::new(HashSet::new()),
@@ -507,6 +512,14 @@ impl SessionHost {
             .map_err(|_| HostError::Protocol("overview already installed".into()))
     }
 
+    /// Mount a locally initialized, source-bound Cloud Files policy.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn install_cloud_files(&self, state_dir: &std::path::Path, source: &str) -> std::io::Result<()> {
+        let publisher = harw_cloud_files::Publisher::open(state_dir, source)?;
+        self.inner.cloud_files.set(Arc::new(publisher))
+            .map_err(|_| std::io::Error::other("Cloud Files already configured"))
+    }
+
     /// Install Cloud Library only from trusted gateway composition, before listeners start.
     /// The server retains ciphertext under its dedicated host profile and device scopes.
     pub fn install_cloud_library(
@@ -570,6 +583,9 @@ impl SessionHost {
             file_read_cache: Mutex::new(None),
             archive_retained_rewrites: AtomicBool::new(false),
             exact_rewind: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            files_session: None,
+            cloud_files: AtomicBool::new(false),
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
             direct_owner_status: None,
@@ -1852,11 +1868,21 @@ pub struct HostConnection {
     file_read_cache: Mutex<Option<session_files::CachedRead>>,
     archive_retained_rewrites: AtomicBool,
     exact_rewind: AtomicBool,
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    files_session: Option<FilesSession>,
+    cloud_files: AtomicBool,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
     direct_owner_status: Option<owner_relay::DirectOwnerStatus>,
     direct_owner_status_negotiated: AtomicBool,
     fenced_direct_owner_status_negotiated: AtomicBool,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+#[derive(Clone)]
+struct FilesSession {
+    session: Arc<tokio::sync::Mutex<harw_cloud_files::BrowseSession>>,
+    enrolled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Drop for HostConnection {
@@ -1987,6 +2013,69 @@ impl HostConnection {
         let tenant = slot.lock()?.record.tenant.clone();
         admit(&self.identity, granted, tenant.as_ref(), need)?;
         Ok(slot)
+    }
+
+    /// Bind only the session derived from this exact accepted Onion stream.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn bind_cloud_files(
+        &mut self, _ingress: &harw_onion::AcceptedOnionIngress,
+        enrolled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        let id = &self.identity;
+        let (Some(publisher), Some(tenant), Some(device), Some(key)) =
+            (self.host.cloud_files.get(), &id.tenant, &id.device, id.authenticated_key_fingerprint)
+        else { return };
+        if id.zone != harw_types::TrustZone::Remote || id.strength != harw_types::AuthStrength::MutualTls
+            || id.agent.is_some() || id.authenticated_node.is_none()
+            || key == [0; 32] || id.principal.id() != format!("device:{}", device.as_str()) || !enrolled()
+        {
+            return;
+        }
+        let session = publisher.session(tenant.as_str(), device.as_str(), key);
+        self.files_session = Some(FilesSession {
+            session: Arc::new(tokio::sync::Mutex::new(session)), enrolled,
+        });
+    }
+
+    fn cloud_files_admitted(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        { self.files_session.is_some() }
+        #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
+        { false }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    async fn with_files_session<T: Send + 'static>(
+        &self, run: impl FnOnce(&mut harw_cloud_files::BrowseSession) -> Result<T, PortError> + Send + 'static,
+    ) -> Result<T, PortError> {
+        self.granted()?;
+        if !self.cloud_files.load(Ordering::SeqCst) {
+            return Err(PortError::Denied("Cloud Files unavailable".into()));
+        }
+        // One operation per connection. Cancel waits behind at most the bounded
+        // admitted work. Across all connections only eight blocking workers
+        // may enter the local filesystem or policy store at once.
+        static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let FilesSession { session, enrolled } = self.files_session.clone().ok_or(PortError::NotFound)?;
+        let (mut state, permit) = tokio::time::timeout(Duration::from_secs(5), async {
+            let state = session.lock_owned().await;
+            let permit = WORKERS.acquire().await.map_err(|_| PortError::Revoked)?;
+            Ok::<_, PortError>((state, permit))
+        }).await.map_err(|_| PortError::Busy("cloud_files.busy".into()))??;
+        let host = self.host.clone();
+        let identity = self.identity.clone();
+        tokio::task::spawn_blocking(move || {
+            let live = || {
+                if host.is_revoked(&identity) || !enrolled() { return Err(PortError::Revoked); }
+                if host.is_draining() { return Err(PortError::Denied("host draining".into())); }
+                Ok(())
+            };
+            live()?;
+            let _permit = permit;
+            let result = run(&mut state)?;
+            live()?;
+            Ok(result)
+        }).await.map_err(|_| PortError::Transport("Cloud Files unavailable".into()))?
     }
 
     async fn run_cloud_library(
@@ -2134,6 +2223,8 @@ impl HostConnection {
                         && caps.observe && self.host.direct_owner_placement.get().is_none()
                         && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::is_live)
                         && self.host.user_memberships.get().is_some(),
+                    features::CLOUD_FILES_V1 => wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
+                        && self.cloud_files_admitted(),
                     features::CLOUD_LIBRARY_V1 => wire_minor >= CLOUD_LIBRARY_WIRE_MINOR
                         && caps.observe && caps.steer
                         && cloud_library::authorised(&self.identity)
@@ -2217,6 +2308,8 @@ impl HostConnection {
             .any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1), Ordering::SeqCst);
         self.manual_cloud_work.store(granted_features.iter()
             .any(|feature| feature == features::MANUAL_CLOUD_WORK_V1), Ordering::SeqCst);
+        self.cloud_files.store(granted_features.iter()
+            .any(|feature| feature == features::CLOUD_FILES_V1), Ordering::SeqCst);
         self.cloud_library.store(granted_features.iter()
             .any(|feature| feature == features::CLOUD_LIBRARY_V1), Ordering::SeqCst);
         self.archive_retained_rewrites.store(granted_features.iter()
@@ -4684,6 +4777,21 @@ impl SessionPort for HostConnection {
         params: ArchiveCheckpointPreviousV1,
     ) -> PortFuture<'_, Option<ArchiveRetainedRevisionV1>> {
         Box::pin(async move { self.previous_checkpoint_wire(params).await.map_err(PortError::from) })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    fn cloud_files(&self, input: harw_protocol::cloud_files::FilesCommand)
+        -> PortFuture<'_, harw_protocol::cloud_files::FilesReply>
+    {
+        Box::pin(self.with_files_session(move |session| Ok(session.command(input))))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    fn cloud_file_chunk(&self, input: harw_protocol::cloud_files::ChunkRequest)
+        -> PortFuture<'_, harw_protocol::cloud_files::FileChunk>
+    {
+        Box::pin(self.with_files_session(move |session| session.chunk(input)
+            .map_err(harw_protocol::cloud_files::FilesError::into_port_error)))
     }
 
     fn cloud_library(&self, input: CloudLibraryCommandV1) -> PortFuture<'_, CloudLibraryReplyV1> {

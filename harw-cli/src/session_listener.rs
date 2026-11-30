@@ -156,21 +156,6 @@ pub fn parse_peers(text: &str) -> (PinnedPeers, usize) {
     (peers, skipped)
 }
 
-/// Short fingerprints of the pinned node keys in `node-peers.conf` text, by
-/// node id: `blake3:` + the first 8 bytes of the BLAKE3 hash of the public
-/// key, hex. Only lines that [`parse_peers`] would pin are included; the
-/// key itself is public, nothing secret is read.
-#[must_use]
-pub(crate) fn peer_fingerprints(text: &str) -> std::collections::BTreeMap<String, String> {
-    peer_key_fingerprints(text)
-        .into_iter()
-        .map(|(node, hash)| {
-            let short: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
-            (node, format!("blake3:{short}"))
-        })
-        .collect()
-}
-
 /// Full BLAKE3 fingerprints of owner-pinned public keys, for persisted creator
 /// binding. The source must be the exact validated verifier startup snapshot.
 pub(crate) fn peer_key_fingerprints(text: &str) -> std::collections::BTreeMap<String, [u8; 32]> {
@@ -557,10 +542,10 @@ async fn start_onion(
             }
         }
     };
-    let handler = move |stream: harw_onion::OnionStream| {
+    let handler = move |stream: harw_onion::AcceptedOnionStream| {
         let intake = intake.clone();
         async move {
-            if let Err(error) = intake.serve(stream, ONION_HANDSHAKE_TIMEOUT).await {
+            if let Err(error) = intake.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await {
                 tracing::debug!(%error, "onion session connection ended");
             }
         }
@@ -573,7 +558,7 @@ async fn start_onion(
     }
     let mut config = OnionServerConfig::new(state, cache);
     config.expected_locator = crate::onion_identity::expected_locator(dir)?;
-    let server = OnionServer::launch(config.clone(), on_progress.clone(), handler.clone())
+    let server = OnionServer::launch_verified(config.clone(), on_progress.clone(), handler.clone())
         .await
         .map_err(|error| format!("[session_listener] onion: {error}"))?;
     write_locator(&dir.join(ONION_LOCATOR_FILE), server.locator())?;
@@ -584,7 +569,7 @@ async fn start_onion(
     }
     let _ = ONION_LOCATOR.set(server.locator().to_string());
     tracing::info!(onion = %server.locator().redacted(), "embedded onion service started");
-    Ok(OnionSupervisor::start(server, config, on_progress, handler))
+    Ok(OnionSupervisor::start_verified(server, config, on_progress, handler))
 }
 
 /// Writes `<locator>\n` atomically (tmp file, mode 0600, rename).

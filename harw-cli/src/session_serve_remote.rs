@@ -618,6 +618,14 @@ struct PolicyIdentityMapper {
 }
 
 impl IdentityMapper for PolicyIdentityMapper {
+    fn files_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        let Some(node) = identity.authenticated_node.as_ref() else { return false };
+        let Some(key) = identity.authenticated_key_fingerprint else { return false };
+        self.proof_only_hub.as_ref() != Some(node) && self.pins.current()
+            && self.pins.fingerprints.get(node.as_str()) == Some(&key)
+            && self.mapper.enrolled_for_files(identity)
+    }
+
     fn map(
         &self,
         peer: &harw_node_transport::AuthenticatedPeer,
@@ -1060,6 +1068,15 @@ async fn start_remote_composed(
         let guarded = Arc::new(move || writer_namespace::active_namespace_id(&remote).ok() == Some(namespace));
         host.install_owner_creation_authority(authority, guarded)
             .map_err(|error| format!("private writer creation authority: {error}"))?;
+    }
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    {
+        let files = remote_dir.join("cloud-files-v1");
+        if files.try_exists().unwrap_or(false)
+            && host.install_cloud_files(&files, local.node_id().as_str()).is_err()
+        {
+            tracing::warn!("Cloud Files unavailable: could not open configured publisher");
+        }
     }
     // Both services remain exclusive to this authenticated node ingress.
     mount_cloud_services(config, &host, assistant_model);

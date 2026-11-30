@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_files_title">Archivos en la nube</string>
+    <string name="cloud_files_devices">Dispositivos</string>
+    <string name="cloud_files_folders">Carpetas compartidas</string>
+    <string name="cloud_files_profiles">Gestionar fuentes</string>
+    <string name="cloud_files_add">Añadir perfil de origen</string>
+    <string name="cloud_files_remove">Olvidar fuente</string>
+    <string name="cloud_files_forget">¿Olvidar %1$s?</string>
+    <string name="cloud_files_available">Disponible</string>
+    <string name="cloud_files_no_profiles">No hay perfiles de origen.</string>
+    <string name="cloud_files_no_shares">No hay carpetas compartidas con este dispositivo.</string>
+    <string name="cloud_files_empty_folder">Esta carpeta está vacía.</string>
+    <string name="cloud_files_open">Abrir con…</string>
+    <string name="cloud_files_save">Guardar como…</string>
+    <string name="cloud_files_saved">Archivo guardado.</string>
+    <string name="cloud_files_hidden">Mostrar archivos ocultos</string>
+    <string name="cloud_files_refresh">Actualizar</string>
+    <string name="cloud_files_cancel">Cancelar</string>
+    <string name="cloud_files_previous">Página anterior</string>
+    <string name="cloud_files_next">Página siguiente</string>
+    <string name="cloud_files_copy_notice">Las aplicaciones pueden conservar o sincronizar un archivo abierto. Revocar el acceso no elimina las copias ya abiertas o guardadas.</string>
+    <string name="cloud_files_offline">Fuente sin conexión. Reintenta cuando se conecte.</string>
+    <string name="cloud_files_onion">Esta fuente requiere una ruta Onion verificada.</string>
+    <string name="cloud_files_identity">La identidad de la fuente ha cambiado. Verifica su perfil.</string>
+    <string name="cloud_files_unsupported">Esta fuente no admite archivos en la nube.</string>
+    <string name="cloud_files_not_shared">No hay recursos compartidos autorizados.</string>
+    <string name="cloud_files_revoked">Acceso revocado. Actualiza las fuentes.</string>
+    <string name="cloud_files_changed">El archivo o la carpeta ha cambiado. Actualiza y vuelve a seleccionar.</string>
+    <string name="cloud_files_large">El archivo supera el límite de transferencia.</string>
+    <string name="cloud_files_failed">Transferencia interrumpida. Selecciona el archivo para volver a empezar.</string>
+    <string name="cloud_files_storage">Almacenamiento o destino no disponible. Comprueba el espacio libre.</string>
+    <string name="cloud_files_no_viewer">No hay visor compatible. Usa «Guardar como…».</string>
+    <string name="cloud_files_invalid_profile">No se pudo añadir el perfil de origen seleccionado.</string>
+    <string name="cloud_files_cancelled">Cancelado.</string>
+</resources>

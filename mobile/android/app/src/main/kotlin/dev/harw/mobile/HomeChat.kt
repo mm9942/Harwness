@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.SmartToy
@@ -98,6 +99,7 @@ internal fun HomeShortcutLayout(
     onCloudAssistant: () -> Unit = {},
     onLibrary: () -> Unit = {},
     onCloudLibrary: () -> Unit = {},
+    onCloudFiles: () -> Unit = {},
     overlayShortcuts: Boolean = true,
     content: @Composable (Modifier) -> Unit,
 ) {
@@ -107,7 +109,7 @@ internal fun HomeShortcutLayout(
             if (shortcuts.isNotEmpty()) {
                 HomeShortcutStack(
                     shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant,
-                    onLibrary, onCloudLibrary, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp),
+                    onLibrary, onCloudLibrary, onCloudFiles, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp),
                 )
             }
         }
@@ -120,12 +122,12 @@ internal fun HomeShortcutLayout(
         } else if (useSideRail) {
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Bottom) {
                 content(Modifier.weight(1f))
-                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, Modifier.padding(end = 12.dp, bottom = 8.dp))
+                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, Modifier.padding(end = 12.dp, bottom = 8.dp))
             }
         } else {
             Column(Modifier.fillMaxSize()) {
                 content(Modifier.weight(1f))
-                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, Modifier.align(Alignment.End).padding(end = 12.dp, bottom = 8.dp))
+                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, Modifier.align(Alignment.End).padding(end = 12.dp, bottom = 8.dp))
             }
         }
     }
@@ -140,6 +142,7 @@ private fun HomeShortcutStack(
     onCloudAssistant: () -> Unit,
     onLibrary: () -> Unit,
     onCloudLibrary: () -> Unit,
+    onCloudFiles: () -> Unit,
     modifier: Modifier,
 ) {
     Column(modifier, horizontalAlignment = Alignment.End) {
@@ -159,6 +162,9 @@ private fun HomeShortcutStack(
                 }
                 HomeAction.CloudLibrary -> HomeAccentShortcut(onClick = onCloudLibrary, enabled = shortcut.enabled) {
                     HomeShortcutLabel(Icons.Outlined.Bookmarks, stringResource(R.string.directory_cloud_library), cloudShortcutDetail(shortcut, R.string.directory_on_gateway))
+                }
+                HomeAction.CloudFiles -> HomeAccentShortcut(onClick = onCloudFiles, enabled = shortcut.enabled) {
+                    HomeShortcutLabel(Icons.Outlined.Folder, stringResource(R.string.cloud_files_title))
                 }
                 HomeAction.NewSession -> HomeAccentShortcut(onClick = onNewSession, enabled = shortcut.enabled) {
                     HomeShortcutLabel(Icons.Outlined.Add, stringResource(R.string.directory_new_session))

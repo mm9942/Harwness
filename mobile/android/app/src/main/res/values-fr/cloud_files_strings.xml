@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_files_title">Fichiers cloud</string>
+    <string name="cloud_files_devices">Appareils</string>
+    <string name="cloud_files_folders">Dossiers partagés</string>
+    <string name="cloud_files_profiles">Gérer les sources</string>
+    <string name="cloud_files_add">Ajouter un profil source</string>
+    <string name="cloud_files_remove">Oublier la source</string>
+    <string name="cloud_files_forget">Oublier %1$s ?</string>
+    <string name="cloud_files_available">Disponible</string>
+    <string name="cloud_files_no_profiles">Aucun profil source.</string>
+    <string name="cloud_files_no_shares">Aucun dossier partagé avec cet appareil.</string>
+    <string name="cloud_files_empty_folder">Ce dossier est vide.</string>
+    <string name="cloud_files_open">Ouvrir avec…</string>
+    <string name="cloud_files_save">Enregistrer sous…</string>
+    <string name="cloud_files_saved">Fichier enregistré.</string>
+    <string name="cloud_files_hidden">Afficher les fichiers cachés</string>
+    <string name="cloud_files_refresh">Actualiser</string>
+    <string name="cloud_files_cancel">Annuler</string>
+    <string name="cloud_files_previous">Page précédente</string>
+    <string name="cloud_files_next">Page suivante</string>
+    <string name="cloud_files_copy_notice">Les applications peuvent conserver ou synchroniser un fichier ouvert. La révocation laisse intactes les copies déjà ouvertes ou enregistrées.</string>
+    <string name="cloud_files_offline">Source hors ligne. Réessayez après la connexion.</string>
+    <string name="cloud_files_onion">Cette source nécessite une connexion Onion vérifiée.</string>
+    <string name="cloud_files_identity">Identité de la source modifiée. Vérifiez son profil.</string>
+    <string name="cloud_files_unsupported">Cette source ne prend pas en charge les fichiers cloud.</string>
+    <string name="cloud_files_not_shared">Aucun partage autorisé.</string>
+    <string name="cloud_files_revoked">Accès révoqué. Actualisez les sources.</string>
+    <string name="cloud_files_changed">Fichier ou dossier modifié. Actualisez et sélectionnez à nouveau.</string>
+    <string name="cloud_files_large">Le fichier dépasse la limite de transfert.</string>
+    <string name="cloud_files_failed">Transfert interrompu. Sélectionnez à nouveau le fichier.</string>
+    <string name="cloud_files_storage">Stockage ou destination indisponible. Vérifiez la place libre.</string>
+    <string name="cloud_files_no_viewer">Aucune application de lecture compatible. Utilisez « Enregistrer sous… ».</string>
+    <string name="cloud_files_invalid_profile">Impossible d’ajouter le profil source sélectionné.</string>
+    <string name="cloud_files_cancelled">Annulé.</string>
+</resources>

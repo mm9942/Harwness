@@ -371,6 +371,20 @@ internal class HarwConnection(private val context: Context, private val localBac
     val state = mutableState.asStateFlow()
 
     private val store by lazy { DeviceStore(context) }
+    private val cloudFilePins by lazy { CloudFilePins(store) }
+
+    fun cloudFilesSources(): CloudFilesSources {
+        val owner = state.value
+        val profile = checkNotNull(owner.profile)
+        val device = checkNotNull(owner.deviceNodeId)
+        return AndroidCloudFilesSources(profile, device, cloudFilePins, { loadCore() }) {
+            val now = state.value
+            !localBackend && !now.forgetting && !now.forgetRequired && !now.setupPending && !now.stopping &&
+                now.profile == profile && now.deviceNodeId == device && now.sessionResetEpoch == owner.sessionResetEpoch &&
+                now.generation == owner.generation && now.phase != ConnectionPhase.REVOKED
+        }
+    }
+
     private val storageLock = SharedStorageLock
     private val coreLock = Mutex()
     private val ownerStatusRead = Mutex()
@@ -507,6 +521,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 loadRoutePreference(profile)
             }
         }
+        if (!localBackend && profile != state.value.profile) CloudFileHandoff.withdrawAll(context)
         val replaced = profile.windowKey() != state.value.profile?.windowKey()
         if (replaced) opened.clear()
         change {
@@ -3003,6 +3018,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun invalidate() {
         unwatchNetwork()
         if (state.value.phase == ConnectionPhase.REVOKED) return
+        if (!localBackend) CloudFileHandoff.withdrawAll(context)
         clearSessionActions()
         clearArchiveAccess()
         change { it.invalidated() }
@@ -3011,6 +3027,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun beginForgetSetup() {
         unwatchNetwork()
         if (state.value.forgetting) return
+        if (!localBackend) CloudFileHandoff.withdrawAll(context)
         clearSessionActions()
         clearArchiveAccess()
         setupJob?.cancel()
@@ -3039,6 +3056,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             val storageFailed = setupRemovalFailed {
                 withContext(Dispatchers.IO) {
                     storageLock.withLock {
+                        cloudFilePins.clearCache()
                         store.purgeSetup()
                         if (!routePrefs.edit().clear().commit()) error("route preference not cleared")
                     }

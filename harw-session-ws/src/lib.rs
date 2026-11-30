@@ -12,7 +12,8 @@
 //!
 //! - [`upgrade`]: HTTP/1 upgrade validation and responses (exact subprotocol
 //!   `harw.session.v1`, `Origin` refused in v1).
-//! - [`codec`]: one UTF-8 JSON wire message per text frame; binary refused.
+//! - [`codec`]: one UTF-8 JSON control message per text frame.
+//! - [`file_chunk`]: bounded binary responses to negotiated Cloud Files pulls.
 //! - [`limits`]: message sizes, hello timeout, in-flight and queue bounds.
 //! - [`dispatch`]: closed method tables → typed `SessionPort`, `ToolPort`
 //!   and `GatewayPort` calls.
@@ -25,6 +26,7 @@
 pub mod codec;
 pub mod conn;
 pub mod dispatch;
+pub mod file_chunk;
 pub mod limits;
 pub mod upgrade;
 
@@ -34,4 +36,5 @@ pub use limits::WsLimits;
 // Skeleton (W00 D10): client crates wrap an upgraded stream without taking a
 // direct tungstenite dependency; this crate stays the only owner.
 pub use tokio_tungstenite::WebSocketStream;
+pub use tokio_tungstenite::tungstenite::Message;
 pub use tokio_tungstenite::tungstenite::protocol::Role;

@@ -136,6 +136,18 @@ const _: () = {
 };
 
 impl OnionServer {
+    /// Launch a service whose handler receives proof of actual Onion ingress.
+    pub async fn launch_verified<P, H, F>(
+        config: OnionServerConfig, progress: P, handler: H,
+    ) -> Result<Self, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Send + 'static,
+        H: Fn(crate::AcceptedOnionStream) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self::launch(config, progress, move |stream| handler(crate::AcceptedOnionStream(stream))).await
+    }
+
     /// Bootstraps Tor, launches the onion service and starts accepting.
     ///
     /// `on_progress` receives every bootstrap progress change (also after

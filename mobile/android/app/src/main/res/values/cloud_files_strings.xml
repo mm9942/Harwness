@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_files_title">Cloud Files</string>
+    <string name="cloud_files_devices">Devices</string>
+    <string name="cloud_files_folders">Shared folders</string>
+    <string name="cloud_files_profiles">Manage sources</string>
+    <string name="cloud_files_add">Add source profile</string>
+    <string name="cloud_files_remove">Forget source</string>
+    <string name="cloud_files_forget">Forget %1$s?</string>
+    <string name="cloud_files_available">Available</string>
+    <string name="cloud_files_no_profiles">No source profiles.</string>
+    <string name="cloud_files_no_shares">No folders are shared with this device.</string>
+    <string name="cloud_files_empty_folder">This folder is empty.</string>
+    <string name="cloud_files_open">Open with…</string>
+    <string name="cloud_files_save">Save as…</string>
+    <string name="cloud_files_saved">File saved.</string>
+    <string name="cloud_files_hidden">Show hidden files</string>
+    <string name="cloud_files_refresh">Refresh</string>
+    <string name="cloud_files_cancel">Cancel</string>
+    <string name="cloud_files_previous">Previous page</string>
+    <string name="cloud_files_next">Next page</string>
+    <string name="cloud_files_copy_notice">Viewers can keep or sync an opened file. Revoking access cannot recall copies already opened or saved.</string>
+    <string name="cloud_files_offline">Source offline. Retry when connected.</string>
+    <string name="cloud_files_onion">This source requires a verified Onion route.</string>
+    <string name="cloud_files_identity">Source identity changed. Verify its profile.</string>
+    <string name="cloud_files_unsupported">This source does not support Cloud Files.</string>
+    <string name="cloud_files_not_shared">No authorized shares.</string>
+    <string name="cloud_files_revoked">Access was revoked. Refresh the sources.</string>
+    <string name="cloud_files_changed">File or folder changed. Refresh and select again.</string>
+    <string name="cloud_files_large">This file exceeds the transfer limit.</string>
+    <string name="cloud_files_failed">Transfer interrupted. Select the file again to restart.</string>
+    <string name="cloud_files_storage">File storage or destination unavailable. Check free space.</string>
+    <string name="cloud_files_no_viewer">No supported viewer. Use Save as… to keep this file.</string>
+    <string name="cloud_files_invalid_profile">Could not add the selected source profile.</string>
+    <string name="cloud_files_cancelled">Cancelled.</string>
+</resources>

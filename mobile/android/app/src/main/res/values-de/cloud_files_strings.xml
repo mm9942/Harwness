@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_files_title">Cloud-Dateien</string>
+    <string name="cloud_files_devices">Geräte</string>
+    <string name="cloud_files_folders">Freigegebene Ordner</string>
+    <string name="cloud_files_profiles">Quellen verwalten</string>
+    <string name="cloud_files_add">Quellprofil hinzufügen</string>
+    <string name="cloud_files_remove">Quelle vergessen</string>
+    <string name="cloud_files_forget">%1$s vergessen?</string>
+    <string name="cloud_files_available">Verfügbar</string>
+    <string name="cloud_files_no_profiles">Keine Quellprofile.</string>
+    <string name="cloud_files_no_shares">Für dieses Gerät sind keine Ordner freigegeben.</string>
+    <string name="cloud_files_empty_folder">Dieser Ordner ist leer.</string>
+    <string name="cloud_files_open">Öffnen mit…</string>
+    <string name="cloud_files_save">Speichern unter…</string>
+    <string name="cloud_files_saved">Datei gespeichert.</string>
+    <string name="cloud_files_hidden">Versteckte Dateien anzeigen</string>
+    <string name="cloud_files_refresh">Neu laden</string>
+    <string name="cloud_files_cancel">Abbrechen</string>
+    <string name="cloud_files_previous">Vorherige Seite</string>
+    <string name="cloud_files_next">Nächste Seite</string>
+    <string name="cloud_files_copy_notice">Andere Apps können geöffnete Dateien behalten oder synchronisieren. Bereits geöffnete oder gespeicherte Kopien bleiben auch nach einem Widerruf erhalten.</string>
+    <string name="cloud_files_offline">Quelle offline. Bei Verbindung erneut versuchen.</string>
+    <string name="cloud_files_onion">Diese Quelle benötigt eine bestätigte Onion-Verbindung.</string>
+    <string name="cloud_files_identity">Die Identität der Quelle hat sich geändert. Quellprofil prüfen.</string>
+    <string name="cloud_files_unsupported">Diese Quelle unterstützt Cloud-Dateien nicht.</string>
+    <string name="cloud_files_not_shared">Keine freigegebenen Ordner.</string>
+    <string name="cloud_files_revoked">Zugriff widerrufen. Quellen neu laden.</string>
+    <string name="cloud_files_changed">Datei oder Ordner geändert. Neu laden und erneut auswählen.</string>
+    <string name="cloud_files_large">Die Datei überschreitet das Übertragungslimit.</string>
+    <string name="cloud_files_failed">Übertragung unterbrochen. Datei zum Neustart erneut auswählen.</string>
+    <string name="cloud_files_storage">Dateispeicher oder Ziel nicht verfügbar. Freien Platz prüfen.</string>
+    <string name="cloud_files_no_viewer">Keine unterstützte Anzeige-App. Datei über „Speichern unter…“ sichern.</string>
+    <string name="cloud_files_invalid_profile">Das ausgewählte Quellprofil konnte nicht hinzugefügt werden.</string>
+    <string name="cloud_files_cancelled">Abgebrochen.</string>
+</resources>

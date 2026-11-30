@@ -8,7 +8,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+onion-files = ["dep:harw-onion"]
+
 [dependencies]
+harw-onion = { path = "../harw-onion", optional = true }
 harw-protocol = { path = "../harw-protocol" }
 harw-types = { path = "../harw-types" }
 # Transport adapter (ring A): upgrade/codec/limits and the WebSocketStream

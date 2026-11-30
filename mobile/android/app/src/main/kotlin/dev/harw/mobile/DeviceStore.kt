@@ -58,6 +58,15 @@ internal class DeviceStore(private val context: Context) {
         }
     }
 
+    private val filePins = AtomicFile(File(context.noBackupFilesDir, "cloud-files-pins-v1.json"))
+
+    fun readFilePins(): String? = filePins.readIfPresent(::readBoundedStateDocument)
+    fun writeFilePins(json: String) {
+        val bytes = json.encodeToByteArray()
+        require(bytes.size <= MaxStateDocumentBytes)
+        filePins.writeAtomically(bytes, durableDirectory = true)
+    }
+
     fun readProfile(): String? = profileFile.readIfPresent(::readProfileDocument)
 
     fun saveProfile(json: String) {
@@ -101,22 +110,22 @@ internal class DeviceStore(private val context: Context) {
     }
 
     private fun readGatewaySiwcRegistrations(): Map<String, GatewaySiwcRegistration> =
-        gatewaySiwcFile.readIfPresent { decodeGatewaySiwcRegistrations(readGatewaySiwcDocument(it)) }
+        gatewaySiwcFile.readIfPresent { decodeGatewaySiwcRegistrations(readBoundedStateDocument(it)) }
             ?: emptyMap()
 
     private fun writeGatewaySiwcRegistrations(rows: Map<String, GatewaySiwcRegistration>) {
         val bytes = encodeGatewaySiwcRegistrations(rows).encodeToByteArray()
-        require(bytes.size <= GatewaySiwcMaxBytes)
+        require(bytes.size <= MaxStateDocumentBytes)
         gatewaySiwcFile.writeAtomically(bytes, durableDirectory = true)
     }
 
-    private fun readGatewaySiwcDocument(input: InputStream): String {
+    private fun readBoundedStateDocument(input: InputStream): String {
         val bytes = java.io.ByteArrayOutputStream()
         val chunk = ByteArray(8 * 1024)
         while (true) {
             val count = input.read(chunk)
             if (count < 0) break
-            require(bytes.size() + count <= GatewaySiwcMaxBytes)
+            require(bytes.size() + count <= MaxStateDocumentBytes)
             bytes.write(chunk, 0, count)
         }
         return bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
@@ -132,6 +141,7 @@ internal class DeviceStore(private val context: Context) {
             runCatching { profileFile.deleteChecked() }.exceptionOrNull(),
             runCatching { siwcHostFile.deleteChecked() }.exceptionOrNull(),
             runCatching { siwcRegistrationFile.deleteChecked() }.exceptionOrNull(),
+            runCatching { filePins.deleteChecked() }.exceptionOrNull(),
             runCatching { gatewaySiwcFile.deleteChecked() }.exceptionOrNull(),
         ).filterNotNull()
         if (failures.isNotEmpty()) {
@@ -237,7 +247,7 @@ internal class DeviceStore(private val context: Context) {
         const val Transformation = "AES/GCM/NoPadding"
         const val FormatVersion: Byte = 1
         const val IvBytes = 12
-        const val GatewaySiwcMaxBytes = 1024 * 1024
+        const val MaxStateDocumentBytes = 1024 * 1024
         const val TagBytes = 16
         val AssociatedData = KeyAlias.toByteArray(Charsets.UTF_8)
     }

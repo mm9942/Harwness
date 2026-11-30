@@ -219,6 +219,27 @@ impl<T> OnionIo for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Se
 /// A boxed, pinned onion stream (`Unpin + Send + 'static`).
 pub type OnionStream = std::pin::Pin<Box<dyn OnionIo>>;
 
+/// Created exclusively by Arti after dialing a validated v3 Onion service.
+pub struct DialedOnionStream(OnionStream);
+
+impl DialedOnionStream {
+    #[must_use]
+    pub fn into_io(self) -> OnionStream { self.0 }
+}
+
+/// Delivered by the embedded Onion service after accepting a rendezvous.
+pub struct AcceptedOnionStream(OnionStream);
+
+/// Provenance passed internally from the accepted stream to its upgraded session.
+pub struct AcceptedOnionIngress(());
+
+impl AcceptedOnionStream {
+    #[must_use]
+    pub fn into_parts(self) -> (OnionStream, AcceptedOnionIngress) {
+        (self.0, AcceptedOnionIngress(()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

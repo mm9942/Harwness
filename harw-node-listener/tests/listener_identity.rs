@@ -373,8 +373,12 @@ struct TestNode {
 }
 
 fn test_node(name: &str, seed: u8) -> TestResult<TestNode> {
+    node_from_seed(name, &[seed; 32])
+}
+
+fn node_from_seed(name: &str, seed: &[u8; 32]) -> TestResult<TestNode> {
     let id = NodeId::try_from_str(name)?;
-    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[seed; 32])
+    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
         .map_err(|_| "ML-DSA-65 key from seed")?;
     let identity = NodeIdentity {
         node_id: id.clone(),
@@ -571,6 +575,38 @@ async fn intake_upgrades_an_enrolled_device_into_the_live_table() -> TestResult 
 }
 
 #[tokio::test]
+async fn generic_stream_refuses_files_even_with_an_onion_label() -> TestResult {
+    use harw_protocol::{methods::METHOD_CLOUD_FILES, session_wire::{HelloAck, SESSION_WIRE_MINOR, features}};
+
+    let rig = Rig::new()?;
+    let (_stop, _task) = rig.start_serve().await?;
+    let mut ws = rig.dial(&rig.enrolled).await?.map_err(|s| format!("upgrade {s}"))?;
+    for (method, params) in [
+        (METHOD_SESSION_HELLO, serde_json::json!({
+            "client_label": "onion", "wire_minor": SESSION_WIRE_MINOR, "features": [features::CLOUD_FILES_V1]
+        })),
+        (METHOD_CLOUD_FILES, serde_json::json!({"op":"list_exports"})),
+    ] {
+        let req = RequestEnvelope { jsonrpc: "2.0".into(), id: "rpc".into(),
+            method: method.into(), params, protocol: ProtocolVersion::default() };
+        ws.send(Message::text(serde_json::to_string(&req)?)).await?;
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await?.ok_or("closed")??;
+        let Message::Text(text) = msg else { return Err("unexpected frame".into()) };
+        let WireMessage::Response(resp) = serde_json::from_str(&text)? else {
+            return Err("expected response".into());
+        };
+        if method == METHOD_SESSION_HELLO {
+            let ack: HelloAck = serde_json::from_value(resp.result.ok_or("hello refused")?)?;
+            assert!(!ack.features.iter().any(|f| f == features::CLOUD_FILES_V1));
+        } else {
+            assert!(resp.error.is_some());
+            assert!(resp.result.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn revoking_the_device_closes_its_intake_websocket() -> TestResult {
     let rig = Rig::new()?;
     let (_stop, _task) = rig.start_serve().await?;
@@ -656,3 +692,8 @@ async fn intake_refuses_a_device_missing_from_the_registry_with_403() -> TestRes
     assert!(rig.listener.handler().live().is_empty());
     Ok(())
 }
+
+
+#[cfg(all(target_os = "linux", feature = "live-onion-files"))]
+#[path = "listener_identity/live_files.rs"]
+mod live_files;

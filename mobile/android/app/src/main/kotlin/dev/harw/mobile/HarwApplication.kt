@@ -10,6 +10,7 @@ internal class HarwApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        CloudFileHandoff.initialize(this)
         // Der Codex-Provider liest $HOME/.codex/auth.json (siehe CodexDirect.kt).
         ensureCodexHome(this)
         applyLocalImageConcurrency(readLocalImageConcurrency(this))

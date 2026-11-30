@@ -263,6 +263,9 @@ mod tests {
     }
 }
 
+/// Read-only export catalog, directory, open, and cancel controls.
+pub const METHOD_CLOUD_FILES: &str = "cloud.files";
+pub const METHOD_CLOUD_FILE_CHUNK: &str = "cloud.files.chunk";
 /// Device/profile-scoped encrypted library, separately negotiated at minor 5.
 pub const METHOD_CLOUD_LIBRARY: &str = "cloud.library";
 /// Independent manual work create/receipt path, not exposed as a model tool.
