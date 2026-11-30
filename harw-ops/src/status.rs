@@ -116,6 +116,40 @@ pub(crate) fn format_context_line(usage: &ContextUsageSnapshot) -> String {
     )
 }
 
+/// Shared, content-free projection for /status and /usage. All byte counts
+/// are estimates; observed provider usage is deliberately separate.
+pub(crate) fn format_request_diagnostics(d: &harw_types::RequestDiagnostics) -> String {
+    fn opt(value: Option<u64>) -> String {
+        value.map_or_else(|| "n/v".to_owned(), |v| v.to_string())
+    }
+    let s = &d.size;
+    let observed = d.observed_usage.as_ref();
+    let prompt = observed
+        .map(harw_types::TokenUsage::prompt_tokens)
+        .filter(|tokens| *tokens > 0);
+    format!(
+        "Letzte Modellrunde (geschätzt): {} Tokens / {} Byte\n  System: {}, Instruktionen: {}, Daten: {}, Verlauf: {}, Medienäquivalent: {}, Tool-Schemas: {} Byte\n  Legacy-Kontext (nicht im HTTP-Prompt): {} Byte\n  Tools: {}, Fragmente: {} aufgenommen / {} ausgelassen, Verlaufseinträge entfernt: {}\n  Gemeldet: Prompt {}, Cache-Read {}, Cache-Write {}, Output {}, Reasoning {} Tokens",
+        d.estimated_prompt_tokens,
+        s.total_bytes(),
+        s.system_bytes,
+        s.instruction_bytes,
+        s.data_bytes,
+        s.history_bytes,
+        s.media_bytes,
+        s.tool_schema_bytes,
+        s.legacy_context_bytes,
+        d.offered_tools,
+        d.included_fragments,
+        d.omitted_fragments,
+        d.history_items_dropped,
+        opt(prompt),
+        opt(observed.and_then(|usage| usage.cached_tokens)),
+        opt(observed.and_then(|usage| usage.cache_write_tokens)),
+        opt(observed.map(|usage| usage.output_tokens)),
+        opt(observed.and_then(|usage| usage.reasoning_tokens)),
+    )
+}
+
 /// Leerer Argument-Container für die `/status`-Operation.
 ///
 /// # Beschreibung
@@ -211,6 +245,12 @@ async fn status(ctx: &OpContext, _args: StatusArgs) -> Result<OpOutput, OpError>
     // wird die Zeile stillschweigend weggelassen.
     if let Some(usage) = &context_usage {
         lines.push(format_context_line(usage));
+    }
+    if let Some(diagnostics) = ctx
+        .service::<SharedSessionController>()
+        .and_then(|controller| controller.request_diagnostics())
+    {
+        lines.push(format_request_diagnostics(&diagnostics));
     }
 
     // W6b — UIA-Sichtbarkeit: Nebenläufigkeits-/Rate-Limit-Zustand des aktiven
@@ -624,6 +664,37 @@ mod tests {
              Ausgabe-Reserve 20000, letzte Kompaktierung: 150000→40000 Tokens \
              (auto, zusammengefasst, 3 Ergebnisse ausgelassen)"
         );
+    }
+
+    #[test]
+    fn request_diagnostics_distinguish_estimated_and_reported_values() {
+        let diagnostics = harw_types::RequestDiagnostics {
+            estimated_prompt_tokens: 12,
+            size: harw_types::RequestSizeBreakdown {
+                system_bytes: 20,
+                tool_schema_bytes: 16,
+                legacy_context_bytes: 99,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = super::format_request_diagnostics(&diagnostics);
+        assert!(report.contains("12 Tokens / 36 Byte"));
+        assert!(report.contains("Legacy-Kontext (nicht im HTTP-Prompt): 99 Byte"));
+        assert!(report.contains("Prompt n/v, Cache-Read n/v, Cache-Write n/v"));
+
+        let measured = harw_types::RequestDiagnostics {
+            observed_usage: Some(harw_types::TokenUsage {
+                input_tokens: 10,
+                cached_tokens: Some(5),
+                cache_write_tokens: Some(2),
+                cache_separate: true,
+                ..Default::default()
+            }),
+            ..diagnostics
+        };
+        let report = super::format_request_diagnostics(&measured);
+        assert!(report.contains("Prompt 17, Cache-Read 5, Cache-Write 2"));
     }
 
     #[test]

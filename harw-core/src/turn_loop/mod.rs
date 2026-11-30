@@ -3525,6 +3525,17 @@ async fn drive_turn(
         // Byte-Zahl, mit der die Kalibrierung nach der Antwort nachgeführt wird.
         let request_size = crate::context_budget::request_size_breakdown(&request);
         let estimated_bytes = request_size.total_bytes();
+        let mut request_diagnostics = harw_types::RequestDiagnostics {
+            size: request_size,
+            estimated_prompt_tokens: estimated_tokens,
+            offered_tools: u32::try_from(request.tools.len()).unwrap_or(u32::MAX),
+            included_fragments: u32::try_from(request.context_assembly.included_fragment_labels.len())
+                .unwrap_or(u32::MAX),
+            omitted_fragments: u32::try_from(request.context_assembly.omitted_fragment_labels.len())
+                .unwrap_or(u32::MAX),
+            history_items_dropped: u32::try_from(history_items_dropped).unwrap_or(u32::MAX),
+            observed_usage: None,
+        };
         tracing::info!(
             size_bytes = estimated_bytes,
             estimated_tokens,
@@ -3635,6 +3646,11 @@ async fn drive_turn(
                 final_round: true,
             },
         );
+        // A provider with no usage reporting returns the default aggregate.
+        // Do not present this as measured zero prompt or cache tokens.
+        if response.usage != harw_types::TokenUsage::default() {
+            request_diagnostics.observed_usage = Some(response.usage.clone());
+        }
         emit(
             session,
             TurnEvent::ContextUpdated {
@@ -3648,6 +3664,7 @@ async fn drive_turn(
                 estimated_next_tokens: (budget.window_tokens > 0).then_some(estimated_tokens),
                 threshold_tokens: budget.threshold_tokens,
                 reserve_tokens: (budget.window_tokens > 0).then_some(budget.reserve_tokens),
+                diagnostics: Some(request_diagnostics),
             },
         );
 

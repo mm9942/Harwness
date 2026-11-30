@@ -419,6 +419,7 @@ pub(super) fn handle_turn_event_scoped(
             estimated_next_tokens,
             threshold_tokens,
             reserve_tokens,
+            diagnostics,
             ..
         } => {
             // Nur Root-Ereignisse erreichen `turn_event_rx` (siehe oben);
@@ -430,6 +431,7 @@ pub(super) fn handle_turn_event_scoped(
                 threshold_tokens,
                 reserve_tokens,
             );
+            app.session_controller.record_request_diagnostics(diagnostics);
             // Die Werte der Statuszeile liest weiterhin der Agenten-Monitor
             // (Bus); hier nur ein Redraw-Anstoß.
             app.drain_agent_events();

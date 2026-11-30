@@ -2106,37 +2106,7 @@ fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
     counter.0
 }
 
-/// Content-free, provider-neutral request accounting. Values are estimated
-/// payload bytes, not exact serialized wire bytes or tokenizer counts.
-/// Media uses the existing estimated-token-to-byte equivalent. Legacy
-/// context is reported separately because the HTTP builders do not send it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RequestSizeBreakdown {
-    pub system_bytes: u64,
-    pub instruction_bytes: u64,
-    pub data_bytes: u64,
-    pub history_bytes: u64,
-    pub media_bytes: u64,
-    pub tool_schema_bytes: u64,
-    pub legacy_context_bytes: u64,
-}
-
-impl RequestSizeBreakdown {
-    /// Estimated model-visible payload; excludes the compatibility-only field.
-    #[must_use]
-    pub fn total_bytes(&self) -> u64 {
-        [
-            self.system_bytes,
-            self.instruction_bytes,
-            self.data_bytes,
-            self.history_bytes,
-            self.media_bytes,
-            self.tool_schema_bytes,
-        ]
-        .into_iter()
-        .fold(0, u64::saturating_add)
-    }
-}
+pub use harw_types::RequestSizeBreakdown;
 
 /// Account for all parts of the existing provider-neutral input estimate,
 /// without logging prompt content or duplicating the token estimator.

@@ -61,7 +61,7 @@ use harw_operations::session_control::SharedSessionController;
 use harw_operations::{OpContext, OpError, OpOutput};
 use harw_session_store::meta::SessionMeta;
 
-use crate::status::format_context_line;
+use crate::status::{format_context_line, format_request_diagnostics};
 
 /// Argumente der `/usage`-Operation (keine).
 #[derive(Default, serde::Deserialize, harw_macros::FromRawArgs)]
@@ -108,15 +108,17 @@ const NO_SNAPSHOT_MESSAGE: &str = "Für diese Sitzung wurde noch kein Sitzungszu
 #[must_use]
 fn format_usage(snapshot: &SessionStateSnapshot, meta: Option<&SessionMeta>) -> String {
     let usage = &snapshot.total_usage;
-    let cache_hits = usage.cached_tokens.unwrap_or(0);
-    let cache_writes = usage.cache_write_tokens.unwrap_or(0);
-    let hit_rate = if usage.input_tokens > 0 {
-        format!(
-            "{:.1}%",
-            (cache_hits as f64 / usage.input_tokens as f64) * 100.0
-        )
-    } else {
-        "n/v".to_owned()
+    let opt = |value: Option<u64>| {
+        value.map_or_else(|| "n/v".to_owned(), |v| v.to_string())
+    };
+    let cache_hits = opt(usage.cached_tokens);
+    let cache_writes = opt(usage.cache_write_tokens);
+    let prompt_tokens = usage.prompt_tokens();
+    let hit_rate = match usage.cached_tokens {
+        Some(hits) if prompt_tokens > 0 && hits <= prompt_tokens => {
+            format!("{:.1}%", (hits as f64 / prompt_tokens as f64) * 100.0)
+        }
+        _ => "n/v".to_owned(),
     };
     let rounds_line = match meta {
         Some(meta) => format!("Runden: {}", meta.usage_rounds),
@@ -197,10 +199,17 @@ async fn usage(ctx: &OpContext, _args: UsageArgs) -> Result<OpOutput, OpError> {
         .service::<SharedSessionController>()
         .and_then(|controller| controller.context_usage())
         .map(|usage| format_context_line(&usage));
-    let text = match context_line {
+    let mut text = match context_line {
         Some(line) => format!("{report}\n{line}"),
         None => report,
     };
+    if let Some(diagnostics) = ctx
+        .service::<SharedSessionController>()
+        .and_then(|controller| controller.request_diagnostics())
+    {
+        text.push('\n');
+        text.push_str(&format_request_diagnostics(&diagnostics));
+    }
     Ok(OpOutput::from(text))
 }
 
@@ -347,6 +356,8 @@ mod tests {
         let report = format_usage(&snapshot, None);
 
         assert!(report.contains("Cache-Trefferquote: n/v"));
+        assert!(report.contains("Cache-Treffer: n/v"));
+        assert!(report.contains("Cache-Schreibvorgänge: n/v"));
     }
 
     // Leitet ein frisches `SessionMeta` über den echten Produktionspfad ab
