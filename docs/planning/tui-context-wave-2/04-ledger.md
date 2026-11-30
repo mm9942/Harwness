@@ -7,7 +7,7 @@ Baseline: f0a811f07ae7fb92653eacccd08673288588eb50. Draft; no build or runtime a
 | C01 | implemented-unverified (initial slice) | Redacted request-size categories wired to model.request tracing; no inspector yet |
 | C02 | implemented-unverified (initial slice) | Default program under explicit ceiling; preserve no-ceiling compatibility; cap typed costs by request context allowance |
 | C03 | partial, unverified | Main assembly returns remaining total and explicit section costs; skill suffix spends remainder and propagates mandatory failures. Cross-pass dedup and full wire fixtures pending |
-| C04 | planned | Typed attachment and notice migration |
+| C04 | partial, unverified | TUI @file snapshots use existing TurnInput/UserMessageItem file_context with relative path, byte count and ContentDigest; original text remains separate and history rendering applies canonical untrusted-data framing for both local and hosted files. Background notices, typed transport references and race-free file opening remain pending |
 | C05 | partial, unverified | Baseline uses final tool schemas rather than duplicated registry inventory; concise workflow; additive semantic fragment-ID hook retains legacy activation. Provider-specific IDs and golden evaluation pending |
 | C06 | planned | Tool schema generation and discovery |
 | C07 | partial, unverified | Complete declared-label hints avoid calling fully disabled repo tree, memory facts, workbench and pinned-plan sources; unknown/partially enabled sources preserve behavior |

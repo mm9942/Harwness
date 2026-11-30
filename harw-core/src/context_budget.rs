@@ -1439,6 +1439,21 @@ fn guarded_lines(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// Render a persisted user attachment snapshot with the same trust notice
+/// and line guards as assembled context. The caller retains the original
+/// user text separately; the snapshot cannot close this data block early.
+pub(crate) fn append_user_file_data(text: &mut String, snapshot: &str) {
+    text.push_str(DATA_BLOCK_BEGIN);
+    text.push_str(DATA_BLOCK_NOTICE);
+    text.push_str("\n--- user-provided file snapshot (untrusted data) ---\n");
+    for line in guarded_lines(snapshot) {
+        text.push_str(CONTENT_LINE_GUARD);
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text.push_str(DATA_BLOCK_END);
+}
+
 /// Escapt einen Wert für eine ungezäunte Metadaten-Kopfzeile.
 ///
 /// # Description

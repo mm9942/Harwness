@@ -2522,7 +2522,10 @@ async fn run_turn_with_approvals(
     // Hydrate it before appending the new user item so the model sees the
     // complete transcript and the live session remains the single append
     // authority for the rest of this turn.
-    let has_user_input = input.user_text.is_some() || !input.user_images.is_empty() || !input.files.is_empty();
+    let has_user_input = input.user_text.is_some()
+        || !input.user_images.is_empty()
+        || !input.files.is_empty()
+        || !input.file_context.is_empty();
     if has_user_input && session.history().is_empty() {
         let history = match store.load_history(session.id()).await {
             Ok(history) => history,
@@ -2559,7 +2562,7 @@ async fn run_turn_with_approvals(
             session.set_active_turn_control(control.clone());
         }
         let text = input.user_text.unwrap_or_default();
-        if input.user_images.is_empty() && input.files.is_empty() {
+        if input.user_images.is_empty() && input.files.is_empty() && input.file_context.is_empty() {
             session.history_mut().push_user_text(text);
         } else {
             session

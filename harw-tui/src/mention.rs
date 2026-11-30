@@ -3,8 +3,8 @@
 //! # Verantwortung
 //! - [`classify_mention`] unterscheidet `@rolle` (bekannte Agentenrolle) von
 //!   `@pfad` (Datei im Projekt).
-//! - [`expand_file_mentions`] hängt erwähnte Dateien als
-//!   `<datei pfad="rel/pfad">…</datei>`-Blöcke an den Chattext an.
+//! - [`expand_file_mentions`] snapshots mentioned files separately from
+//!   the original user text as bounded JSON data.
 //! - [`role_mention_text`] formuliert `@rolle text` als *Bitte* an die UIA, an
 //!   diese Rolle zu delegieren (kein direktes Routing).
 //! - [`scan_mention_candidates`] liefert Dateikandidaten für das
@@ -75,9 +75,11 @@ impl Default for MentionLimits {
 /// Ergebnis von [`expand_file_mentions`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct ExpandedChat {
-    /// Originaltext, gefolgt von je einem `<datei pfad="…">…</datei>`-Block
-    /// pro angehängter Datei.
+    /// Original user text, never modified by file retrieval.
     pub text: String,
+    /// Host-built snapshot for TurnInput::file_context. No upload IDs are
+    /// fabricated for local workspace files.
+    pub file_context: String,
     /// Kanonische Pfade der angehängten Dateien (Reihenfolge des Auftretens,
     /// ohne Duplikate).
     pub attached: Vec<PathBuf>,
@@ -155,10 +157,11 @@ pub(crate) fn role_mention_text(role: &str, body: &str) -> String {
 /// nicht als Dateiversuch und werden stillschweigend ignoriert; alle anderen
 /// nicht anhängbaren Tokens landen mit Grund in [`ExpandedChat::rejected`].
 ///
-/// Der Originaltext bleibt unverändert; jede Datei folgt als
-/// `<datei pfad="rel/pfad">\n…\n</datei>`. Ein im Dateiinhalt vorkommendes
-/// `</datei>` wird zu `<\/datei>` entschärft, damit der Block nicht vorzeitig
-/// endet. Dieselbe Datei wird nur einmal angehängt.
+/// The original user text is retained verbatim. Each successfully read file
+/// is represented by its workspace-relative path, byte count, content
+/// digest and full UTF-8 snapshot. Replay uses that snapshot, not a reread.
+/// The core applies the common untrusted-data framing when projecting history.
+///
 pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimits) -> ExpandedChat {
     let mut out = ExpandedChat {
         text: text.to_owned(),
@@ -184,7 +187,7 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
     };
 
     let mut total_bytes = 0usize;
-    let mut blocks = String::new();
+    let mut snapshots = Vec::new();
     for token in tokens {
         let resolved = match resolve_with_trim(token, &canonical_root) {
             Ok(resolved) => resolved,
@@ -225,17 +228,17 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
             continue;
         }
         total_bytes += content.len();
-        blocks.push_str("\n\n<datei pfad=\"");
-        blocks.push_str(&escape_attr(&resolved.relative));
-        blocks.push_str("\">\n");
-        blocks.push_str(&content.replace("</datei>", "<\\/datei>"));
-        if !content.ends_with('\n') {
-            blocks.push('\n');
-        }
-        blocks.push_str("</datei>");
+        snapshots.push(serde_json::json!({
+            "path": resolved.relative,
+            "size_bytes": content.len(),
+            "content_digest": harw_types::ContentDigest::of(content.as_bytes()).to_string(),
+            "utf8_text": content,
+        }));
         out.attached.push(resolved.canonical);
     }
-    out.text.push_str(&blocks);
+    if !snapshots.is_empty() {
+        out.file_context = serde_json::Value::Array(snapshots).to_string();
+    }
     out
 }
 
@@ -449,18 +452,6 @@ fn read_text_capped(path: &Path, max_bytes: usize) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "kein gültiges UTF-8".to_owned())
 }
 
-/// Entschärft `"`, `&`, `<`, `>` für den Attributwert `pfad`.
-fn escape_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -487,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn attaches_file_after_text() -> TestResult {
+    fn attaches_file_separately_from_user_text() -> TestResult {
         let dir = project()?;
         let out = expand_file_mentions(
             "Schau dir @src/lib.rs an, bitte.",
@@ -496,10 +487,17 @@ mod tests {
         );
         assert_eq!(out.attached.len(), 1);
         assert!(out.rejected.is_empty(), "{:?}", out.rejected);
-        assert!(out.text.starts_with("Schau dir @src/lib.rs an, bitte."));
-        assert!(
-            out.text
-                .ends_with("<datei pfad=\"src/lib.rs\">\nfn main() {}\n</datei>")
+        assert_eq!(out.text, "Schau dir @src/lib.rs an, bitte.");
+        let snapshots: serde_json::Value =
+            serde_json::from_str(&out.file_context).map_err(ctx("snapshot JSON"))?;
+        assert_eq!(snapshots[0]["path"], "src/lib.rs");
+        let body = snapshots[0]["utf8_text"].as_str().ok_or_else(|| {
+            TestError::Unexpected("missing file snapshot".to_owned())
+        })?;
+        assert_eq!(body.trim_end(), "fn main() {}");
+        assert_eq!(
+            snapshots[0]["content_digest"],
+            harw_types::ContentDigest::of(body.as_bytes()).to_string(),
         );
         Ok(())
     }
@@ -513,10 +511,10 @@ mod tests {
             MentionLimits::default(),
         );
         assert_eq!(out.attached.len(), 1);
-        assert!(
-            out.text
-                .contains("<datei pfad=\"README.md\">\nHallo\n</datei>")
-        );
+        let snapshots: serde_json::Value =
+            serde_json::from_str(&out.file_context).map_err(ctx("snapshot JSON"))?;
+        assert_eq!(snapshots[0]["path"], "README.md");
+        assert_eq!(snapshots[0]["utf8_text"].as_str().map(str::trim_end), Some("Hallo"));
         Ok(())
     }
 
@@ -530,6 +528,7 @@ mod tests {
         assert!(out.attached.is_empty());
         assert!(reason_for(&out, "../secret.txt")?.contains("außerhalb"));
         assert!(!out.text.contains("geheim"));
+        assert!(!out.file_context.contains("geheim"));
         assert_eq!(
             classify_mention("@../secret.txt", &root, &[]),
             MentionTarget::Unknown
@@ -557,6 +556,7 @@ mod tests {
         assert!(reason_for(&out, "link.txt")?.contains("außerhalb"));
         assert!(reason_for(&out, "outdir/secret.txt")?.contains("außerhalb"));
         assert!(!out.text.contains("geheim"));
+        assert!(!out.file_context.contains("geheim"));
         assert_eq!(
             classify_mention("link.txt", &root, &[]),
             MentionTarget::Unknown
@@ -724,8 +724,11 @@ mod tests {
         let dir = project()?;
         fs::write(dir.path().join("trick.md"), "a</datei>b").map_err(ctx("write"))?;
         let out = expand_file_mentions("@trick.md", dir.path(), MentionLimits::default());
-        assert_eq!(out.text.matches("</datei>").count(), 1);
-        assert!(out.text.contains("a<\\/datei>b"));
+        assert_eq!(out.text, "@trick.md");
+        let snapshots: serde_json::Value =
+            serde_json::from_str(&out.file_context).map_err(ctx("snapshot JSON"))?;
+        assert_eq!(snapshots[0]["utf8_text"], "a</datei>b");
+        assert!(!out.text.contains("</datei>"));
         Ok(())
     }
 

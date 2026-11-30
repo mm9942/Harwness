@@ -1579,17 +1579,16 @@ fn subcommand_query_is_empty(text: &str) -> bool {
 /// Hängt per `@pfad` erwähnte Projektdateien an eine Chat-Nachricht an.
 ///
 /// # Rückgabe
-/// `(modelltext, hinweis)`: der Text für das Modell (Original plus
-/// `<datei>`-Blöcke) und optional eine Systemzeile mit angehängten und
-/// abgelehnten Dateien. Ohne Projektwurzel bleibt der Text unverändert.
-fn expand_mentions_for_turn(project_root: &str, text: &str) -> (String, Option<String>) {
+/// Original text, separate file snapshot data, and optional user notice.
+/// Without a project root, no file data is read.
+fn expand_mentions_for_turn(project_root: &str, text: &str) -> (String, String, Option<String>) {
     if project_root.is_empty() {
-        return (text.to_owned(), None);
+        return (text.to_owned(), String::new(), None);
     }
     let root = std::path::Path::new(project_root);
     let expanded = expand_file_mentions(text, root, MentionLimits::default());
     if expanded.attached.is_empty() && expanded.rejected.is_empty() {
-        return (expanded.text, None);
+        return (expanded.text, expanded.file_context, None);
     }
     let mut lines = Vec::new();
     if !expanded.attached.is_empty() {
@@ -1609,7 +1608,7 @@ fn expand_mentions_for_turn(project_root: &str, text: &str) -> (String, Option<S
     for (token, reason) in &expanded.rejected {
         lines.push(format!("Nicht angehängt: @{token} — {reason}"));
     }
-    (expanded.text, Some(lines.join("\n")))
+    (expanded.text, expanded.file_context, Some(lines.join("\n")))
 }
 
 /// `true` für jede `/workbench …`-Zeile (Werkbank danach neu laden).
@@ -3486,11 +3485,12 @@ pub(crate) async fn run_loop(
         // `@pfad`-Anhänge nur für getippte Nachrichten expandieren — ein
         // automatischer `!`-Folge-Turn (mit Anzeige-Überschreibung) trägt
         // fremde Ausgabe, deren `@` keine Erwähnung ist.
-        let (turn_text, attachment_note) = if display_override.is_none() && text.contains('@') {
-            expand_mentions_for_turn(&app.project_root, &text)
-        } else {
-            (text.clone(), None)
-        };
+        let (turn_text, file_context, attachment_note) =
+            if display_override.is_none() && text.contains('@') {
+                expand_mentions_for_turn(&app.project_root, &text)
+            } else {
+                (text.clone(), String::new(), None)
+            };
         // Runde 5, Teil K: wartende Hintergrund-Meldungen gehen dem Turn als
         // Kontext voran (auch einem normal getippten).
         let turn_text = background_agents::attach_queued_notices(app, turn_text);
@@ -3535,6 +3535,7 @@ pub(crate) async fn run_loop(
             gateway,
             &turn_text,
             turn_images,
+            file_context,
             approval_driver,
             approvals,
             host_permit_prompts,
@@ -3722,6 +3723,7 @@ async fn run_turn_streaming(
     gateway: &mut dyn crate::gateway::ChatGateway,
     text: &str,
     images: Vec<harw_protocol::MediaRef>,
+    file_context: String,
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
@@ -3808,6 +3810,7 @@ async fn run_turn_streaming(
         gateway,
         TurnInput::user(text)
             .with_images(images)
+            .with_file_context(file_context)
             .with_control(TurnControl::new().with_cancel(cancel)),
         approval_driver,
         approvals,
