@@ -8,7 +8,9 @@ All eleven PR heads are already ancestors of the audited branch. GitHub lists166
 
 ## Latest PR177 addendum
 
-A fresh GitHub check found [PR177](https://github.com/mm9942/Harwness/pull/177), created after the initial inventory. Its four commits at `3bc6815d` add fixes for rejected listener baselines, runtime container layout observation and target/build-aware TCB checks, plus bounded terminal framing primitives and a full implementation programme. The historical inventory now covers **12 PRs,452 distinct commits and271 discussion records** across the original pin and this additional head. PR177 is not an ancestor of the original pin.
+**Refreshed pin:793a383579bd36d738525fe4a27ca885cf3d63f3.** PR177 now has26 commits. The [22-commit refresh](pr177-refresh-793a3835.md) and [full-SHA dispositions](pr177-refresh-793a3835-commits.csv) cover all63 additional changed files through disjoint server/mobile/context ownership. The expanded historical inventory contains474 unique commits. New DoD owner/mobile correctness gaps,17 Sonar maintainability records and the still-planned context/TUI programme are recorded separately from execution evidence. No refreshed-head runtime checks or rollout are claimed.
+
+A fresh GitHub check found [PR177](https://github.com/mm9942/Harwness/pull/177), created after the initial inventory. Its first four commits at `3bc6815d` add fixes for rejected listener baselines, runtime container layout observation and target/build-aware TCB checks, plus bounded terminal framing primitives and a full implementation programme. At that first additional head the inventory covered **12 PRs,452 distinct commits and271 discussion records**. PR177 is not an ancestor of the original pin.
 
 The user explicitly authorized completing PR177 in parallel with the original fleet work, using GPT6.2-Sol subagents. Isolated DoD and terminal lanes are active. Full PTY service, independent defense, operator commands, remote ToolHost, common clients and VM/physical acceptance remain required. See the [PR177 completion plan](../../../superpowers/plans/2026-11-30-pr177-completion.md) and [four-commit addendum](audit-pr177.json).
 

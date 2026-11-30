@@ -6,6 +6,10 @@
 
 **Specification:** The six documents at `docs/planning/dod-onion-terminal/` in PR177 head `3bc6815dff7f3a94d4dd7eec04e6a121c5c1420e`, plus the referenced PL97/100/65/99 and R18 contracts. The original fleet plan remains active.
 
+**Refreshed specification:** User requested a fresh review after additional upstream work. Pin793a383579bd36d738525fe4a27ca885cf3d63f3 adds22 commits (26total),63 changed files, mobile programme06, owner deployment limits07 and `docs/planning/tui-context-wave-2/`. All22 now have disjoint source-audit ownership (12server,7mobile,3context); see [refresh and open work](../../architecture/audits/2026-11-30-pr166-onward/pr177-refresh-793a3835.md). Source review does not satisfy runtime or release gates.
+
+The refreshed DodWatch/InboxPage/DispatchJournalPage/recent_records APIs supersede the preparation's parallel feed proposal and invented v3 sensor fallback. Extend the existing owner. D3 now includes the validated full-attribution, descriptor/host trust, monotonic gap recovery, host-global lifecycle, actual model completion and readiness corrections. U1 includes the mobile MA1–MA6 link/navigation/native generation/answer recovery/notification/paging corrections. Preserve current protocol compatibility through explicit negotiation.
+
 ## Binding constraints
 
 - Bei Cargo-Builds und -Tests kein Log-Tailing und keine regelmäßigen Statusabfragen. Auf das Prozessende warten. Erst bei einem Fehler die relevante Fehlermeldung einmal gezielt lesen.
@@ -34,7 +38,7 @@ Shared manifest/lock edits occur only in each lane's isolated checkout; parent r
 
 ## Work queue and completion evidence
 
-- [ ] A0. Review and integrate all four PR177 commits against the existing branch, preserving prior448-commit audit and adding the four-commit/source addendum.
+- [ ] A0. Integrate all26 PR177 commits and reviewed corrections against the existing branch. Preserve the448-commit original audit, four-commit first addendum and22-commit refresh (474historical commits). The source audits are complete; the latest22 are not yet integrated or runtime-verified in the common branch.
 - [ ] D1. Correct rejected-history/deletion witness, runtime container transitions, target-aware TCB checks, safe fanotify boundary, genuine metrics/verdict/Warden evidence and advisory freshness. Verify each named negative case; privileged foundation stays disabled until real kernel proof.
 - [ ] D2. Existing real sensor and application metadata events reach rules/export with attribution and overflow accounting. No terminal keystrokes or credential capture.
 - [ ] D3. One durable bounded DodWatch/triage owner, exact digest-bound verdicts, cursor/retry/restart and notify behavior without an explicit model. No model-issued defense authority.
@@ -49,3 +53,24 @@ Shared manifest/lock edits occur only in each lane's isolated checkout; parent r
 - [ ] V1. Exact-head tests/gates, independent code/security review, Linux VM kernel/process/PTY/defense acceptance and physical Android concurrency/lifecycle matrix. Reconcile all branches and artifact provenance before any authorized release.
 
 The goal remains incomplete until all queue items and their evidence are satisfied. Partial patches, disabled features or compile-only fixtures do not establish finished terminal/defense behavior. Agent reports must identify actual implemented behavior, test results, open dependencies and exact public interfaces.
+
+## Refreshed context and TUI programme
+
+Track these additive upstream requirements using their existing IDs. They share the original SDK/reconnect/TUI/fleet interfaces and PR177 client/authority boundaries.
+
+| Package | Current source | Required completion |
+| --- | --- | --- |
+| C01 | Initial request-part estimates | Correct units, observed usage/cache and metadata read model |
+| C02 | Initial explicit-ceiling/default program path | Provider wire, mode and compatibility verification |
+| C03 | Partial cumulative total/section allowance | Shared dedup/priority, mandatory handling, skill reconciliation and byte/cost separation |
+| C04 | Planned | Typed immutable attachments/notices with evidence trust and original text preservation |
+| C05 | Partial final-tool baseline/identity hook | Real semantic identities and provider/mode golden behavior |
+| C06 | Planned | Concise authored schemas and governed discovery with unchanged admission |
+| C07 | Partial complete-label skipping | Ceiling/section/revision-aware retrieval and cache invalidation |
+| C08 | Planned | Provider cache/prefix/replay correctness and observed measurements |
+| U01–U02 | Planned | Context inspector and cohesive private TUI state owners |
+| U03–U04 | Planned | Common in-process hosted-session facade, durable operations and projections |
+| U05 | Partial remote Android DoD | Combine independently authorized Files/Terminal/DoD through common clients |
+| V01 | Pending | Exact merged graph, provider fixtures, measured comparisons and platform parity |
+
+M6 per-device FCM remains gated by explicit consent and relay/deployment review; the shared update topic carries no security evidence. M7 multi-node views depend on original fleet source isolation. M8 defense outcome presentation depends on independent Escalator/Warden. Do not equate phone unlock, routing answers or model output with defense authorization. Source-level Sonar CODE_SMELL work (9server,6mobile,2instruction/architecture) is tracked alongside functional corrections.
