@@ -140,7 +140,7 @@ internal class AndroidCloudFilesSources(
     override suspend fun sources() = fileCall {
         requireVisit()
         (listOf(anchor) + pins.all(owner).values.filter { it.serverNodeId != anchor.serverNodeId })
-            .map { CloudFileSource(it.serverNodeId, it.label, it !== anchor) }
+            .map { CloudFileSource(it.serverNodeId, serverProfileLabel(it.label), it !== anchor) }
     }
     override suspend fun addProfile(document: String) = fileCall { requireVisit(); pins.add(owner, anchor, document) }
     override suspend fun forget(sourceId: String) = fileCall {

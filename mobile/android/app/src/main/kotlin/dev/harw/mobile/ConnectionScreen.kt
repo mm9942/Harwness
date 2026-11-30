@@ -218,7 +218,12 @@ internal fun ConnectionScreen(
                 }
                 val profile: @Composable () -> Unit = {
                     val saved = state.profile
-                    SetupCard(Icons.Outlined.Dns, saved?.label ?: "Harw-Server") {
+                    SetupCard(Icons.Outlined.Dns, saved?.label?.let(::serverProfileLabel) ?: "Harw-Server") {
+                        Text(
+                            stringResource(R.string.harw_app_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         if (saved == null) {
                             Text(
                                 "Importiere das Serverprofil, um die Adresse festzulegen und die Identität zu prüfen.",
@@ -418,10 +423,10 @@ private fun ChatgptAccountCard(
     consent?.let { selected ->
         AlertDialog(
             onDismissRequest = { consent = null },
-            title = { Text("ChatGPT mit ${selected.label} verknüpfen?") },
+            title = { Text("ChatGPT mit ${serverProfileLabel(selected.label)} verknüpfen?") },
             text = {
                 Text(
-                    "Fahre nur fort, wenn du ${selected.label} (${selected.endpoint}) kontrollierst. " +
+                    "Fahre nur fort, wenn du ${serverProfileLabel(selected.label)} (${selected.endpoint}) kontrollierst. " +
                         "Harw sendet die freigegebenen ChatGPT-Zugangsdaten an diesen geprüften Server, damit er deine berechtigten Anfragen ausführen kann.",
                 )
             },
@@ -437,7 +442,7 @@ private fun ChatgptAccountCard(
     unlink?.let { selected ->
         AlertDialog(
             onDismissRequest = { unlink = null },
-            title = { Text("ChatGPT von ${selected.label} trennen?") },
+            title = { Text("ChatGPT von ${serverProfileLabel(selected.label)} trennen?") },
             text = { Text("Das entfernt das verknüpfte Konto vom ausgewählten Harw-Server.") },
             dismissButton = { TextButton(onClick = { unlink = null }) { Text("Abbrechen") } },
             confirmButton = {
@@ -457,7 +462,7 @@ private fun ChatgptAccountCard(
             title = { Text("ChatGPT-Abo verfügbar") },
             text = {
                 Text(
-                    "Berechtigte Harw-Anfragen auf ${profile.label} können dein ChatGPT-Abo nutzen. " +
+                    "Berechtigte Harw-Anfragen auf ${serverProfileLabel(profile.label)} können dein ChatGPT-Abo nutzen. " +
                         "Zugriff und Limits verwaltest du in den ChatGPT-Einstellungen.",
                 )
             },
@@ -468,17 +473,17 @@ private fun ChatgptAccountCard(
     SetupCard(Icons.Outlined.AccountCircle, "ChatGPT-Konto") {
         val unavailable = account.unavailable
         val status = when (account.operation) {
-            ChatgptOperation.Checking -> "Konto auf ${profile.label} wird geprüft …"
+            ChatgptOperation.Checking -> "Konto auf ${serverProfileLabel(profile.label)} wird geprüft …"
             ChatgptOperation.Browser -> "Schließe die Anmeldung ab und prüfe den Zugriff in deinem Browser."
             ChatgptOperation.Validating -> "ChatGPT-Autorisierung wird geprüft …"
-            ChatgptOperation.Linking -> "Konto wird mit ${profile.label} verknüpft …"
-            ChatgptOperation.Unlinking -> "Konto wird von ${profile.label} getrennt …"
+            ChatgptOperation.Linking -> "Konto wird mit ${serverProfileLabel(profile.label)} verknüpft …"
+            ChatgptOperation.Unlinking -> "Konto wird von ${serverProfileLabel(profile.label)} getrennt …"
             null -> when {
-                target == null -> "Verbinde dich mit ${profile.label}, um den ChatGPT-Zugriff zu verwalten."
+                target == null -> "Verbinde dich mit ${serverProfileLabel(profile.label)}, um den ChatGPT-Zugriff zu verwalten."
                 unavailable != null -> unavailable
-                account.linked == true -> "Verknüpft mit ${profile.label}"
-                account.linked == false -> "Nutze dein ChatGPT-Abo für berechtigte Harw-Anfragen auf ${profile.label}."
-                else -> "Prüfe, ob ${profile.label} ein ChatGPT-Konto verknüpfen kann."
+                account.linked == true -> "Verknüpft mit ${serverProfileLabel(profile.label)}"
+                account.linked == false -> "Nutze dein ChatGPT-Abo für berechtigte Harw-Anfragen auf ${serverProfileLabel(profile.label)}."
+                else -> "Prüfe, ob ${serverProfileLabel(profile.label)} ein ChatGPT-Konto verknüpfen kann."
             }
         }
         Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)

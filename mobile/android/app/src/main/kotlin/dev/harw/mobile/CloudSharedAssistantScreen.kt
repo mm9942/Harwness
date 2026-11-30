@@ -191,7 +191,7 @@ internal fun CloudSharedAssistantScreen(
                 }
             } else {
                 item {
-                    Text(stringResource(R.string.cloud_shared_assistant_host, owner.profile.label), style = MaterialTheme.typography.labelLarge)
+                    Text(stringResource(R.string.cloud_shared_assistant_host, serverProfileLabel(owner.profile.label)), style = MaterialTheme.typography.labelLarge)
                     Text(stringResource(R.string.cloud_shared_assistant_disclosure))
                 }
                 when (val status = current?.status) {

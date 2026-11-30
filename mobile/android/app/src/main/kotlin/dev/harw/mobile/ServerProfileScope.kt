@@ -4,6 +4,12 @@ import java.security.MessageDigest
 import java.util.Base64
 import uniffi.harw_mobile_ffi.ServerProfile
 
+private val legacyTorProfileLabel = Regex("Harw Tor [0-9]+\\.[0-9]+\\.[0-9]+")
+
+/** Old exported profiles included the exporting app's release in their server name. */
+internal fun serverProfileLabel(label: String): String =
+    if (legacyTorProfileLabel.matches(label)) "Harw Tor" else label
+
 /** Use the same normalized transport identity as Rust's profile and submission cache. */
 internal fun ServerProfile.windowKey(): String {
     val identity = "$endpoint\n$serverNodeId\n$serverPublicKeyHex"

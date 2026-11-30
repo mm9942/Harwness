@@ -118,4 +118,5 @@
     <string name="local_backup_restored">Restored %1$d files.</string>
     <string name="local_backup_failed">Backup could not be completed. Check the file, password and available space.</string>
     <string name="local_backup_disconnect_action">Disconnect local workspace</string>
+    <string name="harw_app_version">App version %1$s (%2$d)</string>
 </resources>

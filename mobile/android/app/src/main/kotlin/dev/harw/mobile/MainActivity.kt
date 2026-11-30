@@ -513,7 +513,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     cloudLibrary.visible === openLibrary && currentCloudLibraryTarget(target) &&
                         !isFinishing && lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED
                 },
-                server = target.profile.label,
+                server = serverProfileLabel(target.profile.label),
                 photo = cloudLibrary.photo,
                 pickerBusy = cloudLibrary.request != null,
                 onPick = { revision -> pickCloudLibraryPhoto(openLibrary, revision) },

@@ -222,7 +222,7 @@ internal fun CloudAssistantScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Text("Server: ${owner.profile.label}", style = MaterialTheme.typography.labelLarge)
+                Text("Server: ${serverProfileLabel(owner.profile.label)}", style = MaterialTheme.typography.labelLarge)
                 Text("Dieser Verlauf gehört nur zum Cloud-Assistenten. Lokale Inhalte werden nicht übernommen.")
                 if (owner.sharedSupported) {
                     OutlinedButton(
