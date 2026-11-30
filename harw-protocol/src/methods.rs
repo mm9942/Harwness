@@ -265,6 +265,10 @@ mod tests {
 
 /// Read-only export catalog, directory, open, and cancel controls.
 pub const METHOD_CLOUD_FILES: &str = "cloud.files";
+/// Read-only, feature-gated security snapshot.
+pub const METHOD_DOD_SNAPSHOT: &str = "dod.snapshot";
+/// Answer one exact operator triage question; never a Warden action.
+pub const METHOD_DOD_ASK_ANSWER: &str = "dod.ask.answer";
 pub const METHOD_CLOUD_FILE_CHUNK: &str = "cloud.files.chunk";
 /// Device/profile-scoped encrypted library, separately negotiated at minor 5.
 pub const METHOD_CLOUD_LIBRARY: &str = "cloud.library";

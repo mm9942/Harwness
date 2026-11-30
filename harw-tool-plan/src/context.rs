@@ -46,6 +46,10 @@ pub fn pinned_plan_fragment(doc: &PinnedPlanDoc) -> ContextFragment {
 }
 
 impl ContextProvider for PinnedPlanContextProvider {
+    fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
+        Some(&[PINNED_PLAN_NAMESPACE])
+    }
+
     fn contribute<'a>(&'a self, _ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
         let fragment = self.pinned.get().map(|doc| pinned_plan_fragment(&doc));
         Box::pin(async move { fragment.into_iter().collect() })

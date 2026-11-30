@@ -9,6 +9,7 @@ pub mod agent_tree;
 pub mod approvals;
 pub mod cloud_files;
 pub mod cloud_library;
+pub mod dod;
 pub mod events;
 pub mod items;
 pub mod media;

@@ -173,6 +173,72 @@ pub fn lines_after(tail: FindingsTail, cursor: Option<&FindingsCursor>) -> Findi
     }
 }
 
+/// A bounded cursor page. Unlike FindingsSince, its cursor never advances
+/// past a row omitted by the page limit. Legacy rows cannot be replayed
+/// reliably; they are represented by a gap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingsReplayPage {
+    pub lines: Vec<FindingLine>,
+    pub cursor: Option<FindingsCursor>,
+    pub gap: bool,
+    pub more: bool,
+}
+
+/// Page the retained export with explicit continuity checks. Consumers must
+/// treat a gap as loss of coverage, not as a clean empty result. A cursor
+/// does not authenticate the export; the caller checks provenance.
+#[must_use]
+pub fn replay_page(tail: FindingsTail, after: Option<&FindingsCursor>, limit: usize) -> FindingsReplayPage {
+    let since = lines_after(tail, after);
+    let mut gap = since.gap || (after.is_none() && since.truncated);
+    if let (Some(old), Some(head)) = (after, since.cursor.as_ref()) {
+        if head.instance == old.instance && head.seq < old.seq {
+            gap = true;
+        }
+    }
+    let mut cursor = after.cloned();
+    let mut lines = Vec::new();
+    let mut more = false;
+    let limit = limit.clamp(1, 64);
+    let mut seen_instances = std::collections::BTreeSet::new();
+    if let Some(old) = &cursor {
+        seen_instances.insert(old.instance.clone());
+    }
+    for line in since.lines {
+        let Some(position) = FindingsCursor::of(&line) else {
+            gap = true;
+            continue;
+        };
+        if let Some(old) = &cursor {
+            if old.instance == position.instance && position.seq <= old.seq {
+                gap = true;
+                continue;
+            }
+        }
+        if lines.len() == limit {
+            more = true;
+            break;
+        }
+        if let Some(old) = &cursor {
+            if old.instance == position.instance {
+                if old.seq.checked_add(1) != Some(position.seq) {
+                    gap = true;
+                }
+            } else if position.seq != 1 || !seen_instances.insert(position.instance.clone()) {
+                gap = true;
+            }
+        } else {
+            if position.seq != 1 {
+                gap = true;
+            }
+            seen_instances.insert(position.instance.clone());
+        }
+        cursor = Some(position);
+        lines.push(line);
+    }
+    FindingsReplayPage { lines, cursor, gap, more }
+}
+
 /// Reads the findings export and returns the lines after `cursor`.
 ///
 /// [`read_findings_tail`] (at most `max_bytes`, clamped to
@@ -338,6 +404,29 @@ mod tests {
         );
         assert!(since.truncated && !since.gap);
         assert_eq!(since.cursor, None);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_page_does_not_skip_the_next_page() -> TestResult {
+        let rows = vec![v3(OLD, 1)?, v3(OLD, 2)?, v3(OLD, 3)?, v3(NEW, 1)?];
+        let first = replay_page(tail(rows.clone()), None, 2);
+        assert_eq!(first.cursor, Some(cursor(OLD, 2)));
+        assert!(first.more && !first.gap);
+        let second = replay_page(tail(rows), first.cursor.as_ref(), 2);
+        assert_eq!(second.cursor, Some(cursor(NEW, 1)));
+        assert_eq!(second.lines.len(), 2);
+        assert!(!second.more && !second.gap);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_page_flags_missing_sequences_and_legacy_rows() -> TestResult {
+        let rows = vec![v3(OLD, 1)?, v3(OLD, 3)?, v1("f-1")?];
+        let page = replay_page(tail(rows), Some(&cursor(OLD, 1)), 4);
+        assert!(page.gap);
+        assert_eq!(page.cursor, Some(cursor(OLD, 3)));
+        assert_eq!(page.lines.len(), 1);
         Ok(())
     }
 

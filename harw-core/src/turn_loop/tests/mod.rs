@@ -810,6 +810,68 @@ fn make_session(
 // collect_tools filter tests
 // ------------------------------------------------------------------
 
+struct CountingContextSource {
+    calls: Arc<AtomicUsize>,
+}
+
+impl harw_extension_api::ContextProvider for CountingContextSource {
+    fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
+        Some(&["test.first", "test.second"])
+    }
+
+    fn contribute<'a>(
+        &'a self,
+        _ctx: &'a TurnInputContext,
+    ) -> harw_extension_api::ExtFuture<'a, Vec<harw_extension_api::ContextFragment>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ["test.first", "test.second"]
+                .into_iter()
+                .map(|label| harw_extension_api::ContextFragment {
+                    label: label.to_owned(),
+                    content: "fixture".to_owned(),
+                })
+                .collect()
+        })
+    }
+}
+
+#[tokio::test]
+async fn context_provider_skips_only_when_all_declared_labels_are_disabled() -> TestResult {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut activation = SessionActivation::new(ToolProfile::Full);
+    activation.disable_context("test.first");
+    for fully_disabled in [false, true] {
+        let mut current = activation.clone();
+        if fully_disabled {
+            current.disable_context("test.second");
+        }
+        let registry = ExtensionRegistryBuilder::default()
+            .context_provider(Arc::new(CountingContextSource {
+                calls: Arc::clone(&calls),
+            }))
+            .map_err(ctx("register context source"))?
+            .build();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let session =
+            AgentSession::new(AgentRole::Assistant, None, registry, tx).with_activation(current);
+        let input = TurnInputContext {
+            session_id: session.id().clone(),
+            turn_id: harw_types::TurnId::new(),
+            metadata: serde_json::Value::Null,
+        };
+        let fragments = gather_context(&session, &input).await;
+        if fully_disabled {
+            assert!(fragments.is_empty());
+        } else {
+            assert_eq!(fragments.len(), 1);
+            assert_eq!(fragments[0].label.as_str(), "test.second");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
+
 async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
     let turn_id = harw_types::TurnId::new();
     let input = TurnInputContext {

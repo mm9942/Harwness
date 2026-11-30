@@ -5410,8 +5410,9 @@ fn mention_popup_opens_and_accept_replaces_token() -> TestResult {
 
 #[test]
 fn expand_mentions_without_root_keeps_text() {
-    let (text, note) = expand_mentions_for_turn("", "hallo @datei.rs");
+    let (text, file_context, note) = expand_mentions_for_turn("", "hallo @datei.rs");
     assert_eq!(text, "hallo @datei.rs");
+    assert!(file_context.is_empty());
     assert!(note.is_none());
 }
 

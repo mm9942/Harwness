@@ -223,6 +223,9 @@ impl UpgradeHandler {
         };
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         if let Some(ingress) = files_ingress {
+            let dod_identity = port.identity().clone();
+            let dod_mapper = Arc::clone(&self.mapper);
+            port.bind_dod_read(&ingress, Arc::new(move || dod_mapper.dod_owner_current(&dod_identity)));
             let identity = port.identity().clone();
             let mapper = Arc::clone(&self.mapper);
             port.bind_cloud_files(&ingress, Arc::new(move |owner_only| {

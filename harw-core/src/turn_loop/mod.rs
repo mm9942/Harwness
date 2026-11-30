@@ -621,6 +621,12 @@ pub async fn gather_context(
     let activation = session.activation();
     let mut fragments = Vec::new();
     for provider in session.registry().context_providers() {
+        if provider.declared_fragment_labels().is_some_and(|labels| {
+            labels.iter().all(|label| !activation.is_context_enabled(label))
+        }) {
+            tracing::debug!(provider = provider.namespace(), "context.provider_disabled");
+            continue;
+        }
         let contributed = provider.contribute_v2(ctx).await;
         for fragment in contributed {
             let label_str = fragment.label.as_str();
@@ -1137,6 +1143,13 @@ fn extract_thinking_text(reasoning: &OpaqueReasoning) -> Option<String> {
 /// # Concurrency
 /// `async`; no locks held across `.await` points.
 pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
+    load_instructions_inner(session, None).await
+}
+
+async fn load_instructions_inner(
+    session: &AgentSession,
+    effective_tools: Option<&[&str]>,
+) -> LoadedInstructions {
     let activation = session.activation();
     let mut combined = LoadedInstructions::default();
     for (provider_idx, provider) in session
@@ -1145,7 +1158,10 @@ pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
         .iter()
         .enumerate()
     {
-        let loaded = provider.load().await;
+        let loaded = match effective_tools {
+            Some(tools) => provider.load_for_tools(tools).await,
+            None => provider.load().await,
+        };
         // System prompt: first non-empty one wins with label "baseline";
         // subsequent providers' system_prompts are implicitly labelled
         // "extra_<n>" and skipped if already combined (existing logic).
@@ -1158,7 +1174,11 @@ pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
         // Fragments: each gets a deterministic label for filtering.
         for (frag_idx, fragment) in loaded.fragments.into_iter().enumerate() {
             let label = format!("fragment_{provider_idx}_{frag_idx}");
-            if activation.is_instructions_enabled(&label) {
+            if activation.is_instructions_enabled(&label)
+                && provider
+                    .fragment_id(frag_idx)
+                    .is_none_or(|id| activation.is_instructions_enabled(id))
+            {
                 combined.fragments.push(fragment);
             }
         }
@@ -2502,7 +2522,10 @@ async fn run_turn_with_approvals(
     // Hydrate it before appending the new user item so the model sees the
     // complete transcript and the live session remains the single append
     // authority for the rest of this turn.
-    let has_user_input = input.user_text.is_some() || !input.user_images.is_empty() || !input.files.is_empty();
+    let has_user_input = input.user_text.is_some()
+        || !input.user_images.is_empty()
+        || !input.files.is_empty()
+        || !input.file_context.is_empty();
     if has_user_input && session.history().is_empty() {
         let history = match store.load_history(session.id()).await {
             Ok(history) => history,
@@ -2539,7 +2562,7 @@ async fn run_turn_with_approvals(
             session.set_active_turn_control(control.clone());
         }
         let text = input.user_text.unwrap_or_default();
-        if input.user_images.is_empty() && input.files.is_empty() {
+        if input.user_images.is_empty() && input.files.is_empty() && input.file_context.is_empty() {
             session.history_mut().push_user_text(text);
         } else {
             session
@@ -3500,10 +3523,29 @@ async fn drive_turn(
         // Emit model.request event: geschätzte Request-Größe (System-Prompt,
         // Instruktions-Fragmente, Datenblock, Verlauf, Tool-Schemas) — dieselbe
         // Byte-Zahl, mit der die Kalibrierung nach der Antwort nachgeführt wird.
-        let estimated_bytes = crate::context_budget::estimate_request_bytes(&request);
+        let request_size = crate::context_budget::request_size_breakdown(&request);
+        let estimated_bytes = request_size.total_bytes();
+        let mut request_diagnostics = harw_types::RequestDiagnostics {
+            size: request_size,
+            estimated_prompt_tokens: estimated_tokens,
+            offered_tools: u32::try_from(request.tools.len()).unwrap_or(u32::MAX),
+            included_fragments: u32::try_from(request.context_assembly.included_fragment_labels.len())
+                .unwrap_or(u32::MAX),
+            omitted_fragments: u32::try_from(request.context_assembly.omitted_fragment_labels.len())
+                .unwrap_or(u32::MAX),
+            history_items_dropped: u32::try_from(history_items_dropped).unwrap_or(u32::MAX),
+            observed_usage: None,
+        };
         tracing::info!(
             size_bytes = estimated_bytes,
             estimated_tokens,
+            system_bytes = request_size.system_bytes,
+            instruction_bytes = request_size.instruction_bytes,
+            data_bytes = request_size.data_bytes,
+            history_bytes = request_size.history_bytes,
+            media_bytes = request_size.media_bytes,
+            tool_schema_bytes = request_size.tool_schema_bytes,
+            legacy_context_bytes = request_size.legacy_context_bytes,
             "model.request"
         );
 
@@ -3604,6 +3646,11 @@ async fn drive_turn(
                 final_round: true,
             },
         );
+        // A provider with no usage reporting returns the default aggregate.
+        // Do not present this as measured zero prompt or cache tokens.
+        if response.usage != harw_types::TokenUsage::default() {
+            request_diagnostics.observed_usage = Some(response.usage.clone());
+        }
         emit(
             session,
             TurnEvent::ContextUpdated {
@@ -3617,6 +3664,7 @@ async fn drive_turn(
                 estimated_next_tokens: (budget.window_tokens > 0).then_some(estimated_tokens),
                 threshold_tokens: budget.threshold_tokens,
                 reserve_tokens: (budget.window_tokens > 0).then_some(budget.reserve_tokens),
+                diagnostics: Some(request_diagnostics),
             },
         );
 

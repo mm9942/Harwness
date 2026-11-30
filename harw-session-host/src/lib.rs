@@ -47,6 +47,7 @@ pub mod durable_approvals;
 pub mod cloud_assistant;
 pub mod membership;
 pub mod durable_replay;
+pub mod dod_read;
 pub mod error;
 pub mod fanout;
 pub mod host;

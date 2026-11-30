@@ -5755,6 +5755,10 @@ impl MemoryFactsContextProvider {
 }
 
 impl ContextProvider for MemoryFactsContextProvider {
+    fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
+        Some(&["memory.facts.preferences", "memory.files.known"])
+    }
+
     /// Eigener Namensraum der Gedächtnis-Fragmente.
     fn namespace(&self) -> &'static str {
         MEMORY_FACTS_NAMESPACE

@@ -34,5 +34,6 @@ Parallel lanes: D1/D4 design, T1, and R1 design. D4 changes must not be coupled 
 - [Remote commands and tools](03-commands-tools.md)
 - [Client and deployment](04-clients-deployment.md)
 - [Verification and ledger](05-verification.md)
+- [Mobile DoD Security Center, alerts and operator inbox](06-mobile-dod.md)
 
 Existing governing plans: PL-97, PL-100, PL-65, PL-99, R18. This is a continuation, not a replacement. Preserve unsafe_code=forbid, existing release/package gates, small Warden TCB, and separate human/agent/admin capabilities.

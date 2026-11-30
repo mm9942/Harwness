@@ -180,6 +180,10 @@ impl RepoTreeContextProvider {
 }
 
 impl ContextProvider for RepoTreeContextProvider {
+    fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
+        Some(&[REPO_TREE_LABEL])
+    }
+
     /// Liefert genau ein Fragment [`REPO_TREE_LABEL`], oder keines, wenn die
     /// Wurzel nicht indexiert werden konnte.
     fn contribute<'a>(&'a self, _ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {

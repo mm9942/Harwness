@@ -1899,6 +1899,8 @@ impl MobileCore {
         if !link.backend.features().iter().any(|f| f == feature) {
             let detail = if feature == features::STEPUP {
                 crate::manage::NO_STEPUP_DETAIL
+            } else if feature == features::DOD_READ_V1 {
+                "DoD read was not granted"
             } else {
                 crate::manage::NO_MANAGE_DETAIL
             };
@@ -2448,6 +2450,11 @@ fn requested_features() -> Vec<String> {
         features::EXACT_REWIND_RECEIPT_V1,
         features::EXACT_TURN_INTERRUPT_V1,
         features::CLOUD_LIBRARY_V1,
+        features::DOD_READ_V1,
+        features::DOD_VERDICTS_V1,
+        features::DOD_FEED_V1,
+        features::DOD_INBOX_V1,
+        features::DOD_ANSWER_V1,
         features::MANUAL_CLOUD_WORK_V1,
     ]
     .iter()

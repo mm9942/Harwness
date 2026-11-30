@@ -16,29 +16,56 @@ use crate::context_budget::ContextAssembly;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FragmentFacts {
     label: String,
+    section: String,
     provider: String,
+    namespace: String,
+    produced_at: jiff::Timestamp,
     trust: &'static str,
+    stability: harw_context::Stability,
+    digest: harw_types::ContentDigest,
     bytes: u64,
     tokens: u32,
 }
 
-/// Merkt sich die Fakten der gesammelten Fragmente, bevor die Montage sie
-/// verbraucht.
-pub(crate) fn snapshot(fragments: &[Fragment]) -> Vec<FragmentFacts> {
-    fragments
-        .iter()
-        .map(|fragment| FragmentFacts {
+impl FragmentFacts {
+    /// Compare source and content identity, not cost (the assembler may raise
+    /// it to a rendered-size floor). Digests are used only in-memory.
+    fn same_identity(&self, other: &Self) -> bool {
+        self.label == other.label
+            && self.section == other.section
+            && self.provider == other.provider
+            && self.namespace == other.namespace
+            && self.produced_at == other.produced_at
+            && self.trust == other.trust
+            && self.stability == other.stability
+            && self.digest == other.digest
+            && self.bytes == other.bytes
+    }
+
+    pub(crate) fn from_fragment(fragment: &Fragment) -> Self {
+        Self {
             label: fragment.label.as_str().to_owned(),
+            section: fragment.section.as_str().to_owned(),
             provider: fragment.origin.provider.clone(),
+            namespace: fragment.origin.namespace.clone(),
+            produced_at: fragment.origin.produced_at,
             trust: match fragment.trust {
                 harw_context::TrustClass::Instruction => "instruction",
                 harw_context::TrustClass::Evidence => "evidence",
                 harw_context::TrustClass::Data => "data",
             },
+            stability: fragment.stability,
+            digest: harw_types::ContentDigest::of(fragment.body.as_bytes()),
             bytes: u64::try_from(fragment.body.len()).unwrap_or(u64::MAX),
             tokens: fragment.cost.0,
-        })
-        .collect()
+        }
+    }
+}
+
+/// Merkt sich die Fakten der gesammelten Fragmente, bevor die Montage sie
+/// verbraucht.
+pub(crate) fn snapshot(fragments: &[Fragment]) -> Vec<FragmentFacts> {
+    fragments.iter().map(FragmentFacts::from_fragment).collect()
 }
 
 /// Baut die Ledger-Einträge eines Turns: je Fragment `Offered` oder
@@ -48,16 +75,26 @@ pub(crate) fn entries_for_turn(
     turn_id: &str,
     facts: &[FragmentFacts],
     assembly: &ContextAssembly,
+    selected: Option<&[FragmentFacts]>,
 ) -> Vec<LedgerEntry> {
     let omitted: HashSet<&str> = assembly
         .omitted_fragment_labels
         .iter()
         .map(String::as_str)
         .collect();
+    let mut remaining = selected.map(|facts| facts.iter().collect::<Vec<_>>());
     facts
         .iter()
         .map(|fact| {
-            let is_omitted = omitted.contains(fact.label.as_str());
+            let admitted = remaining.as_mut().and_then(|available| {
+                let index = available.iter().position(|f| f.same_identity(fact))?;
+                Some(available.swap_remove(index))
+            });
+            let is_omitted = if selected.is_some() {
+                admitted.is_none()
+            } else {
+                omitted.contains(fact.label.as_str())
+            };
             let kind = if is_omitted {
                 LedgerKind::Omitted
             } else {
@@ -67,7 +104,7 @@ pub(crate) fn entries_for_turn(
             entry.provider = Some(fact.provider.clone());
             entry.trust = Some(fact.trust.to_owned());
             entry.bytes = Some(fact.bytes);
-            entry.tokens = Some(fact.tokens);
+            entry.tokens = Some(admitted.map_or(fact.tokens, |f| f.tokens));
             if is_omitted {
                 let reason = assembly
                     .omission_reasons
@@ -88,8 +125,9 @@ pub(crate) fn record_turn(
     turn_id: &str,
     facts: &[FragmentFacts],
     assembly: &ContextAssembly,
+    selected: Option<&[FragmentFacts]>,
 ) {
-    let entries = entries_for_turn(session_id, turn_id, facts, assembly);
+    let entries = entries_for_turn(session_id, turn_id, facts, assembly, selected);
     if !entries.is_empty() {
         sink.record(&entries);
     }
@@ -103,8 +141,13 @@ mod tests {
     fn facts(label: &str) -> FragmentFacts {
         FragmentFacts {
             label: label.to_owned(),
+            section: "legacy.v1".to_owned(),
             provider: "memory".to_owned(),
+            namespace: "memory".to_owned(),
+            produced_at: jiff::Timestamp::UNIX_EPOCH,
             trust: "data",
+            stability: harw_context::Stability::Fresh,
+            digest: harw_types::ContentDigest::of(label.as_bytes()),
             bytes: 10,
             tokens: 3,
         }
@@ -119,7 +162,7 @@ mod tests {
             ..ContextAssembly::default()
         };
         let ledger = MemoryLedger::new();
-        record_turn(&ledger, "s", "t", &[facts("a"), facts("b")], &assembly);
+        record_turn(&ledger, "s", "t", &[facts("a"), facts("b")], &assembly, None);
         let all = ledger.entries();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].kind, LedgerKind::Offered);
@@ -129,9 +172,28 @@ mod tests {
     }
 
     #[test]
+    fn selected_identity_distinguishes_duplicate_labels() {
+        let first = facts("shared");
+        let mut second = first.clone();
+        second.provider = "other".to_owned();
+        let mut admitted = second.clone();
+        admitted.tokens = 50;
+        let assembly = ContextAssembly {
+            included_fragment_labels: vec!["shared".to_owned()],
+            omitted_fragment_labels: vec!["shared".to_owned()],
+            omission_reasons: vec![("shared".to_owned(), "superseded".to_owned())],
+            ..ContextAssembly::default()
+        };
+        let entries = entries_for_turn("s", "t", &[first, second], &assembly, Some(&[admitted]));
+        assert_eq!(entries[0].kind, LedgerKind::Omitted);
+        assert_eq!(entries[1].kind, LedgerKind::Offered);
+        assert_eq!(entries[1].tokens, Some(50));
+    }
+
+    #[test]
     fn an_empty_turn_writes_nothing() {
         let ledger = MemoryLedger::new();
-        record_turn(&ledger, "s", "t", &[], &ContextAssembly::default());
+        record_turn(&ledger, "s", "t", &[], &ContextAssembly::default(), None);
         assert!(ledger.entries().is_empty());
     }
 }

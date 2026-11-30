@@ -53,7 +53,7 @@ pub use security::{
     AuthStrength, SecurityClaims, SecurityContext, SecurityContextError, SecurityContextIssuer,
     SecurityContextSummary, TrustZone,
 };
-pub use usage::TokenUsage;
+pub use usage::{RequestDiagnostics, RequestSizeBreakdown, TokenUsage};
 
 #[cfg(test)]
 mod tests {
