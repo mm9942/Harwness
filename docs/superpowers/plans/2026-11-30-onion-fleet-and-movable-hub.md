@@ -84,7 +84,7 @@
 - [x] Wire the builder to Task 2's connector and implement source-bound session references. Add an additive feature-gated facade entry if promised by existing facade conventions.
 - [x] Verify existing Unix remote tests and an external-style Onion consumer fixture. Include two independently authenticated sources and terminal pin errors. Commit.
 
-Task3 source and focused corrections through233d994e have a clean independent review. Actual positive Tor execution remains a final integration gate; its public fixture was compiled and explicitly ignored. Automatic redial and durable scope/recovery remain Task4.
+Task 3 source and focused corrections through 233d994e have a clean independent review. Actual positive Tor execution remains a final integration gate; its public fixture was compiled and explicitly ignored. Automatic redial and durable scope/recovery remain Task4.
 
 ### Task 4: Actual reconnect, consumed cursors and durable operation outcomes
 
