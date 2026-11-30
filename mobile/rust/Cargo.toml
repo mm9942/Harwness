@@ -113,4 +113,4 @@ harw-session-host = { path = "../../harw-session-host" }
 harw-session-store = { path = "../../harw-session-store" }
 harw-session-ws = { path = "../../harw-session-ws" }
 tempfile = "3.27.0"
-qrcode = { version = "0.15", default-features = false }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
