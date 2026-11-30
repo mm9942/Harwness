@@ -1458,6 +1458,19 @@ pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
                 ToolSpec::Function(f) => &f.name,
             };
             if activation.is_tool_enabled(tool_name) {
+                let spec = if session.compact_tool_schemas() {
+                    match provider.model_tool_spec(tool_name) {
+                        Some(projected) => {
+                            harw_tools::model_schema::authored_model_spec(&spec, projected)
+                                .map_err(|_| CoreError::InvalidToolProjection {
+                                    name: spec.name().to_owned(),
+                                })?
+                        }
+                        None => compact_tool_spec(spec),
+                    }
+                } else {
+                    spec
+                };
                 specs.push(spec);
             }
         }
@@ -1466,90 +1479,24 @@ pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
     // byte-identisches Tool-Array über Runden hinweg; die Registrierungs-
     // reihenfolge der `ToolProvider` ist dafür kein verlässliches Kriterium.
     specs.sort_by(|a, b| a.name().cmp(b.name()));
-    // Runde 7, Teil L9: kleine Kontextfenster bekommen kompakte Schemas
-    // (deterministisch, damit der Prompt-Cache stabil bleibt).
-    if session.compact_tool_schemas() {
-        specs = specs.into_iter().map(compact_tool_spec).collect();
-    }
     Ok(specs)
 }
 
-/// Höchstlänge (Zeichen) einer Werkzeugbeschreibung im kompakten Schema.
+/// Historical authoring hint for concise tool help; never a truncation boundary.
 pub const COMPACT_TOOL_DESCRIPTION_CHARS: usize = 160;
 
-/// Höchstlänge (Zeichen) einer Parameterbeschreibung im kompakten Schema.
+/// Historical authoring hint for parameter help; validation prose is never cut.
 pub const COMPACT_PARAMETER_DESCRIPTION_CHARS: usize = 80;
 
-/// Kompakte Form eines Werkzeugschemas für kleine Kontextfenster (Runde 7,
-/// Teil L9).
+/// Compatibility fallback for a tool without explicitly authored concise help.
 ///
-/// # Beschreibung
-/// Kürzt die Werkzeugbeschreibung auf ihren ersten Satz (höchstens
-/// [`COMPACT_TOOL_DESCRIPTION_CHARS`] Zeichen) und jede Parameter-
-/// beschreibung rekursiv auf [`COMPACT_PARAMETER_DESCRIPTION_CHARS`]
-/// Zeichen. Namen, Typen, `required`, `enum` und Vorgaben bleiben — der
-/// Vertrag des Werkzeugs ändert sich nicht.
-///
-/// # Arguments
-/// - `spec` (`ToolSpec`): das vollständige Schema.
-///
-/// # Returns
-/// Das kompakte Schema.
+/// Descriptions can contain essential validation and effect conditions, so a
+/// sentence/character limit cannot safely derive a shorter semantic contract.
+/// The provider's `model_tool_spec` is used by collect_tools when available.
+/// Otherwise retain the complete spec, including nested parameter help.
 #[must_use]
 pub fn compact_tool_spec(spec: ToolSpec) -> ToolSpec {
-    match spec {
-        ToolSpec::Function(mut function) => {
-            function.description = compact_text(
-                first_sentence(&function.description),
-                COMPACT_TOOL_DESCRIPTION_CHARS,
-            );
-            compact_schema_descriptions(&mut function.parameters);
-            ToolSpec::Function(function)
-        }
-    }
-}
-
-/// Der erste Satz eines Textes (bis einschließlich `. `, sonst alles).
-fn first_sentence(text: &str) -> &str {
-    let trimmed = text.trim();
-    match trimmed.find(". ") {
-        Some(index) => &trimmed[..=index],
-        None => trimmed,
-    }
-}
-
-/// Kürzt auf `max` Zeichen (mit „…").
-fn compact_text(text: &str, max: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single_line.chars().count() <= max {
-        return single_line;
-    }
-    let mut out: String = single_line.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-/// Kürzt Parameterbeschreibungen rekursiv (Runde 7, Teil L9).
-fn compact_schema_descriptions(schema: &mut JsonSchema) {
-    if let Some(description) = schema.description.take() {
-        schema.description = Some(compact_text(
-            &description,
-            COMPACT_PARAMETER_DESCRIPTION_CHARS,
-        ));
-    }
-    if let Some(properties) = schema.properties.as_mut() {
-        for property in properties.values_mut() {
-            compact_schema_descriptions(property);
-        }
-    }
-    if let Some(items) = schema.items.as_mut() {
-        compact_schema_descriptions(items);
-    }
-    if let Some(variants) = schema.any_of.as_mut() {
-        for variant in variants.iter_mut() {
-            compact_schema_descriptions(variant);
-        }
-    }
+    spec
 }
 
 /// Sucht den zuständigen `ToolExecutor` für einen Tool-Namen.

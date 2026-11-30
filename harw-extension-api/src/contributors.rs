@@ -90,6 +90,13 @@ pub type ExtFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Stellt Tools bereit.
 pub trait ToolProvider: Send + Sync {
     fn tools(&self) -> Vec<ToolSpec>;
+    /// Explicitly authored concise model help for an already admitted tool.
+    /// Return None to preserve its full spec. The core validates exact callable
+    /// schema/name/strictness parity and never derives help by truncating text.
+    /// This does not activate a tool or change permissions/approvals.
+    fn model_tool_spec(&self, _name: &ToolName) -> Option<ToolSpec> {
+        None
+    }
     fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>>;
     /// Whether independent calls to this tool may run concurrently. Defaults
     /// to false: tool side effects are presumed non-commutative unless a

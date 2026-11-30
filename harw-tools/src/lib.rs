@@ -26,6 +26,7 @@ pub mod context_load;
 pub mod error;
 pub mod executor;
 pub mod lifetime_guard;
+pub mod model_schema;
 pub mod output;
 pub mod provider_macro;
 pub mod sandbox_guard;

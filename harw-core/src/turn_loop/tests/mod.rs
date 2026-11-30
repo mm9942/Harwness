@@ -8935,7 +8935,32 @@ fn normalization_uses_the_tool_schema_and_skips_unknown_tools() {
 // --- Runde 7, Teil L9: kompakte Werkzeugschemas -----------------------
 
 #[test]
-fn compact_tool_specs_shorten_descriptions_but_keep_the_contract() {
+fn compact_tool_fallback_preserves_effect_and_argument_conditions() {
+    let spec = ToolSpec::Function(FunctionToolSpec {
+        name: ToolName::new("workspace.change"),
+        description: "Changes a workspace. Requires explicit approval and never accepts a path outside the selected workspace.".to_owned(),
+        parameters: JsonSchema {
+            properties: Some(std::collections::BTreeMap::from([
+                ("path".to_owned(), JsonSchema {
+                    description: Some(format!("{} Never use absolute paths or parent traversal.", "A workspace-relative location. ".repeat(4))),
+                    schema_type: Some(JsonSchemaType::String),
+                    ..JsonSchema::default()
+                }),
+            ])),
+            required: Some(vec!["path".to_owned()]),
+            ..JsonSchema::default()
+        },
+        strict: true,
+    });
+    assert_eq!(
+        compact_tool_spec(spec.clone()),
+        spec,
+        "unauthored compaction must not discard effect or validation conditions"
+    );
+}
+
+#[test]
+fn unauthored_compact_tool_spec_keeps_complete_descriptions_and_contract() {
     let mut properties = std::collections::BTreeMap::new();
     properties.insert(
         "path".to_owned(),
@@ -8957,7 +8982,10 @@ fn compact_tool_specs_shorten_descriptions_but_keep_the_contract() {
         strict: false,
     });
     let ToolSpec::Function(compact) = compact_tool_spec(spec);
-    assert_eq!(compact.description, "Liest eine Datei.");
+    assert_eq!(
+        compact.description,
+        "Liest eine Datei. Weitere lange Erklärungen folgen hier."
+    );
     assert_eq!(compact.parameters.required, Some(vec!["path".to_owned()]));
     let path = compact
         .parameters
@@ -8966,7 +8994,7 @@ fn compact_tool_specs_shorten_descriptions_but_keep_the_contract() {
         .and_then(|properties| properties.get("path"))
         .and_then(|path| path.description.clone())
         .unwrap_or_default();
-    assert_eq!(path.chars().count(), COMPACT_PARAMETER_DESCRIPTION_CHARS);
+    assert_eq!(path, "x".repeat(200));
 }
 
 #[test]
@@ -8980,6 +9008,57 @@ fn collect_tools_compacts_only_when_the_session_asks_for_it() -> TestResult {
     assert_eq!(
         compact.first().map(|spec| spec.name().to_owned()),
         Some("fs.read".to_owned())
+    );
+    Ok(())
+}
+
+struct AuthoredProjectionProvider {
+    change_contract: bool,
+}
+
+impl ToolProvider for AuthoredProjectionProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        StubToolProvider::with_names(&["fs.read"]).tools()
+    }
+
+    fn model_tool_spec(&self, _name: &ToolName) -> Option<ToolSpec> {
+        let mut spec = self.tools().into_iter().next()?;
+        let ToolSpec::Function(function) = &mut spec;
+        function.description = "Reads selected workspace data only.".into();
+        if self.change_contract {
+            function.strict = true;
+        }
+        Some(spec)
+    }
+
+    fn executor(&self, _name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+        None
+    }
+}
+
+#[test]
+fn collect_tools_uses_only_admitted_authored_projection_and_rejects_contract_drift() -> TestResult {
+    let provider = Arc::new(AuthoredProjectionProvider {
+        change_contract: false,
+    });
+    let mut session = make_session(provider, SessionActivation::new(ToolProfile::Full));
+    let full = collect_tools(&session).map_err(ctx("full spec"))?;
+    session.set_compact_tool_schemas(true);
+    let projected = collect_tools(&session).map_err(ctx("authored spec"))?;
+    assert_ne!(projected, full);
+    let mut session = make_session(
+        Arc::new(AuthoredProjectionProvider {
+            change_contract: true,
+        }),
+        SessionActivation::new(ToolProfile::Full),
+    );
+    assert!(
+        collect_tools(&session).is_ok(),
+        "unused projection cannot affect the full catalog"
+    );
+    session.set_compact_tool_schemas(true);
+    assert!(
+        matches!(collect_tools(&session), Err(CoreError::InvalidToolProjection { name }) if name == "fs.read")
     );
     Ok(())
 }
