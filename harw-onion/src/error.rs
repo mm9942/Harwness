@@ -22,10 +22,29 @@ pub enum OnionStage {
     Dial,
 }
 
+/// Classification of a Tor operation's failure for connection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OnionFailureKind {
+    Configuration,
+    AuthorityDenied,
+    Protocol,
+    Unavailable,
+    Timeout,
+}
+
 /// Errors of the onion transport.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OnionError {
+    /// An Arti operation failed, with its typed source retained.
+    #[cfg(feature = "client")]
+    #[error("tor {stage:?}: {source}")]
+    Arti {
+        stage: OnionStage,
+        #[source]
+        source: arti_client::Error,
+    },
     /// The locator text is not a valid v3 onion locator.
     #[error("invalid onion locator: {0}")]
     InvalidLocator(&'static str),
@@ -66,6 +85,8 @@ impl OnionError {
     #[must_use]
     pub const fn stage(&self) -> OnionStage {
         match self {
+            #[cfg(feature = "client")]
+            Self::Arti { stage, .. } => *stage,
             Self::InvalidLocator(_) | Self::Config(_) => OnionStage::Configuration,
             Self::CryptoProvider | Self::Runtime(_) => OnionStage::Runtime,
             Self::Bootstrap(_) | Self::BootstrapTimeout(_) => OnionStage::Bootstrap,
@@ -74,5 +95,55 @@ impl OnionError {
             Self::Service(_) => OnionStage::Service,
             Self::Connect(_) | Self::ConnectTimeout(_) => OnionStage::Dial,
         }
+    }
+
+    /// Only typed availability and timeout verdicts permit another attempt.
+    #[must_use]
+    pub fn failure_kind(&self) -> OnionFailureKind {
+        match self {
+            Self::BootstrapTimeout(_) | Self::ConnectTimeout(_) => OnionFailureKind::Timeout,
+            #[cfg(feature = "client")]
+            Self::Arti { source, .. } => {
+                use arti_client::HasKind;
+                classify_arti_failure(source.kind())
+            }
+            _ => OnionFailureKind::Configuration,
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+pub(crate) fn classify_arti_failure(kind: arti_client::ErrorKind) -> OnionFailureKind {
+    use arti_client::ErrorKind;
+
+    match kind {
+        ErrorKind::OnionServiceMissingClientAuth | ErrorKind::OnionServiceWrongClientAuth => {
+            OnionFailureKind::AuthorityDenied
+        }
+        ErrorKind::LocalProtocolViolation
+        | ErrorKind::TorProtocolViolation
+        | ErrorKind::RemoteProtocolViolation
+        | ErrorKind::OnionServiceProtocolViolation
+        | ErrorKind::TorDocumentRejected
+        | ErrorKind::RelayIdMismatch => OnionFailureKind::Protocol,
+        ErrorKind::TorNetworkTimeout | ErrorKind::RemoteNetworkTimeout | ErrorKind::ExitTimeout => {
+            OnionFailureKind::Timeout
+        }
+        ErrorKind::TorAccessFailed
+        | ErrorKind::BootstrapRequired
+        | ErrorKind::DirectoryExpired
+        | ErrorKind::LocalNetworkError
+        | ErrorKind::CircuitCollapse
+        | ErrorKind::TorDirectoryError
+        | ErrorKind::RemoteStreamClosed
+        | ErrorKind::RemoteStreamReset
+        | ErrorKind::RemoteConnectionRefused
+        | ErrorKind::RemoteNetworkFailed
+        | ErrorKind::OnionServiceNotFound
+        | ErrorKind::OnionServiceNotRunning
+        | ErrorKind::OnionServiceConnectionFailed
+        | ErrorKind::RelayTooBusy
+        | ErrorKind::TransientFailure => OnionFailureKind::Unavailable,
+        _ => OnionFailureKind::Configuration,
     }
 }

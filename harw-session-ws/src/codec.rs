@@ -9,10 +9,12 @@
 use bytes::Bytes;
 use harw_protocol::methods::NOTIF_EVENT_FRAME;
 use harw_protocol::{
-    FrameEnvelope, NotificationEnvelope, RequestEnvelope, ResponseEnvelope, WireError, WireMessage,
+    FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope, WireError,
+    WireMessage,
 };
 use serde::Serialize;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -112,6 +114,46 @@ impl CloseReason {
             code: CloseCode::from(self.code()),
             reason: Utf8Bytes::from_static(self.reason()),
         }
+    }
+}
+
+/// Converts a peer close to the terminal session-port error. The close code
+/// is evidence for revocation and protocol failure. A close without a reason
+/// is an interruption with no authority verdict.
+#[must_use]
+pub fn peer_close_error(frame: Option<CloseFrame>) -> PortError {
+    let Some(frame) = frame else {
+        return PortError::Transport("host closed the connection".into());
+    };
+    let code = u16::from(frame.code);
+    let detail = format!("host closed the connection (WebSocket {code})");
+    match CloseReason::ALL.into_iter().find(|reason| reason.code() == code) {
+        Some(CloseReason::Revoked) => PortError::Revoked,
+        Some(
+            CloseReason::ProtocolError | CloseReason::HelloRequired | CloseReason::MessageTooBig
+            | CloseReason::BinaryRefused,
+        ) => PortError::Protocol(detail),
+        // The standard Going Away and temporary service errors also signal
+        // interruption. Unrecognized explicit codes have no retry semantics.
+        None if !matches!(code, 1001 | 1012..=1014) => PortError::Protocol(detail),
+        _ => PortError::Transport(detail),
+    }
+}
+
+/// Preserves framing and codec failures while treating an interrupted
+/// underlying stream as a transport failure, even without a close frame.
+#[must_use]
+pub fn websocket_port_error(error: WebSocketError) -> PortError {
+    let detail = format!("websocket: {error}");
+    match error {
+        WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed
+        | WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            PortError::Transport(detail)
+        }
+        WebSocketError::Io(error) if error.kind() != std::io::ErrorKind::InvalidData => {
+            PortError::Transport(detail)
+        }
+        _ => PortError::Protocol(detail),
     }
 }
 

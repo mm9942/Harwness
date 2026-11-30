@@ -102,8 +102,9 @@ pub enum HandshakeError {
     /// A handshake frame exceeded the size bound.
     #[error("handshake frame of {0} bytes exceeds the limit")]
     FrameTooLarge(usize),
-    /// The peer closed the channel instead of accepting.
-    #[error("peer rejected the handshake")]
+    /// The peer closed the channel before the next handshake frame.
+    /// The wire carries no reason for this close.
+    #[error("peer closed the connection during the handshake")]
     RejectedByPeer,
 }
 

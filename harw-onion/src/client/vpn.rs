@@ -21,7 +21,7 @@ use tor_rtcompat::{
 
 use super::isolation::{Purpose, preferences};
 use super::runtime::{client_config_builder, install_crypto_provider, map_arti_error};
-use crate::{BootstrapProgress, OnionClientConfig, OnionError, OnionLocator, OnionStream};
+use crate::{BootstrapProgress, OnionClientConfig, OnionError, OnionLocator, OnionStage, OnionStream};
 
 pub trait RelaySocketProtector: Send + Sync + 'static {
     /// Protect and bind the still-unconnected socket to the physical network.
@@ -64,7 +64,7 @@ impl ProtectedOnionClient {
         let hub = TorClient::with_runtime(runtime)
             .config(config)
             .create_unbootstrapped()
-            .map_err(|error| map_arti_error(&error, OnionError::Runtime))?;
+            .map_err(|error| map_arti_error(error, OnionStage::Runtime))?;
         let apps = hub.isolated_client();
         Ok(Self { hub, apps })
     }
@@ -77,7 +77,7 @@ impl ProtectedOnionClient {
         self.hub
             .bootstrap()
             .await
-            .map_err(|error| map_arti_error(&error, OnionError::Bootstrap))
+            .map_err(|error| map_arti_error(error, OnionStage::Bootstrap))
     }
 
     pub async fn dial_hub(
@@ -161,7 +161,7 @@ impl ProtectedOnionClient {
             let stream = client
                 .connect_with_prefs((host, port), &preferences)
                 .await
-                .map_err(|error| map_arti_error(&error, OnionError::Connect))?;
+                .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
             Ok::<OnionStream, OnionError>(Box::pin(stream))
         })
         .await

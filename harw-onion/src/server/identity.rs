@@ -5,7 +5,7 @@ use tor_hsservice::OnionServiceConfig;
 
 use super::OnionServerConfig;
 use crate::client::runtime::{ArtiClient, client_config, map_arti_error};
-use crate::{OnionError, OnionLocator};
+use crate::{OnionError, OnionLocator, OnionStage};
 
 pub(super) fn verify_before_launch(
     config: &OnionServerConfig,
@@ -16,7 +16,7 @@ pub(super) fn verify_before_launch(
     };
     let tor_config = client_config(&config.state_dir, &config.cache_dir)?;
     let unlaunched = ArtiClient::create_onion_service(&tor_config, service_config.clone())
-        .map_err(|error| map_arti_error(&error, OnionError::Service))?;
+        .map_err(|error| map_arti_error(error, OnionStage::Service))?;
     let identity = unlaunched
         .onion_address()
         .ok_or(OnionError::Identity("stored onion identity is unavailable"))?;

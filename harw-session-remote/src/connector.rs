@@ -13,8 +13,8 @@ use harw_node_transport::{
 };
 #[cfg(feature = "onion")]
 use harw_onion::{
-    DialedOnionStream, OnionClient, OnionClientConfig, OnionError, OnionLocator, OnionStage,
-    OnionStream,
+    DialedOnionStream, OnionClient, OnionClientConfig, OnionError, OnionFailureKind, OnionLocator,
+    OnionStage, OnionStream,
 };
 use harw_protocol::PortError;
 use harw_types::NodeId;
@@ -571,7 +571,7 @@ fn node_failure(error: TransportError) -> ConnectFailure {
             | HandshakeError::Verify(_),
         ) => ConnectFailureKind::PinMismatch,
         TransportError::Handshake(HandshakeError::RejectedByPeer) => {
-            ConnectFailureKind::AuthorityDenied
+            ConnectFailureKind::Unavailable
         }
         TransportError::Signer(_) | TransportError::TlsConfig(_) | TransportError::Crypto(_) => {
             ConnectFailureKind::Configuration
@@ -636,19 +636,42 @@ fn hello_failure(error: PortError) -> ConnectFailure {
 
 #[cfg(feature = "onion")]
 fn onion_failure(error: OnionError) -> ConnectFailure {
-    let (stage, kind) = match &error {
-        OnionError::BootstrapTimeout(_) => {
-            (ConnectStage::TorBootstrap, ConnectFailureKind::Timeout)
-        }
-        OnionError::ConnectTimeout(_) => (ConnectStage::Dial, ConnectFailureKind::Timeout),
-        _ => match error.stage() {
-            OnionStage::Bootstrap => (ConnectStage::TorBootstrap, ConnectFailureKind::Unavailable),
-            OnionStage::Dial => (ConnectStage::Dial, ConnectFailureKind::Unavailable),
-            _ => (
-                ConnectStage::Configuration,
-                ConnectFailureKind::Configuration,
-            ),
-        },
+    let stage = match error.stage() {
+        OnionStage::Bootstrap => ConnectStage::TorBootstrap,
+        OnionStage::Dial => ConnectStage::Dial,
+        _ => ConnectStage::Configuration,
+    };
+    let kind = match error.failure_kind() {
+        OnionFailureKind::AuthorityDenied => ConnectFailureKind::AuthorityDenied,
+        OnionFailureKind::Protocol => ConnectFailureKind::Protocol,
+        OnionFailureKind::Unavailable => ConnectFailureKind::Unavailable,
+        OnionFailureKind::Timeout => ConnectFailureKind::Timeout,
+        _ => ConnectFailureKind::Configuration,
     };
     ConnectFailure::caused_by(stage, kind, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unqualified_handshake_close_is_unavailable_without_an_authority_verdict() {
+        let error = node_failure(HandshakeError::RejectedByPeer.into());
+        assert_eq!(error.stage(), ConnectStage::NodeHandshake);
+        assert_eq!(error.kind(), ConnectFailureKind::Unavailable);
+        assert!(error.is_retryable());
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn untyped_onion_failure_does_not_claim_retryability() {
+        let error = onion_failure(OnionError::Connect("network timeout".into()));
+        assert_eq!(error.stage(), ConnectStage::Dial);
+        assert!(!error.is_retryable());
+        let error = onion_failure(OnionError::BootstrapTimeout(Duration::from_secs(3)));
+        assert_eq!(error.stage(), ConnectStage::TorBootstrap);
+        assert_eq!(error.kind(), ConnectFailureKind::Timeout);
+        assert!(error.is_retryable());
+    }
 }

@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tor_rtcompat::tokio::TokioRustlsRuntime;
 
-use crate::{BootstrapProgress, OnionError};
+use crate::{BootstrapProgress, OnionError, OnionStage};
 
 /// The Arti client type shared by the dialer and the service.
 pub(crate) type ArtiClient = TorClient<TokioRustlsRuntime>;
@@ -68,7 +68,7 @@ pub(crate) fn create_client(
     TorClient::with_runtime(runtime)
         .config(config)
         .create_unbootstrapped()
-        .map_err(|e| map_arti_error(&e, OnionError::Runtime))
+        .map_err(|e| map_arti_error(e, OnionStage::Runtime))
 }
 
 /// Maps an arti bootstrap status to harw's progress snapshot.
@@ -109,18 +109,67 @@ pub(crate) fn spawn_progress(
     (receiver, task)
 }
 
-/// Maps an arti error: an outdated-software verdict becomes
-/// [`OnionError::Outdated`], anything else is wrapped with `wrap`.
-pub(crate) fn map_arti_error(
-    error: &arti_client::Error,
-    wrap: fn(String) -> OnionError,
-) -> OnionError {
+/// Retains the Arti error and the operation that received it. A compatibility
+/// verdict stays a distinct update-required error.
+pub(crate) fn map_arti_error(error: arti_client::Error, stage: OnionStage) -> OnionError {
     if matches!(error.kind(), ErrorKind::SoftwareDeprecated) {
         if !OUTDATED_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!("the Tor network considers this build's arti outdated; update harw");
         }
         OnionError::Outdated
     } else {
-        wrap(error.to_string())
+        OnionError::Arti {
+            stage,
+            source: error,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OnionFailureKind;
+    use crate::error::classify_arti_failure;
+
+    #[test]
+    fn arti_failure_classification_preserves_authorization_protocol_and_availability() {
+        for (kind, expected) in [
+            (
+                ErrorKind::OnionServiceMissingClientAuth,
+                OnionFailureKind::AuthorityDenied,
+            ),
+            (
+                ErrorKind::OnionServiceWrongClientAuth,
+                OnionFailureKind::AuthorityDenied,
+            ),
+            (
+                ErrorKind::OnionServiceProtocolViolation,
+                OnionFailureKind::Protocol,
+            ),
+            (ErrorKind::TorDocumentRejected, OnionFailureKind::Protocol),
+            (ErrorKind::TorNetworkTimeout, OnionFailureKind::Timeout),
+            (ErrorKind::TorAccessFailed, OnionFailureKind::Unavailable),
+            (
+                ErrorKind::OnionServiceNotRunning,
+                OnionFailureKind::Unavailable,
+            ),
+            (ErrorKind::FsPermissions, OnionFailureKind::Configuration),
+            (ErrorKind::Other, OnionFailureKind::Configuration),
+        ] {
+            assert_eq!(classify_arti_failure(kind), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn conversion_retains_the_original_arti_kind_and_dial_stage() {
+        let source: arti_client::Error = "missing-port"
+            .parse::<arti_client::TorAddr>()
+            .expect_err("missing port is invalid")
+            .into();
+        let kind = source.kind();
+        let error = map_arti_error(source, OnionStage::Dial);
+        assert_eq!(error.stage(), OnionStage::Dial);
+        assert_eq!(error.failure_kind(), OnionFailureKind::Configuration);
+        assert!(matches!(error, OnionError::Arti { source, .. } if source.kind() == kind));
     }
 }

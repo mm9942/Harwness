@@ -525,6 +525,10 @@ mod authenticated_connector {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
+    use futures_util::{SinkExt, StreamExt};
+    use harw_session_ws::codec::CloseReason;
+    use harw_session_ws::Message;
+
     const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443";
 
     struct SeedSigner(PqdsaKeyPair);
@@ -574,6 +578,13 @@ mod authenticated_connector {
         Ok(ConnectionProfile::from_json(&json.to_string())?)
     }
 
+    #[derive(Clone, Copy)]
+    enum HelloEnd {
+        Close(CloseReason),
+        OversizedFrame,
+        Disconnect,
+    }
+
     #[derive(Clone)]
     struct Gate {
         host: SessionHost,
@@ -581,6 +592,7 @@ mod authenticated_connector {
         calls: Arc<AtomicUsize>,
         witnesses: tokio::sync::mpsc::UnboundedSender<harw_node_transport::OwnerProcessChannelBinding>,
         deny: bool,
+        end_hello: Option<HelloEnd>,
     }
 
     impl tower_service::Service<hyper::Request<Incoming>> for Gate {
@@ -602,7 +614,29 @@ mod authenticated_connector {
             if let Some(witness) = owner_process_channel_binding_of(&request) {
                 let _ = self.witnesses.send(witness);
             }
-            std::future::ready(Ok(session_upgrade(request, self.host.clone(), self.shutdown.clone())))
+            let response = match self.end_hello {
+                Some(termination) => match upgrade::upgrade_server(
+                    request,
+                    WsLimits::default().tungstenite_config(),
+                    move |mut ws| async move {
+                        let Some(Ok(Message::Text(_))) = ws.next().await else { return };
+                        match termination {
+                            HelloEnd::Close(reason) => {
+                                let _ = ws.send(Message::Close(Some(reason.to_close_frame()))).await;
+                            }
+                            HelloEnd::OversizedFrame => {
+                                let _ = ws.send(Message::Binary(vec![0; 8192].into())).await;
+                            }
+                            HelloEnd::Disconnect => {}
+                        }
+                    },
+                ) {
+                    Ok(response) => response.map(|_| Full::new(Bytes::new())),
+                    Err(rejection) => upgrade::rejection_response(&rejection),
+                },
+                None => session_upgrade(request, self.host.clone(), self.shutdown.clone()),
+            };
+            std::future::ready(Ok(response))
         }
     }
 
@@ -629,6 +663,7 @@ mod authenticated_connector {
                     calls: Arc::new(AtomicUsize::new(0)),
                     witnesses: tx,
                     deny: false,
+                    end_hello: None,
                 },
                 _temp: temp,
                 _shutdown: shutdown,
@@ -767,4 +802,43 @@ mod authenticated_connector {
         assert!(!error.is_retryable());
         Ok(())
     }
+    #[tokio::test]
+    async fn hello_close_frames_preserve_terminal_revocation_and_protocol_errors() -> TestResult {
+        for (termination, expected) in [
+            (HelloEnd::Close(CloseReason::Revoked), ConnectFailureKind::AuthorityRevoked),
+            (HelloEnd::Close(CloseReason::ProtocolError), ConnectFailureKind::Protocol),
+            (HelloEnd::OversizedFrame, ConnectFailureKind::Protocol),
+        ] {
+            let failure = failed_hello(termination).await?;
+            assert_eq!(failure.stage(), ConnectStage::SessionHello);
+            assert_eq!(failure.kind(), expected);
+            assert!(!failure.is_retryable());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hello_disconnect_without_a_close_frame_is_retryable() -> TestResult {
+        let failure = failed_hello(HelloEnd::Disconnect).await?;
+        assert_eq!(failure.stage(), ConnectStage::SessionHello);
+        assert_eq!(failure.kind(), ConnectFailureKind::Unavailable);
+        assert!(failure.is_retryable());
+        Ok(())
+    }
+
+    async fn failed_hello(termination: HelloEnd) -> TestResult<harw_session_remote::ConnectFailure> {
+        let device = node("device", 1)?;
+        let worker = node("worker", 2)?;
+        let mut server = Fixture::new(&worker, &device)?;
+        server.gate.end_hello = Some(termination);
+        let target = profile(&worker, Some(server.listen().await?), None)?;
+        let connector = DirectConnector::new(device, Arc::new(pinned(&[&worker])?));
+        let mut options = ConnectOptions::new("hello termination");
+        options.limits.max_frame_bytes = 4096;
+        let failure = connector.connect(
+            &target, RoutePolicy::DirectOptIn, options, &ConnectCancellation::new(),
+        ).await.expect_err("the fixture terminates before hello succeeds");
+        Ok(failure)
+    }
+
 }

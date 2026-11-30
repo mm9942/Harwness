@@ -204,14 +204,18 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
     })
 }
 
-fn load_node_config(home: &Path, cwd: &Path) -> Result<harw_config::ResolvedConfig, String> {
+fn load_node_config(
+    home: &Path,
+    profile: &str,
+    cwd: &Path,
+) -> Result<harw_config::ResolvedConfig, String> {
     let spec = crate::runtime_entry::runtime_spec(
         harw_runtime::EntryKind::SessionHost,
         home,
         cwd,
         crate::runtime_entry::local_principal(IngressSurface::Tui),
     );
-    harw_runtime::load_config(&spec)
+    harw_runtime::load_config_for_profile(&spec, profile)
         .map(|(config, _)| config)
         .map_err(|e| format!("Konfiguration: {e}"))
 }
@@ -229,7 +233,8 @@ async fn connect_node_target(
         return Err(format!("Host-Alias `{alias}`: dieses harw enthält keinen Tor-Client; kein Direktrückfall"));
     }
     let home = crate::home::resolve_home(home_override)?;
-    let profile = crate::session_serve_remote::remote_state_dir(&home)?;
+    let profile_name = harw_home::active_profile_name(&home);
+    let profile = crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile_name)?;
     let text = crate::session_serve_remote::read_peer_pins(
         &profile.join(crate::session_listener::PEERS_FILE),
     )?;
@@ -239,10 +244,7 @@ async fn connect_node_target(
     if !peers.is_known(&node) {
         return Err(format!("Host-Alias `{alias}`: Knotenschlüssel im aktiven Profil fehlt"));
     }
-    let local = load_node_identity(&home).await?;
-    if crate::session_serve_remote::remote_state_dir(&home)? != profile {
-        return Err("Aktives Profil hat sich während des Verbindungsaufbaus geändert".into());
-    }
+    let local = load_node_identity(&home, &profile_name).await?;
     let verifier = TranscriptWrappedVerifier::new(peers);
     match route {
         NodeRoute::DirectOptIn => {
@@ -274,10 +276,10 @@ async fn connect_node_target(
     }
 }
 
-/// Use the existing active-profile AuthHub credential, never a new key.
-async fn load_node_identity(home: &Path) -> Result<LocalNode, String> {
+/// Use the AuthHub credential of the profile selected for this connection.
+async fn load_node_identity(home: &Path, profile: &str) -> Result<LocalNode, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("Arbeitsverzeichnis: {e}"))?;
-    let config = load_node_config(home, &cwd)?;
+    let config = load_node_config(home, profile, &cwd)?;
     let node = config
         .harness
         .session_listener
@@ -348,10 +350,11 @@ pub(crate) async fn fenced_owner_status(
     }
 
     let home = crate::home::resolve_home(home_override)?;
-    let profile = crate::session_serve_remote::remote_state_dir(&home)?;
+    let profile_name = harw_home::active_profile_name(&home);
+    let profile = crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile_name)?;
     let pins = crate::session_serve_remote::read_private_peer_pins(&profile)
         .map_err(|_| "Fenced owner status: profile peer pins unavailable or ambiguous")?;
-    let local = load_node_identity(&home).await
+    let local = load_node_identity(&home, &profile_name).await
         .map_err(|_| "Fenced owner status: active enrolled profile identity unavailable")?;
     let owner_key = exact_pin(&pins, &owner_node).ok_or("Fenced owner status: owner key is not pinned in this profile")?;
     let hub_key = exact_pin(&pins, &hub_node).ok_or("Fenced owner status: Hub key is not pinned in this profile")?;
@@ -517,7 +520,7 @@ mod tests {
             project_config.join("config.toml"),
             "[session_listener]\nnode_id = \"attacker\"\n[infrastructure]\nauth_socket = \"/attacker/auth.sock\"\n",
         )?;
-        let config = load_node_config(home.path(), project.path())?;
+        let config = load_node_config(home.path(), "default", project.path())?;
         assert_eq!(
             config.harness.session_listener.node_id.as_deref(),
             Some("trusted-client")
@@ -526,6 +529,72 @@ mod tests {
             config.infrastructure.and_then(|i| i.auth_socket),
             Some(PathBuf::from("/trusted/auth.sock"))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn node_identity_keeps_the_selected_profile_across_an_active_profile_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[session_listener]\nnode_id = \"test-device\"\n",
+        )?;
+        let active = harw_home::active_profile_path(home.path());
+        let make_profile = |name| -> Result<UnixListener, Box<dyn std::error::Error>> {
+            let dir = harw_home::profile_dir(home.path(), name)?;
+            std::fs::create_dir_all(&dir)?;
+            let socket = dir.join("auth.sock");
+            let config = format!(
+                "[infrastructure]\nauth_socket = \"{}\"\n",
+                socket.display(),
+            );
+            std::fs::write(dir.join("config.toml"), config)?;
+            Ok(UnixListener::bind(socket)?)
+        };
+        let a = make_profile("profile-a")?;
+        let b = make_profile("profile-b")?;
+        std::fs::write(&active, "profile-a")?;
+        let selected = harw_home::active_profile_name(home.path());
+        assert_eq!(selected, "profile-a");
+        let loading = load_node_identity(home.path(), &selected);
+        // Switch after selecting the profile and before polling the identity load.
+        std::fs::write(&active, "profile-b")?;
+
+        let reply = async {
+            let (socket, profile) = tokio::select! {
+                result = a.accept() => (result?.0, "profile-a"),
+                result = b.accept() => (result?.0, "profile-b"),
+            };
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).await?;
+            assert!(request.starts_with("GET /v1/keys/harw.node-identity/test-device/public "));
+            while !request.is_empty() && request != "\r\n" {
+                request.clear();
+                socket.read_line(&mut request).await?;
+            }
+            // Restore A while its selected AuthHub lookup is still in flight.
+            std::fs::write(&active, "profile-a")?;
+            let key_byte = if profile == "profile-a" { 1 } else { 2 };
+            let key = [key_byte; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\n\r\n",
+                key.len(),
+            );
+            socket.write_all(response.as_bytes()).await?;
+            socket.write_all(&key).await?;
+            Ok::<_, std::io::Error>(profile)
+        };
+        let (local, socket) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::try_join!(async { loading.await.map_err(std::io::Error::other) }, reply)
+        }).await??;
+        assert_eq!(socket, "profile-a");
+        assert_eq!(local.node_id().as_str(), "test-device");
+        assert_eq!(local.identity.public_key, [1; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN]);
         Ok(())
     }
 

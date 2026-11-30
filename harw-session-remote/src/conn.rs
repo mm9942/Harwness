@@ -46,7 +46,10 @@ use harw_protocol::{
     ClientCaps, Cursor, FrameEnvelope, FrameSource, PortError, PortFuture, ProtocolVersion,
     RequestEnvelope, ResponseEnvelope, SessionFrame,
 };
-use harw_session_ws::codec::{Inbound, decode, decode_frame_notification, encode_request};
+use harw_session_ws::codec::{
+    Inbound, decode, decode_frame_notification, encode_request, peer_close_error,
+    websocket_port_error,
+};
 use harw_session_ws::{Role, WebSocketStream, WsLimits, upgrade};
 use harw_types::{NodeId, SessionId};
 use hyper_util::rt::TokioIo;
@@ -621,8 +624,9 @@ where
                     break PortError::Transport("host closed the connection".to_owned());
                 };
                 let message = match item {
+                    Ok(harw_session_ws::Message::Close(frame)) => break peer_close_error(frame),
                     Ok(message) => message,
-                    Err(error) => break PortError::Transport(format!("websocket: {error}")),
+                    Err(error) => break websocket_port_error(error),
                 };
                 if let harw_session_ws::Message::Binary(bytes) = &message
                     && offered_onion_files
@@ -630,7 +634,6 @@ where
                     if let Err(error) = task_shared.on_file_chunk(bytes) { break error; }
                     continue;
                 }
-                let close_detail = message.is_close().then(|| format!("{message:?}"));
                 match decode(message, &limits) {
                     Ok(Inbound::Response(response)) => {
                         if let Err(error) = task_shared.on_response(response) {
@@ -654,12 +657,7 @@ where
                         break PortError::Protocol("host sent a request".to_owned());
                     }
                     Ok(Inbound::Ping(_) | Inbound::Pong) => {}
-                    Ok(Inbound::Close) => {
-                        break PortError::Transport(format!(
-                            "host closed the connection: {}",
-                            close_detail.unwrap_or_default()
-                        ));
-                    }
+                    Ok(Inbound::Close) => break peer_close_error(None),
                     Err(error) => break PortError::Protocol(error.to_string()),
                 }
             }
@@ -673,7 +671,7 @@ where
                 match encode_request(&request) {
                     Ok(message) => {
                         if let Err(error) = sink.send(message).await {
-                            break PortError::Transport(format!("websocket: {error}"));
+                            break websocket_port_error(error);
                         }
                     }
                     Err(error) => {

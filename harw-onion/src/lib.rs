@@ -28,7 +28,7 @@ use std::fmt;
 use std::str::FromStr;
 mod error;
 
-pub use error::{OnionError, OnionStage};
+pub use error::{OnionError, OnionFailureKind, OnionStage};
 
 #[cfg(feature = "client")]
 mod client;

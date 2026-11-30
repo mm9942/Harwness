@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{BootstrapProgress, OnionError, OnionLocator, OnionStream};
+use super::{BootstrapProgress, OnionError, OnionLocator, OnionStage, OnionStream};
 use retry::{circuit_retry_delay, dial_before_deadline, retry_circuit};
 use runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
 
@@ -81,7 +81,7 @@ impl OnionClient {
         let bootstrap_client = Arc::clone(&client);
         let bootstrap_task = tokio::spawn(async move {
             if let Err(error) = bootstrap_client.bootstrap().await {
-                let error = map_arti_error(&error, OnionError::Bootstrap);
+                let error = map_arti_error(error, OnionStage::Bootstrap);
                 tracing::debug!(%error, "initial tor bootstrap failed; dial will retry");
             }
         });
@@ -220,14 +220,14 @@ impl OnionClient {
             } else {
                 connect(false).await
             }
-            .map_err(|error| map_arti_error(&error, OnionError::Connect))?;
+            .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
             Ok::<OnionStream, OnionError>(Box::pin(stream))
         };
         let bootstrap = async {
             self.client
                 .bootstrap()
                 .await
-                .map_err(|e| map_arti_error(&e, OnionError::Bootstrap))
+                .map_err(|e| map_arti_error(e, OnionStage::Bootstrap))
         };
         let result = match dial_timeout {
             Some(dial_timeout) => {

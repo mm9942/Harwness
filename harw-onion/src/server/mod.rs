@@ -26,7 +26,7 @@ use tor_hsservice::{HsNickname, OnionServiceConfig, RunningOnionService};
 use tracing::info;
 
 use crate::client::runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
-use crate::{BootstrapProgress, DEFAULT_VIRTUAL_PORT, OnionError, OnionLocator, OnionStream};
+use crate::{BootstrapProgress, DEFAULT_VIRTUAL_PORT, OnionError, OnionLocator, OnionStage, OnionStream};
 use accept::{AcceptCtx, accept_loop};
 
 /// Default arti nickname of the harw session onion service. It names the
@@ -159,11 +159,8 @@ impl OnionServer {
     ///
     /// # Errors
     /// [`OnionError::Config`] for an invalid nickname, port 0 or service
-    /// configuration; [`OnionError::CryptoProvider`] / [`OnionError::Runtime`]
-    /// when the Tor client cannot be created; [`OnionError::BootstrapTimeout`]
-    /// or [`OnionError::Bootstrap`] when bootstrapping fails;
-    /// [`OnionError::Outdated`] when the Tor network rejects this arti
-    /// version; [`OnionError::Service`] when the service cannot be launched.
+    /// configuration. Startup and service-operation failures preserve the
+    /// Arti error and stage. A timeout or outdated client has a distinct error.
     pub async fn launch<P, H, F>(
         config: OnionServerConfig,
         on_progress: P,
@@ -204,10 +201,10 @@ impl OnionServer {
             publisher_client
                 .bootstrap()
                 .await
-                .map_err(|e| map_arti_error(&e, OnionError::Bootstrap))?;
+                .map_err(|e| map_arti_error(e, OnionStage::Bootstrap))?;
             publisher_client
                 .launch_onion_service(service_config)
-                .map_err(|e| map_arti_error(&e, OnionError::Service))?
+                .map_err(|e| map_arti_error(e, OnionStage::Service))?
                 .ok_or_else(|| OnionError::Service("onion service is disabled".to_owned()))
         });
         let (service, rend_requests) = tokio::time::timeout(config.bootstrap_timeout, launch)
