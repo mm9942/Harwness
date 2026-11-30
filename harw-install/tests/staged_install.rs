@@ -280,21 +280,24 @@ fn quoted_words<'a>(script: &'a str, name: &str) -> TestResult<Vec<&'a str>> {
     }
 }
 
-/// The word after every `systemctl` that `lines` runs; `command -v
-/// systemctl` probes are not invocations and are skipped.
-fn systemctl_verbs<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    let mut verbs = Vec::new();
-    for line in lines.iter().copied().filter_map(code_line) {
+/// The verb and source line for each literal `systemctl` invocation, including
+/// command substitutions. Skip the `command -v systemctl` prerequisite checks.
+fn systemctl_calls<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut calls = Vec::new();
+    for line in lines.into_iter().filter_map(code_line) {
         let mut previous = "";
-        let mut words = line.split_whitespace().peekable();
+        let mut words = line
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';' | '|' | '&'))
+            .filter(|word| !word.is_empty())
+            .peekable();
         while let Some(word) = words.next() {
             if word == "systemctl" && previous != "-v" {
-                verbs.push(words.peek().copied().unwrap_or(""));
+                calls.push((words.peek().copied().unwrap_or(""), line));
             }
             previous = word;
         }
     }
-    verbs
+    calls
 }
 
 /// The guard of the host-only block in `uninstall_package()`.
@@ -574,9 +577,25 @@ fn test_install_script_repeats_the_manifest_lists_in_order() -> TestResult {
 
 #[test]
 fn test_install_script_never_enables_or_starts_a_unit() -> TestResult {
+    const LEGACY_SHOW: (&str, &str) = (
+        "show",
+        r#"probe_state=$(systemctl show --property=ActiveState --value "$unit") ||"#,
+    );
+    const LEGACY_STOP: (&str, &str) = (
+        "stop",
+        r#"systemctl stop "$unit" || fail "could not stop $unit before replacement""#,
+    );
+    const UNINSTALL_SHOW: (&str, &str) = (
+        "show",
+        r#"unit_state=$(systemctl show -p LoadState -p ActiveState "$unit"); then"#,
+    );
+
     let script = read_repo_file("harw-dod/scripts/install.sh")?;
     let install = shell_function(&script, "install_package")?;
-    let install_verbs = systemctl_verbs(&install);
+    let install_verbs: Vec<_> = systemctl_calls(install)
+        .into_iter()
+        .map(|(verb, _)| verb)
+        .collect();
     assert!(
         install_verbs.contains(&"daemon-reload"),
         "install_package() reloads systemd after installing units: {install_verbs:?}"
@@ -585,13 +604,42 @@ fn test_install_script_never_enables_or_starts_a_unit() -> TestResult {
         install_verbs.iter().all(|verb| *verb == "daemon-reload"),
         "install_package() may only run `systemctl daemon-reload`: {install_verbs:?}"
     );
-    let lines: Vec<&str> = script.lines().collect();
-    for verb in systemctl_verbs(&lines) {
+    let legacy = shell_function(&script, "stop_legacy_filesystem_probe")?;
+    let units: Vec<_> = legacy
+        .iter()
+        .copied()
+        .filter_map(code_line)
+        .filter(|line| line.starts_with("unit="))
+        .collect();
+    assert_eq!(units, ["unit=harw-probe-fs.service"]);
+    assert_eq!(
+        systemctl_calls(legacy),
+        [LEGACY_SHOW, LEGACY_STOP, LEGACY_SHOW],
+        "the upgrade helper may only check and stop the retired filesystem probe"
+    );
+    let uninstall = shell_function(&script, "uninstall_package")?;
+    let uninstall_queries: Vec<_> = systemctl_calls(uninstall)
+        .into_iter()
+        .filter(|(verb, _)| *verb == "show")
+        .collect();
+    assert_eq!(uninstall_queries, [UNINSTALL_SHOW]);
+
+    let mut scoped_calls = Vec::new();
+    for (verb, line) in systemctl_calls(script.lines()) {
+        if matches!(verb, "show" | "stop") {
+            scoped_calls.push((verb, line));
+            continue;
+        }
         assert!(
             matches!(verb, "daemon-reload" | "disable"),
             "install.sh runs `systemctl {verb}`; it must never enable or start a unit"
         );
     }
+    assert_eq!(
+        scoped_calls,
+        [LEGACY_SHOW, LEGACY_STOP, LEGACY_SHOW, UNINSTALL_SHOW],
+        "install.sh has an extra systemctl show or stop outside the reviewed helpers"
+    );
     Ok(())
 }
 
@@ -897,10 +945,27 @@ fn test_systemctl_readers_find_invocations_only() -> TestResult {
     let lines = [
         "command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true",
         "\tsystemctl enable --now x.service",
+        "state=$(systemctl show --property=ActiveState --value x.service) || return 1",
+        "if true; then systemctl stop x.service;systemctl start y.service; fi",
+        "state=\"$(systemctl restart z.service)\"",
         "fail 'systemctl is required'",
         "# systemctl start y.service",
     ];
-    assert_eq!(systemctl_verbs(&lines), ["daemon-reload", "enable"]);
+    let verbs: Vec<_> = systemctl_calls(lines)
+        .into_iter()
+        .map(|(verb, _)| verb)
+        .collect();
+    assert_eq!(
+        verbs,
+        [
+            "daemon-reload",
+            "enable",
+            "show",
+            "stop",
+            "start",
+            "restart"
+        ]
+    );
     Ok(())
 }
 
