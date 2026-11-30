@@ -47,7 +47,9 @@ reopening historic questions; historical coverage gaps remain visible.
 An initially missing pair of export files establishes an empty start
 without claiming source health. The first subsequent real event can then
 be admitted. Missing, stale, or unverified source is never represented as
-healthy. A valid answer must match the persisted epoch, finding ID, digest
+healthy. Inbox source_current refers to a recent successful export read,
+not proof that the Sentinel process or each sensor is live; consult the
+independent health snapshot and timestamp for that distinction. A valid answer must match the persisted epoch, finding ID, digest
 and revision. Exact same request retry returns a retained durable receipt;
 the first valid answer wins. After receipt retention expires, do not
 assume ambiguous historic operations succeeded. Mobile state is in-memory

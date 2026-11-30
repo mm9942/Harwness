@@ -550,6 +550,44 @@ mod tests {
     }
 
     #[test]
+    fn journal_cursor_requires_inbox_and_exact_epoch() {
+        let mut request = SnapshotRequest {
+            journal_after: Some(DispatchJournalCursor {
+                owner_epoch: "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(),
+                sequence: 0,
+            }),
+            ..SnapshotRequest::default()
+        };
+        assert!(request.validate().is_err());
+        request.include_inbox = true;
+        assert!(request.validate().is_ok());
+        if let Some(cursor) = &mut request.journal_after { cursor.owner_epoch = "other".into(); }
+        assert!(request.validate().is_err());
+    }
+
+    #[test]
+    fn journal_pages_reject_skips_and_invalid_claims() {
+        let row = |sequence| DispatchEventRow {
+            sequence, at_unix: 1, kind: DispatchEventKind::SourceGap,
+            finding_id: None, job_id: None, related_job_id: None, incident_id: None,
+            detail: Some("cursor-gap".into()), severity: None,
+        };
+        let mut page = DispatchJournalPage {
+            retained_total: 3, head_sequence: 3, next_sequence: 2,
+            gap: false, more: true, rows: vec![row(1), row(2)],
+        };
+        assert!(page.valid());
+        page.rows[0].sequence = 2;
+        assert!(!page.valid());
+        page.rows[0].sequence = 1;
+        page.gap = true;
+        assert!(!page.valid());
+        page.gap = false;
+        page.more = false;
+        assert!(!page.valid());
+    }
+
+    #[test]
     fn request_cannot_select_another_tenant() {
         assert!(serde_json::from_str::<SnapshotRequest>(r#"{"tenant":"other"}"#).is_err());
         assert!(serde_json::from_str::<SnapshotRequest>("{}").is_ok());

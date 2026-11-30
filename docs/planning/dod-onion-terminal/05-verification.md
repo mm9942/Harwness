@@ -26,7 +26,7 @@
 | M3/M4 mobile operator inbox | source committed | typed UniFFI, scoped Compose answer UI, Android device confirmation, exact retry and durable receipt reconciliation; no privileged authorization |
 | M5 question alerts | source committed; isolated JVM smoke 5/5 | open-question baseline, revision dedup, expiry/withdrawal, scoped deep link; real Android pending |
 | M1/M4 dispatcher journal | source committed + tests written | atomic bounded 256-event history, 64-row cursor pages with explicit gaps; recent incident membership and routing timeline, no full audit history |
-| M5 dispatcher alerts | source committed + tests written | connected replay of new starvation events and history gaps, no historical storm |
+| M5 dispatcher alerts | source committed; isolated JVM smoke 5/5 | connected replay of new starvation events and history gaps, no historical storm; real Android pending |
 | M1 remaining triage worker / M6–M8 | open | restricted child executor and terminal verdict lifecycle, host-global coordination, TUI owner integration, FCM, multi-node, independent defense |
 | V1 | not run | CI, physical Android, VM acceptance |
 
@@ -44,6 +44,11 @@ Five additional isolated Kotlin question-tracker tests passed on the JVM at sour
 b8b41bf084d8b052b221f85d189a454f8d75ab9c and
 e8be5f71beb6ae79091a5bdcce3a4f7ffcd1350b, byte-identical to Git.
 The harness used local JUnit assertion/annotation stubs, not Android or generated bindings.
+Five additional journal-tracker tests passed with the same isolated harness at
+source blobs 00d4c18352a155d5c0d585494aa7056643d8c1c1 and
+bf3ca7b2572144c0a108004dec6e02e19af0ea41, byte-identical to Git.
+They cover initial baseline, bounded continuation, gaps, stale source and epoch changes.
+This round: 10/10 isolated Kotlin tests; not a full Gradle or integration test.
 The repository intentionally uses manual workflow_dispatch after local build; no CI run
 was launched from this environment. No Rust toolchain or Android SDK available here.
 
