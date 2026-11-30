@@ -103,8 +103,8 @@ const NO_SNAPSHOT_MESSAGE: &str = "Für diese Sitzung wurde noch kein Sitzungszu
 /// `usage_rounds`-Zahl, und eine zusätzliche Zeile listet
 /// `meta.drift_events` je Art (sortiert nach Art, da `BTreeMap`), oder
 /// „keine", wenn die Session bisher kein Wächter-Ereignis hatte. Die
-/// Cache-Trefferquote ist `Cache-Treffer / Input` in Prozent, gerundet auf
-/// eine Nachkommastelle; bei `Input == 0` wird `n/v` ausgegeben.
+/// The cache hit rate uses the recorded prompt token count (including separate
+/// cache counters where appropriate). Missing provider counters remain unknown.
 #[must_use]
 fn format_usage(snapshot: &SessionStateSnapshot, meta: Option<&SessionMeta>) -> String {
     let usage = &snapshot.total_usage;

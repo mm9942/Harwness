@@ -505,6 +505,8 @@ pub struct ContextAssembly {
     /// (nicht entfernt) wurden, trägt dieser Bestandstyp bewusst nicht mit
     /// (siehe `assemble`s `tracing::warn!` für diese Zahl).
     pub history_items_dropped: usize,
+    /// Rendered context payload bytes (excluding inter-block separators).
+    /// Legacy assembly reports its selected label/body bytes instead.
     pub estimated_context_bytes: usize,
     pub estimated_history_bytes: usize,
 }
@@ -1793,6 +1795,32 @@ impl ContextAssemblyV2 {
             instruction_block,
             data_block,
         }
+    }
+
+    /// Request-facing rendering: omit delimiter-only blocks and the trust
+    /// notice when their respective body is empty. Keep the low-level renderer
+    /// unchanged for callers that inspect the complete block framing.
+    #[must_use]
+    pub(crate) fn render_nonempty_trust_blocks(
+        &self,
+        sink: &dyn TelemetrySink,
+        detail_by_section: &BTreeMap<SectionName, DetailMode>,
+    ) -> TrustBlocks {
+        let mut blocks = self.render_trust_blocks_with_detail(sink, detail_by_section);
+        if blocks.instruction_block.strip_prefix(INSTRUCTION_BLOCK_BEGIN)
+            == Some(INSTRUCTION_BLOCK_END)
+        {
+            blocks.instruction_block.clear();
+        }
+        if blocks.data_block
+            .strip_prefix(DATA_BLOCK_BEGIN)
+            .and_then(|body| body.strip_prefix(DATA_BLOCK_NOTICE))
+            .and_then(|body| body.strip_prefix("\n\n"))
+            == Some(DATA_BLOCK_END)
+        {
+            blocks.data_block.clear();
+        }
+        blocks
     }
 
     /// Summiert die Kosten der aufgenommenen Fragmente je Sektion.

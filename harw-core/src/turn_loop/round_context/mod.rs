@@ -529,13 +529,6 @@ pub(super) fn append_skill_blocks(
         .iter()
         .flat_map(|section| section.fragments.iter())
         .collect();
-    let instruction_rank = harw_context::TrustClass::Instruction.trust_rank();
-    let has_instruction = included
-        .iter()
-        .any(|fragment| fragment.trust.trust_rank() == instruction_rank);
-    let has_data = included
-        .iter()
-        .any(|fragment| fragment.trust.trust_rank() != instruction_rank);
     let labels: Vec<String> = included
         .iter()
         .map(|fragment| fragment.label.as_str().to_owned())
@@ -543,11 +536,15 @@ pub(super) fn append_skill_blocks(
     let detail = program
         .map(crate::model::section_detail_map)
         .unwrap_or_default();
-    let blocks = assembled.render_trust_blocks_with_detail(&harw_observe::NullSink, &detail);
-    if has_instruction {
+    let blocks = assembled.render_nonempty_trust_blocks(&harw_observe::NullSink, &detail);
+    let rendered_context_bytes = blocks
+        .instruction_block
+        .len()
+        .saturating_add(blocks.data_block.len());
+    if !blocks.instruction_block.is_empty() {
         request.instruction_fragments.push(blocks.instruction_block);
     }
-    if has_data {
+    if !blocks.data_block.is_empty() {
         request.data_block = Some(match request.data_block.take() {
             Some(mut existing) => {
                 existing.push_str("\n\n");
@@ -563,7 +560,7 @@ pub(super) fn append_skill_blocks(
         .extend(labels.iter().cloned());
     assembly.estimated_context_bytes = assembly
         .estimated_context_bytes
-        .saturating_add(assembled.spent.0 as usize);
+        .saturating_add(rendered_context_bytes);
     for (label, reason) in &assembled.omissions {
         let text = match reason {
             harw_context::OmissionReason::OverBudget => "over-budget",

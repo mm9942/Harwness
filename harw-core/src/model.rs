@@ -266,7 +266,11 @@ impl ModelRequest {
 
                 let detail_by_section = section_detail_map(program);
                 let blocks =
-                    assembled.render_trust_blocks_with_detail(&NullSink, &detail_by_section);
+                    assembled.render_nonempty_trust_blocks(&NullSink, &detail_by_section);
+                let rendered_context_bytes = blocks
+                    .instruction_block
+                    .len()
+                    .saturating_add(blocks.data_block.len());
 
                 let (bounded_history, history_bytes, history_items_dropped) =
                     history.tail_within_estimated_bytes(budget.max_history_bytes);
@@ -324,7 +328,7 @@ impl ModelRequest {
                         omitted_fragment_labels,
                         omission_reasons,
                         history_items_dropped,
-                        estimated_context_bytes: assembled.spent.0 as usize,
+                        estimated_context_bytes: rendered_context_bytes,
                         estimated_history_bytes: history_bytes,
                     },
                     reasoning_effort: None,
@@ -1156,6 +1160,8 @@ mod tests {
         assert!(!block.contains("OUTSIDE"));
         assert!(!request.system_prompt.contains("BAD RULE"));
         assert!(request.context.is_empty());
+        assert_eq!(request.system_prompt, "base");
+        assert_eq!(request.context_assembly.estimated_context_bytes, block.len());
         assert_eq!(request.context_assembly.included_fragment_labels, vec!["allowed"]);
         let remaining = remaining.ok_or(TestError::Missing("remaining budget"))?;
         assert!(remaining.section_budget(&section) < 400);
@@ -1174,6 +1180,8 @@ mod tests {
         )?;
         assert!(request.context.is_empty());
         assert!(request.data_block.is_none());
+        assert_eq!(request.system_prompt, "base");
+        assert_eq!(request.context_assembly.estimated_context_bytes, 0);
         assert!(request.context_assembly.included_fragment_labels.is_empty());
         assert_eq!(request.context_assembly.omitted_fragment_labels.len(), 3);
         Ok(())
