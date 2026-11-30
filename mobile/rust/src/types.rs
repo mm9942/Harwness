@@ -141,6 +141,8 @@ pub struct ConnectionStatus {
     pub attempt: u32,
     /// Unix time in ms of the next scheduled dial while waiting in backoff, else None.
     pub next_retry_at_ms: Option<u64>,
+    /// Live pinned Onion generation eligible for the optional DoD stream.
+    pub dod_link_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

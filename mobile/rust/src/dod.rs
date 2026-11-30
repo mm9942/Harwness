@@ -132,6 +132,22 @@ pub struct MobileDodJournalCursor {
     pub sequence: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodQuestionCursor {
+    pub owner_epoch: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodQuery {
+    pub include_verdicts: bool,
+    pub feed: Option<MobileDodFeedRequest>,
+    pub include_inbox: bool,
+    pub journal_after: Option<MobileDodJournalCursor>,
+    pub question_after: Option<MobileDodQuestionCursor>,
+    pub receipt_request_id: Option<String>,
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodJournal {
     pub retained_total: u32,
@@ -183,6 +199,10 @@ pub struct MobileDodInbox {
     pub questions: Vec<MobileDodQuestion>,
     pub recent_answers: Vec<MobileDodAnswerReceipt>,
     pub journal: Option<MobileDodJournal>,
+    pub question_next: Option<MobileDodQuestionCursor>,
+    pub question_gap: bool,
+    pub receipt: Option<MobileDodAnswerReceipt>,
+    pub answer_scope: Option<String>,
 }
 
 impl From<dod::QuestionTicket> for MobileDodTicket {
@@ -240,7 +260,14 @@ impl From<dod::InboxPage> for MobileDodInbox {
                 expires_unix: q.expires_unix,
             }).collect(),
             recent_answers: v.recent_answers.into_iter().map(Into::into).collect(),
-            journal: v.journal.map(Into::into) }
+            journal: v.journal.map(Into::into),
+            question_next: v.question_next.map(|cursor| MobileDodQuestionCursor {
+                owner_epoch: cursor.owner_epoch, revision: cursor.revision,
+            }),
+            question_gap: v.question_gap,
+            receipt: v.receipt.map(Into::into),
+            answer_scope: v.answer_scope,
+        }
     }
 }
 
@@ -262,6 +289,7 @@ pub struct MobileDodSnapshot {
     pub feed_head: Option<MobileDodCursor>,
     pub feed: Option<MobileDodFeedPage>,
     pub inbox: Option<MobileDodInbox>,
+    pub verified_empty: bool,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -310,6 +338,7 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             }),
             findings_state: read_state(value.findings_state),
             findings_complete: value.findings_complete,
+            verified_empty: value.verified_empty,
             findings: value.findings.into_iter().map(finding).collect(),
             inbox: value.inbox.map(Into::into),
             feed_head: value.feed_head.map(cursor),
@@ -341,43 +370,47 @@ fn finding(row: dod::FindingRow) -> MobileDodFinding {
         instance: row.instance, sequence: row.sequence, scope_obfuscated: row.scope_obfuscated }
 }
 
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodRead {
+    pub snapshot: MobileDodSnapshot,
+    pub feed_supported: bool,
+    pub answer_supported: bool,
+    pub paging_supported: bool,
+}
+
 #[uniffi::export]
 impl MobileCore {
-    /// Negotiated only for the current authenticated connection.
-    pub fn dod_read_supported(&self) -> bool {
-        self.feature_granted(features::DOD_READ_V1)
-    }
-
-    /// Whether bounded Sentinel cursor replay is negotiated on this link.
-    pub fn dod_feed_supported(&self) -> bool {
-        self.feature_granted(features::DOD_FEED_V1)
-    }
-
-    /// Fixed read request, no client-provided path, identity or command.
-    pub fn dod_snapshot(&self, include_verdicts: bool, feed: Option<MobileDodFeedRequest>, include_inbox: bool, journal_after: Option<MobileDodJournalCursor>) -> Result<MobileDodSnapshot, MobileError> {
-        let request = dod::SnapshotRequest {
-            include_verdicts: include_verdicts && self.feature_granted(features::DOD_VERDICTS_V1),
-            include_inbox: include_inbox && self.feature_granted(features::DOD_INBOX_V1),
-            question_after: None, receipt_request_id: None,
-            journal_after: if include_inbox && self.feature_granted(features::DOD_INBOX_V1) {
-                journal_after.map(|cursor| dod::DispatchJournalCursor { owner_epoch: cursor.owner_epoch, sequence: cursor.sequence })
-            } else { None },
-            feed: if self.feature_granted(features::DOD_FEED_V1) {
-                feed.map(|request| dod::FeedRequest { after: request.after.map(|cursor| dod::FeedCursor { instance: cursor.instance, sequence: cursor.sequence }) })
-            } else { None },
-        };
-        self.manage_call(features::DOD_READ_V1, move |port| port.dod_snapshot(request))
-            .map(Into::into)
-    }
-
-    pub fn dod_answer_supported(&self) -> bool {
-        self.feature_granted(features::DOD_ANSWER_V1)
+    /// Reads only the exact active authenticated DoD generation.
+    pub fn dod_snapshot(&self, expected_link: u64, query: MobileDodQuery) -> Result<MobileDodRead, MobileError> {
+        self.dod_call(expected_link, features::DOD_READ_V1, move |port, hello| {
+            Box::pin(async move {
+                let supports = |feature| hello.features.iter().any(|name| name == feature);
+                let feed_supported = supports(features::DOD_FEED_V1);
+                let answer_supported = supports(features::DOD_ANSWER_V1);
+                let paging_supported = supports(features::DOD_INBOX_PAGES_V1);
+                let include_inbox = query.include_inbox && supports(features::DOD_INBOX_V1);
+                let request = dod::SnapshotRequest {
+                    include_verdicts: query.include_verdicts && supports(features::DOD_VERDICTS_V1),
+                    include_inbox,
+                    journal_after: query.journal_after.filter(|_| include_inbox).map(|cursor|
+                        dod::DispatchJournalCursor { owner_epoch: cursor.owner_epoch, sequence: cursor.sequence }),
+                    feed: query.feed.filter(|_| feed_supported).map(|request| dod::FeedRequest {
+                        after: request.after.map(|cursor| dod::FeedCursor { instance: cursor.instance, sequence: cursor.sequence }),
+                    }),
+                    question_after: query.question_after.filter(|_| include_inbox && paging_supported).map(|cursor|
+                        dod::DodQuestionCursor { owner_epoch: cursor.owner_epoch, revision: cursor.revision }),
+                    receipt_request_id: query.receipt_request_id.filter(|_| include_inbox && paging_supported && answer_supported),
+                };
+                let snapshot = port.dod_snapshot(request).await?;
+                Ok(MobileDodRead { snapshot: snapshot.into(), feed_supported, answer_supported, paging_supported })
+            })
+        })
     }
 
     /// One exact answer; no automatic resend or generic command route.
-    pub fn dod_answer(&self, request: MobileDodAnswerRequest) -> Result<MobileDodAnswerReceipt, MobileError> {
+    pub fn dod_answer(&self, expected_link: u64, request: MobileDodAnswerRequest) -> Result<MobileDodAnswerReceipt, MobileError> {
         let request: dod::AnswerRequest = request.into();
-        self.manage_call(features::DOD_ANSWER_V1, move |port| port.dod_answer(request))
+        self.dod_call(expected_link, features::DOD_ANSWER_V1, move |port, _| port.dod_answer(request))
             .map(Into::into)
     }
 }

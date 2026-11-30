@@ -188,6 +188,45 @@ impl Dialer {
         }
     }
 
+    /// Optional DoD sessions may use only the already running Tor client.
+    /// This path never starts or retires a client or changes route policy.
+    pub(super) async fn connect_dod_session(
+        &self, profile: &ValidatedProfile, local: &LocalNode, options: ConnectOptions,
+    ) -> Result<RemoteConnection, RemoteError> {
+        #[cfg(feature = "onion")]
+        {
+            let unavailable = || RemoteError::Connect("Active Onion transport unavailable".into());
+            let locator = profile.onion.as_ref().ok_or_else(unavailable)?;
+            #[cfg(all(feature = "android-vpn", unix))]
+            let protected = crate::android_vpn_jni::hub_client(locator).map_err(|_| unavailable())?;
+            #[cfg(all(feature = "android-vpn", unix))]
+            if let Some(client) = protected {
+                let stream = client.dial_hub(locator, ONION_DIAL_TIMEOUT).await.map_err(|_| unavailable())?;
+                return harw_session_remote::conn::connect_node_over(
+                    stream, &profile.expected_node, local, &profile.verifier, options, &onion_transport_options(),
+                ).await;
+            }
+            let client = lock(&self.inner.tor).clone().ok_or_else(unavailable)?;
+            #[cfg(all(feature = "android-vpn", unix))]
+            if crate::android_vpn_jni::hub_is_held() {
+                return Err(unavailable());
+            }
+            let stream = client.dial(locator, ONION_DIAL_TIMEOUT).await.map_err(|_| unavailable())?;
+            #[cfg(all(feature = "android-vpn", unix))]
+            if crate::android_vpn_jni::hub_is_held() {
+                return Err(unavailable());
+            }
+            harw_session_remote::conn::connect_node_over(
+                stream, &profile.expected_node, local, &profile.verifier, options, &onion_transport_options(),
+            ).await
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (profile, local, options);
+            Err(RemoteError::Connect(TOR_UNAVAILABLE.into()))
+        }
+    }
+
     /// Dedicated file service. Only a client-created v3 Onion stream can enter this handshake.
     pub(super) async fn connect_file_source(
         &self, anchor: &ValidatedProfile, target: &ValidatedProfile, local: &LocalNode,

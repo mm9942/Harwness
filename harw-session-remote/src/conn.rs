@@ -30,7 +30,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::{SinkExt, StreamExt};
@@ -157,6 +157,7 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     next_id: AtomicU64,
+    peer_revoked: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -168,6 +169,7 @@ impl Shared {
         Self {
             state: Mutex::new(State::default()),
             next_id: AtomicU64::new(1),
+            peer_revoked: AtomicBool::new(false),
         }
     }
 
@@ -490,6 +492,13 @@ impl RemoteConnection {
         self.authenticated_node.as_ref()
     }
 
+    /// True only after an authenticated WebSocket bearer revocation close.
+    /// Request-specific domain errors do not revoke this bearer.
+    #[must_use]
+    pub fn peer_revoked(&self) -> bool {
+        self.shared.peer_revoked.load(Ordering::Acquire)
+    }
+
     pub(crate) fn require_cloud_files(&self) -> Result<(), PortError> {
         if !self.offered_onion_files || self.authenticated_node.is_none() ||
             self.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR ||
@@ -645,7 +654,14 @@ where
                     break PortError::Transport("host closed the connection".to_owned());
                 };
                 let message = match item {
-                    Ok(harw_session_ws::Message::Close(frame)) => break peer_close_error(frame),
+                    Ok(harw_session_ws::Message::Close(frame)) => {
+                        if frame.as_ref().is_some_and(|frame|
+                            u16::from(frame.code) == harw_session_ws::codec::CloseReason::Revoked.code())
+                        {
+                            task_shared.peer_revoked.store(true, Ordering::Release);
+                        }
+                        break peer_close_error(frame);
+                    }
                     Ok(message) => message,
                     Err(error) => break websocket_port_error(error),
                 };
@@ -993,6 +1009,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_reply_accounts_for_a_dropped_waiter_without_admitting_unknown_ids() {
+        use harw_session_ws::codec::ok_response;
+        let shared = Shared::new();
+        let (reply, waiter) = oneshot::channel();
+        lock(&shared.state).pending.insert("c1".into(), Pending { reply, effect: Effect::None });
+        drop(waiter);
+        assert!(shared.on_response(ok_response("c1".into(), Value::Null)).is_ok());
+        assert!(matches!(shared.on_response(ok_response("c1".into(), Value::Null)), Err(PortError::Protocol(_))));
+        assert!(matches!(shared.on_response(ok_response("c99".into(), Value::Null)), Err(PortError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn feature_revocation_and_websocket_revocation_are_distinct() -> Result<(), Box<dyn std::error::Error>> {
+        use harw_protocol::session_wire::error_codes;
+        use harw_session_ws::codec::{CloseReason, encode_response, error_response, ok_response};
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let task = tokio::spawn(async move {
+            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(hello, &WsLimits::default()).map_err(|_| "decode hello")? else {
+                return Err("expected hello");
+            };
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: Vec::new(),
+                host_epoch: 0,
+                granted: ClientCaps::OBSERVE,
+            };
+            let response = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "encode hello ack")?);
+            server.send(encode_response(&response).map_err(|_| "encode response")?).await.map_err(|_| "write hello")?;
+            let request = server.next().await.ok_or("missing first call")?.map_err(|_| "read first call")?;
+            let Inbound::Request(request) = decode(request, &WsLimits::default()).map_err(|_| "decode first call")? else {
+                return Err("expected first call");
+            };
+            let response = error_response(request.id, error_codes::REVOKED, "feature unavailable");
+            server.send(encode_response(&response).map_err(|_| "encode revocation")?).await.map_err(|_| "write revocation")?;
+            server.next().await.ok_or("missing next call")?.map_err(|_| "read next call")?;
+            server.close(Some(CloseReason::Revoked.to_close_frame())).await.map_err(|_| "close")?;
+            Ok::<_, &'static str>(())
+        });
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let connection = start(ws, &ConnectOptions::new("DoD fixture"), None, false).await?;
+        let first = connection.request("dod.snapshot", Value::Null, Effect::None).await;
+        assert!(matches!(first, Err(PortError::Revoked)));
+        assert!(!connection.peer_revoked());
+        let second = connection.request("dod.snapshot", Value::Null, Effect::None).await;
+        assert!(matches!(second, Err(PortError::Transport(_))));
+        assert!(connection.peer_revoked());
+        task.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn direct_peer_cannot_claim_onion_via_hello() -> Result<(), Box<dyn std::error::Error>> {

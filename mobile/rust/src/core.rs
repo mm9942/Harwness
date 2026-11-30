@@ -47,6 +47,7 @@ mod owner_status;
 pub(crate) mod cloud_assistant;
 pub(crate) mod auto_title;
 pub(crate) mod local_assistant_sessions;
+pub(crate) mod dod_link;
 
 use route::{Dialer, available_routes, route_label, route_plan};
 
@@ -301,6 +302,7 @@ struct Link {
     stop: CancellationToken,
     failure: watch::Sender<Option<LinkIssue>>,
     attaching: Semaphore,
+    dod: Option<dod_link::DodLink>,
 }
 
 impl Link {
@@ -573,7 +575,8 @@ impl MobileCore {
             self.shared.notifier.sessions();
         }
         let profile = state.profile.as_ref().map(|profile| &profile.profile);
-        let active_caps = state.active().ok().map(|link| link.backend.granted());
+        let active = state.active().ok();
+        let active_caps = active.as_ref().map(|link| link.backend.granted());
         let phase = if state.phase == ConnectionPhase::Connected && active_caps.is_none() {
             ConnectionPhase::Reconnecting
         } else {
@@ -606,6 +609,7 @@ impl MobileCore {
             tor,
             attempt: state.attempt,
             next_retry_at_ms: state.next_retry_at_ms,
+            dod_link_generation: active.as_ref().and_then(|link| link.dod.as_ref().map(|dod| dod.generation())),
         }
     }
 
@@ -1680,6 +1684,7 @@ impl MobileCore {
                     stop: run.child_token(),
                     failure,
                     attaching: Semaphore::new(4),
+                    dod: None,
                 });
                 state.link = Some(Arc::clone(&link));
                 state.last_local = Arc::downgrade(&link);
@@ -1899,8 +1904,6 @@ impl MobileCore {
         if !link.backend.features().iter().any(|f| f == feature) {
             let detail = if feature == features::STEPUP {
                 crate::manage::NO_STEPUP_DETAIL
-            } else if feature == features::DOD_READ_V1 {
-                "DoD read was not granted"
             } else {
                 crate::manage::NO_MANAGE_DETAIL
             };
@@ -2068,7 +2071,7 @@ async fn drive_connection(
                     if let Some(diagnostic) = &mut onion {
                         diagnostic.connected();
                     }
-                    connected = Some((connection, onion));
+                    connected = Some((connection, onion, route));
                     break;
                 }
                 Some(Err(error)) => {
@@ -2094,7 +2097,7 @@ async fn drive_connection(
         if cancelled {
             break;
         }
-        let (connection, _onion_lifetime) = match connected {
+        let (connection, _onion_lifetime, route) = match connected {
             Some(connection) => connection,
             None => {
                 let detail = failure_detail(&failures);
@@ -2122,6 +2125,7 @@ async fn drive_connection(
                 continue;
             }
         };
+        let dod = dod_link::DodLink::new(route, &profile, connection.hello_ack());
         let (failure, failure_rx) = watch::channel(None);
         let link = Arc::new(Link {
             backend: Backend::remote(connection),
@@ -2129,6 +2133,7 @@ async fn drive_connection(
             failure,
             // Bulk reattachment leaves request capacity for user actions.
             attaching: Semaphore::new(4),
+            dod,
         });
         {
             let mut state = shared.state();
@@ -2450,15 +2455,11 @@ fn requested_features() -> Vec<String> {
         features::EXACT_REWIND_RECEIPT_V1,
         features::EXACT_TURN_INTERRUPT_V1,
         features::CLOUD_LIBRARY_V1,
-        features::DOD_READ_V1,
-        features::DOD_VERDICTS_V1,
-        features::DOD_FEED_V1,
-        features::DOD_INBOX_V1,
-        features::DOD_ANSWER_V1,
         features::MANUAL_CLOUD_WORK_V1,
     ]
-    .iter()
-    .map(|feature| (*feature).to_owned())
+    .into_iter()
+    .chain(dod_link::DOD_FEATURES.iter().copied())
+    .map(str::to_owned)
     .collect()
 }
 
@@ -3158,6 +3159,7 @@ mod profile_tests {
             stop: CancellationToken::new(),
             failure: watch::channel(None).0,
             attaching: Semaphore::new(1),
+            dod: None,
         });
         let id = link
             .backend
