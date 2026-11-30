@@ -14,9 +14,12 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
+mod connection_io;
+
+use self::connection_io::ConnectionIo;
 use crate::error::TransportError;
 use crate::handshake::{
     AuthenticatedPeer, ClientFinish, ClientHello, HandshakePolicy, NONCE_LEN, ReplayCache,
@@ -203,12 +206,13 @@ impl NodeTransportServer {
             let timeout = inner.options.handshake_timeout;
             let admit = admit.clone();
             tokio::spawn(async move {
-                let _permit = permit;
                 // The task might only have been scheduled after disable.
                 if !admit() {
                     return;
                 }
-                if let Err(err) = handle_connection(inner, tcp, service, upgrades, timeout).await {
+                if let Err(err) =
+                    handle_connection(inner, tcp, permit, service, upgrades, timeout).await
+                {
                     // `remote` is logged for operators only; it is never
                     // used as identity.
                     tracing::debug!(%remote, error = %err, "node transport connection ended");
@@ -259,11 +263,19 @@ impl NodeTransportServer {
         B::Data: Send,
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
     {
-        let Ok(_permit) = Arc::clone(&self.inner.slots).try_acquire_owned() else {
+        let Ok(permit) = Arc::clone(&self.inner.slots).try_acquire_owned() else {
             tracing::warn!("node transport connection limit reached");
             return Ok(());
         };
-        handle_connection(Arc::clone(&self.inner), io, service, false, handshake_timeout).await
+        handle_connection(
+            Arc::clone(&self.inner),
+            io,
+            permit,
+            service,
+            false,
+            handshake_timeout,
+        )
+        .await
     }
 
     /// Serves one already-connected byte stream (e.g. an accepted onion
@@ -273,7 +285,9 @@ impl NodeTransportServer {
     /// never identity: only the node handshake authenticates the peer.
     ///
     /// When the connection limit is reached the stream is dropped and
-    /// `Ok(())` is returned. Otherwise this returns when the connection ends.
+    /// `Ok(())` is returned. After an upgrade, this method returns when
+    /// HTTP hands off the stream. The stream retains its connection slot
+    /// until its last I/O handle is dropped.
     ///
     /// # Errors
     /// Handshake, timeout or HTTP failures ([`UpgradeError::Transport`]).
@@ -303,9 +317,9 @@ impl NodeTransportServer {
             return Ok(());
         };
         let inner = Arc::clone(&self.inner);
-        let result = handle_connection(inner, io, service, true, handshake_timeout).await;
-        drop(permit);
-        result.map_err(crate::upgrade::UpgradeError::Transport)
+        handle_connection(inner, io, permit, service, true, handshake_timeout)
+            .await
+            .map_err(crate::upgrade::UpgradeError::Transport)
     }
 }
 
@@ -398,6 +412,7 @@ where
 async fn handle_connection<I, S, B>(
     inner: Arc<ServerInner>,
     io: I,
+    permit: OwnedSemaphorePermit,
     service: S,
     upgrades: bool,
     handshake_timeout: Duration,
@@ -411,6 +426,9 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
+    // Hyper transfers the underlying I/O on upgrade. Its slot follows the
+    // stream, while the HTTP proof witness below expires with this driver.
+    let io = ConnectionIo::new(io, permit);
     let AcceptedNode { peer, peer_key_fingerprint, stream } =
         accept_node(&inner, io, handshake_timeout).await?;
     tracing::debug!(peer = %peer.node_id, "node transport peer authenticated");

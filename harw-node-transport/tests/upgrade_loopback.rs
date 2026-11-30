@@ -22,9 +22,10 @@ use std::time::Duration;
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use bytes::Bytes;
 use harw_node_transport::{
-    LocalNode, ML_DSA_65_SIGNATURE_LEN, NodeBody, NodeIdentity, NodeSigner, NodeTransportClient,
-    NodeTransportServer, PinnedPeers, ServerOptions, SignFuture, SignerError, UpgradeError,
-    accept_upgrade, empty_body, peer_of,
+    ClientOptions, LocalNode, ML_DSA_65_SIGNATURE_LEN, NodeBody, NodeIdentity, NodeSigner,
+    NodeTransportClient, NodeTransportServer, OwnerProcessChannelBinding, PinnedPeers,
+    ServerOptions, SignFuture, SignerError, UpgradeError, UpgradedClientIo, UpgradedIo,
+    accept_upgrade, empty_body, owner_process_channel_binding_of, peer_of,
 };
 use harw_types::NodeId;
 use http::header::{CONNECTION, ORIGIN, SEC_WEBSOCKET_PROTOCOL, UPGRADE};
@@ -33,7 +34,7 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -101,6 +102,8 @@ struct Seen {
     extension_peer: NodeId,
     upgraded_peer: NodeId,
     forged_header: Option<String>,
+    witness: Option<OwnerProcessChannelBinding>,
+    io: UpgradedIo,
 }
 
 #[derive(Clone)]
@@ -139,24 +142,19 @@ impl GateService {
             .get("x-harw-node-id")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let witness = owner_process_channel_binding_of(&request);
         tokio::spawn(async move {
             let Ok(upgraded) = accept_upgrade(request).await else {
                 return;
             };
-            let upgraded_peer = upgraded.peer().node_id.clone();
+            let (peer, io) = upgraded.into_parts();
             let _ = seen.send(Seen {
                 extension_peer: extension_peer.node_id,
-                upgraded_peer,
+                upgraded_peer: peer.node_id,
                 forged_header,
+                witness,
+                io,
             });
-            let (_, mut io) = upgraded.into_parts();
-            let mut buf = [0u8; 64];
-            while let Ok(read) = io.read(&mut buf).await {
-                let Some(chunk) = buf.get(..read) else { break };
-                if read == 0 || io.write_all(chunk).await.is_err() {
-                    break;
-                }
-            }
         });
         let mut response = reply(StatusCode::SWITCHING_PROTOCOLS);
         let out = response.headers_mut();
@@ -190,6 +188,8 @@ struct Harness {
     calls: Arc<AtomicUsize>,
     seen: mpsc::UnboundedReceiver<Seen>,
     server: JoinHandle<()>,
+    transport: NodeTransportServer,
+    service: GateService,
     a: Node,
     b: Node,
 }
@@ -202,13 +202,22 @@ impl Drop for Harness {
 
 /// Node A serves and pins only node B.
 async fn harness() -> TestResult<Harness> {
+    harness_with_options(ServerOptions::default()).await
+}
+
+async fn capacity_harness() -> TestResult<Harness> {
+    harness_with_options(ServerOptions {
+        max_connections: 1,
+        ..ServerOptions::default()
+    })
+    .await
+}
+
+async fn harness_with_options(options: ServerOptions) -> TestResult<Harness> {
     let a = node("node-a", 1)?;
     let b = node("node-b", 2)?;
-    let server_node = NodeTransportServer::new(
-        a.local.clone(),
-        Arc::new(pinned(&[&b.identity])?),
-        ServerOptions::default(),
-    )?;
+    let server_node =
+        NodeTransportServer::new(a.local.clone(), Arc::new(pinned(&[&b.identity])?), options)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -217,9 +226,11 @@ async fn harness() -> TestResult<Harness> {
         calls: Arc::clone(&calls),
         seen: tx,
     };
+    let transport = server_node.clone();
+    let tcp_service = service.clone();
     let server = tokio::spawn(async move {
         let _ = server_node
-            .serve_upgradable(listener, service, std::future::pending())
+            .serve_upgradable(listener, tcp_service, std::future::pending())
             .await;
     });
     Ok(Harness {
@@ -227,6 +238,8 @@ async fn harness() -> TestResult<Harness> {
         calls,
         seen,
         server,
+        transport,
+        service,
         a,
         b,
     })
@@ -300,15 +313,140 @@ async fn loopback_upgrade_exposes_authenticated_peer_and_carries_bytes() -> Test
     )?;
     let mut io = upgraded.io;
     io.write_all(b"ping").await?;
-    let mut echoed = [0u8; 4];
-    within(io.read_exact(&mut echoed)).await??;
-    ensure(&echoed == b"ping", "echo over the upgraded stream")?;
-
-    let seen = within(h.seen.recv())
+    let mut seen = within(h.seen.recv())
         .await?
         .ok_or("service saw no upgrade")?;
+    let mut echoed = [0u8; 4];
+    within(seen.io.read_exact(&mut echoed)).await??;
+    seen.io.write_all(&echoed).await?;
+    within(io.read_exact(&mut echoed)).await??;
+    ensure(&echoed == b"ping", "echo over the upgraded stream")?;
     ensure(seen.extension_peer == h.b.id, "extension peer is node-b")?;
     ensure(seen.upgraded_peer == h.b.id, "upgraded io peer is node-b")
+}
+
+/// Exercise the shared slot after Hyper has handed the raw I/O to its handler.
+async fn check_upgraded_capacity(h: &mut Harness, upgraded: UpgradedClientIo) -> TestResult {
+    let seen = within(h.seen.recv()).await?.ok_or("no accepted upgrade")?;
+    ensure(
+        !seen
+            .witness
+            .ok_or("no HTTP proof witness before upgrade")?
+            .is_live(),
+        "HTTP proof witness survived upgrade",
+    )?;
+
+    let (mut reader, mut writer) = tokio::io::split(seen.io);
+    let (started, reading) = oneshot::channel();
+    let read_handler = tokio::spawn(async move {
+        let _ = started.send(());
+        reader.read_u8().await
+    });
+    within(reading).await??;
+    read_handler.abort();
+    ensure(
+        read_handler.await.is_err_and(|e| e.is_cancelled()),
+        "handler did not cancel",
+    )?;
+
+    // A closed duplex peer distinguishes refusal (Ok) from starting TLS (EOF).
+    let (closed, incoming) = tokio::io::duplex(64);
+    drop(closed);
+    let refused = within(h.transport.serve_upgradable_io(
+        incoming,
+        h.service.clone(),
+        Duration::from_secs(10),
+    ))
+    .await?;
+    ensure(
+        refused.is_ok(),
+        "upgraded writer must still occupy the sole connection slot",
+    )?;
+    ensure(
+        within(connect(h)).await?.is_err(),
+        "TCP intake must also refuse the occupied slot",
+    )?;
+
+    writer.write_all(b"open").await?;
+    let mut bytes = [0; 4];
+    let mut client_io = upgraded.io;
+    within(client_io.read_exact(&mut bytes)).await??;
+    ensure(
+        &bytes == b"open",
+        "surviving half carries bytes after capacity refusal",
+    )?;
+    drop(writer);
+    let _next = within(connect(h)).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_upgrade_retains_capacity_until_last_io_half_drops() -> TestResult {
+    let mut h = capacity_harness().await?;
+    let client = within(connect(&h)).await??;
+    let upgraded = within(client.upgrade(upgrade_request(Some(SUBPROTOCOL), &[])?)).await??;
+    check_upgraded_capacity(&mut h, upgraded).await
+}
+
+#[tokio::test]
+async fn duplex_upgrade_retains_capacity_until_last_io_half_drops() -> TestResult {
+    let mut h = capacity_harness().await?;
+    let (outgoing, incoming) = tokio::io::duplex(64 * 1024);
+    let server = h.transport.clone();
+    let service = h.service.clone();
+    let driver = tokio::spawn(async move {
+        server
+            .serve_upgradable_io(incoming, service, Duration::from_secs(10))
+            .await
+    });
+    let client = within(NodeTransportClient::connect_over(
+        outgoing,
+        &h.b.local,
+        &h.a.id,
+        &pinned(&[&h.a.identity])?,
+        &ClientOptions::default(),
+    ))
+    .await??;
+    let upgraded = within(client.upgrade(upgrade_request(Some(SUBPROTOCOL), &[])?)).await??;
+    within(driver).await???;
+    check_upgraded_capacity(&mut h, upgraded).await
+}
+
+#[tokio::test]
+async fn cancelled_and_failed_handshakes_release_capacity() -> TestResult {
+    let h = capacity_harness().await?;
+    let (_idle_peer, incoming) = tokio::io::duplex(64);
+    let mut handshake = Box::pin(h.transport.serve_upgradable_io(
+        incoming,
+        h.service.clone(),
+        Duration::from_secs(10),
+    ));
+    // Drive the handshake until it waits for TLS bytes from the idle peer.
+    let first_poll = std::future::poll_fn(|cx| Poll::Ready(handshake.as_mut().poll(cx))).await;
+    ensure(
+        first_poll.is_pending(),
+        "idle handshake must wait for input",
+    )?;
+    ensure(
+        within(connect(&h)).await?.is_err(),
+        "pending handshake must occupy the slot",
+    )?;
+    drop(handshake);
+
+    let (closed, incoming) = tokio::io::duplex(64);
+    drop(closed);
+    let failed = within(h.transport.serve_upgradable_io(
+        incoming,
+        h.service.clone(),
+        Duration::from_secs(10),
+    ))
+    .await?;
+    ensure(
+        failed.is_err(),
+        "closed peer must be admitted and fail its TLS handshake",
+    )?;
+    let _next = within(connect(&h)).await??;
+    Ok(())
 }
 
 #[tokio::test]
