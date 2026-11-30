@@ -332,6 +332,10 @@ impl SessionPort for RemotePort {
             if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_READ_V1) {
                 return Err(harw_protocol::PortError::Denied("DoD read not negotiated".into()));
             }
+            request.validate()?;
+            if request.feed.is_some() && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_FEED_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD feed not negotiated".into()));
+            }
             if request.include_verdicts && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_VERDICTS_V1) {
                 return Err(harw_protocol::PortError::Denied("DoD verdicts not negotiated".into()));
             }

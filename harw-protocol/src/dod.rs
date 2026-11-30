@@ -47,15 +47,63 @@ pub enum WardenState {
 }
 
 /// No caller-supplied path, tenant, device or node selector.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotRequest {
     /// Read the bounded model verdict page on demand, not on every poll.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_verdicts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<FeedRequest>,
 }
 
 fn is_false(value: &bool) -> bool { !*value }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedCursor {
+    pub instance: String,
+    pub sequence: u64,
+}
+
+impl FeedCursor {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let bytes = self.instance.as_bytes();
+        self.sequence > 0 && bytes.len() == 36 && bytes[14] == b'4'
+            && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+            && bytes.iter().enumerate().all(|(i, v)| {
+                if matches!(i, 8 | 13 | 18 | 23) { *v == b'-' }
+                else { v.is_ascii_digit() || matches!(*v, b'a'..=b'f') }
+            })
+    }
+}
+
+/// A first request with no cursor reads from the oldest retained position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedRequest {
+    pub after: Option<FeedCursor>,
+}
+
+/// Replay from the durable Sentinel export; not the dispatcher journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedPage {
+    pub gap: bool,
+    pub more: bool,
+    pub next: Option<FeedCursor>,
+    /// Oldest first, at most MAX_FINDINGS.
+    pub rows: Vec<FindingRow>,
+}
+
+impl SnapshotRequest {
+    pub fn validate(&self) -> Result<(), crate::PortError> {
+        if self.feed.as_ref().and_then(|feed| feed.after.as_ref()).is_some_and(|cursor| !cursor.valid()) {
+            return Err(crate::PortError::Protocol("invalid DoD feed cursor".into()));
+        }
+        Ok(())
+    }
+}
 
 /// Read-only model annotation, never a human approval or defense result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +157,8 @@ pub struct FindingRow {
     /// Export cursor position when the producer supports it.
     pub instance: Option<String>,
     pub sequence: Option<u64>,
+    #[serde(default)]
+    pub scope_obfuscated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +178,10 @@ pub struct Snapshot {
     pub findings: Vec<FindingRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdicts: Option<VerdictPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_head: Option<FeedCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<FeedPage>,
 }
 
 impl Snapshot {
@@ -179,7 +233,24 @@ impl Snapshot {
                 previous = row.sequence;
             }
         }
-        for row in &self.findings {
+        let replay_rows = self.feed.as_ref().map_or(&[][..], |page| page.rows.as_slice());
+        if self.feed_head.as_ref().is_some_and(|cursor| !cursor.valid())
+            || ((self.feed_head.is_some() || self.feed.is_some())
+                && (self.source != ExportSource::System || self.findings_state != ReadState::Readable))
+        {
+            return Err(invalid());
+        }
+        if let Some(page) = &self.feed {
+            if page.next.as_ref().is_some_and(|cursor| !cursor.valid())
+                || page.rows.len() > MAX_FINDINGS || (page.more && page.rows.is_empty())
+                || page.rows.last().is_some_and(|row| page.next.as_ref().is_none_or(|next|
+                    row.instance.as_deref() != Some(next.instance.as_str()) || row.sequence != Some(next.sequence)))
+                || page.rows.iter().any(|row| row.instance.is_none() || row.sequence.is_none())
+            {
+                return Err(invalid());
+            }
+        }
+        for row in self.findings.iter().chain(replay_rows) {
             if !label(&row.id) || !label(&row.rule) || !label(&row.severity)
                 || row.summary.len() > MAX_SUMMARY_BYTES
                 || row.instance.as_deref().is_some_and(|s| !label(s))
@@ -204,6 +275,7 @@ mod tests {
             health_written_unix: None, health_stale: None, sensors: Vec::new(),
             probes: None, findings_state: ReadState::Missing,
             findings_complete: false, findings: Vec::new(), verdicts: None,
+            feed_head: None, feed: None,
         }
     }
 

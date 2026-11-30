@@ -22,6 +22,7 @@ pub struct MobileDodFinding {
     pub summary: String,
     pub instance: Option<String>,
     pub sequence: Option<u64>,
+    pub scope_obfuscated: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -54,6 +55,25 @@ pub struct MobileDodVerdictPage {
     pub rows: Vec<MobileDodVerdict>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodCursor {
+    pub instance: String,
+    pub sequence: u64,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodFeedRequest {
+    pub after: Option<MobileDodCursor>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodFeedPage {
+    pub gap: bool,
+    pub more: bool,
+    pub next: Option<MobileDodCursor>,
+    pub rows: Vec<MobileDodFinding>,
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodSnapshot {
     pub as_of_unix: i64,
@@ -69,6 +89,8 @@ pub struct MobileDodSnapshot {
     pub findings_complete: bool,
     pub findings: Vec<MobileDodFinding>,
     pub verdicts: Option<MobileDodVerdictPage>,
+    pub feed_head: Option<MobileDodCursor>,
+    pub feed: Option<MobileDodFeedPage>,
 }
 
 fn read_state(state: dod::ReadState) -> String {
@@ -117,11 +139,12 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             }),
             findings_state: read_state(value.findings_state),
             findings_complete: value.findings_complete,
-            findings: value.findings.into_iter().map(|row| MobileDodFinding {
-                id: row.id, rule: row.rule, severity: row.severity,
-                observed_unix: row.observed_unix, summary: row.summary,
-                instance: row.instance, sequence: row.sequence,
-            }).collect(),
+            findings: value.findings.into_iter().map(finding).collect(),
+            feed_head: value.feed_head.map(cursor),
+            feed: value.feed.map(|page| MobileDodFeedPage {
+                gap: page.gap, more: page.more, next: page.next.map(cursor),
+                rows: page.rows.into_iter().map(finding).collect(),
+            }),
             verdicts: value.verdicts.map(|page| MobileDodVerdictPage {
                 state: read_state(page.state), retained_total: page.retained_total,
                 rows: page.rows.into_iter().map(|row| MobileDodVerdict {
@@ -136,6 +159,16 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
     }
 }
 
+fn cursor(row: dod::FeedCursor) -> MobileDodCursor {
+    MobileDodCursor { instance: row.instance, sequence: row.sequence }
+}
+
+fn finding(row: dod::FindingRow) -> MobileDodFinding {
+    MobileDodFinding { id: row.id, rule: row.rule, severity: row.severity,
+        observed_unix: row.observed_unix, summary: row.summary,
+        instance: row.instance, sequence: row.sequence, scope_obfuscated: row.scope_obfuscated }
+}
+
 #[uniffi::export]
 impl MobileCore {
     /// Negotiated only for the current authenticated connection.
@@ -144,8 +177,13 @@ impl MobileCore {
     }
 
     /// Fixed read request, no client-provided path, identity or command.
-    pub fn dod_snapshot(&self, include_verdicts: bool) -> Result<MobileDodSnapshot, MobileError> {
-        let request = dod::SnapshotRequest { include_verdicts: include_verdicts && self.feature_granted(features::DOD_VERDICTS_V1) };
+    pub fn dod_snapshot(&self, include_verdicts: bool, feed: Option<MobileDodFeedRequest>) -> Result<MobileDodSnapshot, MobileError> {
+        let request = dod::SnapshotRequest {
+            include_verdicts: include_verdicts && self.feature_granted(features::DOD_VERDICTS_V1),
+            feed: if self.feature_granted(features::DOD_FEED_V1) {
+                feed.map(|request| dod::FeedRequest { after: request.after.map(|cursor| dod::FeedCursor { instance: cursor.instance, sequence: cursor.sequence }) })
+            } else { None },
+        };
         self.manage_call(features::DOD_READ_V1, move |port| port.dod_snapshot(request))
             .map(Into::into)
     }

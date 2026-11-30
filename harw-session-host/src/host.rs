@@ -165,6 +165,7 @@ const HOST_FEATURES: &[&str] = &[
     features::CLOUD_FILES_V1,
     features::DOD_READ_V1,
     features::DOD_VERDICTS_V1,
+    features::DOD_FEED_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
@@ -600,6 +601,7 @@ impl SessionHost {
             cloud_files: AtomicBool::new(false),
             dod_read_negotiated: AtomicBool::new(false),
             dod_verdicts_negotiated: AtomicBool::new(false),
+            dod_feed_negotiated: AtomicBool::new(false),
             dod_read_current: None,
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
@@ -1888,6 +1890,7 @@ pub struct HostConnection {
     cloud_files: AtomicBool,
     dod_read_negotiated: AtomicBool,
     dod_verdicts_negotiated: AtomicBool,
+    dod_feed_negotiated: AtomicBool,
     dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
@@ -2260,7 +2263,7 @@ impl HostConnection {
                         && self.host.user_memberships.get().is_some(),
                     features::DOD_READ_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
                         && caps.observe && self.dod_read_admitted(),
-                    features::DOD_VERDICTS_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
+                    features::DOD_VERDICTS_V1 | features::DOD_FEED_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
                         && caps.observe && self.dod_read_admitted()
                         && params.features.iter().any(|name| name == features::DOD_READ_V1),
                     features::CLOUD_FILES_V1 => wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
@@ -2352,6 +2355,8 @@ impl HostConnection {
             .any(|feature| feature == features::DOD_READ_V1), Ordering::Release);
         self.dod_verdicts_negotiated.store(granted_features.iter()
             .any(|feature| feature == features::DOD_VERDICTS_V1), Ordering::Release);
+        self.dod_feed_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_FEED_V1), Ordering::Release);
         self.cloud_files.store(granted_features.iter()
             .any(|feature| feature == features::CLOUD_FILES_V1), Ordering::SeqCst);
         self.cloud_library.store(granted_features.iter()
@@ -4661,6 +4666,10 @@ impl SessionPort for HostConnection {
             if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
                 || !self.dod_read_admitted() || self.host.is_draining() {
                 return Err(PortError::Denied("DoD read unavailable".into()));
+            }
+            request.validate()?;
+            if request.feed.is_some() && !self.dod_feed_negotiated.load(Ordering::Acquire) {
+                return Err(PortError::Denied("DoD feed not negotiated".into()));
             }
             if request.include_verdicts && !self.dod_verdicts_negotiated.load(Ordering::Acquire) {
                 return Err(PortError::Denied("DoD verdicts not negotiated".into()));

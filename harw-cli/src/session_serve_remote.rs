@@ -2697,7 +2697,7 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
         errors: row.errors_total,
         reason: row.degrade_reason.as_deref().map(|s| bounded(s, wire::MAX_LABEL_BYTES)),
     }).collect()).unwrap_or_default();
-    let findings = snapshot.findings.as_ref().map(|tail| tail.lines.iter().rev().take(wire::MAX_FINDINGS).map(|row| {
+    let finding_row = |row: &harw_dod_client::FindingLine| {
         let position = row.instance.as_ref().zip(row.seq);
         wire::FindingRow {
             id: bounded(row.finding_id.as_str(), wire::MAX_LABEL_BYTES),
@@ -2706,8 +2706,28 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
             summary: bounded(&row.summary, wire::MAX_SUMMARY_BYTES),
             instance: position.map(|(instance, _)| instance.clone()),
             sequence: position.map(|(_, seq)| seq),
+            scope_obfuscated: row.scope_obfuscated,
         }
-    }).collect()).unwrap_or_default();
+    };
+    let findings = snapshot.findings.as_ref().map(|tail| tail.lines.iter().rev()
+        .take(wire::MAX_FINDINGS).map(&finding_row).collect()).unwrap_or_default();
+    let cursor_row = |cursor: harw_dod_client::FindingsCursor| wire::FeedCursor {
+        instance: cursor.instance, sequence: cursor.seq,
+    };
+    let feed_head = if status.export_verified() {
+        snapshot.findings.as_ref().and_then(|tail| tail.lines.iter().rev()
+            .find_map(harw_dod_client::FindingsCursor::of)).map(cursor_row)
+    } else { None };
+    let feed = request.feed.as_ref().and_then(|input| {
+        if !status.export_verified() { return None; }
+        let tail = snapshot.findings.as_ref()?.clone();
+        let after = input.after.as_ref().map(|cursor| harw_dod_client::FindingsCursor {
+            instance: cursor.instance.clone(), seq: cursor.sequence,
+        });
+        let page = harw_dod_client::cursor::replay_page(tail, after.as_ref(), wire::MAX_FINDINGS);
+        Some(wire::FeedPage { gap: page.gap, more: page.more,
+            next: page.cursor.map(cursor_row), rows: page.lines.iter().map(&finding_row).collect() })
+    });
     let verdicts = request.include_verdicts.then(|| {
         let store = harw_session_store::dod_verdict::VerdictStore::new(home);
         match store.recent_records(wire::MAX_VERDICTS) {
@@ -2753,6 +2773,8 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
         findings_complete: snapshot.findings.as_ref().is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
         findings,
         verdicts,
+        feed_head,
+        feed,
     };
     result.validate()?;
     Ok(result)

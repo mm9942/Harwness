@@ -163,6 +163,8 @@ pub mod features {
     pub const DOD_READ_V1: &str = "dod_read_v1";
     /// Optional, bounded read-only model verdict history.
     pub const DOD_VERDICTS_V1: &str = "dod_verdicts_v1";
+    /// Bounded cursor replay of the retained verified Sentinel export.
+    pub const DOD_FEED_V1: &str = "dod_feed_v1";
     /// Explicitly installed, gateway-owned profile-bound encrypted Library.
     pub const CLOUD_LIBRARY_V1: &str = "cloud_library_v1";
     /// Explicit device-owner empty Cloud work publication with durable operation receipts.
