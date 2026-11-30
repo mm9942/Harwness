@@ -4126,10 +4126,9 @@ egress_allow_cidrs = []
     }
 
     /// PL-100 WP1.6: eine unbrauchbare gespeicherte Historie bricht den
-    /// Start nicht ab, wird aber nie still neu gelernt — der erste Zyklus
-    /// exportiert einen `sensor-degraded`-Befund, `health.json` meldet
-    /// `listener_history` als `degraded`, und die neu gelernte Historie ist
-    /// danach wieder gültig gespeichert.
+    /// Start nicht ab. Der erste Zyklus exportiert `sensor-degraded` und
+    /// bewertet die beobachteten Listener gegen eine leere Historie.
+    /// `health.json` bleibt degraded; danach wird die Historie gespeichert.
     #[test]
     fn test_unusable_listener_history_is_reported_as_sensor_degraded_and_in_health() -> TestResult {
         let home = tempfile::tempdir().map_err(ctx("tempdir"))?;
@@ -4151,10 +4150,13 @@ egress_allow_cidrs = []
             Some(&mut health),
         )?;
 
-        assert_eq!(exporter.written(), 1, "exactly the sensor-degraded finding");
+        assert_eq!(exporter.written(), 2, "degradation and new listener");
         let lines = client_lines(&findings)?;
-        let line = lines.first().ok_or(TestError::Missing("export line"))?;
-        assert_eq!(line.rule_id, "sensor-degraded");
+        assert!(lines.iter().any(|line| line.rule_id == "listener-new"));
+        let line = lines
+            .iter()
+            .find(|line| line.rule_id == "sensor-degraded")
+            .ok_or(TestError::Missing("sensor-degraded export line"))?;
         assert!(
             line.summary
                 .contains(listener_state::LISTENER_HISTORY_STATUS_SENSOR_ID),
