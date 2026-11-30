@@ -394,6 +394,50 @@ async fn authenticated_terminal_frames_stop_buffered_submits() -> TestResult {
 }
 
 #[tokio::test]
+async fn authenticated_stale_retry_checks_buffered_terminal_frames() -> TestResult {
+    use RemoteCallErrorKind::{AuthorityRevoked, Transport};
+    use fixture::{Fixture, TurnFault};
+
+    for (fault, error, submits) in [
+        (TurnFault::RevocationBeforeStale, AuthorityRevoked, 1),
+        (TurnFault::DrainingBeforeStale, Transport, 1),
+        (TurnFault::StaleThenRefused, AuthorityRevoked, 2),
+    ] {
+        let fixture = Fixture::start_for_turn(fault).await?;
+        let profile = fixture.direct_profile(None)?;
+        let context = fixture::context(1, 1, std::slice::from_ref(&profile))?;
+        let client = consumer::direct(&context, &profile).await?;
+        let listed = client.sessions().await?[0].session_ref();
+        let mut session = client.attach_ref(&listed).await?;
+
+        let result = session.send("prompt subject to a stale reply").await;
+        assert_eq!(fixture.submits(), submits);
+        assert_eq!(result.unwrap_err(), SdkError::RemoteCall(error));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_revocation_during_lost_submit_reply_keeps_transport_uncertainty()
+-> TestResult {
+    use fixture::{Fixture, TurnFault};
+
+    let fixture = Fixture::start_for_turn(TurnFault::RevocationWithLostSubmitReply).await?;
+    let profile = fixture.direct_profile(None)?;
+    let context = fixture::context(1, 1, std::slice::from_ref(&profile))?;
+    let client = consumer::direct(&context, &profile).await?;
+    let listed = client.sessions().await?[0].session_ref();
+    let mut session = client.attach_ref(&listed).await?;
+
+    assert_eq!(
+        session.send("prompt with a lost reply").await.unwrap_err(),
+        SdkError::RemoteCall(RemoteCallErrorKind::Transport),
+    );
+    assert_eq!(fixture.submits(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn authenticated_draining_after_submit_keeps_typed_transport_error() -> TestResult {
     use fixture::{Fixture, TurnFault};
 

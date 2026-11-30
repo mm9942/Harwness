@@ -625,7 +625,11 @@ impl RemoteSession {
     /// Liefert, wie viele Turns vor dem eigenen laufen oder warten.
     async fn submit(&mut self, text: String) -> Result<usize> {
         let key = self.keys.next_key();
-        for _ in 0..MAX_SUBMIT_ATTEMPTS {
+        for attempt in 0..MAX_SUBMIT_ATTEMPTS {
+            if attempt > 0 && !self.origin.is_local() {
+                // A terminal marker can arrive while a submit awaits its Stale reply.
+                self.drain().await?;
+            }
             let result = self
                 .port
                 .submit(SubmitParams {

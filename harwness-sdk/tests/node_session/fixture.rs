@@ -97,6 +97,10 @@ pub(super) enum TurnFault {
     BufferedRevocation,
     BufferedDraining,
     DrainingAfterSubmit,
+    RevocationBeforeStale,
+    DrainingBeforeStale,
+    StaleThenRefused,
+    RevocationWithLostSubmitReply,
 }
 
 #[derive(Clone)]
@@ -131,12 +135,10 @@ impl tower_service::Service<Request<Incoming>> for Gate {
     }
 }
 
+type FixtureSocket = WebSocketStream<harw_node_transport::UpgradedIo>;
+
 impl Gate {
-    async fn serve(
-        &self,
-        mut ws: WebSocketStream<harw_node_transport::UpgradedIo>,
-        limits: WsLimits,
-    ) -> TestResult {
+    async fn serve(&self, mut ws: FixtureSocket, limits: WsLimits) -> TestResult {
         let entry = SessionSummary {
             session_id: SessionId::try_from_str("equal-session-id")?,
             title: Some(self.title.to_owned()),
@@ -217,8 +219,37 @@ impl Gate {
                     }
                 },
                 METHOD_TURN_SUBMIT => {
-                    self.submits.fetch_add(1, Ordering::SeqCst);
+                    let attempt = self.submits.fetch_add(1, Ordering::SeqCst);
                     match self.turn_fault {
+                        Some(
+                            fault @ (TurnFault::RevocationBeforeStale
+                            | TurnFault::DrainingBeforeStale
+                            | TurnFault::StaleThenRefused),
+                        ) if attempt == 0 => {
+                            let notice = match fault {
+                                TurnFault::RevocationBeforeStale => Some(SessionFrame::Revoked),
+                                TurnFault::DrainingBeforeStale => {
+                                    Some(SessionFrame::HostDraining { retry_after_ms: 20 })
+                                }
+                                _ => None,
+                            };
+                            // The reader queues the marker before it sees the
+                            // correlated Stale reply. The socket stays open.
+                            if let Some(frame) = notice {
+                                send_frame(&mut ws, &entry.session_id, frame).await?;
+                            }
+                            reply.result = Some(serde_json::to_value(SubmitResult::Stale {
+                                head: Cursor {
+                                    durable: 1,
+                                    ..Cursor::start(0)
+                                },
+                            })?);
+                        }
+                        Some(TurnFault::RevocationWithLostSubmitReply) => {
+                            send_frame(&mut ws, &entry.session_id, SessionFrame::Revoked).await?;
+                            ws.send(revoked_close()).await?;
+                            return Ok(());
+                        }
                         Some(TurnFault::DrainingAfterSubmit) => {
                             reply.result = Some(serde_json::to_value(SubmitResult::Accepted {
                                 position: 0,
@@ -234,12 +265,7 @@ impl Gate {
             }
             ws.send(encode_response(&reply)?).await?;
             if let Some(frame) = terminal_frame {
-                ws.send(encode_frame(&FrameEnvelope {
-                    session_id: entry.session_id.clone(),
-                    cursor: Cursor::start(0),
-                    frame,
-                })?)
-                .await?;
+                send_frame(&mut ws, &entry.session_id, frame).await?;
             }
             if close_after_frame {
                 ws.send(Message::Close(Some(CloseReason::Draining.to_close_frame())))
@@ -249,6 +275,20 @@ impl Gate {
         }
         Ok(())
     }
+}
+
+async fn send_frame(
+    ws: &mut FixtureSocket,
+    session_id: &SessionId,
+    frame: SessionFrame,
+) -> TestResult {
+    ws.send(encode_frame(&FrameEnvelope {
+        session_id: session_id.clone(),
+        cursor: Cursor::start(0),
+        frame,
+    })?)
+    .await?;
+    Ok(())
 }
 
 fn revoked() -> WireError {
