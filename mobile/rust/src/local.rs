@@ -1045,7 +1045,7 @@ pub(crate) async fn open_local_with_model(
     model: Arc<dyn harw_core::ModelProvider>,
     features: Vec<String>,
 ) -> Result<Backend, MobileError> {
-    open_local_with_tools(home, model, features, Vec::new(), None).await
+    open_local_with_tools(home, model, features, Vec::new(), Some(harw_local_host::ToolSurface::default())).await
 }
 
 /// Starts the host over `model` with extra tool contributors, connects as its

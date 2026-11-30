@@ -1058,6 +1058,14 @@ async fn active_host_names_the_remote_server() -> TestResult {
 
 pub(super) const CHAT_FILE_MARKER: &str = "UTF-8-Grüße aus dem Original • HARW-93c6ab";
 
+async fn await_chat_file_view(
+    core: &MobileCore, id: &str, stage: &str, ready: impl Fn(&SessionSnapshot) -> bool,
+) -> TestResult<SessionSnapshot> {
+    wait_for(core, id, ready).await.map_err(|err| {
+        format!("{stage}: {err}; snapshot = {:?}", core.snapshot(id.to_owned())).into()
+    })
+}
+
 /// Exercises the same public UniFFI methods for an authenticated remote host and for the phone host.
 pub(super) async fn check_chat_files_roundtrip(
     core: &MobileCore,
@@ -1070,7 +1078,7 @@ pub(super) async fn check_chat_files_roundtrip(
     assert!(core.supports_chat_files());
     let id = core.create_session(None)?.session_id;
     core.open_session(id.clone())?;
-    let head = wait_for(core, &id, |view| view.can_submit).await?.head.ok_or("session head")?;
+    let head = await_chat_file_view(core, &id, "attached", |view| view.can_submit).await?.head.ok_or("session head")?;
     let scope = core.chat_file_scope(profile.clone(), id.clone())?;
     let bytes: Vec<u8> = (0..SESSION_FILE_CHUNK_BYTES + 701).map(|n| (n % 251) as u8).collect();
     let source = dir.join("source");
@@ -1092,7 +1100,7 @@ pub(super) async fn check_chat_files_roundtrip(
     )?;
     let other = core.create_session(None)?.session_id;
     core.open_session(other.clone())?;
-    let other_head = wait_for(core, &other, |v| v.can_submit).await?.head.ok_or("second head")?;
+    let other_head = await_chat_file_view(core, &other, "second attached", |v| v.can_submit).await?.head.ok_or("second head")?;
     let other_scope = core.chat_file_scope(profile.clone(), other)?;
     assert!(core.submit_chat_files(other_scope, String::new(), other_head, "cross-session".into(),
         vec![], vec![attachment.clone()], None).is_err());
@@ -1104,10 +1112,10 @@ pub(super) async fn check_chat_files_roundtrip(
     let has_files = |view: &SessionSnapshot| view.online && view.can_submit && view.running_turn_id.is_none()
         && view.transcript.iter().any(|entry| entry.kind == TranscriptKind::Assistant)
         && view.transcript.iter().any(|entry| entry.files.len() == 3 && !entry.id.starts_with("mobile-"));
-    wait_for(core, &id, has_files).await?;
+    await_chat_file_view(core, &id, "file-only roundtrip", has_files).await?;
     core.detach_session(id.clone())?;
     core.open_session(id.clone())?;
-    let history = wait_for(core, &id, has_files).await?;
+    let history = await_chat_file_view(core, &id, "file-only reopen", has_files).await?;
     let row = history.transcript.iter().find(|entry| entry.files.len() == 3).ok_or("missing file row")?;
     let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
     let first = &row.files[0];
@@ -1134,12 +1142,12 @@ pub(super) async fn check_chat_files_roundtrip(
     let resumed = core.stage_chat_file(reopened.clone(), path("source"), first.name.clone(), first.mime.clone())?;
     let image = PromptImage {
         mime: "image/png".into(),
-        data_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQAAAABJRU5ErkJggg==".into(),
+        data_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==".into(),
     };
     let mixed = core.submit_chat_files(reopened, "mixed".into(), history.head.ok_or("reopened head")?,
         "mixed-file".into(), vec![image], vec![resumed], None)?;
     assert_eq!(mixed.outcome, SubmitOutcome::Accepted);
-    wait_for(core, &id, |view| view.transcript.iter().any(|row| row.files.len() == 1
+    await_chat_file_view(core, &id, "mixed", |view| view.transcript.iter().any(|row| row.files.len() == 1
         && row.user_presentation.as_ref().is_some_and(|it| it.text == "mixed" && it.image_count == 1))).await?;
     Ok(())
 }
