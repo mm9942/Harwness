@@ -13,6 +13,7 @@
 | T1 PTY/T2/T3 | planned | dependency and privilege review, Linux e2e |
 | C1/R1/R2 | planned | independently admitted command and agent paths |
 | U1 | planned | typed clients and negative scope tests |
+| M1–M8 mobile DoD | planned | 06-mobile-dod.md; event source, read port, inbox, notification delivery, Android, independent defense review |
 | V1 | not run | CI, physical Android, VM acceptance |
 
 ## Verification commands (run at exact PR head)
