@@ -3500,10 +3500,18 @@ async fn drive_turn(
         // Emit model.request event: geschätzte Request-Größe (System-Prompt,
         // Instruktions-Fragmente, Datenblock, Verlauf, Tool-Schemas) — dieselbe
         // Byte-Zahl, mit der die Kalibrierung nach der Antwort nachgeführt wird.
-        let estimated_bytes = crate::context_budget::estimate_request_bytes(&request);
+        let request_size = crate::context_budget::request_size_breakdown(&request);
+        let estimated_bytes = request_size.total_bytes();
         tracing::info!(
             size_bytes = estimated_bytes,
             estimated_tokens,
+            system_bytes = request_size.system_bytes,
+            instruction_bytes = request_size.instruction_bytes,
+            data_bytes = request_size.data_bytes,
+            history_bytes = request_size.history_bytes,
+            media_bytes = request_size.media_bytes,
+            tool_schema_bytes = request_size.tool_schema_bytes,
+            legacy_context_bytes = request_size.legacy_context_bytes,
             "model.request"
         );
 

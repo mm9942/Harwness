@@ -328,12 +328,8 @@ pub(super) async fn assemble_round_request(
         }
     }
 
-    // Programm- und Decken-bewusste Montage (siehe
-    // `ModelRequest::with_context_program`s Moduldoku, Abschnitt „Zwei
-    // Wege zur Kontextmontage"): läuft nur, wenn die Sitzung **beide**
-    // deklariert; sonst fällt sie intern auf denselben Byte-Budget-Pfad
-    // zurück — eine Sitzung ohne `ContextProgram` sieht dadurch keine
-    // Änderung.
+    // A granted ceiling governs both ordinary context and the skill suffix.
+    // The default program does not enlarge that ceiling.
     let program = session.context_program();
     let ceiling = session
         .spawn_context()
@@ -352,7 +348,7 @@ pub(super) async fn assemble_round_request(
     });
 
     // 4. Model-Call (provider-neutral).
-    let mut request = ModelRequest::with_context_program(
+    let (request, remaining_context_budget) = ModelRequest::with_context_program_and_remaining(
         instructions,
         fragments,
         session.history().clone(),
@@ -360,7 +356,8 @@ pub(super) async fn assemble_round_request(
         session.context_budget(),
         program,
         ceiling,
-    )?
+    )?;
+    let mut request = request
     .with_reasoning_effort(session.reasoning_effort())
     .with_model_id(session.active_model().cloned())
     .with_provider_id(session.active_provider().cloned())
@@ -370,9 +367,9 @@ pub(super) async fn assemble_round_request(
     .with_identity(request_identity(session));
     // PL-95 S3: die Auszüge hinter den cache-stabilen Präfix; danach trägt
     // der Injektor nur noch, was dieser Request tatsächlich enthält.
-    let skill_labels = match ceiling {
-        Some(ceiling) if !skill_fragments.is_empty() => {
-            append_skill_blocks(&mut request, skill_fragments, program, ceiling)
+    let skill_labels = match (ceiling, remaining_context_budget.as_ref()) {
+        (Some(ceiling), Some(remaining)) if !skill_fragments.is_empty() => {
+            append_skill_blocks(&mut request, skill_fragments, program, ceiling, remaining)?
         }
         _ => Vec::new(),
     };
@@ -504,21 +501,10 @@ pub(super) async fn record_skill_injections(
 /// (PL-95 S3).
 ///
 /// # Description
-/// Die Auszüge laufen durch eine eigene Montage gegen das Kontextprogramm
-/// der Sitzung (`exclude`, `must_include`, Detailgrad; ohne Programm ein
-/// leeres) und ihre Decke (Sektion, Vertrauen, Sektionsbudget). Als
-/// Gesamtbudget bleibt, was die reguläre Montage von der Decke übrig lässt.
-///
-/// Platzierung: jeder Provider rendert `system_prompt` und danach
-/// `instruction_fragments` der Reihe nach. Der Instruktionsblock wird
-/// deshalb als **letztes** Element an [`ModelRequest::instruction_fragments`]
-/// gehängt — System-Prompt, gebundene Skill-Fragmente und L0-Katalog bleiben
-/// ein byte-identischer Präfix, auch wenn ein neuer Auszug hinzukommt. Der
-/// Datenblock (importierte Skills, `Evidence`) kommt in
-/// [`ModelRequest::data_block`] hinter den Verlauf. Ohne Programm liest kein
-/// Provider `ModelRequest::context` (F-016/G-023); dieser eine Weg gilt
-/// deshalb für beide Pfade. Ein Montagefehler wird geloggt; der Request
-/// bleibt dann ohne Auszüge.
+/// The suffix retains its separate rendering position for stable prompt
+/// prefixes, but uses the remaining total and per-section cost allowance
+/// from the main assembly. Mandatory admission/budget failures propagate.
+/// No missing ceiling is replaced with a permissive one.
 ///
 /// # Returns
 /// Die Labels der aufgenommenen Auszüge.
@@ -527,32 +513,14 @@ pub(super) fn append_skill_blocks(
     fragments: Vec<harw_context::Fragment>,
     program: Option<&harw_agent_dsl::executable::ContextProgram>,
     ceiling: &harw_context::ContextCeiling,
-) -> Vec<String> {
+    remaining: &harw_context::ContextBudgetSpec,
+) -> CoreResult<Vec<String>> {
     let empty_program = harw_agent_dsl::executable::ContextProgram::default();
-    // Programmpfad: die reguläre Montage hat ihren Teil des Gesamtbudgets
-    // der Decke schon verbraucht (ohne Programm montiert sie nicht).
-    let spent = match program {
-        Some(_) => {
-            u32::try_from(request.context_assembly.estimated_context_bytes).unwrap_or(u32::MAX)
-        }
-        None => 0,
-    };
-    let budget = harw_context::ContextBudgetSpec {
-        total: harw_lens_types::BudgetSpec {
-            total: ceiling.budget.total.total.saturating_sub(spent),
-        },
-        per_section: ceiling.budget.per_section.clone(),
-    };
-    let assembled = match crate::context_budget::Assembly::gather(fragments)
+    let assembled = crate::context_budget::Assembly::gather(fragments)
         .admit(program.unwrap_or(&empty_program), ceiling)
-        .and_then(|admitted| admitted.budget(&budget))
-    {
-        Ok(budgeted) => budgeted.render(),
-        Err(error) => {
-            tracing::warn!(%error, "turn_loop.skill_injection_montage_failed");
-            return Vec::new();
-        }
-    };
+        .and_then(|admitted| admitted.budget(remaining))
+        .map_err(crate::model::ModelError::from)?
+        .render();
     let included: Vec<&harw_context::Fragment> = assembled
         .sections
         .iter()
@@ -607,7 +575,7 @@ pub(super) fn append_skill_blocks(
             .omission_reasons
             .push((label.as_str().to_owned(), text.to_owned()));
     }
-    labels
+    Ok(labels)
 }
 
 /// Setzt den Skill-Injektor der Sitzung nach einer echten Verdichtung zurück

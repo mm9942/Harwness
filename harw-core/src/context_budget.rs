@@ -2091,39 +2091,71 @@ fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
     counter.0
 }
 
-/// Geschätzte Wire-Größe eines Modell-Requests in Bytes (Welle 3).
-///
-/// # Description
-/// Summiert, was ein Provider tatsächlich an das Modell schickt:
-/// - `system_prompt` und alle `instruction_fragments`,
-/// - den strukturell getrennten `data_block` (falls vorhanden),
-/// - die Historie über [`ConversationHistory::to_model_messages`] — Reasoning-
-///   und Fehler-Items sind dort bereits ausgelassen — mit Texten als
-///   Rohbytes und Tool-Argumenten/-Ergebnissen als kompaktes JSON, plus
-///   einem pauschalen Rahmen-Aufschlag pro Nachricht,
-/// - die Tool-Spezifikationen als kompaktes JSON.
-///
-/// `ModelRequest::context` zählt nicht mit: kein Provider liest dieses Feld
-/// (siehe `ModelRequest::data_block`). Provider-seitige Kappungen einzelner
-/// Tool-Ergebnisse (`tool_result_max_bytes`) werden nicht vorweggenommen —
-/// die Schätzung ist dadurch eher zu hoch als zu niedrig.
+/// Content-free, provider-neutral request accounting. Values are estimated
+/// payload bytes, not exact serialized wire bytes or tokenizer counts.
+/// Media uses the existing estimated-token-to-byte equivalent. Legacy
+/// context is reported separately because the HTTP builders do not send it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestSizeBreakdown {
+    pub system_bytes: u64,
+    pub instruction_bytes: u64,
+    pub data_bytes: u64,
+    pub history_bytes: u64,
+    pub media_bytes: u64,
+    pub tool_schema_bytes: u64,
+    pub legacy_context_bytes: u64,
+}
+
+impl RequestSizeBreakdown {
+    /// Estimated model-visible payload; excludes the compatibility-only field.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        [
+            self.system_bytes,
+            self.instruction_bytes,
+            self.data_bytes,
+            self.history_bytes,
+            self.media_bytes,
+            self.tool_schema_bytes,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+}
+
+/// Account for all parts of the existing provider-neutral input estimate,
+/// without logging prompt content or duplicating the token estimator.
 #[must_use]
-pub fn estimate_request_bytes(request: &crate::model::ModelRequest) -> u64 {
+pub fn request_size_breakdown(request: &crate::model::ModelRequest) -> RequestSizeBreakdown {
     use crate::history::ModelMessage;
 
-    let mut total = request.system_prompt.len() as u64;
-    for fragment in &request.instruction_fragments {
-        total = total.saturating_add(fragment.len() as u64);
-    }
-    if let Some(block) = &request.data_block {
-        total = total.saturating_add(block.len() as u64);
-    }
+    let mut size = RequestSizeBreakdown {
+        system_bytes: request.system_prompt.len() as u64,
+        instruction_bytes: request
+            .instruction_fragments
+            .iter()
+            .map(|fragment| fragment.len() as u64)
+            .fold(0, u64::saturating_add),
+        data_bytes: request.data_block.as_ref().map_or(0, |block| block.len() as u64),
+        legacy_context_bytes: request
+            .context
+            .iter()
+            .map(|fragment| {
+                (fragment.label.len() as u64).saturating_add(fragment.content.len() as u64)
+            })
+            .fold(0, u64::saturating_add),
+        ..RequestSizeBreakdown::default()
+    };
     for message in request.history.to_model_messages() {
         let payload = match &message {
-            ModelMessage::User { text, images } => images
-                .iter()
-                .map(|image| image.media.estimated_tokens().saturating_mul(4))
-                .fold(text.len() as u64, u64::saturating_add),
+            ModelMessage::User { text, images } => {
+                for image in images {
+                    size.media_bytes = size
+                        .media_bytes
+                        .saturating_add(image.media.estimated_tokens().saturating_mul(4));
+                }
+                text.len() as u64
+            }
             ModelMessage::Assistant { text } => text.len() as u64,
             ModelMessage::ToolCall {
                 call_id,
@@ -2136,14 +2168,21 @@ pub fn estimate_request_bytes(request: &crate::model::ModelRequest) -> u64 {
                 (call_id.to_string().len() as u64).saturating_add(json_len(result))
             }
         };
-        total = total
+        size.history_bytes = size
+            .history_bytes
             .saturating_add(payload)
             .saturating_add(MESSAGE_FRAMING_BYTES);
     }
     for tool in &request.tools {
-        total = total.saturating_add(json_len(tool));
+        size.tool_schema_bytes = size.tool_schema_bytes.saturating_add(json_len(tool));
     }
-    total
+    size
+}
+
+/// Estimated input payload size, using the same categories as diagnostics.
+#[must_use]
+pub fn estimate_request_bytes(request: &crate::model::ModelRequest) -> u64 {
+    request_size_breakdown(request).total_bytes()
 }
 
 /// Geschätzte Prompt-Tokens eines Requests: [`estimate_request_bytes`] geteilt
@@ -3953,6 +3992,24 @@ mod token_estimate_tests {
             estimate_request_bytes(&with_tool) == expected_tool_bytes,
             "Tool-Spec als kompaktes JSON",
         )
+    }
+
+    #[test]
+    fn breakdown_separates_legacy_context_from_model_visible_input() {
+        let mut req = request("base", ConversationHistory::new(), Vec::new());
+        req.instruction_fragments.push("rule".to_owned());
+        req.data_block = Some("evidence".to_owned());
+        req.context.push(ContextFragment {
+            label: "legacy".to_owned(),
+            content: "not sent".to_owned(),
+        });
+        let size = request_size_breakdown(&req);
+        assert_eq!(size.system_bytes, 4);
+        assert_eq!(size.instruction_bytes, 4);
+        assert_eq!(size.data_bytes, 8);
+        assert_eq!(size.legacy_context_bytes, 14);
+        assert_eq!(size.total_bytes(), 16);
+        assert_eq!(estimate_request_bytes(&req), size.total_bytes());
     }
 
     #[test]

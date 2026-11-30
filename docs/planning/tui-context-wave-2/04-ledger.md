@@ -4,9 +4,9 @@ Baseline: f0a811f07ae7fb92653eacccd08673288588eb50. Draft; no build or runtime a
 
 | Work package | State | Notes |
 |---|---|---|
-| C01 | planned | Request part accounting and tests |
-| C02 | planned | Typed default-program path under explicit ceiling |
-| C03 | planned | Cumulative budget and skill projection |
+| C01 | implemented-unverified (initial slice) | Redacted request-size categories wired to model.request tracing; no inspector yet |
+| C02 | implemented-unverified (initial slice) | Default program under explicit ceiling; preserve no-ceiling compatibility; cap typed costs by request context allowance |
+| C03 | partial, unverified | Main assembly returns remaining total and explicit section costs; skill suffix spends remainder and propagates mandatory failures. Cross-pass dedup and full wire fixtures pending |
 | C04 | planned | Typed attachment and notice migration |
 | C05 | planned | Compact instructions and semantic identity |
 | C06 | planned | Tool schema generation and discovery |
