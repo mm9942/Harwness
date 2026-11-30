@@ -23,6 +23,8 @@ pub mod contributors;
 pub mod deployment;
 pub mod diary_wiring;
 pub mod dream_run;
+#[cfg(target_os = "linux")]
+pub mod dod_watch;
 // #22 Welle 3A: eingebettete Agenten-Artefakte (`EntryKind::CompiledAgent`).
 pub mod embedded;
 pub mod error;

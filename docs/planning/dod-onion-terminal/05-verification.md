@@ -21,6 +21,7 @@
 | M3 exact question contract | source patch + tests written | persisted dispatcher occurrence revision, digest-bound resolve, expiry, stale/reopened/duplicate answer tests; no remote authority |
 | M1 dispatch source attribution | source patch + tests written | v4 only when all triggers agree on sensor; explicit uid/loopback, v1-v3 still readable; no inferred attribution |
 | M3 inbox/answer DTOs | source patch + tests written | bounded explicit owner epoch, exact question ticket, typed answer and durable-receipt contract; no Warden authority |
+| M1 durable owner | source patch + tests written | one owner per canonical home; protected installed export, bounded cursor+dispatcher+receipt atomic state, explicit gap, restart/idempotency tests; no triage executor or host-global lock yet |
 | M1 dispatcher owner/M3/M6–M8 | planned | atomic owner store and host lock, source adapter, actual inbox/answer route, FCM, multi-node, defense |
 | V1 | not run | CI, physical Android, VM acceptance |
 
