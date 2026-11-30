@@ -626,6 +626,10 @@ impl IdentityMapper for PolicyIdentityMapper {
             && self.mapper.enrolled_for_files(identity)
     }
 
+    fn files_owner_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        self.files_current(identity) && self.mapper.enrolled_owner_for_files(identity)
+    }
+
     fn map(
         &self,
         peer: &harw_node_transport::AuthenticatedPeer,
@@ -1072,10 +1076,15 @@ async fn start_remote_composed(
     #[cfg(all(target_os = "linux", feature = "onion"))]
     {
         let files = remote_dir.join("cloud-files-v1");
-        if files.try_exists().unwrap_or(false)
-            && host.install_cloud_files(&files, local.node_id().as_str()).is_err()
-        {
-            tracing::warn!("Cloud Files unavailable: could not open configured publisher");
+        if files.try_exists().unwrap_or(false) {
+            let install = if std::env::var("HARW_CLOUD_FILES_OWNER_ROOT").as_deref() == Ok("1") {
+                host.install_owner_root_files(&files, local.node_id().as_str())
+            } else {
+                host.install_cloud_files(&files, local.node_id().as_str())
+            };
+            if install.is_err() {
+                tracing::warn!("Cloud Files unavailable: could not open configured publisher");
+            }
         }
     }
     // Both services remain exclusive to this authenticated node ingress.

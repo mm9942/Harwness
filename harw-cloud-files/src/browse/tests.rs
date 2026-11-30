@@ -367,3 +367,20 @@ fn denial_audit_never_persists_client_tokens_as_export_ids() -> io::Result<()> {
     assert!(!fixture.owner.audit_list()?.join("\n").contains(&ticket));
     Ok(())
 }
+
+#[test]
+fn root_publication_requires_explicit_opt_in_and_owner_admission() -> io::Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let state = tempfile::tempdir()?;
+    fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700))?;
+    Policy::initialize(state.path(), "owner-source")?;
+    assert!(Publisher::open(state.path(), "owner-source").is_err());
+    let root = Publisher::open_owner_root(state.path(), "owner-source")?;
+    assert!(!root.allows_role(false));
+    assert!(root.allows_role(true));
+    let ordinary = Fixture::new()?;
+    assert!(ordinary.publisher.allows_role(false));
+    Ok(())
+}

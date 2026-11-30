@@ -17,7 +17,13 @@ admin init
 admin list
 ```
 
-The parent directory must exist and its ancestors must protect the store against replacement by other accounts. The publisher creates the final directory with mode 0700. The source ID binds the store to one local node. Root, elevated capabilities, an unsupported filesystem or a kernel that cannot enforce confinement prevent publication.
+The parent directory must exist and its ancestors must protect the store against replacement by other accounts. The publisher creates the final directory with mode 0700. The source ID binds the store to one local node. Ordinary publication requires an unprivileged account. An unsupported filesystem or a kernel that cannot enforce confinement prevent publication.
+
+## Explicit Owner access to /root
+
+A root-operated gateway can opt into `/root` publication with the service environment `HARW_CLOUD_FILES_OWNER_ROOT=1`. Initialize and administer that store using `harw-cloud-files --owner-root --source "$SOURCE_ID" --state-dir "$STATE_DIR" …`. For example, `init` creates the empty policy and `share-device --tenant "$TENANT_ID" --recipient "$DEVICE_ID=$FULL_FINGERPRINT" --confirm` explicitly grants Home to that selected device.
+
+The source accepts only devices whose authenticated registry role is currently Owner. The per-device grant, tenant and pinned key must also match. Demotion ends existing file access on the next bounded operation, including active download blocks. The private-path exclusions still apply. The Android client uses the existing gateway profile and Onion endpoint.
 
 ## Preview, publish and revoke
 

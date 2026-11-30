@@ -225,7 +225,9 @@ impl UpgradeHandler {
         if let Some(ingress) = files_ingress {
             let identity = port.identity().clone();
             let mapper = Arc::clone(&self.mapper);
-            port.bind_cloud_files(&ingress, Arc::new(move || mapper.files_current(&identity)));
+            port.bind_cloud_files(&ingress, Arc::new(move |owner_only| {
+                if owner_only { mapper.files_owner_current(&identity) } else { mapper.files_current(&identity) }
+            }));
         }
         let limits = self.limits;
         match upgrade::upgrade_server(request, limits.tungstenite_config(), move |ws| async move {

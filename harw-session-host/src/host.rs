@@ -520,6 +520,14 @@ impl SessionHost {
             .map_err(|_| std::io::Error::other("Cloud Files already configured"))
     }
 
+    /// Explicitly mount /root for currently enrolled Owner devices with individual export grants.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn install_owner_root_files(&self, state_dir: &std::path::Path, source: &str) -> std::io::Result<()> {
+        let publisher = harw_cloud_files::Publisher::open_owner_root(state_dir, source)?;
+        self.inner.cloud_files.set(Arc::new(publisher))
+            .map_err(|_| std::io::Error::other("Cloud Files already configured"))
+    }
+
     /// Install Cloud Library only from trusted gateway composition, before listeners start.
     /// The server retains ciphertext under its dedicated host profile and device scopes.
     pub fn install_cloud_library(
@@ -2019,13 +2027,16 @@ impl HostConnection {
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     pub fn bind_cloud_files(
         &mut self, _ingress: &harw_onion::AcceptedOnionIngress,
-        enrolled: Arc<dyn Fn() -> bool + Send + Sync>,
+        enrolled: Arc<dyn Fn(bool) -> bool + Send + Sync>,
     ) {
         let id = &self.identity;
         let (Some(publisher), Some(tenant), Some(device), Some(key)) =
             (self.host.cloud_files.get(), &id.tenant, &id.device, id.authenticated_key_fingerprint)
         else { return };
-        if id.zone != harw_types::TrustZone::Remote || id.strength != harw_types::AuthStrength::MutualTls
+        let owner_only = !publisher.allows_role(false);
+        let enrolled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || enrolled(owner_only));
+        if !publisher.allows_role(id.principal.tier() == harw_types::PermissionTier::Owner)
+            || id.zone != harw_types::TrustZone::Remote || id.strength != harw_types::AuthStrength::MutualTls
             || id.agent.is_some() || id.authenticated_node.is_none()
             || key == [0; 32] || id.principal.id() != format!("device:{}", device.as_str()) || !enrolled()
         {

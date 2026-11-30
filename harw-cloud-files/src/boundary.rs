@@ -238,9 +238,26 @@ pub(crate) fn unprivileged_uid() -> io::Result<nix::unistd::Uid> {
     }
     Ok(uid)
 }
+pub(crate) fn owner_root_uid() -> io::Result<nix::unistd::Uid> {
+    let ids = nix::unistd::getresuid()?;
+    if !ids.real.is_root() || ids.real != ids.effective || ids.real != ids.saved {
+        return Err(denied());
+    }
+    Ok(ids.real)
+}
+
 impl Account {
     pub fn current(state: &Path) -> io::Result<Self> {
-        let uid = unprivileged_uid()?;
+        Self::for_uid(state, unprivileged_uid()?)
+    }
+    pub fn owner_root(state: &Path) -> io::Result<Self> {
+        let account = Self::for_uid(state, owner_root_uid()?)?;
+        if account.home != Path::new("/root") {
+            return Err(denied());
+        }
+        Ok(account)
+    }
+    fn for_uid(state: &Path, uid: nix::unistd::Uid) -> io::Result<Self> {
         let home = nix::unistd::User::from_uid(uid)?.ok_or_else(denied)?.dir;
         let mut private = vec![state.to_owned()];
         // The listener can select --home independently of HARW_HOME. Its

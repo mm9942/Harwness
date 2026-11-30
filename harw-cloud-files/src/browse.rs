@@ -61,6 +61,7 @@ pub struct Publisher {
     roots: Mutex<HashMap<String, (String, Arc<File>)>>,
     active: Mutex<HashMap<String, Instant>>,
     browsing: AtomicUsize,
+    owner_only: bool,
 }
 impl Publisher {
     /// Opens an existing owner-initialized store. No shares or storage are created.
@@ -69,6 +70,18 @@ impl Publisher {
         root_identity(&account.open_root(Path::new(""))?)?;
         Ok(Self::new(Policy::open(state_dir, source)?, account))
     }
+    /// Explicit root publication. The listener must enforce current Owner membership.
+    pub fn open_owner_root(state_dir: &Path, source: &str) -> io::Result<Self> {
+        let account = Account::owner_root(state_dir)?;
+        root_identity(&account.open_root(Path::new(""))?)?;
+        let mut publisher = Self::new(Policy::open(state_dir, source)?, account);
+        publisher.owner_only = true;
+        Ok(publisher)
+    }
+    /// Root publication adds an Owner ceiling to the per-device export grants.
+    pub fn allows_role(&self, is_owner: bool) -> bool {
+        !self.owner_only || is_owner
+    }
     fn new(policy: Policy, account: Account) -> Self {
         Self {
             policy,
@@ -76,6 +89,7 @@ impl Publisher {
             roots: Mutex::default(),
             active: Mutex::default(),
             browsing: AtomicUsize::new(0),
+            owner_only: false,
         }
     }
     /// Listener supplies the enrolled device principal and verified key for this connection.

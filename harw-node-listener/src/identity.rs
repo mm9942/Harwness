@@ -58,6 +58,9 @@ pub trait IdentityMapper: Send + Sync {
     /// Recheck a previously authenticated file recipient against the current
     /// enrollment and pin policy before releasing catalog metadata or bytes.
     fn files_current(&self, _identity: &ClientIdentity) -> bool { false }
+
+    /// Verify a current Owner role as well as the enrolled file recipient.
+    fn files_owner_current(&self, _identity: &ClientIdentity) -> bool { false }
 }
 
 /// One enrolled device of the registry.
@@ -500,6 +503,14 @@ impl RegistryIdentityMapper {
             current.principal.id() == identity.principal.id())
     }
 
+    pub fn enrolled_owner_for_files(&self, identity: &ClientIdentity) -> bool {
+        let Some(node) = identity.authenticated_node.as_ref() else { return false };
+        self.resolve(node, identity.connection).is_ok_and(|current|
+            current.device == identity.device && current.tenant == identity.tenant &&
+            current.principal.id() == identity.principal.id() &&
+            current.principal.tier() == PermissionTier::Owner)
+    }
+
     fn resolve(
         &self,
         node: &harw_types::NodeId,
@@ -624,6 +635,22 @@ mod registry_tests {
 
     fn device(raw: &str) -> TestResult<DeviceId> {
         Ok(DeviceId::try_from_str(raw)?)
+    }
+
+    #[test]
+    fn file_enrollment_is_invalidated_by_owner_demotion() -> TestResult {
+        let (dir, registry) = registry("node-a|dev-1|acme|owner|active|phone\n")?;
+        let mapper = RegistryIdentityMapper::new(dir.path());
+        let node = NodeId::try_from_str("node-a")?;
+        let identity = mapper.resolve(&node, ConnectionId::next())?;
+        assert!(mapper.enrolled_owner_for_files(&identity));
+        registry.set_tier(&device("dev-1")?, PermissionTier::Operator)?;
+        assert!(!mapper.enrolled_owner_for_files(&identity));
+        assert!(mapper.enrolled_for_files(&identity));
+        let reconnected = mapper.resolve(&node, ConnectionId::next())?;
+        assert!(mapper.enrolled_for_files(&reconnected));
+        assert_eq!(reconnected.principal.tier(), PermissionTier::Operator);
+        Ok(())
     }
 
     #[test]

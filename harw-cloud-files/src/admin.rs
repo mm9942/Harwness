@@ -1,5 +1,5 @@
 //! Local account administration. The network browse API has no policy mutations.
-use crate::boundary::{Account, denied, unprivileged_uid};
+use crate::boundary::{Account, denied, owner_root_uid, unprivileged_uid};
 use crate::browse::root_identity;
 use crate::policy::{Export, Policy, Recipient, Revoke, valid_identity};
 use clap::{Args, Parser, Subcommand};
@@ -21,6 +21,9 @@ struct Cli {
     /// Local node ID configured on the Onion listener.
     #[arg(long, global = true)]
     source: Option<String>,
+    /// Explicitly administer /root publication, restricted by the gateway to Owner devices.
+    #[arg(long, global = true)]
+    owner_root: bool,
     #[command(subcommand)]
     command: Action,
 }
@@ -88,11 +91,21 @@ pub fn run_admin() -> io::Result<()> {
     if !state.is_absolute() || !valid_identity(&source) {
         return Err(denied());
     }
-    unprivileged_uid()?;
+    if args.owner_root {
+        owner_root_uid()?;
+    } else {
+        unprivileged_uid()?;
+    }
+    let account = || {
+        if args.owner_root {
+            Account::owner_root(&state)
+        } else {
+            Account::current(&state)
+        }
+    };
     if matches!(args.command, Action::Init) {
         // Probe strict confinement before creating the initially empty store.
-        let account = Account::current(&state)?;
-        root_identity(&account.open_root(Path::new(""))?)?;
+        root_identity(&account()?.open_root(Path::new(""))?)?;
         if !state.try_exists()? {
             fs::DirBuilder::new().mode(0o700).create(&state)?;
         }
@@ -103,22 +116,10 @@ pub fn run_admin() -> io::Result<()> {
     let policy = Policy::open(&state, &source)?;
     match args.command {
         Action::Init => unreachable!(),
-        Action::ShareDevice(share) => publish(
-            &Account::current(&state)?,
-            &policy,
-            &source,
-            None,
-            "Home",
-            &share,
-        ),
-        Action::ShareFolder { path, label, share } => publish(
-            &Account::current(&state)?,
-            &policy,
-            &source,
-            Some(&path),
-            &label,
-            &share,
-        ),
+        Action::ShareDevice(share) => publish(&account()?, &policy, &source, None, "Home", &share),
+        Action::ShareFolder { path, label, share } => {
+            publish(&account()?, &policy, &source, Some(&path), &label, &share)
+        }
         Action::List | Action::Audit => {
             let rows = if matches!(args.command, Action::List) {
                 policy.admin_list()?

@@ -41,6 +41,10 @@ impl IdentityMapper for EnrolledPhone {
             && id.authenticated_key_fingerprint == Some(self.fingerprint)
     }
 
+    fn files_owner_current(&self, id: &harw_session_host::ClientIdentity) -> bool {
+        self.files_current(id) && self.registry.enrolled_owner_for_files(id)
+    }
+
     fn map(&self, peer: &AuthenticatedPeer, id: ConnectionId) -> harw_node_listener::MapFuture<'_> {
         let mapped = self.registry.map(peer, id);
         Box::pin(async move {
@@ -57,10 +61,21 @@ struct Source {
     node: TestNode,
     data: Vec<u8>,
     admin: PathBuf,
+    owner_root: bool,
 }
 
 impl Source {
     fn new(label: &str, byte: u8, admin: &Path, home: &Path) -> TestResult<Self> {
+        Self::new_with_mode(label, byte, admin, home, false)
+    }
+
+    fn new_with_mode(
+        label: &str,
+        byte: u8,
+        admin: &Path,
+        home: &Path,
+        owner_root: bool,
+    ) -> TestResult<Self> {
         let source = Self {
             root: tempfile::tempdir()?,
             folder: tempfile::Builder::new()
@@ -69,6 +84,7 @@ impl Source {
             node: new_node(label)?,
             data: vec![byte; MAX_CHUNK_BYTES + 17],
             admin: admin.to_owned(),
+            owner_root,
         };
         fs::write(source.folder.path().join("fixture.bin"), &source.data)?;
         source.admin(&["init"])?;
@@ -80,7 +96,11 @@ impl Source {
     }
 
     fn admin(&self, args: &[&str]) -> TestResult {
-        let result = Command::new(&self.admin)
+        let mut command = Command::new(&self.admin);
+        if self.owner_root {
+            command.arg("--owner-root");
+        }
+        let result = command
             .arg("--state-dir")
             .arg(self.policy())
             .arg("--source")
@@ -109,13 +129,21 @@ impl Source {
     )> {
         let dir = self.root.path();
         let host = open_host(dir)?;
-        host.install_cloud_files(&self.policy(), self.node.id.as_str())?;
+        if self.owner_root {
+            host.install_owner_root_files(&self.policy(), self.node.id.as_str())?;
+        } else {
+            host.install_cloud_files(&self.policy(), self.node.id.as_str())?;
+        }
         let mut pins = PinnedPeers::new();
         pins.pin_identity(&phone.identity)?;
         DeviceRegistry::new(dir).enroll(&record(
             phone.id.as_str(),
             "phone",
-            PermissionTier::Observer,
+            if self.owner_root {
+                PermissionTier::Owner
+            } else {
+                PermissionTier::Observer
+            },
         ))?;
         let server = NodeTransportServer::new(
             self.node.local.clone(),
@@ -462,5 +490,87 @@ async fn live_onion_cloud_files() -> TestResult {
             .await,
         Err(harw_protocol::PortError::Revoked)
     ));
+    Ok(())
+}
+
+#[ignore = "requires real Tor and an explicit root-owned temporary fixture"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_owner_root_cloud_files() -> TestResult {
+    let admin =
+        PathBuf::from(std::env::var_os("HARW_FILES_TEST_ADMIN").ok_or("missing test admin")?);
+    let phone = new_node("owner-fixture-phone")?;
+    let key = harw_node_transport::node_key_fingerprint(&phone.identity.public_key)
+        .ok_or("invalid key")?;
+    let source =
+        Source::new_with_mode("owner-fixture-source", 71, &admin, Path::new("/root"), true)?;
+    let grant = format!(
+        "phone={}",
+        key.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    source.admin(&[
+        "share-folder",
+        "--path",
+        source.folder.path().to_str().ok_or("folder")?,
+        "--label",
+        "Shared",
+        "--tenant",
+        "acme",
+        "--recipient",
+        &grant,
+        "--confirm",
+    ])?;
+    let (onion, _, _stop) = source.serve(&phone, key).await?;
+    let tor_state = tempfile::tempdir()?;
+    let client = OnionClient::launch(&OnionClientConfig::new(
+        tor_state.path().join("state"),
+        tor_state.path().join("cache"),
+    ))?;
+    let port = connect_files(&client, &onion, &source.node, &phone).await?;
+    let export = download(&port, &source).await?;
+    let (ticket, _) = open_fixture(&port, &export).await?;
+    let first = port
+        .cloud_file_chunk(ChunkRequest {
+            ticket: ticket.clone(),
+            offset: 0,
+        })
+        .await?;
+    DeviceRegistry::new(source.root.path())
+        .set_tier(&DeviceId::try_from_str("phone")?, PermissionTier::Operator)?;
+    assert!(matches!(
+        port.cloud_file_chunk(ChunkRequest {
+            ticket,
+            offset: first.bytes.len() as u64
+        })
+        .await,
+        Err(harw_protocol::PortError::Revoked)
+    ));
+    let stream = client.dial_files(onion.locator(), NETWORK, SESSION).await?;
+    let mut pins = PinnedPeers::new();
+    pins.pin_identity(&source.node.identity)?;
+    let remote = connect_node_onion_over(
+        stream,
+        &source.node.id,
+        &phone.local,
+        &pins,
+        options(),
+        &ClientOptions {
+            handshake_timeout: SESSION,
+            ..ClientOptions::default()
+        },
+    )
+    .await?;
+    assert!(
+        !remote
+            .hello_ack()
+            .features
+            .iter()
+            .any(|f| f == features::CLOUD_FILES_V1)
+    );
+    assert!(
+        RemotePort::new(remote)
+            .cloud_files(FilesCommand::ListExports)
+            .await
+            .is_err()
+    );
     Ok(())
 }
