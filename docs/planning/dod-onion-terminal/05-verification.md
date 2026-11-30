@@ -17,10 +17,20 @@
 | M4 Android read view | source patch + UI | UniFFI, generation-fenced read, third home destination, real sensors/findings; no answer/feed yet |
 | M1 stored model verdicts | source patch + tests written | separately negotiated bounded verified VerdictStore page, Android Decisions; not dispatcher journal |
 | M1 Sentinel cursor replay | source patch + tests written | bounded pages and explicit gaps, independently negotiated feed; no dispatcher journal |
-| M5 connected notifications | source patch + JVM tests written | foreground connection service polls bounded verified replay; generation-scoped private notifications, no durable phone cursor/FCM |
+| M5 connected notifications | source committed; isolated JVM smoke 5/5 | foreground connection service polls bounded verified replay; generation-scoped private notifications, no durable phone cursor/FCM; Android integration pending |
 | M3 exact question contract | source patch + tests written | persisted dispatcher occurrence revision, digest-bound resolve, expiry, stale/reopened/duplicate answer tests; no remote authority |
 | M1 dispatcher owner/M3/M6–M8 | planned | atomic owner store and host lock, source adapter, actual inbox/answer route, FCM, multi-node, defense |
 | V1 | not run | CI, physical Android, VM acceptance |
+
+## Verification evidence
+At head 961a7949, five isolated Kotlin tracker tests passed on the JVM.
+The tested tracker and test sources matched Git blobs
+63cd6914bd83d98d1f6aca62eca3fca5aceaf752 and
+aca959cff9873045a2b07a69ea1865ed83edf59a byte-for-byte. The harness
+used small local stubs for UniFFI records and JUnit assertions; it did
+not compile Android, generate UniFFI bindings, or test real notifications.
+No Rust toolchain was available; no CI check-runs were reported for that
+head.
 
 ## Verification commands (run at exact PR head)
 cargo fmt --all -- --check

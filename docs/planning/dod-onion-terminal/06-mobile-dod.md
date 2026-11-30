@@ -1,6 +1,6 @@
 # Mobile DoD Security Center — M1–M8
 
-Status: DRAFT design; no feature advertised or implementation claimed here.
+Status: DRAFT design and historical baseline; see 05-verification.md for committed implementation slices and pending verification.
 Pinned review: 3bc6815dff7f3a94d4dd7eec04e6a121c5c1420e (PR #177).
 Owner request: DoD notifications on Android, a dedicated DoD tab in the main
 navigation beside Local / Cloud, inspect all sensors, observe decisions,

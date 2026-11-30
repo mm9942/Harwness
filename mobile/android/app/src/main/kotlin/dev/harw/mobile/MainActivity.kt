@@ -812,7 +812,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         BackHandler(window.newChat != null && settingsRoute == null) {
             if (!(if (window.newChat?.local == true) localState else cloudState).creating) window.closeNewChat()
         }
-        BackHandler(showDod && settingsRoute == null) { showDod = false }
+        BackHandler(showDod) { showDod = false }
         DeviceApprovalHost()
         // Verwalten ist eine Server-Funktion: Hub, Modelle und Befehle sprechen immer mit der Cloud,
         // auch wenn gerade die Lokal-Ansicht offen ist (der On-Device-Host kennt keine Verwaltung).
@@ -853,6 +853,28 @@ internal open class MainActivity : HarwLocaleActivity() {
             )
         }
         when {
+            showDod -> {
+                // A notification may open DoD over a chat, a draft or Settings.
+                // Keep that work surface and its execution backend intact;
+                // return with Back rather than rebinding its session ID.
+                val interruptedWork = sessionId != null || projectKey != null ||
+                    window.newChat != null || settingsRoute != null
+                Column(Modifier.fillMaxSize()) {
+                    HarwHeader(title = "Security Center", onBack = { showDod = false }) {
+                        ConnectionBadge(cloudState)
+                    }
+                    if (!interruptedWork) {
+                        HomeDestinationSwitch(HomeDestination.Dod, !cloudState.stopping) { destination ->
+                            if (destination != HomeDestination.Dod) {
+                                showDod = false
+                                viewChosen = true
+                                viewLocal = destination == HomeDestination.Local
+                            }
+                        }
+                    }
+                    DodScreen(cloud, cloudState, Modifier.weight(1f))
+                }
+            }
             settingsRoute == SettingsRoute.Hub -> {
                 SettingsHub(
                     state = manageState,
@@ -1048,19 +1070,6 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onLocalModels = { finishFirstRun(); openSettings(SettingsRoute.LocalModels) },
                     onSkip = { finishFirstRun() },
                 )
-            }
-            showDod && settingsRoute == null -> {
-                Column(Modifier.fillMaxSize()) {
-                    HarwHeader(title = "Security Center") { ConnectionBadge(cloudState) }
-                    HomeDestinationSwitch(HomeDestination.Dod, !cloudState.stopping) { destination ->
-                        if (destination != HomeDestination.Dod) {
-                            showDod = false
-                            viewChosen = true
-                            viewLocal = destination == HomeDestination.Local
-                        }
-                    }
-                    DodScreen(cloud, cloudState, Modifier.weight(1f))
-                }
             }
             showSetup -> {
                 ConnectionScreen(
