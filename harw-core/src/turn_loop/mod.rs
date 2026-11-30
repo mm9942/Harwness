@@ -621,6 +621,12 @@ pub async fn gather_context(
     let activation = session.activation();
     let mut fragments = Vec::new();
     for provider in session.registry().context_providers() {
+        if provider.declared_fragment_labels().is_some_and(|labels| {
+            labels.iter().all(|label| !activation.is_context_enabled(label))
+        }) {
+            tracing::debug!(provider = provider.namespace(), "context.provider_disabled");
+            continue;
+        }
         let contributed = provider.contribute_v2(ctx).await;
         for fragment in contributed {
             let label_str = fragment.label.as_str();
@@ -1137,6 +1143,13 @@ fn extract_thinking_text(reasoning: &OpaqueReasoning) -> Option<String> {
 /// # Concurrency
 /// `async`; no locks held across `.await` points.
 pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
+    load_instructions_inner(session, None).await
+}
+
+async fn load_instructions_inner(
+    session: &AgentSession,
+    effective_tools: Option<&[&str]>,
+) -> LoadedInstructions {
     let activation = session.activation();
     let mut combined = LoadedInstructions::default();
     for (provider_idx, provider) in session
@@ -1145,7 +1158,10 @@ pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
         .iter()
         .enumerate()
     {
-        let loaded = provider.load().await;
+        let loaded = match effective_tools {
+            Some(tools) => provider.load_for_tools(tools).await,
+            None => provider.load().await,
+        };
         // System prompt: first non-empty one wins with label "baseline";
         // subsequent providers' system_prompts are implicitly labelled
         // "extra_<n>" and skipped if already combined (existing logic).
@@ -1158,7 +1174,11 @@ pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
         // Fragments: each gets a deterministic label for filtering.
         for (frag_idx, fragment) in loaded.fragments.into_iter().enumerate() {
             let label = format!("fragment_{provider_idx}_{frag_idx}");
-            if activation.is_instructions_enabled(&label) {
+            if activation.is_instructions_enabled(&label)
+                && provider
+                    .fragment_id(frag_idx)
+                    .is_none_or(|id| activation.is_instructions_enabled(id))
+            {
                 combined.fragments.push(fragment);
             }
         }

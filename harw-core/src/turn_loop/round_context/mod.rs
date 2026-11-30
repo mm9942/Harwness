@@ -258,7 +258,6 @@ pub(super) async fn assemble_round_request(
     let skill_fragments = prepare_skill_injection(session)
         .map(|round| round.fragments)
         .unwrap_or_default();
-    let mut instructions = load_instructions(session).await;
     let mut tools = collect_tools(session)?;
     let mut workflow_delegation_available = false;
 
@@ -307,6 +306,10 @@ pub(super) async fn assemble_round_request(
             }
         }
     }
+
+    // Load the baseline only after tools and generated handoffs are composed.
+    let tool_names: Vec<&str> = tools.iter().map(ToolSpec::name).collect();
+    let mut instructions = load_instructions_inner(session, Some(&tool_names)).await;
 
     // Workflow guidance is derived from the final tool surface, not the
     // baseline identity captured before composition. Static text only: no

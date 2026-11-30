@@ -8,9 +8,9 @@ Baseline: f0a811f07ae7fb92653eacccd08673288588eb50. Draft; no build or runtime a
 | C02 | implemented-unverified (initial slice) | Default program under explicit ceiling; preserve no-ceiling compatibility; cap typed costs by request context allowance |
 | C03 | partial, unverified | Main assembly returns remaining total and explicit section costs; skill suffix spends remainder and propagates mandatory failures. Cross-pass dedup and full wire fixtures pending |
 | C04 | planned | Typed attachment and notice migration |
-| C05 | planned | Compact instructions and semantic identity |
+| C05 | partial, unverified | Baseline uses final tool schemas rather than duplicated registry inventory; concise workflow; additive semantic fragment-ID hook retains legacy activation. Provider-specific IDs and golden evaluation pending |
 | C06 | planned | Tool schema generation and discovery |
-| C07 | planned | Selective provider generation |
+| C07 | partial, unverified | Complete declared-label hints avoid calling fully disabled repo tree, memory facts, workbench and pinned-plan sources; unknown/partially enabled sources preserve behavior |
 | C08 | planned | Cache-aware provider rendering |
 | U01 | planned | Context inspector |
 | U02 | planned | TUI state ownership |
