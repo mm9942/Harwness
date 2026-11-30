@@ -15,7 +15,7 @@ default = []
 client = ["dep:arti-client", "dep:tor-rtcompat", "dep:rustls", "dep:futures"]
 vpn-client = ["client", "dep:async-trait", "dep:tokio-util", "tokio/net"]
 # server side only, never enable on the phone
-service = ["client", "arti-client/onion-service-service", "arti-client/keymgr", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", "dep:safelog"]
+service = ["client", "tokio/rt-multi-thread", "arti-client/onion-service-service", "arti-client/keymgr", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", "dep:safelog"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
