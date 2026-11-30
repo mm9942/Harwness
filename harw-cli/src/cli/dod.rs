@@ -21,6 +21,14 @@ pub enum DodAction {
     Doctor,
     /// Listet die jüngsten Befunde aus dem Export, neueste zuerst.
     Findings(DodFindingsArgs),
+    /// Zeigt die verifizierten modellverfassten Verdicts des Host-Dispatchers.
+    Verdicts {
+        #[arg(short = 'n', long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=64))]
+        limit: u32,
+        /// Modellverfasste Begründung ausgeben.
+        #[arg(long)]
+        rationale: bool,
+    },
     /// Zeigt den Gesundheitsbericht des Sentinels (`health.json`).
     Sensors,
     /// Prüft die Systemkonfiguration oder gibt eine Profilvorlage aus.

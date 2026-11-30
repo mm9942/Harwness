@@ -60,9 +60,17 @@ pub struct SnapshotRequest {
     /// Owner-journal replay, not a Sentinel cursor. Zero means before the first event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_after: Option<DispatchJournalCursor>,
+    /// Continue the current question view after this occurrence revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_after: Option<DodQuestionCursor>,
+    /// Look up this exact retained request for the admitted answer actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_request_id: Option<String>,
 }
 
-fn is_false(value: &bool) -> bool { !*value }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,11 +83,16 @@ impl FeedCursor {
     #[must_use]
     pub fn valid(&self) -> bool {
         let bytes = self.instance.as_bytes();
-        self.sequence > 0 && bytes.len() == 36 && bytes[14] == b'4'
+        self.sequence > 0
+            && bytes.len() == 36
+            && bytes[14] == b'4'
             && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
             && bytes.iter().enumerate().all(|(i, v)| {
-                if matches!(i, 8 | 13 | 18 | 23) { *v == b'-' }
-                else { v.is_ascii_digit() || matches!(*v, b'a'..=b'f') }
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    *v == b'-'
+                } else {
+                    v.is_ascii_digit() || matches!(*v, b'a'..=b'f')
+                }
             })
     }
 }
@@ -103,13 +116,52 @@ pub struct FeedPage {
 
 impl SnapshotRequest {
     pub fn validate(&self) -> Result<(), crate::PortError> {
-        if self.feed.as_ref().and_then(|feed| feed.after.as_ref()).is_some_and(|cursor| !cursor.valid()) {
+        if self
+            .feed
+            .as_ref()
+            .and_then(|feed| feed.after.as_ref())
+            .is_some_and(|cursor| !cursor.valid())
+        {
             return Err(crate::PortError::Protocol("invalid DoD feed cursor".into()));
         }
-        if self.journal_after.as_ref().is_some_and(|cursor| !self.include_inbox || !cursor.valid()) {
-            return Err(crate::PortError::Protocol("invalid DoD journal cursor".into()));
+        if self
+            .journal_after
+            .as_ref()
+            .is_some_and(|cursor| !self.include_inbox || !cursor.valid())
+        {
+            return Err(crate::PortError::Protocol(
+                "invalid DoD journal cursor".into(),
+            ));
+        }
+        if self
+            .question_after
+            .as_ref()
+            .is_some_and(|cursor| !self.include_inbox || !cursor.valid())
+            || self
+                .receipt_request_id
+                .as_deref()
+                .is_some_and(|id| !self.include_inbox || !uuid_v4(id))
+        {
+            return Err(crate::PortError::Protocol(
+                "invalid DoD question or receipt query".into(),
+            ));
         }
         Ok(())
+    }
+}
+
+/// A page position in one owner epoch's set of open questions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DodQuestionCursor {
+    pub owner_epoch: String,
+    pub revision: u64,
+}
+
+impl DodQuestionCursor {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        uuid_v4(&self.owner_epoch) && self.revision != 0
     }
 }
 
@@ -131,18 +183,26 @@ pub struct QuestionTicket {
 }
 
 fn uuid_v4(s: &str) -> bool {
-    FeedCursor { instance: s.to_owned(), sequence: 1 }.valid()
+    FeedCursor {
+        instance: s.to_owned(),
+        sequence: 1,
+    }
+    .valid()
 }
 
 fn digest_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 impl QuestionTicket {
     #[must_use]
     pub fn valid(&self) -> bool {
-        uuid_v4(&self.owner_epoch) && uuid_v4(&self.finding_id)
-            && digest_hex(&self.record_digest) && self.revision > 0
+        uuid_v4(&self.owner_epoch)
+            && uuid_v4(&self.finding_id)
+            && digest_hex(&self.record_digest)
+            && self.revision > 0
     }
 }
 
@@ -170,8 +230,17 @@ pub struct QuestionRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchEventKind {
-    Notice, Queued, QuestionOpened, QuestionWithdrawn, Dropped, Starved,
-    Grouped, Merged, AnswerSaved, Unattributed, SourceGap,
+    Notice,
+    Queued,
+    QuestionOpened,
+    QuestionWithdrawn,
+    Dropped,
+    Starved,
+    Grouped,
+    Merged,
+    AnswerSaved,
+    Unattributed,
+    SourceGap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,20 +259,37 @@ pub struct DispatchEventRow {
 
 impl DispatchEventRow {
     pub fn valid(&self) -> bool {
-        let label = |s: &str| !s.is_empty() && s.len() <= 128 &&
-            s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-        if self.sequence == 0 || self.finding_id.as_ref().is_some_and(|id| !uuid_v4(id))
-            || self.job_id == Some(0) || self.related_job_id == Some(0) || self.incident_id == Some(0)
+        let label = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        if self.sequence == 0
+            || self.finding_id.as_ref().is_some_and(|id| !uuid_v4(id))
+            || self.job_id == Some(0)
+            || self.related_job_id == Some(0)
+            || self.incident_id == Some(0)
             || self.detail.as_ref().is_some_and(|s| !label(s))
-            || self.severity.as_deref().is_some_and(|s| !matches!(s, "info" | "low" | "medium" | "high" | "critical"))
-        { return false; }
+            || self
+                .severity
+                .as_deref()
+                .is_some_and(|s| !matches!(s, "info" | "low" | "medium" | "high" | "critical"))
+        {
+            return false;
+        }
         match self.kind {
             DispatchEventKind::Queued => self.job_id.is_some() && self.detail.is_some(),
-            DispatchEventKind::Merged => self.job_id.is_some() && self.related_job_id.is_some() && self.job_id != self.related_job_id,
+            DispatchEventKind::Merged => {
+                self.job_id.is_some()
+                    && self.related_job_id.is_some()
+                    && self.job_id != self.related_job_id
+            }
             DispatchEventKind::Grouped => self.incident_id.is_some() && self.finding_id.is_some(),
             DispatchEventKind::Notice => self.severity.is_some() && self.detail.is_some(),
-            DispatchEventKind::QuestionOpened | DispatchEventKind::QuestionWithdrawn | DispatchEventKind::AnswerSaved =>
-                self.finding_id.is_some(),
+            DispatchEventKind::QuestionOpened
+            | DispatchEventKind::QuestionWithdrawn
+            | DispatchEventKind::AnswerSaved => self.finding_id.is_some(),
             DispatchEventKind::Dropped | DispatchEventKind::Starved => self.detail.is_some(),
             DispatchEventKind::Unattributed | DispatchEventKind::SourceGap => true,
         }
@@ -217,7 +303,9 @@ pub struct DispatchJournalCursor {
     pub sequence: u64,
 }
 impl DispatchJournalCursor {
-    pub fn valid(&self) -> bool { uuid_v4(&self.owner_epoch) }
+    pub fn valid(&self) -> bool {
+        uuid_v4(&self.owner_epoch)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,7 +323,10 @@ pub struct DispatchJournalPage {
 impl DispatchJournalPage {
     pub fn valid(&self) -> bool {
         let retained = u64::from(self.retained_total);
-        let oldest = self.head_sequence.saturating_sub(retained).saturating_add(1);
+        let oldest = self
+            .head_sequence
+            .saturating_sub(retained)
+            .saturating_add(1);
         self.retained_total as usize <= MAX_DISPATCH_HISTORY
             && self.rows.len() <= MAX_RECENT_DISPATCH
             && self.rows.len() <= self.retained_total as usize
@@ -246,9 +337,77 @@ impl DispatchJournalPage {
             && (!self.more || !self.rows.is_empty())
             && (!self.gap || !self.more)
             && self.rows.first().is_none_or(|row| row.sequence >= oldest)
-            && self.rows.last().map_or(self.next_sequence == self.head_sequence, |row| row.sequence == self.next_sequence)
+            && self
+                .rows
+                .last()
+                .map_or(self.next_sequence == self.head_sequence, |row| {
+                    row.sequence == self.next_sequence
+                })
             && self.rows.iter().all(DispatchEventRow::valid)
-            && self.rows.windows(2).all(|pair| pair[0].sequence.checked_add(1) == Some(pair[1].sequence))
+            && self
+                .rows
+                .windows(2)
+                .all(|pair| pair[0].sequence.checked_add(1) == Some(pair[1].sequence))
+    }
+}
+
+/// A durable source-position disposition from the owner's terminal prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalRow {
+    pub position: FeedCursor,
+    pub finding_id: String,
+    pub record_digest: Option<String>,
+    pub disposition: TerminalDisposition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum TerminalDisposition {
+    Notice,
+    Dropped,
+    Withdrawn,
+    Failed,
+    Verdict {
+        reference: TerminalVerdictRef,
+    },
+    Grouped {
+        representative: String,
+        reference: Option<TerminalVerdictRef>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalVerdictRef {
+    pub sequence: u64,
+    pub verdict_digest: String,
+}
+
+impl TerminalRow {
+    fn valid(&self) -> bool {
+        let reference_valid = |reference: &TerminalVerdictRef| {
+            reference.sequence > 0 && digest_hex(&reference.verdict_digest)
+        };
+        let disposition_valid = match &self.disposition {
+            TerminalDisposition::Verdict { reference } => {
+                self.record_digest.is_some() && reference_valid(reference)
+            }
+            TerminalDisposition::Grouped {
+                representative,
+                reference,
+            } => {
+                uuid_v4(representative)
+                    && representative != &self.finding_id
+                    && reference.as_ref().is_none_or(reference_valid)
+            }
+            _ => true,
+        };
+        self.position.valid()
+            && !self.finding_id.is_empty()
+            && self.finding_id.len() <= MAX_LABEL_BYTES
+            && self.record_digest.as_deref().is_none_or(digest_hex)
+            && disposition_valid
     }
 }
 
@@ -268,29 +427,96 @@ pub struct InboxPage {
     pub recent_answers: Vec<AnswerReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<DispatchJournalPage>,
+    /// Revision of the last row when another page remains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_next: Option<DodQuestionCursor>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub question_gap: bool,
+    /// Exact match for the authenticated actor's requested receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<AnswerReceipt>,
+    /// Opaque identifier of the currently authorized exact answer scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_scope: Option<String>,
+    /// Terminal source position, independent of routing and journal cursors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_committed: Option<FeedCursor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal: Vec<TerminalRow>,
 }
 
 impl InboxPage {
     pub fn validate(&self) -> Result<(), crate::PortError> {
         let invalid = || crate::PortError::Protocol("invalid DoD inbox".into());
-        if !uuid_v4(&self.owner_epoch) || self.questions.len() > MAX_QUESTIONS
-            || self.pending_total > 256 || self.pending_total < self.questions.len() as u32
+        if !uuid_v4(&self.owner_epoch)
+            || self.questions.len() > MAX_QUESTIONS
+            || self.pending_total > 256
+            || self.pending_total < self.questions.len() as u32
             || (!self.source_current && !self.questions.is_empty())
-        { return Err(invalid()); }
+        {
+            return Err(invalid());
+        }
         if self.recent_answers.len() > MAX_RECENT_ANSWERS
-            || self.recent_answers.iter().any(|receipt| receipt.validate().is_err()
-                || receipt.request.ticket.owner_epoch != self.owner_epoch)
-        { return Err(invalid()); }
-        if self.journal.as_ref().is_some_and(|page| !page.valid()) { return Err(invalid()); }
-        let mut revisions = std::collections::BTreeSet::new();
+            || self.recent_answers.iter().any(|receipt| {
+                receipt.validate().is_err()
+                    || receipt.request.ticket.owner_epoch != self.owner_epoch
+            })
+        {
+            return Err(invalid());
+        }
+        if self.journal.as_ref().is_some_and(|page| !page.valid()) {
+            return Err(invalid());
+        }
+        if self
+            .answer_scope
+            .as_deref()
+            .is_some_and(|scope| !digest_hex(scope))
+            || self
+                .terminal_committed
+                .as_ref()
+                .is_some_and(|cursor| !cursor.valid())
+            || self.terminal.len() > MAX_RECENT_DISPATCH
+            || self.terminal.iter().any(|row| !row.valid())
+            || self
+                .terminal
+                .last()
+                .is_some_and(|row| self.terminal_committed.as_ref() != Some(&row.position))
+        {
+            return Err(invalid());
+        }
+        if self.question_next.as_ref().is_some_and(|next| {
+            !next.valid()
+                || next.owner_epoch != self.owner_epoch
+                || self
+                    .questions
+                    .last()
+                    .is_none_or(|row| row.ticket.revision != next.revision)
+        }) || self.receipt.as_ref().is_some_and(|receipt| {
+            receipt.validate().is_err() || receipt.request.ticket.owner_epoch != self.owner_epoch
+        }) {
+            return Err(invalid());
+        }
+        let mut previous_revision = 0;
         for row in &self.questions {
-            if !row.ticket.valid() || row.ticket.owner_epoch != self.owner_epoch
-                || !revisions.insert(row.ticket.revision)
-                || row.asked_unix > self.as_of_unix || row.expires_unix < self.as_of_unix
-                || !matches!(row.severity.as_str(), "info" | "low" | "medium" | "high" | "critical")
-                || row.sensor.is_empty() || row.sensor.len() > 64
-                || !row.sensor.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            { return Err(invalid()); }
+            if !row.ticket.valid()
+                || row.ticket.owner_epoch != self.owner_epoch
+                || row.ticket.revision <= previous_revision
+                || row.asked_unix > self.as_of_unix
+                || row.expires_unix < self.as_of_unix
+                || !matches!(
+                    row.severity.as_str(),
+                    "info" | "low" | "medium" | "high" | "critical"
+                )
+                || row.sensor.is_empty()
+                || row.sensor.len() > 64
+                || !row
+                    .sensor
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(invalid());
+            }
+            previous_revision = row.ticket.revision;
         }
         Ok(())
     }
@@ -335,12 +561,18 @@ impl AnswerReceipt {
     pub fn validate(&self) -> Result<(), crate::PortError> {
         self.request.validate()?;
         let valid = match self.request.answer {
-            TriageAnswer::AllowCurrent | TriageAnswer::TreatAsLow =>
-                self.disposition == AnswerDisposition::SkippedCurrentTriage,
-            TriageAnswer::TreatNormally =>
-                self.disposition != AnswerDisposition::SkippedCurrentTriage,
+            TriageAnswer::AllowCurrent | TriageAnswer::TreatAsLow => {
+                self.disposition == AnswerDisposition::SkippedCurrentTriage
+            }
+            TriageAnswer::TreatNormally => {
+                self.disposition != AnswerDisposition::SkippedCurrentTriage
+            }
         };
-        if !valid { return Err(crate::PortError::Protocol("invalid DoD answer receipt".into())); }
+        if !valid {
+            return Err(crate::PortError::Protocol(
+                "invalid DoD answer receipt".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -415,6 +647,12 @@ pub struct Snapshot {
     pub findings_state: ReadState,
     /// False for truncated/rotated tails or a bounded recent page.
     pub findings_complete: bool,
+    /// A descriptor-verified empty export, independently of Sentinel health.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verified_empty: bool,
+    /// Gateway owner's current read-only status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_status: Option<String>,
     pub findings: Vec<FindingRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdicts: Option<VerdictPage>,
@@ -429,81 +667,155 @@ pub struct Snapshot {
 impl Snapshot {
     /// Check bounds and state consistency at both ends of the wire.
     pub fn validate(&self) -> Result<(), crate::PortError> {
-        let invalid = || crate::PortError::Protocol("invalid DoD snapshot".into());
-        let label = |s: &str| !s.is_empty() && s.len() <= MAX_LABEL_BYTES;
-        if self.sensors.len() > MAX_SENSORS || self.findings.len() > MAX_FINDINGS {
-            return Err(invalid());
-        }
-        if self.health != ReadState::Readable
-            && (!self.sensors.is_empty() || self.probes.is_some()
-                || self.health_written_unix.is_some() || self.health_stale.is_some())
+        if self
+            .owner_status
+            .as_deref()
+            .is_some_and(|status| !label(status))
+            || !self.valid_health()
+            || !self.valid_findings()
+            || self.verdicts.as_ref().is_some_and(|page| !page.valid())
         {
-            return Err(invalid());
+            return Err(crate::PortError::Protocol("invalid DoD snapshot".into()));
         }
-        if self.health == ReadState::Readable
-            && (self.health_written_unix.is_none() || self.health_stale.is_none())
-        {
-            return Err(invalid());
-        }
-        if self.findings_state != ReadState::Readable
-            && (!self.findings.is_empty() || self.findings_complete)
-        {
-            return Err(invalid());
-        }
-        let mut sensors = std::collections::BTreeSet::new();
-        for row in &self.sensors {
-            if !label(&row.id) || !sensors.insert(&row.id)
-                || row.reason.as_ref().is_some_and(|s| s.len() > MAX_LABEL_BYTES)
-            {
-                return Err(invalid());
-            }
-        }
-        if let Some(page) = &self.verdicts {
-            if page.rows.len() > MAX_VERDICTS
-                || (page.state != ReadState::Readable && (page.retained_total.is_some() || !page.rows.is_empty()))
-                || (page.state == ReadState::Readable && page.retained_total.is_none_or(|n| n < page.rows.len() as u64))
-            { return Err(invalid()); }
-            let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
-            let mut previous = 0;
-            for row in &page.rows {
-                if row.sequence <= previous || !label(&row.finding_id) || !digest(&row.record_digest)
-                    || !digest(&row.verdict_digest) || !label(&row.classification) || !label(&row.severity)
-                    || row.rationale.len() > MAX_SUMMARY_BYTES
-                    || row.suggested_response.as_deref().is_some_and(|s| !label(s))
-                    || row.model.as_ref().is_some_and(|s| s.len() > MAX_LABEL_BYTES)
-                { return Err(invalid()); }
-                previous = row.sequence;
-            }
-        }
-        if let Some(inbox) = &self.inbox { inbox.validate()?; }
-        let replay_rows = self.feed.as_ref().map_or(&[][..], |page| page.rows.as_slice());
-        if self.feed_head.as_ref().is_some_and(|cursor| !cursor.valid())
-            || ((self.feed_head.is_some() || self.feed.is_some())
-                && (self.source != ExportSource::System || self.findings_state != ReadState::Readable))
-        {
-            return Err(invalid());
-        }
-        if let Some(page) = &self.feed {
-            if page.next.as_ref().is_some_and(|cursor| !cursor.valid())
-                || page.rows.len() > MAX_FINDINGS || (page.more && page.rows.is_empty())
-                || page.rows.last().is_some_and(|row| page.next.as_ref().is_none_or(|next|
-                    row.instance.as_deref() != Some(next.instance.as_str()) || row.sequence != Some(next.sequence)))
-                || page.rows.iter().any(|row| row.instance.is_none() || row.sequence.is_none())
-            {
-                return Err(invalid());
-            }
-        }
-        for row in self.findings.iter().chain(replay_rows) {
-            if !label(&row.id) || !label(&row.rule) || !label(&row.severity)
-                || row.summary.len() > MAX_SUMMARY_BYTES
-                || row.instance.as_deref().is_some_and(|s| !label(s))
-                || row.sequence.is_some() != row.instance.is_some()
-                || row.sequence == Some(0)
-            {
-                return Err(invalid());
-            }
+        if let Some(inbox) = &self.inbox {
+            inbox.validate()?;
         }
         Ok(())
+    }
+
+    fn valid_health(&self) -> bool {
+        let attributes_present = self.health_written_unix.is_some() && self.health_stale.is_some();
+        if self.health != ReadState::Readable {
+            return self.sensors.is_empty()
+                && self.probes.is_none()
+                && self.health_written_unix.is_none()
+                && self.health_stale.is_none();
+        }
+        let mut sensors = std::collections::BTreeSet::new();
+        attributes_present
+            && self.sensors.len() <= MAX_SENSORS
+            && self.sensors.iter().all(|row| {
+                label(&row.id)
+                    && sensors.insert(&row.id)
+                    && row
+                        .reason
+                        .as_ref()
+                        .is_none_or(|reason| reason.len() <= MAX_LABEL_BYTES)
+            })
+    }
+
+    fn valid_findings(&self) -> bool {
+        let readable = self.findings_state == ReadState::Readable;
+        let verified = self.source == ExportSource::System;
+        if !readable && (!self.findings.is_empty() || self.findings_complete) {
+            return false;
+        }
+        if self.verified_empty
+            && (!verified
+                || self.findings_state == ReadState::Unreadable
+                || self.feed_head.is_some()
+                || !self.findings.is_empty()
+                || self.feed.as_ref().is_some_and(|page| !page.rows.is_empty()))
+        {
+            return false;
+        }
+        if (self.feed_head.is_some() || self.feed.is_some()) && (!verified || !readable) {
+            return false;
+        }
+        self.feed_head.as_ref().is_none_or(FeedCursor::valid)
+            && self.feed.as_ref().is_none_or(FeedPage::valid)
+            && self.findings.len() <= MAX_FINDINGS
+            && self.findings.iter().all(FindingRow::valid)
+    }
+}
+
+fn label(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_LABEL_BYTES && !text.chars().any(char::is_control)
+}
+
+impl FindingRow {
+    fn valid(&self) -> bool {
+        label(&self.id)
+            && label(&self.rule)
+            && label(&self.severity)
+            && self.summary.len() <= MAX_SUMMARY_BYTES
+            && match (&self.instance, self.sequence) {
+                (Some(instance), Some(sequence)) => FeedCursor {
+                    instance: instance.clone(),
+                    sequence,
+                }
+                .valid(),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl FeedPage {
+    fn valid(&self) -> bool {
+        if self.rows.len() > MAX_FINDINGS
+            || (self.more && self.rows.is_empty())
+            || !self.next.as_ref().is_none_or(FeedCursor::valid)
+        {
+            return false;
+        }
+        if let Some(last) = self.rows.last() {
+            if self.next.as_ref().is_none_or(|next| {
+                last.instance.as_deref() != Some(next.instance.as_str())
+                    || last.sequence != Some(next.sequence)
+            }) {
+                return false;
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if !self.rows.iter().all(|row| {
+            row.valid()
+                && row.instance.is_some()
+                && seen.insert((row.instance.as_deref(), row.sequence))
+        }) {
+            return false;
+        }
+        self.gap || self.rows.windows(2).all(|pair| follow(&pair[0], &pair[1]))
+    }
+}
+
+fn follow(first: &FindingRow, second: &FindingRow) -> bool {
+    if first.instance == second.instance {
+        first.sequence.and_then(|seq| seq.checked_add(1)) == second.sequence
+    } else {
+        second.sequence == Some(1)
+    }
+}
+
+impl VerdictPage {
+    fn valid(&self) -> bool {
+        if self.state != ReadState::Readable {
+            return self.retained_total.is_none() && self.rows.is_empty();
+        }
+        if self.rows.len() > MAX_VERDICTS
+            || self
+                .retained_total
+                .is_none_or(|n| n < self.rows.len() as u64)
+        {
+            return false;
+        }
+        let mut previous = 0;
+        self.rows.iter().all(|row| {
+            let ordered = row.sequence > previous;
+            previous = row.sequence;
+            ordered
+                && label(&row.finding_id)
+                && digest_hex(&row.record_digest)
+                && digest_hex(&row.verdict_digest)
+                && label(&row.classification)
+                && label(&row.severity)
+                && row.rationale.len() <= MAX_SUMMARY_BYTES
+                && row.suggested_response.as_deref().is_none_or(label)
+                && row
+                    .model
+                    .as_ref()
+                    .is_none_or(|model| model.len() <= MAX_LABEL_BYTES)
+        })
     }
 }
 
@@ -513,12 +825,24 @@ mod tests {
 
     fn empty() -> Snapshot {
         Snapshot {
-            as_of_unix: 1, source: ExportSource::Unknown, installed: false,
-            warden: WardenState::Unknown, health: ReadState::Missing,
-            health_written_unix: None, health_stale: None, sensors: Vec::new(),
-            probes: None, findings_state: ReadState::Missing,
-            findings_complete: false, findings: Vec::new(), verdicts: None,
-            feed_head: None, feed: None, inbox: None,
+            as_of_unix: 1,
+            source: ExportSource::Unknown,
+            installed: false,
+            warden: WardenState::Unknown,
+            health: ReadState::Missing,
+            health_written_unix: None,
+            health_stale: None,
+            sensors: Vec::new(),
+            probes: None,
+            findings_state: ReadState::Missing,
+            findings_complete: false,
+            verified_empty: false,
+            owner_status: None,
+            findings: Vec::new(),
+            verdicts: None,
+            feed_head: None,
+            feed: None,
+            inbox: None,
         }
     }
 
@@ -538,15 +862,44 @@ mod tests {
         let ticket = QuestionTicket {
             owner_epoch: "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(),
             finding_id: "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d".into(),
-            record_digest: "ab".repeat(32), revision: 1,
+            record_digest: "ab".repeat(32),
+            revision: 1,
         };
-        let request = AnswerRequest { request_id: ticket.finding_id.clone(), ticket, answer: TriageAnswer::TreatNormally };
+        let request = AnswerRequest {
+            request_id: ticket.finding_id.clone(),
+            ticket,
+            answer: TriageAnswer::TreatNormally,
+        };
         assert!(request.validate().is_ok());
         let mut changed = request.clone();
         changed.ticket.revision = 0;
         assert!(changed.validate().is_err());
-        let receipt = AnswerReceipt { request, accepted_unix: 1, disposition: AnswerDisposition::SkippedCurrentTriage };
+        let receipt = AnswerReceipt {
+            request,
+            accepted_unix: 1,
+            disposition: AnswerDisposition::SkippedCurrentTriage,
+        };
         assert!(receipt.validate().is_err());
+    }
+
+    #[test]
+    fn question_paging_and_exact_receipt_queries_require_inbox() {
+        let selector = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".to_owned();
+        let mut request = SnapshotRequest {
+            question_after: Some(DodQuestionCursor {
+                owner_epoch: selector.clone(),
+                revision: 1,
+            }),
+            receipt_request_id: Some(selector),
+            ..SnapshotRequest::default()
+        };
+        assert!(request.validate().is_err());
+        request.include_inbox = true;
+        assert!(request.validate().is_ok());
+        if let Some(cursor) = &mut request.question_after {
+            cursor.revision = 0;
+        }
+        assert!(request.validate().is_err());
     }
 
     #[test]
@@ -561,20 +914,32 @@ mod tests {
         assert!(request.validate().is_err());
         request.include_inbox = true;
         assert!(request.validate().is_ok());
-        if let Some(cursor) = &mut request.journal_after { cursor.owner_epoch = "other".into(); }
+        if let Some(cursor) = &mut request.journal_after {
+            cursor.owner_epoch = "other".into();
+        }
         assert!(request.validate().is_err());
     }
 
     #[test]
     fn journal_pages_reject_skips_and_invalid_claims() {
         let row = |sequence| DispatchEventRow {
-            sequence, at_unix: 1, kind: DispatchEventKind::SourceGap,
-            finding_id: None, job_id: None, related_job_id: None, incident_id: None,
-            detail: Some("cursor-gap".into()), severity: None,
+            sequence,
+            at_unix: 1,
+            kind: DispatchEventKind::SourceGap,
+            finding_id: None,
+            job_id: None,
+            related_job_id: None,
+            incident_id: None,
+            detail: Some("cursor-gap".into()),
+            severity: None,
         };
         let mut page = DispatchJournalPage {
-            retained_total: 3, head_sequence: 3, next_sequence: 2,
-            gap: false, more: true, rows: vec![row(1), row(2)],
+            retained_total: 3,
+            head_sequence: 3,
+            next_sequence: 2,
+            gap: false,
+            more: true,
+            rows: vec![row(1), row(2)],
         };
         assert!(page.valid());
         page.rows[0].sequence = 2;
@@ -591,6 +956,9 @@ mod tests {
     fn request_cannot_select_another_tenant() {
         assert!(serde_json::from_str::<SnapshotRequest>(r#"{"tenant":"other"}"#).is_err());
         assert!(serde_json::from_str::<SnapshotRequest>("{}").is_ok());
-        assert_eq!(serde_json::to_value(SnapshotRequest::default()).ok(), Some(serde_json::json!({})));
+        assert_eq!(
+            serde_json::to_value(SnapshotRequest::default()).ok(),
+            Some(serde_json::json!({}))
+        );
     }
 }

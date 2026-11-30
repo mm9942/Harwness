@@ -281,6 +281,34 @@ pub fn run(global: &GlobalArgs, action: DodAction) -> Result<(), String> {
     Ok(())
 }
 
+fn verdicts(env: &DodEnv, limit: usize, show_rationale: bool) -> Outcome {
+    #[cfg(target_os = "linux")]
+    let store = {
+        let _ = env;
+        harw_runtime::dod_watch::DodWatch::system_verdict_store()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let store = harw_session_store::dod_verdict::VerdictStore::new(&env.client.harw_home);
+    let Ok((summary, rows)) = store.recent_records(limit) else {
+        return Outcome::new(EXIT_FAILURE, "DoD-Verdicts nicht lesbar".to_owned(),
+            serde_json::json!({"state":"unreadable"}));
+    };
+    let mut text = vec![format!("DoD · {} gespeicherte modellverfasste Verdicts", summary.records)];
+    let views = rows.iter().rev().map(|record| {
+        text.push(format!("{} {} {} {} {} {}", record.seq(), record.finding_id(), record.record_digest(),
+            record.record_hash(), record.classification().as_str(), record.severity().as_str()));
+        let rationale = show_rationale.then(|| record.rationale());
+        if let Some(reason) = rationale { text.push(format!("  Vom Modell verfasst · {reason}")); }
+        serde_json::json!({
+            "sequence": record.seq(), "finding_id": record.finding_id(),
+            "record_digest": record.record_digest(), "verdict_digest": record.record_hash(),
+            "classification": record.classification().as_str(), "severity": record.severity().as_str(),
+            "model_authored": true, "rationale": rationale,
+        })
+    }).collect::<Vec<_>>();
+    Outcome::new(EXIT_OK, text.join("\n"), serde_json::json!({"retained_total": summary.records, "rows": views}))
+}
+
 /// The environment of the running host: production paths, the harw home's
 /// `[dod]` section and this process's `PATH`.
 fn host_env(home_override: Option<PathBuf>) -> DodEnv {
@@ -440,6 +468,7 @@ pub(crate) fn execute(action: DodAction, env: &DodEnv, system: &mut dyn System) 
             Outcome::new(code, text, view)
         }
         DodAction::Findings(args) => findings(env, &args),
+        DodAction::Verdicts { limit, rationale } => verdicts(env, limit as usize, rationale),
         DodAction::Sensors => {
             let snapshot = snapshot(env);
             let code = if matches!(

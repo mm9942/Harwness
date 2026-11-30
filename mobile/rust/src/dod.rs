@@ -358,6 +358,7 @@ impl MobileCore {
         let request = dod::SnapshotRequest {
             include_verdicts: include_verdicts && self.feature_granted(features::DOD_VERDICTS_V1),
             include_inbox: include_inbox && self.feature_granted(features::DOD_INBOX_V1),
+            question_after: None, receipt_request_id: None,
             journal_after: if include_inbox && self.feature_granted(features::DOD_INBOX_V1) {
                 journal_after.map(|cursor| dod::DispatchJournalCursor { owner_epoch: cursor.owner_epoch, sequence: cursor.sequence })
             } else { None },

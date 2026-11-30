@@ -1116,14 +1116,14 @@ fn merge_restricted_dod(trusted: &mut DodSection, restricted: &DodSection, field
 /// Untertabellen von `[dod]` (PL-100 WP 1.9). Jeder andere Schlüssel von
 /// `[dod]` ist ein Grundschlüssel (`kill_requires_human` …
 /// `findings_window_hours`).
-const DOD_SUB_TABLES: [&str; 3] = ["triage", "approve", "watch"];
+const DOD_SUB_TABLES: [&str; 4] = ["triage", "approve", "watch", "dispatch"];
 
 /// Untertabellen von `[dod]`, die nur die Home-Ebene und das aktive Profil
 /// setzen dürfen (Bedrohung B15, O12): ein Projekt kann weder das
 /// Triage-Modell noch die Same-TTY-Freigabe ändern. Einzige Ausnahme ist die
 /// Verengung `[dod.approve] tui_tty = false` (siehe
 /// [`narrow_approve_from_project`]).
-const DOD_HOME_ONLY_TABLES: [&str; 2] = ["triage", "approve"];
+const DOD_HOME_ONLY_TABLES: [&str; 3] = ["triage", "approve", "dispatch"];
 
 /// Ob `base` die Home-Ebene oder das aktive Profil ist, also eine Ebene, aus
 /// der `[dod.triage]`/`[dod.approve]` gelten.
@@ -1299,6 +1299,7 @@ fn merge_trusted_dod(trusted: &mut DodSection, layer: DodSection, table: &toml::
         triage,
         approve,
         watch,
+        dispatch,
     } = layer;
     let sets_base_key = table.as_table().is_some_and(|keys| {
         keys.keys()
@@ -1343,6 +1344,9 @@ fn merge_trusted_dod(trusted: &mut DodSection, layer: DodSection, table: &toml::
     }
     if field_present(table, &["watch", "autoconnect"]) {
         trusted.watch.autoconnect = autoconnect;
+    }
+    if field_present(table, &["dispatch", "owner"]) {
+        trusted.dispatch.owner = dispatch.owner;
     }
 }
 

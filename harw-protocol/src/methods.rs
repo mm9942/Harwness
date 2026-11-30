@@ -141,7 +141,6 @@ pub const MEDIA_METHODS: &[&str] = &[METHOD_MEDIA_GET];
 /// Separate optional V5 exact-occurrence reader.
 pub const SESSION_MEDIA_PREVIEW_METHODS: &[&str] = &[METHOD_SESSION_MEDIA_PREVIEW];
 
-
 /// Minor 4, feature `manage`: typed, allow-listed operation execution (W00 D5
 /// amendment). Own table.
 pub const MANAGE_METHODS: &[&str] = &[
@@ -191,6 +190,27 @@ pub const GATEWAY_ADMIN_METHODS: &[&str] = &[
     METHOD_GATEWAY_TOOLS_NARROW,
 ];
 
+/// Read-only export catalog, directory, open, and cancel controls.
+pub const METHOD_CLOUD_FILES: &str = "cloud.files";
+/// Read-only, feature-gated security snapshot.
+pub const METHOD_DOD_SNAPSHOT: &str = "dod.snapshot";
+/// Answer one exact operator triage question; never a Warden action.
+pub const METHOD_DOD_ASK_ANSWER: &str = "dod.ask.answer";
+pub const METHOD_CLOUD_FILE_CHUNK: &str = "cloud.files.chunk";
+/// Device/profile-scoped encrypted library, separately negotiated at minor 5.
+pub const METHOD_CLOUD_LIBRARY: &str = "cloud.library";
+/// Independent manual work create/receipt path, not exposed as a model tool.
+pub const METHOD_MANUAL_CLOUD_WORK: &str = "session.manual_cloud_work";
+
+/// One exact, coarse status on an independently authenticated owner Session connection.
+pub const METHOD_DIRECT_OWNER_STATUS: &str = "session.direct_owner_status";
+
+/// Exact selected placement with one-use Hub selectors on the original direct connection.
+pub const METHOD_DIRECT_OWNER_STATUS_FENCED: &str = "session.direct_owner_status_fenced";
+
+/// Create a short-lived exact Owner observation reservation on the current direct WebSocket.
+pub const METHOD_RESERVE_OWNER_OBSERVATION: &str = "session.reserve_owner_observation";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,7 +227,15 @@ mod tests {
             .chain(ARCHIVE_RETAINED_REWRITE_METHODS)
             .chain(MEDIA_METHODS)
             .chain(SESSION_MEDIA_PREVIEW_METHODS)
-            .chain([METHOD_FILE_BEGIN, METHOD_FILE_CHUNK, METHOD_FILE_FINISH, METHOD_FILE_READ].iter())
+            .chain(
+                [
+                    METHOD_FILE_BEGIN,
+                    METHOD_FILE_CHUNK,
+                    METHOD_FILE_FINISH,
+                    METHOD_FILE_READ,
+                ]
+                .iter(),
+            )
             .chain(MANAGE_METHODS)
             .chain(STEPUP_METHODS)
             .chain(OVERVIEW_METHODS)
@@ -262,24 +290,3 @@ mod tests {
         );
     }
 }
-
-/// Read-only export catalog, directory, open, and cancel controls.
-pub const METHOD_CLOUD_FILES: &str = "cloud.files";
-/// Read-only, feature-gated security snapshot.
-pub const METHOD_DOD_SNAPSHOT: &str = "dod.snapshot";
-/// Answer one exact operator triage question; never a Warden action.
-pub const METHOD_DOD_ASK_ANSWER: &str = "dod.ask.answer";
-pub const METHOD_CLOUD_FILE_CHUNK: &str = "cloud.files.chunk";
-/// Device/profile-scoped encrypted library, separately negotiated at minor 5.
-pub const METHOD_CLOUD_LIBRARY: &str = "cloud.library";
-/// Independent manual work create/receipt path, not exposed as a model tool.
-pub const METHOD_MANUAL_CLOUD_WORK: &str = "session.manual_cloud_work";
-
-/// One exact, coarse status on an independently authenticated owner Session connection.
-pub const METHOD_DIRECT_OWNER_STATUS: &str = "session.direct_owner_status";
-
-/// Exact selected placement with one-use Hub selectors on the original direct connection.
-pub const METHOD_DIRECT_OWNER_STATUS_FENCED: &str = "session.direct_owner_status_fenced";
-
-/// Create a short-lived exact Owner observation reservation on the current direct WebSocket.
-pub const METHOD_RESERVE_OWNER_OBSERVATION: &str = "session.reserve_owner_observation";

@@ -289,7 +289,14 @@ impl HealthReport {
 /// [`DodClientError::Parse`] when the content does not match the schema and
 /// [`DodClientError::Io`] for read failures.
 pub fn read_health(path: &Path) -> Result<Option<HealthReport>, DodClientError> {
-    let Some(OpenedFile { file, size, .. }) = open_regular_nofollow(path)? else {
+    read_health_file(path, open_regular_nofollow(path)?)
+}
+
+pub(crate) fn read_health_file(
+    path: &Path,
+    opened: Option<OpenedFile>,
+) -> Result<Option<HealthReport>, DodClientError> {
+    let Some(OpenedFile { file, size, .. }) = opened else {
         return Ok(None);
     };
     let too_large = || DodClientError::TooLarge {

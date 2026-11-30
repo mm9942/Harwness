@@ -1,9 +1,12 @@
 //! Explicit host-wide DoD observation grant, independent of file and chat
 //! rights. Only an authenticated Onion ingress can bind this service.
-use std::sync::Arc;
-use harw_protocol::{PortError, dod::{AnswerReceipt, AnswerRequest, Snapshot, SnapshotRequest}};
-use harw_types::{AuthStrength, PermissionTier, TrustZone};
 use crate::ClientIdentity;
+use harw_protocol::{
+    PortError,
+    dod::{AnswerReceipt, AnswerRequest, Snapshot, SnapshotRequest},
+};
+use harw_types::{AuthStrength, PermissionTier, TrustZone};
+use std::sync::Arc;
 
 /// Immutable startup grant. Removal requires restarting this host; device
 /// revocation, pin-policy change and role demotion are checked on each read.
@@ -18,16 +21,26 @@ pub struct DodReadGrant {
 impl DodReadGrant {
     /// Exact four fields: tenant device peer-node 64 lowercase hex digits.
     pub fn parse(raw: &str) -> Option<Self> {
-        if raw.len() > 1024 { return None; }
+        if raw.len() > 1024 {
+            return None;
+        }
         let mut fields = raw.split_ascii_whitespace();
         let tenant = fields.next()?;
         let device = fields.next()?;
         let peer_node = fields.next()?;
         let hex = fields.next()?;
-        if fields.next().is_some() || hex.len() != 64 { return None; }
-        let valid = |s: &str| !s.is_empty() && s.len() <= 256
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
-        if !valid(tenant) || !valid(device) || !valid(peer_node) { return None; }
+        if fields.next().is_some() || hex.len() != 64 {
+            return None;
+        }
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 256
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        };
+        if !valid(tenant) || !valid(device) || !valid(peer_node) {
+            return None;
+        }
         let mut key = [0; 32];
         for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
             let digit = |b: u8| match b {
@@ -35,26 +48,50 @@ impl DodReadGrant {
                 b'a'..=b'f' => Some(b - b'a' + 10),
                 _ => None,
             };
-            let [high, low] = pair else { return None; };
+            let [high, low] = pair else {
+                return None;
+            };
             key[i] = digit(*high)? * 16 + digit(*low)?;
         }
-        if key == [0; 32] { return None; }
-        Some(Self { tenant: tenant.into(), device: device.into(), peer_node: peer_node.into(), key })
+        if key == [0; 32] {
+            return None;
+        }
+        Some(Self {
+            tenant: tenant.into(),
+            device: device.into(),
+            peer_node: peer_node.into(),
+            key,
+        })
     }
 
     /// Stable audit identity derived from the exact grant, not user input.
     pub(crate) fn answer_actor(&self) -> String {
-        let mut material = format!("harw.dod.answer/v1\n{}\n{}\n{}\n", self.tenant, self.device, self.peer_node).into_bytes();
+        let mut material = format!(
+            "harw.dod.answer/v1\n{}\n{}\n{}\n",
+            self.tenant, self.device, self.peer_node
+        )
+        .into_bytes();
         material.extend_from_slice(&self.key);
         harw_types::ContentDigest::of(&material).to_string()
     }
 
     pub(crate) fn admits(&self, id: &ClientIdentity) -> bool {
-        id.zone == TrustZone::Remote && id.strength == AuthStrength::MutualTls
-            && id.agent.is_none() && id.principal.tier() == PermissionTier::Owner
-            && id.tenant.as_ref().is_some_and(|value| value.as_str() == self.tenant)
-            && id.device.as_ref().is_some_and(|value| value.as_str() == self.device)
-            && id.authenticated_node.as_ref().is_some_and(|value| value.as_str() == self.peer_node)
+        id.zone == TrustZone::Remote
+            && id.strength == AuthStrength::MutualTls
+            && id.agent.is_none()
+            && id.principal.tier() == PermissionTier::Owner
+            && id
+                .tenant
+                .as_ref()
+                .is_some_and(|value| value.as_str() == self.tenant)
+            && id
+                .device
+                .as_ref()
+                .is_some_and(|value| value.as_str() == self.device)
+            && id
+                .authenticated_node
+                .as_ref()
+                .is_some_and(|value| value.as_str() == self.peer_node)
             && id.authenticated_key_fingerprint == Some(self.key)
             && id.principal.id() == format!("device:{}", self.device)
     }
@@ -62,9 +99,25 @@ impl DodReadGrant {
 
 /// Read-only source installed by the application composition root. Never
 /// receives a user-selected file path, shell argument or model identity.
-pub type DodReadProvider = Arc<dyn Fn(SnapshotRequest) -> Result<Snapshot, PortError> + Send + Sync>;
+pub type DodReadProvider =
+    Arc<dyn Fn(SnapshotRequest, DodReadOptions) -> Result<Snapshot, PortError> + Send + Sync>;
 
-pub type DodAnswerProvider = Arc<dyn Fn(&str, AnswerRequest, Arc<dyn Fn() -> bool + Send + Sync>) -> Result<AnswerReceipt, PortError> + Send + Sync>;
+/// Options bound by the authenticated connection and completed feature negotiation.
+#[derive(Default)]
+pub struct DodReadOptions {
+    pub question_paging: bool,
+    pub actor: Option<String>,
+}
+
+pub type DodAnswerProvider = Arc<
+    dyn Fn(
+            &str,
+            AnswerRequest,
+            Arc<dyn Fn() -> bool + Send + Sync>,
+        ) -> Result<AnswerReceipt, PortError>
+        + Send
+        + Sync,
+>;
 
 pub(crate) struct DodAnswerService {
     pub grant: DodReadGrant,
@@ -74,7 +127,7 @@ pub(crate) struct DodAnswerService {
 pub(crate) struct DodReadService {
     pub grant: DodReadGrant,
     pub read: DodReadProvider,
-    pub inbox: bool,
+    pub inbox: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub answer: Option<DodAnswerService>,
 }
 

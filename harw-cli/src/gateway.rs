@@ -463,6 +463,15 @@ pub fn run(
         sessions: sessions_root,
     };
 
+    #[cfg(target_os = "linux")]
+    let dod_watch = match crate::runtime_gateway::mount_dod_watch(&home, &roots.profile, Arc::clone(&telemetry_sinks.dod_metrics)) {
+        Ok(watch) => watch,
+        Err(error) => {
+            tracing::warn!(reason = %harw_ops::dod::bounded(&error), "DoD dispatcher owner unavailable");
+            None
+        }
+    };
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -514,6 +523,8 @@ pub fn run(
                     &home,
                     &cwd,
                     model,
+                    #[cfg(target_os = "linux")]
+                    dod_watch.clone(),
                 )
                 .await?;
                 eprintln!("  session listener: {}", ingress.addr());
@@ -535,6 +546,13 @@ pub fn run(
             }
             None => None,
         };
+        #[cfg(target_os = "linux")]
+        let dod_task = dod_watch.as_ref().map(|watch| {
+            tracing::info!(status = watch.route_status(), "DoD dispatcher owner mounted");
+            let cancel = harw_types::cancel::CancelToken::new();
+            let task = tokio::spawn(Arc::clone(watch).run(cancel.clone()));
+            (cancel, task)
+        });
         let result = supervise(
             &home,
             Arc::clone(&config),
@@ -545,6 +563,11 @@ pub fn run(
             audit_chain_check_interval_secs,
         )
         .await;
+        #[cfg(target_os = "linux")]
+        if let Some((cancel, task)) = dod_task {
+            cancel.cancel(harw_types::cancel::CancelReason::Shutdown);
+            if task.await.is_err() { tracing::warn!("DoD dispatcher worker stopped unexpectedly"); }
+        }
         // `supervise` returns on the gateway's shutdown signal; drain the
         // session host (and remove its socket) before the runtime ends.
         if let Some(ingress) = ingress {

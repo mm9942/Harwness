@@ -505,3 +505,95 @@ mod tests {
         }
     }
 }
+
+/// Bind DoD to the trusted home/profile service configuration, outside the
+/// project's provider, working directory and tool security context.
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_dod_watch(
+    home: &Path,
+    profile: &Path,
+    metrics: Arc<harw_observe::DispatchMetrics>,
+) -> Result<Option<Arc<harw_runtime::dod_watch::DodWatch>>, String> {
+    use harw_runtime::dod_watch::{DodTriageSpawner, DodWatch};
+    let mut config = harw_config::discover_config(&[home.to_path_buf(), profile.to_path_buf()])
+        .map_err(|error| error.to_string())?;
+    let dod = config.dod.clone();
+    let Some(route) = dod_route(&dod, || {
+        let provider = config
+            .dod
+            .triage
+            .provider_and_model()
+            .map(|(provider, _)| provider.to_owned());
+        config.harness.default_provider = provider;
+        config.auth.credential_pool.clear();
+        let resolver =
+            crate::secret_store::open_configured_secret_resolver_for_active_provider(home, &config)
+                .map_err(|_| "triage secret resolver unavailable")?;
+        DodTriageSpawner::from_config(
+            &config,
+            home,
+            resolver
+                .as_ref()
+                .map(|resolver| resolver as &dyn SecretResolver),
+        )
+    }) else {
+        return Ok(None);
+    };
+    DodWatch::open(home, route, dod.triage.max_parallel, metrics)
+        .map(|watch| Some(Arc::new(watch)))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn dod_route(
+    dod: &harw_config::DodSection,
+    build: impl FnOnce() -> Result<harw_runtime::dod_watch::DodTriageSpawner, &'static str>,
+) -> Option<harw_runtime::dod_watch::DodRoute> {
+    use harw_config::DodWatchMode;
+    use harw_runtime::dod_watch::DodRoute;
+    if !dod.dispatch.owner {
+        return None;
+    }
+    match dod.effective_watch_mode() {
+        DodWatchMode::Off => None,
+        DodWatchMode::Notify if dod.watch.mode == DodWatchMode::Triage => Some(DodRoute::Notify(
+            "notify only: triage model is not configured",
+        )),
+        DodWatchMode::Notify => Some(DodRoute::Notify("notify only: configured watch mode")),
+        DodWatchMode::Triage => Some(build().map_or_else(DodRoute::Notify, DodRoute::Triage)),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod dod_mount_tests {
+    use super::*;
+    use harw_runtime::dod_watch::DodRoute;
+
+    #[test]
+    fn no_model_does_not_build_a_dod_provider() {
+        let mut dod = harw_config::DodSection::default();
+        dod.dispatch.owner = true;
+        let builds = std::cell::Cell::new(0);
+        let build = || {
+            builds.set(builds.get() + 1);
+            Err("fixture unavailable")
+        };
+        assert!(matches!(
+            dod_route(&dod, build),
+            Some(DodRoute::Notify(
+                "notify only: triage model is not configured"
+            ))
+        ));
+        assert_eq!(builds.get(), 0);
+        dod.triage.model = Some("fixture/exact".into());
+        assert!(matches!(
+            dod_route(&dod, build),
+            Some(DodRoute::Notify("fixture unavailable"))
+        ));
+        assert_eq!(builds.get(), 1);
+        dod.watch.mode = harw_config::DodWatchMode::Off;
+        assert!(dod_route(&dod, build).is_none());
+        assert_eq!(builds.get(), 1);
+    }
+}
