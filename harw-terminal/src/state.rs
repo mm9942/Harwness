@@ -300,6 +300,16 @@ pub(crate) fn root_file(path: &Path) -> io::Result<File> {
 
 /// Pin a root-private directory through an entirely trusted parent chain.
 pub(crate) fn root_private_dir(path: &Path) -> io::Result<OwnedFd> {
+    let dir = root_owned_dir(path)?;
+    let meta = rustix::fs::fstat(&dir)?;
+    if meta.st_uid != 0 || meta.st_mode & 0o077 != 0 {
+        return Err(io::Error::other("owner host directory must be private"));
+    }
+    Ok(dir)
+}
+
+/// Pin a canonical root-owned directory whose chain only root may modify.
+pub(crate) fn root_owned_dir(path: &Path) -> io::Result<OwnedFd> {
     if path == Path::new("/") || path.canonicalize()? != path {
         return Err(io::Error::other("owner host directory must be canonical"));
     }
@@ -316,10 +326,30 @@ pub(crate) fn root_private_dir(path: &Path) -> io::Result<OwnedFd> {
         dir = openat(&dir, name, DIR_FLAGS, Mode::empty())?;
     }
     let meta = rustix::fs::fstat(&dir)?;
-    if meta.st_uid != 0 || meta.st_mode & 0o077 != 0 {
-        return Err(io::Error::other("owner host directory must be private"));
+    if meta.st_uid != 0 || meta.st_mode & 0o022 != 0 {
+        return Err(io::Error::other(
+            "owner host directory must be root-owned and non-writable by others",
+        ));
     }
     Ok(dir)
+}
+
+#[cfg(test)]
+#[test]
+fn root_owned_cwd_can_be_readable_without_making_private_directories_public() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let fixture = tempfile::tempdir_in("/root")?;
+    let path = fixture.path();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    assert!(root_owned_dir(path).is_ok());
+    assert!(root_private_dir(path).is_err());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o775))?;
+    assert!(root_owned_dir(path).is_err());
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -82,7 +82,7 @@ impl Cgroups {
                 Ok(dir) => (Some(dir), None, None),
                 Err(error) => (None, None, Some(error)),
             },
-            (ExecutionScope::OwnerHost, None) => match state::root_private_dir(Path::new(OWNER_HOST_CWD)) {
+            (ExecutionScope::OwnerHost, None) => match state::root_owned_dir(Path::new(OWNER_HOST_CWD)) {
                 Ok(dir) => (None, Some(dir), None),
                 Err(error) => (None, None, Some(error)),
             },
@@ -155,7 +155,7 @@ impl Cgroups {
     pub(super) fn owner_cwd_identity(&self) -> io::Result<Identity> {
         let cwd = self.owner_cwd.as_ref().ok_or_else(|| io::Error::other("owner host cwd unavailable"))?;
         let expected = Identity::from_fd(cwd)?;
-        let named = state::root_private_dir(Path::new(OWNER_HOST_CWD))?;
+        let named = state::root_owned_dir(Path::new(OWNER_HOST_CWD))?;
         if expected != Identity::from_fd(&named)? {
             return Err(io::Error::other("owner host cwd identity changed"));
         }

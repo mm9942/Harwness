@@ -336,7 +336,7 @@ impl OwnerHostSetup {
         let cwd = open(".", flags, Mode::empty()).map_err(refused)?;
         let metadata = fstat(&root).map_err(refused)?;
         if metadata.st_uid != 0
-            || metadata.st_mode & 0o077 != 0
+            || metadata.st_mode & 0o022 != 0
             || TerminalDirectoryIdentity::from_fd(&root).map_err(refused)? != self.cwd_identity
             || TerminalDirectoryIdentity::from_fd(&cwd).map_err(refused)? != self.cwd_identity
             || std::env::current_dir().map_err(refused)? != Path::new(OWNER_HOST_CWD)
