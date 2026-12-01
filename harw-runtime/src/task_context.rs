@@ -202,7 +202,8 @@ impl ContextProvider for RepoTreeContextProvider {
     }
 
     fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
-        Some(&[ContextOutput::legacy(REPO_TREE_LABEL)])
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy(REPO_TREE_LABEL)];
+        Some(OUTPUTS)
     }
 
     fn read_context<'a>(
