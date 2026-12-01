@@ -3207,6 +3207,7 @@ dependencies = [
  "harw-home",
  "harw-infra-client",
  "harw-install",
+ "harw-job-executor-bwrap",
  "harw-job-runtime",
  "harw-job-store",
  "harw-killer",
@@ -3229,6 +3230,7 @@ dependencies = [
  "harw-onion",
  "harw-operations",
  "harw-ops",
+ "harw-placement-model",
  "harw-plan",
  "harw-plan-bridge",
  "harw-protocol",
@@ -5283,6 +5285,7 @@ dependencies = [
 name = "harw-runtime"
 version = "0.10.0"
 dependencies = [
+ "blake3",
  "harw-agent-artifact",
  "harw-agent-dsl",
  "harw-authority",
@@ -5303,6 +5306,7 @@ dependencies = [
  "harw-infra-client",
  "harw-job-core",
  "harw-job-runtime",
+ "harw-job-store",
  "harw-knowledge",
  "harw-lens-types",
  "harw-macros",
@@ -5336,9 +5340,11 @@ dependencies = [
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",
+ "rustix 1.1.5",
  "secrecy 0.10.3",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "time",
  "tokio",
