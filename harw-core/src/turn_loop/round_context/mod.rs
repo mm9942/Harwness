@@ -386,7 +386,14 @@ pub(super) async fn assemble_round_request(
         if let Some(fragment) = instruction_fragment(
             "tool.discovery.v1",
             "turn_loop.tool_discovery",
-            "Use tool.discover to find currently available tools by name. Call tool.describe once for an exact name to read its full help and expose its callable schema in the next model round. If a previously described schema is absent, use tool.describe again. Access and approval checks still apply to each call.",
+            concat!(
+                "Use tool.discover to find available tools by name. Batch independent lookups ",
+                "in one call with a queries array. Use the callable schemas from discovery ",
+                "directly in the next model round. Continue a result page with its query and ",
+                "cursor. Use tool.describe for an exact name whose schema is still missing. ",
+                "Proceed with the task once a suitable tool is ready. Access and approval ",
+                "checks apply to every tool call."
+            ),
         ) {
             fragments.push(fragment);
         }
