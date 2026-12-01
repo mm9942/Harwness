@@ -30,7 +30,7 @@ use harwness_sdk::fleet::{
 use harwness_sdk::prelude::BoxFuture;
 use harwness_sdk::{ConnectionProfile, NodeContext, NodeCredentials, RemoteHarwness, SigningError};
 use tokio::sync::{Mutex, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, LocalSet};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -555,19 +555,23 @@ async fn run_fixture<F>(
     start: impl FnOnce(PathBuf, Arc<RunningSites>) -> F,
 ) -> TestResult
 where
-    F: Future<Output = TestResult> + Send + 'static,
+    F: Future<Output = TestResult> + 'static,
 {
     let running = Arc::new(RunningSites::default());
-    let mut scenario = tokio::spawn(start(root.to_path_buf(), running.clone()));
-    let result: TestResult = match tokio::time::timeout(SCENARIO_BUDGET, &mut scenario).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => Err(error.into()),
-        Err(error) => {
-            scenario.abort();
-            let _ = scenario.await;
-            Err(error.into())
-        }
-    };
+    let result: TestResult = LocalSet::new()
+        .run_until(async {
+            let mut scenario = tokio::task::spawn_local(start(root.to_path_buf(), running.clone()));
+            match tokio::time::timeout(SCENARIO_BUDGET, &mut scenario).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => Err(error.into()),
+                Err(error) => {
+                    scenario.abort();
+                    let _ = scenario.await;
+                    Err(error.into())
+                }
+            }
+        })
+        .await;
     let shutdown = running.stop_all().await;
     result.and(shutdown)
 }
