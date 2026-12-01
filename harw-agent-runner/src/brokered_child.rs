@@ -331,7 +331,7 @@ async fn drive_attempt(
         .run(
             &(record, spec, io, expected_bundle),
             |channel, (record, spec, io, expected_bundle)| {
-                Box::pin(async {
+                Box::pin(async move {
                     let operation = channel.operation();
                     let (read, mut write) = tokio::io::split(channel);
                     let mut reader = BrokerFrames {
@@ -399,7 +399,7 @@ async fn run_container_attempt(
         manager.instance(),
         spec.child.as_str(),
     )?;
-    let env = harw_tool_container::engine_environment(|key| std::env::var(key).ok());
+    let env = harw_tool_container::engine_environment(&|key| std::env::var(key).ok(), false);
     let engine = PodmanEngine::new(env)
         .with_lifecycle_dir(manager.config().state_dir.join("container-runs"));
     let mut worker = engine.boot_worker(plan, staging, &spec.cancel).await?;
