@@ -5,6 +5,7 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -550,17 +551,25 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
     .await
 }
 
-async fn run_fixture<F>(
+fn run_fixture<F>(
     root: &Path,
     start: impl FnOnce(PathBuf, Arc<RunningSites>) -> F,
-) -> TestResult
+) -> impl Future<Output = TestResult>
 where
     F: Future<Output = TestResult> + 'static,
 {
     let running = Arc::new(RunningSites::default());
+    let scenario = Box::pin(start(root.to_path_buf(), running.clone()));
+    drive_fixture(running, scenario)
+}
+
+async fn drive_fixture(
+    running: Arc<RunningSites>,
+    scenario: Pin<Box<dyn Future<Output = TestResult>>>,
+) -> TestResult {
     let result: TestResult = LocalSet::new()
         .run_until(async {
-            let mut scenario = tokio::task::spawn_local(start(root.to_path_buf(), running.clone()));
+            let mut scenario = tokio::task::spawn_local(scenario);
             match tokio::time::timeout(SCENARIO_BUDGET, &mut scenario).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(error)) => Err(error.into()),
