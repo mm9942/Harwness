@@ -676,11 +676,11 @@ impl IdentityMapper for PolicyIdentityMapper {
     }
 
     #[cfg(target_os = "linux")]
-    fn dod_policy_decide(
+    fn with_human_policy(
         &self,
         write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
     ) -> Result<(), harw_protocol::PortError> {
-        let _policy = self.mapper.try_lock_dod_policy()?;
+        let _policy = self.mapper.try_lock_human_policy()?;
         write()
     }
 

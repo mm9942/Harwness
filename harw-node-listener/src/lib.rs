@@ -445,6 +445,9 @@ impl UpgradeHandler {
                 let dod_admission = admission.clone();
                 let dod_scope = scope.clone();
                 let decision_mapper = Arc::clone(&self.mapper);
+                let decision_identity = dod_identity.clone();
+                let decision_admission = admission.clone();
+                let decision_scope = scope.clone();
                 let connection_closed = closed.clone();
                 port.bind_dod_read(
                     &ingress,
@@ -460,7 +463,18 @@ impl UpgradeHandler {
                         if *closed {
                             return Err(harw_protocol::PortError::Revoked);
                         }
-                        let result = decision_mapper.dod_policy_decide(write);
+                        let admission = decision_admission.as_ref().ok_or(harw_protocol::PortError::Revoked)?;
+                        let result = decision_mapper.with_human_policy(&mut || {
+                            // Scope/current checks may read the listener registry.
+                            // Complete them before locking this exact registration.
+                            if !decision_mapper.dod_owner_current(&decision_identity)
+                                || decision_scope.as_ref().is_some_and(|scope| !scope.current())
+                            {
+                                return Err(harw_protocol::PortError::Revoked);
+                            }
+                            admission.with_live_registration(&mut *write)
+                                .ok_or(harw_protocol::PortError::Revoked)?
+                        });
                         drop(closed);
                         result
                     }),

@@ -198,18 +198,27 @@ pub struct ListenerAdmission {
 }
 
 impl ListenerAdmission {
+    fn admits(&self, row: &Registered) -> bool {
+        row.info.name == self.name
+            && row.info.enabled
+            && row.owner.live().is_some_and(|owner| Arc::ptr_eq(owner, &self.owner))
+    }
+
     #[must_use]
     pub fn enabled(&self) -> bool {
-        self.registry.0.lock().is_ok_and(|rows| {
-            rows.iter().any(|row| {
-                row.info.name == self.name
-                    && row.info.enabled
-                    && row
-                        .owner
-                        .live()
-                        .is_some_and(|owner| Arc::ptr_eq(owner, &self.owner))
-            })
-        })
+        self.registry.0.lock().is_ok_and(|rows| rows.iter().any(|row| self.admits(row)))
+    }
+
+    /// Order an immediate local effect against disable, drop and replacement
+    /// of this exact registration. The action must not reenter the registry.
+    pub fn with_live_registration<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        let rows = self.registry.0.lock().ok()?;
+        if !rows.iter().any(|row| self.admits(row)) {
+            return None;
+        }
+        let result = effect();
+        drop(rows);
+        Some(result)
     }
 
     #[must_use]
@@ -236,6 +245,49 @@ mod tests {
             address: "accepted-stream".into(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn listener_drop_and_replacement_order_against_paused_decision() -> Result<(), HostError> {
+        use std::sync::TryLockError;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let registry = ListenerRegistry::default();
+        let first = registry.acquire(info())?;
+        let old = first.admission();
+        let timeout = Duration::from_secs(2);
+        std::thread::scope(|threads| {
+            let (paused, pause_seen) = mpsc::channel();
+            let (resume, decision_released) = mpsc::channel();
+            let before = old.clone();
+            let decision = threads.spawn(move || before.with_live_registration(|| {
+                paused.send(()).expect("test can observe decision pause");
+                decision_released.recv_timeout(timeout).expect("test can release decision");
+            }));
+            pause_seen.recv_timeout(timeout).expect("decision reached action");
+
+            let (retiring, retirement_started) = mpsc::channel();
+            let (finished, retirement_finished) = mpsc::channel();
+            let next_registry = registry.clone();
+            let retirement = threads.spawn(move || {
+                retiring.send(()).expect("test can observe retirement start");
+                drop(first);
+                let next = next_registry.acquire(info()).expect("replacement registration");
+                finished.send(()).expect("test can observe retirement finish");
+                next
+            });
+            retirement_started.recv_timeout(timeout).expect("retirement started");
+            assert!(matches!(registry.0.try_lock(), Err(TryLockError::WouldBlock)));
+            assert!(matches!(retirement_finished.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            resume.send(()).expect("decision still paused");
+            assert_eq!(decision.join().expect("decision thread"), Some(()));
+            let next = retirement.join().expect("retirement thread");
+            assert!(old.is_retired());
+            assert_eq!(old.with_live_registration(|| ()), None);
+            assert_eq!(next.admission().with_live_registration(|| ()), Some(()));
+        });
+        Ok(())
     }
 
     #[test]
