@@ -191,7 +191,7 @@ pub struct AgentSession {
     pending_approval: Option<PendingApproval>,
     pending_handoff: Option<PendingHandoff>,
     spawn_context: Option<SpawnContext>,
-    pub(crate) context_cache: crate::turn_loop::retrieval::ContextCache,
+    pub(crate) context_cache: std::sync::Arc<crate::turn_loop::retrieval::ContextCache>,
     pub(crate) context_cache_provenance: Option<crate::turn_loop::retrieval::CacheProvenance>,
     context_budget: ContextBudget,
     /// Reasoning-Effort-Level, das jeder Turn dieser Session an den Provider
@@ -613,7 +613,7 @@ impl AgentSession {
             pending_approval: None,
             pending_handoff: None,
             spawn_context: None,
-            context_cache: crate::turn_loop::retrieval::ContextCache::default(),
+            context_cache: std::sync::Arc::default(),
             context_cache_provenance: None,
             context_budget: ContextBudget::default(),
             reasoning_effort: None,

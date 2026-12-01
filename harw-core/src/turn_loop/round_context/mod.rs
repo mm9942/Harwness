@@ -215,8 +215,14 @@ impl RoundContext {
         session: &AgentSession,
         input: &TurnInputContext,
         request: &ModelRequest,
-    ) -> CoreResult<()> {
-        self.revisions.verify(session, input)?;
+    ) -> CoreResult<Option<retrieval::ContextAttempt>> {
+        let attempt = self.revisions.into_attempt(session, input);
+        if attempt
+            .as_ref()
+            .is_some_and(|attempt| !attempt.is_current())
+        {
+            return Err(CoreError::TurnRejected(retrieval::STALE_CONTEXT.to_owned()));
+        }
         if let (Some(ledger), Some(facts)) =
             (session.context_ledger(), self.gathered_facts.as_deref())
         {
@@ -229,7 +235,7 @@ impl RoundContext {
                 self.selected_facts.as_deref(),
             );
         }
-        Ok(())
+        Ok(attempt)
     }
 }
 

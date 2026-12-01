@@ -893,7 +893,7 @@ async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
     .await
     .map_err(ctx("assemble workflow request"))?
     .ok_or(TestError::Missing("uncancelled workflow request"))?;
-    round.before_dispatch(session, &input, &request)?;
+    let _attempt = round.before_dispatch(session, &input, &request)?;
     Ok(request)
 }
 

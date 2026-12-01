@@ -238,3 +238,52 @@ async fn dropped_projection_does_not_publish_partial_cache_entry() -> TestResult
     assert_eq!(source.reads.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+#[derive(Default)]
+struct OffTaskModel(Mutex<Option<crate::model::ModelContextCheck>>);
+
+impl ModelProvider for OffTaskModel {
+    fn respond<'a>(&'a self, _: ModelRequest) -> crate::model::ModelFuture<'a> {
+        Box::pin(async move {
+            let check = crate::model::capture_model_context_check();
+            let moved = check.clone();
+            tokio::task::spawn_blocking(move || moved.check())
+                .await
+                .map_err(|error| crate::model::ModelError::RequestFailed(error.to_string()))??;
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(check);
+            Ok(crate::model::ModelResponse::text("answer"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn dispatched_worker_check_expires_with_its_owning_model_future() -> TestResult {
+    let source = Arc::new(VersionedContext::default());
+    let mut session = session_with_source(source, SessionId::new())?;
+    let wire = OffTaskModel::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+    run_turn(
+        &mut session,
+        &wire,
+        &store,
+        TurnInput::user("off-task check"),
+    )
+    .await?;
+
+    let check = wire
+        .0
+        .lock()
+        .map_err(ctx("worker witness recorder"))?
+        .take()
+        .ok_or(TestError::Missing("captured required context check"))?;
+    assert!(matches!(
+        check.check(),
+        Err(crate::model::ModelError::RequestFailed(message))
+            if message.contains("Context source changed")
+    ));
+    assert!(crate::model::check_model_context_freshness().is_ok());
+    Ok(())
+}

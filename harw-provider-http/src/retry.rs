@@ -516,6 +516,7 @@ impl<P: ModelProvider> RetryingProvider<P> {
     async fn race_respond(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
         let request_cancel = request.cancel.clone();
         self.unless_cancelled(request_cancel.as_ref(), async {
+            harw_core::model::check_model_context_freshness()?;
             self.inner.respond(request).await
         })
         .await

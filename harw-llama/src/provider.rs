@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harw_core::model::StopReason;
+use harw_core::model::{ModelContextCheck, StopReason, capture_model_context_check};
 use harw_core::{
     ModelError, ModelFuture, ModelImage, ModelMessage, ModelProvider, ModelRequest, ModelResponse,
     ModelStreamEvent, StreamSink,
@@ -230,6 +230,7 @@ struct Job {
     cancel: Option<harw_types::cancel::CancelToken>,
     stream: Option<StreamSink>,
     compact_vision: bool,
+    context_check: ModelContextCheck,
 }
 
 struct Generated {
@@ -859,12 +860,18 @@ impl LocalGgufProvider {
         }
         let turn = self.config.inference.begin(request.cancel.as_ref()).await
             .ok_or(ModelError::Cancelled)?;
-        let job = self.prepare_with_private_image(&request, &[], &HashMap::new(), Some(Box::new(jpeg)), None, false)?;
-        let (handle, _abort_on_drop) =
-            self.spawn_job_with_signal(job, &turn, first_output);
-        let generated = handle.await
-            .map_err(|_| ModelError::RequestFailed("private vision worker stopped".into()))?
-            .map_err(map_error)?;
+        let job = self.prepare_with_private_image(
+            &request,
+            &[],
+            &HashMap::new(),
+            Some(Box::new(jpeg)),
+            None,
+            false,
+        )?;
+        let (handle, _abort_on_drop) = self.spawn_job_with_signal(job, &turn, first_output);
+        let generated = handle
+            .await
+            .map_err(|_| ModelError::RequestFailed("private vision worker stopped".into()))??;
         self.into_response(generated, &[])
     }
 
@@ -938,6 +945,7 @@ impl LocalGgufProvider {
             cancel: request.cancel.clone(),
             stream: request.stream.clone(),
             compact_vision: false,
+            context_check: capture_model_context_check(),
         })
     }
 
@@ -995,6 +1003,7 @@ impl LocalGgufProvider {
             cancel,
             stream: None,
             compact_vision: self.compact_vision_workers(),
+            context_check: ModelContextCheck::default(),
         })
     }
 
@@ -1058,8 +1067,7 @@ impl LocalGgufProvider {
             let (number, key, generated) =
                 done.map_err(|e| ModelError::RequestFailed(format!("image task failed: {e}")))?;
             let generated = generated
-                .map_err(|e| ModelError::RequestFailed(format!("generation task failed: {e}")))?
-                .map_err(map_error)?;
+                .map_err(|e| ModelError::RequestFailed(format!("generation task failed: {e}")))??;
             if generated.finish == FinishReason::Cancelled {
                 return Err(ModelError::Cancelled);
             }
@@ -1081,7 +1089,7 @@ impl LocalGgufProvider {
         job: Job,
         turn: &InferencePermit,
     ) -> (
-        tokio::task::JoinHandle<Result<Generated, LlamaError>>,
+        tokio::task::JoinHandle<Result<Generated, ModelError>>,
         AbortOnDrop,
     ) {
         self.spawn_job_with_signal(job, turn, None)
@@ -1090,14 +1098,18 @@ impl LocalGgufProvider {
     fn spawn_job_with_signal(
         &self, job: Job, turn: &InferencePermit,
         first_private_output: Option<Box<dyn FnOnce() + Send>>,
-    ) -> (tokio::task::JoinHandle<Result<Generated, LlamaError>>, AbortOnDrop) {
+    ) -> (
+        tokio::task::JoinHandle<Result<Generated, ModelError>>,
+        AbortOnDrop,
+    ) {
         let engine = Arc::clone(&self.engine);
         let turn = turn.clone();
         let abort = Arc::new(AtomicBool::new(false));
         let abort_on_drop = AbortOnDrop(Arc::clone(&abort));
         let handle = tokio::task::spawn_blocking(move || {
             let _permit = turn;
-            run_job(&engine, &job, &abort, first_private_output)
+            job.context_check.check()?;
+            run_job(&engine, &job, &abort, first_private_output).map_err(map_error)
         });
         (handle, abort_on_drop)
     }
@@ -1207,10 +1219,9 @@ impl LocalGgufProvider {
                 let tools = job.tools.clone();
                 let stream = job.stream.clone();
                 let (handle, _abort_on_drop) = self.spawn_job(job, &turn);
-                let generated = handle
-                    .await
-                    .map_err(|e| ModelError::RequestFailed(format!("generation task failed: {e}")))?
-                    .map_err(map_error)?;
+                let generated = handle.await.map_err(|e| {
+                    ModelError::RequestFailed(format!("generation task failed: {e}"))
+                })??;
                 // `view_image` is answered here: the asked-for images are put into
                 // the prompt and the model answers again (at most twice).
                 if self.config.lean && round < 2 && generated.finish != FinishReason::Cancelled {
@@ -1419,6 +1430,102 @@ mod standalone_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_lean_gguf_template_preserves_schema_and_separates_dynamic_context()
+    -> Result<(), LlamaError> {
+        let mut history = harw_core::ConversationHistory::new();
+        history.push_user_text("Find the target");
+        let call_id = ToolCallId::from_str("fixture-tool");
+        history.push_tool_call(call_id.clone(), "fs.read", json!({"path": "target.txt"}));
+        history.push_tool_result(call_id, ToolCallResult::success(json!("Found it")), 1);
+        let schema = harw_tools::JsonSchema {
+            schema_type: Some(harw_tools::JsonSchemaType::Object),
+            properties: Some(
+                [(
+                    "path".to_owned(),
+                    harw_tools::JsonSchema {
+                        schema_type: Some(harw_tools::JsonSchemaType::String),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+            ),
+            required: Some(vec!["path".to_owned()]),
+            ..Default::default()
+        };
+        let request = ModelRequest {
+            system_prompt: "Stable policy".to_owned(),
+            instruction_fragments: vec!["Stable workflow".to_owned()],
+            context: Vec::new(),
+            history,
+            tools: vec![ToolSpec::Function(harw_tools::FunctionToolSpec {
+                name: ToolName::new("fs.read"),
+                description: "Read a workspace file".to_owned(),
+                parameters: schema.clone(),
+                strict: false,
+            })],
+            context_assembly: Default::default(),
+            reasoning_effort: None,
+            model_id: None,
+            provider_id: None,
+            data_block: Some("Approved context A".to_owned()),
+            max_output_tokens: None,
+            tool_result_max_bytes: None,
+            cancel: None,
+            identity: None,
+            stream: None,
+        };
+        let tools = tools_json(&request.tools);
+        assert_eq!(tools[0]["function"]["parameters"], json!(schema));
+        let render = |request: &ModelRequest| {
+            let chat = chat_messages(request, false, false, None, &[], &HashMap::new());
+            render_prompt(
+                Some(
+                    concat!(
+                        "TOOLS:{{ tools|tojson }}\n",
+                        "{% for message in messages %}{{ message.role }}:{{ message.content }}",
+                        "{% if message.tool_calls %}{{ message.tool_calls|tojson }}{% endif %}\n",
+                        "{% endfor %}",
+                    ),
+                ),
+                &RenderInput {
+                    messages: &chat.messages,
+                    tools: &tools,
+                    enable_thinking: false,
+                    bos_token: "",
+                    eos_token: "",
+                },
+            )
+        };
+        let initial = render(&request)?;
+        let changed = render(&request.with_data_block(Some("Freigegebener Kontext ä".to_owned())))?;
+        assert!(initial.starts_with("TOOLS:"));
+        assert!(initial.contains("\"required\":[\"path\"]"));
+        let start = initial.find("user:Approved context A").ok_or_else(|| {
+            LlamaError::Template("missing context block in synthetic template".to_owned())
+        })?;
+        let prefix = &initial[..start];
+        assert!(prefix.contains("system:Stable policy\n\nStable workflow"));
+        let call = prefix.find("assistant:[").ok_or_else(|| {
+            LlamaError::Template("missing native tool call".to_owned())
+        })?;
+        let result = prefix.find("tool:Found it").ok_or_else(|| {
+            LlamaError::Template("missing native tool result".to_owned())
+        })?;
+        assert!(call < result);
+        assert!(prefix[call..result].contains("\"path\":\"target.txt\""));
+        assert!(changed.starts_with(prefix));
+        let previous_suffix = "user:Approved context A\n";
+        let current_suffix = "user:Freigegebener Kontext ä\n";
+        assert_eq!(&initial[start..], previous_suffix);
+        assert_eq!(&changed[start..], current_suffix);
+        assert_eq!(
+            changed.len() - initial.len(),
+            current_suffix.len() - previous_suffix.len()
+        );
+        Ok(())
+    }
 
     #[test]
     fn lean_chat_persona_is_per_request_for_text_and_vision() -> Result<(), ModelError> {

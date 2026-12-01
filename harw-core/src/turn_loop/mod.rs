@@ -3522,7 +3522,7 @@ async fn drive_turn(
                 respond_session,
                 control.retry_progress(),
                 async {
-                    round_context.before_dispatch(session, ctx, &request)?;
+                    let attempt = round_context.before_dispatch(session, ctx, &request)?;
                     tracing::info!(
                         size_bytes = estimated_bytes,
                         estimated_tokens,
@@ -3535,7 +3535,9 @@ async fn drive_turn(
                         legacy_context_bytes = request_size.legacy_context_bytes,
                         "model.request"
                     );
-                    Ok::<_, CoreError>(model.respond(request).await)
+                    Ok::<_, CoreError>(crate::model::with_context_attempt(
+                        attempt, async { model.respond(request).await },
+                    ).await)
                 },
             ) => result?,
         };

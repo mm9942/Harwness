@@ -1,6 +1,7 @@
 //! Projection and reuse of pure context reads before ordinary admission.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use harw_agent_dsl::executable::{ContextProgram, SnapshotId};
@@ -14,7 +15,6 @@ use harw_types::{ApprovalActor, ContentDigest, ModelId, ProviderId, SessionId, T
 
 use crate::activation::SessionActivation;
 use crate::context_budget::{ContextBudget, parsed_selectors};
-use crate::error::{CoreError, CoreResult};
 use crate::mode::InteractionMode;
 use crate::session::AgentSession;
 
@@ -185,35 +185,61 @@ struct RevisionWitness {
 pub(super) struct ContextRevisions(Vec<RevisionWitness>);
 
 impl ContextRevisions {
-    pub(super) fn verify(
-        &self,
+    pub(super) fn into_attempt(
+        self,
         session: &AgentSession,
         input: &TurnInputContext,
-    ) -> CoreResult<()> {
-        for witness in &self.0 {
-            let source = session
-                .registry()
-                .context_providers()
-                .iter()
-                .find(|source| Weak::ptr_eq(&witness.source, &Arc::downgrade(source)));
+    ) -> Option<ContextAttempt> {
+        if self.0.is_empty() {
+            return None;
+        }
+        Some(ContextAttempt {
+            revisions: self,
+            input: input.clone(),
+            user_query: session.history().last_user_text().map(str::to_owned),
+            cache: Arc::downgrade(&session.context_cache),
+            stale: AtomicBool::new(false),
+        })
+    }
+}
+
+/// A request-scoped live read fence. It owns neither a source nor its cache.
+pub(crate) struct ContextAttempt {
+    revisions: ContextRevisions,
+    input: TurnInputContext,
+    user_query: Option<String>,
+    cache: Weak<ContextCache>,
+    stale: AtomicBool,
+}
+
+pub(crate) const STALE_CONTEXT: &str =
+    "Context source changed before model dispatch. Submit a new turn to read it again.";
+
+impl ContextAttempt {
+    pub(crate) fn is_current(&self) -> bool {
+        if self.stale.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(cache) = self.cache.upgrade() else {
+            return false;
+        };
+        for witness in &self.revisions.0 {
             let expected = ContextSourceRevision::Current(witness.revision);
             let request = ContextReadRequest {
-                input,
+                input: &self.input,
                 outputs: Some(&witness.outputs),
-                user_query: session.history().last_user_text(),
+                user_query: self.user_query.as_deref(),
             };
-            if let Some(source) = source
+            if let Some(source) = witness.source.upgrade()
                 && source.context_revision(&request) == expected
             {
                 continue;
             }
-            session.context_cache.invalidate(&witness.source);
-            return Err(CoreError::TurnRejected(
-                "Context source changed before model dispatch. Submit a new turn to read it again."
-                    .to_owned(),
-            ));
+            self.stale.store(true, Ordering::Release);
+            cache.invalidate(&witness.source);
+            return false;
         }
-        Ok(())
+        true
     }
 }
 

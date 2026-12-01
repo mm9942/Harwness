@@ -1568,6 +1568,60 @@ pub fn current_session_id() -> Option<harw_types::SessionId> {
     CURRENT_SESSION.try_with(Clone::clone).ok()
 }
 
+tokio::task_local! {
+    static MODEL_CONTEXT_ATTEMPT: Option<std::sync::Arc<crate::turn_loop::retrieval::ContextAttempt>>;
+}
+
+/// A check captured from the active model future for a transport or local
+/// worker that moves an attempt to a different task or thread.
+#[derive(Clone, Default)]
+pub struct ModelContextCheck(Option<std::sync::Weak<crate::turn_loop::retrieval::ContextAttempt>>);
+
+impl ModelContextCheck {
+    /// A captured required check stays required when moved off-task.
+    /// A request whose owning future ended cannot dispatch any more bytes.
+    pub fn check(&self) -> Result<(), ModelError> {
+        let current = self.0.as_ref().is_none_or(|attempt| {
+            attempt
+                .upgrade()
+                .is_some_and(|attempt| attempt.is_current())
+        });
+        if current {
+            Ok(())
+        } else {
+            Err(ModelError::RequestFailed(
+                crate::turn_loop::retrieval::STALE_CONTEXT.to_owned(),
+            ))
+        }
+    }
+}
+
+/// Capture the active model future's context check before moving work off-task.
+#[must_use]
+pub fn capture_model_context_check() -> ModelContextCheck {
+    ModelContextCheck(
+        MODEL_CONTEXT_ATTEMPT
+            .try_with(|attempt| attempt.as_ref().map(std::sync::Arc::downgrade))
+            .ok()
+            .flatten(),
+    )
+}
+
+/// Recheck versioned context on the model future's task. Call this after
+/// asynchronous waits and immediately before handing bytes to the transport.
+pub fn check_model_context_freshness() -> Result<(), ModelError> {
+    capture_model_context_check().check()
+}
+
+pub(crate) async fn with_context_attempt<F: std::future::Future>(
+    attempt: Option<crate::turn_loop::retrieval::ContextAttempt>,
+    future: F,
+) -> F::Output {
+    MODEL_CONTEXT_ATTEMPT
+        .scope(attempt.map(std::sync::Arc::new), future)
+        .await
+}
+
 pub(crate) async fn with_current_session<F: std::future::Future>(
     session: harw_types::SessionId,
     retry_progress: Option<ModelRetryProgress>,
