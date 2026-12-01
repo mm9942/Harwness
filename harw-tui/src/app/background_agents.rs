@@ -395,9 +395,20 @@ pub(crate) fn observe_background_notice(app: &mut ChatApp, record: BackgroundRes
 }
 
 fn remember_notice(app: &mut ChatApp, record: BackgroundResult, auto_turn: bool, local_delivery: bool) -> bool {
-    if !record.valid_for(app.session_id())
-        || app.background.queued.iter().any(|entry| entry.record.id() == record.id())
+    if !record.valid_for(app.session_id()) {
+        return false;
+    }
+    if let Some(entry) = app
+        .background
+        .queued
+        .iter_mut()
+        .find(|entry| entry.record.id() == record.id())
     {
+        // A producer observation can become stale while waiting in the UI.
+        // Retire that exact trigger without changing the historical record.
+        if !local_delivery && !entry.local_delivery && !auto_turn && entry.record == record {
+            entry.auto_turn = false;
+        }
         return false;
     }
     app.background.queued.push_back(QueuedNotice { record, auto_turn, local_delivery });

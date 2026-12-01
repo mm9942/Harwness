@@ -6,8 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ContentDigest, ItemId, SessionId, ToolCallId};
 
-pub const MAX_BACKGROUND_RESULT_BYTES: usize = 16 * 1024;
-
 /// Which existing owner produced this data. These are provenance fields,
 /// independent of any permission to read, execute or control the source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +28,7 @@ pub enum BackgroundSource {
     },
 }
 
-/// One bounded snapshot intended for an exact recipient session.
+/// One complete producer snapshot intended for an exact recipient session.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackgroundResult {
@@ -51,16 +49,8 @@ impl BackgroundResult {
         id: ItemId,
         recipient: SessionId,
         source: BackgroundSource,
-        mut body: String,
+        body: String,
     ) -> Option<Self> {
-        if body.len() > MAX_BACKGROUND_RESULT_BYTES {
-            let mut end = MAX_BACKGROUND_RESULT_BYTES - "…".len();
-            while !body.is_char_boundary(end) {
-                end -= 1;
-            }
-            body.truncate(end);
-            body.push('…');
-        }
         let digest = digest(&id, &recipient, &source, &body)?;
         let result = Self {
             id,
@@ -122,7 +112,6 @@ impl BackgroundResult {
             && id(self.id.as_str())
             && id(self.recipient.as_str())
             && !self.body.trim().is_empty()
-            && self.body.len() <= MAX_BACKGROUND_RESULT_BYTES
             && digest(&self.id, &self.recipient, &self.source, &self.body) == Some(self.digest)
     }
 

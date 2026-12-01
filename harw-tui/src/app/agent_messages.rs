@@ -42,7 +42,9 @@ pub(crate) fn collect_parent_messages(app: &mut ChatApp) -> bool {
         // Runde 7, Teil B6: Lauf schon beendet → veraltet. Ein bereits
         // verdrängtes Journal (unbekannt) gilt nicht als veraltet.
         let stale = comms.parent_message_is_stale(&message);
-        let Some(record) = message.record(stale) else { continue; };
+        let Some(record) = message.record() else {
+            continue;
+        };
         if !observe_background_notice(app, record, !stale) {
             continue;
         }
@@ -254,10 +256,22 @@ mod tests {
             !take_auto_turn(&mut app),
             "veraltete Meldung löst keinen Auto-Turn aus"
         );
-        let notices = comms.pending_results(&root);
-        let turn = notices[0].body();
-        assert!(turn.contains("veraltet – Lauf bereits beendet"), "{turn}");
-        assert!(!turn.contains("wartet auf eine Antwort"), "{turn}");
+        let lines = app.cells.last().unwrap().display_lines(100, app.theme);
+        assert!(lines.iter().any(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .contains(super::STALE_MARK)
+        }));
+        let record = comms.pending_results(&root).pop().unwrap();
+        assert!(matches!(
+            record.source(),
+            harw_types::background_result::BackgroundSource::ChildMessage { question: true, .. }
+        ));
+        assert!(record.body().contains("Tabelle A oder B?"));
+        assert!(!record.body().contains(super::STALE_MARK));
+        assert!(!comms.has_pending_question(&child));
         Ok(())
     }
 }

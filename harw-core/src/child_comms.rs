@@ -1052,21 +1052,16 @@ pub struct ParentMessage {
 }
 
 impl ParentMessage {
-    pub fn record(&self, stale: bool) -> Option<BackgroundResult> {
-        let body = if stale {
-            format!(
-                "[Nachricht von {} ({}) (veraltet – Lauf bereits beendet)] {}",
-                self.role, self.child, self.text,
-            )
-        } else {
-            self.to_model_text()
-        };
+    /// Reconstruct the original queued message irrespective of its live state.
+    pub fn record(&self) -> Option<BackgroundResult> {
         BackgroundResult::capture_with_id(
-            self.id.clone(), self.parent.clone(),
+            self.id.clone(),
+            self.parent.clone(),
             BackgroundSource::ChildMessage {
-                child: self.child.clone(), question: self.kind == ParentMessageKind::Question && !stale,
+                child: self.child.clone(),
+                question: self.kind == ParentMessageKind::Question,
             },
-            body,
+            self.to_model_text(),
         )
     }
 
@@ -1450,9 +1445,12 @@ impl ChildComms {
 
     pub fn pending_results(&self, recipient: &SessionId) -> Vec<BackgroundResult> {
         let state = self.state();
-        let messages = state.inbox.get(recipient.as_str()).into_iter().flatten().filter_map(|message| {
-            message.record(state.parent_message_is_stale(message))
-        });
+        let messages = state
+            .inbox
+            .get(recipient.as_str())
+            .into_iter()
+            .flatten()
+            .filter_map(ParentMessage::record);
         let jobs = state.background_results.get(recipient.as_str()).into_iter().flatten().cloned();
         messages.chain(jobs).collect()
     }

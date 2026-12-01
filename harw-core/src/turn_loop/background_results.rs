@@ -3,7 +3,7 @@ use harw_types::background_result::BackgroundResult;
 
 use super::*;
 
-const MAX_RESULTS_PER_DELIVERY: usize = 16;
+const MAX_PENDING_RESULTS_PER_DELIVERY: usize = 16;
 
 /// Commit each row before acknowledging its exact producer ID. A repeat of
 /// a committed record is a read of the original evidence. Changed content
@@ -24,11 +24,13 @@ pub(super) async fn persist_background_results(
         CoreError::TurnRejected("background delivery requires an active turn".to_owned())
     })?;
     let mut delivered = false;
+    // The spawner retains its undelivered rows for later polls. The caller
+    // transfers the full supplied batch here and cannot recover skipped rows.
     for (result, from_spawner) in pending
         .into_iter()
+        .take(MAX_PENDING_RESULTS_PER_DELIVERY)
         .map(|row| (row, true))
         .chain(supplied.into_iter().map(|row| (row, false)))
-        .take(MAX_RESULTS_PER_DELIVERY)
     {
         if !result.valid_for(session.id()) {
             continue;
