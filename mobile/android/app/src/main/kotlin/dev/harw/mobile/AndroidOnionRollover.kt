@@ -258,9 +258,10 @@ private fun writeRole(path: File, role: String) {
         throw error
     }
     val parent = Os.open(
-        requireNotNull(path.parent), OsConstants.O_RDONLY or OsConstants.O_DIRECTORY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, 0,
+        requireNotNull(path.parent), OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC, 0,
     )
     try {
+        check(OsConstants.S_ISDIR(Os.fstat(parent).st_mode))
         Os.fsync(parent)
     } finally {
         Os.close(parent)

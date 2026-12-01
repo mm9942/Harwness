@@ -193,10 +193,11 @@ internal fun LocalUiaWorkConversation(
     val workSession = state.sessions.firstOrNull { it.sessionId == link.sessionId }
     var agentVersion by remember(connection, link) { mutableIntStateOf(0) }
     val archiveMenu = remember(connection, link) { ChatArchiveMenuEntry() }
-    DisposableEffect(connection, link) {
+    val observerEpoch = state.sessionResetEpoch
+    DisposableEffect(connection, link, observerEpoch) {
         val retained = allowed()
-        if (retained) connection.retainSession(link.sessionId)
-        onDispose { if (retained) connection.releaseSession(link.sessionId) }
+        if (retained) connection.retainSession(link.sessionId, observerEpoch)
+        onDispose { if (retained) connection.releaseSession(link.sessionId, observerEpoch) }
     }
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
         Column(Modifier.fillMaxSize()) {

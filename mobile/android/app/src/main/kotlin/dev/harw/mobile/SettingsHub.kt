@@ -60,7 +60,7 @@ internal fun settingsParent(route: SettingsRoute): SettingsRoute? = when (route)
     SettingsRoute.Connection, SettingsRoute.Models, SettingsRoute.Commands,
     SettingsRoute.Providers, SettingsRoute.Agents, SettingsRoute.Jobs, SettingsRoute.LocalModels,
     SettingsRoute.Files, SettingsRoute.Termux, SettingsRoute.Uias, SettingsRoute.Knowledge,
-    SettingsRoute.PinBiometrics, SettingsRoute.Vpn -> SettingsRoute.Hub
+    SettingsRoute.PinBiometrics, SettingsRoute.Vpn, SettingsRoute.Fleet -> SettingsRoute.Hub
 }
 
 internal const val UI_PREFS = "harw_ui"
