@@ -147,6 +147,7 @@ fn read_input(
     #[cfg(all(unix, feature = "onion-terminal"))]
     let mut last_chat_generation = None;
     while let Ok(Some(event)) = read() {
+        let captured_at = Instant::now();
         if tx.is_closed() {
             break;
         }
@@ -171,7 +172,10 @@ fn read_input(
         // einer vollen Warteschlange oder einem schluckenden Dialog stehen.
         screen_event(&mut detector, &hard_kill, &event, Instant::now());
         if let Some(tui_event) = from_crossterm(event) {
-            let input = QueuedTuiEvent::from(tui_event);
+            let input = QueuedTuiEvent {
+                captured_at: Some(captured_at),
+                ..QueuedTuiEvent::from(tui_event)
+            };
             #[cfg(all(unix, feature = "onion-terminal"))]
             let input = QueuedTuiEvent {
                 generation,

@@ -48,6 +48,7 @@ fn chat_input(capture: &remote_terminal::Capture, input: Event) -> TestResult<Qu
     let event = crate::tui_event::from_crossterm(event)
         .ok_or(TestError::Missing("supported chat input"))?;
     Ok(QueuedTuiEvent {
+        captured_at: None,
         event,
         generation: Some(generation),
     })

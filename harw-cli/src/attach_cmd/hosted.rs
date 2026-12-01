@@ -10,46 +10,134 @@ use harw_session_remote::{
     ConnectCancellation, ConnectFailure, ConnectOptions, NodeEndpoint, RemotePort,
     connect_pinned_direct,
 };
-use harw_tui::hosted::HostedConnector;
+use harw_tui::hosted::{HostedConnector, HostedMutation};
 use harw_types::NodeId;
 
 use super::{
     NodeCustodyConfig, NodeRoute, Target, alias_store, load_node_identity, target_from_record,
 };
 
+mod receipts;
+
 pub(super) struct PinnedSource {
-    home: PathBuf,
-    profile: String,
-    pins_path: PathBuf,
+    enrollment: Arc<Enrollment>,
     target: Target,
     alias: String,
     node: NodeId,
     pin: String,
-    custody: NodeCustodyConfig,
-    local_key: Vec<u8>,
-    dialer: Dialer,
+    fingerprint: String,
+    route: Route,
 }
 
-enum Dialer {
-    Direct {
-        endpoint: String,
-        local: LocalNode,
-        verifier: Arc<dyn NodeVerifier>,
-    },
+struct Enrollment {
+    home: PathBuf,
+    profile: String,
+    profile_dir: PathBuf,
+    pins: String,
+    fingerprints: std::collections::BTreeMap<String, [u8; 32]>,
+    custody: NodeCustodyConfig,
+    local: LocalNode,
+    verifier: Arc<dyn NodeVerifier>,
     #[cfg(any(
         feature = "onion",
         feature = "eop-client",
         feature = "onion-terminal-client",
         all(unix, feature = "onion-operator-command-client")
     ))]
-    Onion {
-        locator: harw_session_remote::OnionLocator,
-        connector: Box<harw_session_remote::OnionConnector>,
-    },
+    onion: tokio::sync::OnceCell<harw_session_remote::OnionConnector>,
+}
+
+enum Route {
+    Direct(String),
+    #[cfg(any(
+        feature = "onion",
+        feature = "eop-client",
+        feature = "onion-terminal-client",
+        all(unix, feature = "onion-operator-command-client")
+    ))]
+    Onion(harw_session_remote::OnionLocator),
+}
+
+impl Enrollment {
+    fn current_pins(&self) -> Result<String, PortError> {
+        if harw_home::active_profile_name(&self.home) != self.profile {
+            return Err(PortError::Revoked);
+        }
+        let custody =
+            NodeCustodyConfig::load(&self.home, &self.profile).map_err(|_| PortError::Revoked)?;
+        if !custody.same_custody(&self.custody) {
+            return Err(PortError::Revoked);
+        }
+        read_pins(&self.profile_dir.join(crate::session_listener::PEERS_FILE))
+            .map_err(|_| PortError::Revoked)
+    }
+
+    #[cfg(any(
+        feature = "onion",
+        feature = "eop-client",
+        feature = "onion-terminal-client",
+        all(unix, feature = "onion-operator-command-client")
+    ))]
+    async fn onion(&self) -> Result<&harw_session_remote::OnionConnector, PortError> {
+        use harw_session_remote::{OnionClientConfig, OnionConnector};
+        self.onion
+            .get_or_try_init(|| async {
+                let tor_root = self.profile_dir.join("attach-tor-client");
+                let state = tor_root.join("state");
+                let cache = tor_root.join("cache");
+                for path in [&tor_root, &state, &cache] {
+                    crate::session_serve::private_dir(path).map_err(PortError::Denied)?;
+                }
+                OnionConnector::launch(
+                    self.local.clone(),
+                    self.verifier.clone(),
+                    &OnionClientConfig::new(state, cache),
+                )
+                .map_err(|error| PortError::Denied(error.to_string()))
+            })
+            .await
+    }
 }
 
 impl PinnedSource {
     pub(super) async fn load(home: PathBuf, target: Target) -> Result<Self, String> {
+        let profile = harw_home::active_profile_name(&home);
+        let profile_dir =
+            crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile)?;
+        let pins = read_pins(&profile_dir.join(crate::session_listener::PEERS_FILE))?;
+        let (peers, _) = crate::session_listener::parse_peers(&pins);
+        let custody = NodeCustodyConfig::load(&home, &profile)?;
+        let local = load_node_identity(&home, &profile).await?;
+        if local.node_id() != &custody.node {
+            return Err("Local enrollment changed while establishing the hosted client".into());
+        }
+        let enrollment = Arc::new(Enrollment {
+            home,
+            profile,
+            profile_dir,
+            fingerprints: crate::session_listener::peer_key_fingerprints(&pins),
+            pins,
+            custody,
+            local,
+            verifier: Arc::new(TranscriptWrappedVerifier::new(peers)),
+            #[cfg(any(
+                feature = "onion",
+                feature = "eop-client",
+                feature = "onion-terminal-client",
+                all(unix, feature = "onion-operator-command-client")
+            ))]
+            onion: tokio::sync::OnceCell::new(),
+        });
+        let source = Self::from_target(enrollment.clone(), target, &enrollment.pins)?;
+        source.verify().map_err(|error| error.to_string())?;
+        Ok(source)
+    }
+
+    fn from_target(
+        enrollment: Arc<Enrollment>,
+        target: Target,
+        pins: &str,
+    ) -> Result<Self, String> {
         let Target::Node {
             alias,
             endpoint,
@@ -59,55 +147,30 @@ impl PinnedSource {
         else {
             return Err("Fullscreen attach requires a pinned node alias".into());
         };
-        let profile = harw_home::active_profile_name(&home);
-        let profile_dir =
-            crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile)?;
-        let pins_path = profile_dir.join(crate::session_listener::PEERS_FILE);
-        let pins = read_pins(&pins_path)?;
-        let pin = selected_pin(&pins, expected_node)?.to_owned();
+        let pin = selected_pin(pins, expected_node)?.to_owned();
+        if selected_pin(&enrollment.pins, expected_node)? != pin {
+            return Err("The selected host pin changed during this enrollment".into());
+        }
         let node = NodeId::try_from_str(expected_node).map_err(|error| error.to_string())?;
-        let (peers, _) = crate::session_listener::parse_peers(&pins);
-        if !peers.is_known(&node) {
-            return Err("The selected host key is absent or invalid".into());
-        }
-        let custody = NodeCustodyConfig::load(&home, &profile)?;
-        let local = load_node_identity(&home, &profile).await?;
-        if local.node_id() != &custody.node {
-            return Err("Local enrollment changed while establishing the hosted client".into());
-        }
-        let local_key = local.identity.public_key.clone();
-        let verifier: Arc<dyn NodeVerifier> = Arc::new(TranscriptWrappedVerifier::new(peers));
-        let dialer = match route {
-            NodeRoute::DirectOptIn => Dialer::Direct {
-                endpoint: endpoint.clone(),
-                local,
-                verifier,
-            },
+        let fingerprint = enrollment
+            .fingerprints
+            .get(expected_node)
+            .filter(|_| enrollment.verifier.is_known(&node))
+            .ok_or_else(|| "The selected host key is absent or invalid".to_owned())?;
+        let fingerprint = blake3::Hash::from_bytes(*fingerprint).to_hex().to_string();
+        let route = match route {
+            NodeRoute::DirectOptIn => Route::Direct(endpoint.clone()),
             #[cfg(any(
                 feature = "onion",
                 feature = "eop-client",
                 feature = "onion-terminal-client",
                 all(unix, feature = "onion-operator-command-client")
             ))]
-            NodeRoute::OnionOnly => {
-                use harw_session_remote::{OnionClientConfig, OnionConnector};
-                let locator = endpoint
+            NodeRoute::OnionOnly => Route::Onion(
+                endpoint
                     .parse()
-                    .map_err(|_| "Invalid v3 Onion locator".to_owned())?;
-                let tor_root = profile_dir.join("attach-tor-client");
-                let state = tor_root.join("state");
-                let cache = tor_root.join("cache");
-                for path in [&tor_root, &state, &cache] {
-                    crate::session_serve::private_dir(path)?;
-                }
-                let connector =
-                    OnionConnector::launch(local, verifier, &OnionClientConfig::new(state, cache))
-                        .map_err(|error| error.to_string())?;
-                Dialer::Onion {
-                    locator,
-                    connector: Box::new(connector),
-                }
-            }
+                    .map_err(|_| "Invalid v3 Onion locator".to_owned())?,
+            ),
             #[cfg(not(any(
                 feature = "onion",
                 feature = "eop-client",
@@ -118,21 +181,19 @@ impl PinnedSource {
                 return Err("This build has no Onion client for the selected host".into());
             }
         };
-        let alias = alias.clone();
-        let source = Self {
-            home,
-            profile,
-            pins_path,
-            target,
-            alias,
+        Ok(Self {
+            enrollment,
+            alias: alias.clone(),
             node,
+            fingerprint,
             pin,
-            custody,
-            local_key,
-            dialer,
-        };
-        source.verify().map_err(|error| error.to_string())?;
-        Ok(source)
+            target,
+            route,
+        })
+    }
+
+    fn journal(&self) -> Result<receipts::Journal, PortError> {
+        receipts::Journal::open(&self.enrollment.profile_dir)
     }
 }
 
@@ -146,9 +207,6 @@ impl HostedConnector for PinnedSource {
     }
 
     fn verify(&self) -> Result<(), PortError> {
-        if harw_home::active_profile_name(&self.home) != self.profile {
-            return Err(PortError::Revoked);
-        }
         let record = alias_store()
             .ok()
             .and_then(|store| store.get(&self.alias).ok().flatten())
@@ -156,27 +214,61 @@ impl HostedConnector for PinnedSource {
         if target_from_record(&record).ok().as_ref() != Some(&self.target) {
             return Err(PortError::Revoked);
         }
-        let pins = read_pins(&self.pins_path).map_err(|_| PortError::Revoked)?;
+        let pins = self.enrollment.current_pins()?;
         if selected_pin(&pins, self.node()).ok() != Some(self.pin.as_str()) {
-            return Err(PortError::Revoked);
-        }
-        let custody =
-            NodeCustodyConfig::load(&self.home, &self.profile).map_err(|_| PortError::Revoked)?;
-        if !custody.same_custody(&self.custody) {
             return Err(PortError::Revoked);
         }
         Ok(())
     }
 
+    fn workers(&self) -> Result<Vec<Arc<dyn HostedConnector>>, PortError> {
+        let pins = self.enrollment.current_pins()?;
+        let records = alias_store()
+            .and_then(|store| store.list().map_err(|error| error.to_string()))
+            .map_err(PortError::Denied)?;
+        Ok(records
+            .iter()
+            .filter_map(|record| target_from_record(record).ok())
+            .filter(|target| target != &self.target)
+            .filter_map(|target| Self::from_target(self.enrollment.clone(), target, &pins).ok())
+            .map(|source| Arc::new(source) as Arc<dyn HostedConnector>)
+            .collect())
+    }
+
+    fn begin_mutation(
+        &self,
+        id: &str,
+        operation: &str,
+        session: Option<&str>,
+    ) -> Result<Box<dyn HostedMutation>, PortError> {
+        self.journal()?.begin(receipts::Entry {
+            id: id.into(),
+            operation: operation.into(),
+            session: session.map(str::to_owned),
+            alias: self.alias.clone(),
+            node: self.node().into(),
+            pin: self.fingerprint.clone(),
+        })
+    }
+
+    fn receipts(&self) -> Result<Vec<String>, PortError> {
+        self.journal().map(receipts::Journal::labels)
+    }
+
+    fn review(&self, id: &str) -> Result<(), PortError> {
+        self.verify()?;
+        self.journal()?.review(id, self.node(), &self.fingerprint)
+    }
+
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>> {
         Box::pin(async move {
             self.verify()?;
-            let key = self
-                .custody
-                .public_key(&self.custody.authhub().map_err(|_| PortError::Revoked)?)
+            let custody = &self.enrollment.custody;
+            let key = custody
+                .public_key(&custody.authhub().map_err(|_| PortError::Revoked)?)
                 .await
                 .map_err(|_| PortError::Revoked)?;
-            if key != self.local_key {
+            if key != self.enrollment.local.identity.public_key {
                 return Err(PortError::Revoked);
             }
             let mut options = ConnectOptions::new("harw attach (fullscreen)");
@@ -192,12 +284,8 @@ impl HostedConnector for PinnedSource {
             .map(str::to_owned)
             .collect();
             let cancellation = ConnectCancellation::new();
-            let connection = match &self.dialer {
-                Dialer::Direct {
-                    endpoint,
-                    local,
-                    verifier,
-                } => {
+            let connection = match &self.route {
+                Route::Direct(endpoint) => {
                     let addr = tokio::time::timeout(
                         std::time::Duration::from_secs(8),
                         tokio::net::lookup_host(endpoint),
@@ -214,8 +302,8 @@ impl HostedConnector for PinnedSource {
                             addr,
                             expected_node: self.node.clone(),
                         },
-                        local,
-                        verifier.as_ref(),
+                        &self.enrollment.local,
+                        self.enrollment.verifier.as_ref(),
                         options,
                         &cancellation,
                     )
@@ -227,8 +315,10 @@ impl HostedConnector for PinnedSource {
                     feature = "onion-terminal-client",
                     all(unix, feature = "onion-operator-command-client")
                 ))]
-                Dialer::Onion { locator, connector } => {
-                    connector
+                Route::Onion(locator) => {
+                    self.enrollment
+                        .onion()
+                        .await?
                         .connect_pinned(locator, &self.node, options, &cancellation)
                         .await
                 }

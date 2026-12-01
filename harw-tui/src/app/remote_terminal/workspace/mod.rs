@@ -316,6 +316,28 @@ impl Workspace {
         self.reselect();
     }
 
+    pub(crate) fn retire_hosted_visit(&mut self) -> Vec<String> {
+        self.visible = false;
+        self.form = None;
+        self.reselect();
+        let outcomes = self
+            .windows
+            .iter()
+            .filter_map(|window| {
+                let open = window.open_receipt.as_ref()?;
+                (window.handle.is_none() && open.displayed.is_none()).then(|| {
+                    format!(
+                        "Terminal open outcome unconfirmed on {} ({}) · request {}.",
+                        window.alias, open.node, open.request
+                    )
+                })
+            })
+            .collect();
+        self.windows.clear();
+        self.selected = 0;
+        outcomes
+    }
+
     fn reselect(&mut self) {
         self.focus = self.focus.saturating_add(1);
         if self.focus > capture::MAX_GENERATION {
@@ -618,7 +640,8 @@ Esc Cancel",
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        self.capture.wait_for_draw(self.focus.min(capture::MAX_GENERATION));
+        self.capture
+            .wait_for_draw(self.focus.min(capture::MAX_GENERATION));
     }
 }
 

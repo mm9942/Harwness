@@ -76,7 +76,7 @@ use crate::sandbox_lease::{HostLeaseState, active_lease_text, host_lease_state};
 /// Auslöser, ob zusammengefasst wurde, und die Zahl ausgelassener
 /// Werkzeugergebnisse — oder `keine`.
 #[must_use]
-pub(crate) fn format_context_line(usage: &ContextUsageSnapshot) -> String {
+pub fn format_context_line(usage: &ContextUsageSnapshot) -> String {
     fn opt(value: Option<u64>) -> String {
         value.map_or_else(|| "n/v".to_owned(), |v| v.to_string())
     }
@@ -118,7 +118,7 @@ pub(crate) fn format_context_line(usage: &ContextUsageSnapshot) -> String {
 
 /// Shared, content-free projection for /status and /usage. All byte counts
 /// are estimates; observed provider usage is deliberately separate.
-pub(crate) fn format_request_diagnostics(d: &harw_types::RequestDiagnostics) -> String {
+pub fn format_request_diagnostics(d: &harw_types::RequestDiagnostics) -> String {
     fn opt(value: Option<u64>) -> String {
         value.map_or_else(|| "n/v".to_owned(), |v| v.to_string())
     }

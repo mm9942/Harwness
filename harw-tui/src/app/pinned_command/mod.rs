@@ -337,6 +337,22 @@ impl Workspace {
         self.visible = false;
     }
 
+    pub(crate) fn retire_hosted_visit(&mut self) -> Option<String> {
+        let note = {
+            let state = self.shared.state();
+            state.working.then_some(state.run.as_ref()).flatten().map(|run| {
+                format!("Operator command outcome unconfirmed on {} ({}). Check the saved receipt at {}.",
+                    run.alias, run.node, run.saved_receipt.display())
+            })
+        };
+        *self = Self::new(
+            self.factory.clone(),
+            self.network.clone(),
+            self.shared.frames.clone(),
+        );
+        note
+    }
+
     fn start_work(&mut self, alias: &str, profile: Option<&str>) {
         let mut state = self.shared.state();
         if state.working {

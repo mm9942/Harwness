@@ -187,6 +187,7 @@ pub enum PickerAction {
 /// Nicht thread-sicher; exklusiver `&mut`-Zugriff des Aufrufers erwartet.
 #[derive(Debug, Clone)]
 pub struct SessionPicker {
+    workers: bool,
     /// Vollständige, nach `last_active` absteigend sortierte Liste.
     entries: Vec<SessionEntry>,
     /// Aktueller Filtertext (Rohtext, wie eingegeben).
@@ -297,6 +298,7 @@ impl SessionPicker {
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_active));
         let filtered = (0..entries.len()).collect();
         Self {
+            workers: false,
             entries,
             filter: String::new(),
             selected: 0,
@@ -304,6 +306,13 @@ impl SessionPicker {
             show_all: false,
             now,
             filtered,
+        }
+    }
+
+    pub(crate) fn for_workers(entries: Vec<SessionEntry>) -> Self {
+        Self {
+            workers: true,
+            ..Self::new(entries, SystemTime::UNIX_EPOCH)
         }
     }
 
@@ -455,7 +464,9 @@ impl SessionPicker {
             KeyCode::Char(c)
                 if (c == 'a' || c == 'A') && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.show_all = !self.show_all;
+                if !self.workers {
+                    self.show_all = !self.show_all;
+                }
                 PickerAction::Stay
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -485,7 +496,11 @@ impl SessionPicker {
         let marker_text = if is_selected { "❯ " } else { "  " };
 
         let reltime = relative_time(entry.last_active, self.now);
-        let time_width = RELTIME_COLUMN_WIDTH.min(width.saturating_sub(MARKER_WIDTH));
+        let time_width = if self.workers {
+            0
+        } else {
+            RELTIME_COLUMN_WIDTH.min(width.saturating_sub(MARKER_WIDTH))
+        };
         let reltime_padded = pad_to_width(&truncate_to_width(&reltime, time_width), time_width);
 
         let remaining = width.saturating_sub(MARKER_WIDTH + time_width);
@@ -575,7 +590,11 @@ impl SessionPicker {
         let theme = *theme;
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(tr("pickers.session_title", POPUP_TITLE));
+            .title(if self.workers {
+                " Switch pinned worker "
+            } else {
+                tr("pickers.session_title", POPUP_TITLE)
+            });
         let inner = block.inner(area);
         Widget::render(block, area, buf);
 
@@ -607,7 +626,11 @@ impl SessionPicker {
         let footer_area = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
         Widget::render(
             Line::styled(
-                tr("pickers.session_footer", FOOTER_HINT),
+                if self.workers {
+                    "Enter switch worker   Esc back"
+                } else {
+                    tr("pickers.session_footer", FOOTER_HINT)
+                },
                 style::dim_style(theme),
             ),
             footer_area,
@@ -624,7 +647,11 @@ impl SessionPicker {
             let empty_area = Rect::new(inner.x, list_top, inner.width, 1);
             Widget::render(
                 Line::styled(
-                    tr("pickers.empty", EMPTY_STATE_TEXT),
+                    if self.workers {
+                        "No matching worker"
+                    } else {
+                        tr("pickers.empty", EMPTY_STATE_TEXT)
+                    },
                     style::dim_style(theme),
                 ),
                 empty_area,

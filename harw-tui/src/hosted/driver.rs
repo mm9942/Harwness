@@ -28,17 +28,30 @@ const EVENT_QUEUE: usize = 96;
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_RECOVERY_ATTEMPTS: u32 = 6;
 
+#[derive(Clone, Debug)]
+pub(crate) struct Visit(Arc<()>);
+
+impl Visit {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(()))
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// A session selection issued by this driver. Two sources can have the same
 /// host-local ID without either becoming a target of the other's actions.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionRef {
-    source: Arc<()>,
+    source: Visit,
     pub(crate) id: SessionId,
 }
 
 impl PartialEq for SessionRef {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.source, &other.source) && self.id == other.id
+        self.source.same(&other.source) && self.id == other.id
     }
 }
 
@@ -60,9 +73,12 @@ impl AttachmentRef {
     }
 }
 
-#[derive(Debug)]
 pub(crate) enum Action {
     Discover,
+    Workers,
+    Switch(Arc<dyn HostedConnector>),
+    Receipts,
+    Review(String),
     Attach(SessionRef),
     New(Option<String>),
     Submit(AttachmentRef, Cursor, String),
@@ -87,6 +103,9 @@ pub(crate) struct Attached {
 
 pub(crate) enum DriverEvent {
     Sources(Vec<(SessionRef, SessionSummary)>),
+    Workers(Vec<Arc<dyn HostedConnector>>),
+    Switched(Visit, Arc<dyn HostedConnector>),
+    SwitchRefused(String),
     Attached(Attached),
     Frame(SessionRef, SessionFrame, Option<Cursor>),
     Notice(String),
@@ -96,7 +115,8 @@ pub(crate) enum DriverEvent {
 }
 
 pub(crate) struct Driver {
-    actions: mpsc::Sender<Action>,
+    actions: mpsc::Sender<(Visit, Action)>,
+    pub(crate) initial_visit: Visit,
     pub(crate) events: mpsc::Receiver<DriverEvent>,
     worker: tokio::task::JoinHandle<()>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -107,19 +127,23 @@ impl Driver {
         let (actions, inbox) = mpsc::channel(ACTION_QUEUE);
         let (updates, events) = mpsc::channel(EVENT_QUEUE);
         let (shutdown, quit) = oneshot::channel();
-        let worker = tokio::spawn(RemoteSessionOps::new(source, updates).run(initial, inbox, quit));
+        let initial_visit = Visit::new();
+        let worker = tokio::spawn(
+            RemoteSessionOps::new(source, initial_visit.clone(), updates).run(initial, inbox, quit),
+        );
         Self {
             actions,
+            initial_visit,
             events,
             worker,
             shutdown: Some(shutdown),
         }
     }
 
-    pub(crate) fn send(&self, action: Action) -> Result<(), Action> {
+    pub(crate) fn send(&self, visit: &Visit, action: Action) -> Result<(), Action> {
         self.actions
-            .try_send(action)
-            .map_err(mpsc::error::TrySendError::into_inner)
+            .try_send((visit.clone(), action))
+            .map_err(|error| error.into_inner().1)
     }
 
     pub(crate) async fn finish(&mut self) {
@@ -145,6 +169,8 @@ struct Connected {
     hello: HelloAck,
 }
 
+type Dial = harw_protocol::PortFuture<'static, Connected>;
+
 struct Selection {
     reference: AttachmentRef,
     replay: Replay,
@@ -157,9 +183,10 @@ struct Selection {
 
 struct RemoteSessionOps {
     source: Arc<dyn HostedConnector>,
-    scope: Arc<()>,
+    scope: Visit,
     updates: mpsc::Sender<DriverEvent>,
     connection: Option<Connected>,
+    dialing: Option<Dial>,
     selected: Option<Selection>,
     keys: IdempotencyKeys,
     initial: Option<String>,
@@ -175,12 +202,17 @@ async fn call<T>(future: harw_protocol::PortFuture<'_, T>) -> Result<T, PortErro
 }
 
 impl RemoteSessionOps {
-    fn new(source: Arc<dyn HostedConnector>, updates: mpsc::Sender<DriverEvent>) -> Self {
+    fn new(
+        source: Arc<dyn HostedConnector>,
+        scope: Visit,
+        updates: mpsc::Sender<DriverEvent>,
+    ) -> Self {
         Self {
             source,
-            scope: Arc::new(()),
+            scope,
             updates,
             connection: None,
+            dialing: None,
             selected: None,
             keys: IdempotencyKeys::new("harw-tui"),
             initial: None,
@@ -192,7 +224,7 @@ impl RemoteSessionOps {
 
     fn reference(&self, id: SessionId) -> SessionRef {
         SessionRef {
-            source: Arc::clone(&self.scope),
+            source: self.scope.clone(),
             id,
         }
     }
@@ -211,7 +243,7 @@ impl RemoteSessionOps {
     async fn run(
         mut self,
         initial: Option<String>,
-        mut actions: mpsc::Receiver<Action>,
+        mut actions: mpsc::Receiver<(Visit, Action)>,
         mut quit: oneshot::Receiver<()>,
     ) {
         self.initial = initial;
@@ -237,6 +269,12 @@ impl RemoteSessionOps {
                     None => std::future::pending().await,
                 }
             };
+            let dial = async {
+                match self.dialing.as_mut() {
+                    Some(dial) => dial.await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _ = &mut quit => break,
@@ -245,10 +283,18 @@ impl RemoteSessionOps {
                         self.revoke().await;
                     }
                 }
-                () = wake => self.redial().await,
                 action = actions.recv() => match action {
                     None => break,
-                    Some(action) => self.on_action(action).await,
+                    Some((visit, action)) if self.scope.same(&visit) => self.on_action(action).await,
+                    Some(_) => self.notice("The worker changed before this request could run.").await,
+                },
+                () = wake => {
+                    self.recover_at = None;
+                    self.dialing = Some(Box::pin(connect(self.source.clone())));
+                },
+                result = dial => {
+                    self.dialing = None;
+                    self.redial(result).await;
                 },
                 item = frame => match item {
                     Ok(Some(item)) => self.on_frame(item).await,
@@ -297,6 +343,7 @@ impl RemoteSessionOps {
 
     async fn revoke(&mut self) {
         self.revoked = true;
+        self.dialing = None;
         self.connection = None;
         self.recover_at = None;
         if let Some(selected) = self.selected.as_mut() {
@@ -341,27 +388,7 @@ impl RemoteSessionOps {
             .await;
     }
 
-    async fn redial(&mut self) {
-        self.recover_at = None;
-        let result = async {
-            self.source.verify()?;
-            let port = self.source.connect().await?;
-            self.source.verify()?;
-            let hello = call(port.hello(HelloParams {
-                client_label: "harw attach".into(),
-                wire_minor: SESSION_WIRE_MINOR,
-                features: Vec::new(),
-                requested_caps: None,
-            }))
-            .await?;
-            if !hello.granted.observe {
-                return Err(PortError::Denied(
-                    "the source did not grant observation".into(),
-                ));
-            }
-            Ok(Connected { port, hello })
-        }
-        .await;
+    async fn redial(&mut self, result: Result<Connected, PortError>) {
         match result {
             Ok(connection) => self.connection = Some(connection),
             Err(error) => {
@@ -420,7 +447,7 @@ impl RemoteSessionOps {
         resume: bool,
         from: Option<Cursor>,
     ) -> Result<(), PortError> {
-        if !Arc::ptr_eq(&reference.source, &self.scope) {
+        if !reference.source.same(&self.scope) {
             return Err(PortError::Denied(
                 "session belongs to a different source".into(),
             ));
@@ -639,12 +666,50 @@ impl RemoteSessionOps {
     }
 
     async fn on_action(&mut self, action: Action) {
+        let action = match action {
+            Action::Switch(source) => {
+                self.switch_to(source).await;
+                return;
+            }
+            Action::Workers => {
+                match self.source.workers() {
+                    Ok(workers) => self.emit(DriverEvent::Workers(workers)).await,
+                    Err(error) => self.notice(error.to_string()).await,
+                }
+                return;
+            }
+            Action::Receipts => {
+                match self.source.receipts() {
+                    Ok(records) if records.is_empty() => {
+                        self.notice("No pending hosted receipts.").await
+                    }
+                    Ok(records) => {
+                        for record in records {
+                            self.notice(record).await;
+                        }
+                    }
+                    Err(error) => self.notice(error.to_string()).await,
+                }
+                return;
+            }
+            Action::Review(id) => {
+                match self.source.review(&id) {
+                    Ok(()) => self.notice("Receipt reviewed locally. Check the original worker for the operation outcome.").await,
+                    Err(error) => self.notice(error.to_string()).await,
+                }
+                return;
+            }
+            action => action,
+        };
         if matches!(action, Action::Reconnect) {
             if self.revoked {
                 self.notice("This source was revoked. Start a new attachment after re-enrollment.")
                     .await;
             } else if self.connection.is_some() {
                 self.notice("Already connected to the selected source.")
+                    .await;
+            } else if self.dialing.is_some() {
+                self.notice("Already connecting to the selected source.")
                     .await;
             } else {
                 self.attempts = 0;
@@ -663,6 +728,30 @@ impl RemoteSessionOps {
         }
     }
 
+    async fn switch_to(&mut self, source: Arc<dyn HostedConnector>) {
+        if let Err(error) = source.verify() {
+            self.emit(DriverEvent::SwitchRefused(error.to_string()))
+                .await;
+            return;
+        }
+        // There is no new visit until the previous attachment and its
+        // connection are released. A queued effect still carries its old visit.
+        self.dialing = None;
+        self.detach_selected().await;
+        self.connection = None;
+        self.source = source;
+        self.scope = Visit::new();
+        self.initial = None;
+        self.attempts = 0;
+        self.revoked = false;
+        self.recover_at = Some(tokio::time::Instant::now());
+        self.emit(DriverEvent::Switched(
+            self.scope.clone(),
+            self.source.clone(),
+        ))
+        .await;
+    }
+
     async fn perform(&mut self, action: Action) -> Result<(), PortError> {
         let port = self.port()?;
         match action {
@@ -678,12 +767,15 @@ impl RemoteSessionOps {
                         "the host did not grant session creation".into(),
                     ));
                 }
-                let result = call(port.create(CreateParams {
-                    title,
-                    ..Default::default()
-                }))
-                .await;
-                let row = self.mutation(result, "Create", None).await?;
+                let id = self.keys.next_key();
+                let row = self
+                    .mutation(&id, "Create", None, || {
+                        port.create(CreateParams {
+                            title,
+                            ..Default::default()
+                        })
+                    })
+                    .await?;
                 let reference = self.reference(row.session_id.clone());
                 if let Err(error) = self.open(reference, false, None).await {
                     self.notice(format!(
@@ -714,19 +806,24 @@ impl RemoteSessionOps {
                     ));
                 }
                 let client_msg_id = self.keys.next_key();
-                let result = call(port.submit(SubmitParams {
-                    session_id: reference.session.id,
-                    text,
-                    expect_head,
-                    client_msg_id: client_msg_id.clone(),
-                    force: false,
-                    images: Vec::new(),
-                    files: Vec::new(),
-                    rewind_before: None,
-                }))
-                .await;
                 match self
-                    .mutation(result, "Submit", Some(&client_msg_id))
+                    .mutation(
+                        &client_msg_id,
+                        "Submit",
+                        Some(&reference.session.id),
+                        || {
+                            port.submit(SubmitParams {
+                                session_id: reference.session.id.clone(),
+                                text,
+                                expect_head,
+                                client_msg_id: client_msg_id.clone(),
+                                force: false,
+                                images: Vec::new(),
+                                files: Vec::new(),
+                                rewind_before: None,
+                            })
+                        },
+                    )
                     .await?
                 {
                     SubmitResult::Accepted { position } if position > 0 => {
@@ -755,12 +852,14 @@ impl RemoteSessionOps {
                         "exact interrupt is unavailable for that turn".into(),
                     ));
                 }
-                let result = call(port.interrupt(InterruptParams {
-                    session_id: reference.session.id,
-                    turn_id: Some(turn_id),
-                }))
-                .await;
-                self.mutation(result, "Interrupt", None).await?;
+                let id = self.keys.next_key();
+                self.mutation(&id, "Interrupt", Some(&reference.session.id), || {
+                    port.interrupt(InterruptParams {
+                        session_id: reference.session.id.clone(),
+                        turn_id: Some(turn_id),
+                    })
+                })
+                .await?;
             }
             Action::Approval(reference, params) => {
                 let selected = self.current(&reference)?;
@@ -778,8 +877,13 @@ impl RemoteSessionOps {
                     ));
                 }
                 let id = params.request_id.clone();
-                let result = call(port.respond(params)).await;
-                match self.mutation(result, "Approval", Some(id.as_str())).await? {
+                let request = self.keys.next_key();
+                match self
+                    .mutation(&request, "Approval", Some(&reference.session.id), || {
+                        port.respond(params)
+                    })
+                    .await?
+                {
                     RespondResult::Resolved
                     | RespondResult::AlreadyResolved { .. }
                     | RespondResult::Expired => {
@@ -796,12 +900,14 @@ impl RemoteSessionOps {
                 let selected = self.current(&reference)?;
                 if let Some(model) = model {
                     require_control(selected)?;
-                    let result = call(port.set_model(SetModelParams {
-                        session_id: reference.session.id.clone(),
-                        model,
-                    }))
-                    .await;
-                    self.mutation(result, "Model change", None).await?;
+                    let id = self.keys.next_key();
+                    self.mutation(&id, "Model change", Some(&reference.session.id), || {
+                        port.set_model(SetModelParams {
+                            session_id: reference.session.id.clone(),
+                            model,
+                        })
+                    })
+                    .await?;
                 }
                 let catalog = call(port.catalog_get(CatalogGetParams {
                     session_id: Some(reference.session.id.clone()),
@@ -822,28 +928,35 @@ impl RemoteSessionOps {
             }
             Action::Mode(reference, mode) => {
                 require_control(self.current(&reference)?)?;
-                let result = call(port.set_mode(SetModeParams {
-                    session_id: reference.session.id,
-                    mode,
-                }))
-                .await;
-                self.mutation(result, "Mode change", None).await?;
+                let id = self.keys.next_key();
+                self.mutation(&id, "Mode change", Some(&reference.session.id), || {
+                    port.set_mode(SetModeParams {
+                        session_id: reference.session.id.clone(),
+                        mode,
+                    })
+                })
+                .await?;
             }
             Action::Effort(reference, effort) => {
                 require_control(self.current(&reference)?)?;
-                let result = call(port.set_effort(SetEffortParams {
-                    session_id: reference.session.id,
-                    effort,
-                }))
-                .await;
-                self.mutation(result, "Effort change", None).await?;
+                let id = self.keys.next_key();
+                self.mutation(&id, "Effort change", Some(&reference.session.id), || {
+                    port.set_effort(SetEffortParams {
+                        session_id: reference.session.id.clone(),
+                        effort,
+                    })
+                })
+                .await?;
             }
             Action::Resume(reference) => {
                 if !self.current(&reference)?.caps.steer {
                     return Err(PortError::Denied("observe-only attachment".into()));
                 }
-                let result = call(port.resume(reference.session.id)).await;
-                self.mutation(result, "Resume", None).await?;
+                let id = self.keys.next_key();
+                self.mutation(&id, "Resume", Some(&reference.session.id), || {
+                    port.resume(reference.session.id.clone())
+                })
+                .await?;
             }
             Action::Commands(reference) => {
                 let _ = self.current(&reference)?;
@@ -883,14 +996,19 @@ impl RemoteSessionOps {
                 // Recheck local enrollment before the effect, after discovery.
                 let _ = self.port()?;
                 let client_msg_id = self.keys.next_key();
-                let result = call(port.command_run(CommandRunParams {
-                    session_id: Some(reference.session.id),
-                    line,
-                    client_msg_id: client_msg_id.clone(),
-                }))
-                .await;
                 let result = self
-                    .mutation(result, "Command", Some(&client_msg_id))
+                    .mutation(
+                        &client_msg_id,
+                        "Command",
+                        Some(&reference.session.id),
+                        || {
+                            port.command_run(CommandRunParams {
+                                session_id: Some(reference.session.id.clone()),
+                                line,
+                                client_msg_id: client_msg_id.clone(),
+                            })
+                        },
+                    )
                     .await?;
                 if result.effect == CommandEffect::StepupRequired {
                     self.notice("This action requires confirmation on a client that supports the host's step-up challenge.").await;
@@ -898,25 +1016,63 @@ impl RemoteSessionOps {
                     self.notice(result.text).await;
                 }
             }
-            Action::Reconnect => {}
+            Action::Reconnect
+            | Action::Workers
+            | Action::Switch(_)
+            | Action::Receipts
+            | Action::Review(_) => {}
         }
         Ok(())
     }
 
-    async fn mutation<T>(
+    async fn mutation<'a, T>(
         &mut self,
-        result: Result<T, PortError>,
-        effect: &str,
-        request_id: Option<&str>,
+        id: &str,
+        operation: &str,
+        session: Option<&SessionId>,
+        request: impl FnOnce() -> harw_protocol::PortFuture<'a, T>,
     ) -> Result<T, PortError> {
-        if matches!(&result, Err(PortError::Transport(_))) {
-            let receipt = request_id
-                .map(|id| format!(" (request {id})"))
-                .unwrap_or_default();
-            self.notice(format!("{effect} outcome unknown{receipt}. Review the selected worker before making another request.")).await;
+        self.source.verify()?;
+        let guard = self
+            .source
+            .begin_mutation(id, operation, session.map(SessionId::as_str))?;
+        let result = call(request()).await;
+        if matches!(
+            &result,
+            Err(PortError::Transport(_) | PortError::Protocol(_))
+        ) {
+            drop(guard);
+            self.notice(format!(
+                "{operation} outcome unknown (request {id}) on {}. Check /receipts and review the worker.",
+                self.source.alias()
+            )).await;
+        } else if let Err(error) = guard.settled() {
+            self.notice(format!(
+                "Could not clear receipt {id}: {error}. Check /receipts."
+            ))
+            .await;
         }
         result
     }
+}
+
+async fn connect(source: Arc<dyn HostedConnector>) -> Result<Connected, PortError> {
+    source.verify()?;
+    let port = source.connect().await?;
+    source.verify()?;
+    let hello = call(port.hello(HelloParams {
+        client_label: "harw attach".into(),
+        wire_minor: SESSION_WIRE_MINOR,
+        features: Vec::new(),
+        requested_caps: None,
+    }))
+    .await?;
+    if !hello.granted.observe {
+        return Err(PortError::Denied(
+            "the source did not grant observation".into(),
+        ));
+    }
+    Ok(Connected { port, hello })
 }
 
 fn require_control(selected: &Selection) -> Result<(), PortError> {

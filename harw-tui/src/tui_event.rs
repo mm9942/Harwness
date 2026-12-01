@@ -93,6 +93,7 @@ pub(crate) enum TuiEvent {
 /// A frame request or a TTY event stamped at the input boundary.
 pub(crate) struct QueuedTuiEvent {
     pub(crate) event: TuiEvent,
+    pub(crate) captured_at: Option<std::time::Instant>,
     #[cfg(all(unix, feature = "onion-terminal"))]
     pub(crate) generation: Option<crate::app::remote_terminal::ChatInputGeneration>,
 }
@@ -101,6 +102,7 @@ impl From<TuiEvent> for QueuedTuiEvent {
     fn from(event: TuiEvent) -> Self {
         Self {
             event,
+            captured_at: None,
             #[cfg(all(unix, feature = "onion-terminal"))]
             generation: None,
         }

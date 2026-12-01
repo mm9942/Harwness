@@ -7,7 +7,7 @@ use harw_protocol::{PortError, PortFuture, SessionPort};
 mod driver;
 mod replay;
 
-pub(crate) use driver::{Action, Attached, AttachmentRef, Driver, DriverEvent, SessionRef};
+pub(crate) use driver::{Action, Attached, AttachmentRef, Driver, DriverEvent, SessionRef, Visit};
 
 /// Redial only the authenticated source selected by the caller. A permanent
 /// identity or enrollment change is returned as `Denied` or `Revoked`.
@@ -20,8 +20,33 @@ pub trait HostedConnector: Send + Sync {
     /// prevents further use of its existing connection as well as redial.
     fn verify(&self) -> Result<(), PortError>;
 
+    /// List alternatives from the caller's current pinned enrollment.
+    /// This operation performs no host RPC or attachment.
+    fn workers(&self) -> Result<Vec<Arc<dyn HostedConnector>>, PortError>;
+
+    /// Write a recovery record before issuing a mutation on this source.
+    fn begin_mutation(
+        &self,
+        id: &str,
+        operation: &str,
+        session: Option<&str>,
+    ) -> Result<Box<dyn HostedMutation>, PortError>;
+
+    /// Display recovery records from the current local enrollment.
+    fn receipts(&self) -> Result<Vec<String>, PortError>;
+
+    /// Acknowledge a listed outcome after the operator has reviewed it.
+    fn review(&self, id: &str) -> Result<(), PortError>;
+
     /// Open a new connection to the same pinned source and complete hello.
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>>;
+}
+
+/// Held until a hosted mutation receives a definite response. Dropping the
+/// guard after a timeout, disconnect or shutdown leaves the record intact.
+pub trait HostedMutation: Send {
+    /// Clear the pending record after a definite response.
+    fn settled(self: Box<Self>) -> Result<(), PortError>;
 }
 
 /// Run the normal fullscreen chat viewport against a pinned session host.

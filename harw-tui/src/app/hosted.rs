@@ -10,30 +10,35 @@ use harw_session_client::{describe, hosted_state_word};
 use harw_types::{ApprovalId, ItemId, ReviewDecision, TurnId};
 
 use crate::hosted::{
-    Action, Attached, AttachmentRef, Driver, DriverEvent, HostedConnector, SessionRef,
+    Action, Attached, AttachmentRef, Driver, DriverEvent, HostedConnector, SessionRef, Visit,
 };
 use crate::runtime_root::TuiClientSources;
 use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /sessions, /new [title], /status, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /new [title], /status, /usage, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+
+fn source_label(source: &dyn HostedConnector) -> String {
+    format!(
+        "{} · {}",
+        sanitize_inline(source.alias()),
+        sanitize_inline(source.node())
+    )
+}
 
 pub(crate) async fn run(
     source: Arc<dyn HostedConnector>,
     initial: Option<String>,
     sources: TuiClientSources,
 ) -> Result<(), TuiError> {
-    let source_label = format!(
-        "{} · {}",
-        sanitize_inline(source.alias()),
-        sanitize_inline(source.node())
-    );
-    let mut view = View::new(source_label);
+    let mut guard = TerminalGuard::enter()?;
+    let label = source_label(source.as_ref());
+    let mut driver = Driver::start(source, initial);
+    let mut view = View::new(label, driver.initial_visit.clone());
     let mut app = ChatApp::hosted(SessionId::new(), view.title());
     app.push_line(Role::System, HOSTED_HELP);
     app.refresh_cell_aspect();
-    let mut guard = TerminalGuard::enter()?;
     let (tui_tx, mut tui_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedTuiEvent>();
     let (harw_tx, mut harw_rx) = crate::events::harw_event_channel();
     let (wake, frame_rx) = crate::frame_requester::frame_channel();
@@ -64,7 +69,6 @@ pub(crate) async fn run(
         #[cfg(all(unix, feature = "onion-terminal"))]
         capture,
     );
-    let mut driver = Driver::start(source, initial);
     let mut spinner = Spinner::new();
     let mut tick = tokio::time::interval(Duration::from_millis(150));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -74,6 +78,22 @@ pub(crate) async fn run(
             tokio::select! {
                 input = tui_rx.recv() => {
                     let Some(input) = input else { break };
+                    if !matches!(input.event, TuiEvent::Draw | TuiEvent::Resize(..))
+                        && !view.accepts_input(input.captured_at) {
+                        if let TuiEvent::Key(key) = input.event
+                            && key.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D'))
+                        {
+                            view.expire_quit_arm(&mut app);
+                            if key_routing::scroll_and_composer_key(&mut app, key, &harw_tx) {
+                                wake.schedule_frame();
+                            }
+                            if matches!(harw_rx.try_recv(), Ok(HarwEvent::Quit)) {
+                                break 'view_loop;
+                            }
+                        }
+                        continue;
+                    }
                     let event = match route_workspace_input(&mut app, input) {
                         Ok(event) => event,
                         Err(redraw) => {
@@ -125,6 +145,11 @@ pub(crate) async fn run(
 
 struct View {
     source: String,
+    visit: Visit,
+    switching: bool,
+    input_after: Option<Instant>,
+    workers: Vec<Arc<dyn HostedConnector>>,
+    retired_aux: VecDeque<String>,
     connection: &'static str,
     sessions: Vec<(SessionRef, SessionSummary)>,
     selected: Option<SessionRef>,
@@ -143,9 +168,14 @@ struct View {
 }
 
 impl View {
-    fn new(source: String) -> Self {
+    fn new(source: String, visit: Visit) -> Self {
         Self {
             source,
+            visit,
+            switching: false,
+            input_after: None,
+            workers: Vec::new(),
+            retired_aux: VecDeque::new(),
             connection: "connecting",
             sessions: Vec::new(),
             selected: None,
@@ -162,6 +192,14 @@ impl View {
             approval_shown: None,
             deciding: None,
         }
+    }
+
+    fn accepts_input(&self, captured: Option<Instant>) -> bool {
+        !self.switching
+            && self
+                .input_after
+                .zip(captured)
+                .is_some_and(|(drawn, read)| read >= drawn)
     }
 
     fn title(&self) -> String {
@@ -196,7 +234,13 @@ impl View {
                 self.deciding = None;
                 Self::notice(app, &text);
             }
-            DriverEvent::Sources(sessions) => self.open_picker(app, sessions),
+            DriverEvent::Sources(sessions) if !self.switching => self.open_picker(app, sessions),
+            DriverEvent::Workers(workers) if !self.switching => self.open_workers(app, workers),
+            DriverEvent::Switched(visit, source) => self.switched(app, visit, source.as_ref()),
+            DriverEvent::SwitchRefused(reason) => {
+                self.switching = false;
+                Self::notice(app, &reason);
+            }
             DriverEvent::Attached(attached) => self.attach(app, attached),
             DriverEvent::Frame(reference, frame, head)
                 if self.selected.as_ref() == Some(&reference) =>
@@ -237,6 +281,7 @@ impl View {
         self.caps = attached.caps;
         self.clear_approvals(app);
         if attached.reset {
+            self.workers.clear();
             self.turns = TurnEventState::default();
             self.items.clear();
             self.completed_tools.clear();
@@ -294,8 +339,114 @@ impl View {
         }
     }
 
+    fn open_workers(&mut self, app: &mut ChatApp, workers: Vec<Arc<dyn HostedConnector>>) {
+        if app.pending_approval_dialog.is_some() {
+            Self::notice(
+                app,
+                "A session approval is pending. Open /workers after resolving it.",
+            );
+            return;
+        }
+        if workers.is_empty() {
+            Self::notice(app, "There are no other enrolled, pinned workers.");
+            return;
+        }
+        app.overlay = Some(Overlay::SessionPicker(SessionPicker::for_workers(
+            workers
+                .iter()
+                .map(|worker| SessionEntry {
+                    id: worker.alias().to_owned(),
+                    title: sanitize_inline(worker.alias()),
+                    project_label: Some(sanitize_inline(worker.node())),
+                    last_active: std::time::SystemTime::UNIX_EPOCH,
+                    turns: None,
+                    badge: None,
+                })
+                .collect(),
+        )));
+        self.workers = workers;
+        self.input_after = None;
+    }
+
+    fn worker_key(&mut self, app: &mut ChatApp, key: KeyEvent, driver: &Driver) -> bool {
+        let Some(Overlay::SessionPicker(picker)) = app.overlay.as_mut() else {
+            return false;
+        };
+        if self.workers.is_empty() {
+            return false;
+        }
+        app.pending_quit = None;
+        let choice = picker.handle_key(key);
+        if choice == PickerAction::Stay {
+            return true;
+        }
+        let workers = std::mem::take(&mut self.workers);
+        app.overlay = None;
+        if let PickerAction::Open(alias) = choice
+            && let Some(source) = workers.into_iter().find(|source| source.alias() == alias)
+            && self.send(app, driver, Action::Switch(source))
+        {
+            self.switching = true;
+            self.input_after = None;
+            self.retire_input(app);
+            Self::notice(app, "Switching pinned worker…");
+        }
+        true
+    }
+
+    fn retire_input(&mut self, app: &mut ChatApp) {
+        app.input.clear();
+        app.command_popup = None;
+        app.mention_popup = None;
+        #[cfg(all(unix, feature = "onion-terminal"))]
+        if let Some(workspace) = app.terminal_workspace.as_ref() {
+            let mut workspace = workspace.borrow_mut();
+            if workspace.visible() {
+                remote_terminal::flush_local_input();
+            }
+            self.retired_aux.extend(workspace.retire_hosted_visit());
+        }
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        if let Some(note) = app
+            .command_workspace
+            .as_mut()
+            .and_then(pinned_command::Workspace::retire_hosted_visit)
+        {
+            self.retired_aux.push_back(note);
+        }
+        while self.retired_aux.len() > 32 {
+            self.retired_aux.pop_front();
+        }
+    }
+
+    fn switched(&mut self, app: &mut ChatApp, visit: Visit, source: &dyn HostedConnector) {
+        let notes = std::mem::take(&mut self.retired_aux);
+        *self = Self::new(source_label(source), visit);
+        self.retired_aux = notes;
+        #[allow(unused_mut)]
+        let mut next = ChatApp::hosted(SessionId::new(), self.title());
+        #[cfg(all(unix, feature = "onion-terminal"))]
+        {
+            next.terminal_workspace = app.terminal_workspace.take();
+        }
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        {
+            next.command_workspace = app.command_workspace.take();
+        }
+        next.refresh_cell_aspect();
+        next.full_redraw.set(true);
+        *app = next;
+        Self::notice(
+            app,
+            "Choose a session, or enter /new to create one. Review pending outcomes with /receipts.",
+        );
+    }
+
     fn open_picker(&mut self, app: &mut ChatApp, sessions: Vec<(SessionRef, SessionSummary)>) {
         self.sessions = sessions;
+        if !self.workers.is_empty() {
+            return;
+        }
         if self.sessions.is_empty() {
             app.overlay = None;
             Self::notice(
@@ -487,6 +638,15 @@ impl View {
         }
     }
 
+    fn expire_quit_arm(&self, app: &mut ChatApp) {
+        if app
+            .pending_quit
+            .is_some_and(|arm| arm.at.elapsed() > QUIT_HINT_WINDOW)
+        {
+            app.pending_quit = None;
+        }
+    }
+
     fn handle_input(
         &mut self,
         app: &mut ChatApp,
@@ -494,12 +654,7 @@ impl View {
         bus: &HarwEventSender,
         driver: &Driver,
     ) -> bool {
-        if app
-            .pending_quit
-            .is_some_and(|arm| arm.at.elapsed() > QUIT_HINT_WINDOW)
-        {
-            app.pending_quit = None;
-        }
+        self.expire_quit_arm(app);
         if let Some(redraw) = scroll_routing::route_scroll_input(app, &event) {
             return redraw;
         }
@@ -518,6 +673,9 @@ impl View {
                 }
                 if !ctrl_c && !ctrl_d && app.pending_approval_dialog.is_some() {
                     self.approval_key(app, key, driver);
+                    return true;
+                }
+                if !ctrl_c && !ctrl_d && self.worker_key(app, key, driver) {
                     return true;
                 }
                 // Shared composer and overlay routing, without local runtime hotkeys.
@@ -582,6 +740,23 @@ impl View {
                 return false;
             }
             "/sessions" => Action::Discover,
+            "/workers" => Action::Workers,
+            "/receipts" => {
+                for line in &self.retired_aux {
+                    Self::notice(app, line);
+                }
+                Action::Receipts
+            }
+            "/review" => {
+                let Some(id) = arg else {
+                    Self::notice(
+                        app,
+                        "Use /receipts to find the receipt ID. Inspect its worker before entering /review <receipt>.",
+                    );
+                    return false;
+                };
+                Action::Review(id)
+            }
             "/new" => Action::New(arg),
             "/reconnect" => Action::Reconnect,
             "/command" | "/terminal" => {
@@ -609,17 +784,8 @@ impl View {
                 };
                 Action::Attach(target.clone())
             }
-            "/status" => {
-                let (provider, model) = app.live_model();
-                Self::notice(
-                    app,
-                    &format!(
-                        "{} · model {} · provider {}",
-                        self.title(),
-                        model.as_deref().unwrap_or("unknown"),
-                        provider.as_deref().unwrap_or("unknown")
-                    ),
-                );
+            "/status" | "/usage" => {
+                self.report_status(app, command == "/usage");
                 return false;
             }
             command if command.starts_with('!') => {
@@ -655,8 +821,47 @@ impl View {
         false
     }
 
+    fn report_status(&self, app: &mut ChatApp, include_usage: bool) {
+        let (provider, model) = app.live_model();
+        Self::notice(
+            app,
+            &format!(
+                "{} · model {} · provider {}",
+                self.title(),
+                model.as_deref().unwrap_or("unknown"),
+                provider.as_deref().unwrap_or("unknown")
+            ),
+        );
+        if include_usage {
+            if self.usages.is_empty() {
+                Self::notice(app, "Observed transcript usage unavailable.");
+            } else {
+                let usage = &app.total_usage;
+                Self::notice(
+                    app,
+                    &format!(
+                        "Observed transcript usage · prompt {} tokens · output {} tokens",
+                        usage.prompt_tokens(),
+                        usage.output_tokens,
+                    ),
+                );
+            }
+        }
+        if let Some(context) = app.session_controller.context_usage() {
+            Self::notice(app, &harw_ops::status::format_context_line(&context));
+        }
+        if let Some(diagnostics) = app.session_controller.request_diagnostics() {
+            Self::notice(
+                app,
+                &harw_ops::status::format_request_diagnostics(&diagnostics),
+            );
+        } else {
+            Self::notice(app, "Last model round diagnostics unavailable.");
+        }
+    }
+
     fn send(&self, app: &mut ChatApp, driver: &Driver, action: Action) -> bool {
-        match driver.send(action) {
+        match driver.send(&self.visit, action) {
             Ok(()) => true,
             Err(action) => {
                 if let Action::Submit(_, _, draft) = action {
@@ -764,10 +969,14 @@ impl View {
             // The approval replaces the editor. It must not be hidden behind
             // an open session picker or an auxiliary workspace.
             app.overlay = None;
+            self.workers.clear();
         }
     }
 
     fn did_draw(&mut self, app: &ChatApp) {
+        if !self.switching {
+            self.input_after.get_or_insert_with(Instant::now);
+        }
         let visible = app.pending_approval_dialog.is_some()
             && app
                 .last_regions
@@ -876,7 +1085,7 @@ mod tests {
 
     #[test]
     fn a_final_item_rendered_by_replay_and_live_appears_once() {
-        let mut view = View::new("worker".into());
+        let mut view = View::new("worker".into(), Visit::new());
         let mut app = ChatApp::hosted(SessionId::new(), view.title());
         let turn_id = TurnId::new();
         let item = TurnItem::AssistantMessage(AssistantMessageItem {
@@ -898,5 +1107,47 @@ mod tests {
         assert!(
             matches!(app.export_entries.as_slice(), [ExportEntry::Assistant(text)] if text == "host response")
         );
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn hosted_status_uses_round_diagnostics_and_clears_an_older_sender_projection() {
+        let mut view = View::new("worker".into(), Visit::new());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let context = |diagnostics| TurnEvent::ContextUpdated {
+            turn_id: TurnId::new(),
+            used_tokens: 80,
+            window_tokens: 100,
+            history_items_dropped: 0,
+            estimated_next_tokens: None,
+            threshold_tokens: None,
+            reserve_tokens: None,
+            diagnostics,
+        };
+        view.turn(
+            &mut app,
+            context(Some(harw_types::RequestDiagnostics {
+                estimated_prompt_tokens: 17,
+                omitted_fragments: 3,
+                ..Default::default()
+            })),
+        );
+        view.report_status(&mut app, false);
+        assert!(app.export_entries.iter().any(|entry| matches!(entry,
+            ExportEntry::System(text) if text.contains("17 Tokens / 0 Byte")
+        )));
+        app.export_entries.clear();
+        view.turn(&mut app, context(None));
+        view.report_status(&mut app, true);
+        assert!(app.export_entries.iter().any(|entry| matches!(entry,
+            ExportEntry::System(text) if text == "Last model round diagnostics unavailable."
+        )));
+        assert!(!app.export_entries.iter().any(|entry| matches!(entry,
+            ExportEntry::System(text) if text.contains("17 Tokens")
+        )));
     }
 }
