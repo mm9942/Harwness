@@ -3,6 +3,7 @@
 //! over an in-memory duplex socket.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -50,6 +51,7 @@ struct FakePort {
     sources: Mutex<Vec<mpsc::Receiver<FrameEnvelope>>>,
     release: Arc<Notify>,
     hello_caps: ClientCaps,
+    creates: AtomicUsize,
 }
 
 fn summary(session_id: SessionId) -> SessionSummary {
@@ -69,18 +71,25 @@ impl SessionPort for FakePort {
         Box::pin(async move {
             Ok(HelloAck {
                 wire_minor: params.wire_minor,
-                features: params.features.into_iter()
-                    .filter(|f| f == harw_protocol::session_wire::features::CLOUD_FILES_V1).collect(),
+                features: params
+                    .features
+                    .into_iter()
+                    .filter(|f| f == harw_protocol::session_wire::features::CLOUD_FILES_V1)
+                    .collect(),
                 host_epoch: 1,
                 granted: self.hello_caps,
             })
         })
     }
-    fn cloud_file_chunk(&self, request: harw_protocol::cloud_files::ChunkRequest)
-        -> PortFuture<'_, harw_protocol::cloud_files::FileChunk> {
+    fn cloud_file_chunk(
+        &self,
+        request: harw_protocol::cloud_files::ChunkRequest,
+    ) -> PortFuture<'_, harw_protocol::cloud_files::FileChunk> {
         Box::pin(async move {
             Ok(harw_protocol::cloud_files::FileChunk {
-                offset: request.offset, bytes: vec![0, 255], final_sha256: Some([42; 32]),
+                offset: request.offset,
+                bytes: vec![0, 255],
+                final_sha256: Some([42; 32]),
             })
         })
     }
@@ -88,6 +97,7 @@ impl SessionPort for FakePort {
         Box::pin(async { Ok(vec![]) })
     }
     fn create(&self, _: CreateParams) -> PortFuture<'_, SessionSummary> {
+        self.creates.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Err(PortError::Denied("no".into())) })
     }
     fn attach(&self, params: AttachParams) -> PortFuture<'_, (AttachAck, Box<dyn FrameSource>)> {
@@ -169,6 +179,7 @@ async fn harness(limits: WsLimits, attachments: usize, capacity: usize) -> Harne
         sources: Mutex::new(receivers),
         release: Arc::clone(&release),
         hello_caps: ClientCaps::OPERATE,
+        creates: AtomicUsize::new(0),
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server = tokio::spawn(serve_connection(server, port, limits, shutdown_rx));
@@ -247,26 +258,53 @@ async fn say_hello(client: &mut WebSocketStream<tokio::io::DuplexStream>) -> Tes
 
 #[tokio::test]
 async fn file_bytes_use_one_correlated_binary_frame_only_after_negotiation() -> TestResult {
-    use harw_protocol::{cloud_files::WIRE_MINOR, methods::METHOD_CLOUD_FILE_CHUNK, session_wire::features};
+    use harw_protocol::{
+        cloud_files::WIRE_MINOR, methods::METHOD_CLOUD_FILE_CHUNK, session_wire::features,
+    };
     for enabled in [false, true] {
         let mut rig = harness(WsLimits::default(), 0, 1).await;
-        let flags: Vec<_> = enabled.then_some(features::CLOUD_FILES_V1).into_iter().collect();
-        rig.client.send(request("hello", METHOD_SESSION_HELLO, serde_json::json!({
-            "client_label": "fixture", "wire_minor": WIRE_MINOR, "features": flags,
-        }))?).await?;
+        let flags: Vec<_> = enabled
+            .then_some(features::CLOUD_FILES_V1)
+            .into_iter()
+            .collect();
+        rig.client
+            .send(request(
+                "hello",
+                METHOD_SESSION_HELLO,
+                serde_json::json!({
+                    "client_label": "fixture", "wire_minor": WIRE_MINOR, "features": flags,
+                }),
+            )?)
+            .await?;
         assert!(response(&mut rig.client).await?.error.is_none());
-        rig.client.send(request("pull", METHOD_CLOUD_FILE_CHUNK,
-            serde_json::json!({"ticket":"test","offset":8}))?).await?;
+        rig.client
+            .send(request(
+                "pull",
+                METHOD_CLOUD_FILE_CHUNK,
+                serde_json::json!({"ticket":"test","offset":8}),
+            )?)
+            .await?;
         if enabled {
-            let frame = tokio::time::timeout(Duration::from_secs(5), rig.client.next()).await?.ok_or("closed")??;
-            let Message::Binary(data) = frame else { return Err("expected binary file response".into()) };
+            let frame = tokio::time::timeout(Duration::from_secs(5), rig.client.next())
+                .await?
+                .ok_or("closed")??;
+            let Message::Binary(data) = frame else {
+                return Err("expected binary file response".into());
+            };
             let (id, part) = crate::file_chunk::decode(&data)?;
             assert_eq!(id, "pull");
             assert_eq!(part.offset, 8);
             assert_eq!(part.bytes, [0, 255]);
             assert_eq!(part.final_sha256, Some([42; 32]));
         } else {
-            assert_eq!(response(&mut rig.client).await?.error.ok_or("expected denial")?.code, error_codes::DENIED);
+            assert_eq!(
+                response(&mut rig.client)
+                    .await?
+                    .error
+                    .ok_or("expected denial")?
+                    .code,
+                error_codes::DENIED
+            );
         }
     }
     Ok(())
@@ -564,6 +602,7 @@ async fn r18_methods_follow_the_caps_granted_at_hello() -> TestResult {
             sources: Mutex::new(Vec::new()),
             release: Arc::new(Notify::new()),
             hello_caps: caps,
+            creates: AtomicUsize::new(0),
         });
         let gateway = Arc::new(CountingGateway::default());
         let ports = Ports {
@@ -611,5 +650,113 @@ async fn r18_methods_follow_the_caps_granted_at_hello() -> TestResult {
         );
         assert_eq!(gateway.count(), port_calls);
     }
+    Ok(())
+}
+
+struct TestAdmission(watch::Receiver<bool>);
+
+impl super::ConnectionAdmission for TestAdmission {
+    fn admit_request(&self) -> Result<(), CloseReason> {
+        if *self.0.borrow() {
+            Err(CloseReason::Draining)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn admit_reply(&self) -> Result<(), CloseReason> {
+        self.admit_request()
+    }
+
+    fn retired(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CloseReason> + Send + '_>> {
+        let mut retired = self.0.clone();
+        Box::pin(async move {
+            let _ = retired.wait_for(|retired| *retired).await;
+            CloseReason::Draining
+        })
+    }
+}
+
+#[tokio::test]
+async fn queued_dispatch_checks_exact_admission_before_first_effect() -> TestResult {
+    use tokio::sync::Semaphore;
+
+    let port = Arc::new(FakePort {
+        sources: Mutex::new(Vec::new()),
+        release: Arc::new(Notify::new()),
+        hello_caps: ClientCaps::OPERATE,
+        creates: AtomicUsize::new(0),
+    });
+    let ports = Ports::session_only(port.clone());
+    let (retire, live) = watch::channel(false);
+    let gate: Arc<dyn super::ConnectionAdmission> = Arc::new(TestAdmission(live));
+    let in_flight = Arc::new(Semaphore::new(1));
+    let (done_tx, mut done_rx) = mpsc::channel(1);
+    let outcome = super::admit_request(
+        RequestEnvelope {
+            jsonrpc: "2.0".into(),
+            id: "queued-create".into(),
+            protocol: ProtocolVersion::default(),
+            method: harw_protocol::methods::METHOD_SESSION_CREATE.into(),
+            params: serde_json::to_value(CreateParams::default())?,
+        },
+        &ports,
+        ClientCaps::OPERATE,
+        &WsLimits::default(),
+        &in_flight,
+        &done_tx,
+        &mut Default::default(),
+        &mut None,
+        true,
+        0,
+        Some(&gate),
+    );
+    assert!(outcome.is_none());
+    assert_eq!(in_flight.available_permits(), 0);
+    // The test runtime is current-thread and the dispatch cannot first poll
+    // before this exact retirement.
+    retire.send_replace(true);
+    let _finished = tokio::time::timeout(Duration::from_secs(2), in_flight.acquire()).await??;
+    assert_eq!(port.creates.load(Ordering::Relaxed), 0);
+    assert!(done_rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retirement_stops_a_private_reply_already_blocked_on_io() -> TestResult {
+    use super::ConnectionAdmission as _;
+    use std::future::{Future as _, poll_fn};
+    use std::task::Poll;
+
+    let (server, client) = tokio::io::duplex(1);
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let (retire, live) = watch::channel(false);
+    let gate = TestAdmission(live);
+    let result = {
+        let mut retired = gate.retired();
+        let mut writing = std::pin::pin!(super::send(
+            &mut server,
+            Ok(Message::Text("private reply".into())),
+            Duration::from_secs(2),
+            Some(&gate),
+            retired.as_mut(),
+        ));
+        poll_fn(|cx| {
+            assert!(writing.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        retire.send_replace(true);
+        writing.await
+    };
+    assert!(matches!(
+        result,
+        Err(ConnectionEnd::Closed(CloseReason::Draining))
+    ));
+    drop(server);
+    assert!(!matches!(client.next().await, Some(Ok(Message::Text(_)))));
     Ok(())
 }

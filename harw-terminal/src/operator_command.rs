@@ -389,6 +389,9 @@ impl CommandAuthority {
         {
             return Err(Refusal::Busy);
         }
+        if !ingress_current() {
+            return Err(Refusal::Unavailable);
+        }
         let status = CommandStatus {
             receipt,
             profile: spec.profile,

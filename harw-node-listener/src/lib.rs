@@ -47,7 +47,9 @@ use harw_protocol::session_wire::{GatewayListenerInfo, ListenerKind};
 use harw_session_host::listeners::{ListenerAdmission, ListenerLease};
 use harw_session_host::{ConnectionId, HostConnection, HostError, OwnerProcessPin, SessionHost};
 use harw_session_ws::codec::CloseReason;
-use harw_session_ws::conn::serve_scoped_connection_until;
+use harw_session_ws::conn::{
+    ConnectionAdmission, serve_admitted_connection_until, serve_scoped_connection_until,
+};
 use harw_session_ws::dispatch::Ports;
 use harw_session_ws::{WsLimits, upgrade};
 use http::{Request, Response, StatusCode};
@@ -134,6 +136,84 @@ async fn connection_retired(
     }
 }
 
+struct ClientStreamScope {
+    admission: ListenerAdmission,
+    onion: Option<Arc<OnionIngress>>,
+}
+
+impl ClientStreamScope {
+    fn current(&self) -> bool {
+        #[cfg(any(
+            feature = "onion-files",
+            feature = "onion-terminal",
+            feature = "onion-operator-command"
+        ))]
+        if self
+            .onion
+            .as_ref()
+            .is_some_and(|ingress| !ingress.is_client())
+        {
+            return false;
+        }
+        #[cfg(not(any(
+            feature = "onion-files",
+            feature = "onion-terminal",
+            feature = "onion-operator-command"
+        )))]
+        let _ = &self.onion;
+        self.admission.enabled()
+    }
+
+    async fn retired(&self) {
+        #[cfg(any(
+            feature = "onion-files",
+            feature = "onion-terminal",
+            feature = "onion-operator-command"
+        ))]
+        if let Some(onion) = self.onion.as_ref() {
+            tokio::select! {
+                () = self.admission.retired() => {},
+                () = onion.publication().retired() => {},
+            }
+            return;
+        }
+        self.admission.retired().await;
+    }
+}
+
+struct ClientConnectionAdmission {
+    scope: Arc<ClientStreamScope>,
+    revoked: watch::Receiver<bool>,
+    port: Arc<HostConnection>,
+}
+
+impl ConnectionAdmission for ClientConnectionAdmission {
+    fn admit_request(&self) -> Result<(), CloseReason> {
+        if *self.revoked.borrow() || !self.port.identity_is_current() {
+            return Err(CloseReason::Revoked);
+        }
+        if !self.scope.current() {
+            return Err(CloseReason::Draining);
+        }
+        Ok(())
+    }
+
+    fn admit_reply(&self) -> Result<(), CloseReason> {
+        self.admit_request()
+    }
+
+    fn retired(&self) -> Pin<Box<dyn Future<Output = CloseReason> + Send + '_>> {
+        let mut revoked = self.revoked.clone();
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = revoked.wait_for(|requested| *requested) => CloseReason::Revoked,
+                () = self.scope.retired() => CloseReason::Draining,
+            }
+        })
+    }
+}
+
 fn status(code: StatusCode, reason: &'static str) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::from_static(reason.as_bytes())));
     *response.status_mut() = code;
@@ -195,7 +275,7 @@ impl UpgradeHandler {
         peer: Result<AuthenticatedPeer, UpgradeError>,
         direct: Option<(Arc<OwnerProcessPin>, OwnerProcessChannelBinding)>,
         onion: Option<(Arc<OnionIngress>, OwnerProcessChannelBinding)>,
-        admission: Option<ListenerAdmission>,
+        scope: Option<Arc<ClientStreamScope>>,
         channel: ClientChannel,
     ) -> Response<Full<Bytes>>
     where
@@ -204,6 +284,7 @@ impl UpgradeHandler {
         let Ok(peer) = peer else {
             return status(StatusCode::UNAUTHORIZED, "unauthenticated");
         };
+        let admission = scope.as_ref().map(|scope| scope.admission.clone());
         let connection = ConnectionId::next();
         let identity = match self.mapper.map(&peer, connection).await {
             Ok(identity) => identity,
@@ -317,6 +398,9 @@ impl UpgradeHandler {
                 );
             }
         }
+        if let Some(scope) = scope.clone() {
+            port.bind_transport_admission(Arc::new(move || scope.current()));
+        }
         let limits = self.limits;
         match upgrade::upgrade_server_for(
             request,
@@ -341,15 +425,25 @@ impl UpgradeHandler {
                 });
                 let port = Arc::new(port);
                 HostConnection::bind_direct_owner_connection(&port);
-                let ports = Ports::all(port);
-                let end = serve_scoped_connection_until(
-                    ws,
-                    ports,
-                    limits,
-                    connection_retired(closed, admission),
-                    move |method| channel.session_method_allowed(method),
-                )
-                .await;
+                let ports = Ports::all(port.clone());
+                let allowed = move |method: &str| channel.session_method_allowed(method);
+                let end = if let Some(scope) = scope {
+                    let authority = Arc::new(ClientConnectionAdmission {
+                        scope,
+                        port,
+                        revoked: closed,
+                    });
+                    serve_admitted_connection_until(ws, ports, limits, authority, allowed).await
+                } else {
+                    serve_scoped_connection_until(
+                        ws,
+                        ports,
+                        limits,
+                        connection_retired(closed, None),
+                        allowed,
+                    )
+                    .await
+                };
                 tracing::debug!(?end, "session connection ended");
             },
         ) {
@@ -607,6 +701,10 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
             });
         let onion = self.onion.clone().and_then(|ingress| {
             owner_process_channel_binding_of(&request).map(|binding| (ingress, binding))
+        });
+        let scope = Arc::new(ClientStreamScope {
+            admission,
+            onion: self.onion.clone(),
         });
         Box::pin(async move {
             Ok(box_response(
