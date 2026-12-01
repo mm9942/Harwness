@@ -59,6 +59,8 @@ mod media;
 mod session;
 mod tool;
 
+#[cfg(feature = "agent-tools")]
+mod agent_tools;
 #[cfg(feature = "remote")]
 mod node_credentials;
 #[cfg(feature = "remote")]
@@ -104,6 +106,11 @@ pub use session::{
 };
 pub use tool::{ContextItem, ContextSource, FnTool, Tool, ToolContext, ToolError};
 
+#[cfg(feature = "agent-tools")]
+pub use agent_tools::{
+    AgentRuntimeProof, AgentTool, AgentToolCall, AgentToolContext, AgentToolDescriptor,
+    AgentToolProfile, AgentToolResult, AgentToolSession, AgentToolTarget, AgentToolTrust, InternalServiceSigner,
+};
 #[cfg(feature = "remote")]
 pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
 #[cfg(feature = "remote")]

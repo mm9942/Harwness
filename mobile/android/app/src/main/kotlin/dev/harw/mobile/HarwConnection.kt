@@ -693,7 +693,6 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private suspend fun stopRetainedCloudDial() {
-        unwatchNetwork()
         ++lifecycle
         withContext(Dispatchers.IO) { core?.disconnect() }
         connectJob?.cancelAndJoin()
@@ -768,7 +767,6 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             }
         }
-        watchNetwork()
         return true
     }
 
@@ -912,7 +910,6 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     fun disconnect() {
-        unwatchNetwork()
         if (!state.value.hasConnection) return
         ++lifecycle
         closeGate()
@@ -2903,7 +2900,12 @@ internal class HarwConnection(private val context: Context, private val localBac
         val manager = connectivity ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                scope.launch { networkAvailable() }
+                val owner = this
+                scope.launch {
+                    if (networkCallback !== owner) return@launch
+                    core?.networkRouteChanged()
+                    networkAvailable()
+                }
             }
         }
         try {
@@ -3170,7 +3172,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private suspend fun loadCore(): MobileCore = coreLock.withLock {
-        core ?: withContext(Dispatchers.IO) {
+        val nativeCore = core ?: withContext(Dispatchers.IO) {
             val privateKey = storageLock.withLock {
                 store.loadOrGenerateIdentity { generateIdentity(DeviceLabel).privateKey }
             }
@@ -3192,6 +3194,12 @@ internal class HarwConnection(private val context: Context, private val localBac
             change { it.copy(deviceNodeId = nodeId, hasSavedSetup = true) }
             native
         }
+        // Files can keep the shared core and active Onion tickets with no
+        // main session. Watch for network changes for the core's lifetime.
+        if (!localBackend && !state.value.forgetting && state.value.phase != ConnectionPhase.REVOKED) {
+            watchNetwork()
+        }
+        nativeCore
     }
 
     private fun setup(label: String, action: suspend () -> Unit) {

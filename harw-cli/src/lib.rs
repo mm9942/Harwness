@@ -30,7 +30,11 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 
 mod admin;
 mod onion_identity;
+#[cfg(all(unix, feature = "onion"))]
+mod onion_internal;
 mod agent_cmd;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod agent_tool_policy;
 mod attach_cmd;
 #[cfg(all(unix, feature = "onion-terminal-client"))]
 mod terminal_cmd;
@@ -1208,6 +1212,8 @@ fn run_startup_migrations(
     home_override: Option<PathBuf>,
 ) -> Result<(), String> {
     let layers = match command {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Agent { action: AgentAction::Tools { .. } }) => return Ok(()),
         #[cfg(all(unix, feature = "onion-terminal-client"))]
         Some(Command::Terminal(_)) => return Ok(()),
         #[cfg(all(unix, feature = "onion-operator-command-client"))]

@@ -20,7 +20,11 @@
 //! an acknowledgement that does not decode grants nothing (fail closed).
 
 use std::collections::{HashMap, HashSet};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use harw_protocol::session_wire::{HelloAck, error_codes};
@@ -38,6 +42,9 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::codec::{CloseReason, Inbound, decode, encode_frame, encode_response, error_response};
 use crate::dispatch::{Dispatched, Ports, dispatch_ports, is_hello};
 use crate::limits::WsLimits;
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const FILE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How a connection ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +97,7 @@ where
 
 /// Like [`serve_connection`], serving every table `ports` offers (R18).
 pub async fn serve_connection_with<S>(
-    mut ws: WebSocketStream<S>,
+    ws: WebSocketStream<S>,
     ports: Ports,
     limits: WsLimits,
     mut shutdown: watch::Receiver<bool>,
@@ -98,6 +105,98 @@ pub async fn serve_connection_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_connection_until(ws, ports, limits, async move {
+        let _ = shutdown.wait_for(|requested| *requested).await;
+        CloseReason::Draining
+    })
+    .await
+}
+
+/// Drive a bound channel until an explicit, typed retirement signal arrives.
+pub async fn serve_connection_until<S>(
+    ws: WebSocketStream<S>,
+    ports: Ports,
+    limits: WsLimits,
+    shutdown: impl Future<Output = CloseReason> + Send,
+) -> ConnectionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_scoped_connection_until(ws, ports, limits, shutdown, |_| true).await
+}
+
+/// Authority for a connection whose transport or private application scope
+/// can retire independently of the underlying socket. Implementations must
+/// check the exact admission, without waiting or doing network I/O.
+pub trait ConnectionAdmission: Send + Sync + 'static {
+    fn admit_request(&self) -> Result<(), CloseReason>;
+    fn admit_reply(&self) -> Result<(), CloseReason>;
+    fn retired(&self) -> Pin<Box<dyn Future<Output = CloseReason> + Send + '_>>;
+}
+
+/// Drive a channel with mandatory effect and delivery authority.
+pub async fn serve_admitted_connection_until<S>(
+    ws: WebSocketStream<S>,
+    ports: Ports,
+    limits: WsLimits,
+    admission: Arc<dyn ConnectionAdmission>,
+    method_allowed: impl Fn(&str) -> bool + Send,
+) -> ConnectionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let retired = admission.clone();
+    drive_connection(
+        ws,
+        ports,
+        limits,
+        async move { retired.retired().await },
+        method_allowed,
+        Some(admission),
+    )
+    .await
+}
+
+/// Apply the admitted, immutable channel method table before dispatch.
+pub async fn serve_scoped_connection_until<S>(
+    ws: WebSocketStream<S>,
+    ports: Ports,
+    limits: WsLimits,
+    shutdown: impl Future<Output = CloseReason> + Send,
+    method_allowed: impl Fn(&str) -> bool + Send,
+) -> ConnectionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    drive_connection(ws, ports, limits, shutdown, method_allowed, None).await
+}
+
+async fn drive_connection<S>(
+    mut ws: WebSocketStream<S>,
+    ports: Ports,
+    limits: WsLimits,
+    shutdown: impl Future<Output = CloseReason> + Send,
+    method_allowed: impl Fn(&str) -> bool + Send,
+    admission: Option<Arc<dyn ConnectionAdmission>>,
+) -> ConnectionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // A task can observe a transient denial without resolving the external
+    // retirement future. Latch it for the driver and its other detached tasks.
+    let (denial_tx, mut denials) = watch::channel(None);
+    let mut shutdown = std::pin::pin!(async {
+        tokio::select! {
+            biased;
+            reason = shutdown => reason,
+            reason = async {
+                let Ok(reason) = denials.wait_for(Option::is_some).await else {
+                    return CloseReason::Draining;
+                };
+                reason.unwrap_or(CloseReason::Draining)
+            } => reason,
+        }
+    });
     let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
     let (done_tx, mut done_rx) = mpsc::channel::<Finished>(limits.response_buffer.max(1));
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Outbound>();
@@ -122,11 +221,7 @@ where
         tokio::select! {
             biased;
 
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break close(&mut ws, CloseReason::Draining).await;
-                }
-            }
+            reason = shutdown.as_mut() => break close(&mut ws, reason).await,
 
             () = sleep_until(hello_deadline), if !hello_done => {
                 break close(&mut ws, CloseReason::HelloTimeout).await;
@@ -145,16 +240,26 @@ where
                 last_inbound = Instant::now();
                 match decode(message, &limits) {
                     Ok(Inbound::Request(request)) => {
+                        if let Some(admission) = admission.as_ref()
+                            && let Err(reason) = admission.admit_request()
+                        {
+                            break close(&mut ws, reason).await;
+                        }
+                        if !method_allowed(&request.method) {
+                            let error = error_response(request.id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel");
+                            if let Err(end) = send(&mut ws, encode_response(&error), WRITE_TIMEOUT, admission.as_deref(), shutdown.as_mut()).await { break end; }
+                            continue;
+                        }
                         let is_file_pull = request.method == harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK;
                         if hello_done && !cloud_files &&
                             (is_file_pull || request.method == harw_protocol::methods::METHOD_CLOUD_FILES) {
                             let denied = error_response(request.id, error_codes::DENIED, "Cloud Files unavailable");
-                            if let Err(end) = send(&mut ws, encode_response(&denied)).await { break end; }
+                            if let Err(end) = send(&mut ws, encode_response(&denied), WRITE_TIMEOUT, admission.as_deref(), shutdown.as_mut()).await { break end; }
                             continue;
                         }
                         if is_file_pull && pending_file_pull.is_some() {
                             let busy = error_response(request.id, error_codes::BUSY, "another file pull is pending");
-                            if let Err(end) = send(&mut ws, encode_response(&busy)).await { break end; }
+                            if let Err(end) = send(&mut ws, encode_response(&busy), WRITE_TIMEOUT, admission.as_deref(), shutdown.as_mut()).await { break end; }
                             continue;
                         }
                         let pull_id = is_file_pull.then(|| request.id.clone());
@@ -165,16 +270,18 @@ where
                             &limits,
                             &in_flight,
                             &done_tx,
+                            &denial_tx,
                             &mut in_flight_ids,
                             &mut hello_pending,
                             hello_done,
                             attachments.len(),
+                            admission.as_ref(),
                         );
                         if outcome.is_none() && pull_id.is_some() {
                             pending_file_pull = pull_id;
                         }
                         if let Some(response) = outcome
-                            && let Err(end) = send(&mut ws, encode_response(&response)).await
+                            && let Err(end) = send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), shutdown.as_mut()).await
                         {
                             break end;
                         }
@@ -213,18 +320,11 @@ where
                         let Ok(message) = crate::file_chunk::encode(&finished.request_id, &chunk) else {
                             break close(&mut ws, CloseReason::Internal).await;
                         };
-                        tokio::select! {
-                            biased;
-                            _ = shutdown.changed() => break ConnectionEnd::Closed(CloseReason::Revoked),
-                            sent = tokio::time::timeout(limits.idle_timeout, ws.send(message)) => match sent {
-                                Ok(Ok(())) => Ok(()),
-                                _ => Err(ConnectionEnd::Transport("file transfer interrupted".into())),
-                            },
-                        }
+                        send(&mut ws, Ok(message), limits.idle_timeout.min(FILE_WRITE_TIMEOUT), admission.as_deref(), shutdown.as_mut()).await
                     }
-                    Dispatched::Response(response) => send(&mut ws, encode_response(&response)).await,
+                    Dispatched::Response(response) => send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), shutdown.as_mut()).await,
                     Dispatched::Attached { response, session_id, source } => {
-                        let sent = send(&mut ws, encode_response(&response)).await;
+                        let sent = send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), shutdown.as_mut()).await;
                         if sent.is_ok() {
                             next_epoch += 1;
                             if let Some(old) = attachments.insert(
@@ -243,7 +343,7 @@ where
                         if let Some(old) = attachments.remove(&session_id) {
                             old.pump.abort();
                         }
-                        send(&mut ws, encode_response(&response)).await
+                        send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), shutdown.as_mut()).await
                     }
                 };
                 if let Err(end) = result {
@@ -263,7 +363,7 @@ where
                     SessionFrame::HostDraining { .. } => Some(CloseReason::Draining),
                     _ => None,
                 };
-                if let Err(end) = send(&mut ws, encode_frame(&outbound.envelope)).await {
+                if let Err(end) = send(&mut ws, encode_frame(&outbound.envelope), WRITE_TIMEOUT, admission.as_deref(), shutdown.as_mut()).await {
                     break end;
                 }
                 if let Some(reason) = terminal {
@@ -272,8 +372,8 @@ where
             }
 
             _ = ping.tick() => {
-                if let Err(error) = ws.send(Message::Ping(Default::default())).await {
-                    break ConnectionEnd::Transport(error.to_string());
+                if let Err(end) = send(&mut ws, Ok(Message::Ping(Default::default())), WRITE_TIMEOUT, admission.as_deref(), shutdown.as_mut()).await {
+                    break end;
                 }
             }
         }
@@ -309,10 +409,12 @@ fn admit_request(
     limits: &WsLimits,
     in_flight: &Arc<Semaphore>,
     done_tx: &mpsc::Sender<Finished>,
+    denial_tx: &watch::Sender<Option<CloseReason>>,
     in_flight_ids: &mut HashSet<String>,
     hello_pending: &mut Option<String>,
     hello_done: bool,
     attached: usize,
+    admission: Option<&Arc<dyn ConnectionAdmission>>,
 ) -> Option<harw_protocol::ResponseEnvelope> {
     let id = request.id.clone();
     if in_flight_ids.contains(&id) {
@@ -359,18 +461,53 @@ fn admit_request(
     }
     let ports = ports.clone();
     let done_tx = done_tx.clone();
+    let denial_tx = denial_tx.clone();
+    let admission = admission.cloned();
     tokio::spawn(async move {
+        if let Some(scope) = &admission
+            && !admit_detached(&denial_tx, || scope.admit_request())
+        {
+            return;
+        }
+        // After the operation enters its domain owner, it keeps that owner's
+        // lifecycle. Transport retirement neither replays it nor fabricates an outcome.
         let dispatched = dispatch_ports(&ports, granted, request).await;
+        let Ok(delivery) = done_tx.reserve().await else { return };
+        if let Some(scope) = &admission
+            && !admit_detached(&denial_tx, || scope.admit_reply())
+        {
+            return;
+        }
         // Detach of an unknown session still answers; the writer ignores it.
-        let _ = done_tx
-            .send(Finished {
-                request_id: id,
-                dispatched,
-            })
-            .await;
+        delivery.send(Finished {
+            request_id: id,
+            dispatched,
+        });
         drop(permit);
     });
     None
+}
+
+fn admit_detached(
+    retirement: &watch::Sender<Option<CloseReason>>,
+    check: impl FnOnce() -> Result<(), CloseReason>,
+) -> bool {
+    if retirement.borrow().is_some() {
+        return false;
+    }
+    match check() {
+        Ok(()) => retirement.borrow().is_none(),
+        Err(reason) => {
+            retirement.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(reason);
+                true
+            });
+            false
+        }
+    }
 }
 
 /// Forward frames of one attachment into the shared outbound channel. Each
@@ -407,12 +544,16 @@ fn spawn_pump(
     })
 }
 
-async fn send<S>(
+async fn send<S, F>(
     ws: &mut WebSocketStream<S>,
     message: Result<Message, crate::codec::CodecError>,
+    timeout: Duration,
+    admission: Option<&dyn ConnectionAdmission>,
+    shutdown: Pin<&mut F>,
 ) -> Result<(), ConnectionEnd>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = CloseReason> + ?Sized,
 {
     let message = match message {
         Ok(message) => message,
@@ -421,16 +562,33 @@ where
             return Ok(());
         }
     };
-    ws.send(message)
-        .await
-        .map_err(|error| ConnectionEnd::Transport(error.to_string()))
+    let mut send = std::pin::pin!(ws.send(message));
+    let write = poll_fn(|cx| {
+        if let Some(admission) = admission
+            && let Err(reason) = admission.admit_reply()
+        {
+            return Poll::Ready(Err(ConnectionEnd::Closed(reason)));
+        }
+        send.as_mut()
+            .poll(cx)
+            .map(|result| result.map_err(|error| ConnectionEnd::Transport(error.to_string())))
+    });
+    tokio::select! {
+        biased;
+        // Dropping the socket on interruption prevents a close handshake
+        // from flushing private bytes still buffered by tungstenite.
+        reason = shutdown => Err(ConnectionEnd::Closed(reason)),
+        written = tokio::time::timeout(timeout, write) => {
+            written.map_err(|_| ConnectionEnd::Transport("session transport write timed out".into()))?
+        }
+    }
 }
 
 async fn close<S>(ws: &mut WebSocketStream<S>, reason: CloseReason) -> ConnectionEnd
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = ws.close(Some(reason.to_close_frame())).await;
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, ws.close(Some(reason.to_close_frame()))).await;
     ConnectionEnd::Closed(reason)
 }
 

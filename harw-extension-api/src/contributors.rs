@@ -97,6 +97,11 @@ pub trait ToolProvider: Send + Sync {
     fn model_tool_spec(&self, _name: &ToolName) -> Option<ToolSpec> {
         None
     }
+    /// The original activation identity of a source-scoped tool. A source
+    /// alias may add an explicit disable and cannot extend the original tool's ceiling.
+    fn activation_name(&self, _name: &ToolName) -> Option<&str> {
+        None
+    }
     fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>>;
     /// Whether independent calls to this tool may run concurrently. Defaults
     /// to false: tool side effects are presumed non-commutative unless a

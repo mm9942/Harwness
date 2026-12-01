@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arti_client::config::BoolOrAuto;
-use arti_client::{StreamPrefs, TorClient};
+use arti_client::{HasKind, StreamPrefs, TorClient};
 use async_trait::async_trait;
 use futures::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpSocket, TcpStream};
@@ -19,9 +19,13 @@ use tor_rtcompat::{
     CompoundRuntime, NetStreamListener, NetStreamProvider, RuntimeSubstExt, StreamOps,
 };
 
-use super::isolation::{Purpose, preferences};
+use super::isolation::preferences;
+use super::retry::{circuit_retry_delay, dial_before_deadline, retry_circuit};
 use super::runtime::{client_config_builder, install_crypto_provider, map_arti_error};
-use crate::{BootstrapProgress, OnionClientConfig, OnionError, OnionLocator, OnionStage, OnionStream};
+use crate::{
+    BootstrapProgress, IsolationScope, OnionClientConfig, OnionError, OnionLocator, OnionStage,
+    OnionStream,
+};
 
 pub trait RelaySocketProtector: Send + Sync + 'static {
     /// Protect and bind the still-unconnected socket to the physical network.
@@ -85,7 +89,7 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        let preferences = preferences(target, Purpose::Session, false);
+        let preferences = preferences(target, IsolationScope::SESSION, false);
         self.dial(
             &self.hub,
             target.host(),
@@ -102,7 +106,7 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<crate::DialedOnionStream, OnionError> {
-        let preferences = preferences(target, Purpose::Files, false);
+        let preferences = preferences(target, IsolationScope::FILES, false);
         self.dial(
             &self.hub,
             target.host(),
@@ -111,7 +115,18 @@ impl ProtectedOnionClient {
             timeout,
         )
         .await
-        .map(crate::DialedOnionStream)
+        .map(|io| crate::DialedOnionStream { io, locator: target.clone() })
+    }
+
+    /// Dial the exact DoD locator in the protected Tor context.
+    pub async fn dial_hub_dod(
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
+    ) -> Result<crate::DialedDodOnionStream, OnionError> {
+        self.dial_hub_isolated(target, IsolationScope::DOD, timeout)
+            .await
+            .map(|io| crate::DialedDodOnionStream { io, locator: target.clone() })
     }
 
     /// Use the protected relay sockets and a separate Terminal circuit group.
@@ -120,24 +135,76 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
-        self.dial(&self.hub, target.host(), target.port(), preferences(target, Purpose::Terminal, false), timeout)
-            .await
-            .map(|io| crate::DialedTerminalOnionStream {
-                io: Box::pin(super::RetainedOnionStream { io, _client: Arc::clone(&self.hub) }),
-                locator: target.clone(),
+        self.dial(
+            &self.hub,
+            target.host(),
+            target.port(),
+            preferences(target, IsolationScope::TERMINAL, false),
+            timeout,
+        )
+        .await
+        .map(|io| crate::DialedTerminalOnionStream {
+            io: Box::pin(super::RetainedOnionStream {
+                io,
+                _client: Arc::clone(&self.hub),
+            }),
+            locator: target.clone(),
+        })
+    }
+
+    /// Open neutral byte I/O over the protected relay provider with one
+    /// absolute timeout and a fresh isolation group on a transient retry.
+    pub async fn dial_hub_isolated(
+        &self,
+        target: &OnionLocator,
+        scope: IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let stream = dial_before_deadline(deadline, timeout, self.bootstrap(), async {
+            let connect = |fresh| async move {
+                self.hub
+                    .connect_with_prefs(
+                        (target.host(), target.port()),
+                        &preferences(target, scope, fresh),
+                    )
+                    .await
+            };
+            let first_budget = deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
+            retry_circuit(first_budget, connect, |error| {
+                circuit_retry_delay(error.kind())
             })
+            .await
+            .map_err(|error| map_arti_error(error, OnionStage::Dial))
+        })
+        .await?;
+        Ok(Box::pin(super::RetainedOnionStream {
+            io: Box::pin(stream),
+            _client: Arc::clone(&self.hub),
+        }))
     }
 
     /// Connect to the pinned operator command route with the VPN-protected Tor context.
     pub async fn dial_hub_operator_command(
-        &self, target: &OnionLocator, timeout: Duration,
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
     ) -> Result<crate::DialedOperatorCommandOnionStream, OnionError> {
-        self.dial(&self.hub, target.host(), target.port(), preferences(target, Purpose::OperatorCommand, false), timeout)
-            .await
-            .map(|io| crate::DialedOperatorCommandOnionStream {
-                io: Box::pin(super::RetainedOnionStream { io, _client: Arc::clone(&self.hub) }),
-                locator: target.clone(),
-            })
+        self.dial(
+            &self.hub,
+            target.host(),
+            target.port(),
+            preferences(target, IsolationScope::OPERATOR_COMMAND, false),
+            timeout,
+        )
+        .await
+        .map(|io| crate::DialedOperatorCommandOnionStream {
+            io: Box::pin(super::RetainedOnionStream {
+                io,
+                _client: Arc::clone(&self.hub),
+            }),
+            locator: target.clone(),
+        })
     }
 
     pub async fn dial_app_onion(

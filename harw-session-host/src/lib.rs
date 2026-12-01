@@ -37,6 +37,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+pub mod remote_agents;
 pub mod approvals;
 pub mod arbiter;
 #[allow(dead_code, reason = "archive admission and transport are not exposed in this isolated foundation")]

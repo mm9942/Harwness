@@ -126,6 +126,8 @@ pub struct HarwnessBuilder {
     approval_policy: Option<ApprovalPolicy>,
     approvals: Arc<dyn ApprovalHandler>,
     tools: Vec<Arc<dyn Tool>>,
+    #[cfg(feature = "agent-tools")]
+    remote_tools: Vec<(String, crate::AgentToolSession)>,
     contexts: Vec<Arc<dyn ContextSource>>,
     embedded: Option<Arc<harw_runtime::EmbeddedAgent>>,
     child_backend: Option<Arc<dyn harw_core::child_backend::ChildBackend>>,
@@ -150,6 +152,8 @@ impl Default for HarwnessBuilder {
             approval_policy: None,
             approvals: approval::default_handler(),
             tools: Vec::new(),
+            #[cfg(feature = "agent-tools")]
+            remote_tools: Vec::new(),
             contexts: Vec::new(),
             embedded: None,
             child_backend: None,
@@ -305,6 +309,19 @@ impl HarwnessBuilder {
         self.tools.push(Arc::new(tool));
         self
     }
+
+    /// Add one explicitly admitted readonly remote source beside local tools.
+    /// Source aliases use 1–24 lowercase ASCII letters or digits. The runtime
+    /// applies its configured model and activation ceilings when opening a session.
+    #[cfg(feature = "agent-tools")]
+    pub fn with_remote_tools(mut self, alias: impl Into<String>, source: &crate::AgentToolSession) -> Result<Self, SdkError> {
+        let alias = alias.into();
+        harw_tool_remote::RemoteToolProvider::from_scoped_client(source.0.clone(), &alias)
+            .map_err(|error| SdkError::invalid("remote_tools", error.to_string()))?;
+        self.remote_tools.push((alias, source.clone()));
+        Ok(self)
+    }
+
 
     /// Wie [`Self::tool`], für ein bereits geteiltes Werkzeug.
     #[must_use]
@@ -567,6 +584,8 @@ impl HarwnessBuilder {
                 .map(|tools| tools.names())
                 .unwrap_or_default(),
             tools: validated.tools,
+            #[cfg(feature = "agent-tools")]
+            remote_tools: self.remote_tools,
             contexts,
             state_store,
             #[cfg(feature = "unstable-internals")]

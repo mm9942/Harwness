@@ -24,6 +24,7 @@ browser = ["harw-runtime/browser"]
 remote = ["dep:harw-node-transport", "dep:harw-session-remote"]
 # Authenticated remote sessions over the embedded Tor client.
 onion = ["remote", "harw-session-remote/onion"]
+agent-tools = ["onion", "dep:harw-onion", "dep:harw-tool-remote", "dep:zeroize"]
 # Independent authenticated Onion terminal v1 capability and I/O.
 terminal = ["onion", "harw-session-remote/terminal"]
 # Separately admitted, fixed-profile human commands over Onion.
@@ -40,6 +41,9 @@ harw-home = { path = "../harw-home" }
 # Images: the media store under `<home>/media` (`media.rs`).
 harw-media = { path = "../harw-media" }
 harw-node-transport = { path = "../harw-node-transport", optional = true }
+harw-onion = { path = "../harw-onion", optional = true }
+harw-tool-remote = { path = "../harw-tool-remote", optional = true }
+zeroize = { version = "1.9.0", optional = true }
 harw-protocol = { path = "../harw-protocol" }
 harw-provider-http = { path = "../harw-provider-http", optional = true }
 harw-runtime = { path = "../harw-runtime", default-features = false }

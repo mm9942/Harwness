@@ -5,11 +5,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent_tools;
 pub mod agent_tree;
+pub mod channel;
 pub mod approvals;
 pub mod cloud_files;
 pub mod cloud_library;
 pub mod dod;
+pub mod e2ee;
 pub mod events;
 pub mod items;
 pub mod media;

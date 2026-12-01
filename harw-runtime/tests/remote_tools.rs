@@ -556,3 +556,6 @@ fn rp_t5_wire_agent_role_is_pinned_to_agent_role_id() -> TestResult {
     assert_eq!(unknown, AgentRole::Unknown);
     Ok(())
 }
+
+#[path = "remote_tools/mixed.rs"]
+mod mixed;

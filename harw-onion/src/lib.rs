@@ -27,6 +27,13 @@
 use std::fmt;
 use std::str::FromStr;
 mod error;
+mod publication;
+mod scope;
+pub mod rotation;
+
+pub use publication::{OnionPlane, OnionPublication, OnionServiceId};
+
+pub use scope::IsolationScope;
 
 pub use error::{OnionError, OnionFailureKind, OnionStage};
 
@@ -35,14 +42,14 @@ mod client;
 #[cfg(feature = "service")]
 mod server;
 
-#[cfg(feature = "client")]
-pub use client::{OnionClient, OnionClientConfig};
 #[cfg(all(feature = "vpn-client", unix))]
 pub use client::vpn::{ProtectedOnionClient, RelaySocketProtector};
+#[cfg(feature = "client")]
+pub use client::{OnionClient, OnionClientConfig};
 #[cfg(feature = "service")]
 pub use server::{
-    AcceptLimits, DEFAULT_NICKNAME, OnionServer, OnionServerConfig, OnionServiceStatus,
-    OnionSupervisor,
+    AcceptLimits, DEFAULT_NICKNAME, OnionAggregateLimits, OnionPublisherStatus, OnionServer,
+    OnionServerConfig, OnionServiceManager, OnionServiceSpec, OnionServiceStatus, OnionSupervisor,
 };
 
 /// Virtual port an onion service listens on unless configured otherwise.
@@ -220,11 +227,39 @@ impl<T> OnionIo for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Se
 pub type OnionStream = std::pin::Pin<Box<dyn OnionIo>>;
 
 /// Created exclusively by Arti after dialing a validated v3 Onion service.
-pub struct DialedOnionStream(OnionStream);
+pub struct DialedOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
 
 impl DialedOnionStream {
     #[must_use]
-    pub fn into_io(self) -> OnionStream { self.0 }
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
+}
+
+/// Created exclusively by the dedicated DoD-purpose Arti dial.
+pub struct DialedDodOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
+
+impl DialedDodOnionStream {
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
 }
 
 /// Created exclusively by the dedicated Terminal-purpose Arti dial.
@@ -264,15 +299,27 @@ impl DialedOperatorCommandOnionStream {
 }
 
 /// Delivered by the embedded Onion service after accepting a rendezvous.
-pub struct AcceptedOnionStream(OnionStream);
+pub struct AcceptedOnionStream(OnionStream, AcceptedOnionIngress);
 
 /// Provenance passed internally from the accepted stream to its upgraded session.
-pub struct AcceptedOnionIngress(());
+pub struct AcceptedOnionIngress(OnionPublication);
+
+impl AcceptedOnionIngress {
+    #[must_use]
+    pub fn publication(&self) -> &OnionPublication {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_client(&self) -> bool {
+        self.0.plane() == OnionPlane::Client && self.0.is_live()
+    }
+}
 
 impl AcceptedOnionStream {
     #[must_use]
     pub fn into_parts(self) -> (OnionStream, AcceptedOnionIngress) {
-        (self.0, AcceptedOnionIngress(()))
+        (self.0, self.1)
     }
 }
 

@@ -1089,3 +1089,301 @@ async fn tool_call_into_a_foreign_session_of_the_same_tenant_is_refused() -> Tes
     ));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn issued_agent_reads_only_its_exact_readonly_export_and_current_grant() -> TestResult {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(check_issued_agent_export())
+}
+
+#[cfg(target_os = "linux")]
+async fn check_issued_agent_export() -> TestResult {
+    use harw_protocol::agent_tools::{
+        AgentToolPort, BoundToolCall, FEATURE, RuntimeBinding, RuntimeInstanceId,
+    };
+    use harw_session_host::remote_agents::{AgentEnrollment, RemoteAgents, read_only};
+    use harw_types::{ContentDigest, NodeId};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir()?;
+    let export = dir.path().join("agent-tool-exports/tenant-a/docs");
+    std::fs::create_dir_all(export.join("src"))?;
+    std::fs::write(export.join("src/lib.rs"), "scoped file")?;
+    std::fs::write(export.join(".private"), "private metadata")?;
+    std::os::unix::fs::symlink(".private", export.join("symlink.txt"))?;
+    let node = NodeId::try_from_str("test-destination")?;
+    let tenant = TenantId::try_from_str("tenant-a")?;
+    let workspace = WorkspaceId::try_from_str("docs")?;
+    let tools = read_only::compose(dir.path(), &node, [(tenant.clone(), workspace.clone())])?;
+    let host = Arc::new(SessionHost::open_with_tools(
+        HostConfig::new(dir.path().join("host")),
+        Arc::new(IdleDriver),
+        Arc::new(MemoryTranscripts::new()),
+        Arc::new(MemoryApprovals::new()),
+        tools,
+    )?);
+    let owner = connect(
+        &host,
+        human_identity(12, PermissionTier::Owner, Some(tenant.clone())),
+    )
+    .await?;
+    let session = owner
+        .create(CreateParams {
+            workspace: Some("docs".into()),
+            ..CreateParams::default()
+        })
+        .await?
+        .session_id;
+    let other = owner
+        .create(CreateParams {
+            workspace: Some("docs".into()),
+            ..CreateParams::default()
+        })
+        .await?
+        .session_id;
+    let proof = [42; 32];
+    let caller = NodeId::try_from_str("caller-agent")?;
+    let caller_key = ContentDigest::of(b"test enrolled caller key");
+    let runtime = RuntimeBinding::StandaloneSession {
+        instance: RuntimeInstanceId::new(),
+    };
+    let current_runtime = runtime.clone();
+    let current_session = session.clone();
+    let active = Arc::new(AtomicBool::new(true));
+    let current = active.clone();
+    let caller_thread = std::thread::current().id();
+    let worker_checked = Arc::new(AtomicBool::new(false));
+    let checked = worker_checked.clone();
+    let supervisor = Arc::new(move |attempt: &RuntimeBinding, session: &SessionId| {
+        if std::thread::current().id() != caller_thread {
+            checked.store(true, Ordering::Release);
+        }
+        attempt == &current_runtime
+            && session == &current_session
+            && current.load(Ordering::Acquire)
+    });
+    let enrollment = AgentEnrollment {
+        caller: caller.clone(),
+        caller_key,
+        runtime,
+        runtime_proof: ContentDigest::of(&proof),
+        tenant: tenant.clone(),
+        session: session.clone(),
+        workspace: workspace.clone(),
+        tools: ToolGrant::from_names(["fs.read"]),
+    };
+    let mut wrong = enrollment.clone();
+    wrong.tenant = TenantId::try_from_str("tenant-b")?;
+    let bad_tenant = RemoteAgents::issue(
+        host.clone(),
+        node.clone(),
+        ContentDigest::of(b"destination key"),
+        ContentDigest::of(b"policy"),
+        Arc::new(|| true),
+        supervisor.clone(),
+        vec![wrong],
+    );
+    assert!(matches!(bad_tenant, Err(HostError::NotFound)));
+    let mut wrong = enrollment.clone();
+    wrong.workspace = WorkspaceId::try_from_str("other")?;
+    let bad_workspace = RemoteAgents::issue(
+        host.clone(),
+        node.clone(),
+        ContentDigest::of(b"destination key"),
+        ContentDigest::of(b"policy"),
+        Arc::new(|| true),
+        supervisor.clone(),
+        vec![wrong],
+    );
+    assert!(matches!(bad_workspace, Err(HostError::NotFound)));
+    let enrollment = Arc::new(RemoteAgents::issue(
+        host.clone(),
+        node.clone(),
+        ContentDigest::of(b"destination key"),
+        ContentDigest::of(b"policy"),
+        Arc::new(|| true),
+        supervisor,
+        vec![enrollment],
+    )?);
+    assert!(enrollment.admit(&caller, [3; 32], &proof).is_err());
+    assert!(
+        enrollment
+            .admit(&caller, *caller_key.as_bytes(), &[3; 32])
+            .is_err()
+    );
+    assert!(
+        enrollment
+            .admit(
+                &NodeId::try_from_str("human-device")?,
+                *caller_key.as_bytes(),
+                &proof
+            )
+            .is_err()
+    );
+    let mut observer = attach(&owner, &session).await?;
+    let mut unrelated = attach(&owner, &other).await?;
+    for stream in [&mut observer, &mut unrelated] {
+        while let Ok(Ok(Some(_))) = tokio::time::timeout(Duration::from_millis(20), stream.next()).await {}
+    }
+    let port = Arc::new(enrollment.admit(&caller, *caller_key.as_bytes(), &proof)?);
+    let hello = HelloParams {
+        client_label: "runtime".into(),
+        wire_minor: 2,
+        features: vec![FEATURE.into(), "unknown_tool_feature".into()],
+        requested_caps: Some(ClientCaps::ALL.with(ClientCaps::TOOL_CALL)),
+    };
+    assert!(port.list_scoped_tools().await.is_err());
+    let ack = port.hello_agent_tools(hello.clone()).await?;
+    assert_eq!(ack.granted, ClientCaps::TOOL_CALL);
+    assert_eq!(ack.features, vec![FEATURE]);
+    let scoped = port.list_scoped_tools().await?;
+    assert_eq!(scoped.scope.session, session);
+    assert_eq!(scoped.scope.tenant, tenant);
+    assert_eq!(scoped.scope.workspace, workspace);
+    assert_eq!(
+        scoped
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["fs.read"]
+    );
+    assert!(
+        !owner
+            .list_tools(ToolListParams {
+                session_id: session.clone()
+            })
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        port.call_bound_tool(BoundToolCall::new(
+            &scoped.scope,
+            call(&other, "wrong-session", "fs.read")?
+        )?)
+        .await,
+        Err(PortError::Denied(_)),
+    ));
+    assert!(matches!(
+        port.call_bound_tool(BoundToolCall::new(
+            &scoped.scope,
+            call(&session, "ungranted", "fs.list")?
+        )?)
+        .await,
+        Err(PortError::Denied(_)),
+    ));
+    let valid = BoundToolCall::new(&scoped.scope, call(&session, "valid", "fs.read")?)?;
+    let mut forged = valid.clone();
+    forged.call.arguments = json!({"path":".private"});
+    assert!(matches!(
+        port.call_bound_tool(forged).await,
+        Err(PortError::Denied(_))
+    ));
+    let other_socket = enrollment.admit(&caller, *caller_key.as_bytes(), &proof)?;
+    other_socket.hello_agent_tools(hello).await?;
+    assert!(matches!(
+        other_socket.call_bound_tool(valid.clone()).await,
+        Err(PortError::Denied(_))
+    ));
+    let result = port.call_bound_tool(valid.clone()).await?;
+    assert_eq!(result.trust, ResultTrust::Untrusted);
+    assert_eq!(
+        result.placement,
+        ToolPlacement::Gateway {
+            node: Some(node.as_str().into())
+        }
+    );
+    assert_eq!(
+        result.result,
+        ToolCallResult::success(json!({"text":"scoped file", "truncated": false}))
+    );
+    assert!(tokio::time::timeout(Duration::from_millis(20), observer.next())
+        .await.is_err(), "standalone payload/IDs were published to an ordinary session");
+    other_socket.retire();
+    assert!(tokio::time::timeout(Duration::from_millis(20), unrelated.next())
+        .await.is_err(), "standalone disconnect changed an unrelated session");
+    assert!(port.current(), "retirement affected another admitted connection");
+    assert!(matches!(
+        port.call_bound_tool(valid).await,
+        Err(PortError::Denied(_))
+    ));
+    for (i, path) in [
+        json!(123),
+        json!(".private"),
+        json!("/root"),
+        json!("symlink.txt"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut params = call(&session, &format!("bad-{i}"), "fs.read")?;
+        params.arguments = json!({"path":path});
+        assert!(
+            !port
+                .call_bound_tool(BoundToolCall::new(&scoped.scope, params)?)
+                .await?
+                .result
+                .is_success()
+        );
+    }
+    let early = call(&session, "cancel-before-reserve", "fs.read")?;
+    port.cancel_bound_tool(ToolCancelParams {
+        session_id: session.clone(),
+        call_id: early.call_id.clone(),
+    })
+    .await?;
+    assert!(matches!(
+        port.call_bound_tool(BoundToolCall::new(&scoped.scope, early)?)
+            .await,
+        Err(PortError::Denied(_))
+    ));
+    assert!(
+        host.agents()
+            .grant("agent:caller-agent", &ToolGrant::from_names(["fs.list"]))
+            .is_err()
+    );
+    let stale = BoundToolCall::new(&scoped.scope, call(&session, "stale", "fs.read")?)?;
+    worker_checked.store(false, Ordering::Release);
+    // Hold the only blocking worker until the real export call is queued.
+    let (release_worker, wait_release) = std::sync::mpsc::channel();
+    let (worker_busy, wait_busy) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _ = worker_busy.send(());
+        let _ = wait_release.recv();
+    });
+    wait_busy.await?;
+    let calling = port.clone();
+    let queued = tokio::spawn(async move { calling.call_bound_tool(stale).await });
+    wait_in_flight(&host, 1).await?;
+    host.agents()
+        .narrow("agent:caller-agent", &ToolGrant::from_names(["fs.read"]))?;
+    release_worker.send(())?;
+    worker.await?;
+    assert!(matches!(queued.await?, Err(PortError::Revoked)));
+    assert!(worker_checked.load(Ordering::Acquire),
+        "the queued filesystem work started without checking its current authority");
+    assert!(matches!(port.list_scoped_tools().await, Err(PortError::Revoked)));
+    let narrowed = enrollment.admit(&caller, *caller_key.as_bytes(), &proof)?;
+    narrowed.hello_agent_tools(HelloParams {
+        client_label: "runtime".into(),
+        wire_minor: 2,
+        features: vec![FEATURE.into()],
+        requested_caps: Some(ClientCaps::TOOL_CALL),
+    }).await?;
+    assert!(narrowed.list_scoped_tools().await?.tools.is_empty());
+    active.store(false, Ordering::Release);
+    assert!(matches!(
+        port.list_scoped_tools().await,
+        Err(PortError::Revoked)
+    ));
+    assert!(
+        enrollment
+            .admit(&caller, *caller_key.as_bytes(), &proof)
+            .is_err()
+    );
+    Ok(())
+}

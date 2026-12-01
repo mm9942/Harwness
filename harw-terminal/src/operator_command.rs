@@ -258,7 +258,16 @@ impl OperatorCommandAccess {
         spec: CommandSpec,
         receipt: Receipt,
     ) -> Result<OperatorCommandSubmission, Refusal> {
-        self.authority.submit(spec, receipt)
+        self.authority.submit(spec, receipt, &|| true)
+    }
+
+    pub fn submit_on_ingress(
+        &self,
+        spec: CommandSpec,
+        receipt: Receipt,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<OperatorCommandSubmission, Refusal> {
+        self.authority.submit(spec, receipt, ingress_current)
     }
 
     pub fn status(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
@@ -266,7 +275,15 @@ impl OperatorCommandAccess {
     }
 
     pub fn cancel(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
-        self.authority.cancel(receipt)
+        self.authority.lookup(receipt, true, &|| true)
+    }
+
+    pub fn cancel_on_ingress(
+        &self,
+        receipt: &Receipt,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<CommandStatus, Refusal> {
+        self.authority.lookup(receipt, true, ingress_current)
     }
 
     pub fn progress(
@@ -326,6 +343,7 @@ impl CommandAuthority {
         &self,
         spec: CommandSpec,
         receipt: Receipt,
+        ingress_current: &dyn Fn() -> bool,
     ) -> Result<OperatorCommandSubmission, Refusal> {
         if spec.node != self.identity.node
             || !receipt.is_valid()
@@ -335,6 +353,9 @@ impl CommandAuthority {
         }
         let revision = self.revision(&spec.profile)?;
         let key = record_key(&self.identity, &receipt).map_err(|_| Refusal::Unavailable)?;
+        if !ingress_current() {
+            return Err(Refusal::Unavailable);
+        }
         let Some(profile) = self.service.profiles.get(&spec.profile) else {
             return Err(Refusal::Denied);
         };
@@ -344,6 +365,9 @@ impl CommandAuthority {
             .table
             .lock()
             .map_err(|_| Refusal::Unavailable)?;
+        if !ingress_current() {
+            return Err(Refusal::Unavailable);
+        }
         if let Some(record) = self
             .service
             .journal
@@ -376,6 +400,9 @@ impl CommandAuthority {
                 >= MAX_DEVICE_JOBS
         {
             return Err(Refusal::Busy);
+        }
+        if !ingress_current() {
+            return Err(Refusal::Unavailable);
         }
         let status = CommandStatus {
             receipt,
@@ -444,14 +471,15 @@ impl CommandAuthority {
     }
 
     pub fn status(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
-        self.lookup(receipt, false)
+        self.lookup(receipt, false, &|| true)
     }
 
-    pub fn cancel(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
-        self.lookup(receipt, true)
-    }
-
-    fn lookup(&self, receipt: &Receipt, cancel: bool) -> Result<CommandStatus, Refusal> {
+    fn lookup(
+        &self,
+        receipt: &Receipt,
+        cancel: bool,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<CommandStatus, Refusal> {
         if !receipt.is_valid() {
             return Err(Refusal::Invalid);
         }
@@ -472,6 +500,9 @@ impl CommandAuthority {
             let mut data = run.inner.lock().map_err(|_| Refusal::Unavailable)?;
             self.check_record(receipt, &data.record)?;
             if cancel && !data.record.status.state.is_final() {
+                if !ingress_current() {
+                    return Err(Refusal::Unavailable);
+                }
                 data.stop.get_or_insert(CommandState::Cancelled);
                 data.record.status.state = CommandState::Cancelling;
                 self.service.persist(&key, &data.record)?;

@@ -10,6 +10,7 @@ use harw_protocol::operator_command::{
     Client, MAX_CONTROL_BYTES, PATH, Refusal, SUBPROTOCOL, Server, decode,
 };
 use harw_session_host::ConnectionId;
+use harw_session_host::listeners::ListenerAdmission;
 use harw_session_ws::upgrade;
 use harw_terminal::operator_command::{
     OperatorCommandAccess, OperatorCommandIdentity, OperatorCommandRun, OperatorCommandService,
@@ -25,7 +26,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
-use crate::{LiveGuard, OnionIngress, UpgradeHandler, node_ingress_enabled, status};
+use crate::{LiveGuard, OnionIngress, UpgradeHandler, status};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,9 +39,13 @@ impl CommandRoute {
     pub(crate) async fn upgrade<B: Send + 'static>(
         self,
         handler: &UpgradeHandler,
-        _onion: Arc<OnionIngress>,
+        onion: Arc<OnionIngress>,
+        admission: ListenerAdmission,
         request: Request<B>,
     ) -> Response<Full<Bytes>> {
+        if !onion.is_client() || !admission.enabled() || handler.host.is_draining() {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "");
+        }
         let Ok(peer) = peer_of(&request) else {
             return status(StatusCode::UNAUTHORIZED, "");
         };
@@ -89,8 +94,6 @@ impl CommandRoute {
         let revoked = closed.clone();
         let current = Arc::new(move || {
             !*revoked.borrow()
-                && !host.is_draining()
-                && node_ingress_enabled(&host)
                 && port.identity_is_current()
                 && mapper.operator_command_identity_current(port.identity())
         });
@@ -118,6 +121,9 @@ impl CommandRoute {
                 "",
             );
         }
+        if !onion.is_client() || !admission.enabled() || host.is_draining() {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "");
+        }
         let config = WebSocketConfig::default()
             .read_buffer_size(MAX_CONTROL_BYTES)
             .write_buffer_size(0)
@@ -131,7 +137,17 @@ impl CommandRoute {
             SUBPROTOCOL,
             move |socket| async move {
                 let _guard = guard;
-                serve(socket, access, closed).await;
+                let publication = onion.publication().clone();
+                let retirement = admission.clone();
+                let available: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                    onion.is_client() && admission.enabled() && !host.is_draining()
+                });
+                tokio::select! {
+                    biased;
+                    () = retirement.retired() => {}
+                    () = publication.retired() => {}
+                    () = serve(socket, access, closed, available) => {}
+                }
             },
         ) {
             Ok(response) => response.map(|_| Full::new(Bytes::new())),
@@ -152,8 +168,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<S>,
     access: OperatorCommandAccess,
     mut closed: watch::Receiver<bool>,
+    available: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
-    if !matches!(receive(&mut socket, &mut closed).await, Ok(Client::Hello)) {
+    if !available() || !matches!(receive(&mut socket, &mut closed).await, Ok(Client::Hello)) {
         return;
     }
     let ready = access.clone();
@@ -174,7 +191,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let worker = access.clone();
     match operation {
         Client::Submit { spec, receipt } => {
-            match blocking(move || worker.submit(spec, receipt)).await {
+            match blocking(move || worker.submit_on_ingress(spec, receipt, available.as_ref()))
+                .await
+            {
                 Ok(submission) => {
                     let streaming = submission.run.is_some();
                     if send(
@@ -196,7 +215,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         Client::Status { receipt } => {
-            let event = blocking(move || worker.status(&receipt)).await;
+            let event = blocking(move || {
+                if !available() {
+                    return Err(Refusal::Unavailable);
+                }
+                worker.status(&receipt)
+            })
+            .await;
             send(
                 &mut socket,
                 event.map_or_else(
@@ -207,7 +232,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         }
         Client::Cancel { receipt } => {
-            let event = blocking(move || worker.cancel(&receipt)).await;
+            let event =
+                blocking(move || worker.cancel_on_ingress(&receipt, available.as_ref())).await;
             send(
                 &mut socket,
                 event.map_or_else(

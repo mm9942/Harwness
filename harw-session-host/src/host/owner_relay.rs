@@ -246,11 +246,13 @@ pub(super) struct DirectOwnerStatus {
     task_closed: watch::Receiver<bool>,
     listener_closed: watch::Receiver<bool>,
     connection: OnceLock<Weak<HostConnection>>,
+    admission: Option<crate::listeners::ListenerAdmission>,
 }
 
 impl DirectOwnerStatus {
     pub(super) fn is_live(&self) -> bool {
-        self.task_closed.has_changed().is_ok() && !*self.task_closed.borrow()
+        self.admission.as_ref().is_none_or(crate::listeners::ListenerAdmission::enabled)
+            && self.task_closed.has_changed().is_ok() && !*self.task_closed.borrow()
             && self.listener_closed.has_changed().is_ok() && !*self.listener_closed.borrow()
     }
 
@@ -271,6 +273,17 @@ impl HostConnection {
         task_closed: watch::Receiver<bool>,
         listener_closed: watch::Receiver<bool>,
     ) {
+        self.bind_direct_owner_status_scoped(pin, task_closed, listener_closed, None);
+    }
+
+    #[doc(hidden)]
+    pub fn bind_direct_owner_status_scoped(
+        &mut self,
+        pin: Arc<OwnerProcessPin>,
+        task_closed: watch::Receiver<bool>,
+        listener_closed: watch::Receiver<bool>,
+        admission: Option<crate::listeners::ListenerAdmission>,
+    ) {
         if self.direct_owner_status.is_some() || self.wire_minor.load(std::sync::atomic::Ordering::Acquire) != 0
             || !pin.owner.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, &self.host))
             || self.identity.zone != TrustZone::Remote
@@ -285,7 +298,7 @@ impl HostConnection {
             return;
         }
         let binding = DirectOwnerStatus {
-            pin, task_closed, listener_closed, connection: OnceLock::new(),
+            pin, task_closed, listener_closed, connection: OnceLock::new(), admission,
         };
         if binding.is_live() {
             self.direct_owner_status = Some(binding);

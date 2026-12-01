@@ -69,6 +69,9 @@ pub enum OnionError {
     /// The configured persistent Onion identity is missing or mismatched.
     #[error("onion identity: {0}")]
     Identity(&'static str),
+    /// The operator withdrew the service before publication.
+    #[error("onion service launch cancelled")]
+    ServiceCancelled,
     /// The onion service failed.
     #[error("onion service: {0}")]
     Service(String),
@@ -92,7 +95,7 @@ impl OnionError {
             Self::Bootstrap(_) | Self::BootstrapTimeout(_) => OnionStage::Bootstrap,
             Self::Outdated => OnionStage::Compatibility,
             Self::Identity(_) => OnionStage::Identity,
-            Self::Service(_) => OnionStage::Service,
+            Self::Service(_) | Self::ServiceCancelled => OnionStage::Service,
             Self::Connect(_) | Self::ConnectTimeout(_) => OnionStage::Dial,
         }
     }

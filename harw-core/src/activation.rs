@@ -259,6 +259,12 @@ impl SessionActivation {
         }
     }
 
+    /// Evaluate an alias under its original tool's profile and explicit toggles.
+    #[must_use]
+    pub fn is_tool_enabled_as(&self, alias: &ToolName, original: &str) -> bool {
+        !self.tools_disabled.contains(alias) && self.is_tool_enabled(&ToolName::new(original))
+    }
+
     /// Disables a specific tool for this session, overriding the profile.
     ///
     /// # Arguments
@@ -437,6 +443,10 @@ impl SessionActivation {
                 }
             } else if allowed_by_both {
                 result.enable_tool(name);
+            } else if self.tools_disabled.contains(&name) || other.tools_disabled.contains(&name) {
+                // A scoped alias can share an admitted original's profile.
+                // Keep its explicit denial even outside a finite allowlist.
+                result.disable_tool(name);
             }
         }
 
@@ -465,6 +475,19 @@ mod tests {
 
     fn tool(name: &str) -> ToolName {
         ToolName::new(name)
+    }
+
+    #[test]
+    fn scoped_alias_respects_canonical_and_explicit_disable_after_mode_intersection() {
+        let alias = tool("remote_wiki_fs_read");
+        let mut local = SessionActivation::new(ToolProfile::Full);
+        let mode = SessionActivation::new(ToolProfile::Coding);
+        assert!(local.intersect(&mode).is_tool_enabled_as(&alias, "fs.read"));
+        local.disable_tool(alias.clone());
+        assert!(!local.intersect(&mode).is_tool_enabled_as(&alias, "fs.read"));
+        local.enable_tool(alias.clone());
+        local.disable_tool(tool("fs.read"));
+        assert!(!local.intersect(&mode).is_tool_enabled_as(&alias, "fs.read"));
     }
 
     #[test]

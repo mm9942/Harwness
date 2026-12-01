@@ -320,6 +320,7 @@ pub struct AgentSession {
     /// (< 64k) — `collect_tools` liefert dann kompakte Werkzeugschemas
     /// (gekürzte Beschreibungen).
     compact_tool_schemas: bool,
+    scoped_tool_model: Option<(String, BTreeSet<String>)>,
     /// The host detaches `AwaitingChild` pauses into its own in-process
     /// background launcher (TUI); counts as a background executor.
     host_background_launcher: bool,
@@ -639,6 +640,7 @@ impl AgentSession {
             pitfall_advisor: None,
             guard_state: crate::guard::SessionGuardState::default(),
             compact_tool_schemas: false,
+            scoped_tool_model: None,
             host_background_launcher: false,
             progress_observer: None,
             token_calibration: crate::context_budget::TokenCalibration::default(),
@@ -1255,6 +1257,22 @@ impl AgentSession {
     pub fn compact_tool_schemas(&self) -> bool {
         self.compact_tool_schemas
     }
+
+    /// Permit scoped remote tools only for the locally verified provider and model.
+    #[must_use]
+    pub fn with_scoped_tool_model(mut self, provider: String, models: BTreeSet<String>) -> Self {
+        self.scoped_tool_model = Some((provider, models));
+        self.compact_tool_schemas = true;
+        self
+    }
+
+    pub(crate) fn scoped_tool_model_current(&self) -> bool {
+        self.scoped_tool_model.as_ref().is_some_and(|(provider, models)| {
+            self.active_provider.as_ref().is_none_or(|selected| selected.as_str() == provider)
+                && self.active_model.as_ref().is_none_or(|selected| models.contains(selected.as_str()))
+        })
+    }
+
 
     /// Sitzungsweiter Wächter-Zustand (Runde 7, Teile A2/A5).
     #[must_use]
