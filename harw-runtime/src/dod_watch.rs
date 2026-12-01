@@ -1292,11 +1292,6 @@ impl DodWatch {
             let DodRoute::Triage(spawner) = &self.route else {
                 return Err("triage route unavailable");
             };
-            if self.source.is_some()
-                && !tokio::task::spawn_blocking(triage_egress_ready).await.unwrap_or(false)
-            {
-                return Err(EGRESS_UNAVAILABLE);
-            }
             spawner.run(&work.job, work.context.clone(), cancel.clone()).await
         };
         let result = tokio::select! {
@@ -1372,6 +1367,10 @@ impl DodWatch {
                     Err(VerdictAcceptError::Unbound) => (None, "triage-unbound"),
                     Err(VerdictAcceptError::Invalid(_)) => (None, "triage-invalid"),
                 }
+            }
+            (_, Err(EGRESS_UNAVAILABLE), _) => {
+                live.egress_ready = false;
+                (None, "triage-egress-unavailable")
             }
             _ => (None, "triage-failed"),
         };
@@ -1487,16 +1486,19 @@ impl DodWatch {
             },
             false,
             None,
+            true,
         )
     }
 
     /// Read bounded question pages and optionally an exact retained actor receipt.
+    /// The caller's verified capture can withhold current-source presentation.
     pub fn inbox_query(
         &self,
         now: i64,
         query: &wire::SnapshotRequest,
         question_paging: bool,
         actor: Option<&str>,
+        verified_current_capture: bool,
     ) -> Result<wire::InboxPage, PortError> {
         query.validate()?;
         self.ns.confirm().map_err(|_| unavailable())?;
@@ -1504,7 +1506,7 @@ impl DodWatch {
         if live.poisoned {
             return Err(unavailable());
         }
-        let source_current = Self::current(&live);
+        let source_current = verified_current_capture && Self::current(&live);
         let mut pending = live.dispatcher.pending_questions(now);
         pending.sort_by_key(|row| row.ticket.revision);
         let pending_total = pending.len() as u32;
@@ -1549,7 +1551,7 @@ impl DodWatch {
             } else {
                 None
             };
-        let visible = |row: &&Receipt| actor.is_none_or(|actor| actor == row.actor);
+        let visible = |row: &&Receipt| actor.is_some_and(|actor| actor == row.actor);
         let receipt =
             actor
                 .zip(query.receipt_request_id.as_deref())
@@ -1913,7 +1915,7 @@ mod tests {
         owner.ingest(tail(Vec::new()), 100)?;
         owner.ingest(tail(vec![notice(1)?, notice(3)?]), 101)?;
         let query = wire::SnapshotRequest { include_inbox: true, ..Default::default() };
-        let page = owner.inbox_query(101, &query, true, None)?;
+        let page = owner.inbox_query(101, &query, true, None, true)?;
         assert!(page.coverage_gap);
         assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
         assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(3));
@@ -1921,14 +1923,14 @@ mod tests {
 
         let owner = fixture(temp.path())?;
         owner.ingest(tail(vec![notice(3)?, notice(4)?]), 102)?;
-        let page = owner.inbox_query(102, &query, true, None)?;
+        let page = owner.inbox_query(102, &query, true, None, true)?;
         assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
         assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(4));
 
         let mut restarted = notice(1)?;
         restarted.instance = Some("b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291".into());
         owner.ingest(tail(vec![notice(4)?, restarted]), 103)?;
-        let page = owner.inbox_query(103, &query, true, None)?;
+        let page = owner.inbox_query(103, &query, true, None, true)?;
         let cursor = page.terminal_committed.ok_or_else(invalid)?;
         assert_eq!(cursor.instance, "b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291");
         assert_eq!(cursor.sequence, 1);
@@ -2171,6 +2173,90 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn policy_withdrawal_between_tool_rounds_prevents_a_second_http_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use harw_provider_http::{ExactRequestAdmission, build_exact_backend_with_admission};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let providers = dir.path().join("providers");
+        fs::create_dir(&providers)?;
+        fs::write(providers.join("fixture.toml"), format!(
+            "name = \"fixture\"\napi = \"openai-chat\"\nbase_url = \"http://{}/v1\"\nauth_header = \"none\"\nmodels = [\"explicit\"]\n",
+            listener.local_addr()?,
+        ))?;
+        let mut config = harw_config::discover_config(&[dir.path().to_path_buf()])?;
+        config.harness.default_provider = Some("fixture".into());
+        config.harness.default_model = Some("explicit".into());
+
+        let allowed = Arc::new(AtomicBool::new(true));
+        let check = Arc::clone(&allowed);
+        let provider = build_exact_backend_with_admission(
+            &config,
+            "fixture",
+            dir.path(),
+            None,
+            None,
+            Some(ExactRequestAdmission::new(move || check.load(Ordering::Acquire))),
+        )?;
+        let owner = triage_fixture(dir.path(), Arc::from(provider))?;
+        let work = prepared_work(&owner, dir.path())?;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut header = String::new();
+            let mut body_len = None;
+            while socket.read_line(&mut header).await? != 0 && header != "\r\n" {
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        body_len = value.trim().parse::<usize>().ok();
+                    }
+                }
+                header.clear();
+            }
+            let mut body = vec![0; body_len.ok_or_else(invalid)?];
+            socket.read_exact(&mut body).await?;
+            assert_eq!(header, "\r\n");
+            let request: serde_json::Value = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            assert!(
+                request["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| {
+                    tool.pointer("/function/name").and_then(serde_json::Value::as_str) == Some("dod_status")
+                }))
+            );
+            let reply = serde_json::json!({
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "tool_calls": [{"id": "fixture-read", "type": "function",
+                      "function": {"name": "dod_status", "arguments": "{}"}}],
+                }}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 5, "total_tokens": 30}
+            }).to_string();
+            // The first HTTP request reached the provider. The next tool
+            // round must observe withdrawal before it reaches the socket.
+            allowed.store(false, Ordering::Release);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len(),
+            );
+            socket.get_mut().write_all(response.as_bytes()).await?;
+            Ok::<_, io::Error>(listener)
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(4),
+            owner.execute(work, CancelToken::new()),
+        ).await?;
+        assert_eq!(outcome.result, Err(EGRESS_UNAVAILABLE));
+        assert!(!outcome.retry);
+        let listener = server.await??;
+        assert!(tokio::time::timeout(Duration::from_millis(75), listener.accept()).await.is_err());
+        assert!(owner.complete(outcome)?.is_none());
+        assert_eq!(owner.route_status(), EGRESS_UNAVAILABLE);
+        assert_eq!(owner.verdict_store().verify_chain()?.records, 0);
+        Ok(())
+    }
+
     struct StalledProvider;
     impl harw_core::ModelProvider for StalledProvider {
         fn respond(&self, _request: harw_core::ModelRequest) -> harw_core::ModelFuture<'_> {
@@ -2244,7 +2330,7 @@ mod tests {
             receipt_request_id: Some(oldest.clone()),
             ..wire::SnapshotRequest::default()
         };
-        let visible = restored.inbox_query(101, &query, true, Some(ACTOR))?;
+        let visible = restored.inbox_query(101, &query, true, Some(ACTOR), true)?;
         assert!(!visible.source_current);
         assert_eq!(
             visible
@@ -2259,9 +2345,65 @@ mod tests {
                 .iter()
                 .any(|receipt| receipt.request.request_id == oldest)
         );
-        let foreign = restored.inbox_query(101, &query, true, Some(&"23".repeat(32)))?;
+        let foreign = restored.inbox_query(101, &query, true, Some(&"23".repeat(32)), true)?;
         assert!(foreign.receipt.is_none());
         assert!(foreign.recent_answers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn read_projection_keeps_receipts_actor_scoped_and_hides_questions_on_a_bad_sample()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let owner = fixture(dir.path())?;
+        owner.ingest(tail(Vec::new()), 100)?;
+        owner.ingest(tail(vec![line(1, 4)?]), 101)?;
+        let ticket = owner.inbox(101)?.questions[0].ticket.clone();
+        let scoped = |tenant: &str| {
+            ContentDigest::of(format!("harw.dod.unix-answer/v1\n12345\n{tenant}").as_bytes())
+                .to_string()
+        };
+        let local = scoped("tenant-a");
+        let actors = [&local, &scoped("tenant-b"), &ACTOR.to_owned()];
+        let mut ids = Vec::new();
+        {
+            let mut live = owner.live.lock().map_err(|_| invalid())?;
+            for actor in actors {
+                let request_id = FindingId::new().to_string();
+                live.header.receipts.push(Receipt {
+                    actor: actor.clone(),
+                    result: wire::AnswerReceipt {
+                        request: wire::AnswerRequest {
+                            request_id: request_id.clone(),
+                            ticket: ticket.clone(),
+                            answer: wire::TriageAnswer::AllowCurrent,
+                        },
+                        accepted_unix: 100,
+                        disposition: wire::AnswerDisposition::SkippedCurrentTriage,
+                    },
+                });
+                ids.push(request_id);
+            }
+        }
+        let query = wire::SnapshotRequest {
+            include_inbox: true,
+            receipt_request_id: Some(ids[0].clone()),
+            ..Default::default()
+        };
+        let read_only = owner.inbox_query(101, &query, true, None, true)?;
+        assert!(read_only.source_current);
+        assert!(read_only.recent_answers.is_empty() && read_only.receipt.is_none());
+
+        // The gateway's sample fails before the background owner has polled again.
+        assert!(owner.ready());
+        let stale = owner.inbox_query(101, &query, true, Some(&local), false)?;
+        assert!(!stale.source_current);
+        assert!(stale.questions.is_empty() && stale.question_next.is_none());
+        assert_eq!(stale.pending_total, 1);
+        assert!(stale.journal.is_some_and(|journal| !journal.rows.is_empty()));
+        assert_eq!(stale.recent_answers.len(), 1);
+        assert_eq!(stale.recent_answers[0].request.request_id, ids[0]);
+        assert_eq!(stale.receipt, stale.recent_answers.first().cloned());
         Ok(())
     }
 

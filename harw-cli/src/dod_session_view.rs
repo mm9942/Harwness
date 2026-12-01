@@ -68,6 +68,17 @@ pub(crate) fn snapshot(
         }
     }
     let status = &snapshot.status;
+    let verified_current_capture = verified
+        && !source_unstable
+        && snapshot.findings.is_some()
+        && status.health.as_ref().is_some_and(|health| {
+            health.written_at <= now && !health.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)
+        });
+    let owner_status = match owner {
+        Some(owner) if verified_current_capture => owner.route_status(),
+        Some(_) => "observation source or durable owner unavailable",
+        None => "dispatcher owner unavailable",
+    };
     let bounded = |raw: &str, max: usize| -> String {
         let mut out = String::new();
         for c in raw.chars() {
@@ -228,14 +239,7 @@ pub(crate) fn snapshot(
             wire::ExportSource::Unverified
         },
         verified_empty,
-        owner_status: Some(
-            owner
-                .map_or(
-                    "dispatcher owner unavailable",
-                    harw_runtime::dod_watch::DodWatch::route_status,
-                )
-                .to_owned(),
-        ),
+        owner_status: Some(owner_status.to_owned()),
         installed: status.suite_installed(),
         warden: match status.warden {
             harw_dod_client::WardenState::Enabled => wire::WardenState::Enabled,
@@ -289,6 +293,7 @@ pub(crate) fn snapshot(
                         &request,
                         options.question_paging,
                         options.actor.as_deref(),
+                        verified_current_capture,
                     )?,
             )
         } else {
