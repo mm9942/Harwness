@@ -108,7 +108,7 @@ impl FleetSnapshot {
 }
 
 impl HubJournal {
-    pub(super) fn has_hosted_turn(&self, actor: &Member, id: &str) -> Result<bool> {
+    pub(in crate::fleet) fn has_hosted_turn(&self, actor: &Member, id: &str) -> Result<bool> {
         Ok(self
             .snapshot(actor)?
             .hosted_turns
@@ -331,7 +331,7 @@ impl WorkerJournal {
         self.read_hosted_turn_result(actor, id, digest)
     }
 
-    pub(super) fn read_hosted_turn_result(
+    pub(in crate::fleet) fn read_hosted_turn_result(
         &self,
         actor: &Member,
         id: &str,

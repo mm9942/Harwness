@@ -41,7 +41,7 @@ impl FleetSnapshot {
 }
 
 impl HubJournal {
-    pub(super) fn has_reserved_process(&self, actor: &Member, id: &str) -> Result<bool> {
+    pub(in crate::fleet) fn has_reserved_process(&self, actor: &Member, id: &str) -> Result<bool> {
         Ok(self
             .snapshot(actor)?
             .processes
