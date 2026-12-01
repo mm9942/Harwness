@@ -41,7 +41,7 @@ blake3 = { workspace = true }
 # Fassung, die `harw-warden` bereits (mit `net`) nutzt: kein neues Paket in
 # der Warden-Hülle; die Features `fs` und `process` ziehen keine weitere
 # Abhängigkeit (geprüft gegen `rustix-1.1.5/Cargo.toml`, `[features]`).
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process", "rand"] }
 
 [dev-dependencies]
 harw-test-support = { path = "../../../harw-test-support" }

@@ -217,6 +217,7 @@ struct LedgerState {
     head: [u8; 32],
     next_seq: u64,
     locked: bool,
+    receipt_epoch: Option<[u8; 16]>,
     recent: VecDeque<RecentEntry>,
 }
 
@@ -224,6 +225,19 @@ struct RecentEntry {
     seq: u64,
     prev: String,
     freeze: Option<LedgerEntry>,
+}
+
+#[cfg(target_os = "linux")]
+fn receipt_epoch() -> Option<[u8; 16]> {
+    let mut epoch = [0; 16];
+    let filled =
+        rustix::rand::getrandom(&mut epoch[..], rustix::rand::GetRandomFlags::empty()).ok()?;
+    (filled == epoch.len() && epoch != [0; 16]).then_some(epoch)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn receipt_epoch() -> Option<[u8; 16]> {
+    None
 }
 
 impl From<&LedgerRecord> for RecentEntry {
@@ -291,6 +305,7 @@ impl ActionLedger {
                 head: verified.head,
                 next_seq: verified.next_seq,
                 locked: false,
+                receipt_epoch: receipt_epoch(),
                 recent,
             }),
         })
@@ -342,7 +357,12 @@ impl ActionLedger {
     /// Captures the exact durable position before a possible submission.
     pub fn freeze_cursor(&self) -> WardenResult<FreezeLedgerCursor> {
         let state = self.state.lock().map_err(|_| WardenError::StatePoisoned)?;
+        let owner_epoch = state.receipt_epoch.ok_or(WardenError::LedgerUnavailable {
+            ledger: "action",
+            reason: "receipt owner has no trusted epoch",
+        })?;
         Ok(FreezeLedgerCursor {
+            owner_epoch,
             next_seq: state.next_seq,
             head: hex::encode(&state.head),
         })
@@ -384,11 +404,12 @@ impl ActionLedger {
             return Ok(outcome);
         }
         let covered = query.before().is_some_and(|before| {
-            (before.next_seq == state.next_seq && before.head == hex::encode(&state.head))
-                || state
-                    .recent
-                    .iter()
-                    .any(|row| row.seq == before.next_seq && row.prev == before.head)
+            Some(before.owner_epoch) == state.receipt_epoch
+                && ((before.next_seq == state.next_seq && before.head == hex::encode(&state.head))
+                    || state
+                        .recent
+                        .iter()
+                        .any(|row| row.seq == before.next_seq && row.prev == before.head))
         });
         if covered && !state.locked && !attempted && now >= expected.expires_at {
             return Ok(FreezeReceipt::NoEffect);
@@ -564,6 +585,7 @@ mod tests {
         Timestamp::from_second(second).map_err(ctx("timestamp"))
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_exact_freeze_receipt_survives_warden_restart_without_admitting_a_write() -> TestResult {
         use harw_dod_warden_proto::{
@@ -602,6 +624,14 @@ mod tests {
                 .freeze_receipt(&query, at(17)?)
                 .map_err(ctx("expired before any send"))?,
             FreezeReceipt::NoEffect
+        );
+        let other_dir = tempfile::tempdir().map_err(ctx("replacement ledger dir"))?;
+        let other_owner = ActionLedger::open(other_dir.path()).map_err(ctx("replacement owner"))?;
+        assert_eq!(
+            other_owner
+                .freeze_receipt(&query, at(17)?)
+                .map_err(ctx("replacement owner at the same genesis"))?,
+            FreezeReceipt::Unknown
         );
         let mut foreign = before;
         foreign.head = "00".repeat(32);

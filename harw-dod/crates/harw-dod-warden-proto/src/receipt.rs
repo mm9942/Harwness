@@ -15,6 +15,9 @@ enum QueryKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FreezeLedgerCursor {
+    /// Identity of the live ledger owner. Earlier readers lack this negative-proof fence.
+    #[serde(default)]
+    pub owner_epoch: [u8; 16],
     /// Sequence number of the next durable entry.
     pub next_seq: u64,
     /// Hash of the preceding durable entry, or the ledger genesis.

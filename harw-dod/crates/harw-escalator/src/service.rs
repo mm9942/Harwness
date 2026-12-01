@@ -830,7 +830,7 @@ fn freeze_cursor(warden_uid: u32) -> Result<FreezeLedgerCursor> {
         &peer,
         &serde_json::to_vec(&FreezeLedgerCursorRequest::new())?,
     )?;
-    if cursor.head.parse::<ContentDigest>().is_err() {
+    if cursor.owner_epoch == [0; 16] || cursor.head.parse::<ContentDigest>().is_err() {
         return Err(denied().into());
     }
     Ok(cursor)
