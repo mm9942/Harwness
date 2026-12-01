@@ -1,0 +1,28 @@
+//! Cooperative hub authority. Role eligibility narrows existing transport and
+//! device enrollment policy. The journal stores coordination metadata.
+
+mod machine;
+mod store;
+
+pub use machine::*;
+pub use store::{HubStore, PrivateJournal, WorkerStore};
+
+#[cfg(feature = "hub-fleet-onion")]
+mod onion;
+#[cfg(feature = "hub-fleet-onion")]
+mod runtime;
+#[cfg(feature = "hub-fleet-onion")]
+mod surrender;
+#[cfg(feature = "hub-fleet-onion")]
+pub mod wire;
+
+#[cfg(feature = "hub-fleet-onion")]
+pub use onion::{FleetDialer, FleetTrust, serve_fleet_onion};
+#[cfg(feature = "hub-fleet-onion")]
+pub use runtime::FleetRuntime;
+
+#[cfg(feature = "hub-fleet-onion")]
+pub use surrender::{
+    SURRENDER_KEY_NAMESPACE, SurrenderSignFuture, SurrenderSigner, SurrenderTranscript,
+    SurrenderVerifier,
+};

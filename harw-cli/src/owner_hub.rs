@@ -161,7 +161,7 @@ impl HubRoute {
     }
 }
 
-fn plain_absolute(path: &Path) -> bool {
+pub(crate) fn plain_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path.components().skip(1).all(|part| matches!(part, Component::Normal(_)))
 }
@@ -174,14 +174,14 @@ fn loopback_binding(addr: SocketAddr) -> bool {
         }
 }
 
-fn fixed_pin(raw: &str) -> Option<[u8; 32]> {
+pub(crate) fn fixed_pin(raw: &str) -> Option<[u8; 32]> {
     let pin: [u8; 32] = decode_hex(raw)?.try_into().ok()?;
     (pin != [0; 32]).then_some(pin)
 }
 
 /// Anchor at the root and reject symlinks in every component. The
 /// operator still needs to control the directory ancestry.
-fn private_directory(path: &Path) -> Option<File> {
+pub(crate) fn private_directory(path: &Path) -> Option<File> {
     if !plain_absolute(path) {
         return None;
     }
@@ -197,7 +197,7 @@ fn private_directory(path: &Path) -> Option<File> {
 }
 
 /// Open the selected file below the checked and pinned parent FD.
-fn read_private(path: &Path, limit: u64) -> Option<String> {
+pub(crate) fn read_private(path: &Path, limit: u64) -> Option<String> {
     if !plain_absolute(path) {
         return None;
     }
@@ -216,7 +216,7 @@ fn read_private(path: &Path, limit: u64) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn read_exact_peers(
+pub(crate) fn read_exact_peers(
     path: &Path,
     local: &NodeId,
     hub_pin: [u8; 32],

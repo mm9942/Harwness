@@ -31,6 +31,8 @@ use tokio::sync::mpsc;
 use crate::history_cell::{
     AssistantHistoryCell, HistoryCell, ReasoningHistoryCell, UserHistoryCell,
 };
+#[cfg(all(unix, feature = "onion-operator-command"))]
+use crate::app::pinned_command::{CommandSourceFactory, LineCursor, Workspace};
 use crate::style::Theme;
 
 /// Render width when the terminal size is unknown.
@@ -141,6 +143,33 @@ pub async fn run_attach(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
 ) -> Result<(), AttachError> {
+    run_attach_inner(
+        port,
+        session,
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        None,
+    ).await
+}
+
+/// Runs the hosted chat view with a separate, explicitly selected command client.
+///
+/// # Errors
+/// See [`AttachError`].
+#[cfg(all(unix, feature = "onion-operator-command"))]
+pub async fn run_attach_with_commands(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    factory: Arc<dyn CommandSourceFactory>,
+) -> Result<(), AttachError> {
+    let workspace = Workspace::new(factory, tokio::runtime::Handle::current(), None);
+    run_attach_inner(port, session, Some(workspace)).await
+}
+
+async fn run_attach_inner(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    #[cfg(all(unix, feature = "onion-operator-command"))] commands: Option<Workspace>,
+) -> Result<(), AttachError> {
     let (tx, rx) = mpsc::unbounded_channel();
     // Blocking stdin reads live on their own thread; the view only sees lines.
     std::thread::spawn(move || {
@@ -162,7 +191,11 @@ pub async fn run_attach(
         }
     });
     let mut out = std::io::stdout();
-    attach_loop(port, session, rx, &mut out).await
+    attach_loop_inner(
+        port, session, rx, &mut out,
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        commands,
+    ).await
 }
 
 fn render_cell(cell: &dyn HistoryCell, out: &mut dyn Write) -> Result<(), AttachError> {
@@ -286,6 +319,10 @@ struct View<'a> {
     can_approve: bool,
     pending: VecDeque<ApprovalId>,
     counter: u64,
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    commands: Option<Workspace>,
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    command_cursor: LineCursor,
     out: &'a mut dyn Write,
 }
 
@@ -386,6 +423,22 @@ impl View<'_> {
         if line.is_empty() {
             return Ok(false);
         }
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        if Workspace::is_command(line) && let Some(commands) = &mut self.commands {
+            let share = commands.input(line);
+            commands.write_line_panel(line, self.out)?;
+            commands.write_line_updates(&mut self.command_cursor, self.out)?;
+            if let Some(text) = share {
+                writeln!(
+                    self.out,
+                    "Review the draft and submit it as a chat line when ready.
+{}",
+                    text.replace('\n', " "),
+                )?;
+            }
+            self.out.flush()?;
+            return Ok(false);
+        }
         if let Some(command) = line.strip_prefix('/') {
             let mut words = command.split_whitespace();
             let name = words.next().unwrap_or_default();
@@ -397,6 +450,10 @@ impl View<'_> {
                         self.out,
                         "/approve [ID]  /once [ID]  /reject [ID]  /interrupt  /detach; any other line is sent as a turn"
                     )?;
+                    #[cfg(all(unix, feature = "onion-operator-command"))]
+                    if self.commands.is_some() {
+                        writeln!(self.out, "/command lists the available operator command actions")?;
+                    }
                     Ok(false)
                 }
                 "interrupt" => {
@@ -432,9 +489,14 @@ impl View<'_> {
                 }
             };
         }
+        self.submit(line).await?;
+        Ok(false)
+    }
+
+    async fn submit(&mut self, line: &str) -> Result<(), AttachError> {
         if !self.can_steer {
             writeln!(self.out, "! not allowed: this attachment is observe-only")?;
-            return Ok(false);
+            return Ok(());
         }
         let params = SubmitParams {
             files: Vec::new(),
@@ -462,7 +524,7 @@ impl View<'_> {
             Ok(SubmitResult::Denied { reason }) => writeln!(self.out, "! denied: {reason}")?,
             Err(error) => return Err(error.into()),
         }
-        Ok(false)
+        Ok(())
     }
 
     async fn decide(
@@ -532,8 +594,22 @@ impl View<'_> {
 pub async fn attach_loop(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
+    input: mpsc::UnboundedReceiver<String>,
+    out: &mut dyn Write,
+) -> Result<(), AttachError> {
+    attach_loop_inner(
+        port, session, input, out,
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        None,
+    ).await
+}
+
+async fn attach_loop_inner(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
     mut input: mpsc::UnboundedReceiver<String>,
     out: &mut dyn Write,
+    #[cfg(all(unix, feature = "onion-operator-command"))] commands: Option<Workspace>,
 ) -> Result<(), AttachError> {
     let session_id = match session {
         Some(id) => id,
@@ -561,9 +637,14 @@ pub async fn attach_loop(
         can_approve: ack.granted.approve,
         pending: VecDeque::new(),
         counter: 0,
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        commands,
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        command_cursor: LineCursor::default(),
         out,
     };
     let result = pump(&mut view, frames, &mut input).await;
+    drop(view);
     // Best effort: the attachment may already be gone.
     let _ = port.detach(session_id).await;
     result
@@ -573,6 +654,8 @@ pub async fn attach_loop(
 enum Event {
     Frame(Box<Result<Option<FrameEnvelope>, PortError>>),
     Line(Option<String>),
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    CommandChanged,
 }
 
 /// Drive frames and input until detach, error or end of stream.
@@ -583,11 +666,29 @@ async fn pump(
 ) -> Result<(), AttachError> {
     let mut reattaches = 0_u32;
     loop {
+        #[cfg(not(all(unix, feature = "onion-operator-command")))]
         let event = tokio::select! {
             frame = frames.next() => Event::Frame(Box::new(frame)),
             line = input.recv() => Event::Line(line),
         };
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        let event = tokio::select! {
+            frame = frames.next() => Event::Frame(Box::new(frame)),
+            line = input.recv() => Event::Line(line),
+            () = async {
+                match &view.commands {
+                    Some(commands) => commands.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => Event::CommandChanged,
+        };
         match event {
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            Event::CommandChanged => {
+                if let Some(commands) = &view.commands {
+                    commands.write_line_updates(&mut view.command_cursor, view.out)?;
+                }
+            }
             Event::Frame(frame) => match *frame {
                 Ok(Some(env)) => match view.on_frame(&env)? {
                     Flow::Continue => reattaches = 0,
@@ -821,6 +922,65 @@ mod tests {
         let port: Arc<dyn SessionPort> = fake;
         let result = attach_loop(port, session.map(SessionId::from_str), rx, &mut out).await;
         (result, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    #[tokio::test]
+    async fn pinned_command_is_handled_locally_in_a_hosted_attach() -> Result<(), AttachError> {
+        struct OfflineFactory;
+
+        impl CommandSourceFactory for OfflineFactory {
+            fn select<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> harwness_sdk::BoxFuture<
+                'a,
+                Result<Box<dyn crate::app::pinned_command::CommandSource>, String>,
+            > {
+                Box::pin(async { Err("offline fixture".into()) })
+            }
+        }
+
+        let fake = Arc::new(Fake::default());
+        let port: Arc<dyn SessionPort> = fake.clone();
+        let workspace = Workspace::new(Arc::new(OfflineFactory), tokio::runtime::Handle::current(), None);
+        let (tx, rx) = mpsc::unbounded_channel();
+        for line in ["/command", "/command profiles lab", "ordinary chat", "/detach"] {
+            let _ = tx.send(line.to_owned());
+        }
+        let mut out = Vec::new();
+        attach_loop_inner(port, Some(SessionId::from_str("hosted")), rx, &mut out, Some(workspace))
+            .await?;
+        let output = String::from_utf8_lossy(&out);
+        assert!(output.contains("/command profiles ALIAS"));
+        assert!(!output.contains("unknown command /command"));
+        let submits = fake.submits.lock().map_err(|error| AttachError::Port(error.to_string()))?;
+        assert_eq!(submits.len(), 1);
+        assert_eq!(submits[0].text, "ordinary chat");
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    #[tokio::test]
+    async fn hosted_operator_command_share_is_a_reviewable_line_and_no_session_submit()
+    -> Result<(), AttachError> {
+        let fake = Arc::new(Fake::default());
+        let port: Arc<dyn SessionPort> = fake.clone();
+        let workspace = crate::app::pinned_command::fixture_with_captured_output("review me")
+            .map_err(AttachError::Port)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        for line in ["/command share lab", "/detach"] {
+            let _ = tx.send(line.to_owned());
+        }
+        let mut out = Vec::new();
+        attach_loop_inner(port, Some(SessionId::from_str("hosted")), rx, &mut out, Some(workspace))
+            .await?;
+        let output = String::from_utf8_lossy(&out);
+        assert!(output.lines().any(|line| line.starts_with("Untrusted operator command output from lab")
+            && line.contains("review me")));
+        let submits = fake.submits.lock().map_err(|error| AttachError::Port(error.to_string()))?;
+        assert!(submits.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

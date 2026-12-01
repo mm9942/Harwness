@@ -96,6 +96,8 @@ mod input;
 mod terminal;
 #[cfg(all(unix, feature = "onion-terminal"))]
 pub mod remote_terminal;
+#[cfg(all(unix, feature = "onion-operator-command"))]
+pub mod pinned_command;
 mod turn_events;
 mod key_routing;
 mod viewport;
@@ -1193,6 +1195,8 @@ pub struct ChatApp {
     /// Terminal windows are independent of every chat composer and overlay.
     #[cfg(all(unix, feature = "onion-terminal"))]
     pub(crate) terminal_workspace: Option<RefCell<remote_terminal::Workspace>>,
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    pub(crate) command_workspace: Option<pinned_command::Workspace>,
     /// Gesprächsverlauf als quellcode-unabhängige Einträge für `/export`
     /// (Contract „Nachträgliche Entscheidungen", Slice E1); parallel zu
     /// `cells` aufgebaut, weil [`HistoryCell`] keinen Text-Accessor bietet.
@@ -2760,7 +2764,7 @@ pub(crate) struct QuitArm {
     at: Instant,
 }
 
-#[cfg(all(unix, feature = "onion-terminal"))]
+#[cfg(all(unix, any(feature = "onion-terminal", feature = "onion-operator-command")))]
 fn chat_modal_active(app: &ChatApp) -> bool {
     app.overlay.is_some()
         || app.sudo.is_open()
@@ -2768,6 +2772,27 @@ fn chat_modal_active(app: &ChatApp) -> bool {
         || app.pending_approval_dialog.is_some()
         || app.pending_host_permit.is_some()
         || child_approvals::is_open(app)
+}
+
+/// Handles these commands at the composer boundary, before input history,
+/// the generic slash pipeline, or any chat submission.
+#[cfg(all(unix, feature = "onion-operator-command"))]
+fn route_pinned_command(app: &mut ChatApp, line: &str) -> bool {
+    if !pinned_command::Workspace::is_command(line) || app.command_workspace.is_none() {
+        return false;
+    }
+    if chat_modal_active(app) {
+        return true;
+    }
+    let Some(workspace) = app.command_workspace.as_mut() else { return false };
+    let share = workspace.input(line);
+    app.input.clear();
+    app.command_popup = None;
+    app.mention_popup = None;
+    if let Some(text) = share {
+        app.input.insert_str(&text);
+    }
+    true
 }
 
 fn deferred_chat_input_allowed(app: &ChatApp) -> bool {
@@ -5885,8 +5910,21 @@ fn recall_last_pending_turn(app: &mut ChatApp) -> bool {
 /// [`route_busy_command`] ein (lokal sofort, `Immediate`/`Staged`
 /// nebenläufig, sonst zurückgestellt).
 fn queue_busy_key(app: &mut ChatApp, key: KeyEvent) -> BusyKeyOutcome {
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    if key.code == KeyCode::Enter
+        && !key.modifiers.contains(KeyModifiers::SHIFT)
+        && app.command_workspace.is_some()
+        && chat_modal_active(app)
+        && pinned_command::Workspace::is_command(&app.input.submission_text())
+    {
+        return BusyKeyOutcome::Idle;
+    }
     match app.input.handle_key(key) {
         InputAction::Submit(text) => {
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            if route_pinned_command(app, &text) {
+                return BusyKeyOutcome::Redraw;
+            }
             app.remember_input(&text);
             app.mention_popup = None;
             match classify_line(&text) {

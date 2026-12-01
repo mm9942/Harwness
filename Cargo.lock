@@ -3324,6 +3324,7 @@ version = "0.10.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
+ "harw-dod-encrypt",
  "harw-fsutil",
  "harw-infra-client",
  "harw-node-transport",
@@ -6098,6 +6099,7 @@ dependencies = [
  "harw-tools",
  "harw-tui-layout",
  "harw-types",
+ "harwness-sdk",
  "jiff 0.2.37",
  "ratatui",
  "rustix 1.1.5",

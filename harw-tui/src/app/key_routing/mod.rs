@@ -783,6 +783,10 @@ pub(super) fn scroll_and_composer_key(app: &mut ChatApp, key: KeyEvent, bus: &Ha
         // werden". Der Composer wird deshalb nur in den akzeptierten
         // Zweigen (Quit/Ignore/Chat/Command) geleert.
         let line = app.input.submission_text();
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        if route_pinned_command(app, &line) {
+            return true;
+        }
         match classify_line(&line) {
             LineAction::Quit => {
                 app.input.clear();
@@ -903,6 +907,10 @@ pub(super) fn scroll_and_composer_key(app: &mut ChatApp, key: KeyEvent, bus: &Ha
         }
         match action {
             InputAction::Submit(text) => {
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                if route_pinned_command(app, &text) {
+                    return true;
+                }
                 // InputEditor hat den Puffer bereits geleert.
                 app.remember_input(&text);
                 app.scroll.force_follow();

@@ -56,6 +56,8 @@ const CHAT_TITLE: &str = " Chat ";
 /// Heights `render_viewport` reserves below the body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BodyRows {
+    /// Rows occupied by the independent operator command pane.
+    pub(super) top_rows: u16,
     /// Status line rows.
     pub(super) status_rows: u16,
     /// Composer rows (or the height of the dialog replacing it).
@@ -74,9 +76,9 @@ impl BodyRows {
         let area = frame.area();
         Rect::new(
             area.x,
-            area.y,
+            area.y.saturating_add(self.top_rows),
             area.width,
-            area.height.saturating_sub(self.footer_rows),
+            area.height.saturating_sub(self.footer_rows).saturating_sub(self.top_rows),
         )
     }
 }
@@ -751,7 +753,7 @@ fn compose_side_or_summary(
         input_height,
         history_min,
         dialog_open,
-        footer_rows: _,
+        ..
     } = rows;
     // Schmale Terminals: das Agenten-Panel klappt zu einer Zeile über der
     // Statuszeile zusammen (ab `AGENTS_SUMMARY_MIN_HEIGHT` Zeilen, darunter
