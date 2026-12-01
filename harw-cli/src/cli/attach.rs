@@ -17,4 +17,7 @@ pub struct AttachArgs {
     /// Alias eines Own-Cloud-Hosts. Ein interaktives Terminal öffnet die Vollbildansicht.
     #[arg(long, value_name = "ALIAS", value_hint = ValueHint::Other)]
     pub host: Option<String>,
+    /// Zeigt den belegten Rotationsstand des ausdrücklich konfigurierten Onion-Alias.
+    #[arg(long, requires = "host", conflicts_with = "session")]
+    pub rollover_preflight: bool,
 }

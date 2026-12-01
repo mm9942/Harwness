@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, unlink_at, write_atomic_at_with_outcome,
 };
+use harw_protocol::onion_rollover::CommittedAck;
 
 use super::*;
 
@@ -39,6 +40,8 @@ struct Completed {
     offer: SignedOffer,
     decision: SignedDecision,
     stage: Option<StageReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmation: Option<CommittedAck>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +67,8 @@ pub(crate) struct View {
     pub(crate) pending: Option<SignedOffer>,
     pub(crate) last: Option<(SignedOffer, SignedDecision)>,
     pub(crate) staged: bool,
+    pub(crate) last_staged: bool,
+    pub(crate) last_confirmed: bool,
     pub(crate) checkpoint: Digest,
     active_record: Digest,
     lineage: Digest,
@@ -383,9 +388,53 @@ impl Journal {
             offer,
             decision: decision.clone(),
             stage: recorded,
+            confirmation: None,
         });
         self.replace(&bytes, &doc, fence)?;
         Ok(decision)
+    }
+
+    pub(crate) fn read_confirmation(&self, id: Digest) -> Result<Option<CommittedAck>> {
+        self.require_clean()?;
+        let (doc, _, _) = self.load()?;
+        Ok(doc
+            .history
+            .into_iter()
+            .filter_map(|row| row.confirmation)
+            .find(|ack| ack.commitment().ok() == Some(id)))
+    }
+
+    pub(crate) fn confirm_committed(&mut self, ack: &CommittedAck) -> Result<CommittedAck> {
+        self.require_clean()?;
+        let (mut doc, bytes, view) = self.load()?;
+        if view.active != ack.candidate || ack.scope != self.signer.scope {
+            return Err("rollover confirmation is not for the active scoped candidate");
+        }
+        let anchor = self.anchor()?;
+        let row = doc
+            .history
+            .iter_mut()
+            .rev()
+            .find(|row| {
+                matches!(row.decision.decision.kind, DecisionKind::Commit { .. })
+                    && row.offer.offer.candidate == ack.candidate
+            })
+            .ok_or("rollover confirmation is missing its original commit")?;
+        let exact = CommittedAck::from_transition(&row.offer.offer, &row.decision.decision, anchor)
+            .map_err(|_| "rollover confirmation is invalid")?;
+        if exact != *ack {
+            return Err("rollover confirmation differs from the original commit");
+        }
+        if let Some(recorded) = &row.confirmation {
+            return if *recorded == exact {
+                Ok(recorded.clone())
+            } else {
+                Err("rollover confirmation conflicts")
+            };
+        }
+        row.confirmation = Some(exact.clone());
+        self.replace(&bytes, &doc, || {})?;
+        Ok(exact)
     }
 
     fn editable(&self, expected: Digest) -> Result<(State, Vec<u8>, View)> {
@@ -477,6 +526,11 @@ impl Journal {
                 .last()
                 .map(|row| (row.offer.clone(), row.decision.clone())),
             staged: doc.staged.is_some(),
+            last_staged: doc.history.last().is_some_and(|row| row.stage.is_some()),
+            last_confirmed: doc
+                .history
+                .last()
+                .is_some_and(|row| row.confirmation.is_some()),
         })
     }
 
@@ -597,6 +651,13 @@ impl Replay {
             .map_err(|_| "invalid locator decision")?;
         if let Some(stage) = &row.stage {
             stage.validate(offer, anchor)?;
+        }
+        if let Some(ack) = &row.confirmation {
+            let exact = CommittedAck::from_transition(offer, decision, anchor)
+                .map_err(|_| "invalid rollover commit confirmation")?;
+            if exact != *ack {
+                return Err("rollover confirmation differs from its signed decision");
+            }
         }
         match (&decision.kind, &row.stage) {
             (DecisionKind::Abort, _) => {}

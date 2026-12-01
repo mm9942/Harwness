@@ -260,6 +260,7 @@ impl CommandSource for CommandTarget {
 
 fn resolve_alias(alias: &str) -> Result<Target, String> {
     resolve_target(&AttachArgs {
+        rollover_preflight: false,
         host: Some(alias.into()),
         socket: None,
         session: None,

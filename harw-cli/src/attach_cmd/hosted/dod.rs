@@ -64,6 +64,11 @@ impl Source {
     async fn client(&self) -> Result<&DodClient, String> {
         self.client
             .get_or_try_init(|| async {
+                #[cfg(all(unix, feature = "onion"))]
+                if let Some(owner) = self.pinned.rollover().await.map_err(display)? {
+                    return DodClient::from_managed_rollover(self.profile.clone(), owner.clone())
+                        .map_err(display);
+                }
                 let connector = self.pinned.enrollment.onion().await.map_err(display)?;
                 Ok(DodClient::from_pinned_connector(
                     self.profile.clone(),

@@ -100,3 +100,68 @@ fn expires_at_is_exclusive_and_reservation_can_only_advance_exactly_once() {
     assert!(!next_reservation(2, 4));
     assert!(!next_reservation(u64::MAX, 1));
 }
+
+#[test]
+fn committed_ack_readback_identifies_the_exact_current_decision()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scope = RouteScope {
+        deployment: "deployment".into(),
+        service: "service".into(),
+        plane: RolloverPlane::Client,
+        node: "node".into(),
+        transport_fingerprint: [1; 32],
+        tenant: "tenant".into(),
+        recipient_node: "device".into(),
+        recipient_fingerprint: [2; 32],
+        enrollment_revision: 3,
+        policy_revision: 4,
+        authority_id: "authority".into(),
+        authority_version: 1,
+    };
+    let offer = RouteOffer {
+        version: VERSION,
+        scope,
+        prior: RouteVersion {
+            generation: 1,
+            locator: "prior".into(),
+        },
+        prior_record: [3; 32],
+        prior_lineage: [4; 32],
+        prior_high_water: 1,
+        candidate: RouteVersion {
+            generation: 2,
+            locator: "candidate".into(),
+        },
+        rotation_id: [5; 16],
+        probe_nonce: [6; 32],
+        not_before_ms: 10,
+        expires_at_ms: 100,
+    };
+    let mut decision = RouteDecision {
+        version: VERSION,
+        offer_digest: offer.commitment()?,
+        rotation_id: offer.rotation_id,
+        candidate_generation: 2,
+        decided_at_ms: 20,
+        decision_epoch: 1,
+        kind: DecisionKind::Commit { drain_until_ms: 80 },
+    };
+    let committed = CommittedAck::from_transition(&offer, &decision, [8; 32])?;
+    let id = committed.commitment()?;
+    let path = committed.read_path()?;
+    let query = path
+        .split_once('?')
+        .ok_or("missing exact receipt locator")?
+        .1;
+    assert_eq!(committed_receipt_id(query), Some(id));
+    assert_eq!(committed_receipt_id(&format!("{query}&other=1")), None);
+    assert!(CommittedAck::from_wire(&serde_json::to_vec(&committed)?)? == committed);
+    decision.kind = DecisionKind::Abort;
+    assert!(CommittedAck::from_transition(&offer, &decision, [8; 32]).is_err());
+    decision.kind = DecisionKind::Commit { drain_until_ms: 81 };
+    assert_ne!(
+        CommittedAck::from_transition(&offer, &decision, [8; 32])?.commitment()?,
+        id
+    );
+    Ok(())
+}

@@ -80,6 +80,8 @@ mod remote_node;
 mod remote_profile;
 #[cfg(feature = "remote")]
 mod remote_source;
+#[cfg(feature = "onion")]
+mod rollover;
 #[cfg(feature = "operator-command")]
 mod operator_command;
 #[cfg(feature = "operator-command")]
@@ -145,6 +147,11 @@ pub use remote_node::NodeContext;
 pub use remote_profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError};
 #[cfg(feature = "remote")]
 pub use remote_source::{RemoteSessionRef, RemoteSource};
+#[cfg(feature = "onion")]
+pub use rollover::{
+    CheckpointOwner, LocatorAuthority, LocatorGeneration, ManagedRolloverTarget, PinCheckpoint, PinMount,
+    RolloverError, RolloverPhase, RolloverPlane, RolloverScope, RolloverStatus,
+};
 #[cfg(feature = "terminal")]
 pub use terminal::{
     TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError, TerminalEvent,

@@ -24,6 +24,10 @@ mod files;
 #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
 mod fleet;
 mod receipts;
+#[cfg(all(unix, feature = "onion"))]
+mod rollover;
+#[cfg(all(unix, feature = "onion"))]
+pub(super) use rollover::present as rollover_present;
 
 pub(super) struct PinnedSource {
     enrollment: Arc<Enrollment>,
@@ -33,6 +37,10 @@ pub(super) struct PinnedSource {
     pin: String,
     fingerprint: String,
     route: Route,
+    #[cfg(all(unix, feature = "onion"))]
+    rollover_role: Option<rollover::TargetRole>,
+    #[cfg(all(unix, feature = "onion"))]
+    rollover: tokio::sync::OnceCell<Arc<harw_session_remote::rollover::MountedRollover>>,
 }
 
 struct Enrollment {
@@ -206,6 +214,8 @@ impl PinnedSource {
                 return Err("This build has no Onion client for the selected host".into());
             }
         };
+        #[cfg(all(unix, feature = "onion"))]
+        let rollover_role = rollover::TargetRole::load(&enrollment, alias, expected_node, &route)?;
         Ok(Self {
             enrollment,
             alias: alias.clone(),
@@ -214,12 +224,109 @@ impl PinnedSource {
             pin,
             target,
             route,
+            #[cfg(all(unix, feature = "onion"))]
+            rollover_role,
+            #[cfg(all(unix, feature = "onion"))]
+            rollover: tokio::sync::OnceCell::new(),
         })
     }
 
     fn journal(&self) -> Result<receipts::Journal, PortError> {
         receipts::Journal::open(&self.enrollment.profile_dir)
     }
+
+    #[cfg(all(unix, feature = "onion"))]
+    async fn rollover(&self) -> Result<Option<&Arc<harw_session_remote::rollover::MountedRollover>>, PortError> {
+        self.mount_rollover(true).await
+    }
+
+    #[cfg(all(unix, feature = "onion"))]
+    async fn mount_rollover(&self, allow_provision: bool) -> Result<Option<&Arc<harw_session_remote::rollover::MountedRollover>>, PortError> {
+        let Some(role) = self.rollover_role.as_ref() else { return Ok(None); };
+        let owner = self.rollover.get_or_try_init(|| async {
+            self.verify()?;
+            let connector = self.enrollment.onion().await?;
+            role.mount(self, connector, allow_provision).map_err(rollover_failure)
+        }).await?;
+        Ok(Some(owner))
+    }
+
+    #[cfg(all(unix, feature = "onion"))]
+    pub(super) async fn rollover_preflight(&self) -> Result<harw_session_remote::rollover::RolloverStatus, PortError> {
+        self.verify_caller().await?;
+        self.verify()?;
+        let owner = self.mount_rollover(false).await?.ok_or_else(|| {
+            PortError::Denied("this exact target has no explicitly managed Onion enrollment".into())
+        })?;
+        owner.preflight(&ConnectCancellation::new()).await.map_err(rollover_failure)
+    }
+    pub(super) async fn connect_port(&self, options: ConnectOptions) -> Result<RemotePort, PortError> {
+        self.verify_caller().await?;
+        self.verify()?;
+        let cancellation = ConnectCancellation::new();
+        #[cfg(all(unix, feature = "onion"))]
+        if let Some(owner) = self.rollover().await? {
+            owner.synchronize(&cancellation).await.map_err(rollover_failure)?;
+            self.verify()?;
+            let connection = owner.acquire_channel(
+                harw_protocol::channel::ClientChannel::Session, b"cli-hosted-session", options,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(120), &cancellation,
+            ).await.map_err(rollover_failure)?;
+            self.verify()?;
+            if connection.authenticated_node() != Some(&self.node) {
+                return Err(PortError::Revoked);
+            }
+            return Ok(RemotePort::from_rollover_session(connection, owner.clone()));
+        }
+        let connection = match &self.route {
+            Route::Direct(endpoint) => {
+                let addr = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    tokio::net::lookup_host(endpoint),
+                )
+                .await
+                .map_err(|_| PortError::Transport("selected endpoint lookup timed out".into()))?
+                .map_err(|_| PortError::Transport("selected endpoint lookup failed".into()))?
+                .next()
+                .ok_or_else(|| {
+                    PortError::Transport("selected endpoint has no address".into())
+                })?;
+                connect_pinned_direct(
+                    NodeEndpoint {
+                        addr,
+                        expected_node: self.node.clone(),
+                    },
+                    &self.enrollment.local,
+                    self.enrollment.verifier.as_ref(),
+                    options,
+                    &cancellation,
+                )
+                .await
+            }
+            #[cfg(any(
+                feature = "onion",
+                feature = "eop-client",
+                feature = "onion-terminal-client",
+                feature = "onion-dod-client",
+                feature = "onion-files-client",
+                all(unix, feature = "onion-operator-command-client")
+            ))]
+            Route::Onion(locator) => {
+                self.enrollment
+                    .onion()
+                    .await?
+                    .connect_pinned(locator, &self.node, options, &cancellation)
+                    .await
+            }
+        }
+        .map_err(connect_failure)?;
+        self.verify()?;
+        if connection.authenticated_node() != Some(&self.node) {
+            return Err(PortError::Revoked);
+        }
+        Ok(RemotePort::new(connection))
+    }
+
 }
 
 impl HostedConnector for PinnedSource {
@@ -241,6 +348,10 @@ impl HostedConnector for PinnedSource {
         }
         let pins = self.enrollment.current_pins()?;
         if selected_pin(&pins, self.node()).ok() != Some(self.pin.as_str()) {
+            return Err(PortError::Revoked);
+        }
+        #[cfg(all(unix, feature = "onion"))]
+        if self.rollover_role.as_ref().is_some_and(|role| !role.current(&self.enrollment.profile_dir)) {
             return Err(PortError::Revoked);
         }
         Ok(())
@@ -327,8 +438,6 @@ impl HostedConnector for PinnedSource {
 
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>> {
         Box::pin(async move {
-            self.verify_caller().await?;
-            self.verify()?;
             let mut options = ConnectOptions::new("harw attach (fullscreen)");
             options.requested_caps = Some(ClientCaps::ALL);
             options.features = [
@@ -342,54 +451,7 @@ impl HostedConnector for PinnedSource {
             .into_iter()
             .map(str::to_owned)
             .collect();
-            let cancellation = ConnectCancellation::new();
-            let connection = match &self.route {
-                Route::Direct(endpoint) => {
-                    let addr = tokio::time::timeout(
-                        std::time::Duration::from_secs(8),
-                        tokio::net::lookup_host(endpoint),
-                    )
-                    .await
-                    .map_err(|_| PortError::Transport("selected endpoint lookup timed out".into()))?
-                    .map_err(|_| PortError::Transport("selected endpoint lookup failed".into()))?
-                    .next()
-                    .ok_or_else(|| {
-                        PortError::Transport("selected endpoint has no address".into())
-                    })?;
-                    connect_pinned_direct(
-                        NodeEndpoint {
-                            addr,
-                            expected_node: self.node.clone(),
-                        },
-                        &self.enrollment.local,
-                        self.enrollment.verifier.as_ref(),
-                        options,
-                        &cancellation,
-                    )
-                    .await
-                }
-                #[cfg(any(
-                    feature = "onion",
-                    feature = "eop-client",
-                    feature = "onion-terminal-client",
-                    feature = "onion-dod-client",
-                    feature = "onion-files-client",
-                    all(unix, feature = "onion-operator-command-client")
-                ))]
-                Route::Onion(locator) => {
-                    self.enrollment
-                        .onion()
-                        .await?
-                        .connect_pinned(locator, &self.node, options, &cancellation)
-                        .await
-                }
-            }
-            .map_err(connect_failure)?;
-            self.verify()?;
-            if connection.authenticated_node() != Some(&self.node) {
-                return Err(PortError::Revoked);
-            }
-            Ok(Arc::new(RemotePort::new(connection)) as Arc<dyn SessionPort>)
+            self.connect_port(options).await.map(|port| Arc::new(port) as Arc<dyn SessionPort>)
         })
     }
 }
@@ -399,6 +461,14 @@ fn connect_failure(error: ConnectFailure) -> PortError {
         PortError::Transport(error.to_string())
     } else {
         PortError::Denied(error.to_string())
+    }
+}
+
+#[cfg(all(unix, feature = "onion"))]
+fn rollover_failure(error: harw_session_remote::rollover::RolloverError) -> PortError {
+    match error {
+        harw_session_remote::rollover::RolloverError::Connect(error) => connect_failure(error),
+        error => PortError::Denied(error.to_string()),
     }
 }
 

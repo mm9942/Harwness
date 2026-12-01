@@ -27,6 +27,8 @@ pub enum RemoteConnectStage {
     TerminalHello,
     /// Independently authenticated internal service probe.
     InternalProbe,
+    /// Authenticated probe or reconciliation of an opted-in Onion rollover.
+    RolloverProbe,
     /// Human operator command hello and independent admission.
     OperatorCommandHello,
     /// An implementation stage outside this SDK's vocabulary.
@@ -121,6 +123,7 @@ impl RemoteConnectError {
             remote::ConnectStage::SessionHello => RemoteConnectStage::SessionHello,
             remote::ConnectStage::TerminalHello => RemoteConnectStage::TerminalHello,
             remote::ConnectStage::InternalProbe => RemoteConnectStage::InternalProbe,
+            remote::ConnectStage::RolloverProbe => RemoteConnectStage::RolloverProbe,
             remote::ConnectStage::OperatorCommandHello => RemoteConnectStage::OperatorCommandHello,
             _ => RemoteConnectStage::Unknown,
         };

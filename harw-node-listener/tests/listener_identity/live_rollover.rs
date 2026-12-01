@@ -2,16 +2,22 @@
 
 use super::*;
 use aws_lc_rs::signature::ML_DSA_87_SIGNING;
-use harw_node_listener::rollover::RolloverProbeOwner;
+use harw_node_listener::rollover::{
+    CommitReceiptAction, CommittedRoutes, RolloverAdmissionOwner, RolloverProbeOwner,
+};
 use harw_node_transport::{full_body, node_key_fingerprint};
 use harw_onion::rotation::LocatorGeneration;
 use harw_onion::{
     AcceptLimits, OnionAggregateLimits, OnionClient, OnionClientConfig, OnionPlane, OnionServer,
     OnionServerConfig, OnionServiceId, OnionServiceManager, OnionServiceSpec,
 };
-use harw_protocol::channel::CLIENT_ONION_SERVICE;
+use harw_protocol::channel::{CLIENT_ONION_SERVICE, ClientChannel};
 use harw_protocol::onion_rollover::*;
 use harw_session_host::membership::{UserMembershipResolver, VerifiedUserMembership};
+use harw_session_remote::{
+    ConnectCancellation, ConnectOptions, ConnectionProfile, OnionConnector,
+    rollover::{LocatorAuthority, RolloverEnrollment, RoutePinStore},
+};
 use http::{StatusCode, header};
 use http_body_util::{BodyExt as _, Limited};
 use std::os::unix::fs::DirBuilderExt as _;
@@ -188,13 +194,24 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     let mut signature = vec![0; ML_DSA_87_SIGNATURE_BYTES];
     let length = authority.sign(&offer.transcript()?, &mut signature)?;
     signature.truncate(length);
+    let signed = SignedOffer {
+        offer: offer.clone(),
+        signature,
+    };
     let (owner, route) = RolloverProbeOwner::authorize(
         &scope,
         authority.public_key().as_ref(),
         root,
-        SignedOffer {
-            offer: offer.clone(),
-            signature,
+        signed.clone(),
+    )?;
+    let (admission, gate, mut receipts) = RolloverAdmissionOwner::from_durable_routes(
+        scope.clone(),
+        CommittedRoutes {
+            active: offer.prior.clone(),
+            admit_mutations: true,
+            candidate: Some(offer.candidate.clone()),
+            draining: None,
+            handover: None,
         },
     )?;
     let intake = listener.intake();
@@ -204,10 +221,10 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         candidate_spec,
         |_| {},
         move |stream| {
-            let (intake, route) = (intake.clone(), route.clone());
+            let (intake, route, gate) = (intake.clone(), route.clone(), gate.clone());
             async move {
                 let _ = intake
-                    .serve_rollover_candidate(stream, route, HANDSHAKE)
+                    .serve_managed_rollover(stream, gate, Some(route), HANDSHAKE)
                     .await;
             }
         },
@@ -222,7 +239,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     ))?);
     let mut expected = CandidateChallenge {
         version: VERSION,
-        scope,
+        scope: scope.clone(),
         candidate: offer.candidate.clone(),
         offer_digest: offer.commitment()?,
         rotation_id: offer.rotation_id,
@@ -288,6 +305,147 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         wrong_peer.send_request(probe(&expected)?).await?.status(),
         StatusCode::FORBIDDEN
     );
+
+    let receipt_path = rig._dir.path().join("recorded-commit.json");
+    let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writer = tokio::spawn({
+        let submissions = submissions.clone();
+        async move {
+            while let Some(request) = receipts.recv().await {
+                let (action, outcome) = request.into_parts();
+                match action {
+                    CommitReceiptAction::Confirm(evidence) => {
+                        let Some(ack) = evidence.verify().await else {
+                            let _ = outcome.send(Err(()));
+                            continue;
+                        };
+                        let verified = serde_json::to_vec(ack).ok().is_some_and(|bytes| {
+                            harw_fsutil::write_atomic(
+                                &receipt_path,
+                                &bytes,
+                                harw_fsutil::AtomicWriteOptions::private(),
+                            )
+                            .is_ok()
+                        });
+                        if !verified {
+                            let _ = outcome.send(Err(()));
+                            continue;
+                        }
+                        submissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // Deliberately lose the response after writing the original.
+                    }
+                    CommitReceiptAction::Read(id) => {
+                        let receipt = std::fs::read(&receipt_path)
+                            .ok()
+                            .and_then(|bytes| CommittedAck::from_wire(&bytes).ok())
+                            .filter(|ack| ack.commitment().ok() == Some(id));
+                        let _ = outcome.send(Ok(receipt));
+                    }
+                }
+            }
+        }
+    });
+    let public = rig
+        .gateway
+        .identity
+        .public_key
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let profile = ConnectionProfile::from_json(
+        &serde_json::json!({
+            "version": 1, "label": "fixture", "server_node_id": rig.gateway.id.as_str(),
+            "server_public_key_hex": public, "onion": offer.prior.locator,
+        })
+        .to_string(),
+    )?;
+    let enrolled_authority = LocatorAuthority::from_trusted_key(
+        scope.authority_id.clone(),
+        scope.authority_version,
+        authority.public_key().as_ref().to_vec(),
+    )?;
+    let enrollment = RolloverEnrollment::from_trusted_profile(
+        scope,
+        &profile,
+        &rig.enrolled.identity,
+        enrolled_authority,
+        LocatorGeneration::FIRST,
+    )?;
+    let journal = Arc::new(RoutePinStore::provision(
+        &rig._dir.path().join("client-pin"),
+        enrollment,
+    )?);
+    let staged = journal.stage(journal.current()?.revision(), signed.clone())?;
+    let connector = OnionConnector::with_client(
+        rig.enrolled.local.clone(),
+        Arc::new(rig.client_verifier.clone()),
+        client.clone(),
+    );
+    let managed = connector.manage_rollover(journal)?;
+    let cancellation = ConnectCancellation::new();
+    managed
+        .probe_staged(staged.revision(), &cancellation)
+        .await?;
+    let decided_at_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let decision = RouteDecision {
+        version: VERSION,
+        offer_digest: offer.commitment()?,
+        rotation_id: offer.rotation_id,
+        candidate_generation: 2,
+        decided_at_ms,
+        decision_epoch: 1,
+        kind: DecisionKind::Commit {
+            drain_until_ms: decided_at_ms + 15_000,
+        },
+    };
+    let mut signature = vec![0; ML_DSA_87_SIGNATURE_BYTES];
+    let length = authority.sign(&decision.transcript()?, &mut signature)?;
+    signature.truncate(length);
+    let decision = SignedDecision {
+        decision,
+        signature,
+    };
+    admission.replace_durable_routes(CommittedRoutes {
+        active: offer.candidate.clone(),
+        admit_mutations: true,
+        candidate: None,
+        draining: None,
+        handover: Some(HandoverState {
+            offer: signed,
+            decision: Some(decision.clone()),
+            progress: HandoverProgress {
+                required: 1,
+                staged: 1,
+                committed: 0,
+            },
+        }),
+    });
+    let committed = managed
+        .commit(staged.revision(), decision, &cancellation)
+        .await?;
+    assert_eq!(committed.active().generation().get(), 2);
+    assert!(
+        managed
+            .acknowledge_committed(committed.revision(), &cancellation)
+            .await
+            .is_err()
+    );
+    assert!(
+        managed
+            .acknowledge_committed(committed.revision(), &cancellation)
+            .await?
+    );
+    assert_eq!(submissions.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let current = managed
+        .acquire_channel(
+            ClientChannel::Session,
+            b"fixture",
+            ConnectOptions::new("fixture"),
+            tokio::time::Instant::now() + NETWORK,
+            &cancellation,
+        )
+        .await?;
+    assert_eq!(current.authenticated_node(), Some(&rig.gateway.id));
     DeviceRegistry::new(rig._dir.path()).mark_revoked(&member.device)?;
     assert!(
         staging
@@ -301,6 +459,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     );
     owner.withdraw();
     candidate.stop_and_join().await;
+    writer.abort();
     assert!(!candidate_pub.is_live());
     assert!(primary_pub.is_live());
     primary.stop_and_join().await;

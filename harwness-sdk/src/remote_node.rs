@@ -43,6 +43,11 @@ enum OnionRuntime {
 }
 
 impl NodeContext {
+    #[cfg(feature = "onion")]
+    pub(crate) fn rollover_identity(&self) -> &harw_node_transport::NodeIdentity {
+        &self.local.identity
+    }
+
     #[cfg(all(unix, feature = "fleet"))]
     pub(crate) fn fleet_caller(&self) -> &LocalNode {
         &self.local

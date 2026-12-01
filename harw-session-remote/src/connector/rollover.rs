@@ -8,9 +8,9 @@ use harw_node_transport::{empty_body, full_body};
 use harw_onion::IsolationScope;
 use harw_protocol::channel::CLIENT_ONION_SERVICE;
 use harw_protocol::onion_rollover::{
-    CandidateChallenge, CandidateResponse, Digest, HandoverState, MAX_ROLLOVER_MESSAGE,
-    MAX_ROLLOVER_STATE, PROBE_PATH, RolloverPlane, STATE_PATH, SignedDecision, SignedOffer,
-    VERSION, digest,
+    COMMITTED_PATH, CandidateChallenge, CandidateResponse, CommittedAck, Digest, HandoverState,
+    MAX_ROLLOVER_MESSAGE, MAX_ROLLOVER_STATE, PROBE_PATH, RolloverPlane, STATE_PATH,
+    SignedDecision, SignedOffer, VERSION, digest,
 };
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
@@ -53,13 +53,7 @@ impl OnionConnector {
     /// Bind this Arti owner to one private journal and both exact enrollment
     /// keys. This opt-in path never adopts an offer on an ordinary connect.
     pub fn manage_rollover(&self, store: Arc<RoutePinStore>) -> Result<ManagedOnionRollover> {
-        let enrollment = store.enrollment();
-        if enrollment.scope.plane != RolloverPlane::Client
-            || enrollment.scope.service != CLIENT_ONION_SERVICE
-        {
-            return Err(RolloverError::Unsupported);
-        }
-        require_pins(self, enrollment)?;
+        self.validate_rollover_enrollment(store.enrollment())?;
         let lease = store.lease_carrier()?;
         store.current()?;
         Ok(ManagedOnionRollover {
@@ -70,9 +64,91 @@ impl OnionConnector {
             _lease: lease,
         })
     }
+
+    pub(crate) fn validate_rollover_enrollment(
+        &self,
+        enrollment: &RolloverEnrollment,
+    ) -> Result<()> {
+        if enrollment.scope.plane != RolloverPlane::Client
+            || enrollment.scope.service != CLIENT_ONION_SERVICE
+        {
+            return Err(RolloverError::Unsupported);
+        }
+        require_pins(self, enrollment)
+    }
 }
 
 impl ManagedOnionRollover {
+    pub(crate) fn retire_current(&self) {
+        self.retire(&mut self.active());
+    }
+
+    /// Confirm only a commit that already exists in the exact local journal.
+    /// The original operation is read first so a lost response never starts a
+    /// new activation. When absent, the fixed, idempotent ACK is submitted.
+    pub async fn acknowledge_committed(
+        &self,
+        expected: PinRevision,
+        cancellation: &ConnectCancellation,
+    ) -> Result<bool> {
+        let _one_probe = self
+            .probing
+            .try_lock()
+            .map_err(|_| RolloverError::Conflict)?;
+        let snapshot = self.store.current()?;
+        if snapshot.revision() != expected {
+            return Err(RolloverError::Stale);
+        }
+        let Some(ack) = snapshot.committed.as_ref() else {
+            return Ok(false);
+        };
+        let enrollment = self.store.enrollment();
+        let mut isolation = b"harw:onion-rollover:committed:v1\0".to_vec();
+        isolation.extend(enrollment.root_digest);
+        isolation.extend(ack.commitment()?);
+        let isolation = IsolationScope::from_label(&isolation).map_err(|_| RolloverError::Probe)?;
+        let generation = self.connector.network_generation();
+        let (mut transport, deadline) = connect_authenticated(
+            &self.connector,
+            enrollment,
+            snapshot.active().locator(),
+            isolation,
+            cancellation,
+        )
+        .await?;
+        let read = Request::get(ack.read_path()?)
+            .header(header::HOST, "localhost")
+            .body(empty_body())
+            .map_err(|_| RolloverError::Probe)?;
+        let receive = async {
+            if receive_commit_ack(&mut transport, read, ack).await? {
+                return Ok(());
+            }
+            if self.store.current()?.revision() != expected
+                || self.connector.network_generation() != generation
+            {
+                return Err(RolloverError::Stale);
+            }
+            let body = serde_json::to_vec(ack).map_err(|_| RolloverError::Probe)?;
+            let submit = Request::post(COMMITTED_PATH)
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(full_body(body))
+                .map_err(|_| RolloverError::Probe)?;
+            if !receive_commit_ack(&mut transport, submit, ack).await? {
+                return Err(RolloverError::Probe);
+            }
+            Ok(())
+        };
+        during(ConnectStage::RolloverProbe, deadline, cancellation, receive).await??;
+        if self.store.current()?.revision() != expected
+            || self.connector.network_generation() != generation
+        {
+            return Err(RolloverError::Stale);
+        }
+        Ok(true)
+    }
+
     /// Fetch signed state from the selected exact Onion endpoint. This call
     /// does not stage, probe, commit, fallback, or replay application effects.
     pub async fn read_handover(
@@ -357,6 +433,31 @@ impl ManagedOnionRollover {
             self.connector.channels.retire_carrier(&old.fence);
         }
     }
+}
+
+async fn receive_commit_ack(
+    transport: &mut NodeTransportClient,
+    request: Request<harw_node_transport::NodeBody>,
+    expected: &CommittedAck,
+) -> Result<bool> {
+    let response = transport
+        .send_request(request)
+        .await
+        .map_err(|_| RolloverError::Probe)?;
+    match response.status() {
+        StatusCode::NOT_FOUND => return Ok(false),
+        StatusCode::OK => {}
+        _ => return Err(RolloverError::Probe),
+    }
+    let bytes = Limited::new(response.into_body(), MAX_ROLLOVER_MESSAGE)
+        .collect()
+        .await
+        .map_err(|_| RolloverError::Probe)?
+        .to_bytes();
+    if CommittedAck::from_wire(&bytes)? != *expected {
+        return Err(RolloverError::Probe);
+    }
+    Ok(true)
 }
 
 impl Drop for ManagedOnionRollover {

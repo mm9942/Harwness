@@ -39,6 +39,7 @@ pub(crate) fn run(global: &GlobalArgs, args: GatewayControlArgs) -> Result<(), S
         return Err("Direct owner status requires an explicit pinned --host OWNER_ALIAS".into());
     }
     let target = crate::attach_cmd::resolve_target(&AttachArgs {
+        rollover_preflight: false,
         session: None,
         socket: args.socket,
         host: args.host,
@@ -130,6 +131,7 @@ fn run_fenced_owner_status(
     session: SessionId,
 ) -> Result<(), String> {
     let resolve = |alias: &str| crate::attach_cmd::resolve_target(&AttachArgs {
+        rollover_preflight: false,
         session: None,
         socket: None,
         host: Some(alias.to_owned()),

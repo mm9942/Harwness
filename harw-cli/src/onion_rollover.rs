@@ -171,13 +171,13 @@ impl LocatorSigner {
     }
 }
 
-struct PrivateDirectory {
+pub(crate) struct PrivateDirectory {
     path: PathBuf,
-    dir: File,
+    pub(crate) dir: File,
 }
 
 impl PrivateDirectory {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         if !path.is_absolute()
             || path
                 .components()
@@ -210,7 +210,7 @@ impl PrivateDirectory {
         })
     }
 
-    fn file(&self, name: &str) -> Result<Option<File>> {
+    pub(crate) fn file(&self, name: &str) -> Result<Option<File>> {
         match open_beneath(self.dir.as_fd(), Path::new(name), OpenMode::read_only()) {
             Ok(file) => {
                 self.require_file(&file)?;
@@ -221,7 +221,7 @@ impl PrivateDirectory {
         }
     }
 
-    fn require_file(&self, file: &File) -> Result<()> {
+    pub(crate) fn require_file(&self, file: &File) -> Result<()> {
         ensure_private_regular(file).map_err(|_| "rollover file is not a private regular file")?;
         if file
             .metadata()
@@ -234,12 +234,12 @@ impl PrivateDirectory {
         Ok(())
     }
 
-    fn same_file(&self, name: &str, file: &File) -> Result<bool> {
+    pub(crate) fn same_file(&self, name: &str, file: &File) -> Result<bool> {
         harw_fsutil::same_file_at(self.dir.as_fd(), Path::new(name), file)
             .map_err(|_| "rollover file identity is unavailable")
     }
 
-    fn still_owned(&self) -> Result<()> {
+    pub(crate) fn still_owned(&self) -> Result<()> {
         let current = Self::open(&self.path)?;
         let current = current
             .dir

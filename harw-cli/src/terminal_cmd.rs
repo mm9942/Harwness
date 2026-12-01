@@ -107,6 +107,7 @@ fn caller(profile: &str, node: &str, key: &[u8]) -> Caller {
 
 fn alias_target(alias: &str) -> Result<(String, String, String), String> {
     require_onion(resolve_target(&AttachArgs {
+        rollover_preflight: false,
         host: Some(alias.into()),
         socket: None,
         session: None,

@@ -1,0 +1,128 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use harw_node_transport::node_key_fingerprint;
+use harw_protocol::channel::ClientChannel;
+use harw_session_remote::{
+    ConnectCancellation, ConnectOptions, RemotePort,
+    rollover::{MountedRollover, RolloverEnrollment},
+};
+
+pub use harw_protocol::onion_rollover::RolloverPlane;
+pub use harw_protocol::onion_rollover::RouteScope as RolloverScope;
+pub use harw_session_remote::rollover::{
+    CheckpointOwner, LocatorAuthority, LocatorGeneration, PinCheckpoint, PinMount, RolloverError,
+    RolloverPhase, RolloverStatus,
+};
+
+use crate::{ConnectionProfile, NodeContext, RemoteSource, Result, SdkError};
+
+/// An exact, explicitly enrolled Onion target with a private pin journal.
+/// Clones share the caller's existing Arti and single-flight channel manager.
+#[derive(Clone)]
+pub struct ManagedRolloverTarget {
+    owner: Arc<MountedRollover>,
+    source: RemoteSource,
+    profile: ConnectionProfile,
+}
+
+impl NodeContext {
+    /// Mount this profile's separately provisioned locator authority and
+    /// independently retained checkpoint. The ordinary profile is unchanged.
+    /// Connecting through this handle never selects a direct route.
+    pub async fn managed_rollover(
+        &self,
+        profile: &ConnectionProfile,
+        scope: RolloverScope,
+        authority: LocatorAuthority,
+        journal: &Path,
+        checkpoints: Arc<dyn CheckpointOwner>,
+        mode: PinMount,
+    ) -> Result<ManagedRolloverTarget> {
+        let enrollment = RolloverEnrollment::from_trusted_profile(
+            scope,
+            &profile.0,
+            self.rollover_identity(),
+            authority,
+            harw_session_remote::rollover::LocatorGeneration::FIRST,
+        )
+        .map_err(SdkError::Rollover)?;
+        let connector = self.onion_connector().await?;
+        let mounted = connector
+            .mount_rollover(journal, enrollment, checkpoints, mode)
+            .map_err(SdkError::Rollover)?;
+        let key = node_key_fingerprint(profile.public_key())
+            .ok_or(SdkError::Rollover(RolloverError::Scope))?;
+        Ok(ManagedRolloverTarget {
+            owner: Arc::new(mounted),
+            source: RemoteSource::authenticated(profile.node_id().to_owned(), key),
+            profile: profile.clone(),
+        })
+    }
+}
+
+impl ManagedRolloverTarget {
+    /// Start independently admitted DoD operations on this managed route.
+    pub fn dod(&self) -> Result<crate::DodClient> {
+        crate::DodClient::from_managed_rollover(self.profile.clone(), self.owner.clone())
+            .map_err(SdkError::Rollover)
+    }
+
+    /// Select independent Files visits on this managed route.
+    #[cfg(feature = "cloud-files")]
+    pub fn cloud_files(&self) -> Result<crate::CloudFilesClient> {
+        crate::CloudFilesClient::from_managed_rollover(self.profile.clone(), self.owner.clone())
+            .map_err(SdkError::Rollover)
+    }
+
+    /// Read the local generation and verified durable pin state without dialing.
+    pub async fn status(&self) -> Result<RolloverStatus> {
+        self.owner.status().await.map_err(SdkError::Rollover)
+    }
+
+    /// Check for the enrolled controller's exact handover, preserving the
+    /// original business-operation receipts and session identity.
+    pub async fn synchronize(&self) -> Result<RolloverStatus> {
+        self.owner
+            .synchronize(&ConnectCancellation::new())
+            .await
+            .map_err(SdkError::Rollover)
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        options: ConnectOptions,
+    ) -> Result<(RemotePort, RemoteSource)> {
+        let cancellation = ConnectCancellation::new();
+        self.owner
+            .synchronize(&cancellation)
+            .await
+            .map_err(SdkError::Rollover)?;
+        let connection = self
+            .owner
+            .acquire_channel(
+                ClientChannel::Session,
+                b"sdk-session",
+                options,
+                tokio::time::Instant::now() + Duration::from_secs(120),
+                &cancellation,
+            )
+            .await
+            .map_err(SdkError::Rollover)?;
+        Ok((
+            RemotePort::from_rollover_session(connection, self.owner.clone()),
+            self.source.clone(),
+        ))
+    }
+}
+
+pub(crate) fn unique_purpose() -> std::result::Result<[u8; 8], RolloverError> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map(u64::to_be_bytes)
+    .map_err(|_| RolloverError::Capacity)
+}

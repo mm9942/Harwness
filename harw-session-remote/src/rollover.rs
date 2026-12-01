@@ -3,10 +3,8 @@
 
 use aws_lc_rs::signature::{ML_DSA_87, ParsedPublicKey};
 use harw_node_transport::node_key_fingerprint;
-use harw_onion::{
-    OnionLocator, OnionServiceId,
-    rotation::{LocatorGeneration, LocatorVersion},
-};
+pub use harw_onion::rotation::LocatorGeneration;
+use harw_onion::{OnionLocator, OnionServiceId, rotation::LocatorVersion};
 use harw_protocol::onion_rollover::{
     DecisionKind, Digest, ML_DSA_87_SIGNATURE_BYTES, RouteScope, RouteVersion, ShapeError,
     SignedDecision, SignedOffer, digest,
@@ -18,6 +16,12 @@ use crate::ConnectionProfile;
 
 mod store;
 pub use store::{PinCheckpoint, RoutePinStore};
+#[cfg(feature = "onion")]
+mod managed;
+#[cfg(feature = "onion")]
+pub(crate) use managed::RolloverMonitor;
+#[cfg(feature = "onion")]
+pub use managed::{CheckpointOwner, MountedRollover, PinMount, RolloverPhase, RolloverStatus};
 
 const AUTHORITY_KEY_BYTES: usize = 2592;
 
@@ -46,6 +50,8 @@ pub enum RolloverError {
     Probe,
     #[error("the selected transport does not support verified rollover")]
     Unsupported,
+    #[error("the independent rollover checkpoint could not be verified and advanced")]
+    Checkpoint,
     #[error(transparent)]
     Connect(#[from] crate::ConnectFailure),
 }
@@ -213,6 +219,8 @@ pub struct PinSnapshot {
     pub(crate) lineage: Digest,
     pub(crate) high_water: LocatorGeneration,
     pub(crate) pending: Option<SignedOffer>,
+    #[cfg(feature = "onion")]
+    pub(crate) committed: Option<harw_protocol::onion_rollover::CommittedAck>,
     checkpoint: PinCheckpoint,
 }
 

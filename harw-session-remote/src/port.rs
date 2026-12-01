@@ -51,22 +51,57 @@ use harw_protocol::session_wire::{
 use crate::conn::{Effect, RemoteConnection, RemoteFrames, Subscription};
 
 /// A [`SessionPort`] that talks to a remote host over one connection.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RemotePort {
     connection: Arc<RemoteConnection>,
+    #[cfg(feature = "onion")]
+    _rollover: Option<Arc<crate::rollover::MountedRollover>>,
+    #[cfg(feature = "onion")]
+    _rollover_monitor: Option<Arc<crate::rollover::RolloverMonitor>>,
+}
+
+impl std::fmt::Debug for RemotePort {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("RemotePort").field("connection", &self.connection).finish()
+    }
 }
 
 impl RemotePort {
     /// Wrap an established connection.
     #[must_use]
     pub fn new(connection: RemoteConnection) -> Self {
-        Self { connection: Arc::new(connection) }
+        Self::from_shared(Arc::new(connection))
     }
 
     /// Wrap an exact acquired connection, retaining its current bearer.
     #[must_use]
     pub fn from_shared(connection: Arc<RemoteConnection>) -> Self {
-        Self { connection }
+        Self {
+            connection,
+            #[cfg(feature = "onion")]
+            _rollover: None,
+            #[cfg(feature = "onion")]
+            _rollover_monitor: None,
+        }
+    }
+
+    /// Retain the mounted rollover owner for as long as this shared port or
+    /// any of its attached sessions lives.
+    #[cfg(feature = "onion")]
+    pub fn from_rollover(
+        connection: Arc<RemoteConnection>, owner: Arc<crate::rollover::MountedRollover>,
+    ) -> Self {
+        Self { connection, _rollover: Some(owner), _rollover_monitor: None }
+    }
+
+    /// Keep a bounded, shared handover watcher alive while a managed
+    /// Session connection has owners.
+    #[cfg(feature = "onion")]
+    pub fn from_rollover_session(
+        connection: Arc<RemoteConnection>, owner: Arc<crate::rollover::MountedRollover>,
+    ) -> Self {
+        let monitor = owner.monitor_session();
+        Self { connection, _rollover: Some(owner), _rollover_monitor: Some(monitor) }
     }
 
     /// The underlying connection (hello acknowledgement, etc.).

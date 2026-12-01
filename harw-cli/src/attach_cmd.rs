@@ -140,6 +140,19 @@ impl Target {
         home_override: Option<PathBuf>,
         options: ConnectOptions,
     ) -> Result<RemotePort, String> {
+        #[cfg(all(unix, feature = "onion"))]
+        if let Self::Node { alias, route, .. } = &self {
+            let home = crate::home::resolve_home(home_override.clone())?;
+            let profile = harw_home::active_profile_name(&home);
+            let profile_dir = crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile)?;
+            if hosted::rollover_present(&profile_dir, alias)? {
+                if *route != NodeRoute::OnionOnly {
+                    return Err("managed Onion rollover cannot select a direct route".into());
+                }
+                return hosted::PinnedSource::load(home, self).await?
+                    .connect_port(options).await.map_err(|error| error.to_string());
+            }
+        }
         let connection = match self {
             Self::Unix(path) => connect_unix(path.clone(), options)
                 .await
@@ -224,6 +237,31 @@ fn run_target(
         .build()
         .map_err(|e| format!("Runtime konnte nicht gestartet werden: {e}"))?;
     runtime.block_on(async move {
+        if args.rollover_preflight {
+            require_onion_client_target(&target)?;
+            #[cfg(all(unix, feature = "onion"))]
+            {
+                let home = crate::home::resolve_home(home_override)?;
+                let source = hosted::PinnedSource::load(home, target).await?;
+                let status = source.rollover_preflight().await.map_err(|error| error.to_string())?;
+                println!(
+                    "Onion rollover {:?}, local active generation {}, local reserved high-water {}",
+                    status.phase, status.active_generation.get(), status.reserved_high_water.get(),
+                );
+                if let Some(progress) = status.progress {
+                    println!(
+                        "Required peers {}, durably staged {}, committed and confirmed {}",
+                        progress.required, progress.staged, progress.committed,
+                    );
+                }
+                if let Some(deadline) = status.drain_until_ms {
+                    println!("Signed drain deadline {deadline} ms since Unix epoch");
+                }
+                return Ok(());
+            }
+            #[cfg(not(all(unix, feature = "onion")))]
+            return Err("this build has no managed Onion rollover client".to_owned());
+        }
         if matches!(&target, Target::Node { .. })
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal()
@@ -578,6 +616,7 @@ mod tests {
 
     fn args(socket: Option<&str>, host: Option<&str>) -> AttachArgs {
         AttachArgs {
+            rollover_preflight: false,
             session: None,
             socket: socket.map(PathBuf::from),
             host: host.map(str::to_owned),

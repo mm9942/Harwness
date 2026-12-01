@@ -11,6 +11,7 @@ pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4627;
 pub const MAX_OFFER_LIFETIME_MS: u64 = 72 * 60 * 60 * 1000;
 pub const PROBE_PATH: &str = "/v1/onion-rollover/probe";
 pub const STATE_PATH: &str = "/v1/onion-rollover/state";
+pub const COMMITTED_PATH: &str = "/v1/onion-rollover/committed";
 
 pub type Digest = [u8; 32];
 pub type RotationId = [u8; 16];
@@ -146,6 +147,113 @@ pub struct CandidateResponse {
 pub struct HandoverState {
     pub offer: SignedOffer,
     pub decision: Option<SignedDecision>,
+    pub progress: HandoverProgress,
+}
+
+/// Informational only. The client must still validate its own pin and the
+/// signed offer and decision before taking any route action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoverProgress {
+    pub required: u16,
+    pub staged: u16,
+    pub committed: u16,
+}
+
+/// Exact post-commit acknowledgment carried by the enrolled recipient's
+/// authenticated candidate connection. It is not a signature or route grant.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommittedAck {
+    pub version: u16,
+    pub scope: RouteScope,
+    pub candidate: RouteVersion,
+    pub rotation_id: RotationId,
+    pub offer_digest: Digest,
+    pub decision_digest: Digest,
+    pub checkpoint: Digest,
+}
+
+impl CommittedAck {
+    pub fn from_transition(
+        offer: &RouteOffer,
+        decision: &RouteDecision,
+        anchor: Digest,
+    ) -> Result<Self, ShapeError> {
+        let offer_digest = offer.commitment()?;
+        if !matches!(decision.kind, DecisionKind::Commit { .. })
+            || offer_digest != decision.offer_digest
+            || offer.rotation_id != decision.rotation_id
+            || offer.candidate.generation != decision.candidate_generation
+            || anchor == [0; 32]
+        {
+            return Err(ShapeError::Field);
+        }
+        let decision_digest = decision.commitment()?;
+        let checkpoint = pin_checkpoint(
+            anchor,
+            decision_digest,
+            decision_digest,
+            offer.candidate.generation,
+            None,
+        );
+        Ok(Self {
+            version: VERSION,
+            scope: offer.scope.clone(),
+            candidate: offer.candidate.clone(),
+            rotation_id: offer.rotation_id,
+            offer_digest,
+            decision_digest,
+            checkpoint,
+        })
+    }
+
+    pub fn from_wire(bytes: &[u8]) -> Result<Self, ShapeError> {
+        let value: Self = decode(bytes)?;
+        value.commitment()?;
+        Ok(value)
+    }
+
+    pub fn commitment(&self) -> Result<Digest, ShapeError> {
+        if self.version != VERSION {
+            return Err(ShapeError::Version);
+        }
+        if self.rotation_id == [0; 16]
+            || self.offer_digest == [0; 32]
+            || self.decision_digest == [0; 32]
+            || self.checkpoint == [0; 32]
+        {
+            return Err(ShapeError::Field);
+        }
+        let mut bytes = b"harw:onion-rollover:committed-ack:v1\0".to_vec();
+        bytes.extend(VERSION.to_be_bytes());
+        self.scope.append(&mut bytes)?;
+        self.candidate.append(&mut bytes)?;
+        bytes.extend(self.rotation_id);
+        bytes.extend(self.offer_digest);
+        bytes.extend(self.decision_digest);
+        bytes.extend(self.checkpoint);
+        Ok(digest(&bytes))
+    }
+
+    pub fn read_path(&self) -> Result<String, ShapeError> {
+        let commitment = blake3::Hash::from_bytes(self.commitment()?);
+        Ok(format!("{COMMITTED_PATH}?id={commitment}"))
+    }
+}
+
+pub fn committed_receipt_id(query: &str) -> Option<Digest> {
+    let hex = query.strip_prefix("id=")?;
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    blake3::Hash::from_hex(hex)
+        .ok()
+        .map(|value| *value.as_bytes())
 }
 
 impl HandoverState {
@@ -154,6 +262,16 @@ impl HandoverState {
             return Err(ShapeError::Field);
         }
         let value: Self = serde_json::from_slice(bytes).map_err(|_| ShapeError::Field)?;
+        if value.progress.required == 0
+            || value.progress.staged > value.progress.required
+            || value.progress.committed > value.progress.staged
+            || (value.progress.committed > 0
+                && !value.decision.as_ref().is_some_and(|decision| {
+                    matches!(decision.decision.kind, DecisionKind::Commit { .. })
+                }))
+        {
+            return Err(ShapeError::Field);
+        }
         value.offer.offer.transcript()?;
         check_signature_length(&value.offer.signature)?;
         if let Some(decision) = &value.decision {

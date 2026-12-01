@@ -110,12 +110,27 @@ enum RemoteTarget {
         profile: ConnectionProfile,
         route: RoutePolicy,
     },
+    #[cfg(feature = "onion")]
+    Managed(crate::ManagedRolloverTarget),
+}
+
+impl RemoteTarget {
+    fn is_onion(&self) -> bool {
+        match self {
+            Self::Node { route, .. } => *route == RoutePolicy::OnionOnly,
+            #[cfg(feature = "onion")]
+            Self::Managed(_) => true,
+            Self::Unix(_) => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for RemoteBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let route = self.target.as_ref().map(|target| match target {
             RemoteTarget::Unix(_) => "unix",
+            #[cfg(feature = "onion")]
+            RemoteTarget::Managed(_) => "managed onion",
             RemoteTarget::Node { route, .. } => match route {
                 RoutePolicy::DirectOptIn => "direct",
                 RoutePolicy::OnionOnly => "onion",
@@ -189,6 +204,16 @@ impl RemoteBuilder {
         self
     }
 
+    /// Use the exact independently enrolled managed Onion route. The
+    /// durable pin is checked when connecting and an enrolled handover can
+    /// be applied before acquiring the Session connection.
+    #[cfg(feature = "onion")]
+    #[must_use]
+    pub fn managed_onion(mut self, target: &crate::ManagedRolloverTarget) -> Self {
+        self.target = Some(RemoteTarget::Managed(target.clone()));
+        self
+    }
+
     /// Anzeigename dieses Clients (Anwesenheit und Protokoll des Hosts).
     #[must_use]
     pub fn label(mut self, label: impl Into<String>) -> Self {
@@ -240,36 +265,35 @@ impl RemoteBuilder {
                     ),
                 });
             }
-            if !matches!(
-                &target,
-                RemoteTarget::Node {
-                    route: RoutePolicy::OnionOnly,
-                    ..
-                }
-            ) {
+            if !target.is_onion() {
                 return Err(SdkError::Config {
                     detail: "the embedded client profile requires an explicitly configured Onion client route"
                         .to_owned(),
                 });
             }
         }
-        let (connection, origin) = match target {
+        let (port, origin) = match target {
             RemoteTarget::Unix(socket) => (
-                connect_unix(socket, options)
+                RemotePort::new(connect_unix(socket, options)
                     .await
                     .map_err(|error| SdkError::Session {
                         detail: error.to_string(),
-                    })?,
+                    })?),
                 RemoteSource::local(),
             ),
             RemoteTarget::Node {
                 context,
                 profile,
                 route,
-            } => context.connect(&profile, route, options).await?,
+            } => {
+                let (connection, origin) = context.connect(&profile, route, options).await?;
+                (RemotePort::new(connection), origin)
+            }
+            #[cfg(feature = "onion")]
+            RemoteTarget::Managed(target) => target.connect(options).await?,
         };
         Ok(RemoteHarwness {
-            port: Arc::new(RemotePort::new(connection)),
+            port: Arc::new(port),
             origin,
             approvals: self.approvals,
             label: self.label,

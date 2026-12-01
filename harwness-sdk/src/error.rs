@@ -63,6 +63,9 @@ pub enum SdkError {
     /// An authenticated node connection attempt failed.
     #[cfg(feature = "remote")]
     RemoteConnect(crate::RemoteConnectError),
+    /// An opted-in Onion rollover could not establish its exact durable route.
+    #[cfg(feature = "onion")]
+    Rollover(crate::RolloverError),
     /// An operation or stream on an authenticated session connection failed.
     #[cfg(feature = "remote")]
     RemoteCall(crate::RemoteCallErrorKind),
@@ -148,6 +151,8 @@ impl fmt::Display for SdkError {
             Self::RemoteConnect(error) => {
                 write!(f, "harwness-sdk: remote connection failed: {error}")
             }
+            #[cfg(feature = "onion")]
+            Self::Rollover(error) => write!(f, "harwness-sdk: Onion rollover failed: {error}"),
             #[cfg(feature = "remote")]
             Self::RemoteCall(kind) => write!(f, "harwness-sdk: remote session failed: {kind:?}"),
             #[cfg(feature = "remote")]

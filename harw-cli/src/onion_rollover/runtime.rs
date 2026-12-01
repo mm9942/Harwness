@@ -3,8 +3,8 @@ use std::time::Duration;
 use harw_node_listener::{
     StreamIntake,
     rollover::{
-        CommittedRoutes, RolloverAdmission, RolloverAdmissionOwner, RolloverProbeOwner,
-        RolloverProbeRoute,
+        CommitReceiptAction, CommitReceiptRequest, CommittedRoutes, RolloverAdmission,
+        RolloverAdmissionOwner, RolloverProbeOwner, RolloverProbeRoute,
     },
 };
 use harw_node_transport::{NodeIdentity, NodeVerifier, node_key_fingerprint};
@@ -12,9 +12,12 @@ use harw_onion::{
     OnionCandidatePublisher, OnionServer, OnionServerConfig, OnionServiceId, OnionServiceManager,
     OnionServiceSpec, OnionSupervisor,
 };
-use harw_protocol::onion_rollover::HandoverState;
+use harw_protocol::onion_rollover::{HandoverProgress, HandoverState};
 use harw_types::NodeId;
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
 use super::{
     store::{View, checkpoint},
@@ -165,7 +168,7 @@ impl ConfiguredRollover {
         spec: OnionServiceSpec,
     ) -> Result<RunningRollover> {
         let view = self.journal.current()?;
-        let (owner, gate) = RolloverAdmissionOwner::from_durable_routes(
+        let (owner, gate, mut receipts) = RolloverAdmissionOwner::from_durable_routes(
             self.journal.scope().clone(),
             routes(&view, false, false),
         )
@@ -215,6 +218,7 @@ impl ConfiguredRollover {
                 &mut primary,
                 &mut candidate,
                 &mut probe_owner,
+                &mut receipts,
             );
             let result = tokio::select! {
                 biased;
@@ -237,8 +241,15 @@ impl ConfiguredRollover {
                     retire_candidate(&mut candidate, &mut probe_owner).await;
                 }
             }
-            if self.journal.current().is_ok() {
-                let _ = stop.wait_for(|requested| *requested).await;
+            while self.journal.current().is_ok() {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|requested| *requested) => break,
+                    request = receipts.recv() => {
+                        let Some(request) = request else { break; };
+                        self.receipt(request, &owner, false, false).await;
+                    }
+                }
             }
             drop(owner);
             drop(probe_owner);
@@ -268,6 +279,7 @@ impl ConfiguredRollover {
         primary: &mut Option<OnionSupervisor>,
         candidate: &mut Option<OnionCandidatePublisher>,
         probe_owner: &mut Option<RolloverProbeOwner>,
+        receipts: &mut mpsc::Receiver<CommitReceiptRequest>,
     ) -> Result<()> {
         let view = self.journal.current()?;
         let Some(proposal) = self.proposal.clone() else {
@@ -342,10 +354,23 @@ impl ConfiguredRollover {
         let remaining =
             |until_ms: u64| now_ms().map(|now| Duration::from_millis(until_ms.saturating_sub(now)));
         let expires = offer.offer.expires_at_ms;
-        let Some(publication) = publisher
-            .wait_published(PUBLICATION_BUDGET.min(remaining(expires)?))
-            .await
-        else {
+        let publication = {
+            let attempt = publisher.wait_published(PUBLICATION_BUDGET.min(remaining(expires)?));
+            tokio::pin!(attempt);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = predecessor.retired() => break None,
+                    resolved = &mut attempt => break resolved,
+                    request = receipts.recv() => {
+                        let Some(request) = request else { break None; };
+                        self.receipt(request, owner, false, false).await;
+                        self.journal.current()?;
+                    }
+                }
+            }
+        };
+        let Some(publication) = publication else {
             self.abort(owner)?;
             retire_candidate(candidate, probe_owner).await;
             return Ok(());
@@ -359,9 +384,15 @@ impl ConfiguredRollover {
         let probe = probe_owner
             .as_ref()
             .ok_or("candidate probe owner is missing")?;
-        let wait = async {
-            loop {
-                probe.wait_for_probe().await;
+        let deadline = tokio::time::sleep(remaining(expires)?);
+        tokio::pin!(deadline);
+        let decision = loop {
+            tokio::select! {
+                biased;
+                () = predecessor.retired() => break None,
+                () = publication.retired() => break None,
+                () = &mut deadline => break None,
+                () = probe.wait_for_probe() => {
                 let Some(staging) = probe.staged() else {
                     continue;
                 };
@@ -377,8 +408,9 @@ impl ConfiguredRollover {
                         continue;
                     }
                 };
+                owner.replace_durable_routes(routes(&self.journal.current()?, true, false));
                 if !proposal.commit_on_staged {
-                    std::future::pending::<()>().await;
+                    continue;
                 }
                 match self
                     .journal
@@ -392,19 +424,18 @@ impl ConfiguredRollover {
                     )
                     .await
                 {
-                    Ok(decision) => return Ok::<_, &'static str>(decision),
+                    Ok(decision) => break Some(decision),
                     Err(_) => {
                         self.journal.current()?;
                     }
                 }
+                }
+                request = receipts.recv() => {
+                    let Some(request) = request else { break None; };
+                    self.receipt(request, owner, true, false).await;
+                    self.journal.current()?;
+                }
             }
-        };
-        let decision = tokio::select! {
-            biased;
-            () = predecessor.retired() => None,
-            () = publication.retired() => None,
-            () = tokio::time::sleep(remaining(expires)?) => None,
-            result = wait => Some(result?),
         };
         let Some(decision) = decision else {
             self.abort(owner)?;
@@ -417,7 +448,26 @@ impl ConfiguredRollover {
         let DecisionKind::Commit { drain_until_ms } = decision.decision.kind else {
             return Err("rollover cutover did not carry a drain deadline");
         };
-        tokio::time::sleep(remaining(drain_until_ms)?).await;
+        let drain = tokio::time::sleep(remaining(drain_until_ms)?);
+        tokio::pin!(drain);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut drain => break,
+                request = receipts.recv() => {
+                    let Some(request) = request else { break; };
+                    self.receipt(request, owner, false, true).await;
+                    self.journal.current()?;
+                }
+            }
+        }
+        let confirmed = self.journal.current()?.last_confirmed;
+        tracing::info!(
+            required = 1,
+            staged = 1,
+            committed = u8::from(confirmed),
+            "signed Onion drain deadline reached"
+        );
         if let Some(old) = primary.take() {
             old.stop_and_join().await;
         }
@@ -433,6 +483,33 @@ impl ConfiguredRollover {
             .map_err(|_| "could not confirm exact predecessor retirement")?;
         owner.replace_durable_routes(routes(&self.journal.current()?, false, false));
         Ok(())
+    }
+
+    async fn receipt(
+        &mut self,
+        request: CommitReceiptRequest,
+        owner: &RolloverAdmissionOwner,
+        expose_pending: bool,
+        drain: bool,
+    ) {
+        let (action, responder) = request.into_parts();
+        let response = match action {
+            CommitReceiptAction::Read(id) => self.journal.read_confirmation(id).map_err(|_| ()),
+            CommitReceiptAction::Confirm(evidence) => match evidence.verify().await {
+                Some(ack) => self
+                    .journal
+                    .confirm_committed(ack)
+                    .map(Some)
+                    .map_err(|_| ()),
+                None => Err(()),
+            },
+        };
+        if response.as_ref().is_ok_and(Option::is_some)
+            && let Ok(view) = self.journal.current()
+        {
+            owner.replace_durable_routes(routes(&view, expose_pending, drain));
+        }
+        let _ = responder.send(response);
     }
 
     fn abort(&mut self, owner: &RolloverAdmissionOwner) -> Result<()> {
@@ -534,6 +611,11 @@ fn routes(view: &View, expose_pending: bool, drain: bool) -> CommittedRoutes {
         handover = Some(HandoverState {
             offer: offer.clone(),
             decision: None,
+            progress: HandoverProgress {
+                required: 1,
+                staged: u16::from(view.staged),
+                committed: 0,
+            },
         });
     } else if let Some((offer, answer)) = &view.last {
         if drain && let DecisionKind::Commit { drain_until_ms } = answer.decision.kind {
@@ -542,6 +624,11 @@ fn routes(view: &View, expose_pending: bool, drain: bool) -> CommittedRoutes {
         handover = Some(HandoverState {
             offer: offer.clone(),
             decision: Some(answer.clone()),
+            progress: HandoverProgress {
+                required: 1,
+                staged: u16::from(view.last_staged),
+                committed: u16::from(view.last_confirmed),
+            },
         });
     }
     CommittedRoutes {

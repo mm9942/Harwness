@@ -618,7 +618,11 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 )))
             });
         };
-        if matches!(request.uri().path(), harw_protocol::onion_rollover::PROBE_PATH | harw_protocol::onion_rollover::STATE_PATH) {
+        if matches!(
+            request.uri().path(),
+            harw_protocol::onion_rollover::PROBE_PATH | harw_protocol::onion_rollover::STATE_PATH
+                | harw_protocol::onion_rollover::COMMITTED_PATH
+        ) {
             #[cfg(feature = "onion-rollover")]
             if let Some(rollover) = self.rollover.clone() {
                 let handler = Arc::clone(&self.handler);

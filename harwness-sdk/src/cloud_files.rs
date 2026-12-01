@@ -30,6 +30,7 @@ enum Carrier {
     Context(NodeContext),
     #[cfg(feature = "cloud-files-shared-carrier")]
     Pinned(OnionConnector),
+    Managed(Arc<harw_session_remote::rollover::MountedRollover>),
 }
 
 /// A reviewed profile using a pinned, independently admitted Files connection.
@@ -57,36 +58,46 @@ impl CloudFilesClient {
         }
     }
 
+    /// Use the exact managed journal for new visits. Previously issued
+    /// tickets stay tied to their original connection and are never replayed.
+    pub fn from_managed_rollover(
+        profile: ConnectionProfile,
+        owner: Arc<harw_session_remote::rollover::MountedRollover>,
+    ) -> std::result::Result<Self, crate::RolloverError> {
+        if !owner.matches_profile(&profile.0) {
+            return Err(crate::RolloverError::Scope);
+        }
+        Ok(Self { profile, carrier: Carrier::Managed(owner) })
+    }
+
     /// Start a new independent visit. References and tickets from other
     /// connections are invalid here, including when revisiting the same node.
     ///
     /// # Errors
     /// A missing route, unauthenticated peer or unmounted Files capability refuses the visit.
     pub async fn connect(&self) -> Result<CloudFilesVisit> {
-        let connector = match &self.carrier {
-            Carrier::Context(context) => context
-                .onion_connector()
-                .await
-                .map_err(|_| CloudFilesError::Unavailable)?,
-            #[cfg(feature = "cloud-files-shared-carrier")]
-            Carrier::Pinned(connector) => connector,
-        };
         let mut options = ConnectOptions::new("Harwness Cloud Files");
         options.requested_caps = Some(ClientCaps::NONE);
         options.features = vec![features::CLOUD_FILES_V1.to_owned()];
         let stop = ConnectCancellation::new();
-        let connection = Box::pin(connector.connect_files(&self.profile.0, options, &stop))
-            .await
-            .map_err(|failure| match failure.kind() {
-                harw_session_remote::ConnectFailureKind::PinMismatch => {
-                    CloudFilesError::IdentityChanged
-                }
-                harw_session_remote::ConnectFailureKind::AuthorityDenied
-                | harw_session_remote::ConnectFailureKind::AuthorityRevoked => {
-                    CloudFilesError::NotShared
-                }
-                _ => CloudFilesError::Unavailable,
-            })?;
+        let port = match &self.carrier {
+            Carrier::Context(context) => {
+                let connector = context.onion_connector().await.map_err(|_| CloudFilesError::Unavailable)?;
+                self.connect_pinned(connector, options, &stop).await?
+            }
+            #[cfg(feature = "cloud-files-shared-carrier")]
+            Carrier::Pinned(connector) => self.connect_pinned(connector, options, &stop).await?,
+            Carrier::Managed(owner) => {
+                owner.synchronize(&stop).await.map_err(managed_failure)?;
+                let purpose = crate::rollover::unique_purpose().map_err(managed_failure)?;
+                let connection = owner.acquire_channel(
+                    harw_protocol::channel::ClientChannel::Files, &purpose, options,
+                    tokio::time::Instant::now() + RPC_TIMEOUT, &stop,
+                ).await.map_err(managed_failure)?;
+                RemotePort::from_rollover(connection, owner.clone())
+            }
+        };
+        let connection = port.connection();
         let hello = connection.hello_ack();
         if connection.authenticated_node() != Some(self.profile.0.node_id()) {
             connection.abort_transport();
@@ -108,9 +119,34 @@ impl CloudFilesClient {
         Ok(CloudFilesVisit(Arc::new(Visit {
             source,
             stop,
-            port: RemotePort::new(connection),
+            port,
             serial: Mutex::new(()),
         })))
+    }
+
+    async fn connect_pinned(
+        &self, connector: &harw_session_remote::OnionConnector, options: ConnectOptions,
+        stop: &ConnectCancellation,
+    ) -> Result<RemotePort> {
+        Box::pin(connector.connect_files(&self.profile.0, options, stop)).await
+            .map(RemotePort::new).map_err(connect_failure)
+    }
+}
+
+fn connect_failure(failure: harw_session_remote::ConnectFailure) -> CloudFilesError {
+    match failure.kind() {
+        harw_session_remote::ConnectFailureKind::PinMismatch => CloudFilesError::IdentityChanged,
+        harw_session_remote::ConnectFailureKind::AuthorityDenied
+        | harw_session_remote::ConnectFailureKind::AuthorityRevoked => CloudFilesError::NotShared,
+        _ => CloudFilesError::Unavailable,
+    }
+}
+
+fn managed_failure(error: crate::RolloverError) -> CloudFilesError {
+    match error {
+        crate::RolloverError::Scope => CloudFilesError::IdentityChanged,
+        crate::RolloverError::Connect(failure) => connect_failure(failure),
+        _ => CloudFilesError::Unavailable,
     }
 }
 

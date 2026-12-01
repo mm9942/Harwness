@@ -1,5 +1,9 @@
 use super::*;
-use harw_protocol::onion_rollover::{HandoverState, MAX_ROLLOVER_STATE, STATE_PATH};
+use harw_protocol::onion_rollover::{
+    COMMITTED_PATH, CommittedAck, HandoverState, MAX_ROLLOVER_STATE, STATE_PATH,
+    committed_receipt_id,
+};
+use tokio::sync::{mpsc, oneshot};
 
 /// State published internally by the local controller after a verified read
 /// of its durable journal. A listener uses it only on a sealed Onion ingress.
@@ -20,13 +24,79 @@ pub struct RolloverAdmissionOwner(watch::Sender<CommittedRoutes>);
 pub struct RolloverAdmission {
     scope: Arc<RouteScope>,
     routes: watch::Receiver<CommittedRoutes>,
+    receipts: mpsc::Sender<CommitReceiptRequest>,
+}
+
+pub struct CommitReceiptRequest {
+    action: CommitReceiptAction,
+    result: oneshot::Sender<Result<Option<CommittedAck>, ()>>,
+}
+
+pub enum CommitReceiptAction {
+    Read(Digest),
+    Confirm(AuthenticatedCommitAck),
+}
+
+impl CommitReceiptRequest {
+    pub fn into_parts(
+        self,
+    ) -> (
+        CommitReceiptAction,
+        oneshot::Sender<Result<Option<CommittedAck>, ()>>,
+    ) {
+        (self.action, self.result)
+    }
+}
+
+/// Created solely from a current member's authenticated candidate request.
+pub struct AuthenticatedCommitAck {
+    ack: CommittedAck,
+    route: ScopedPublication,
+    listener: ListenerAdmission,
+    witness: OwnerProcessChannelBinding,
+    identity: ClientIdentity,
+    host: Arc<SessionHost>,
+}
+
+impl AuthenticatedCommitAck {
+    pub async fn verify(&self) -> Option<&CommittedAck> {
+        let current = || {
+            self.listener.enabled()
+                && self.route.mutating()
+                && self.witness.is_live()
+                && !self.witness.is_dialer()
+                && matches_version(&self.ack.candidate, &self.route.publication)
+        };
+        if !current()
+            || !self
+                .host
+                .verify_rollover_recipient(
+                    &self.identity,
+                    self.ack.scope.enrollment_revision,
+                    self.ack.scope.policy_revision,
+                )
+                .await
+                .ok()?
+            || !current()
+        {
+            return None;
+        }
+        Some(&self.ack)
+    }
 }
 
 impl RolloverAdmissionOwner {
     pub fn from_durable_routes(
         scope: RouteScope,
         routes: CommittedRoutes,
-    ) -> Result<(Self, RolloverAdmission), ListenerError> {
+    ) -> Result<
+        (
+            Self,
+            RolloverAdmission,
+            mpsc::Receiver<CommitReceiptRequest>,
+        ),
+        ListenerError,
+    > {
         scope.commitment().map_err(|_| ListenerError::UnknownPeer)?;
         if scope.plane != RolloverPlane::Client
             || scope.service != CLIENT_ONION_SERVICE
@@ -35,12 +105,15 @@ impl RolloverAdmissionOwner {
             return Err(ListenerError::UnknownPeer);
         }
         let (owner, routes) = watch::channel(routes);
+        let (receipts, requests) = mpsc::channel(8);
         Ok((
             Self(owner),
             RolloverAdmission {
                 scope: Arc::new(scope),
                 routes,
+                receipts,
             },
+            requests,
         ))
     }
 
@@ -146,6 +219,9 @@ impl ScopedPublication {
                 None => missing(),
             };
         }
+        if request.uri().path() == COMMITTED_PATH {
+            return self.receipt_request(handler, listener, request).await;
+        }
         if request.method() != Method::GET
             || request
                 .uri()
@@ -175,6 +251,81 @@ impl ScopedPublication {
             return missing();
         }
         json_response(body)
+    }
+
+    async fn receipt_request(
+        &self,
+        handler: &UpgradeHandler,
+        listener: &ListenerAdmission,
+        request: Request<Incoming>,
+    ) -> Response<NodeBody> {
+        let missing = || box_response(status(StatusCode::NOT_FOUND, ""));
+        let denied = || box_response(status(StatusCode::FORBIDDEN, ""));
+        let unavailable = || box_response(status(StatusCode::SERVICE_UNAVAILABLE, ""));
+        let scope = &self.admission.scope;
+        let Some(witness) = owner_process_channel_binding_of(&request) else {
+            return denied();
+        };
+        let Some(identity) = current_member(handler, scope, &witness).await else {
+            return denied();
+        };
+        let action = if request.method() == Method::GET {
+            let Some(id) = request.uri().query().and_then(committed_receipt_id) else {
+                return missing();
+            };
+            CommitReceiptAction::Read(id)
+        } else if request.method() == Method::POST && request.uri().query().is_none() {
+            if !self.mutating() {
+                return denied();
+            }
+            let collect = Limited::new(request.into_body(), MAX_ROLLOVER_MESSAGE).collect();
+            let Ok(Ok(bytes)) = tokio::time::timeout(PROBE_BUDGET, collect).await else {
+                return box_response(status(StatusCode::BAD_REQUEST, ""));
+            };
+            let Ok(ack) = CommittedAck::from_wire(&bytes.to_bytes()) else {
+                return box_response(status(StatusCode::BAD_REQUEST, ""));
+            };
+            if &ack.scope != scope.as_ref()
+                || !matches_version(&ack.candidate, &self.publication)
+                || !witness.is_live()
+                || !self.mutating()
+                || !listener.enabled()
+            {
+                return denied();
+            }
+            CommitReceiptAction::Confirm(AuthenticatedCommitAck {
+                ack,
+                route: self.clone(),
+                listener: listener.clone(),
+                witness: witness.clone(),
+                identity,
+                host: Arc::clone(&handler.host),
+            })
+        } else {
+            return missing();
+        };
+        let (result, outcome) = oneshot::channel();
+        if self
+            .admission
+            .receipts
+            .try_send(CommitReceiptRequest { action, result })
+            .is_err()
+        {
+            return unavailable();
+        }
+        match tokio::time::timeout(PROBE_BUDGET, outcome).await {
+            Ok(Ok(Ok(Some(ack)))) => {
+                if !self.controls()
+                    || !listener.enabled()
+                    || !member_is_current(handler, scope, &witness).await
+                {
+                    return denied();
+                }
+                serde_json::to_vec(&ack).map_or_else(|_| unavailable(), json_response)
+            }
+            Ok(Ok(Ok(None))) => missing(),
+            _ => unavailable(),
+        }
     }
 }
 

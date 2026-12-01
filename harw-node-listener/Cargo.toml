@@ -12,7 +12,7 @@ rust-version.workspace = true
 live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion"]
 # Opt-in integration fixture for the actual internal Onion publication and upgrade.
 live-onion-internal = ["onion-internal", "harw-onion/service", "harw-session-remote/onion"]
-live-onion-rollover = ["onion-rollover", "harw-onion/service"]
+live-onion-rollover = ["onion-rollover", "harw-onion/service", "harw-session-remote/onion"]
 onion-internal = ["harw-session-ws/private-payload-logs", "dep:harw-onion", "dep:serde_json"]
 onion-files = ["dep:harw-onion", "harw-session-host/onion-files"]
 onion-rollover = ["onion-files", "dep:aws-lc-rs", "dep:serde_json"]

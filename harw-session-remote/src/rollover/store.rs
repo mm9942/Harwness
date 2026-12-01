@@ -440,10 +440,22 @@ impl RoutePinStore {
         }
         let mut replay = Replay::new(enrollment)?;
         let mut retains = retained.is_none_or(|value| value == replay.checkpoint());
+        #[cfg(feature = "onion")]
+        let mut committed = None;
         for row in &doc.history {
             replay.reserve(enrollment, &row.offer)?;
             retains |= retained.is_some_and(|value| value == replay.checkpoint());
             replay.decide(enrollment, &row.offer, &row.decision)?;
+            #[cfg(feature = "onion")]
+            if matches!(row.decision.decision.kind, DecisionKind::Commit { .. }) {
+                committed = Some(
+                    harw_protocol::onion_rollover::CommittedAck::from_transition(
+                        &row.offer.offer,
+                        &row.decision.decision,
+                        enrollment.root_digest,
+                    )?,
+                );
+            }
             retains |= retained.is_some_and(|value| value == replay.checkpoint());
         }
         if let Some(pending) = &doc.pending {
@@ -461,6 +473,8 @@ impl RoutePinStore {
             lineage: replay.lineage,
             high_water: replay.high_water,
             pending: doc.pending.clone(),
+            #[cfg(feature = "onion")]
+            committed,
             checkpoint,
         })
     }
