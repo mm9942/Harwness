@@ -1969,11 +1969,19 @@ impl RuntimeAssemblyBuilder {
             }
             _ => DiscoveryConfig::default(),
         };
-        let project = discover_project(&spec.cwd, &discovery_config).map_err(|error| {
-            RuntimeError::Discovery {
-                detail: format!("could not discover the project below the cwd: {error}"),
+        let worker_project_root = spec.embedded.as_deref()
+            .map(crate::EmbeddedAgent::worker_project_root)
+            .transpose()?.flatten();
+        let project = if let Some(root) = &worker_project_root {
+            if &spec.cwd != root {
+                return Err(RuntimeError::Sandbox { detail: "worker cwd does not match the mounted project snapshot".into() });
             }
-        })?;
+            ProjectContext { cwd: root.clone(), project_root: root.clone(), docs: Vec::new() }
+        } else {
+            discover_project(&spec.cwd, &discovery_config).map_err(|error| RuntimeError::Discovery {
+                detail: format!("could not discover the project below the cwd: {error}"),
+            })?
+        };
 
         // 2b. Projekt-Home nach Contract §3 (`harw_home::project`) —
         //     eigenständig von der Projekterkennung oben: jene speist den
@@ -6982,6 +6990,12 @@ fn build_spawner(
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     if let Some(exports) = child_model_exports {
         spawner = spawner.with_child_model_exports(exports);
+    }
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if child_backend.as_ref().is_some_and(|backend| backend.wants_project_export()) {
+        let root = crate::deployment::worker_project::pin_project_root(&spawn_context.sandbox)
+            .map_err(|error| RuntimeError::Sandbox { detail: error.to_string() })?;
+        spawner = spawner.with_child_project_root(root);
     }
     if let Some(backend) = child_backend {
         // Welle 6: der Freigabemodus der Wurzel, damit ein Job-Kind

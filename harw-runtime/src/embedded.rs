@@ -277,6 +277,80 @@ impl EmbeddedAgent {
         None
     }
 
+    /// Installs the owner-qualified project offer on the exact live mount.
+    ///
+    /// # Errors
+    /// The mount or the installed snapshot does not match.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub fn install_worker_project(
+        &self,
+        offer: crate::deployment::worker_project::WorkerProjectOffer,
+    ) -> RuntimeResult<()> {
+        let missing = || RuntimeError::Config {
+            detail: "worker project mount is unavailable".into(),
+        };
+        self.worker_mount
+            .as_ref()
+            .ok_or_else(missing)?
+            .install_project(&self.digest, self.root_id(), offer)
+            .map_err(|error| RuntimeError::Config {
+                detail: error.to_string(),
+            })
+    }
+
+    /// The exact mounted read-only project root, when explicitly exported.
+    ///
+    /// # Errors
+    /// The installed root changed.
+    pub fn worker_project_root(&self) -> RuntimeResult<Option<std::path::PathBuf>> {
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        if let Some(project) = self
+            .worker_mount
+            .as_ref()
+            .and_then(|mount| mount.project(&self.digest, self.root_id()))
+        {
+            return project
+                .root()
+                .map(|root| Some(root.to_path_buf()))
+                .map_err(|error| RuntimeError::Sandbox {
+                    detail: error.to_string(),
+                });
+        }
+        Ok(None)
+    }
+
+    /// Executes the existing read-only fs.read operation in this snapshot.
+    ///
+    /// # Errors
+    /// The call is outside the live mount or the runtime read rights.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub async fn read_worker_project_text(&self, name: &str) -> RuntimeResult<String> {
+        let refused = || RuntimeError::Sandbox {
+            detail: "worker project read is not admitted".into(),
+        };
+        if !self.rights().tools.contains("fs.read") {
+            return Err(refused());
+        }
+        let mount = self.worker_mount.as_ref().ok_or_else(refused)?;
+        let project = mount
+            .project(&self.digest, self.root_id())
+            .ok_or_else(refused)?;
+        let cancel = mount
+            .turn_token(&self.digest, self.root_id())
+            .ok_or_else(refused)?;
+        let output =
+            project
+                .read_text(name, cancel)
+                .await
+                .map_err(|error| RuntimeError::Sandbox {
+                    detail: error.to_string(),
+                })?;
+        if !mount.matches(&self.digest, self.root_id()) {
+            return Err(refused());
+        }
+        Ok(output)
+    }
+
     /// Selects a bundled agent as the root while retaining the parent's
     /// current permission ceiling.
     ///

@@ -20,6 +20,9 @@ use harw_node_transport::{
 use harw_runtime::deployment::worker_ipc::{
     AdmittedWorkerIpc, WorkerIpcOperation, container_identities, provisioned_identities,
 };
+use harw_runtime::deployment::worker_project::{
+    WorkerProjectOffer, WorkerProjectPolicy, WorkerProjectSnapshot,
+};
 use harw_tool_container::{
     ContainerPlan, HostPath, ImageRef, Profile, RunConfig, RunRequest, WORKER_BROKER_DST,
     WorkerBrokerSocket,
@@ -82,6 +85,7 @@ pub(crate) struct BrokeredWorker {
     pub(crate) mode: WorkerMode,
     pub(crate) offline_echo: bool,
     pub(crate) model_export: bool,
+    pub(crate) project_export: Option<WorkerProjectPolicy>,
     pub(crate) bundle_digest: String,
 }
 
@@ -347,10 +351,14 @@ pub(crate) async fn run(
     spec: &ChildRunSpec,
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
-    let outcome = if worker.model_export && !matches!(&worker.mode, WorkerMode::RequiredNative(_)) {
+    let outcome = if (worker.model_export || worker.project_export.is_some())
+        && !matches!(&worker.mode, WorkerMode::RequiredNative(_))
+    {
         Err(error(
-            "model export requires an enrolled native LocalBroker worker",
+            "worker exports require an enrolled native LocalBroker worker",
         ))
+    } else if worker.model_export && worker.project_export.is_some() {
+        Err(error("text model export cannot carry a project read tool"))
     } else {
         match &worker.mode {
             WorkerMode::Native => run_attempt(worker, None, manager, workspace, spec, io).await,
@@ -442,16 +450,35 @@ async fn run_attempt(
     if required.is_some_and(|native| native.agent != spec.agent_id) {
         return Err(error("native worker deployment does not admit this child"));
     }
+    let project = worker
+        .project_export
+        .as_ref()
+        .map(|policy| {
+            io.project_export()
+                .map(|grant| (grant, policy.clone(), spec.clone()))
+                .ok_or_else(|| error("worker project export has no admitted read scope"))
+        })
+        .transpose()?;
+    let direct_read = worker
+        .project_export
+        .as_ref()
+        .is_some_and(|policy| policy.read().is_some());
+    if direct_read && spec.budget.as_ref().and_then(|b| b.max_tool_calls) == Some(0) {
+        return Err(error("worker project read has no remaining tool budget"));
+    }
     let model_export = if worker.model_export {
         Some(WorkerModelBroker::prepare(spec, io)?)
     } else {
-        if required.is_some() && !worker.offline_echo {
+        if required.is_some() && !worker.offline_echo && !direct_read {
             return Err(error("required worker has no admitted provider export"));
         }
         None
     };
     let workspace = workspace.ok_or_else(|| error("worker needs a dedicated workspace"))?;
-    let parent = worker_staging_parent(&manager.config().state_dir, workspace, uid)?;
+    let bound_workspace = project.as_ref().map_or(workspace, |(grant, _, _)| {
+        grant.root.workspace.canonical_root()
+    });
+    let parent = worker_staging_parent(&manager.config().state_dir, bound_workspace, uid)?;
     let staging = tempfile::Builder::new()
         .prefix("attempt-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -474,7 +501,7 @@ async fn run_attempt(
     if required.is_some() {
         command.env("HARW_EMBEDDED_TRANSPORT_PROFILE", "local-broker");
     }
-    if worker.offline_echo && model_export.is_none() {
+    if worker.offline_echo && model_export.is_none() && !direct_read {
         command.arg("--offline-echo");
     }
     let launch = isolated_worker_launch(
@@ -491,7 +518,7 @@ async fn run_attempt(
         return Err(error("worker attempt cancelled before boot"));
     }
     let required_worker = required.cloned();
-    let staging = tokio::task::spawn_blocking(move || {
+    let (staging, project_export) = tokio::task::spawn_blocking(move || {
         if let Some(native) = required_worker {
             native.stage(&executable)?;
         } else {
@@ -499,7 +526,12 @@ async fn run_attempt(
             std::fs::copy("/proc/self/exe", &executable)?;
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500))?;
         }
-        Ok::<_, SetupError>(staging)
+        let project = project
+            .map(|(grant, policy, spec)| {
+                WorkerProjectSnapshot::stage(grant, &spec, &policy, staging.path())
+            })
+            .transpose()?;
+        Ok::<_, SetupError>((staging, project))
     })
     .await??;
     // Keep ownership through startup even if the caller's biased cancellation
@@ -542,16 +574,27 @@ async fn run_attempt(
     let mount = required.map(|native| native.bundle);
     let bundle = mount.map(|digest| digest.to_string());
     let expected_bundle = bundle.as_deref().unwrap_or(&worker.bundle_digest);
+    let scoped_spec = project_export.as_ref().map(|_| {
+        let mut scoped = spec.clone();
+        scoped.rights = harw_core::child_backend::ChildBackendRights {
+            tools: ["fs.read".to_owned()].into_iter().collect(),
+            ..Default::default()
+        };
+        scoped
+    });
     let result = match broker {
         Ok(broker) => {
             drive_attempt(
                 broker,
-                spec,
+                scoped_spec.as_ref().unwrap_or(spec),
                 io,
                 expected_bundle,
                 mount,
                 Some(&job.status),
-                model_export,
+                AttemptExports {
+                    model: model_export,
+                    project: project_export,
+                },
             )
             .await
         }
@@ -561,6 +604,12 @@ async fn run_attempt(
     result
 }
 
+#[derive(Default)]
+struct AttemptExports {
+    model: Option<WorkerModelBroker>,
+    project: Option<WorkerProjectSnapshot>,
+}
+
 async fn drive_attempt(
     broker: AdmittedWorkerIpc,
     spec: &ChildRunSpec,
@@ -568,7 +617,7 @@ async fn drive_attempt(
     expected_bundle: &str,
     mount: Option<ArtifactDigest>,
     record: Option<&harw_tool_job::JobStatus>,
-    model_export: Option<WorkerModelBroker>,
+    exports: AttemptExports,
 ) -> Result<ChildRunOutcome, SetupError> {
     Ok(broker
         .run(
@@ -584,7 +633,7 @@ async fn drive_attempt(
                         .map_err(io::Error::other)??;
                     }
                     let operation = channel.operation();
-                    if let Some(model) = &model_export {
+                    if let Some(model) = &exports.model {
                         model.attach(operation.clone());
                     }
                     let (read, mut write) = tokio::io::split(channel);
@@ -593,7 +642,7 @@ async fn drive_attempt(
                         operation,
                         expected_hello: (spec.agent_id.as_str(), *expected_bundle),
                         native_record: *record,
-                        model_export,
+                        exports,
                     };
                     Ok(drive_protocol(&mut write, &mut reader, spec, *io).await)
                 })
@@ -670,7 +719,7 @@ async fn run_container_attempt(
                 &deployment.bundle_digest,
                 None,
                 None,
-                None,
+                AttemptExports::default(),
             )
             .await
         }
@@ -845,12 +894,35 @@ struct BrokerFrames<'a, R> {
     operation: WorkerIpcOperation,
     expected_hello: (&'a str, &'a str),
     native_record: Option<&'a harw_tool_job::JobStatus>,
-    model_export: Option<WorkerModelBroker>,
+    exports: AttemptExports,
 }
 
 impl<R: AsyncBufRead + Unpin + Send> ProtocolLines for BrokerFrames<'_, R> {
     fn take_model_export(&mut self) -> Option<WorkerModelBroker> {
-        self.model_export.take()
+        self.exports.model.take()
+    }
+
+    fn project_offer(&self) -> io::Result<Option<WorkerProjectOffer>> {
+        self.exports
+            .project
+            .as_ref()
+            .map(|project| {
+                self.operation.admit()?;
+                let job = self.native_record.ok_or_else(|| {
+                    io::Error::other("project export lacks its native job record")
+                })?;
+                project.offer(job)
+            })
+            .transpose()
+    }
+
+    fn project_read(&self) -> io::Result<Option<&str>> {
+        let Some(project) = &self.exports.project else {
+            return Ok(None);
+        };
+        self.operation.admit()?;
+        project.check_current()?;
+        Ok(project.read())
     }
 
     async fn next_line(&mut self) -> Result<Option<String>, FrameReadError> {
@@ -875,6 +947,9 @@ impl<R: AsyncBufRead + Unpin + Send> ProtocolLines for BrokerFrames<'_, R> {
     }
 
     fn on_result(&mut self) -> io::Result<()> {
+        if let Some(project) = &self.exports.project {
+            project.check_current()?;
+        }
         self.operation.record_protocol_handoff()?;
         if let Some(record) = self.native_record {
             persist_milestone(record, "broker-handoff")?;
@@ -1011,33 +1086,65 @@ mod tests {
     #[ignore = "requires a disposable nonroot delegated cgroup and the built runner binary"]
     async fn required_native_worker_runs_through_the_real_mounted_job_owner()
     -> Result<(), SetupError> {
-        run_required_worker(false).await
+        run_required_worker(FixtureCase::Offline).await
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable nonroot delegated cgroup and the built runner binary"]
     async fn required_native_worker_consumes_the_admitted_parent_model_over_ipc()
     -> Result<(), SetupError> {
-        run_required_worker(true).await
+        run_required_worker(FixtureCase::Provider).await
     }
 
-    async fn run_required_worker(model_export: bool) -> Result<(), SetupError> {
+    #[tokio::test]
+    #[ignore = "requires a disposable nonroot delegated cgroup and the built runner binary"]
+    async fn required_native_worker_reads_the_owner_snapshot_without_a_model()
+    -> Result<(), SetupError> {
+        run_required_worker(FixtureCase::Project).await
+    }
+
+    #[derive(Clone, Copy)]
+    enum FixtureCase {
+        Offline,
+        Provider,
+        Project,
+    }
+
+    async fn run_required_worker(case: FixtureCase) -> Result<(), SetupError> {
         use harw_agent_compiler::{AgentInput, Compiler, CompilerEnv, CompilerOptions};
         use harw_command::{HostPortOptions, JobCommandPort};
         use harw_core::child_backend::{
             ChildAnswerFuture, ChildBackend, ChildBackendRights, ChildModelAdmission,
-            ChildModelExport, ChildModelRoute,
+            ChildModelExport, ChildModelRoute, ChildProjectGrant, ChildProjectRoot,
         };
-        use harw_types::{SessionId, cancel::CancelToken};
+        use harw_types::{SessionId, Timestamp, cancel::CancelToken};
+
+        let model_export = matches!(case, FixtureCase::Provider);
+        let project_read = matches!(case, FixtureCase::Project);
+        let offline_echo = !project_read;
 
         struct FixtureIo {
             parent: SessionId,
             child: SessionId,
             role: String,
             model_export: bool,
+            project: Option<ChildProjectRoot>,
+            cancel: CancelToken,
+            expires: Timestamp,
         }
 
         impl ChildIo for FixtureIo {
+            fn project_export(&self) -> Option<ChildProjectGrant> {
+                Some(ChildProjectGrant {
+                    root: self.project.clone()?,
+                    parent: self.parent.clone(),
+                    child: self.child.clone(),
+                    role: self.role.clone(),
+                    cancel: self.cancel.clone(),
+                    expires_at: self.expires,
+                })
+            }
+
             fn model_export(&self, admission: ChildModelAdmission) -> Option<ChildModelExport> {
                 self.model_export.then(|| ChildModelExport {
                     route: ChildModelRoute {
@@ -1149,21 +1256,48 @@ admitted = ["fs.read"]
             Arc::new(harw_tool_job::NoopNotifier),
             port,
         )?;
-        let backend = crate::job_child_backend::JobChildBackend::new(manager.clone(), true)
+        let project_export = if project_read {
+            std::fs::write(
+                project.join("approved.txt"),
+                b"worker read approved project bytes\n",
+            )?;
+            std::fs::write(project.join("private.txt"), b"outside snapshot")?;
+            Some(WorkerProjectPolicy::parse(
+                r#"{"files":["approved.txt"],"read":"approved.txt"}"#,
+            )?)
+        } else {
+            None
+        };
+        let project_scope = if project_read {
+            let sandbox =
+                harw_runtime::sandbox::root_sandbox(harw_runtime::EntryKind::OneShot, &project)?;
+            Some(ChildProjectRoot {
+                workspace: sandbox.workspace().clone(),
+                directory: Arc::new(std::fs::File::open(sandbox.workspace().canonical_root())?),
+            })
+        } else {
+            None
+        };
+        let backend = crate::job_child_backend::JobChildBackend::new(manager.clone(), offline_echo)
             .with_workspace_root(project)
             .with_brokered_worker(BrokeredWorker {
                 mode: WorkerMode::RequiredNative(enrolled),
-                offline_echo: true,
+                offline_echo,
                 model_export,
+                project_export,
                 bundle_digest: ArtifactDigest::of(b"independent parent").to_string(),
             });
         let parent = SessionId::new();
         let child = SessionId::new();
+        let cancel = CancelToken::new();
         let caller = FixtureIo {
             parent: parent.clone(),
             child: child.clone(),
             role: worker_agent.clone(),
             model_export,
+            project: project_scope,
+            cancel: cancel.clone(),
+            expires: Timestamp::now().checked_add(Duration::from_secs(60))?,
         };
         let outcome = tokio::time::timeout(
             Duration::from_secs(40),
@@ -1175,13 +1309,21 @@ admitted = ["fs.read"]
                     task: "mounted worker echo".to_owned(),
                     context: None,
                     continue_from: None,
-                    rights: ChildBackendRights::default(),
-                    budget: model_export.then(|| harw_agent_dsl::ir_v2::Budget {
-                        max_tokens: Some(4096),
+                    rights: if project_read {
+                        ChildBackendRights {
+                            tools: ["fs.read".to_owned()].into_iter().collect(),
+                            ..Default::default()
+                        }
+                    } else {
+                        ChildBackendRights::default()
+                    },
+                    budget: (model_export || project_read).then(|| harw_agent_dsl::ir_v2::Budget {
+                        max_tokens: model_export.then_some(4096),
+                        max_tool_calls: project_read.then_some(1),
                         ..Default::default()
                     }),
                     live_mode: false,
-                    cancel: CancelToken::new(),
+                    cancel,
                 },
                 &caller,
             ),
@@ -1220,12 +1362,24 @@ admitted = ["fs.read"]
             ))
             .into());
         }
-        let expected = if model_export {
-            "encrypted parent model export"
-        } else {
-            "offline echo"
+        let expected = match case {
+            FixtureCase::Offline => "offline echo",
+            FixtureCase::Provider => "encrypted parent model export",
+            FixtureCase::Project => "worker read approved project bytes\n",
         };
         assert_eq!(outcome.text.as_deref(), Some(expected));
+        if project_read {
+            assert_eq!(outcome.usage.tool_calls, 1);
+            let staged = record
+                .meta
+                .cwd
+                .as_deref()
+                .ok_or_else(|| error("worker lost its staged cwd"))?;
+            assert!(
+                !Path::new(staged).exists(),
+                "terminal worker stage survived cleanup"
+            );
+        }
         assert!(record.meta.state.is_terminal());
         assert!(ready);
         assert!(handoff);

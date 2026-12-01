@@ -217,6 +217,8 @@ async fn run_child_async(
     let mut mode = harwness_sdk::Mode::Plan;
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     let mut model_replies: ModelReplies = None;
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    let mut project_offered = false;
     #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
     let model_replies: ModelReplies = ();
 
@@ -241,10 +243,63 @@ async fn run_child_async(
         };
         match decode_line::<ParentToChild>(&line) {
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            Ok(ParentToChild::ProjectSnapshot { offer }) => {
+                if mount_cancellation.is_none() || project_offered || model_replies.is_some() {
+                    return fail_with(
+                        outbound_tx,
+                        writer,
+                        "unexpected worker project offer".to_owned(),
+                    )
+                    .await;
+                }
+                if let Err(error) = ctx.agent.install_worker_project(offer) {
+                    return fail_with(outbound_tx, writer, error.to_string()).await;
+                }
+                project_offered = true;
+            }
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            Ok(ParentToChild::ReadProjectFile { path }) => {
+                let Some(attempt) = mount_cancellation.as_ref().filter(|_| project_offered) else {
+                    return fail_with(
+                        outbound_tx,
+                        writer,
+                        "project read requires the exact mounted worker".to_owned(),
+                    )
+                    .await;
+                };
+                let Some(parent) = parent_rights.as_ref() else {
+                    return fail_with(
+                        outbound_tx,
+                        writer,
+                        "Rights must precede project read".to_owned(),
+                    )
+                    .await;
+                };
+                let rights = effective_child_rights(
+                    own_ceiling(&child_ir.permissions, &ctx.args.flags),
+                    parent,
+                    budget.as_ref(),
+                );
+                if rights.budget.as_ref().and_then(|b| b.max_tool_calls) == Some(0) {
+                    return fail_with(
+                        outbound_tx,
+                        writer,
+                        "project read has no remaining tool budget".to_owned(),
+                    )
+                    .await;
+                }
+                let agent = match ctx.agent.for_agent(&agent_id) {
+                    Ok(agent) => agent.with_rights(rights),
+                    Err(error) => return fail_with(outbound_tx, writer, error.to_string()).await,
+                };
+                return run_project_read(&agent, &path, attempt, &mut stdin, outbound_tx, writer)
+                    .await;
+            }
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
             Ok(ParentToChild::TextModelV1) => {
                 let Some(attempt) = mount_cancellation
                     .as_ref()
-                    .filter(|_| model_replies.is_none())
+                    .filter(|_| model_replies.is_none() && !project_offered)
                 else {
                     return fail_with(
                         outbound_tx,
@@ -482,6 +537,42 @@ async fn run_child_async(
         // The peer process stays live until it can be checked at handoff.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(8), stdin.next_frame()).await;
     }
+    ExitCode::SUCCESS
+}
+
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+async fn run_project_read(
+    agent: &harw_runtime::EmbeddedAgent,
+    path: &str,
+    attempt: &CancelToken,
+    stdin: &mut StdinFrames<impl AsyncRead + Unpin>,
+    outbound: mpsc::UnboundedSender<ChildToParent>,
+    writer: tokio::task::JoinHandle<()>,
+) -> ExitCode {
+    let result = tokio::select! {
+        biased;
+        _ = stdin.next_frame() => {
+            attempt.cancel(CancelReason::LeaseLost);
+            return ExitCode::FAILURE;
+        }
+        result = agent.read_worker_project_text(path) => result,
+    };
+    let text = match result {
+        Ok(text) => text,
+        Err(error) => return fail_with(outbound, writer, error.to_string()).await,
+    };
+    let _ = outbound.send(ChildToParent::Result {
+        status: ChildResultStatus::Completed,
+        text: Some(text),
+        usage: ChildUsage {
+            tool_calls: 1,
+            ..ChildUsage::default()
+        },
+        continuation: None,
+    });
+    drop(outbound);
+    let _ = writer.await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), stdin.next_frame()).await;
     ExitCode::SUCCESS
 }
 

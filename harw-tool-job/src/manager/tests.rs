@@ -531,13 +531,29 @@ async fn isolated_worker_binds_a_real_peer_on_a_delegated_host() -> TestResult {
         .map_err(ctx("stage directory"))?;
     let socket = stage.join("broker.sock");
     let listener = UnixListener::bind(&socket).map_err(ctx("attempt socket"))?;
+    let view = stage.join("project-snapshot");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&view)
+        .map_err(ctx("fixture project snapshot"))?;
+    std::fs::write(view.join("approved.txt"), b"approved snapshot")
+        .map_err(ctx("fixture projected file"))?;
     let executable = stage.join("runner");
     std::fs::write(
         &executable,
         r#"#!/bin/sh
 exec /usr/bin/python3 -c '
-import os, socket, sys
+import errno, os, socket, sys
 assert os.statvfs(".").f_flag & os.ST_RDONLY
+path = "project-snapshot/approved.txt"
+assert open(path, "rb").read() == b"approved snapshot"
+try:
+    unexpected_write = os.open(path, os.O_WRONLY)
+except OSError as error:
+    assert error.errno in (errno.EROFS, errno.EACCES)
+else:
+    os.close(unexpected_write)
+    raise RuntimeError("snapshot admitted a writable descriptor")
 peer = socket.socket(socket.AF_UNIX)
 peer.connect(sys.stdin.readline().rstrip("\n"))
 peer.sendall(b"readonly")

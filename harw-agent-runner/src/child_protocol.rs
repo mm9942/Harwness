@@ -58,6 +58,14 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParentToChild {
+    /// The current native job owner's verified read-only project package.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    ProjectSnapshot {
+        offer: harw_runtime::deployment::worker_project::WorkerProjectOffer,
+    },
+    /// A single explicit owner-selected file read in the mounted package.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    ReadProjectFile { path: String },
     /// The live owner has an admitted text-only model route on this mount.
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     TextModelV1,

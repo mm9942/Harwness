@@ -62,6 +62,7 @@ pub(crate) enum ChildBrokerDeployment {
     Enabled {
         mode: crate::brokered_child::WorkerMode,
         model_export: bool,
+        project_export: Option<harw_runtime::deployment::worker_project::WorkerProjectPolicy>,
     },
 }
 
@@ -91,14 +92,35 @@ pub(crate) fn configured_child_broker(
                             ));
                         }
                     };
-                if model_export
+                let project_export = match std::env::var("HARW_EMBEDDED_CHILD_PROJECT_EXPORT") {
+                    Err(std::env::VarError::NotPresent) => None,
+                    Ok(raw) => Some(
+                        harw_runtime::deployment::worker_project::WorkerProjectPolicy::parse(&raw)
+                            .map_err(|error| RunnerError::Usage(error.to_string()))?,
+                    ),
+                    _ => {
+                        return Err(RunnerError::Usage(
+                            "invalid child project export configuration".into(),
+                        ));
+                    }
+                };
+                if (model_export || project_export.is_some())
                     && !matches!(&mode, crate::brokered_child::WorkerMode::RequiredNative(_))
                 {
                     return Err(RunnerError::Usage(
-                        "model export requires an enrolled native LocalBroker worker".into(),
+                        "worker exports require an enrolled native LocalBroker worker".into(),
                     ));
                 }
-                Ok(ChildBrokerDeployment::Enabled { mode, model_export })
+                if model_export && project_export.is_some() {
+                    return Err(RunnerError::Usage(
+                        "text model export cannot carry a project read tool".into(),
+                    ));
+                }
+                Ok(ChildBrokerDeployment::Enabled {
+                    mode,
+                    model_export,
+                    project_export,
+                })
             }
             #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
             Err(RunnerError::Usage(
@@ -194,6 +216,11 @@ impl RunnerContext {
             context: "read the current working directory",
             source,
         })?;
+        let cwd = self
+            .agent
+            .worker_project_root()
+            .map_err(RunnerError::Runtime)?
+            .unwrap_or(cwd);
         let mut builder = Harwness::builder()
             .embedded(self.agent.clone())
             .embedded_transport(self.configured_transport.map(sdk_transport_profile))
@@ -288,12 +315,18 @@ impl RunnerContext {
             None => backend,
         };
         #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-        if let ChildBrokerDeployment::Enabled { mode, model_export } = &self.brokered_children {
+        if let ChildBrokerDeployment::Enabled {
+            mode,
+            model_export,
+            project_export,
+        } = &self.brokered_children
+        {
             return Ok(Arc::new(backend.with_brokered_worker(
                 crate::brokered_child::BrokeredWorker {
                     mode: mode.clone(),
                     offline_echo: self.args.offline_echo,
                     model_export: *model_export,
+                    project_export: project_export.clone(),
                     bundle_digest: self.agent.digest().to_string(),
                 },
             )));

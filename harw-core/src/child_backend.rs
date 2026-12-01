@@ -71,6 +71,32 @@ pub struct ChildModelExport {
     pub role: String,
 }
 
+/// The runtime's retained descriptor for a resolved workspace. Captured
+/// before child execution, from the parent's actual sandbox binding.
+#[derive(Clone)]
+pub struct ChildProjectRoot {
+    pub workspace: harw_authority::WorkspaceBinding,
+    pub directory: Arc<std::fs::File>,
+}
+
+/// Read-only project scope for the exact running child and its parent.
+pub struct ChildProjectGrant {
+    pub root: ChildProjectRoot,
+    pub parent: SessionId,
+    pub child: SessionId,
+    pub role: String,
+    pub cancel: CancelToken,
+    pub expires_at: harw_types::Timestamp,
+}
+
+impl ChildProjectGrant {
+    /// Whether this admission can still authorize staging or delivery.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        !self.cancel.is_cancelled() && harw_types::Timestamp::now() < self.expires_at
+    }
+}
+
 /// Rights a child run may use: the child's current effective rights as the
 /// parent's runtime sees them — exactly what the same child would get
 /// in-process (its tool surface after the parent-authority cut, its sandbox,
@@ -148,6 +174,11 @@ pub struct ChildRunSpec {
 pub trait ChildIo: Send + Sync {
     /// Offers a fixed, no-fallback model route for the current admitted run.
     fn model_export(&self, _admission: ChildModelAdmission) -> Option<ChildModelExport> {
+        None
+    }
+
+    /// Returns a pinned read scope from the current admitted child lineage.
+    fn project_export(&self) -> Option<ChildProjectGrant> {
         None
     }
 
@@ -260,6 +291,11 @@ pub struct ChildRunOutcome {
 /// a successfully-returned [`ChildRunOutcome`], so the caller always gets a
 /// journal-mappable end cause instead of an opaque error.
 pub trait ChildBackend: Send + Sync {
+    /// Whether trusted deployment asks this runtime to pin its project root.
+    fn wants_project_export(&self) -> bool {
+        false
+    }
+
     /// Runs `spec` to completion (or to a non-regular end), relaying
     /// activity through `io` as it happens.
     fn run<'a>(&'a self, spec: ChildRunSpec, io: &'a dyn ChildIo) -> ChildBackendFuture<'a>;

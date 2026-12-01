@@ -46,6 +46,8 @@ enum Script {
         allowed: bool,
         found: Arc<std::sync::atomic::AtomicBool>,
     },
+    /// Checks the project view of a real admitted backend child.
+    InspectProjectExport { allowed: bool },
 }
 
 /// Backend-Doppel: zeichnet jede [`ChildRunSpec`] auf und spielt je Lauf
@@ -112,6 +114,25 @@ impl ChildBackend for FakeBackend {
                         None,
                         None,
                     )
+                }
+                Some(Script::InspectProjectExport { allowed }) => {
+                    let export = io.project_export();
+                    assert_eq!(export.is_some(), allowed);
+                    if let Some(export) = export {
+                        assert_eq!(export.parent, spec.parent);
+                        assert_eq!(export.child, spec.child);
+                        assert_eq!(export.role, spec.agent_id);
+                        assert!(spec.rights.tools.contains("fs.read"));
+                        assert!(export.is_current());
+                        assert!(
+                            export
+                                .root
+                                .directory
+                                .metadata()
+                                .is_ok_and(|stat| stat.is_dir())
+                        );
+                    }
+                    outcome(ChildRunStatus::Completed, None, None)
                 }
                 Some(Script::InspectModelExport { allowed, found }) => {
                     let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -351,6 +372,35 @@ async fn model_exports_bind_the_current_admitted_backend_child() -> TestResult {
             .await
             .map_err(|error| TestError::Unexpected(error.message))?;
         assert!(found.load(Ordering::Acquire));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_view_requires_the_current_admitted_child_read_scope() -> TestResult {
+    use crate::child_backend::ChildProjectRoot;
+    for allowed in [false, true] {
+        let fixture = backend_fixture(vec![Script::InspectProjectExport { allowed }], None)?;
+        let spawner = if allowed {
+            let (_, scope) = in_process_surface(&fixture)?;
+            let workspace = scope.workspace().clone();
+            let directory = std::fs::File::open(workspace.canonical_root())
+                .map_err(ctx("fixture pinned workspace"))?;
+            fixture.spawner.with_child_project_root(ChildProjectRoot {
+                workspace,
+                directory: Arc::new(directory),
+            })
+        } else {
+            fixture.spawner
+        };
+        spawner
+            .run_child(
+                &fixture.child,
+                &InMemoryStateStore::new(),
+                TurnInput::default(),
+            )
+            .await
+            .map_err(|error| TestError::Unexpected(error.message))?;
     }
     Ok(())
 }

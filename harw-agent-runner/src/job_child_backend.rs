@@ -290,6 +290,16 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
 }
 
 impl<S: ChildProcessSpawner> ChildBackend for JobChildBackend<S> {
+    fn wants_project_export(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        return self
+            .brokered_worker
+            .as_ref()
+            .is_some_and(|worker| worker.project_export.is_some());
+        #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+        false
+    }
+
     fn run<'a>(&'a self, spec: ChildRunSpec, io: &'a dyn ChildIo) -> ChildBackendFuture<'a> {
         Box::pin(async move {
             match &self.job_manager {
@@ -673,6 +683,18 @@ pub(crate) trait ProtocolLines {
         None
     }
 
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    fn project_offer(
+        &self,
+    ) -> std::io::Result<Option<harw_runtime::deployment::worker_project::WorkerProjectOffer>> {
+        Ok(None)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    fn project_read(&self) -> std::io::Result<Option<&str>> {
+        Ok(None)
+    }
+
     fn next_line(
         &mut self,
     ) -> impl std::future::Future<Output = Result<Option<String>, FrameReadError>> + Send;
@@ -774,6 +796,20 @@ pub(crate) async fn drive_protocol(
         crash_if_stream_ended!();
     }
 
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    match stdout_lines.project_offer() {
+        Ok(Some(offer)) => {
+            if write_frame(stdin, &ParentToChild::ProjectSnapshot { offer })
+                .await
+                .is_err()
+            {
+                crash_if_stream_ended!();
+            }
+        }
+        Ok(None) => {}
+        Err(error) => return failed_outcome(error.to_string()),
+    }
+
     // Rights, then the task itself.
     if write_frame(
         stdin,
@@ -815,17 +851,20 @@ pub(crate) async fn drive_protocol(
     {
         crash_if_stream_ended!();
     }
-    if write_frame(
-        stdin,
-        &ParentToChild::Task {
-            task: spec.task.clone(),
-            context: spec.context.clone(),
-            continue_from: spec.continue_from.clone(),
+    let task = ParentToChild::Task {
+        task: spec.task.clone(),
+        context: spec.context.clone(),
+        continue_from: spec.continue_from.clone(),
+    };
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    let task = match stdout_lines.project_read() {
+        Ok(Some(path)) => ParentToChild::ReadProjectFile {
+            path: path.to_owned(),
         },
-    )
-    .await
-    .is_err()
-    {
+        Ok(None) => task,
+        Err(error) => return failed_outcome(error.to_string()),
+    };
+    if write_frame(stdin, &task).await.is_err() {
         crash_if_stream_ended!();
     }
 
@@ -1150,6 +1189,7 @@ mod tests {
             mode: crate::brokered_child::WorkerMode::Native,
             offline_echo: true,
             model_export: false,
+            project_export: None,
             bundle_digest: "fixture".to_owned(),
         });
         let spec = spec(harw_types::cancel::CancelToken::new());

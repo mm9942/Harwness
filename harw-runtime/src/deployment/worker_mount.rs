@@ -91,6 +91,7 @@ struct Lease {
     deadline: Instant,
     cancellation: CancelToken,
     model: OnceLock<Arc<dyn harw_core::ModelProvider>>,
+    project: OnceLock<Arc<super::worker_project::MountedWorkerProject>>,
 }
 
 /// The connection-bound evidence a LocalBroker worker presents to its
@@ -145,6 +146,29 @@ impl WorkerMountEvidence {
     ) -> Option<Arc<dyn harw_core::ModelProvider>> {
         self.current(bundle, child)?.model.get().cloned()
     }
+
+    pub(crate) fn install_project(
+        &self,
+        bundle: &ArtifactDigest,
+        child: &str,
+        offer: super::worker_project::WorkerProjectOffer,
+    ) -> io::Result<()> {
+        self.current(bundle, child).ok_or_else(refused)?;
+        let project = super::worker_project::MountedWorkerProject::verify(offer)?;
+        self.current(bundle, child)
+            .ok_or_else(refused)?
+            .project
+            .set(Arc::new(project))
+            .map_err(|_| refused())
+    }
+
+    pub(crate) fn project(
+        &self,
+        bundle: &ArtifactDigest,
+        child: &str,
+    ) -> Option<Arc<super::worker_project::MountedWorkerProject>> {
+        self.current(bundle, child)?.project.get().cloned()
+    }
 }
 
 async fn request_mount_grant(
@@ -197,6 +221,7 @@ async fn request_mount_grant(
         deadline,
         cancellation: CancelToken::new(),
         model: OnceLock::new(),
+        project: OnceLock::new(),
     })
 }
 
@@ -417,6 +442,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(2),
             cancellation: harw_types::cancel::CancelToken::new(),
             model: OnceLock::new(),
+            project: OnceLock::new(),
         });
         let evidence = WorkerMountEvidence(Arc::downgrade(&lease));
         let pending = evidence
@@ -442,6 +468,7 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(10),
                 cancellation: CancelToken::new(),
                 model: OnceLock::new(),
+                project: OnceLock::new(),
             },
         );
         let evidence = mounted.evidence();
@@ -475,6 +502,7 @@ mod tests {
                 deadline: Instant::now() + ttl,
                 cancellation: CancelToken::new(),
                 model: OnceLock::new(),
+                project: OnceLock::new(),
             },
         );
         let evidence = mounted.evidence();
@@ -531,6 +559,7 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(2),
                 cancellation: CancelToken::new(),
                 model: OnceLock::new(),
+                project: OnceLock::new(),
             })
         };
         let lease = make_lease();

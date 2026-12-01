@@ -1147,6 +1147,30 @@ impl crate::child_backend::ChildIo for ControllerChildIo<'_> {
         })
     }
 
+    fn project_export(&self) -> Option<crate::child_backend::ChildProjectGrant> {
+        let root = self.spawner.child_project_root.as_ref()?;
+        let record = self.spawner.child_record(&self.child)?;
+        if record.status != ChildStatus::Running || record.role != self.role {
+            return None;
+        }
+        let sandbox = self.spawner.child_sandbox(&record.child)?;
+        if sandbox.workspace() != &root.workspace
+            || !sandbox.permissions().contains(harw_authority::Permission::ReadWorkspace)
+            || !self.spawner.backend_rights(&record.child, &record.parent).tools.contains("fs.read")
+        {
+            return None;
+        }
+        let grant = crate::child_backend::ChildProjectGrant {
+            root: root.clone(),
+            cancel: self.spawner.child_cancel_token(&record.child)?,
+            parent: record.parent,
+            child: record.child,
+            role: record.role,
+            expires_at: record.lease_expires_at,
+        };
+        grant.is_current().then_some(grant)
+    }
+
     fn on_event(&self, event_json: serde_json::Value) {
         let observer = self.spawner.progress_observer();
         observer.on_progress(&self.child);
@@ -2560,6 +2584,7 @@ pub struct ManagedAgentSpawner {
     /// existing behavior unchanged.
     child_backend: Option<Arc<dyn crate::child_backend::ChildBackend>>,
     child_model_exports: Option<crate::child_backend::ChildModelExportFactory>,
+    child_project_root: Option<crate::child_backend::ChildProjectRoot>,
     /// Freigabemodus der Wurzel dieses Baums (dieselbe Zelle, der die
     /// Kind-Ketten über `ApprovalModeCell::follower` folgen). Liest er
     /// [`harw_extension_api::ApprovalMode::FullAccess`], bekommt ein über [`Self::child_backend`]
@@ -3322,6 +3347,7 @@ impl ManagedAgentSpawner {
             // Wave 3, part 3C.
             child_backend: None,
             child_model_exports: None,
+            child_project_root: None,
             approval_mode: None,
         }
     }
@@ -3338,6 +3364,13 @@ impl ManagedAgentSpawner {
         backend: Arc<dyn crate::child_backend::ChildBackend>,
     ) -> Self {
         self.child_backend = Some(backend);
+        self
+    }
+
+    /// Retains the parent assembly's resolved project root for admitted children.
+    #[must_use]
+    pub fn with_child_project_root(mut self, root: crate::child_backend::ChildProjectRoot) -> Self {
+        self.child_project_root = Some(root);
         self
     }
 
