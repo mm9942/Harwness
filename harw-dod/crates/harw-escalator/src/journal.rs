@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 
 use harw_dod_sentinel::spool::SpoolId;
-use harw_dod_warden_proto::{AuthorizationBody, FreezeLedgerCursor};
+use harw_dod_warden_proto::AuthorizationBody;
 use harw_types::ContentDigest;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -39,8 +39,6 @@ pub(super) struct Entry {
     pub administrator_uid: Option<u32>,
     pub authorization: AuthorizationBody,
     pub submission_started: bool,
-    #[serde(default)]
-    pub before: Option<FreezeLedgerCursor>,
     pub outcome: Outcome,
 }
 

@@ -185,8 +185,8 @@
 use std::sync::Mutex;
 
 use harw_dod_warden_proto::{
-    CgroupKernelId, CgroupTarget, Denial, FreezeLedgerCursor, FreezeReceipt, FreezeReceiptQuery,
-    KeyRing, VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply, WardenRequest,
+    CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery, KeyRing,
+    VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply, WardenRequest,
     WardenResponse,
 };
 use jiff::{SignedDuration, Timestamp};
@@ -579,24 +579,12 @@ impl Warden {
         }
     }
 
-    /// Reads the durable ledger anchor before an independently approved submission.
-    pub fn freeze_cursor(&self) -> WardenResult<FreezeLedgerCursor> {
-        self.state.actions().freeze_cursor()
-    }
-
-    /// Queries one durable timed-Freeze outcome, serialized with effect admission.
+    /// Queries the durable terminal result of a timed Freeze.
     #[must_use]
-    pub fn freeze_receipt(
-        &self,
-        query: &FreezeReceiptQuery,
-        clock: impl FnOnce() -> Timestamp,
-    ) -> FreezeReceipt {
-        let Ok(_guard) = self.enforcement.lock() else {
-            return FreezeReceipt::Unknown;
-        };
+    pub fn freeze_receipt(&self, query: &FreezeReceiptQuery) -> FreezeReceipt {
         self.state
             .actions()
-            .freeze_receipt(query, clock())
+            .freeze_receipt(query)
             .unwrap_or(FreezeReceipt::Unknown)
     }
 
@@ -2142,6 +2130,30 @@ mod tests {
     }
 
     // -- Ausführung und Ledger ---------------------------------------------------
+
+    #[test]
+    fn test_pending_freeze_stays_unknown_across_backward_clock_step() -> TestResult {
+        use std::cell::Cell;
+
+        let fixture = Fixture::new()?;
+        let policy = all_actions_policy(&["harw.slice"], DenyList::builtin())?;
+        let warden = Warden::new(fixture.parts(ring(&[("escalator", KEY_OLD)])?, policy)?);
+        let action = freeze()?;
+        let mut planned = body(&action, EscalationStage::RuleTriggered, Some(30), 18)?;
+        let before_expiry = at(0)?;
+        planned.expires_at = at(1)?;
+        let clock = Cell::new(planned.expires_at);
+        let lookup = FreezeReceiptQuery::new(planned.clone());
+        let queued = signed(KEY_OLD, "escalator", &action, planned)?;
+
+        let receipt_while_queued = warden.freeze_receipt(&lookup);
+        assert!(ledger_events(&fixture)?.is_empty());
+        clock.set(before_expiry);
+        assert!(executed(&warden.handle_with_clock(&queued, || clock.get())));
+        assert_eq!(receipt_while_queued, FreezeReceipt::Unknown);
+        assert_eq!(warden.freeze_receipt(&lookup), FreezeReceipt::Executed);
+        Ok(())
+    }
 
     #[test]
     fn test_request_waiting_for_enforcement_cannot_use_pre_lock_time() -> TestResult {

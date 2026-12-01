@@ -64,7 +64,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_dod_warden::Warden;
-use harw_dod_warden_proto::{Denial, FreezeLedgerCursorRequest, FreezeReceiptQuery, WardenReply};
+use harw_dod_warden_proto::{Denial, FreezeReceiptQuery, WardenReply};
 use harw_macros::HarwError;
 
 use crate::peer::PeerGate;
@@ -242,19 +242,8 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
         }
         Ok(Some(request_bytes)) => {
             // This branch is reached only after the existing kernel peer UID gate.
-            if serde_json::from_slice::<FreezeLedgerCursorRequest>(request_bytes)
-                .is_ok_and(|query| query.requested())
-            {
-                if let Ok(cursor) = warden.freeze_cursor() {
-                    if let Err(error) = send_payload(connection, serde_json::to_vec(&cursor), false)
-                    {
-                        tracing::debug!(error = %error, "could not deliver the freeze ledger cursor");
-                    }
-                }
-                return;
-            }
             if let Ok(query) = serde_json::from_slice::<FreezeReceiptQuery>(request_bytes) {
-                let receipt = warden.freeze_receipt(&query, jiff::Timestamp::now);
+                let receipt = warden.freeze_receipt(&query);
                 if let Err(error) = send_payload(connection, serde_json::to_vec(&receipt), false) {
                     tracing::debug!(error = %error, "could not deliver the exact freeze receipt");
                 }

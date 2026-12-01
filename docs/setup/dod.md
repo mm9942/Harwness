@@ -411,7 +411,8 @@ and incomplete records remain available for review.
 Run the same command with the same spool ID to read its existing receipt,
 including after a service restart. An unresolved intent is retained and
 reconciled against the Warden's durable action ledger by exact nonce and
-authorization. A recovered execution receipt records historical execution.
+authorization. A missing terminal record leaves the outcome unresolved,
+including after the displayed deadline. A recovered execution receipt records historical execution.
 The 30-second hold may already have expired.
 
 The independent approver listener requires Linux socket-bound peer pidfds

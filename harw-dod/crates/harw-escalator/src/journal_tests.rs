@@ -77,7 +77,6 @@ fn entry(digest: ContentDigest, nonce: u8) -> Result<Entry, Box<dyn std::error::
             expires_at: Timestamp::from_second(135)?,
         },
         submission_started: false,
-        before: None,
         outcome: Outcome::Unresolved,
     })
 }

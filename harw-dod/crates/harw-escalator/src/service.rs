@@ -14,10 +14,9 @@ use harw_dod_sentinel::spool::{SpoolId, VerifiedSpoolReader};
 use harw_dod_signals::{Hardness, Severity};
 use harw_dod_warden::trust::{FileSecrecy, TrustRules, read_trusted_file};
 use harw_dod_warden_proto::{
-    AuthorizationBody, CgroupKernelId, CgroupTarget, Denial, FreezeLedgerCursor,
-    FreezeLedgerCursorRequest, FreezeReceipt, FreezeReceiptQuery, KeyId, ProofKey,
-    SignedAuthorization, WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply, WardenRequest,
-    WardenResponse,
+    AuthorizationBody, CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery,
+    KeyId, ProofKey, SignedAuthorization, WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply,
+    WardenRequest, WardenResponse,
 };
 use harw_fsutil::{OpenMode, open_beneath, open_dir_nofollow};
 use harw_types::{ApprovalActor, CgroupId, ContentDigest};
@@ -649,10 +648,6 @@ fn dispatch(
         "polkit-requester:uid:{}:proposal:{}",
         peer.uid, proposal.digest
     );
-    let before = match freeze_cursor(policy.file.warden_uid) {
-        Ok(before) => before,
-        Err(_) => return Ok(Outcome::Denied),
-    };
     let issued_at = Timestamp::now();
     let Some(expires_sec) = proof_expiry(issued_at.as_second(), proposal.expires_at) else {
         return Ok(Outcome::Denied);
@@ -695,7 +690,6 @@ fn dispatch(
         administrator_uid: None,
         authorization: ticket,
         submission_started: false,
-        before: Some(before),
         outcome: Outcome::Unresolved,
     };
     let digest = record.digest();
@@ -708,7 +702,7 @@ fn dispatch(
     } else {
         Outcome::Denied
     };
-    if outcome == Outcome::Unresolved && Timestamp::now() >= entry.authorization.expires_at {
+    if outcome == Outcome::Unresolved {
         return Ok(reconcile(journal, digest, &entry, policy));
     }
     if journal.finish(digest, outcome).is_err() {
@@ -800,17 +794,13 @@ fn reconcile(journal: &Journal, digest: ContentDigest, entry: &Entry, policy: &P
     }
     let lookup = || -> Result<FreezeReceipt> {
         let peer = connect_warden(policy.file.warden_uid)?;
-        let mut lookup = FreezeReceiptQuery::new(entry.authorization.clone());
-        if let Some(before) = entry.before.clone() {
-            lookup = lookup.since(before);
-        }
+        let lookup = FreezeReceiptQuery::new(entry.authorization.clone());
         warden_exchange(&peer, &serde_json::to_vec(&lookup)?)
     };
     let outcome = if entry.submission_started {
         match lookup() {
             Ok(FreezeReceipt::Executed) => Outcome::RecordedExecution,
             Ok(FreezeReceipt::Failed) => Outcome::RecordedFailure,
-            Ok(FreezeReceipt::NoEffect) => Outcome::NoEffect,
             _ => return Outcome::Unresolved,
         }
     } else {
@@ -822,18 +812,6 @@ fn reconcile(journal: &Journal, digest: ContentDigest, entry: &Entry, policy: &P
         return Outcome::Unresolved;
     }
     outcome
-}
-
-fn freeze_cursor(warden_uid: u32) -> Result<FreezeLedgerCursor> {
-    let peer = connect_warden(warden_uid)?;
-    let cursor: FreezeLedgerCursor = warden_exchange(
-        &peer,
-        &serde_json::to_vec(&FreezeLedgerCursorRequest::new())?,
-    )?;
-    if cursor.owner_epoch == [0; 16] || cursor.head.parse::<ContentDigest>().is_err() {
-        return Err(denied().into());
-    }
-    Ok(cursor)
 }
 
 fn connect_warden(warden_uid: u32) -> Result<std::os::fd::OwnedFd> {
