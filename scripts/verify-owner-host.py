@@ -20,6 +20,8 @@ from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 CGROUP_MOUNT = Path("/sys/fs/cgroup")
+CGROUP_CONTROLLERS = ("cpu", "memory", "pids")
+CGROUP_LIMITS = {"pids.max": "256", "memory.max": "2147483648", "memory.swap.max": "0"}
 ROOT_HOME = Path("/root")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -220,6 +222,9 @@ class Fixture:
     def setup(self):
         self.home_fd = os.open(ROOT_HOME, DIR_FLAGS)
         self.parent_fd = os.open(self.parent, DIR_FLAGS)
+        parent_controls = read_at(self.parent_fd, "cgroup.subtree_control", 4096)[0].decode().split()
+        require(set(CGROUP_CONTROLLERS) <= set(parent_controls),
+                "Delegated parent must provide cpu, memory, and pids controllers")
         os.mkdir(self.name, 0o700, dir_fd=self.home_fd)
         self.created_root = True
         self.root_fd = os.open(self.name, DIR_FLAGS, dir_fd=self.home_fd)
@@ -228,6 +233,16 @@ class Fixture:
         self.created_group = True
         self.group_fd = os.open(self.name, DIR_FLAGS, dir_fd=self.parent_fd)
         group_meta(self.parent_fd, self.name, self.group_fd)
+        require(not read_at(self.group_fd, "cgroup.procs", 4096)[0].strip(),
+                "The fixture must enable controllers before admitting processes")
+        for control, value in CGROUP_LIMITS.items():
+            write_at(self.group_fd, control, f"{value}\n".encode())
+            require(read_at(self.group_fd, control, 4096)[0].decode().strip() == value,
+                    f"The kernel did not apply the fixture limit for {control}")
+        controllers = " ".join(f"+{name}" for name in CGROUP_CONTROLLERS)
+        write_at(self.group_fd, "cgroup.subtree_control", f"{controllers}\n".encode())
+        enabled = read_at(self.group_fd, "cgroup.subtree_control", 4096)[0].decode().split()
+        require(set(CGROUP_CONTROLLERS) <= set(enabled), "Fixture controller enablement failed")
         for name in ("launcher", "listener", "terminal", "commands"):
             os.mkdir(name, 0o700, dir_fd=self.group_fd)
         require((self.group / "cgroup.kill").is_file(), "The fixture needs kernel cgroup.kill")
@@ -390,6 +405,7 @@ def run_case(fixture, manifest, proof):
     proof["directory_identity"] = identity(fixture.root)
     proof["cgroup_identity"] = identity(fixture.group)
     proof["parent_controllers"] = read_at(fixture.parent_fd, "cgroup.subtree_control", 4096)[0].decode().strip()
+    proof["fixture_limits"] = CGROUP_LIMITS
     assets = {}
     for role, record in manifest["assets"].items():
         target = fixture.root / "bin" / role

@@ -189,6 +189,14 @@ impl IdentityMapper for FixtureEnrollment {
 
     fn terminal_identity_current(&self, identity: &ClientIdentity) -> bool { self.current(identity) }
     fn operator_command_identity_current(&self, identity: &ClientIdentity) -> bool { self.current(identity) }
+
+    fn with_human_policy(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+    ) -> Result<(), harw_protocol::PortError> {
+        let _policy = self.registry.try_lock_human_policy()?;
+        write()
+    }
 }
 
 // SessionHost is required by the authenticated listener. The fixture has no
