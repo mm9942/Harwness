@@ -133,6 +133,7 @@ impl HostConfig {
 
 /// Features this host implements.
 const HOST_FEATURES: &[&str] = &[
+    harw_protocol::fleet_turn::FEATURE,
     features::CLOUD_ASSISTANT_V1,
     features::CLOUD_ASSISTANT_RECALL_V1,
     features::CLOUD_ASSISTANT_MODELS_V1,
@@ -313,6 +314,7 @@ struct HostInner {
     #[cfg(feature = "owner-creation-receipts")]
     owner_creation: std::sync::OnceLock<crate::owner_creation::InstalledOwnerCreation>,
     direct_owner_placement: std::sync::OnceLock<Arc<dyn owner_relay::DirectOwnerPlacementAuthority>>,
+    fleet_turns: std::sync::OnceLock<fleet_turn::HostedFleetTurns>,
     owner_observation_reservations: owner_relay::reservation::OwnerObservationReservations,
 }
 
@@ -420,6 +422,7 @@ impl SessionHost {
                 #[cfg(feature = "owner-creation-receipts")]
                 owner_creation: std::sync::OnceLock::new(),
                 direct_owner_placement: std::sync::OnceLock::new(),
+                fleet_turns: std::sync::OnceLock::new(),
                 owner_observation_reservations: Default::default(),
             }),
         })
@@ -630,6 +633,8 @@ impl SessionHost {
             manual_cloud_work: AtomicBool::new(false),
             direct_owner_status: None,
             direct_owner_status_negotiated: AtomicBool::new(false),
+            fleet_turn_onion: None,
+            fleet_turn_negotiated: AtomicBool::new(false),
             fenced_direct_owner_status_negotiated: AtomicBool::new(false),
         })
     }
@@ -1945,6 +1950,8 @@ pub struct HostConnection {
     direct_owner_status: Option<owner_relay::DirectOwnerStatus>,
     direct_owner_status_negotiated: AtomicBool,
     fenced_direct_owner_status_negotiated: AtomicBool,
+    fleet_turn_onion: Option<String>,
+    fleet_turn_negotiated: AtomicBool,
 }
 
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
@@ -2300,6 +2307,8 @@ impl HostConnection {
             .filter(|feature| HOST_FEATURES.contains(&feature.as_str()))
             .filter(|feature| {
                 match feature.as_str() {
+                    harw_protocol::fleet_turn::FEATURE => caps.observe && caps.steer
+                        && self.supports_fleet_turn(),
                     features::EXISTING_PROJECT_ASSIGNMENT_V1 => wire_minor >= PROJECTS_WIRE_MINOR
                         && caps.observe && caps.steer && self.identity.agent.is_none()
                         && params.features.iter().any(|name| name == features::PROJECTS)
@@ -2479,6 +2488,10 @@ impl HostConnection {
         );
         self.direct_owner_status_negotiated.store(
             granted_features.iter().any(|feature| feature == features::DIRECT_OWNER_STATUS_V1),
+            Ordering::Release,
+        );
+        self.fleet_turn_negotiated.store(
+            granted_features.iter().any(|feature| feature == harw_protocol::fleet_turn::FEATURE),
             Ordering::Release,
         );
         self.manage.store(manage, Ordering::SeqCst);
@@ -5119,6 +5132,13 @@ impl SessionPort for HostConnection {
         )
     }
 
+    fn submit_fleet_turn(
+        &self,
+        params: harw_protocol::fleet_turn::FleetTurnRequest,
+    ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
+        Box::pin(async move { self.submit_fleet_turn_for(params).await.map_err(PortError::from) })
+    }
+
     fn interrupt(&self, params: InterruptParams) -> PortFuture<'_, ()> {
         port(self.interrupt_sync(&params))
     }
@@ -5391,6 +5411,8 @@ mod manual_cloud_work;
 mod media_preview;
 mod session_files;
 mod owner_relay;
+mod fleet_turn;
+pub use fleet_turn::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
 pub use owner_relay::{
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, OwnerObservationScope,
     OwnerObservationStatus, OwnerProcessPin,

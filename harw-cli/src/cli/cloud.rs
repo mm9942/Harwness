@@ -58,4 +58,29 @@ pub enum CloudFleetAction {
         #[arg(long, value_hint = ValueHint::FilePath)]
         config: PathBuf,
     },
+    /// Submit one exact text turn to an existing fleet-hosted session.
+    HostedTurn {
+        /// Independently trusted current hub profile JSON.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        hub_profile: PathBuf,
+        /// Independently trusted execution owner's session profile JSON.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        worker_profile: PathBuf,
+        /// The worker's separate, enrolled fleet control Onion locator.
+        #[arg(long)]
+        worker_control: String,
+        #[arg(long)]
+        session: String,
+        /// Preserve this operation ID and the original input on retry.
+        #[arg(long)]
+        id: String,
+        /// Transcript generation and durable head observed on the session.
+        #[arg(long)]
+        generation: u32,
+        #[arg(long)]
+        head: u64,
+        /// File containing the exact UTF-8 prompt text.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        input: PathBuf,
+    },
 }

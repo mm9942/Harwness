@@ -13,6 +13,8 @@ pub const MEMBERSHIP_PATH: &str = "/v1/fleet/membership";
 pub const BEGIN_PATH: &str = "/v1/fleet/handover/begin";
 pub const ADVANCE_PATH: &str = "/v1/fleet/handover/advance";
 pub const OUTCOME_PATH: &str = "/v1/fleet/handover/outcome";
+pub const HOSTED_TURN_PLACEMENT_PATH: &str = "/v1/fleet/placement/hosted-turn";
+pub const HOSTED_TURN_RESERVE_PATH: &str = "/v1/fleet/workload/hosted-turn/reserve";
 
 pub(super) const PROBE_PATH: &str = "/v1/fleet/service/probe";
 pub(super) const PREPARE_PATH: &str = "/v1/fleet/service/prepare";
@@ -21,6 +23,25 @@ pub(super) const STAGE_PATH: &str = "/v1/fleet/service/stage";
 pub(super) const COMMIT_PATH: &str = "/v1/fleet/service/commit";
 pub(super) const ADOPT_PATH: &str = "/v1/fleet/service/adopt";
 pub(super) const ASSIGNMENT_PATH: &str = "/v1/fleet/service/assignment";
+#[cfg(feature = "hub-fleet-hosted-turns")]
+pub(super) const HOSTED_TURN_OBSERVE_PATH: &str = "/v1/fleet/service/hosted-turn/observe";
+#[cfg(feature = "hub-fleet-hosted-turns")]
+pub(super) const HOSTED_TURN_LOOKUP_PATH: &str = "/v1/fleet/service/hosted-turn/lookup";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedTurnPlacementRequest {
+    pub worker: PeerBinding,
+    pub session: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedTurnReserveRequest {
+    pub route: harw_protocol::fleet_turn::FleetTurnRoute,
+    pub id: String,
+    pub digest: [u8; 32],
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -367,6 +367,9 @@ impl UpgradeHandler {
         };
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         if let Some(ingress) = files_ingress {
+            if channel == ClientChannel::Session {
+                port.bind_fleet_turn_onion(&ingress);
+            }
             if matches!(channel, ClientChannel::Session | ClientChannel::Dod) {
                 let dod_identity = port.identity().clone();
                 let dod_mapper = Arc::clone(&self.mapper);

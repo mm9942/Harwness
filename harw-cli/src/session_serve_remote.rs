@@ -710,6 +710,8 @@ pub struct RemoteIngress {
     guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
     #[cfg(feature = "onion")]
     onion: Vec<harw_onion::OnionSupervisor>,
+    #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+    fleet: Option<crate::fleet_cmd::MountedFleetWorker>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pending_owner_reporter: Option<owner_placement::ConfiguredOwnerReporter>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -743,6 +745,35 @@ impl RemoteIngress {
         self.onion.push(publisher);
     }
 
+    #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+    pub(crate) async fn attach_fleet_worker(
+        &mut self,
+        home: &Path,
+        remote_dir: &Path,
+        config: &Path,
+        identity: &harw_node_transport::NodeIdentity,
+    ) -> Result<(), String> {
+        use harw_onion::{OnionPlane, OnionPublisherStatus};
+
+        for publisher in self.onion.iter().rev() {
+            let Some(publication) = publisher.wait_published(Duration::from_secs(8)).await else { continue; };
+            if publication.plane() != OnionPlane::Client { continue; }
+            let locator = publication.locator().clone();
+            let status = publisher.status();
+            let expected = locator.clone();
+            let owner = self.task.abort_handle();
+            let shutdown = self.shutdown.subscribe();
+            let live = Arc::new(move || !*shutdown.borrow() && !owner.is_finished()
+                && matches!(&*status.borrow(), OnionPublisherStatus::Published(current)
+                    if current.plane() == OnionPlane::Client && current.is_live() && current.locator() == &expected));
+            self.fleet = Some(crate::fleet_cmd::mount_hosted_worker(
+                home, remote_dir, config, identity, locator, live, self.host.clone(),
+            ).await?);
+            return Ok(());
+        }
+        Err("a hosted-turn fleet worker requires the gateway's live client Onion publication".into())
+    }
+
     /// Start reporting only after the configured owner inlet is installed.
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pub(crate) fn start_owner_reporter(&mut self) {
@@ -761,12 +792,18 @@ impl RemoteIngress {
             guards,
             #[cfg(feature = "onion")]
             onion,
+            #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+            fleet,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_reporter,
             ..
         } = self;
         let _ = shutdown.send(true);
         drop(guards);
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        if let Some(worker) = fleet {
+            worker.shutdown().await;
+        }
         #[cfg(feature = "onion")]
         for service in onion {
             service.stop_and_join().await;
@@ -1314,6 +1351,8 @@ async fn start_remote_composed(
         guards,
         #[cfg(feature = "onion")]
         onion: Vec::new(),
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        fleet: None,
         #[cfg(all(unix, feature = "direct-owner-placement"))]
         pending_owner_reporter,
         #[cfg(all(unix, feature = "direct-owner-placement"))]

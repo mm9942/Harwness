@@ -44,6 +44,7 @@ struct Config {
     genesis_owner_device: Option<String>,
     preparation_owner_device: Option<String>,
     tenant: Option<String>,
+    hosted_session_instance: Option<String>,
     predecessor: Option<ExpectedHub>,
     service_peers: Vec<Service>,
     auth_socket: PathBuf,
@@ -254,16 +255,147 @@ enum Mode {
     Serve,
 }
 
+#[path = "fleet_cmd/hosted_turn.rs"]
+mod hosted_turn;
+
 pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(), String> {
     let (path, mode) = match action {
         CloudFleetAction::Provision { config } => (config, Mode::Provision),
         CloudFleetAction::Prepare { config, id } => (config, Mode::Prepare(id)),
         CloudFleetAction::Serve { config } => (config, Mode::Serve),
+        CloudFleetAction::HostedTurn {
+            hub_profile,
+            worker_profile,
+            worker_control,
+            session,
+            id,
+            generation,
+            head,
+            input,
+        } => {
+            return hosted_turn::run(
+                home,
+                hosted_turn::Request {
+                    hub_profile,
+                    worker_profile,
+                    worker_control,
+                    session,
+                    id,
+                    generation,
+                    head,
+                    input,
+                },
+            );
+        }
     };
-    let source = read_private(&path, CONFIG_LIMIT)
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "fleet runtime unavailable")?;
+    runtime.block_on(async move {
+        let home = crate::home::resolve_home(home)?;
+        let prepared = prepare(&home, &path).await?;
+        if prepared.config.hosted_session_instance.is_some() && matches!(&mode, Mode::Serve) {
+            return Err("a hosted-turn worker is served by its actual SessionHost gateway".into());
+        }
+        match mode {
+            Mode::Provision => provision_journal(
+                &prepared.config,
+                &prepared.trust,
+                prepared.local_binding,
+                prepared.predecessor,
+            ),
+            Mode::Prepare(id) => {
+                prepare_local(
+                    &prepared.config,
+                    &prepared.trust,
+                    &prepared.auth,
+                    &prepared.local_binding,
+                    prepared.predecessor,
+                    &id,
+                )
+                .await
+            }
+            Mode::Serve => {
+                let (control, service_config, verifier) = prepared.open_runtime()?;
+                serve_fleet_onion(
+                    control,
+                    service_config,
+                    verifier,
+                    crate::gateway::shutdown_signal(),
+                )
+                .await
+                .map_err(|_| "the pinned fleet Onion service is unavailable".into())
+            }
+        }
+    })
+}
+
+struct PreparedFleet {
+    config: Config,
+    local: LocalNode,
+    local_binding: PeerBinding,
+    service_config: OnionServerConfig,
+    verifier: Arc<dyn harw_node_transport::NodeVerifier>,
+    trust: Arc<Trust>,
+    auth: AuthHubClient,
+    predecessor: Option<HubBinding>,
+    surrender_signer: Option<Arc<AuthHubSurrender>>,
+}
+
+impl PreparedFleet {
+    fn open_runtime(
+        self,
+    ) -> Result<
+        (
+            Arc<FleetRuntime>,
+            OnionServerConfig,
+            Arc<dyn harw_node_transport::NodeVerifier>,
+        ),
+        String,
+    > {
+        let tor = OnionClient::launch(&OnionClientConfig::new(
+            self.config.outbound_state,
+            self.config.outbound_cache,
+        ))
+        .map_err(|_| "could not initialize the fleet Onion client")?;
+        let dialer = FleetDialer::new(self.local, Arc::new(tor));
+        let control = match self.config.local.role {
+            Role::HubCandidate => FleetRuntime::hub(
+                HubStore::open(
+                    &self.config.journal,
+                    &self.config.fleet,
+                    &self.local_binding,
+                )
+                .map_err(|error| error.to_string())?,
+                dialer,
+                self.trust,
+                self.predecessor,
+                self.surrender_signer
+                    .ok_or("fleet surrender signer unavailable")?,
+            ),
+            Role::Worker => FleetRuntime::worker(
+                WorkerStore::open(
+                    &self.config.journal,
+                    &self.config.fleet,
+                    &self.local_binding,
+                )
+                .map_err(|error| error.to_string())?,
+                dialer,
+                self.trust,
+            ),
+        }
+        .map_err(|error| error.to_string())?;
+        Ok((Arc::new(control), self.service_config, self.verifier))
+    }
+}
+
+async fn prepare(home: &std::path::Path, path: &std::path::Path) -> Result<PreparedFleet, String> {
+    let source = read_private(path, CONFIG_LIMIT)
         .ok_or("select a bounded owner-private fleet configuration")?;
     let config: Config = toml::from_str(&source).map_err(|_| "invalid fleet configuration")?;
     if config.version != 1
+        || (config.hosted_session_instance.is_some() && config.local.role != Role::Worker)
         || config.service_peers.len() > MAX_PEERS
         || [&config.journal, &config.auth_socket, &config.netsec_socket]
             .into_iter()
@@ -311,9 +443,8 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
                 .into(),
         );
     }
-    let home = crate::home::resolve_home(home)?;
     let profile =
-        harw_home::profile_dir(&home, &config.profile).map_err(|_| "invalid fleet profile")?;
+        harw_home::profile_dir(home, &config.profile).map_err(|_| "invalid fleet profile")?;
     let remote = profile
         .join(crate::session_serve::STATE_DIR_NAME)
         .join("remote");
@@ -389,106 +520,131 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
         ClientOptions::default(),
     )
     .map_err(|_| "invalid fleet AuthHub socket configuration")?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "fleet runtime unavailable")?;
-    runtime.block_on(async move {
-        let key = KeyRef::latest(NODE_IDENTITY_NAMESPACE, local_id.as_str())
-            .map_err(|_| "invalid fleet service key reference")?;
-        let public_key = auth
+    let key = KeyRef::latest(NODE_IDENTITY_NAMESPACE, local_id.as_str())
+        .map_err(|_| "invalid fleet service key reference")?;
+    let public_key = auth
+        .public_key(&key)
+        .await
+        .map_err(|_| "the fleet service key must already be provisioned")?
+        .into_vec();
+    if node_key_fingerprint(&public_key) != Some(local_binding.fingerprint) {
+        return Err("the AuthHub service key does not match the selected fleet role pin".into());
+    }
+    let signer = AuthHubNodeSigner::new(Arc::new(HubSign(auth.clone())), &local_id)
+        .and_then(|signer| signer.with_self_check(public_key.clone()))
+        .map_err(|_| "fleet service signer unavailable")?;
+    let identity = NodeIdentity {
+        key_ref: format!("{NODE_IDENTITY_NAMESPACE}/{}", local_id.as_str()),
+        node_id: local_id,
+        public_key,
+    };
+    let local = LocalNode::new(identity.clone(), Arc::new(signer));
+    let surrender_signer = if let Some(pin) = &local_surrender {
+        let version = pin.version();
+        let key = KeyRef::versioned(SURRENDER_KEY_NAMESPACE, &local_binding.node, version.get())
+            .map_err(|_| "invalid fleet surrender key reference")?;
+        let actual = auth
             .public_key(&key)
             .await
-            .map_err(|_| "the fleet service key must already be provisioned")?
-            .into_vec();
-        if node_key_fingerprint(&public_key) != Some(local_binding.fingerprint) {
+            .map_err(|_| "the fleet surrender key must already be provisioned")?;
+        if actual.into_vec() != pin.public_key() {
             return Err(
-                "the AuthHub service key does not match the selected fleet role pin".into(),
+                "the versioned AuthHub surrender key does not match the independent public pin"
+                    .into(),
             );
         }
-        let signer = AuthHubNodeSigner::new(Arc::new(HubSign(auth.clone())), &local_id)
-            .and_then(|signer| signer.with_self_check(public_key.clone()))
-            .map_err(|_| "fleet service signer unavailable")?;
-        let identity = NodeIdentity {
-            key_ref: format!("{NODE_IDENTITY_NAMESPACE}/{}", local_id.as_str()),
-            node_id: local_id,
-            public_key,
-        };
-        let local = LocalNode::new(identity.clone(), Arc::new(signer));
-        let surrender_signer = if let Some(pin) = &local_surrender {
-            let version = pin.version();
-            let key =
-                KeyRef::versioned(SURRENDER_KEY_NAMESPACE, &local_binding.node, version.get())
-                    .map_err(|_| "invalid fleet surrender key reference")?;
-            let actual = auth
-                .public_key(&key)
-                .await
-                .map_err(|_| "the fleet surrender key must already be provisioned")?;
-            if actual.into_vec() != pin.public_key() {
-                return Err(
-                    "the versioned AuthHub surrender key does not match the independent public pin"
-                        .into(),
-                );
-            }
-            Some(Arc::new(AuthHubSurrender {
-                auth: auth.clone(),
-                key,
-                version,
-            }))
-        } else {
-            None
-        };
-        let trust = Arc::new(Trust {
-            registry,
-            peers_path,
-            local: identity,
-            local_binding: local_binding.clone(),
-            local_role: config.local.role,
-            local_surrender,
-            services,
-            netsec: NetsecOwnerLifecycle::new(netsec),
-        });
-        match mode {
-            Mode::Provision => {
-                return provision_journal(&config, &trust, local_binding, predecessor);
-            }
-            Mode::Prepare(id) => {
-                return prepare_local(&config, &trust, &auth, &local_binding, predecessor, &id)
-                    .await;
-            }
-            Mode::Serve => {}
+        Some(Arc::new(AuthHubSurrender {
+            auth: auth.clone(),
+            key,
+            version,
+        }))
+    } else {
+        None
+    };
+    let trust = Arc::new(Trust {
+        registry,
+        peers_path,
+        local: identity,
+        local_binding: local_binding.clone(),
+        local_role: config.local.role,
+        local_surrender,
+        services,
+        netsec: NetsecOwnerLifecycle::new(netsec),
+    });
+    Ok(PreparedFleet {
+        config,
+        local,
+        local_binding,
+        service_config,
+        verifier: Arc::new(TranscriptWrappedVerifier::new(peer_verifier)),
+        trust,
+        auth,
+        predecessor,
+        surrender_signer,
+    })
+}
+
+pub(crate) struct MountedFleetWorker {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MountedFleetWorker {
+    pub(crate) async fn shutdown(mut self) {
+        self.stop.send_replace(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
         }
-        let tor = OnionClient::launch(&OnionClientConfig::new(
-            config.outbound_state,
-            config.outbound_cache,
-        ))
-        .map_err(|_| "could not initialize the fleet Onion client")?;
-        let dialer = FleetDialer::new(local, Arc::new(tor));
-        let control = match config.local.role {
-            Role::HubCandidate => FleetRuntime::hub(
-                HubStore::open(&config.journal, &config.fleet, &local_binding)
-                    .map_err(|error| error.to_string())?,
-                dialer,
-                trust,
-                predecessor,
-                surrender_signer.ok_or("fleet surrender signer unavailable")?,
-            ),
-            Role::Worker => FleetRuntime::worker(
-                WorkerStore::open(&config.journal, &config.fleet, &local_binding)
-                    .map_err(|error| error.to_string())?,
-                dialer,
-                trust,
-            ),
+    }
+}
+
+impl Drop for MountedFleetWorker {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
+}
+
+/// A fleet Worker shares this gateway's already owned SessionHost and exact
+/// node identity. Its separate coordination publisher cannot serve sessions.
+pub(crate) async fn mount_hosted_worker(
+    home: &std::path::Path,
+    remote_dir: &std::path::Path,
+    config: &std::path::Path,
+    identity: &NodeIdentity,
+    onion: OnionLocator,
+    live: harw_session_host::FleetTurnCurrent,
+    host: harw_session_host::SessionHost,
+) -> Result<MountedFleetWorker, String> {
+    let prepared = prepare(home, config).await?;
+    let instance = prepared
+        .config
+        .hosted_session_instance
+        .clone()
+        .ok_or("the fleet worker must name its exact hosted SessionHost instance")?;
+    if prepared.config.local.role != Role::Worker
+        || prepared.trust.peers_path.parent() != Some(remote_dir)
+        || prepared.local.identity.node_id != identity.node_id
+        || prepared.local.identity.public_key != identity.public_key
+        || prepared.local_binding.onion == onion.to_string()
+    {
+        return Err("the fleet worker must bind this exact gateway profile and node key with a distinct Onion route".into());
+    }
+    let (control, service_config, verifier) = prepared.open_runtime()?;
+    control
+        .mount_hosted_turns(host, instance, onion.to_string(), live.clone())
+        .map_err(|err| err.to_string())?;
+    let (stop, mut shutdown) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        let retire = async move {
+            let _ = shutdown.wait_for(|requested| *requested).await;
+        };
+        if let Err(error) = serve_fleet_onion(control, service_config, verifier, retire).await {
+            tracing::warn!(%error, "Fleet worker publisher stopped");
         }
-        .map_err(|error| error.to_string())?;
-        serve_fleet_onion(
-            Arc::new(control),
-            service_config,
-            Arc::new(TranscriptWrappedVerifier::new(peer_verifier)),
-            crate::gateway::shutdown_signal(),
-        )
-        .await
-        .map_err(|_| "the pinned fleet Onion service is unavailable".into())
+    });
+    Ok(MountedFleetWorker {
+        stop,
+        task: Some(task),
     })
 }
 

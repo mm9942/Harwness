@@ -320,6 +320,120 @@ async fn wait_idle(connection: &HostConnection, session: &SessionId) -> TestResu
 }
 
 #[tokio::test]
+async fn fleet_hosted_turn_uses_the_actual_owner_pump_once() -> TestResult {
+    use std::num::NonZeroU64;
+    use std::sync::Mutex;
+
+    use harw_protocol::fleet_turn::{FEATURE, FleetTurnReceipt, FleetTurnRequest, FleetTurnRoute, FleetWorkerPeer};
+    use harw_protocol::PortFuture;
+    use harw_types::{AuthStrength, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
+
+    use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
+    use crate::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
+
+    struct Membership(VerifiedUserMembership);
+    impl UserMembershipResolver for Membership {
+        fn resolve_current(&self, identity: &ClientIdentity) -> Result<Option<VerifiedUserMembership>, HostError> {
+            Ok(self.0.matches(identity).then(|| self.0.clone()))
+        }
+    }
+
+    type Retained = Arc<Mutex<Option<([u8; 32], FleetTurnReceipt)>>>;
+    struct Authority(Retained);
+    struct Completion(Retained, [u8; 32]);
+    impl FleetTurnAuthority for Authority {
+        fn accept<'a>(&'a self, _: VerifiedUserMembership, request: &'a FleetTurnRequest, current: FleetTurnCurrent)
+            -> PortFuture<'a, FleetTurnAdmission>
+        {
+            Box::pin(async move {
+                let digest = request.payload_digest().ok_or_else(|| PortError::Denied("input".into()))?;
+                let mut retained = self.0.lock().map_err(|_| PortError::Transport("fixture store".into()))?;
+                if !current() { return Err(PortError::Revoked); }
+                if let Some((accepted, receipt)) = &*retained {
+                    return if accepted == &digest {
+                        Ok(FleetTurnAdmission::Existing(receipt.clone()))
+                    } else { Err(PortError::Denied("operation input changed".into())) };
+                }
+                *retained = Some((digest, FleetTurnReceipt::OutcomeUnknown));
+                Ok(FleetTurnAdmission::Fresh(Box::new(Completion(self.0.clone(), digest))))
+            })
+        }
+    }
+    impl FleetTurnCompletion for Completion {
+        fn can_submit(&self) -> bool { true }
+        fn record(self: Box<Self>, result: SubmitResult) -> PortFuture<'static, FleetTurnReceipt> {
+            Box::pin(async move {
+                let receipt = FleetTurnReceipt::Recorded(result);
+                *self.0.lock().map_err(|_| PortError::Transport("fixture store".into()))? = Some((self.1, receipt.clone()));
+                Ok(receipt)
+            })
+        }
+    }
+
+    let fx = fixture()?;
+    let tenant = TenantId::try_from_str("fleet-tenant")?;
+    let origin = connect(&fx.host, scoped(41, PermissionTier::Operator, &tenant)).await?;
+    let session = origin.create(CreateParams::default()).await?.session_id;
+    let member = VerifiedUserMembership {
+        user_id: "enrolled-fleet-client".into(), tenant: tenant.clone(),
+        device: DeviceId::try_from_str("fleet-client")?, node: NodeId::try_from_str("fleet-client-node")?,
+        key_fingerprint: [17; 32], issued_revision: 3,
+    };
+    fx.host.install_user_memberships(Arc::new(Membership(member.clone())))?;
+    let one = NonZeroU64::MIN;
+    let owner = FleetTurnOwner {
+        fleet: "fleet".into(), tenant: tenant.as_str().into(),
+        worker: FleetWorkerPeer { node: "owner".into(), fingerprint: [41; 32], onion: "control.onion:443".into() },
+        worker_epoch: one, instance: "owner-fixture".into(), onion: "session.onion:443".into(),
+    };
+    fx.host.install_fleet_turns(owner.clone(), Arc::new(Authority(Arc::new(Mutex::new(None)))))?;
+    assert_eq!(fx.host.fleet_turn_owner(tenant.as_str(), &session)?.0, owner);
+    let hello = || HelloParams {
+        client_label: "fleet client".into(), wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+        features: vec![FEATURE.into()], requested_caps: None,
+    };
+    let mut identity = scoped(42, PermissionTier::Operator, &tenant);
+    identity.principal = Principal::trusted_ingress(PrincipalKind::Human, "device:fleet-client", IngressSurface::Gateway, PermissionTier::Operator);
+    identity.zone = TrustZone::Remote;
+    identity.strength = AuthStrength::MutualTls;
+    identity.device = Some(member.device.clone());
+    identity.authenticated_node = Some(member.node);
+    identity.authenticated_key_fingerprint = Some(member.key_fingerprint);
+    let plain = fx.host.connect(identity.clone())?;
+    assert!(!plain.hello(hello()).await?.features.iter().any(|name| name == FEATURE));
+    drop(plain);
+    let mut client = fx.host.connect(identity)?;
+    // Test only: inject the inlet decision normally derived from a sealed
+    // Onion stream and TLS witness in harw-node-listener.
+    client.fleet_turn_onion = Some(owner.onion.clone());
+    client.bind_transport_admission(Arc::new(|| true));
+    assert!(client.hello(hello()).await?.features.iter().any(|name| name == FEATURE));
+    let (_, mut frames) = client.attach(attach(&session, None)).await?;
+    let request = FleetTurnRequest {
+        route: FleetTurnRoute {
+            fleet: owner.fleet, tenant: owner.tenant, worker: owner.worker, worker_epoch: one,
+            session: session.clone(), instance: owner.instance, owner_epoch: NonZeroU64::new(fx.host.epoch()).ok_or("host epoch")?,
+            generation: one, onion: owner.onion,
+        },
+        id: "preserved-id".into(), text: "actual fleet workload".into(), expect_head: Cursor::start(0),
+    };
+    let mut wrong = request.clone();
+    wrong.route.instance = "other-owner".into();
+    assert!(matches!(client.submit_fleet_turn(wrong).await, Err(PortError::Denied(_))));
+    let accepted = client.submit_fleet_turn(request.clone()).await?;
+    assert_eq!(accepted, FleetTurnReceipt::Recorded(SubmitResult::Accepted { position: 0 }));
+    assert_eq!(client.submit_fleet_turn(request.clone()).await?, accepted);
+    wait_for(&mut frames, |frame| matches!(
+        frame, SessionFrame::Turn(TurnEvent::AssistantDelta { text, .. }) if text == "echo actual fleet workload"
+    )).await?;
+    wait_idle(&client, &session).await?;
+    assert_eq!(fx.driver.turns.load(Ordering::SeqCst), 1);
+    fx.host.revoke_device(&member.device);
+    assert!(matches!(client.submit_fleet_turn(request).await, Err(PortError::Revoked)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn calls_before_hello_are_denied() -> TestResult {
     let fx = fixture()?;
     let connection = fx.host.connect(local(1, PermissionTier::Owner))?;

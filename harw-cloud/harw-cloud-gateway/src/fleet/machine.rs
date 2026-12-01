@@ -8,6 +8,11 @@ pub type Digest = [u8; 32];
 pub(super) const SURRENDER_SIGNATURE_BYTES: usize = 4627;
 pub type Result<T> = std::result::Result<T, FleetError>;
 
+#[path = "hosted_turn.rs"]
+mod hosted_turn;
+pub use hosted_turn::{HostedTurnReservation, PlacementObservation};
+use hosted_turn::{HostedTurnRecord, HostedTurnResult};
+
 const MAX_MEMBERSHIPS: usize = 256;
 const MAX_OUTCOMES: usize = 1024;
 const MAX_PLACEMENTS: usize = 1024;
@@ -433,6 +438,8 @@ pub struct Placement {
     pub instance: String,
     pub owner_epoch: u64,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hosted_turn: Option<(NonZeroU64, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,6 +472,8 @@ pub struct FleetSnapshot {
     pub placements: Vec<Placement>,
     membership_operations: Vec<MembershipReceipt>,
     controls: Vec<Control>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hosted_turns: Vec<HostedTurnRecord>,
     handovers: Vec<TransferRecord>,
 }
 
@@ -523,6 +532,7 @@ impl FleetSnapshot {
             && self.grants.len() <= MAX_MEMBERSHIPS
             && self.membership_operations.len() <= MAX_OUTCOMES
             && self.controls.len() <= MAX_OUTCOMES
+            && self.hosted_turns_valid()
             && self.handovers.len() <= MAX_OUTCOMES
             && self.placements.len() <= MAX_PLACEMENTS
             && self.grants.iter().all(|row| {
@@ -652,6 +662,7 @@ impl HubJournal {
             placements: Vec::new(),
             membership_operations: Vec::new(),
             controls: Vec::new(),
+            hosted_turns: Vec::new(),
             handovers: Vec::new(),
         });
         journal.phase = HubPhase::Active {
@@ -1617,6 +1628,8 @@ pub struct WorkerJournal {
     fenced: Option<HandoverIntent>,
     adoption: Option<CommitReceipt>,
     accepted: Vec<Control>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hosted_turns: Vec<HostedTurnResult>,
 }
 
 impl WorkerJournal {
@@ -1637,6 +1650,7 @@ impl WorkerJournal {
             fenced: None,
             adoption: None,
             accepted: Vec::new(),
+            hosted_turns: Vec::new(),
         };
         if !journal.valid() {
             return Err(FleetError::Invalid);
@@ -1664,6 +1678,11 @@ impl WorkerJournal {
 
     pub fn epoch(&self) -> NonZeroU64 {
         self.epoch
+    }
+
+    #[cfg(feature = "hub-fleet-hosted-turns")]
+    pub(super) fn tenant(&self) -> &str {
+        &self.tenant
     }
 
     pub fn enrollment(&self) -> Result<WorkerEnrollment> {
@@ -1821,6 +1840,7 @@ impl WorkerJournal {
                 None => !self.retired || self.fenced.is_some(),
             }
             && self.accepted.len() <= MAX_OUTCOMES
+            && self.hosted_turns_valid()
             && self.accepted.iter().all(|row| {
                 row.valid(&self.fleet, &self.tenant)
                     && row.worker == self.local

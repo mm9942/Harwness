@@ -541,6 +541,11 @@ pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispa
         METHOD_TURN_SUBMIT => {
             decoded_call(id, params, |params: SubmitParams| port.submit(params)).await
         }
+        harw_protocol::fleet_turn::METHOD => {
+            decoded_call(id, params, |params: harw_protocol::fleet_turn::FleetTurnRequest| {
+                port.submit_fleet_turn(params)
+            }).await
+        }
         METHOD_TURN_INTERRUPT => {
             decoded_call(id, params, |params: InterruptParams| port.interrupt(params)).await
         }

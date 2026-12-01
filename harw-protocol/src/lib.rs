@@ -14,6 +14,7 @@ pub mod cloud_library;
 pub mod dod;
 pub mod e2ee;
 pub mod events;
+pub mod fleet_turn;
 pub mod items;
 pub mod media;
 pub mod methods;

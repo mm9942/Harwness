@@ -425,6 +425,12 @@ pub async fn start_from_config(
     let private_remote_writer = private_remote_writer_requested()?;
     let private_writer_creation_receipts = private_writer_creation_receipts_requested()?;
     let private_writer_readiness = private_writer_readiness_requested()?;
+    let fleet_worker_config = std::env::var_os("HARW_FLEET_WORKER_CONFIG");
+    if fleet_worker_config.is_some() && (!plan.onion || private_remote_writer
+        || !cfg!(all(target_os = "linux", feature = "onion-fleet")))
+    {
+        return Err("a fleet worker needs the ordinary Linux SessionHost gateway and client Onion listener".into());
+    }
     if private_writer_readiness && (!private_writer_creation_receipts || !private_remote_writer) {
         return Err("HARW_PRIVATE_WRITER_READINESS requires the isolated writer and creation receipts".into());
     }
@@ -527,6 +533,8 @@ pub async fn start_from_config(
     } else {
         None
     };
+    #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+    let fleet_identity = local.identity.clone();
     let mut ingress = start_remote_ingress(&config, model, local, verifier, listener).await?;
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let internal = if let (true, Some(leases)) = (internal.is_some(), config.agent_tools.as_ref()) {
@@ -546,6 +554,13 @@ pub async fn start_from_config(
             ingress.shutdown().await;
             return Err(error);
         }
+    }
+    #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+    if let Some(path) = fleet_worker_config.map(PathBuf::from)
+        && let Err(error) = ingress.attach_fleet_worker(home, &remote_dir, &path, &fleet_identity).await
+    {
+        ingress.shutdown().await;
+        return Err(error);
     }
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     ingress.start_owner_reporter();

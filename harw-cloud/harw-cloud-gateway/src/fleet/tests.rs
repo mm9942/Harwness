@@ -1,4 +1,6 @@
 use super::*;
+use harw_protocol::fleet_turn::{FleetTurnReceipt, FleetTurnRequest, FleetWorkerPeer};
+use harw_protocol::session_wire::SubmitResult;
 
 fn peer(node: &str, fingerprint: u8) -> PeerBinding {
     PeerBinding {
@@ -107,6 +109,220 @@ fn fleet() -> Fleet {
         candidate_peer,
         worker_peer,
     }
+}
+
+#[test]
+fn hosted_turn_placement_and_acceptance_survive_replay_without_new_execution() {
+    let mut fleet = fleet();
+    let owner = admin("tenant");
+    let session = "same-session".try_into().unwrap();
+    let origin = PlacementObservation {
+        worker: FleetWorkerPeer {
+            node: fleet.worker_peer.node.clone(),
+            fingerprint: fleet.worker_peer.fingerprint,
+            onion: fleet.worker_peer.onion.clone(),
+        },
+        worker_epoch: epoch(),
+        instance: "owner-instance".into(),
+        owner_epoch: NonZeroU64::new(23).unwrap(),
+        onion: "session.onion:443".into(),
+        session,
+    };
+    let route = fleet.old.record_hosted_placement(&owner, &origin).unwrap();
+    assert_eq!(route.generation.get(), 1);
+    assert_eq!(
+        fleet.old.record_hosted_placement(&owner, &origin),
+        Ok(route.clone())
+    );
+    let original = FleetTurnRequest {
+        route,
+        id: "turn-id".into(),
+        text: "fixed input".into(),
+        expect_head: harw_protocol::Cursor::start(0),
+    };
+    let digest = original.payload_digest().unwrap();
+    let reservation = fleet
+        .old
+        .reserve_hosted_turn(&owner, &original.route, &original.id, digest, 100)
+        .unwrap();
+    let hub = reservation.control.hub.endpoint.clone();
+    assert_eq!(
+        fleet.worker.accept_hosted_turn(&hub, &reservation, true),
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        fleet.worker.accept_hosted_turn(&hub, &reservation, true),
+        Ok(Err(FleetTurnReceipt::OutcomeUnknown))
+    );
+    let result = SubmitResult::Accepted { position: 0 };
+    assert!(
+        fleet
+            .worker
+            .finish_hosted_turn(&reservation.control, result.clone())
+            .is_ok()
+    );
+    assert_eq!(
+        fleet.worker.accept_hosted_turn(&hub, &reservation, true),
+        Ok(Err(FleetTurnReceipt::Recorded(result.clone())))
+    );
+
+    let mut changed = original.clone();
+    changed.text.push('!');
+    assert_eq!(
+        fleet.old.reserve_hosted_turn(
+            &owner,
+            &changed.route,
+            &changed.id,
+            changed.payload_digest().unwrap(),
+            101
+        ),
+        Err(FleetError::Conflict)
+    );
+    assert_eq!(
+        fleet
+            .old
+            .lookup_hosted_turn(&fleet.worker_peer, &owner, &original.id, digest, 400),
+        Err(FleetError::Stale)
+    );
+    assert_eq!(
+        fleet
+            .old
+            .reserve_hosted_turn(&owner, &original.route, &original.id, digest, 400),
+        Ok(reservation.clone())
+    );
+
+    let receipt = commit_prepared(&mut fleet);
+    assert_eq!(
+        fleet
+            .old
+            .lookup_hosted_turn(&fleet.worker_peer, &owner, &original.id, digest, 101),
+        Err(FleetError::Withdrawn)
+    );
+    let ack = fleet
+        .worker
+        .adopt(
+            &fleet.candidate_peer,
+            &receipt,
+            &assignment(&fleet.worker_peer),
+            |_| Ok([8; 32]),
+        )
+        .unwrap();
+    fleet
+        .candidate
+        .record_adoption(&fleet.worker_peer, &ack)
+        .unwrap();
+    let recovered = fleet
+        .candidate
+        .lookup_hosted_turn(&fleet.worker_peer, &owner, &original.id, digest, 101)
+        .unwrap();
+    assert_eq!(recovered.control.hub.endpoint, fleet.candidate_peer);
+    assert_eq!(
+        fleet.worker.accept_hosted_turn(&hub, &reservation, true),
+        Err(FleetError::Stale)
+    );
+    assert_eq!(
+        fleet
+            .worker
+            .accept_hosted_turn(&fleet.candidate_peer, &recovered, true),
+        Ok(Err(FleetTurnReceipt::Recorded(result)))
+    );
+
+    let mut replacement = origin;
+    replacement.owner_epoch = NonZeroU64::new(24).unwrap();
+    replacement.instance = "replacement-instance".into();
+    assert_eq!(
+        fleet
+            .candidate
+            .record_hosted_placement(&owner, &replacement)
+            .unwrap()
+            .generation
+            .get(),
+        2
+    );
+    assert_eq!(
+        fleet
+            .candidate
+            .reserve_hosted_turn(&owner, &original.route, "old-placement", digest, 102),
+        Err(FleetError::Stale)
+    );
+}
+
+#[test]
+fn equal_session_ids_keep_distinct_worker_placement_and_reservation_scope() {
+    let mut fleet = fleet();
+    let caller = admin("tenant");
+    let other = peer("second-worker", 9);
+    let previous = fleet.old.active().unwrap().revision;
+    fleet
+        .old
+        .apply_membership(
+            &caller,
+            previous,
+            "other-worker",
+            [67; 32],
+            MembershipChange::Grant(grant(Role::Worker, &other)),
+        )
+        .unwrap();
+    let other_journal = WorkerJournal::enrolled(
+        "fleet".into(),
+        "tenant".into(),
+        other.clone(),
+        fleet.old.active().unwrap().clone(),
+        epoch(),
+    )
+    .unwrap();
+    fleet
+        .old
+        .record_enrollment(&other, &other_journal.enrollment().unwrap())
+        .unwrap();
+
+    let observe = |worker: &PeerBinding, instance: &str| PlacementObservation {
+        worker: FleetWorkerPeer {
+            node: worker.node.clone(),
+            fingerprint: worker.fingerprint,
+            onion: worker.onion.clone(),
+        },
+        worker_epoch: epoch(),
+        session: "same-session".into(),
+        instance: instance.into(),
+        owner_epoch: NonZeroU64::MIN,
+        onion: format!("{instance}.onion:443"),
+    };
+    let first = fleet
+        .old
+        .record_hosted_placement(&caller, &observe(&fleet.worker_peer, "one-instance"))
+        .unwrap();
+    let second = fleet
+        .old
+        .record_hosted_placement(&caller, &observe(&other, "two-instance"))
+        .unwrap();
+    assert_eq!(first.session, second.session);
+    assert_ne!(first.worker, second.worker);
+    assert_eq!(fleet.old.snapshot(&caller).unwrap().placements.len(), 2);
+    assert!(
+        fleet
+            .old
+            .reserve_hosted_turn(&caller, &first, "first-id", [55; 32], 100)
+            .is_ok()
+    );
+    assert_eq!(
+        fleet
+            .old
+            .lookup_hosted_turn(&other, &caller, "first-id", [55; 32], 101),
+        Err(FleetError::Denied)
+    );
+    assert_eq!(
+        fleet
+            .old
+            .reserve_hosted_turn(&caller, &second, "first-id", [55; 32], 101),
+        Err(FleetError::Conflict)
+    );
+    assert_eq!(
+        fleet
+            .old
+            .reserve_hosted_turn(&admin("wrong-tenant"), &first, "foreign-id", [55; 32], 101),
+        Err(FleetError::Denied)
+    );
 }
 
 #[test]

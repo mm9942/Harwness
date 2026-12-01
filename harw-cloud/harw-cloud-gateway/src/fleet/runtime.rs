@@ -26,12 +26,18 @@ const EVIDENCE_LIMIT: usize = 32 * 1024;
 const CONTACT_LIMIT: Duration = Duration::from_secs(60);
 const MAX_INFLIGHT: usize = 16;
 
+#[cfg(feature = "hub-fleet-hosted-turns")]
+#[path = "turn_runtime.rs"]
+mod turn_runtime;
+
 pub struct FleetRuntime {
     pub(super) dialer: FleetDialer,
     trust: Arc<dyn FleetTrust>,
     authority: Authority,
     contact: Mutex<BTreeMap<PeerBinding, Instant>>,
     capacity: Semaphore,
+    #[cfg(feature = "hub-fleet-hosted-turns")]
+    hosted_turn_host: std::sync::OnceLock<turn_runtime::HostedTurnMount>,
 }
 
 enum Authority {
@@ -140,6 +146,8 @@ impl FleetRuntime {
             authority,
             contact: Mutex::new(BTreeMap::new()),
             capacity: Semaphore::new(MAX_INFLIGHT),
+            #[cfg(feature = "hub-fleet-hosted-turns")]
+            hosted_turn_host: std::sync::OnceLock::new(),
         };
         let peer = runtime.local();
         canonical_locator(peer)?;
@@ -181,6 +189,13 @@ impl FleetRuntime {
         };
         let ingress = Ingress { channel, onion };
         let path = request.uri().path().to_owned();
+        #[cfg(feature = "hub-fleet-hosted-turns")]
+        if matches!(path.as_str(), HOSTED_TURN_PLACEMENT_PATH | HOSTED_TURN_RESERVE_PATH
+            | HOSTED_TURN_OBSERVE_PATH | HOSTED_TURN_LOOKUP_PATH)
+        {
+            let response = self.route_hosted_turn(&path, request.into_body(), ingress.clone()).await;
+            return if ingress.live() { response } else { refusal() };
+        }
         let response = match path.as_str() {
             STATUS_PATH | MEMBERSHIP_PATH | BEGIN_PATH | ADVANCE_PATH | OUTCOME_PATH => {
                 if !matches!(self.authority, Authority::Hub { .. }) {
