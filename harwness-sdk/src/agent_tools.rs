@@ -1,9 +1,9 @@
 //! SDK-owned handles for an independently admitted readonly agent route.
 
-use std::fmt;
 use std::sync::Arc;
+use std::{fmt, future::Future};
 
-use harw_protocol::agent_tools::{RuntimeBinding, RuntimeInstanceId};
+use harw_protocol::agent_tools::{AgentToolPort, RuntimeBinding, RuntimeInstanceId};
 use harw_protocol::session_port::ToolPort;
 use harw_protocol::session_wire::{ToolCallParams, ToolCancelParams};
 use harw_protocol::{ResultTrust, ToolCallResult};
@@ -117,30 +117,6 @@ impl fmt::Debug for AgentToolSession {
 }
 
 impl AgentToolSession {
-    async fn admit(
-        port: Arc<harw_session_remote::agent_tools::AgentToolConnection>,
-        caller: NodeId,
-        caller_key: ContentDigest,
-        target: AgentToolTarget,
-    ) -> Result<Self> {
-        let target = ScopedToolTarget {
-            node: port.node().clone(),
-            node_key: port.node_key(),
-            caller,
-            caller_key,
-            runtime: target.runtime,
-            tenant: target.tenant,
-            session: target.session,
-            workspace: target.workspace,
-            host_epoch: port.host_epoch(),
-            publication: Some(port.publication().clone()),
-        };
-        let client = ScopedToolClient::connect(port, &target)
-            .await
-            .map_err(port_error)?;
-        Ok(Self(Arc::new(client)))
-    }
-
     /// The authenticated destination selected by this session.
     #[must_use]
     pub fn gateway_node(&self) -> &str {
@@ -413,24 +389,45 @@ impl AgentToolContext {
         target: AgentToolTarget,
         proof: &AgentRuntimeProof,
     ) -> Result<AgentToolSession> {
+        self.0.admit(self.0.open(profile, target, &proof.0)).await
+    }
+}
+
+impl InternalRuntime {
+    async fn admit<P: AgentToolPort + 'static>(
+        &self,
+        open: impl Future<Output = Result<(P, ScopedToolTarget)>>,
+    ) -> Result<AgentToolSession> {
+        let (port, target) = open.await?;
+        let client = ScopedToolClient::connect(Arc::new(port), &target)
+            .await
+            .map_err(port_error)?;
+        Ok(AgentToolSession(Arc::new(client)))
+    }
+
+    async fn open(
+        &self,
+        profile: &AgentToolProfile,
+        target: AgentToolTarget,
+        proof: &[u8; 32],
+    ) -> Result<(
+        harw_session_remote::agent_tools::AgentToolConnection,
+        ScopedToolTarget,
+    )> {
         use crate::{RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage};
         use harw_session_remote::{
             ConnectCancellation, agent_tools::AgentToolConnection, internal::InternalConnector,
         };
         let connector = self
-            .0
             .connector
             .get_or_try_init(|| async {
-                let client = harw_onion::OnionClient::launch(&self.0.storage).map_err(|_| {
+                let client = harw_onion::OnionClient::launch(&self.storage).map_err(|_| {
                     SdkError::RemoteConnect(RemoteConnectError::new(
                         RemoteConnectStage::Configuration,
                         RemoteConnectErrorKind::Configuration,
                     ))
                 })?;
-                Ok::<_, SdkError>(InternalConnector::new(
-                    self.0.node.clone(),
-                    Arc::new(client),
-                ))
+                Ok::<_, SdkError>(InternalConnector::new(self.node.clone(), Arc::new(client)))
             })
             .await?;
         let scope = harw_protocol::agent_tools::digest(&(
@@ -450,11 +447,24 @@ impl AgentToolContext {
             )
             .await
             .map_err(RemoteConnectError::from_remote)?;
-        let wire = Arc::new(
-            AgentToolConnection::connect(connection, &proof.0, &cancel)
-                .await
-                .map_err(RemoteConnectError::from_remote)?,
-        );
-        AgentToolSession::admit(wire, self.0.node.node_id().clone(), self.0.key, target).await
+        let wire = AgentToolConnection::connect(connection, proof, &cancel)
+            .await
+            .map_err(RemoteConnectError::from_remote)?;
+        let target = ScopedToolTarget {
+            node: wire.node().clone(),
+            node_key: wire.node_key(),
+            caller: self.node.node_id().clone(),
+            caller_key: self.key,
+            runtime: target.runtime,
+            tenant: target.tenant,
+            session: target.session,
+            workspace: target.workspace,
+            host_epoch: wire.host_epoch(),
+            publication: Some(wire.publication().clone()),
+        };
+        Ok((wire, target))
     }
 }
+
+#[cfg(test)]
+mod tests;
