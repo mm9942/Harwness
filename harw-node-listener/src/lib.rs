@@ -716,7 +716,7 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                         peer,
                         direct,
                         onion,
-                        Some(admission),
+                        Some(scope),
                         channel,
                     )
                     .await,
