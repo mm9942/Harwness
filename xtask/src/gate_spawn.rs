@@ -279,12 +279,19 @@ mod tests {
             ),
             (
                 "mobile/rust/src/bin/mobile-bootstrap/process.rs",
-                &["AsyncCommand::new(bin)", "Command::new(env::current_exe()?)"][..],
+                &[
+                    "AsyncCommand::new(bin)",
+                    "Command::new(env::current_exe()?)",
+                ][..],
             ),
         ] {
             let source = fs::read_to_string(root.join(path)).map_err(ctx("read adapter"))?;
             let code = non_test_code(&source);
-            assert_eq!(code.matches("Command::new(").count(), commands.len(), "{path}");
+            assert_eq!(
+                code.matches("Command::new(").count(),
+                commands.len(),
+                "{path}"
+            );
             for command in commands {
                 assert!(code.contains(command), "{path} lacks {command}");
             }

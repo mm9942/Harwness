@@ -4,7 +4,6 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use harw_dod_ladder::Ladder;
@@ -32,6 +31,8 @@ use crate::wire::{
     self, Action, Confirmation, OriginalFreeze, Outcome, Proposal, Review, ReviewResponse,
 };
 
+mod polkit;
+
 const POLICY: &str = "/etc/harw-dod/escalator.toml";
 const ENABLED: &str = "/etc/harw-dod/escalator.enable";
 const SPOOL: &str = "/var/lib/harw-dod/escalator-spool";
@@ -40,7 +41,6 @@ const STATE: &str = "/var/lib/harw-escalator";
 const WARDEN_SOCKET: &str = "/run/harw/warden.sock";
 const KEY: &str = "/run/credentials/harw-escalator.service/warden-proof";
 const HOLD_SECS: u32 = 30;
-const POLICY_MAX_WAIT: Duration = Duration::from_secs(60);
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -338,7 +338,7 @@ fn serve(
         wire::write_frame(&mut &*stream, &Outcome::Denied)?;
         return Ok(Outcome::Denied);
     }
-    let authorized = polkit(&admitted, &proposal, stream, deadline)?;
+    let authorized = polkit::authorize(&admitted, &proposal, stream, deadline)?;
     let outcome = match request.current() {
         Ok((current, observation, policy)) => {
             if let Some(grant) = pending.confirm(current, authorized) {
@@ -758,79 +758,6 @@ fn proposal_digest(
         peer.start_ticks,
     ))?;
     Ok(ContentDigest::of(&material))
-}
-
-fn polkit(
-    admitted: &AdmittedPeer,
-    proposal: &Proposal,
-    stream: &UnixStream,
-    deadline: Instant,
-) -> Result<bool> {
-    let peer = admitted.initial;
-    if !connected(stream)? || !process_alive(&admitted.pidfd)? || Instant::now() >= deadline {
-        return Ok(false);
-    }
-    let subject = format!("{},{},{}", peer.pid, peer.start_ticks, peer.uid);
-    let kernel_id = proposal.kernel_id.to_string();
-    let hold = proposal.hold_secs.to_string();
-    let expires_at = proposal.expires_at.to_string();
-    let mut process = Command::new("/usr/bin/pkcheck");
-    process
-        .env_clear()
-        .env("LANG", "C")
-        .args([
-            "--action-id",
-            match proposal.action {
-                Action::Freeze => "org.harw.dod.freeze",
-                Action::Thaw => "org.harw.dod.early-thaw",
-            },
-            "--process",
-            &subject,
-            "--allow-user-interaction",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for (name, value) in [
-        ("finding", proposal.finding.as_str()),
-        ("cgroup", proposal.cgroup.as_str()),
-        ("kernel_id", kernel_id.as_str()),
-        ("rule", proposal.rule.as_str()),
-        ("severity", proposal.severity.as_str()),
-        ("hold_secs", hold.as_str()),
-        ("expires_at", expires_at.as_str()),
-        ("proposal_digest", proposal.digest.as_str()),
-        ("short_digest", &proposal.digest[..12]),
-    ] {
-        process.args(["-d", name, value]);
-    }
-    if let Some(original) = &proposal.original {
-        process.args(["-d", "original_approval", &original.approval_digest]);
-        process.args(["-d", "original_thaw_at", &original.thaw_at.to_string()]);
-    }
-    let mut child = process.spawn()?;
-    let start = Instant::now();
-    let wait = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status.success()),
-            Ok(None) => {}
-            Err(error) => break Err(error),
-        }
-        match connected(stream)
-            .and_then(|connected| Ok(connected && process_alive(&admitted.pidfd)?))
-        {
-            Ok(true)
-                if start.elapsed() < POLICY_MAX_WAIT
-                    && Instant::now() < deadline
-                    && Timestamp::now().as_second() < proposal.expires_at => {}
-            Ok(_) => break Ok(false),
-            Err(error) => break Err(error),
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    Ok(wait?)
 }
 
 #[allow(clippy::too_many_arguments)]

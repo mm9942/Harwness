@@ -44,7 +44,8 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::error::ServiceError;
 use crate::service::{ServiceKind, ServiceManager, ServiceSpec, ServiceStatus};
@@ -69,6 +70,41 @@ impl SystemdServiceManager {
         SystemdServiceManager
     }
 
+    /// Restarts one validated user unit for the enrollment service. Waits up
+    /// to 30 seconds for `systemctl`, then terminates and reaps it on timeout.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid unit, a failed restart or a timeout.
+    pub fn restart_bounded(&self, name: &str) -> Result<(), ServiceError> {
+        validate_service_name(name)?;
+        let args = ["restart", name];
+        let failed = |detail| ServiceError::Command {
+            command: format!("systemctl --user {}", args.join(" ")),
+            detail,
+        };
+        let mut child = Self::user_command(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| failed(error.to_string()))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let outcome = loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => return Err(failed(status.to_string())),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Ok(None) => break failed("Zeitüberschreitung".to_owned()),
+                Err(error) => break failed(error.to_string()),
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(outcome)
+    }
+
     /// Berechnet den Pfad der Unit-Datei für einen Dienstnamen.
     ///
     /// # Errors
@@ -89,15 +125,19 @@ impl SystemdServiceManager {
     /// # Errors
     /// - [`ServiceError::Command`]: wenn der Prozess nicht startbar ist.
     fn systemctl(args: &[&str]) -> Result<std::process::Output, ServiceError> {
-        let output = Command::new("systemctl")
-            .arg("--user")
-            .args(args)
+        let output = Self::user_command(args)
             .output()
             .map_err(|e| ServiceError::Command {
                 command: format!("systemctl --user {}", args.join(" ")),
                 detail: e.to_string(),
             })?;
         Ok(output)
+    }
+
+    fn user_command(args: &[&str]) -> Command {
+        let mut command = Command::new("systemctl");
+        command.arg("--user").args(args);
+        command
     }
 
     /// Deinstalliert den Dienst und räumt zusätzlich Laufzeitdateien auf.

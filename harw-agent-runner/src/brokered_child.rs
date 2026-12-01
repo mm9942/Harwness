@@ -5,7 +5,6 @@ use std::{
     num::NonZeroU32,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -29,7 +28,7 @@ use harw_tool_container::{
 };
 use harw_tool_container_run::{PodmanEngine, engine::BootedWorker};
 use harw_tool_job::{
-    Caller, JobId, JobManager, JobOrigin, JobSignal, JobState, PipedJob, PreparedJob, StartRequest,
+    Caller, JobId, JobManager, JobOrigin, JobSignal, JobState, PipedJob, StartRequest,
     launcher::isolated_worker_launch,
 };
 use harw_types::NodeId;
@@ -37,13 +36,12 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    process::Command,
     time::Instant,
 };
 
 use crate::{
     child_protocol::{FrameReadError, FrameReader},
-    job_child_backend::{ProtocolLines, drive_protocol},
+    job_child_backend::{ProtocolLines, drive_protocol, prepare_brokered_worker},
     worker_model::WorkerModelBroker,
 };
 
@@ -484,33 +482,14 @@ async fn run_attempt(
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
     let executable = staging.path().join("runner");
-    let mut command = Command::new(&executable);
-    command
-        .args([
-            "--child",
-            &spec.agent_id,
-            "--child-protocol",
-            BOOTSTRAP_PROTOCOL,
-        ])
-        .env_clear()
-        .env("HARW_HOME", "/tmp/harw-worker")
-        .env("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE", "local-broker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if required.is_some() {
-        command.env("HARW_EMBEDDED_TRANSPORT_PROFILE", "local-broker");
-    }
-    if worker.offline_echo && model_export.is_none() && !direct_read {
-        command.arg("--offline-echo");
-    }
     let launch = isolated_worker_launch(
         manager,
-        PreparedJob {
-            command,
-            executed_on_host: false,
-            env_cleared: true,
-        },
+        prepare_brokered_worker(
+            &executable,
+            &spec.agent_id,
+            required.is_some(),
+            worker.offline_echo && model_export.is_none() && !direct_read,
+        ),
         staging.path(),
     )
     .map_err(io::Error::other)?;

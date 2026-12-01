@@ -498,6 +498,10 @@ layer = "A"
 layer = "A"
 [packages."harw-node-listener"]
 layer = "A"
+# Composes authenticated gateway terminal grants with the fixed-profile Linux
+# launcher. The trampoline, cgroup and process primitives stay in layer J.
+[packages."harw-terminal"]
+layer = "A"
 [packages."harw-mobile-core"]
 layer = "A"
 [packages."harw-mobile-term"]

@@ -43,6 +43,7 @@
 
 #[cfg(test)]
 use std::collections::VecDeque;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 #[cfg(test)]
@@ -111,20 +112,7 @@ impl ChildProcessSpawner for CurrentExeSpawner {
     fn command_for(&self, agent_id: &str) -> Command {
         let exe = std::env::current_exe()
             .unwrap_or_else(|_| std::path::PathBuf::from("harw-agent-runner"));
-        let mut command = Command::new(exe);
-        command
-            .arg("--child")
-            .arg(agent_id)
-            .arg("--child-protocol")
-            .arg("stdio");
-        if self.offline_echo {
-            command.arg("--offline-echo");
-        }
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
+        let mut command = child_command(&exe, agent_id, "stdio", self.offline_echo);
         #[cfg(unix)]
         {
             // Own process group (pgid == pid): `cancel` kills the whole
@@ -132,6 +120,49 @@ impl ChildProcessSpawner for CurrentExeSpawner {
             command.process_group(0);
         }
         command
+    }
+}
+
+fn child_command(executable: &Path, agent_id: &str, protocol: &str, offline_echo: bool) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .args(["--child", agent_id, "--child-protocol", protocol])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    if offline_echo {
+        command.arg("--offline-echo");
+    }
+    command
+}
+
+/// Builds the encrypted worker's recipe. The broker still submits it through
+/// `isolated_worker_launch` and the existing job owner.
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+pub(crate) fn prepare_brokered_worker(
+    executable: &Path,
+    agent_id: &str,
+    required: bool,
+    offline_echo: bool,
+) -> PreparedJob {
+    let mut command = child_command(
+        executable,
+        agent_id,
+        crate::brokered_child::BOOTSTRAP_PROTOCOL,
+        offline_echo,
+    );
+    command
+        .env_clear()
+        .env("HARW_HOME", "/tmp/harw-worker")
+        .env("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE", "local-broker");
+    if required {
+        command.env("HARW_EMBEDDED_TRANSPORT_PROFILE", "local-broker");
+    }
+    PreparedJob {
+        command,
+        executed_on_host: false,
+        env_cleared: true,
     }
 }
 

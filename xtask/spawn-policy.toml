@@ -8,6 +8,8 @@
 
 [files]
 "harw-dod/crates/harw-warden/src/isolation.rs" = "warden isolation helper"
+"harw-dod/crates/harw-escalator/src/service/polkit.rs" = "fixed pkcheck transport for an admitted live peer and exact reviewed proposal, not a workload launcher"
+"mobile/rust/src/bin/mobile-bootstrap/process.rs" = "opt-in phone test launcher only: operator-selected AuthHub and gateway, bundled model fixture, and smoke-test self re-exec"
 "harw-agent-compiler/src/backend/native.rs" = "build tooling (cargo), not a workload"
 "harw-agent-compiler/src/backend/runner.rs" = "build tooling (cargo), not a workload"
 "harw-agent-compiler/src/commands.rs" = "build tooling (cargo), not a workload"
