@@ -12,6 +12,7 @@ use crate::OnionLocator;
 pub(super) enum Purpose {
     Session,
     Files,
+    Terminal,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -50,14 +51,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_and_chat_use_separate_groups_for_the_same_service() -> Result<(), crate::OnionError> {
+    fn files_chat_and_terminal_use_separate_groups_for_the_same_service() -> Result<(), crate::OnionError> {
         let locator: OnionLocator =
             "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
         let chat = ServiceIsolation(locator.clone(), Purpose::Session);
-        let files = ServiceIsolation(locator, Purpose::Files);
+        let files = ServiceIsolation(locator.clone(), Purpose::Files);
+        let terminal = ServiceIsolation(locator, Purpose::Terminal);
         assert!(files.compatible_same_type(&files));
         assert!(!chat.compatible_same_type(&files));
         assert!(files.join_same_type(&chat).is_none());
+        assert!(!files.compatible_same_type(&terminal));
+        assert!(!chat.compatible_same_type(&terminal));
+        assert!(terminal.join_same_type(&terminal).is_some());
         Ok(())
     }
 }

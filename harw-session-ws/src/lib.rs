@@ -23,6 +23,12 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "terminal-wire")]
+const _: () = assert!(matches!(
+    log::STATIC_MAX_LEVEL,
+    log::LevelFilter::Off | log::LevelFilter::Error | log::LevelFilter::Warn | log::LevelFilter::Info
+));
+
 pub mod codec;
 pub mod conn;
 pub mod dispatch;

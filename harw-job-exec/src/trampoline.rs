@@ -95,12 +95,32 @@ where
 {
     let args = TrampolineArgs::parse(args)?;
     let plan = load_plan(&args.plan)?;
+    if let Some(terminal) = &plan.terminal {
+        crate::terminal_trace::trace_me(terminal.supervisor_pid)?;
+    }
     // Created while still unrestricted (see crate docs).
     let report_file = match &args.report {
         Some(path) => Some((create_report_file(path)?, path.as_path())),
         None => None,
     };
-    let Controls { report, refusal } = apply_controls(&plan)?;
+    let Controls { mut report, refusal } = apply_controls(&plan)?;
+    if let Some(terminal) = &plan.terminal {
+        if let Some(refusal) = refusal {
+            return Err(refusal);
+        }
+        terminal.apply()?;
+        report.filesystem = EnforcementState::Enforced;
+        report.no_new_privs = EnforcementState::Enforced;
+        report.capabilities = EnforcementState::Enforced;
+        report.network = EnforcementState::Enforced;
+        if let Some((file, path)) = report_file {
+            write_report(file, path, &report)?;
+        } else {
+            return Err(ExecError::InvalidPlan { reason: "terminal setup needs a report".into() });
+        }
+        crate::terminal_trace::stop_before_exec()?;
+        return Err(exec_job(&plan));
+    }
     let written = match report_file {
         Some((file, path)) => write_report(file, path, &report),
         None => Ok(()),
@@ -249,7 +269,7 @@ fn apply_controls_with(
 ) -> Result<Controls, ExecError> {
     let (cgroup_limits, refusal) = match &plan.cgroup {
         Some(CgroupMembership::Attach(join)) => {
-            join_cgroup(join)?;
+            join_cgroup(join, plan.terminal.as_ref())?;
             (Some(limits_state(join.limits)), None)
         }
         Some(CgroupMembership::Verify(verify)) => match verify_cgroup(verify) {
@@ -365,7 +385,10 @@ fn verify_cgroup(verify: &CgroupVerify) -> Result<(), ExecError> {
     }
 }
 
-fn join_cgroup(join: &CgroupJoin) -> Result<(), ExecError> {
+fn join_cgroup(join: &CgroupJoin, terminal: Option<&crate::TerminalSetup>) -> Result<(), ExecError> {
+    if let Some(terminal) = terminal {
+        return terminal.cgroup.attach_self(join);
+    }
     let cgroup_error = |error: harw_job_linux::CgroupError| ExecError::Cgroup {
         message: error.to_string(),
     };

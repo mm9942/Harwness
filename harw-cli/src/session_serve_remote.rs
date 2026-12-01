@@ -237,6 +237,9 @@ pub struct RemoteServeConfig {
     pub(crate) private_writer_readiness: bool,
     #[cfg(all(target_os = "linux", feature = "onion"))]
     pub(crate) dod_watch: Option<Arc<harw_runtime::dod_watch::DodWatch>>,
+    /// Root-owned terminal policy selected by trusted startup on the Onion inlet.
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    pub(crate) terminal_config: Option<PathBuf>,
     /// The launcher must have selected the actual Onion inlet for owner proof.
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pub(crate) owner_onion_ingress: bool,
@@ -415,6 +418,8 @@ impl RemoteServeConfig {
             private_writer_readiness: false,
             #[cfg(all(target_os = "linux", feature = "onion"))]
             dod_watch: None,
+            #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+            terminal_config: None,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_onion_ingress: false,
             #[cfg(test)]
@@ -625,6 +630,15 @@ struct PolicyIdentityMapper {
 }
 
 impl IdentityMapper for PolicyIdentityMapper {
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    fn terminal_identity_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        let Some(node) = identity.authenticated_node.as_ref() else { return false };
+        let Some(key) = identity.authenticated_key_fingerprint else { return false };
+        self.proof_only_hub.as_ref() != Some(node) && self.pins.current()
+            && self.pins.fingerprints.get(node.as_str()) == Some(&key)
+            && self.mapper.enrolled_terminal_identity(identity)
+    }
+
     fn files_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
         let Some(node) = identity.authenticated_node.as_ref() else { return false };
         let Some(key) = identity.authenticated_key_fingerprint else { return false };
@@ -1170,6 +1184,16 @@ async fn start_remote_composed(
         proof_only_hub: None,
     });
     let node_listener = NodeListener::new(server, Arc::clone(&host), mapper, WsLimits::default());
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    let node_listener = if let Some(path) = &config.terminal_config {
+        let path = path.clone();
+        let broker = tokio::task::spawn_blocking(move || harw_terminal::TerminalService::from_file(&path))
+            .await.map_err(|_| "terminal broker startup task failed".to_owned())?
+            .map_err(|error| format!("terminal broker startup: {error}"))?;
+        node_listener.with_terminal(broker).map_err(|error| error.to_string())?
+    } else {
+        node_listener
+    };
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     let mut pending_owner_reporter = None;
     let node_listener = if let Some(instance) = &config.direct_owner_status_instance {

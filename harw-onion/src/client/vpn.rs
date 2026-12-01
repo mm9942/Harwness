@@ -114,6 +114,16 @@ impl ProtectedOnionClient {
         .map(crate::DialedOnionStream)
     }
 
+    /// Use the protected relay sockets and a separate Terminal circuit group.
+    pub async fn dial_hub_terminal(
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
+    ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
+        self.dial(&self.hub, target.host(), target.port(), preferences(target, Purpose::Terminal, false), timeout)
+            .await.map(crate::DialedTerminalOnionStream)
+    }
+
     pub async fn dial_app_onion(
         &self,
         target: &OnionLocator,

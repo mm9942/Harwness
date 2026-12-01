@@ -227,6 +227,9 @@ pub struct ExecPlanV1 {
     /// How the job's cgroup membership is established, if at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<CgroupMembership>,
+    /// Trusted launcher's additional controls for a Linux PTY.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<crate::TerminalSetup>,
     /// rlimits to apply to the trampoline (and so to the job), before the
     /// sandbox and `exec`. Any [`harw_job_linux::RlimitResource`] may appear,
     /// `RLIMIT_NPROC` (`Nproc`) included: the job runtime's
@@ -264,6 +267,7 @@ impl ExecPlanV1 {
         Self {
             version: PLAN_VERSION,
             cgroup: None,
+            terminal: None,
             rlimits: RlimitSet::new(),
             process_count: None,
             sandbox: None,
@@ -342,6 +346,9 @@ impl ExecPlanV1 {
         }
         if let Some(cgroup) = &self.cgroup {
             validate_cgroup(cgroup)?;
+        }
+        if let Some(terminal) = &self.terminal {
+            terminal.validate(self)?;
         }
         self.rlimits
             .validate()

@@ -3235,6 +3235,7 @@ dependencies = [
  "harw-session-store",
  "harw-session-ws",
  "harw-tailscale",
+ "harw-terminal",
  "harw-tool-doc",
  "harw-tool-lens",
  "harw-tools",
@@ -4231,7 +4232,11 @@ dependencies = [
  "harw-job-core",
  "harw-job-linux",
  "harw-test-support",
+ "landlock",
+ "libc",
+ "nix 0.31.3",
  "rustix 1.1.5",
+ "seccompiler",
  "serde",
  "serde_json",
  "tempfile",
@@ -4763,6 +4768,7 @@ dependencies = [
  "harw-session-host",
  "harw-session-remote",
  "harw-session-ws",
+ "harw-terminal",
  "harw-types",
  "http",
  "http-body-util",
@@ -5577,6 +5583,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff 0.2.37",
+ "log",
  "serde",
  "serde_json",
  "tempfile",
@@ -5602,6 +5609,25 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "harw-terminal"
+version = "0.10.0"
+dependencies = [
+ "blake3",
+ "cap-std",
+ "harw-job-core",
+ "harw-job-exec",
+ "harw-job-linux",
+ "harw-protocol",
+ "harw-types",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
