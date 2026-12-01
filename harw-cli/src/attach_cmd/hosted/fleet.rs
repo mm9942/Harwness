@@ -484,6 +484,7 @@ impl HostedFleetSource for Source {
                     candidate_text,
                     operation,
                     record,
+                    workers: reviewed_workers(&snapshot),
                 }),
             })
         })
@@ -696,6 +697,29 @@ struct Transfer {
     candidate_text: String,
     operation: FleetHandover,
     record: journal::Record,
+    workers: Vec<ReviewedWorker>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ReviewedWorker {
+    node: String,
+    fingerprint: [u8; 32],
+    onion: String,
+    revoked: bool,
+}
+
+fn reviewed_workers(snapshot: &FleetSnapshot) -> Vec<ReviewedWorker> {
+    let mut workers = snapshot
+        .workers()
+        .map(|worker| ReviewedWorker {
+            node: worker.node_id,
+            fingerprint: worker.fingerprint,
+            onion: worker.control_onion,
+            revoked: worker.revoked,
+        })
+        .collect::<Vec<_>>();
+    workers.sort();
+    workers
 }
 
 impl Transfer {
@@ -712,6 +736,106 @@ impl Transfer {
         }
         self.destination.pinned.verify().map_err(display)
     }
+
+    fn verify_review(
+        &self,
+        snapshot: &FleetSnapshot,
+        expected: FleetCoordinator,
+    ) -> Result<(), String> {
+        if snapshot.coordinator() != expected
+            || snapshot.membership_revision() != self.operation.receipt().predecessor_revision()
+            || reviewed_workers(snapshot) != self.workers
+        {
+            return Err("The reviewed Fleet coordinator or Worker membership changed.".into());
+        }
+        Ok(())
+    }
+
+    async fn review_predecessor(&self, outcome: FleetHandoverOutcome) -> Result<(), String> {
+        self.source.verify().await?;
+        self.verify_preparation()?;
+        let expected = match outcome {
+            FleetHandoverOutcome::Pending => FleetCoordinator::Fencing,
+            FleetHandoverOutcome::Surrendered => FleetCoordinator::Withdrawn,
+            _ => return Err("No known handover stage to advance.".into()),
+        };
+        let snapshot = self.current.fleet.snapshot().await.map_err(display)?;
+        self.verify_review(&snapshot, expected)?;
+        self.source.verify().await?;
+        self.verify_preparation()
+    }
+
+    async fn successor_lag(
+        &self,
+        successor: &FleetClient,
+        generation: u64,
+    ) -> Result<Vec<String>, String> {
+        self.source.verify().await?;
+        let snapshot = successor.snapshot().await.map_err(display)?;
+        self.source.verify().await?;
+        self.verify_review(&snapshot, FleetCoordinator::Active(generation))?;
+        Ok(snapshot
+            .workers()
+            .filter(|worker| !worker.revoked && worker.adopted_generation != Some(generation))
+            .map(|worker| worker.node_id)
+            .collect())
+    }
+
+    async fn adoption_report(&self, successor: &FleetClient, generation: u64) -> String {
+        let mut lagging = match self.successor_lag(successor, generation).await {
+            Ok(lagging) => lagging,
+            Err(error) => return format!("Successor readiness unconfirmed · {error}"),
+        };
+        // Each advance can adopt at most one of the reviewed Workers.
+        // Stop at the first uncertain result, with the last observed lag.
+        let mut failure = None;
+        for _ in 0..lagging.len() {
+            if lagging.is_empty() {
+                break;
+            }
+            if let Err(error) = self.verify_preparation() {
+                failure = Some(error);
+                break;
+            }
+            match successor.adopt_handover(&self.operation).await {
+                Ok(FleetHandoverOutcome::Committed { generation: found })
+                    if found == generation => {}
+                Ok(_) => {
+                    failure = Some("The original adoption outcome is unconfirmed.".into());
+                    break;
+                }
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    break;
+                }
+            }
+            match self.successor_lag(successor, generation).await {
+                Ok(remaining) if remaining.len() < lagging.len() => lagging = remaining,
+                Ok(remaining) => {
+                    lagging = remaining;
+                    break;
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        if lagging.is_empty() {
+            return format!(
+                "Successor authority verified · all reviewed Workers adopted generation {generation}"
+            );
+        }
+        let mut report = format!(
+            "Successor authority was verified · Worker adoption still unconfirmed for {}",
+            lagging.join(", ")
+        );
+        if let Some(error) = failure {
+            report.push_str(" · ");
+            report.push_str(&error);
+        }
+        report
+    }
 }
 
 impl PreparedFleetAction for Transfer {
@@ -721,37 +845,29 @@ impl PreparedFleetAction for Transfer {
             this.source.verify().await?;
             this.verify_preparation()?;
             let (current, snapshot) = this.source.observe().await?;
-            if current.peer.full_peer() != this.current.peer.full_peer()
-                || snapshot.coordinator()
-                    != FleetCoordinator::Active(this.operation.receipt().predecessor_generation())
-            {
+            if current.peer.full_peer() != this.current.peer.full_peer() {
                 return Err(
                     "The reviewed Fleet predecessor changed. Prepare another handover.".into(),
                 );
             }
+            this.verify_review(
+                &snapshot,
+                FleetCoordinator::Active(this.operation.receipt().predecessor_generation()),
+            )?;
             this.verify_preparation()?;
             this.source.journal()?.reserve(this.record.clone())?;
             let first = this.current.fleet.begin_handover(&mut this.operation).await;
-            let mut outcome = first.map_err(|error| uncertain(&this.record, error))?;
-            // Only continue from authenticated, positively known stages.
-            // Unknown/error exits and is later handled by read-only lookup.
-            for _ in 0..3 {
-                if !can_advance(outcome) {
-                    break;
-                }
-                this.source.verify().await?;
-                this.verify_preparation()?;
-                let next = this
-                    .current
+            let first = first.map_err(|error| uncertain(&this.record, error))?;
+            let outcome = advance_reviewed(first, this.workers.len(), async |stage| {
+                this.review_predecessor(stage).await?;
+                this.current
                     .fleet
                     .advance_handover(&this.operation)
                     .await
-                    .map_err(|error| uncertain(&this.record, error))?;
-                if next == outcome {
-                    break;
-                }
-                outcome = next;
-            }
+                    .map_err(display)
+            })
+            .await
+            .map_err(|error| uncertain(&this.record, error))?;
             if let FleetHandoverOutcome::Committed { generation } = outcome {
                 this.source.verify().await?;
                 this.source
@@ -766,27 +882,19 @@ impl PreparedFleetAction for Transfer {
                     &this.source.0.active,
                     &this.source.0.selection,
                 )?;
-                // Readiness and convergence are separate from commit evidence.
-                let adopted = successor.adopt_handover(&this.operation).await;
-                this.source.verify().await?;
-                let ready = successor.snapshot().await.is_ok_and(|view| {
-                    verify_successor_role(view.coordinator(), generation).is_ok()
-                });
-                this.source.verify().await?;
                 return Ok(format!(
-                    "{} · {} · {}",
+                    "{} · {}",
                     handover_text(outcome),
-                    if ready {
-                        "successor authority verified"
-                    } else {
-                        "successor readiness unconfirmed"
-                    },
-                    if adopted.is_ok() {
-                        "read worker adoption in Status"
-                    } else {
-                        "worker adoption incomplete or unavailable"
-                    },
+                    this.adoption_report(&successor, generation).await,
                 ));
+            }
+            if matches!(
+                outcome,
+                FleetHandoverOutcome::Pending | FleetHandoverOutcome::Surrendered
+            ) {
+                this.review_predecessor(outcome)
+                    .await
+                    .map_err(|error| uncertain(&this.record, error))?;
             }
             Ok(format!(
                 "{} · request {} · use authoritative receipt lookup for readback",
@@ -987,22 +1095,23 @@ fn transfer_confirmation(receipt: &FleetHandoverReceipt, snapshot: &FleetSnapsho
     ];
     peer_lines(&mut lines, "Predecessor", receipt.predecessor());
     peer_lines(&mut lines, "Local candidate", receipt.candidate());
-    lines.push("Affected enrolled workers".into());
-    lines.extend(
-        snapshot
-            .workers()
-            .filter(|worker| !worker.revoked)
-            .map(|worker| {
-                format!(
-                    "{} · pin {} · adopted generation {}",
-                    worker.node_id,
-                    hex(worker.fingerprint),
-                    worker
-                        .adopted_generation
-                        .map_or_else(|| "unconfirmed".into(), |value| value.to_string()),
-                )
-            }),
-    );
+    lines.push("Reviewed Worker membership".into());
+    lines.extend(snapshot.workers().map(|worker| {
+        format!(
+            "{} · pin {} · control {} · {} · adopted generation {}",
+            worker.node_id,
+            hex(worker.fingerprint),
+            worker.control_onion,
+            if worker.revoked {
+                "revoked, may require a retirement fence"
+            } else {
+                "enrolled"
+            },
+            worker
+                .adopted_generation
+                .map_or_else(|| "unconfirmed".into(), |value| value.to_string()),
+        )
+    }));
     lines
 }
 
@@ -1031,11 +1140,23 @@ fn uncertain(record: &journal::Record, error: impl std::fmt::Display) -> String 
     )
 }
 
-fn can_advance(outcome: FleetHandoverOutcome) -> bool {
-    matches!(
-        outcome,
-        FleetHandoverOutcome::Pending | FleetHandoverOutcome::Surrendered
-    )
+async fn advance_reviewed(
+    mut outcome: FleetHandoverOutcome,
+    reviewed_workers: usize,
+    mut advance: impl AsyncFnMut(FleetHandoverOutcome) -> Result<FleetHandoverOutcome, String>,
+) -> Result<FleetHandoverOutcome, String> {
+    // The predecessor durably fences at most one Worker per Pending advance.
+    // Staging/surrender and committing the successor each have a separate step.
+    for _ in 0..reviewed_workers.saturating_add(1) {
+        if outcome != FleetHandoverOutcome::Pending {
+            break;
+        }
+        outcome = advance(outcome).await?;
+    }
+    if outcome == FleetHandoverOutcome::Surrendered {
+        outcome = advance(outcome).await?;
+    }
+    Ok(outcome)
 }
 
 fn handover_text(outcome: FleetHandoverOutcome) -> String {
@@ -1469,13 +1590,48 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn fleet_does_not_mutate_after_an_unknown_handover() {
-        assert!(!can_advance(FleetHandoverOutcome::Unknown));
-        assert!(can_advance(FleetHandoverOutcome::Pending));
-        assert!(can_advance(FleetHandoverOutcome::Surrendered));
-        assert!(!can_advance(FleetHandoverOutcome::Committed {
-            generation: 7
-        }));
+    #[tokio::test]
+    async fn fleet_two_worker_advances_continue_through_equal_pending_outcomes() -> TestResult {
+        use FleetHandoverOutcome::{Committed, Pending, Surrendered};
+
+        let mut replies = [Pending, Pending, Surrendered, Committed { generation: 2 }].into_iter();
+        let mut requested = Vec::new();
+        let outcome = advance_reviewed(Pending, 2, async |outcome| {
+            requested.push(outcome);
+            replies.next().ok_or("unexpected extra mutation".to_owned())
+        })
+        .await?;
+        assert_eq!(requested, [Pending, Pending, Pending, Surrendered]);
+        assert_eq!(outcome, Committed { generation: 2 });
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fleet_advance_stops_at_unknown_error_and_reviewed_budget() -> TestResult {
+        use FleetHandoverOutcome::{Pending, Unknown};
+
+        let mut attempts = 0;
+        let outcome = advance_reviewed(Pending, 2, async |_| {
+            attempts += 1;
+            Ok(Unknown)
+        })
+        .await?;
+        assert_eq!(outcome, Unknown);
+        assert_eq!(attempts, 1);
+        let lost = advance_reviewed(Pending, 2, async |_| {
+            attempts += 1;
+            Err("reply lost".into())
+        })
+        .await;
+        assert!(lost.is_err());
+        assert_eq!(attempts, 2);
+        let outcome = advance_reviewed(Pending, 2, async |_| {
+            attempts += 1;
+            Ok(Pending)
+        })
+        .await?;
+        assert_eq!(outcome, Pending);
+        assert_eq!(attempts, 5);
+        Ok(())
     }
 }
