@@ -240,6 +240,70 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn delayed_grant_does_not_extend_owner_deadline() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let broker = NodeId::try_from_str("fixture-broker")?;
+        let worker = NodeId::try_from_str("fixture-worker")?;
+        let bundle = ArtifactDigest::of(b"worker");
+        let (mut owner, mut recipient) = tokio::io::duplex(MAX_FRAME);
+        let deliver = async {
+            read_mount_request(&mut owner).await?;
+            let lease = Duration::from_secs(3);
+            let owner_deadline = Instant::now() + lease;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            write_mount_grant(
+                &mut owner,
+                broker.clone(),
+                worker.clone(),
+                bundle,
+                "leaf",
+                lease,
+            )
+            .await?;
+            Ok::<_, io::Error>(owner_deadline)
+        };
+        let receive = request_mount_grant(
+            &mut recipient,
+            &broker,
+            &worker,
+            bundle,
+            "leaf",
+            Duration::from_secs(8),
+        );
+        let (owner_deadline, lease) = tokio::try_join!(deliver, receive)?;
+        assert!(lease.deadline <= owner_deadline);
+        let lease = Arc::new(lease);
+        let evidence = WorkerMountEvidence(Arc::downgrade(&lease));
+        assert!(evidence.matches(&bundle, "leaf"));
+        tokio::time::sleep_until(owner_deadline).await;
+        assert!(!evidence.matches(&bundle, "leaf"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retired_attempt_cancels_pending_and_future_turn_tokens() -> TestResult {
+        let bundle = ArtifactDigest::of(b"worker");
+        let lease = Arc::new(Lease {
+            bundle,
+            child: "leaf".to_owned(),
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancellation: harw_types::cancel::CancelToken::new(),
+        });
+        let evidence = WorkerMountEvidence(Arc::downgrade(&lease));
+        let pending = evidence
+            .turn_token(&bundle, "leaf")
+            .ok_or("missing live turn token")?;
+        lease
+            .cancellation
+            .cancel(harw_types::cancel::CancelReason::LeaseLost);
+        tokio::time::timeout(Duration::from_millis(100), pending.cancelled()).await?;
+        assert!(evidence.turn_token(&bundle, "leaf").is_none());
+        Ok(())
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test(start_paused = true)]
     async fn evidence_is_bound_to_child_bundle_lifetime_and_connection() {
         let bundle = ArtifactDigest::of(b"worker");
         let make_lease = || {

@@ -849,6 +849,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_reader_latches_queued_cancel_before_first_send() -> TestResult {
+        use harw_types::cancel::CancelToken;
+        let (read, mut owner) = tokio::io::duplex(256);
+        owner
+            .write_all(encode_line(&ParentToChild::Cancel)?.as_bytes())
+            .await?;
+        let token = CancelToken::new();
+        let (outbound, _) = mpsc::unbounded_channel();
+        let approvals = Arc::new(RelayApprovals::new(outbound.clone()));
+        let mut frames = FrameReader::new(BufReader::new(read));
+        let (ready, opened) = oneshot::channel();
+        let (_finish, done) = oneshot::channel();
+        let cancellation = ChildCancellation::Mounted(token.clone());
+        supervise_controls(&mut frames, approvals, cancellation, outbound, ready, done).await;
+        opened.await?;
+        assert!(
+            token.is_cancelled(),
+            "cancel must latch before building the session"
+        );
+        assert!(
+            token.child().is_cancelled(),
+            "the first turn inherits a retired attempt"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_reader_retires_while_construction_is_blocked() -> TestResult {
+        use harw_types::cancel::CancelToken;
+        let (read, owner) = tokio::io::duplex(256);
+        let token = CancelToken::new();
+        let (outbound, _) = mpsc::unbounded_channel();
+        let approvals = Arc::new(RelayApprovals::new(outbound.clone()));
+        let (ready, opened) = oneshot::channel();
+        let (_finish, done) = oneshot::channel();
+        let cancellation = ChildCancellation::Mounted(token.clone());
+        let reader = tokio::spawn(async move {
+            let mut frames = FrameReader::new(BufReader::new(read));
+            supervise_controls(&mut frames, approvals, cancellation, outbound, ready, done).await
+        });
+        opened.await?;
+        let (building, started) = oneshot::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let construction = tokio::task::spawn_blocking(move || {
+            let _ = building.send(());
+            stalled.recv_timeout(std::time::Duration::from_secs(2))
+        });
+        started.await?;
+        drop(owner);
+        tokio::time::timeout(std::time::Duration::from_secs(1), token.cancelled()).await?;
+        release.send(())?;
+        construction.await??;
+        assert!(!reader.await?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn translate_turn_report_maps_a_completed_turn() -> TestResult {
         let fixture = fixture()?;
         let mut session = offline_session(&fixture)?;
