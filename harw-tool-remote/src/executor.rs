@@ -26,6 +26,7 @@ pub struct RemoteToolExecutor {
     port: Arc<dyn ToolPort>,
     session: SessionId,
     tool: String,
+    model_name: String,
     node: Option<String>,
 }
 
@@ -44,12 +45,19 @@ impl RemoteToolExecutor {
         tool: impl Into<String>,
         node: Option<String>,
     ) -> Self {
+        let tool = tool.into();
         Self {
             port,
             session,
-            tool: tool.into(),
+            model_name: tool.clone(),
+            tool,
             node,
         }
+    }
+
+    pub(crate) fn for_model_name(mut self, name: &str) -> Self {
+        self.model_name = name.to_owned();
+        self
     }
 
     /// Der Werkzeugname, den dieser Proxy weiterleitet.
@@ -63,7 +71,7 @@ impl RemoteToolExecutor {
     async fn forward(&self, context: &ToolExecutionContext, call: &ToolCall) -> PlacedToolOutput {
         // Ein Proxy ist an genau ein Werkzeug gebunden; ein fremder Name wäre
         // ein Verdrahtungsfehler, nie ein Grund, etwas anderes aufzurufen.
-        if call.name.as_str() != self.tool {
+        if call.name.as_str() != self.model_name {
             return unplaced(ToolOutput::error(format!(
                 "remote tool proxy for '{}' refused a call for '{}'; nothing was run",
                 self.tool, call.name
