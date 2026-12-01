@@ -271,11 +271,15 @@ impl ToolProvider for RemoteToolProvider {
     }
 
     fn activation_name(&self, name: &ToolName) -> Option<&str> {
-        self.scoped.as_ref()?.catalog().ok()?;
+        self.scoped.as_ref()?;
         self.tools
             .iter()
             .find(|tool| tool.spec.name() == name.as_str())
             .map(|tool| tool.executor.tool_name())
+    }
+
+    fn tool_source_is_current(&self) -> bool {
+        self.is_visible()
     }
 
     fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
