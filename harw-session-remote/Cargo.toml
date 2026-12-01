@@ -17,6 +17,7 @@ terminal = ["dep:getrandom", "harw-session-ws/terminal-wire"]
 operator-command = ["dep:getrandom", "harw-session-ws/terminal-wire"]
 
 [dependencies]
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 harw-onion = { path = "../harw-onion" }
 harw-protocol = { path = "../harw-protocol" }
 harw-types = { path = "../harw-types" }
@@ -43,7 +44,6 @@ thiserror = "2"
 tracing = { workspace = true }
 
 [dev-dependencies]
-aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 tower-service = "0.3"
 # Client tests run against the real host through the real server transport.
 harw-session-host = { path = "../harw-session-host" }

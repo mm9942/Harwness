@@ -55,3 +55,4 @@ pub use wire::{
 mod test_support;
 
 pub mod operator_command;
+pub mod onion_rollover;

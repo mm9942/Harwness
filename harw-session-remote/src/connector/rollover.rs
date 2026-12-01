@@ -1,0 +1,435 @@
+//! Managed Arti carrier for an independently enrolled locator authority.
+
+use std::fs::File;
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use harw_node_transport::full_body;
+use harw_onion::IsolationScope;
+use harw_protocol::channel::CLIENT_ONION_SERVICE;
+use harw_protocol::onion_rollover::{
+    CandidateChallenge, CandidateResponse, Digest, MAX_ROLLOVER_MESSAGE, PROBE_PATH, RolloverPlane,
+    SignedDecision, SignedOffer, VERSION, digest,
+};
+use http::{Request, StatusCode, header};
+use http_body_util::{BodyExt, Limited};
+
+use super::{
+    ClientChannel, ClientOptions, ConnectCancellation, ConnectOptions, ConnectStage, Instant,
+    NodeTransportClient, OnionConnector, RemoteConnection, SelectedPeer, checked_deadline, during,
+    finish, verified_node_key,
+};
+use crate::channel_manager::{CarrierFence, ChannelKey, ClientChannelScope};
+use crate::rollover::{
+    PinRevision, PinSnapshot, RolloverEnrollment, RolloverError, RoutePinStore, locator,
+};
+
+type Result<T> = std::result::Result<T, RolloverError>;
+
+/// Explicit opt-in owner of managed channels for one separately provisioned
+/// client service. Its lifetime also owns the cross-process carrier lease.
+pub struct ManagedOnionRollover {
+    connector: OnionConnector,
+    store: Arc<RoutePinStore>,
+    active: Mutex<Option<ActivePin>>,
+    probing: tokio::sync::Mutex<()>,
+    _lease: File,
+}
+
+struct ActivePin {
+    record: Digest,
+    fence: CarrierFence,
+}
+
+impl OnionConnector {
+    /// Bind this Arti owner to one private journal and both exact enrollment
+    /// keys. This opt-in path never adopts an offer on an ordinary connect.
+    pub fn manage_rollover(&self, store: Arc<RoutePinStore>) -> Result<ManagedOnionRollover> {
+        let enrollment = store.enrollment();
+        if enrollment.scope.plane != RolloverPlane::Client
+            || enrollment.scope.service != CLIENT_ONION_SERVICE
+        {
+            return Err(RolloverError::Unsupported);
+        }
+        require_pins(self, enrollment)?;
+        let lease = store.lease_carrier()?;
+        store.current()?;
+        Ok(ManagedOnionRollover {
+            connector: self.clone(),
+            store,
+            active: Mutex::new(None),
+            probing: tokio::sync::Mutex::new(()),
+            _lease: lease,
+        })
+    }
+}
+
+impl ManagedOnionRollover {
+    /// Read the actual durable primary and acquire only that scoped carrier.
+    /// Session v1 has no upgraded publication proof beyond generation one.
+    pub async fn acquire_channel(
+        &self,
+        channel: ClientChannel,
+        purpose: &[u8],
+        options: ConnectOptions,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<Arc<RemoteConnection>> {
+        let label = match channel {
+            ClientChannel::Session => b"session".as_slice(),
+            ClientChannel::Files => b"files".as_slice(),
+            ClientChannel::Dod => b"dod".as_slice(),
+            _ => return Err(RolloverError::Unsupported),
+        };
+        let enrollment = self.store.enrollment();
+        require_pins(&self.connector, enrollment)?;
+        let (snapshot, fence) = {
+            let mut active = self.active();
+            let snapshot = match self.store.current() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    if !matches!(error, RolloverError::Conflict) {
+                        self.retire(&mut active);
+                    }
+                    return Err(error);
+                }
+            };
+            if active
+                .as_ref()
+                .is_some_and(|pin| pin.record != snapshot.active_record())
+            {
+                self.retire(&mut active);
+            }
+            let pin = active.get_or_insert_with(|| ActivePin {
+                record: snapshot.active_record(),
+                fence: CarrierFence::default(),
+            });
+            (snapshot, pin.fence.clone())
+        };
+        let locator = snapshot.active().clone();
+        if channel == ClientChannel::Session
+            && locator.generation() != harw_onion::rotation::LocatorGeneration::FIRST
+        {
+            return Err(RolloverError::Unsupported);
+        }
+        let scope = &enrollment.scope;
+        let channel_scope = ClientChannelScope {
+            profile_revision: NonZeroU64::new(scope.enrollment_revision)
+                .ok_or(RolloverError::Scope)?,
+            locator_generation: locator.generation(),
+            network_generation: self.connector.network_generation(),
+            purpose,
+        };
+        let key = ChannelKey::client(
+            scope.recipient_fingerprint,
+            enrollment.peer.clone(),
+            scope.transport_fingerprint,
+            locator.locator().clone(),
+            channel,
+            channel_scope,
+            &options,
+        )
+        .map_err(|_| RolloverError::Invalid)?
+        .for_carrier(fence.clone());
+        let mut isolation = b"harw:onion-rollover:carrier:v1\0".to_vec();
+        isolation.extend(enrollment.root_digest);
+        isolation.extend(snapshot.active_record());
+        isolation.extend(digest(purpose));
+        isolation.extend(label);
+        let isolation =
+            IsolationScope::from_label(&isolation).map_err(|_| RolloverError::Invalid)?;
+        let connector = self.connector.clone();
+        let node = enrollment.peer.clone();
+        let fingerprint = scope.transport_fingerprint;
+        self.connector
+            .channels
+            .acquire(key, deadline, cancellation, move |cancel| {
+                let connector = connector.clone();
+                let node = node.clone();
+                let locator = locator.clone();
+                let options = options.clone();
+                let lifetime = fence.liveness();
+                async move {
+                    let io = connector
+                        .client
+                        .dial_isolated(locator.locator(), isolation, dial_budget(&connector)?)
+                        .await
+                        .map_err(super::onion_failure)?;
+                    let transport = transport_options(&connector);
+                    let client = NodeTransportClient::connect_over(
+                        io,
+                        &connector.node.local,
+                        &node,
+                        connector.node.verifier.as_ref(),
+                        &transport,
+                    )
+                    .await
+                    .map_err(super::node_failure)?;
+                    let peer = SelectedPeer {
+                        node: &node,
+                        fingerprint: Some(fingerprint),
+                    };
+                    finish(
+                        client,
+                        peer,
+                        channel,
+                        locator.generation(),
+                        &options,
+                        deadline,
+                        &cancel,
+                        Some(lifetime),
+                    )
+                    .await
+                }
+            })
+            .await
+            .map_err(RolloverError::Connect)
+    }
+
+    /// Commit only after a fresh candidate probe over this carrier's own
+    /// Arti client. The old scoped channels retire before a possible write.
+    pub async fn commit(
+        &self,
+        expected: PinRevision,
+        decision: SignedDecision,
+        cancellation: &ConnectCancellation,
+    ) -> Result<PinSnapshot> {
+        let _one_probe = self
+            .probing
+            .try_lock()
+            .map_err(|_| RolloverError::Conflict)?;
+        let pending = self.store.pending_commit(expected, &decision)?;
+        let proof = probe(
+            &self.connector,
+            self.store.enrollment(),
+            expected,
+            &pending,
+            cancellation,
+        )
+        .await?;
+        let network = proof.network;
+        let mut active = self.active();
+        self.store.commit(expected, decision, proof, || {
+            if cancellation.is_cancelled() || self.connector.network_generation() != network {
+                return Err(RolloverError::Probe);
+            }
+            self.retire(&mut active);
+            Ok(())
+        })
+    }
+
+    /// Resolve a marked journal from its durable original outcome.
+    pub fn reconcile(&self) -> Result<PinSnapshot> {
+        let mut active = self.active();
+        let current = self.store.reconcile();
+        if current.as_ref().is_err()
+            || active.as_ref().is_some_and(|pin| {
+                current
+                    .as_ref()
+                    .is_ok_and(|snapshot| pin.record != snapshot.active_record())
+            })
+        {
+            self.retire(&mut active);
+        }
+        current
+    }
+
+    fn active(&self) -> MutexGuard<'_, Option<ActivePin>> {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn retire(&self, active: &mut Option<ActivePin>) {
+        if let Some(old) = active.take() {
+            self.connector.channels.retire_carrier(&old.fence);
+        }
+    }
+}
+
+impl Drop for ManagedOnionRollover {
+    fn drop(&mut self) {
+        self.retire(&mut self.active());
+    }
+}
+
+/// A live connection and its exact verified reservation. Only the Arti
+/// probe in this module can construct it.
+pub(crate) struct CandidateProof {
+    transport: NodeTransportClient,
+    root: Digest,
+    revision: PinRevision,
+    offer: Digest,
+    network: NonZeroU64,
+    deadline: Instant,
+}
+
+impl CandidateProof {
+    pub(crate) fn require_live(
+        &self,
+        root: Digest,
+        revision: PinRevision,
+        offer: Digest,
+    ) -> Result<()> {
+        if self.root != root
+            || self.revision != revision
+            || self.offer != offer
+            || Instant::now() >= self.deadline
+            || !self
+                .transport
+                .owner_process_channel_binding()
+                .is_some_and(|binding| binding.is_live())
+        {
+            return Err(RolloverError::Probe);
+        }
+        Ok(())
+    }
+}
+
+async fn probe(
+    connector: &OnionConnector,
+    enrollment: &RolloverEnrollment,
+    revision: PinRevision,
+    pending: &SignedOffer,
+    cancellation: &ConnectCancellation,
+) -> Result<CandidateProof> {
+    require_pins(connector, enrollment)?;
+    let network = connector.network_generation();
+    let route = locator(&pending.offer.candidate)?;
+    let offer = pending.offer.commitment()?;
+    let mut challenge = [0; 32];
+    aws_lc_rs::rand::fill(&mut challenge).map_err(|_| RolloverError::Probe)?;
+    let expected = CandidateChallenge {
+        version: VERSION,
+        scope: enrollment.scope.clone(),
+        candidate: pending.offer.candidate.clone(),
+        offer_digest: offer,
+        rotation_id: pending.offer.rotation_id,
+        probe_nonce: pending.offer.probe_nonce,
+        challenge,
+    };
+    let mut isolation = b"harw:onion-rollover:probe:v1\0".to_vec();
+    isolation.extend(enrollment.root_digest);
+    isolation.extend(offer);
+    isolation.extend(challenge);
+    let isolation = IsolationScope::from_label(&isolation).map_err(|_| RolloverError::Probe)?;
+    let client = &connector.client;
+    let budget = dial_budget(connector).map_err(RolloverError::Connect)?;
+    let dial_deadline = checked_deadline(Instant::now(), budget).map_err(RolloverError::Connect)?;
+    let stream = during(
+        ConnectStage::Dial,
+        dial_deadline,
+        cancellation,
+        client.dial_isolated(route.locator(), isolation, budget),
+    )
+    .await
+    .map_err(RolloverError::Connect)?
+    .map_err(super::onion_failure)
+    .map_err(RolloverError::Connect)?;
+
+    let transport = transport_options(connector);
+    let deadline = checked_deadline(Instant::now(), transport.handshake_timeout)
+        .map_err(RolloverError::Connect)?;
+    let mut transport = during(
+        ConnectStage::NodeHandshake,
+        deadline,
+        cancellation,
+        NodeTransportClient::connect_over(
+            stream,
+            &connector.node.local,
+            &enrollment.peer,
+            connector.node.verifier.as_ref(),
+            &transport,
+        ),
+    )
+    .await
+    .map_err(RolloverError::Connect)?
+    .map_err(super::node_failure)
+    .map_err(RolloverError::Connect)?;
+    require_pins(connector, enrollment)?;
+    if verified_node_key(&transport, &enrollment.peer)
+        != Some(enrollment.scope.transport_fingerprint)
+    {
+        return Err(RolloverError::Probe);
+    }
+
+    let body = serde_json::to_vec(&expected).map_err(|_| RolloverError::Probe)?;
+    let request = Request::post(PROBE_PATH)
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(full_body(body))
+        .map_err(|_| RolloverError::Probe)?;
+    let response = async {
+        let response = transport
+            .send_request(request)
+            .await
+            .map_err(|_| RolloverError::Probe)?;
+        if response.status() != StatusCode::OK {
+            return Err(RolloverError::Probe);
+        }
+        let bytes = Limited::new(response.into_body(), MAX_ROLLOVER_MESSAGE)
+            .collect()
+            .await
+            .map_err(|_| RolloverError::Probe)?
+            .to_bytes();
+        CandidateResponse::verify_wire(&bytes, &expected).map_err(|_| RolloverError::Probe)
+    };
+    during(
+        ConnectStage::RolloverProbe,
+        deadline,
+        cancellation,
+        response,
+    )
+    .await
+    .map_err(RolloverError::Connect)??;
+    if verified_node_key(&transport, &enrollment.peer)
+        != Some(enrollment.scope.transport_fingerprint)
+    {
+        return Err(RolloverError::Probe);
+    }
+    Ok(CandidateProof {
+        transport,
+        root: enrollment.root_digest,
+        revision,
+        offer,
+        network,
+        deadline,
+    })
+}
+
+fn require_pins(connector: &OnionConnector, enrollment: &RolloverEnrollment) -> Result<()> {
+    let local = &connector.node.local.identity;
+    if local.node_id.as_str() != enrollment.scope.recipient_node
+        || local.public_key != enrollment.recipient_key
+        || !connector
+            .node
+            .verifier
+            .sealed_peer_verifier()
+            .is_some_and(|pins| pins.matches_pin(&enrollment.peer, &enrollment.remote_key))
+    {
+        return Err(RolloverError::Scope);
+    }
+    Ok(())
+}
+
+fn dial_budget(
+    connector: &OnionConnector,
+) -> std::result::Result<std::time::Duration, super::ConnectFailure> {
+    connector
+        .budgets
+        .bootstrap
+        .checked_add(connector.budgets.dial)
+        .ok_or_else(|| {
+            super::ConnectFailure::new(
+                ConnectStage::Configuration,
+                super::ConnectFailureKind::Configuration,
+            )
+        })
+}
+
+fn transport_options(connector: &OnionConnector) -> ClientOptions {
+    ClientOptions {
+        handshake_timeout: connector.budgets.node_handshake,
+        ..ClientOptions::default()
+    }
+}

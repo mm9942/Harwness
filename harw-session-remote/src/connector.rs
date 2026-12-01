@@ -1,5 +1,8 @@
 //! Shared authenticated node/session connection paths.
 
+#[cfg(feature = "onion")]
+pub(crate) mod rollover;
+
 use std::future::Future;
 use std::io;
 #[cfg(feature = "onion")]
@@ -71,6 +74,7 @@ pub enum ConnectStage {
     SessionHello,
     TerminalHello,
     InternalProbe,
+    RolloverProbe,
     OperatorCommandHello,
 }
 

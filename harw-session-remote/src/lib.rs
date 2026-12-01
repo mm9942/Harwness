@@ -32,6 +32,7 @@ mod owner_status;
 pub mod port;
 mod profile;
 pub mod reconnect;
+pub mod rollover;
 #[cfg(feature = "terminal")]
 pub mod terminal;
 
@@ -54,6 +55,8 @@ pub use connector::{
 };
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector};
+#[cfg(feature = "onion")]
+pub use connector::rollover::ManagedOnionRollover;
 #[cfg(feature = "onion-files")]
 pub use connector::{IsolatedOnionChannel, PinnedOnionPublication, connect_onion_channel_over};
 pub use conn::ChannelLiveness;

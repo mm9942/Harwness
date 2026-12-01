@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+#[cfg(feature = "onion")]
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -37,6 +39,8 @@ pub struct ChannelKey {
     family: ChannelFamily,
     scope: IsolationScope,
     network_generation: NonZeroU64,
+    #[cfg(feature = "onion")]
+    carrier: Option<CarrierFence>,
 }
 
 /// Trusted application scope for one physical client channel.
@@ -129,7 +133,53 @@ impl ChannelKey {
             family,
             scope,
             network_generation,
+            #[cfg(feature = "onion")]
+            carrier: None,
         })
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn for_carrier(mut self, carrier: CarrierFence) -> Self {
+        self.carrier = Some(carrier);
+        self
+    }
+
+    fn retired(&self) -> bool {
+        #[cfg(feature = "onion")]
+        if self
+            .carrier
+            .as_ref()
+            .is_some_and(|carrier| carrier.0.is_cancelled())
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Identity and liveness of one admitted route record in one managed scope.
+#[cfg(feature = "onion")]
+#[derive(Clone, Default, Eq)]
+pub(crate) struct CarrierFence(Arc<tokio_util::sync::CancellationToken>);
+
+#[cfg(feature = "onion")]
+impl CarrierFence {
+    pub(crate) fn liveness(&self) -> crate::ChannelLiveness {
+        crate::ChannelLiveness::new(self.0.as_ref().clone(), None)
+    }
+}
+
+#[cfg(feature = "onion")]
+impl PartialEq for CarrierFence {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(feature = "onion")]
+impl Hash for CarrierFence {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
     }
 }
 
@@ -347,6 +397,28 @@ impl<T: ReusableChannel> ChannelManager<T> {
         }
     }
 
+    /// Cancel held sockets and remove ready or in-flight entries for exactly
+    /// this route owner. Stale callers cannot reacquire through an old fence.
+    #[cfg(feature = "onion")]
+    pub(crate) fn retire_carrier(&self, carrier: &CarrierFence) {
+        let entries = {
+            let mut state = self.0.lock();
+            carrier.0.cancel();
+            let keys: Vec<_> = state
+                .entries
+                .keys()
+                .filter(|key| key.carrier.as_ref() == Some(carrier))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| state.entries.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for entry in entries {
+            entry.retire();
+        }
+    }
+
     /// Reuse a ready channel or start one bounded single-flight negotiation.
     /// `dial` establishes this exact route. It sends no application effects.
     pub async fn acquire<F, Fut>(
@@ -368,7 +440,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
         }
         let (waiter, launch, previous) = {
             let mut state = self.0.lock();
-            if key.network_generation != state.network {
+            if key.network_generation != state.network || key.retired() {
                 return Err(failure(ConnectFailureKind::Cancelled));
             }
             match state.entries.get(&key) {
@@ -428,6 +500,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
         let value = waiter.result(deadline, cancellation).await?;
         let state = self.0.lock();
         if state.network != key.network_generation
+            || key.retired()
             || !matches!(state.entries.get(&key), Some(Entry::Ready(current)) if Arc::ptr_eq(current, &value))
         {
             return Err(failure(ConnectFailureKind::Cancelled));
@@ -501,6 +574,7 @@ fn complete<T: ReusableChannel>(
     if let Some(owner) = manager.upgrade() {
         let mut state = owner.lock();
         let current = state.network == key.network_generation
+            && !key.retired()
             && !flight.cancel.is_cancelled()
             && matches!(state.entries.get(&key), Some(Entry::Connecting(current)) if Arc::ptr_eq(current, &flight));
         if current {
@@ -784,6 +858,63 @@ mod tests {
             })
             .await;
         assert_eq!(again.unwrap_err().kind(), ConnectFailureKind::PinMismatch);
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[tokio::test]
+    async fn rollover_retires_held_and_late_channels_only_for_its_exact_carrier() -> TestResult {
+        let manager = ChannelManager::default();
+        let network = manager.network_generation();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let cancelled = ConnectCancellation::new();
+        let carrier = CarrierFence::default();
+        let sibling = CarrierFence::default();
+        let session = key(ClientChannel::Session, network)?.for_carrier(carrier.clone());
+        let sibling_session = key(ClientChannel::Session, network)?.for_carrier(sibling);
+
+        let open = |_| async { Ok(TestConnection::default()) };
+        let ready = manager
+            .acquire(session.clone(), deadline, &cancelled, open)
+            .await?;
+        let untouched = manager
+            .acquire(sibling_session.clone(), deadline, &cancelled, open)
+            .await?;
+        let files = key(ClientChannel::Files, network)?.for_carrier(carrier.clone());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let in_flight = {
+            let manager = manager.clone();
+            let started = Arc::clone(&started);
+            let cancelled = cancelled.clone();
+            tokio::spawn(async move {
+                manager
+                    .acquire(files, deadline, &cancelled, move |_| {
+                        let started = Arc::clone(&started);
+                        async move {
+                            started.notify_one();
+                            std::future::pending::<Result<TestConnection, ConnectFailure>>().await
+                        }
+                    })
+                    .await
+            })
+        };
+        started.notified().await;
+        manager.retire_carrier(&carrier);
+        assert_eq!(ready.ended(), Some(ConnectFailureKind::Unavailable));
+        assert!(carrier.liveness().is_retired());
+        assert!(
+            matches!(in_flight.await?, Err(error) if error.kind() == ConnectFailureKind::Cancelled)
+        );
+        assert!(matches!(
+            manager.acquire(session, deadline, &cancelled, open).await,
+            Err(error) if error.kind() == ConnectFailureKind::Cancelled
+        ));
+        let again = manager
+            .acquire(sibling_session, deadline, &cancelled, open)
+            .await?;
+        assert!(Arc::ptr_eq(&untouched, &again));
+        assert!(untouched.ended().is_none());
+        assert_eq!(manager.network_generation(), network);
         Ok(())
     }
 }
