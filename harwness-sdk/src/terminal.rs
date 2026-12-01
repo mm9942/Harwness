@@ -48,6 +48,29 @@ impl TerminalClient {
         let connection = Box::pin(connector.connect_terminal(&self.profile.0, &cancel))
             .await
             .map_err(RemoteConnectError::from_remote)?;
+        Ok(self.connection(connection))
+    }
+
+    /// Internal platform composition. The sealed stream's locator and the
+    /// normal SDK pin and enrollment are verified before terminal negotiation.
+    #[cfg(feature = "terminal-shared-carrier")]
+    #[doc(hidden)]
+    pub async fn connect_over(
+        &self,
+        stream: harw_onion::DialedTerminalOnionStream,
+        transport: &harw_node_transport::ClientOptions,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<TerminalConnection> {
+        let (local, verifier) = self.context.shared_carrier_identity();
+        let connection = harw_session_remote::connect_terminal_over(
+            stream, &self.profile.0, local, verifier, transport, cancellation,
+        )
+        .await
+        .map_err(RemoteConnectError::from_remote)?;
+        Ok(self.connection(connection))
+    }
+
+    fn connection(&self, connection: remote::TerminalConnection) -> TerminalConnection {
         let profiles = connection
             .profiles()
             .iter()
@@ -56,11 +79,11 @@ impl TerminalClient {
                 account: profile.account.clone(),
             })
             .collect();
-        Ok(TerminalConnection {
+        TerminalConnection {
             connection,
             scope: Arc::clone(&self.scope),
             profiles,
-        })
+        }
     }
 
     /// Creates a fresh, single-attempt Open intent for this client.

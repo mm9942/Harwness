@@ -239,7 +239,7 @@ impl Dialer {
     }
 
     #[cfg(feature = "onion")]
-    pub(super) fn operator_command_route(
+    pub(super) fn auxiliary_onion_route(
         &self,
         anchor: &ValidatedProfile,
     ) -> Result<OptionalOnionRoute, ConnectFailure> {
@@ -265,6 +265,26 @@ impl Dialer {
         // C1 never starts Tor or requests a change to the primary route.
         let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
         client.dial_operator_command_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
+            .await.map_err(ConnectFailure::from_onion)
+    }
+
+    #[cfg(feature = "onion")]
+    pub(super) async fn dial_terminal(
+        &self,
+        route: &OptionalOnionRoute,
+        target: &ValidatedProfile,
+    ) -> Result<harw_onion::DialedTerminalOnionStream, ConnectFailure> {
+        if route.lifetime.is_retired() {
+            return Err(route_retired());
+        }
+        let locator = target.onion.as_ref().ok_or_else(missing_onion)?;
+        #[cfg(all(feature = "android-vpn", unix))]
+        if let Some(client) = route.protected.as_ref() {
+            return client.dial_hub_terminal(locator, ONION_DIAL_TIMEOUT)
+                .await.map_err(ConnectFailure::from_onion);
+        }
+        let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
+        client.dial_terminal_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
             .await.map_err(ConnectFailure::from_onion)
     }
 

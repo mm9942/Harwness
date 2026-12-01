@@ -1,0 +1,708 @@
+//! Mobile client for the authenticated human terminal capability.
+
+use std::{future::Future, path::PathBuf, sync::Arc};
+
+use harw_node_transport::node_key_fingerprint;
+use harw_session_remote::{ConnectFailure, ConnectFailureKind};
+use harwness_sdk::{
+    ConnectionProfile, NodeContext, RemoteConnectErrorKind, SdkError, TerminalClient,
+    TerminalConnection, TerminalDisconnect, TerminalError, TerminalEvent, TerminalOpenIntent,
+    TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    runtime::Handle,
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+
+use super::{ConnectionRoute, Dialer, MobileCore, ValidatedProfile, route::OptionalOnionRoute};
+use crate::ServerProfile;
+
+mod receipts;
+mod screen;
+mod window;
+mod writer;
+use receipts::{Receipts, Scope};
+pub use screen::MobileTerminalStyle;
+pub use window::{MobileTerminalFrame, MobileTerminalWindow};
+
+const MAX_ROWS: u16 = 64;
+const MAX_COLS: u16 = 160;
+
+type Result<T> = std::result::Result<T, MobileTerminalError>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error, uniffi::Error)]
+pub enum MobileTerminalError {
+    #[error("A current pinned Onion connection is required")]
+    OnionRequired,
+    #[error("The original terminal source is no longer current")]
+    SourceChanged,
+    #[error("The server or enrolled phone identity could not be verified")]
+    IdentityChanged,
+    #[error("The selected source did not grant terminal access")]
+    GrantRequired,
+    #[error("The terminal service is unavailable")]
+    Unavailable,
+    #[error("The terminal profile changed. Refresh and review it")]
+    ProfileChanged,
+    #[error("The terminal operation is invalid")]
+    Invalid,
+    #[error("The terminal generation is no longer current")]
+    Stale,
+    #[error("The terminal service is busy")]
+    Busy,
+    #[error("The terminal receipt could not be saved or read")]
+    Storage,
+    #[error("Terminal outcome is unknown. Refresh the original source and check the receipt")]
+    Unknown,
+}
+
+impl From<ConnectFailure> for MobileTerminalError {
+    fn from(error: ConnectFailure) -> Self {
+        match error.kind() {
+            ConnectFailureKind::PinMismatch | ConnectFailureKind::UnknownPeer => {
+                Self::IdentityChanged
+            }
+            ConnectFailureKind::AuthorityDenied | ConnectFailureKind::AuthorityRevoked => {
+                Self::GrantRequired
+            }
+            ConnectFailureKind::Cancelled => Self::SourceChanged,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<SdkError> for MobileTerminalError {
+    fn from(error: SdkError) -> Self {
+        if let SdkError::RemoteConnect(error) = error {
+            return match error.kind() {
+                RemoteConnectErrorKind::PinMismatch | RemoteConnectErrorKind::UnknownPeer => {
+                    Self::IdentityChanged
+                }
+                RemoteConnectErrorKind::AuthorityDenied
+                | RemoteConnectErrorKind::AuthorityRevoked => Self::GrantRequired,
+                RemoteConnectErrorKind::Cancelled => Self::SourceChanged,
+                _ => Self::Unavailable,
+            };
+        }
+        Self::Unavailable
+    }
+}
+
+impl From<TerminalError> for MobileTerminalError {
+    fn from(error: TerminalError) -> Self {
+        match error {
+            TerminalError::Refused(code) => refusal(code),
+            TerminalError::Disconnected(TerminalDisconnect::Denied) => Self::GrantRequired,
+            TerminalError::OutcomeUnknown(_) => Self::Unknown,
+            TerminalError::Disconnected(_) => Self::Unavailable,
+            TerminalError::ForeignSource => Self::IdentityChanged,
+            TerminalError::Pending => Self::Busy,
+            _ => Self::Invalid,
+        }
+    }
+}
+
+fn refusal(code: TerminalRefusal) -> MobileTerminalError {
+    use MobileTerminalError as E;
+    match code {
+        TerminalRefusal::Denied => E::GrantRequired,
+        TerminalRefusal::Unavailable => E::Unavailable,
+        TerminalRefusal::Busy | TerminalRefusal::Backpressure => E::Busy,
+        TerminalRefusal::Stale | TerminalRefusal::NotFound => E::Stale,
+        _ => E::Invalid,
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, uniffi::Record)]
+pub struct MobileTerminalProfile {
+    pub id: String,
+    pub account: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct MobileTerminalReceipt {
+    pub request_id: String,
+    pub node_id: String,
+    pub profile: String,
+    pub account: String,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, uniffi::Enum)]
+pub enum MobileTerminalPhase {
+    Attached,
+    Detached,
+    Closing,
+    Exited,
+    Revoked,
+    Lost,
+    Unknown,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileTerminalStatus {
+    pub request_id: String,
+    pub node_id: String,
+    pub account: String,
+    pub profile: String,
+    pub terminal_id: String,
+    pub writer_epoch: u64,
+    pub phase: MobileTerminalPhase,
+    pub rows: u16,
+    pub cols: u16,
+    pub input_offset: u64,
+    pub output_start: u64,
+    pub output_end: u64,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+fn status(node_id: &str, account: &str, snapshot: &TerminalSnapshot) -> MobileTerminalStatus {
+    let size = snapshot.size();
+    MobileTerminalStatus {
+        request_id: snapshot.open_request_id().into(),
+        node_id: node_id.into(),
+        account: account.into(),
+        profile: snapshot.profile().into(),
+        terminal_id: snapshot.terminal().id().into(),
+        writer_epoch: snapshot.terminal().epoch(),
+        rows: size.rows,
+        cols: size.cols,
+        phase: match snapshot.state() {
+            TerminalState::Attached => MobileTerminalPhase::Attached,
+            TerminalState::Detached => MobileTerminalPhase::Detached,
+            TerminalState::Closing => MobileTerminalPhase::Closing,
+            TerminalState::Exited => MobileTerminalPhase::Exited,
+            TerminalState::Revoked => MobileTerminalPhase::Revoked,
+            TerminalState::Lost => MobileTerminalPhase::Lost,
+            _ => MobileTerminalPhase::Unknown,
+        },
+        input_offset: snapshot.input_offset(),
+        output_start: snapshot.output_start(),
+        output_end: snapshot.output_end(),
+        exit_code: snapshot.exit_code(),
+        signal: snapshot.signal(),
+    }
+}
+
+fn dimensions(rows: u16, cols: u16) -> Result<TerminalSize> {
+    if !(1..=MAX_ROWS).contains(&rows) || !(1..=MAX_COLS).contains(&cols) {
+        return Err(MobileTerminalError::Invalid);
+    }
+    Ok(TerminalSize { rows, cols })
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileTerminalSource {
+    runtime: Handle,
+    dialer: Dialer,
+    target: ValidatedProfile,
+    route: OptionalOnionRoute,
+    client: TerminalClient,
+    receipts: Receipts,
+    link_stop: CancellationToken,
+    visit_stop: CancellationToken,
+    windows: Arc<Semaphore>,
+}
+
+#[uniffi::export]
+impl MobileCore {
+    pub fn remote_terminal_source(
+        &self,
+        anchor: ServerProfile,
+        target: ServerProfile,
+        private_directory: String,
+    ) -> Result<Arc<MobileTerminalSource>> {
+        let anchor =
+            ValidatedProfile::new(anchor).map_err(|_| MobileTerminalError::IdentityChanged)?;
+        let target =
+            ValidatedProfile::new(target).map_err(|_| MobileTerminalError::IdentityChanged)?;
+        if anchor.onion.is_none() || target.onion.is_none() {
+            return Err(MobileTerminalError::OnionRequired);
+        }
+        if target.expected_node == *self.local.node_id() {
+            return Err(MobileTerminalError::IdentityChanged);
+        }
+        let link_stop = {
+            let state = self.shared.state();
+            if state.phase != crate::ConnectionPhase::Connected
+                || state.route != Some(ConnectionRoute::Onion)
+            {
+                return Err(MobileTerminalError::OnionRequired);
+            }
+            if !state
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.same_route_authority(&anchor))
+            {
+                return Err(MobileTerminalError::SourceChanged);
+            }
+            state
+                .active()
+                .map_err(|_| MobileTerminalError::SourceChanged)?
+                .stop
+                .clone()
+        };
+        let route = self.shared.dialer.auxiliary_onion_route(&anchor)?;
+        let profile = ConnectionProfile::from_json(&serde_json::json!({
+            "version": target.profile.version, "label": target.profile.label, "server_node_id": target.profile.server_node_id,
+            "server_public_key_hex": target.profile.server_public_key_hex, "onion": target.profile.onion,
+        }).to_string()).map_err(|_| MobileTerminalError::IdentityChanged)?;
+        let fingerprint = |key| {
+            node_key_fingerprint(key)
+                .map(hex::encode)
+                .ok_or(MobileTerminalError::IdentityChanged)
+        };
+        let scope = Scope {
+            server: profile.node_id().into(),
+            server_pin: fingerprint(profile.public_key())?,
+            caller: self.local.node_id().as_str().into(),
+            caller_pin: fingerprint(&self.local.identity.public_key)?,
+        };
+        let client =
+            NodeContext::from_transport_node(self.local.clone(), std::slice::from_ref(&profile))?
+                .terminal(&profile)?;
+        let source = Arc::new(MobileTerminalSource {
+            runtime: self
+                .runtime
+                .as_ref()
+                .ok_or(MobileTerminalError::Unavailable)?
+                .handle()
+                .clone(),
+            dialer: self.shared.dialer.clone(),
+            target,
+            route,
+            client,
+            receipts: Receipts::new(PathBuf::from(private_directory), scope)?,
+            link_stop,
+            visit_stop: CancellationToken::new(),
+            windows: self
+                .shared
+                .remote_terminal_windows
+                .get_or_init(|| Arc::new(Semaphore::new(4)))
+                .clone(),
+        });
+        source.require_live()?;
+        Ok(source)
+    }
+}
+
+impl MobileTerminalSource {
+    fn require_live(&self) -> Result<()> {
+        if self.link_stop.is_cancelled()
+            || self.visit_stop.is_cancelled()
+            || self.route.lifetime.is_retired()
+        {
+            return Err(MobileTerminalError::SourceChanged);
+        }
+        Ok(())
+    }
+
+    async fn retired(&self) {
+        tokio::select! { biased;
+            () = self.link_stop.cancelled() => {},
+            () = self.visit_stop.cancelled() => {},
+            () = self.route.lifetime.retired() => {},
+        }
+    }
+
+    async fn live<T>(
+        &self,
+        retired: MobileTerminalError,
+        operation: impl Future<Output = T>,
+    ) -> Result<T> {
+        tokio::select! { biased;
+            () = self.retired() => Err(retired),
+            result = operation => Ok(result),
+        }
+    }
+
+    async fn connected(&self) -> Result<TerminalConnection> {
+        self.require_live()?;
+        let connection = self
+            .live(MobileTerminalError::SourceChanged, async {
+                let stream = self.dialer.dial_terminal(&self.route, &self.target).await?;
+                self.client
+                    .connect_over(
+                        stream,
+                        &super::route::onion_transport_options(),
+                        &self.visit_stop,
+                    )
+                    .await
+                    .map_err(MobileTerminalError::from)
+            })
+            .await??;
+        self.require_live()?;
+        if connection.node_id() != self.client.node_id() {
+            return Err(MobileTerminalError::IdentityChanged);
+        }
+        Ok(connection)
+    }
+
+    fn account<'a>(&self, connection: &'a TerminalConnection, profile: &str) -> Option<&'a str> {
+        connection
+            .profiles()
+            .iter()
+            .find(|row| row.id == profile)
+            .map(|row| row.account.as_str())
+    }
+
+    fn reserve_window(&self) -> Result<OwnedSemaphorePermit> {
+        self.windows
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| MobileTerminalError::Busy)
+    }
+}
+
+#[uniffi::export]
+impl MobileTerminalSource {
+    pub fn retire(&self) {
+        self.visit_stop.cancel();
+    }
+    pub fn is_current(&self) -> bool {
+        self.require_live().is_ok()
+    }
+    pub async fn await_retired(self: Arc<Self>) {
+        self.retired().await;
+    }
+
+    pub async fn receipts(self: Arc<Self>) -> Result<Vec<MobileTerminalReceipt>> {
+        let source = self.clone();
+        on_runtime(&self.runtime, async move {
+            source.require_live()?;
+            let receipts = source.receipts.list()?;
+            source.require_live()?;
+            Ok(receipts)
+        })
+        .await
+    }
+
+    pub async fn directory(self: Arc<Self>) -> Result<Arc<MobileTerminalDirectory>> {
+        let source = self.clone();
+        on_runtime(&self.runtime, async move {
+            let mut connection = source.connected().await?;
+            let profiles = connection
+                .profiles()
+                .iter()
+                .map(|p| MobileTerminalProfile {
+                    id: p.id.clone(),
+                    account: p.account.clone(),
+                })
+                .collect();
+            let sessions = source
+                .live(MobileTerminalError::SourceChanged, async {
+                    connection.begin_list().await?;
+                    match connection.next_event().await? {
+                        TerminalEvent::Listed(sessions) => Ok(sessions),
+                        TerminalEvent::Refused(code) => Err(refusal(code)),
+                        _ => Err(MobileTerminalError::Unavailable),
+                    }
+                })
+                .await??;
+            source.require_live()?;
+            let choices = sessions
+                .into_iter()
+                .filter_map(|snapshot| {
+                    let account = source.account(&connection, snapshot.profile())?.to_owned();
+                    Some(Arc::new(MobileTerminalChoice {
+                        source: source.clone(),
+                        account,
+                        snapshot,
+                    }))
+                })
+                .collect();
+            Ok(Arc::new(MobileTerminalDirectory {
+                source,
+                profiles,
+                choices,
+            }))
+        })
+        .await
+    }
+}
+
+async fn on_runtime<T: Send + 'static>(
+    runtime: &Handle,
+    operation: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    AbortOnDropHandle::new(runtime.spawn(operation))
+        .await
+        .map_err(|_| MobileTerminalError::Unavailable)?
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileTerminalDirectory {
+    source: Arc<MobileTerminalSource>,
+    profiles: Vec<MobileTerminalProfile>,
+    choices: Vec<Arc<MobileTerminalChoice>>,
+}
+
+#[uniffi::export]
+impl MobileTerminalDirectory {
+    pub fn profiles(&self) -> Vec<MobileTerminalProfile> {
+        self.profiles.clone()
+    }
+    pub fn choices(&self) -> Vec<Arc<MobileTerminalChoice>> {
+        self.choices.clone()
+    }
+
+    pub fn prepare_open(
+        &self,
+        profile_id: String,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Arc<MobileTerminalOpen>> {
+        self.source.require_live()?;
+        let profile = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .ok_or(MobileTerminalError::ProfileChanged)?;
+        let intent = self
+            .source
+            .client
+            .prepare_open(&profile.id, dimensions(rows, cols)?)?;
+        let receipt = MobileTerminalReceipt {
+            request_id: intent.request_id().into(),
+            node_id: self.source.client.node_id().into(),
+            profile: profile.id.clone(),
+            account: profile.account.clone(),
+            rows,
+            cols,
+        };
+        Ok(Arc::new(MobileTerminalOpen {
+            source: self.source.clone(),
+            receipt,
+            intent: Mutex::new(Some(intent)),
+        }))
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileTerminalOpen {
+    source: Arc<MobileTerminalSource>,
+    receipt: MobileTerminalReceipt,
+    intent: Mutex<Option<TerminalOpenIntent>>,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobileTerminalStart {
+    pub status: MobileTerminalStatus,
+    pub window: Option<Arc<MobileTerminalWindow>>,
+}
+
+#[uniffi::export]
+impl MobileTerminalOpen {
+    pub fn receipt(&self) -> MobileTerminalReceipt {
+        self.receipt.clone()
+    }
+
+    pub async fn start(self: Arc<Self>) -> Result<MobileTerminalStart> {
+        let plan = self.clone();
+        on_runtime(&self.source.runtime, async move {
+            let source = &plan.source;
+            let mut intent = plan
+                .intent
+                .try_lock()
+                .map_err(|_| MobileTerminalError::Busy)?
+                .take()
+                .ok_or(MobileTerminalError::Invalid)?;
+            let slot = source.reserve_window()?;
+            let mut connection = source.connected().await?;
+            if source.account(&connection, &plan.receipt.profile)
+                != Some(plan.receipt.account.as_str())
+            {
+                return Err(MobileTerminalError::ProfileChanged);
+            }
+            source.require_live()?;
+            source
+                .receipts
+                .save_before(&plan.receipt, || source.require_live())??;
+            let event = source
+                .live(MobileTerminalError::Unknown, async {
+                    connection.begin_open(&mut intent).await?;
+                    connection.next_event().await
+                })
+                .await??;
+            source
+                .require_live()
+                .map_err(|_| MobileTerminalError::Unknown)?;
+            let (snapshot, attached) = match event {
+                TerminalEvent::Opened(snapshot) => (snapshot, true),
+                TerminalEvent::OpenReceipt(snapshot) => (snapshot, false),
+                TerminalEvent::Refused(code) => return Err(refusal(code)),
+                _ => return Err(MobileTerminalError::Unknown),
+            };
+            if snapshot.open_request_id() != plan.receipt.request_id
+                || snapshot.profile() != plan.receipt.profile
+            {
+                return Err(MobileTerminalError::Unknown);
+            }
+            let observed = status(source.client.node_id(), &plan.receipt.account, &snapshot);
+            let window = if attached {
+                Some(MobileTerminalWindow::spawn(
+                    source.clone(),
+                    connection,
+                    observed.clone(),
+                    0,
+                    slot,
+                )?)
+            } else {
+                None
+            };
+            Ok(MobileTerminalStart {
+                status: observed,
+                window,
+            })
+        })
+        .await
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileTerminalChoice {
+    source: Arc<MobileTerminalSource>,
+    snapshot: TerminalSnapshot,
+    account: String,
+}
+
+#[uniffi::export]
+impl MobileTerminalChoice {
+    pub fn observed(&self) -> MobileTerminalStatus {
+        status(self.source.client.node_id(), &self.account, &self.snapshot)
+    }
+
+    pub async fn attach(
+        self: Arc<Self>,
+        resume_offset: Option<u64>,
+    ) -> Result<Arc<MobileTerminalWindow>> {
+        let selected = self.clone();
+        on_runtime(&self.source.runtime, async move {
+            let source = &selected.source;
+            let slot = source.reserve_window()?;
+            let mut connection = source.connected().await?;
+            if source.account(&connection, selected.snapshot.profile())
+                != Some(selected.account.as_str())
+            {
+                return Err(MobileTerminalError::ProfileChanged);
+            }
+            let offset = resume_offset.unwrap_or(selected.snapshot.output_start());
+            if offset > selected.snapshot.output_end() {
+                return Err(MobileTerminalError::Invalid);
+            }
+            let size = selected.snapshot.size();
+            dimensions(size.rows, size.cols)?;
+            let event = source
+                .live(MobileTerminalError::Unknown, async {
+                    connection
+                        .begin_attach(selected.snapshot.terminal(), offset)
+                        .await?;
+                    connection.next_event().await
+                })
+                .await??;
+            source
+                .require_live()
+                .map_err(|_| MobileTerminalError::Unknown)?;
+            match event {
+                TerminalEvent::Attached(snapshot) if selected.same_terminal(&snapshot) => {
+                    let observed = status(source.client.node_id(), &selected.account, &snapshot);
+                    MobileTerminalWindow::spawn(source.clone(), connection, observed, offset, slot)
+                        .map_err(|_| MobileTerminalError::Unknown)
+                }
+                TerminalEvent::Refused(code) => Err(refusal(code)),
+                _ => Err(MobileTerminalError::Unknown),
+            }
+        })
+        .await
+    }
+
+    pub async fn lookup(self: Arc<Self>) -> Result<MobileTerminalStatus> {
+        self.admin(false).await
+    }
+    pub async fn close_remote(self: Arc<Self>) -> Result<MobileTerminalStatus> {
+        self.admin(true).await
+    }
+}
+
+impl MobileTerminalChoice {
+    fn same_terminal(&self, snapshot: &TerminalSnapshot) -> bool {
+        snapshot.terminal().id() == self.snapshot.terminal().id()
+            && snapshot.open_request_id() == self.snapshot.open_request_id()
+            && snapshot.profile() == self.snapshot.profile()
+    }
+
+    async fn admin(self: &Arc<Self>, close: bool) -> Result<MobileTerminalStatus> {
+        let selected = self.clone();
+        on_runtime(&self.source.runtime, async move {
+            let source = &selected.source;
+            let mut connection = source.connected().await?;
+            let retired = if close {
+                MobileTerminalError::Unknown
+            } else {
+                MobileTerminalError::SourceChanged
+            };
+            let event = source
+                .live(retired, async {
+                    if close {
+                        connection.begin_close(selected.snapshot.terminal()).await?;
+                    } else {
+                        connection
+                            .begin_status(selected.snapshot.terminal())
+                            .await?;
+                    }
+                    connection.next_event().await
+                })
+                .await??;
+            source.require_live().map_err(|_| retired)?;
+            match event {
+                TerminalEvent::Status(snapshot) if selected.same_terminal(&snapshot) => Ok(status(
+                    source.client.node_id(),
+                    &selected.account,
+                    &snapshot,
+                )),
+                TerminalEvent::Refused(code) => Err(refusal(code)),
+                _ => Err(MobileTerminalError::Unknown),
+            }
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_terminal_requires_an_existing_onion_owner() {
+        let mobile = MobileCore::new(vec![7; 32], "Phone".into()).unwrap();
+        let profile = ServerProfile {
+            version: 1,
+            label: "Lab".into(),
+            endpoint: "127.0.0.1:8000".into(),
+            server_node_id: "server-a".into(),
+            server_public_key_hex: "11".repeat(1952),
+            onion: Some(
+                "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".into(),
+            ),
+            admin_url: None,
+            owner_status_hub: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            mobile
+                .remote_terminal_source(
+                    profile.clone(),
+                    profile,
+                    dir.path().to_str().unwrap().into()
+                )
+                .err(),
+            Some(MobileTerminalError::OnionRequired)
+        );
+        assert!(mobile.status().tor.is_none());
+    }
+}

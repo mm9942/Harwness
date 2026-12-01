@@ -42,6 +42,8 @@ pub(crate) mod cloud_library;
 pub(crate) mod cloud_files;
 #[cfg(feature = "onion")]
 pub(crate) mod operator_command;
+#[cfg(feature = "onion")]
+pub(crate) mod remote_terminal;
 pub(crate) mod chat_files;
 pub(crate) mod manual_cloud_work;
 pub(crate) mod route;
@@ -92,6 +94,8 @@ struct Shared {
     device: Mutex<DeviceHandles>,
     #[cfg(feature = "onion")]
     owner_status_active: std::sync::OnceLock<Arc<Semaphore>>,
+    #[cfg(feature = "onion")]
+    remote_terminal_windows: std::sync::OnceLock<Arc<Semaphore>>,
 }
 
 /// Platform implementations registered by Kotlin before the on-device host starts.

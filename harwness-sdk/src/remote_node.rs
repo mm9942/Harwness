@@ -41,14 +41,14 @@ struct OnionRuntime {
 impl NodeContext {
     /// Internal platform composition using an already enrolled transport signer.
     /// Remote pins and their verification are identical to the regular constructor.
-    #[cfg(feature = "operator-command-shared-carrier")]
+    #[cfg(any(feature = "operator-command-shared-carrier", feature = "terminal-shared-carrier"))]
     #[doc(hidden)]
     pub fn from_transport_node(local: LocalNode, trusted_profiles: &[ConnectionProfile]) -> Result<Self> {
         Self::new(NodeCredentials(local), trusted_profiles)
     }
 
-    #[cfg(feature = "operator-command-shared-carrier")]
-    pub(crate) fn operator_command_identity(&self) -> (&LocalNode, &dyn NodeVerifier) {
+    #[cfg(any(feature = "operator-command-shared-carrier", feature = "terminal-shared-carrier"))]
+    pub(crate) fn shared_carrier_identity(&self) -> (&LocalNode, &dyn NodeVerifier) {
         (&self.local, self.verifier.as_ref())
     }
 

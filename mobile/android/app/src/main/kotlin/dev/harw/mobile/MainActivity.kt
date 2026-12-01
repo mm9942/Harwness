@@ -184,6 +184,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onPause() {
+        window.closeRemoteTerminal()
         window.closeOperatorCommands()
         cloudLibrary = cloudLibrary.pause()
         cloudAssistant = null
@@ -316,7 +317,10 @@ internal open class MainActivity : HarwLocaleActivity() {
                     } else {
                         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                             val commands = window.operatorCommands
-                            if (commands == null) {
+                            val terminal = window.remoteTerminal
+                            if (terminal != null) {
+                                RemoteTerminalScreen(terminal, window::closeRemoteTerminal)
+                            } else if (commands == null) {
                                 Workspace()
                                 DodDestinationOverlay()
                             } else {
@@ -332,7 +336,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                             }
                         }
                         if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null && window.cloudFiles == null &&
-                            window.operatorCommands == null
+                            window.operatorCommands == null && window.remoteTerminal == null
                         ) UpdateHost(openRequested = openUpdate)
                     }
                 }
@@ -364,6 +368,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     private fun closeExternalSurfaces() {
+        window.closeRemoteTerminal()
         window.closeOperatorCommands()
         window.closeCloudFiles()
         cloudLibrary = cloudLibrary.close()
@@ -462,6 +467,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onDestroy() {
+        window.closeRemoteTerminal()
         window.closeOperatorCommands()
         cloudLibrary = CloudLibraryNavigation()
         cloudAssistant = null
@@ -547,9 +553,17 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         fun openOperatorCommands() {
             if (viewLocal || lifecycle.currentState != Lifecycle.State.RESUMED || window.newChat != null) return
-            val access = cloud.operatorCommandAccess() ?: return
+            val access = cloud.pinnedOnionAccess() ?: return
             preparePrivateWindow()
             window.openOperatorCommands(access) {
+                !viewLocal && !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED
+            }
+        }
+        fun openRemoteTerminal() {
+            if (viewLocal || lifecycle.currentState != Lifecycle.State.RESUMED || window.newChat != null) return
+            val access = cloud.pinnedOnionAccess() ?: return
+            preparePrivateWindow()
+            window.openRemoteTerminal(access) {
                 !viewLocal && !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED
             }
         }
@@ -768,7 +782,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                 assistantDev = canOpenAssistant, privateLibrary = canOpenAssistant,
                 viewingLocal = viewLocal, cloudAssistant = availableCloudAssistant != null,
                 cloudLibrary = availableCloudLibrary != null, cloudFiles = fileOwner(),
-                operatorCommands = OperatorCommandAnchor.of(cloudState) != null,
+                operatorCommands = PinnedOnionAnchor.of(cloudState) != null,
+                remoteTerminal = PinnedOnionAnchor.of(cloudState) != null,
             )
         } else emptyList()
         // Automatisch verbinden: beim Start, nach Fehlern (mit Pause) und wenn ein Profil neu hinzukommt.
@@ -1210,6 +1225,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onCloudLibrary = ::openCloudLibrary,
                     onCloudFiles = ::openCloudFiles,
                     onOperatorCommands = ::openOperatorCommands,
+                    onRemoteTerminal = ::openRemoteTerminal,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, null) },
                     overlayShortcuts = true,
@@ -1294,6 +1310,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onCloudLibrary = ::openCloudLibrary,
                     onCloudFiles = ::openCloudFiles,
                     onOperatorCommands = ::openOperatorCommands,
+                    onRemoteTerminal = ::openRemoteTerminal,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, key?.takeIf { it.isNotEmpty() }) },
                 ) { modifier ->
@@ -1418,8 +1435,22 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     var dodRoute by mutableStateOf<DodRoute?>(null)
     var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
         private set
+    var remoteTerminal by mutableStateOf<RemoteTerminalVisit?>(null)
+        private set
 
-    fun openOperatorCommands(access: OperatorCommandAccess, foreground: () -> Boolean) {
+    fun openRemoteTerminal(access: PinnedOnionAccess, foreground: () -> Boolean) {
+        closeRemoteTerminal()
+        if (!access.current() || !foreground()) return
+        remoteTerminal = RemoteTerminalVisit(viewModelScope, access, foreground, ::closeRemoteTerminal)
+    }
+
+    fun closeRemoteTerminal() {
+        val previous = remoteTerminal
+        remoteTerminal = null
+        previous?.close()
+    }
+
+    fun openOperatorCommands(access: PinnedOnionAccess, foreground: () -> Boolean) {
         closeOperatorCommands()
         if (!access.current() || !foreground()) return
         operatorCommands = OperatorCommandsVisit(viewModelScope, access, foreground, ::closeOperatorCommands)
@@ -1460,6 +1491,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         val text: String, val owner: ChatFileOwner, val images: List<DraftImage>,
     )
     override fun onCleared() {
+        closeRemoteTerminal()
         closeOperatorCommands()
         closeCloudFiles()
         chatFileRequests.discardWhere { true }

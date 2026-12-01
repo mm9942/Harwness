@@ -93,6 +93,13 @@ pub use core::operator_command::{
     MobileCommandReceipt, MobileCommandRun, MobileCommandSource, MobileCommandState,
     MobileCommandStatus, MobileCommandUpdate,
 };
+#[cfg(feature = "onion")]
+pub use core::remote_terminal::{
+    MobileTerminalChoice, MobileTerminalDirectory, MobileTerminalError, MobileTerminalFrame,
+    MobileTerminalOpen, MobileTerminalPhase, MobileTerminalProfile, MobileTerminalReceipt,
+    MobileTerminalSource, MobileTerminalStart, MobileTerminalStatus, MobileTerminalStyle,
+    MobileTerminalWindow,
+};
 pub use core::chat_files::{MobileChatFile, MobileChatFileScope, MobileStagedChatFile};
 pub use core::manual_cloud_work::ManualCloudWorkAccess;
 pub use core::local_assistant_sessions::LocalAssistantSessionAccess;

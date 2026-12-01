@@ -76,7 +76,7 @@ impl OperatorCommandClient {
         transport: &harw_node_transport::ClientOptions,
         cancellation: &ConnectCancellation,
     ) -> crate::Result<OperatorCommandConnection> {
-        let (local, verifier) = self.context.operator_command_identity();
+        let (local, verifier) = self.context.shared_carrier_identity();
         let connection = harw_session_remote::connect_operator_command_over(
             stream, &self.profile.0, local, verifier, transport, cancellation,
         )

@@ -242,7 +242,7 @@ impl MobileCore {
             }
             link.stop.clone()
         };
-        let route = self.shared.dialer.operator_command_route(&anchor)?;
+        let route = self.shared.dialer.auxiliary_onion_route(&anchor)?;
         let profile = ConnectionProfile::from_json(
             &serde_json::json!({
                 "version": target.profile.version,

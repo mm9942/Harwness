@@ -26,14 +26,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobileCommandCatalog
 import uniffi.harw_mobile_ffi.MobileCommandException
 import uniffi.harw_mobile_ffi.MobileCommandProfile
@@ -41,62 +37,12 @@ import uniffi.harw_mobile_ffi.MobileCommandReceipt
 import uniffi.harw_mobile_ffi.MobileCommandSource
 import uniffi.harw_mobile_ffi.MobileCommandState
 import uniffi.harw_mobile_ffi.MobileCommandStatus
-import uniffi.harw_mobile_ffi.MobileCore
 import uniffi.harw_mobile_ffi.ServerProfile
-
-/** Owns the anchor's network and enrolled identity. Chat permissions are irrelevant here. */
-internal data class OperatorCommandAnchor(
-    val profile: ServerProfile, val device: String, val generation: Long, val reset: Long,
-) {
-    companion object {
-        fun of(state: WorkspaceState): OperatorCommandAnchor? {
-            if (state.local || !state.online || state.activeRoute != ConnectionRoute.ONION ||
-                state.setupPending || state.forgetRequired || state.forgetting) return null
-            return OperatorCommandAnchor(
-                state.profile?.takeIf { it.onion != null } ?: return null,
-                state.deviceNodeId ?: return null,
-                state.generation ?: return null,
-                state.sessionResetEpoch,
-            )
-        }
-    }
-}
-
-/** A read-only view of reviewed pins, under the exact existing cloud core and enrolled bearer. */
-internal class OperatorCommandAccess(
-    val anchor: OperatorCommandAnchor,
-    val states: StateFlow<WorkspaceState>,
-    private val pins: CloudFilePins,
-    private val privateDirectory: String,
-    private val core: MobileCore,
-    private val sameCore: () -> Boolean,
-) {
-    private val owner = anchor.device + "/" + anchor.profile.chatgptGatewayScope()
-    val pinChanges = pins.changes
-
-    fun current(): Boolean = sameCore() && OperatorCommandAnchor.of(states.value) == anchor
-
-    fun current(pin: ServerProfile): Boolean = current() &&
-        (pin === anchor.profile || pins.hasCurrentPin(owner, pin))
-
-    suspend fun sources(): List<ServerProfile> = withContext(Dispatchers.IO) {
-        listOf(anchor.profile) + pins.all(owner).values
-            .filter { it.onion != null && it.serverNodeId != anchor.profile.serverNodeId }
-    }
-
-    fun open(pin: ServerProfile): MobileCommandSource? {
-        if (!current(pin)) return null
-        return core.operatorCommandSource(anchor.profile, pin, privateDirectory)
-    }
-
-    fun lease(pin: ServerProfile, source: MobileCommandSource): AutoCloseable? =
-        if (pin === anchor.profile) AutoCloseable {} else pins.leasePin(owner, pin, source::retire)
-}
 
 /** One foreground visit. Every coroutine retains the selected pin and native source it began on. */
 internal class OperatorCommandsVisit(
     parent: CoroutineScope,
-    private val access: OperatorCommandAccess,
+    private val access: PinnedOnionAccess,
     private val foreground: () -> Boolean,
     private val exit: () -> Unit,
 ) {
@@ -201,8 +147,8 @@ internal class OperatorCommandsVisit(
         val next = Selection(pin, scope)
         selection = next
         try {
-            next.source = access.open(pin)
-            next.pinLease = next.source?.let { access.lease(pin, it) }
+            next.source = access.openCommands(pin)
+            next.pinLease = next.source?.let { access.lease(pin, it::retire) }
         } catch (error: Exception) {
             clearSelection()
             sourceNotice = commandError(error)

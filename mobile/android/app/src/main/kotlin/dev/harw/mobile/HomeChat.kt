@@ -102,6 +102,7 @@ internal fun HomeShortcutLayout(
     onCloudLibrary: () -> Unit = {},
     onCloudFiles: () -> Unit = {},
     onOperatorCommands: () -> Unit = {},
+    onRemoteTerminal: () -> Unit = {},
     overlayShortcuts: Boolean = true,
     content: @Composable (Modifier) -> Unit,
 ) {
@@ -111,7 +112,8 @@ internal fun HomeShortcutLayout(
             if (shortcuts.isNotEmpty()) {
                 HomeShortcutStack(
                     shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant,
-                    onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp),
+                    onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal,
+                    Modifier.align(Alignment.BottomEnd).padding(end = 12.dp),
                 )
             }
         }
@@ -124,12 +126,12 @@ internal fun HomeShortcutLayout(
         } else if (useSideRail) {
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Bottom) {
                 content(Modifier.weight(1f))
-                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, Modifier.padding(end = 12.dp, bottom = 8.dp))
+                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal, Modifier.padding(end = 12.dp, bottom = 8.dp))
             }
         } else {
             Column(Modifier.fillMaxSize()) {
                 content(Modifier.weight(1f))
-                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, Modifier.align(Alignment.End).padding(end = 12.dp, bottom = 8.dp))
+                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal, Modifier.align(Alignment.End).padding(end = 12.dp, bottom = 8.dp))
             }
         }
     }
@@ -146,6 +148,7 @@ private fun HomeShortcutStack(
     onCloudLibrary: () -> Unit,
     onCloudFiles: () -> Unit,
     onOperatorCommands: () -> Unit,
+    onRemoteTerminal: () -> Unit,
     modifier: Modifier,
 ) {
     Column(modifier, horizontalAlignment = Alignment.End) {
@@ -171,6 +174,9 @@ private fun HomeShortcutStack(
                 }
                 HomeAction.OperatorCommands -> HomeAccentShortcut(onClick = onOperatorCommands, enabled = shortcut.enabled) {
                     HomeShortcutLabel(Icons.Outlined.Terminal, stringResource(R.string.operator_commands_title))
+                }
+                HomeAction.RemoteTerminal -> HomeAccentShortcut(onClick = onRemoteTerminal, enabled = shortcut.enabled) {
+                    HomeShortcutLabel(Icons.Outlined.Terminal, stringResource(R.string.remote_terminal_title))
                 }
                 HomeAction.NewSession -> HomeAccentShortcut(onClick = onNewSession, enabled = shortcut.enabled) {
                     HomeShortcutLabel(Icons.Outlined.Add, stringResource(R.string.directory_new_session))

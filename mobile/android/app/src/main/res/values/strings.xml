@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="operator_commands_title">Operator commands</string>
+    <string name="remote_terminal_title">Remote terminal</string>
     <string name="operator_commands_review_target">Review draft for</string>
     <string name="app_name">Harw</string>
     <string name="connection_channel">Harw connection</string>

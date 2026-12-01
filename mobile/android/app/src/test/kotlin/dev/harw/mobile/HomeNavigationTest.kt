@@ -7,6 +7,16 @@ import org.junit.Test
 
 class HomeNavigationTest {
     @Test
+    fun remoteTerminalUsesTheOnionShortcutIndependentlyOfChatCreation() {
+        assertTrue(homeShortcuts(true, false, false, viewingLocal = false, remoteTerminal = true)
+            .single { it.action == HomeAction.RemoteTerminal }.enabled)
+        assertFalse(homeShortcuts(true, true, false, viewingLocal = false)
+            .any { it.action == HomeAction.RemoteTerminal })
+        assertFalse(homeShortcuts(true, true, false, remoteTerminal = true)
+            .any { it.action == HomeAction.RemoteTerminal })
+    }
+
+    @Test
     fun operatorCommandsRequireTheCloudOnionSourceButNoChatCreationAuthority() {
         assertTrue(homeShortcuts(true, false, false, viewingLocal = false, operatorCommands = true)
             .single { it.action == HomeAction.OperatorCommands }.enabled)
