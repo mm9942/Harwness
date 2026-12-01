@@ -51,3 +51,12 @@ fn raw_eight_bit_control_strings_are_discarded() {
     assert!(output.push(14, b"\x9cb"));
     assert_eq!(output.text(), "ab");
 }
+
+#[test]
+fn split_supplementary_tags_are_absent_from_display_and_review_text() {
+    let mut output = OutputCapture::default();
+    assert!(output.push(0, b"a\xf3\xa0"));
+    assert!(output.push(3, b"\x81\xa1b"));
+    output.finish();
+    assert_eq!(output.text(), "ab");
+}

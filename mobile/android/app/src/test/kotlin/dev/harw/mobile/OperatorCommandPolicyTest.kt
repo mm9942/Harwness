@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class OperatorCommandPolicyTest {
+    @Test fun `supplementary formats are explicit in arguments and removed from the review draft`() {
+        val tag = String(Character.toChars(0xe0061))
+        assertEquals("a\\u{e0061}b🧪", visibleOperatorCommandArgument("a${tag}b🧪"))
+        val draft = operatorCommandReviewDraft("node", "ops", "a${tag}b", "", false, false)
+        assertTrue(draft.contains("│ ab"))
+        assertFalse(draft.contains(tag))
+    }
+
     @Test fun `approval is single use and bound to the exact source and displayed catalog`() {
         val approvals = OperatorCommandApprovals<Any>()
         val source = Any()

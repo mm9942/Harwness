@@ -18,6 +18,24 @@ internal class OperatorCommandApprovals<C : Any> {
     fun clear() { pending = null }
 }
 
+internal fun visibleOperatorCommandArgument(value: String): String = buildString {
+    var index = 0
+    while (index < value.length) {
+        val codePoint = value.codePointAt(index)
+        when {
+            codePoint == '"'.code || codePoint == '\\'.code -> append('\\').appendCodePoint(codePoint)
+            Character.isISOControl(codePoint) || isOperatorCommandFormat(codePoint) ->
+                append("\\u{").append(codePoint.toString(16)).append('}')
+            else -> appendCodePoint(codePoint)
+        }
+        index += Character.charCount(codePoint)
+    }
+}
+
+private fun isOperatorCommandFormat(codePoint: Int): Boolean =
+    Character.getType(codePoint) == Character.FORMAT.toInt() ||
+        codePoint in 0x2028..0x2029 || codePoint in 0xe0000..0xe007f
+
 /** The command port passes sanitized display text here only after an explicit share action. */
 internal fun operatorCommandReviewDraft(
     node: String, profile: String, stdout: String, stderr: String,
@@ -38,6 +56,10 @@ private fun StringBuilder.appendReviewChannel(channel: String, text: String, sou
     var startOfLine = true
     while (index < text.length) {
         val codePoint = text.codePointAt(index)
+        if (isOperatorCommandFormat(codePoint)) {
+            index += Character.charCount(codePoint)
+            continue
+        }
         val chars = String(Character.toChars(codePoint))
         val cost = chars.toByteArray(Charsets.UTF_8).size + if (startOfLine) 4 else 0
         if (cost > budget) break

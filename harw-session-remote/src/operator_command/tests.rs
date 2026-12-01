@@ -149,6 +149,58 @@ async fn independent_output_offsets_must_agree_with_the_final_receipt() {
 }
 
 #[tokio::test]
+async fn authenticated_stream_denial_withdraws_output_without_claiming_an_execution_result() {
+    for (response, expected) in [
+        (Some(Refusal::Denied), CommandError::StreamDenied),
+        (Some(Refusal::Unavailable), CommandError::OutcomeUnknown),
+        (None, CommandError::OutcomeUnknown),
+    ] {
+        let (node, mut connection, mut peer) = setup().await;
+        let mut intent = intent(node);
+        let status = accepted(&intent);
+        let (result, ()) = tokio::join!(connection.submit(&mut intent), async {
+            assert!(matches!(
+                read_request(&mut peer).await,
+                Client::Submit { .. }
+            ));
+            send_control(
+                &mut peer,
+                Server::Submitted {
+                    status: status.clone(),
+                    streaming: true,
+                },
+            )
+            .await;
+        });
+        assert_eq!(result, Ok(status));
+
+        let block = OutputBlock {
+            channel: Channel::Stdout,
+            offset: 0,
+            bytes: b"out".to_vec(),
+        };
+        let frame = block.encode().expect("valid output");
+        peer.send(Message::Binary(frame.into()))
+            .await
+            .expect("send output");
+        assert!(matches!(
+            connection.next_event().await,
+            Ok(Event::Output(_))
+        ));
+        if let Some(code) = response {
+            send_control(&mut peer, Server::Error { code }).await;
+        }
+        drop(peer);
+        assert!(matches!(connection.next_event().await, Err(actual) if actual == expected));
+        assert!(!connection.is_streaming());
+        assert_eq!(
+            connection.submit(&mut intent).await,
+            Err(CommandError::Invalid)
+        );
+    }
+}
+
+#[tokio::test]
 async fn cancellation_error_does_not_claim_that_a_started_cancel_was_refused() {
     let (node, mut connection, mut peer) = setup().await;
     let receipt = intent(node).receipt().clone();

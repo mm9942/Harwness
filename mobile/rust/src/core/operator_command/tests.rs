@@ -129,3 +129,44 @@ fn operator_command_source_requires_an_existing_authenticated_onion_link() {
     );
     assert!(mobile.status().tor.is_none());
 }
+
+#[test]
+fn operator_command_admits_only_the_full_reviewed_profile_from_the_fresh_catalog() {
+    let reviewed = MobileCommandProfile {
+        id: "ops".into(),
+        account: "diagnostics".into(),
+        cwd: "scratch".into(),
+        argv: vec!["/usr/bin/printf".into(), "first".into(), "second".into()],
+    };
+    assert_eq!(
+        require_reviewed_profile(&reviewed, [reviewed.clone()]),
+        Ok(())
+    );
+    assert_eq!(
+        require_reviewed_profile(&reviewed, []),
+        Err(MobileCommandError::ProfileChanged)
+    );
+    for changed in [
+        MobileCommandProfile {
+            id: "alternate".into(),
+            ..reviewed.clone()
+        },
+        MobileCommandProfile {
+            account: "other".into(),
+            ..reviewed.clone()
+        },
+        MobileCommandProfile {
+            cwd: "other".into(),
+            ..reviewed.clone()
+        },
+        MobileCommandProfile {
+            argv: vec!["/usr/bin/printf".into(), "second".into(), "first".into()],
+            ..reviewed.clone()
+        },
+    ] {
+        assert_eq!(
+            require_reviewed_profile(&reviewed, [changed]),
+            Err(MobileCommandError::ProfileChanged)
+        );
+    }
+}

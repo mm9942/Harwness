@@ -1,13 +1,20 @@
 //! Independent, fixed-profile human commands over the current mobile Onion owner.
 
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use harw_session_remote::{ConnectFailure, ConnectFailureKind};
 use harwness_sdk::{
     ConnectionProfile, NodeContext, OperatorCommandChannel, OperatorCommandClient,
-    OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent, OperatorCommandIntent,
-    OperatorCommandProfile, OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus,
-    RemoteConnectErrorKind, SdkError,
+    OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent, OperatorCommandProfile,
+    OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, RemoteConnectErrorKind,
+    SdkError,
 };
 use tokio::{runtime::Handle, sync::Mutex};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -34,10 +41,14 @@ pub enum MobileCommandError {
     Denied,
     #[error("The source withdrew command access")]
     Revoked,
+    #[error("The source withdrew command stream access. Use the saved receipt for the outcome")]
+    StreamDenied,
     #[error("The command service is busy")]
     Busy,
     #[error("This catalog entry or operation is no longer valid")]
     Invalid,
+    #[error("The reviewed profile changed. Load and review a current profile")]
+    ProfileChanged,
     #[error("The command receipt could not be saved or read")]
     Storage,
     #[error("The original outcome is still unresolved")]
@@ -59,6 +70,7 @@ impl From<OperatorCommandError> for MobileCommandError {
             E::Busy => Self::Busy,
             E::NotFound => Self::Unresolved,
             E::OutcomeUnknown => Self::OutcomeUnknown,
+            E::StreamDenied => Self::StreamDenied,
             E::Invalid | E::Random | E::Conflict => Self::Invalid,
             E::Unavailable | E::Timeout | E::Transport => Self::Unavailable,
             _ => Self::Protocol,
@@ -99,7 +111,7 @@ impl From<SdkError> for MobileCommandError {
     }
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileCommandProfile {
     pub id: String,
     pub account: String,
@@ -116,6 +128,17 @@ impl From<&OperatorCommandProfile> for MobileCommandProfile {
             argv: profile.argv.clone(),
         }
     }
+}
+
+fn require_reviewed_profile(
+    reviewed: &MobileCommandProfile,
+    negotiated: impl IntoIterator<Item = MobileCommandProfile>,
+) -> Result<()> {
+    negotiated
+        .into_iter()
+        .any(|profile| &profile == reviewed)
+        .then_some(())
+        .ok_or(MobileCommandError::ProfileChanged)
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -361,8 +384,12 @@ impl MobileCommandSource {
             let connection = source.connected().await?;
             Ok(Arc::new(MobileCommandCatalog {
                 source,
-                profiles: connection.profiles().to_vec(),
-                connection: Mutex::new(Some(connection)),
+                profiles: connection
+                    .profiles()
+                    .iter()
+                    .map(MobileCommandProfile::from)
+                    .collect(),
+                consumed: AtomicBool::new(false),
             }))
         })
         .await
@@ -397,21 +424,18 @@ async fn on_runtime<T: Send + 'static>(
         .map_err(|_| MobileCommandError::Unavailable)?
 }
 
-/// A one-operation connection and the exact fixed profiles it negotiated.
+/// A review snapshot. Its negotiation socket closes before the snapshot is displayed.
 #[derive(uniffi::Object)]
 pub struct MobileCommandCatalog {
     source: Arc<MobileCommandSource>,
-    profiles: Vec<OperatorCommandProfile>,
-    connection: Mutex<Option<OperatorCommandConnection>>,
+    profiles: Vec<MobileCommandProfile>,
+    consumed: AtomicBool,
 }
 
 #[uniffi::export]
 impl MobileCommandCatalog {
     pub fn profiles(&self) -> Vec<MobileCommandProfile> {
-        self.profiles
-            .iter()
-            .map(MobileCommandProfile::from)
-            .collect()
+        self.profiles.clone()
     }
 
     /// Select a displayed profile ID. The account, cwd and full argv stay in this catalog.
@@ -422,21 +446,14 @@ impl MobileCommandCatalog {
             .iter()
             .find(|p| p.id == profile_id)
             .ok_or(MobileCommandError::Invalid)?;
-        let intent = self
-            .source
-            .client
-            .prepare(&profile.id, &profile.cwd, profile.argv.clone())?;
-        let entry = StoredReceipt::new(&intent.receipt(), &profile.id, &profile.cwd);
-        let connection = self
-            .connection
-            .try_lock()
-            .map_err(|_| MobileCommandError::Busy)?
-            .take()
-            .ok_or(MobileCommandError::Invalid)?;
+        if self.consumed.swap(true, Ordering::AcqRel) {
+            return Err(MobileCommandError::Invalid);
+        }
         Ok(Arc::new(MobileCommandRun {
             source: self.source.clone(),
-            entry,
-            state: Mutex::new(RunState::Prepared { connection, intent }),
+            reviewed: profile.clone(),
+            entry: OnceLock::new(),
+            state: Mutex::new(RunState::Prepared),
         }))
     }
 }
@@ -444,15 +461,13 @@ impl MobileCommandCatalog {
 #[derive(uniffi::Object)]
 pub struct MobileCommandRun {
     source: Arc<MobileCommandSource>,
-    entry: StoredReceipt,
+    reviewed: MobileCommandProfile,
+    entry: OnceLock<StoredReceipt>,
     state: Mutex<RunState>,
 }
 
 enum RunState {
-    Prepared {
-        connection: OperatorCommandConnection,
-        intent: OperatorCommandIntent,
-    },
+    Prepared,
     Streaming {
         connection: OperatorCommandConnection,
         stdout: OutputCapture,
@@ -488,14 +503,14 @@ impl MobileCommandOutput {
 
 #[derive(uniffi::Record)]
 pub struct MobileCommandUpdate {
-    pub output: Arc<MobileCommandOutput>,
+    pub output: Option<Arc<MobileCommandOutput>>,
     pub finished: Option<MobileCommandStatus>,
 }
 
 #[uniffi::export]
 impl MobileCommandRun {
-    pub fn receipt(&self) -> MobileCommandReceipt {
-        self.entry.summary()
+    pub fn receipt(&self) -> Option<MobileCommandReceipt> {
+        self.entry.get().map(StoredReceipt::summary)
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -510,25 +525,37 @@ impl MobileCommandRun {
         on_runtime(&self.source.runtime, async move {
             run.source.require_live()?;
             let mut state = run.state.try_lock().map_err(|_| MobileCommandError::Busy)?;
-            if !matches!(*state, RunState::Prepared { .. }) {
+            if !matches!(*state, RunState::Prepared) {
                 return Err(MobileCommandError::Invalid);
             }
-            let RunState::Prepared {
-                mut connection,
-                mut intent,
-            } = std::mem::replace(&mut *state, RunState::Finished)
-            else {
-                unreachable!("prepared state checked under lock");
-            };
-            let operation = run.source.receipts.save_before(&run.entry, || {
+            *state = RunState::Finished;
+            let mut connection = run.source.connected().await?;
+            let profile = &run.reviewed;
+            require_reviewed_profile(
+                profile,
+                connection.profiles().iter().map(MobileCommandProfile::from),
+            )?;
+            run.source.require_live()?;
+            let mut intent =
+                run.source
+                    .client
+                    .prepare(&profile.id, &profile.cwd, profile.argv.clone())?;
+            let receipt = StoredReceipt::new(&intent.receipt(), &profile.id, &profile.cwd);
+            let entry = run.source.receipts.save_before(&receipt, || {
+                run.entry
+                    .set(receipt.clone())
+                    .map_err(|_| MobileCommandError::Invalid)?;
                 run.source.require_live()?;
-                Ok(connection.submit(&mut intent))
+                run.entry.get().ok_or(MobileCommandError::Invalid)
             })?;
             let status = run
                 .source
-                .live(MobileCommandError::OutcomeUnknown, operation)
+                .live(
+                    MobileCommandError::OutcomeUnknown,
+                    connection.submit(&mut intent),
+                )
                 .await??;
-            let status = run.entry.status(status)?;
+            let status = entry.status(status)?;
             run.source
                 .require_live()
                 .map_err(|_| MobileCommandError::OutcomeUnknown)?;
@@ -565,7 +592,10 @@ impl MobileCommandRun {
                 .source
                 .live(MobileCommandError::OutcomeUnknown, connection.next_event())
                 .await?
-                .map_err(|_| MobileCommandError::OutcomeUnknown)?;
+                .map_err(|error| match error {
+                    OperatorCommandError::StreamDenied => MobileCommandError::StreamDenied,
+                    _ => MobileCommandError::OutcomeUnknown,
+                })?;
             let finished = match update {
                 OperatorCommandEvent::Output(block) => {
                     let capture = match block.channel {
@@ -578,12 +608,30 @@ impl MobileCommandRun {
                     None
                 }
                 OperatorCommandEvent::Finished(status) => {
-                    if status.state == OperatorCommandState::Revoked {
-                        return Err(MobileCommandError::Revoked);
+                    let state = status.state;
+                    let status = run
+                        .entry
+                        .get()
+                        .ok_or(MobileCommandError::OutcomeUnknown)?
+                        .status(status)?;
+                    if !matches!(
+                        state,
+                        OperatorCommandState::Exited
+                            | OperatorCommandState::Cancelled
+                            | OperatorCommandState::TimedOut
+                            | OperatorCommandState::Refused
+                    ) {
+                        run.source
+                            .require_live()
+                            .map_err(|_| MobileCommandError::OutcomeUnknown)?;
+                        return Ok(MobileCommandUpdate {
+                            output: None,
+                            finished: Some(status),
+                        });
                     }
                     stdout.finish();
                     stderr.finish();
-                    Some(run.entry.status(status)?)
+                    Some(status)
                 }
                 _ => return Err(MobileCommandError::OutcomeUnknown),
             };
@@ -609,7 +657,10 @@ impl MobileCommandRun {
                     stderr,
                 };
             }
-            Ok(MobileCommandUpdate { output, finished })
+            Ok(MobileCommandUpdate {
+                output: Some(output),
+                finished,
+            })
         })
         .await
     }

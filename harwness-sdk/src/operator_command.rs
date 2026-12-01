@@ -346,6 +346,8 @@ pub enum OperatorCommandError {
     Timeout,
     /// The peer returned an invalid or unexpected reply.
     Protocol,
+    /// The authenticated server denied further stream access. The execution outcome is unknown.
+    StreamDenied,
     /// A mutation or its final result could not be confirmed. Reconcile on the original source.
     OutcomeUnknown,
 }
@@ -364,6 +366,9 @@ impl fmt::Display for OperatorCommandError {
             Self::Transport => "operator command connection ended",
             Self::Timeout => "operator command reply exceeded its deadline",
             Self::Protocol => "invalid operator command reply",
+            Self::StreamDenied => {
+                "operator command stream access withdrawn; use the original receipt for the outcome"
+            }
             Self::OutcomeUnknown => {
                 "operator command outcome is unknown. Use the original receipt on the same target."
             }
@@ -387,6 +392,7 @@ impl OperatorCommandError {
             E::Transport => Self::Transport,
             E::Timeout => Self::Timeout,
             E::OutcomeUnknown => Self::OutcomeUnknown,
+            E::StreamDenied => Self::StreamDenied,
             _ => Self::Protocol,
         }
     }

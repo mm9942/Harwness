@@ -288,8 +288,11 @@ internal class OperatorCommandsVisit(
             try {
                 val run = try { catalog.prepare(profileId) } finally { catalog.close() }
                 run.use {
-                    runReceipt = run.receipt()
-                    val submitted = run.submit()
+                    val submitted = try {
+                        run.submit()
+                    } finally {
+                        if (current(expected)) runReceipt = run.receipt()
+                    }
                     if (!current(expected)) return@launch
                     runStatus = submitted
                     if (submitted.state == MobileCommandState.REVOKED) {
@@ -300,7 +303,8 @@ internal class OperatorCommandsVisit(
                         val update = run.nextUpdate()
                         update.output.use { output ->
                             if (!current(expected) || !expected.outputAllowed) return@launch
-                            display = Display(output.stdout(), output.stderr(), output.stdoutTruncated(), output.stderrTruncated())
+                            if (output == null) withdrawOutput()
+                            else display = Display(output.stdout(), output.stderr(), output.stdoutTruncated(), output.stderrTruncated())
                             update.finished?.let { runStatus = it }
                         }
                     }
@@ -308,8 +312,8 @@ internal class OperatorCommandsVisit(
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (current(expected)) {
-                    withdrawOutputIfDenied(error)
-                    if (error is MobileCommandException.Storage) runReceipt = null
+                    withdrawOutput()
+                    runStatus = runStatus?.copy(state = MobileCommandState.OUTCOME_UNKNOWN)
                     runNotice = commandError(error)
                 }
             } finally {
@@ -396,7 +400,12 @@ internal class OperatorCommandsVisit(
         val expected = selection ?: return
         val receipt = runReceipt ?: return
         val output = display ?: return
-        if (runBusy || !current(expected) || (output.stdout.isEmpty() && output.stderr.isEmpty())) return
+        val confirmed = when (runStatus?.state) {
+            MobileCommandState.EXITED, MobileCommandState.CANCELLED, MobileCommandState.TIMED_OUT,
+            MobileCommandState.REFUSED -> true
+            else -> false
+        }
+        if (runBusy || !confirmed || !current(expected) || (output.stdout.isEmpty() && output.stderr.isEmpty())) return
         createDraft(operatorCommandReviewDraft(
             expected.pin.serverNodeId, receipt.profile, output.stdout, output.stderr,
             output.stdoutTruncated, output.stderrTruncated,
@@ -442,8 +451,10 @@ private fun commandError(error: Exception): String = when (error) {
     is MobileCommandException.SourceChanged -> "The selected source changed."
     is MobileCommandException.Denied -> "This source did not grant the command operation."
     is MobileCommandException.Revoked -> "The source withdrew command access."
+    is MobileCommandException.StreamDenied -> "The source withdrew stream access. Use the saved receipt to check the outcome."
     is MobileCommandException.Busy -> "The command service is busy."
     is MobileCommandException.Invalid -> "The selected command profile or operation is no longer available."
+    is MobileCommandException.ProfileChanged -> "The reviewed profile changed. Refresh profiles and review the current command."
     is MobileCommandException.Storage -> "The command receipt could not be saved or read."
     is MobileCommandException.Unresolved -> "The original outcome is still unresolved. Keep its saved receipt."
     is MobileCommandException.OutcomeUnknown -> "Outcome unknown. Use the saved receipt at the original pinned source."
@@ -462,7 +473,7 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
         ) {
             Text("Pinned Onion source", style = MaterialTheme.typography.titleMedium)
             for (pin in visit.sources) {
-                val label = "${visibleArgument(serverProfileLabel(pin.label))} · ${pin.serverNodeId}"
+                val label = "${visibleOperatorCommandArgument(serverProfileLabel(pin.label))} · ${pin.serverNodeId}"
                 if (pin === visit.selected) Text(label, style = MaterialTheme.typography.titleSmall)
                 else OutlinedButton(onClick = { visit.select(pin) }) { Text(label) }
             }
@@ -483,15 +494,15 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
             }
 
             val active = visit.runReceipt
-            if (active != null || visit.runNotice != null) {
+            if (active != null || visit.runNotice != null || visit.runBusy) {
                 HorizontalDivider()
                 Text("Run", style = MaterialTheme.typography.titleMedium)
                 if (active != null) {
                     Text("${active.profile} · ${active.id.take(16)}")
-                    if (visit.runBusy && visit.runStatus == null) Text("Saving receipt and requesting execution…")
                     visit.runStatus?.let { CommandStatus(it) }
                     if (visit.runStatus != null) ReceiptButtons(active, visit)
                 }
+                if (visit.runBusy && visit.runStatus == null) Text("Checking the reviewed profile and requesting execution…")
                 visit.runNotice?.let { Text(it) }
             }
             visit.display?.let { output ->
@@ -542,18 +553,7 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
 private fun ProfileDetails(profile: MobileCommandProfile) {
     Text("Account: ${profile.account}\nWorkspace: ${profile.cwd}")
     Text("Exact arguments", style = MaterialTheme.typography.labelLarge)
-    profile.argv.forEach { arg -> Text("\"${visibleArgument(arg)}\"", fontFamily = FontFamily.Monospace) }
-}
-
-private fun visibleArgument(value: String): String = buildString {
-    for (character in value) {
-        when {
-            character == '"' || character == '\\' -> append('\\').append(character)
-            character.isISOControl() || Character.getType(character) == Character.FORMAT.toInt() ||
-                character == '\u2028' || character == '\u2029' -> append("\\u{").append(character.code.toString(16)).append('}')
-            else -> append(character)
-        }
-    }
+    profile.argv.forEach { arg -> Text("\"${visibleOperatorCommandArgument(arg)}\"", fontFamily = FontFamily.Monospace) }
 }
 
 @Composable

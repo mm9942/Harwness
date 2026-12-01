@@ -19,7 +19,7 @@ pub(super) struct ReceiptStore {
     pub(super) dir: PathBuf,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredReceipt {
     pub(super) token: String,
