@@ -19,10 +19,12 @@ use tracing::debug;
 
 use super::AcceptLimits;
 use super::health::{OnionServiceStatus, report};
-use crate::OnionStream;
+use crate::{AcceptedOnionIngress, AcceptedOnionStream, OnionPublication, OnionStream};
 
 /// State shared by the accept loop and all circuit tasks.
 pub(super) struct AcceptCtx<H> {
+    pub(super) publication: OnionPublication,
+    pub(super) reservation: Option<Arc<super::manager::Reservation>>,
     pub(super) handler: H,
     pub(super) limits: AcceptLimits,
     pub(super) virtual_port: u16,
@@ -75,7 +77,7 @@ pub(super) async fn accept_loop<S, H, F>(
     health: watch::Sender<OnionServiceStatus>,
 ) where
     S: Stream<Item = RendRequest> + Send + 'static,
-    H: Fn(OnionStream) -> F + Send + Sync + 'static,
+    H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
     let mut rend_requests = Box::pin(rend_requests);
@@ -85,6 +87,8 @@ pub(super) async fn accept_loop<S, H, F>(
     let mut circuits = JoinSet::new();
     loop {
         tokio::select! {
+            biased;
+            () = ctx.publication.retired() => break,
             next = rend_requests.next() => {
                 let Some(rend) = next else { break };
                 match Arc::clone(&circuit_slots).try_acquire_owned() {
@@ -93,7 +97,10 @@ pub(super) async fn accept_loop<S, H, F>(
                     }
                     Err(_) => {
                         debug!("onion circuit limit reached; rejecting rendezvous request");
-                        let _ = rend.reject().await;
+                        tokio::select! {
+                            () = ctx.publication.retired() => break,
+                            _ = rend.reject() => {}
+                        }
                     }
                 }
             }
@@ -109,10 +116,14 @@ async fn serve_circuit<H, F>(
     _circuit_permit: OwnedSemaphorePermit,
     ctx: Arc<AcceptCtx<H>>,
 ) where
-    H: Fn(OnionStream) -> F + Send + Sync + 'static,
+    H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    let rendezvous = tokio::time::timeout(ctx.limits.rendezvous_timeout, rend.accept()).await;
+    let rendezvous = tokio::select! {
+        biased;
+        () = ctx.publication.retired() => return,
+        result = tokio::time::timeout(ctx.limits.rendezvous_timeout, rend.accept()) => result,
+    };
     let mut requests = match rendezvous {
         Ok(Ok(requests)) => requests,
         Ok(Err(e)) => {
@@ -131,11 +142,18 @@ async fn serve_circuit<H, F>(
     loop {
         let idle = handlers.is_empty();
         tokio::select! {
+            biased;
+            () = ctx.publication.retired() => break,
             next = requests.next() => {
                 let Some(request) = next else { break };
                 while handlers.try_join_next().is_some() {}
-                if !admit_stream(&ctx, &mut handlers, request).await {
-                    return;
+                let keep_circuit = tokio::select! {
+                    biased;
+                    () = ctx.publication.retired() => false,
+                    result = admit_stream(&ctx, &mut handlers, request) => result,
+                };
+                if !keep_circuit {
+                    break;
                 }
             }
             Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
@@ -145,8 +163,15 @@ async fn serve_circuit<H, F>(
             }
         }
     }
-    debug!("onion circuit closed by peer");
-    while handlers.join_next().await.is_some() {}
+    if ctx.publication.is_live() {
+        while !handlers.is_empty() {
+            tokio::select! {
+                () = ctx.publication.retired() => break,
+                _ = handlers.join_next() => {}
+            }
+        }
+    }
+    handlers.shutdown().await;
 }
 
 /// Accepts one stream request or shuts the circuit down. Returns `false`
@@ -157,7 +182,7 @@ async fn admit_stream<H, F>(
     request: StreamRequest,
 ) -> bool
 where
-    H: Fn(OnionStream) -> F + Send + Sync + 'static,
+    H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
     let begin_port = match request.request() {
@@ -204,6 +229,23 @@ struct AcceptedIo {
     stream: OnionStream,
     _closed: oneshot::Sender<()>,
     _slot: Arc<OwnedSemaphorePermit>,
+    _reservation: Option<Arc<super::manager::Reservation>>,
+    publication: OnionPublication,
+    read_retired: Retirement,
+    write_retired: Retirement,
+}
+
+type Retirement = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+fn retirement(publication: OnionPublication) -> Retirement {
+    Box::pin(async move { publication.retired().await })
+}
+
+fn retired_io() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "Onion publication retired",
+    )
 }
 
 impl AsyncRead for AcceptedIo {
@@ -212,6 +254,9 @@ impl AsyncRead for AcceptedIo {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if !self.publication.is_live() || self.read_retired.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(retired_io()));
+        }
         self.stream.as_mut().poll_read(cx, buf)
     }
 }
@@ -222,10 +267,16 @@ impl AsyncWrite for AcceptedIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if !self.publication.is_live() || self.write_retired.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(retired_io()));
+        }
         self.stream.as_mut().poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.publication.is_live() || self.write_retired.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(retired_io()));
+        }
         self.stream.as_mut().poll_flush(cx)
     }
 
@@ -236,7 +287,7 @@ impl AsyncWrite for AcceptedIo {
 
 async fn serve_stream<H, F>(ctx: Arc<AcceptCtx<H>>, io: OnionStream, slot: OwnedSemaphorePermit)
 where
-    H: Fn(OnionStream) -> F + Send + Sync + 'static,
+    H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
     let slot = Arc::new(slot);
@@ -245,7 +296,12 @@ where
         stream: io,
         _closed: closed,
         _slot: Arc::clone(&slot),
+        _reservation: ctx.reservation.clone(),
+        publication: ctx.publication.clone(),
+        read_retired: retirement(ctx.publication.clone()),
+        write_retired: retirement(ctx.publication.clone()),
     });
+    let stream = AcceptedOnionStream(stream, AcceptedOnionIngress(ctx.publication.clone()));
     // Keep the per-circuit task alive if a handler unwinds after handing off
     // the socket. Propagate the original panic when the socket has closed.
     let handler = std::panic::AssertUnwindSafe(async move { (ctx.handler)(stream).await });
@@ -263,11 +319,22 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    async fn upgraded_socket()
-    -> TestResult<(Arc<Semaphore>, tokio::task::JoinHandle<()>, OnionStream)> {
+    async fn upgraded_socket() -> TestResult<(
+        crate::publication::PublicationOwner,
+        Arc<Semaphore>,
+        tokio::task::JoinHandle<()>,
+        AcceptedOnionStream,
+    )> {
+        let (owner, publication) = crate::publication::PublicationOwner::new(
+            crate::OnionServiceId::new("internal-test")?,
+            crate::OnionPlane::Internal,
+            "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?,
+        )?;
         let slots = Arc::new(Semaphore::new(1));
         let (send, mut recv) = tokio::sync::mpsc::channel(1);
         let ctx = Arc::new(AcceptCtx {
+            publication,
+            reservation: None,
             handler: move |stream| {
                 let send = send.clone();
                 async move {
@@ -285,12 +352,13 @@ mod tests {
             slots.clone().try_acquire_owned()?,
         ));
         let socket = recv.recv().await.ok_or("upgrade failed")?;
-        Ok((slots, handler, socket))
+        Ok((owner, slots, handler, socket))
     }
 
     #[tokio::test]
     async fn upgraded_socket_owns_admission_until_last_half_drops() -> TestResult {
-        let (slots, handler, socket) = upgraded_socket().await?;
+        let (_owner, slots, handler, socket) = upgraded_socket().await?;
+        let (socket, _) = socket.into_parts();
         let (read, write) = tokio::io::split(socket);
         drop(read);
         assert_eq!(slots.available_permits(), 0);
@@ -303,11 +371,35 @@ mod tests {
 
     #[tokio::test]
     async fn upgraded_socket_owns_admission_after_monitor_aborts() -> TestResult {
-        let (slots, handler, socket) = upgraded_socket().await?;
+        let (_owner, slots, handler, socket) = upgraded_socket().await?;
+        let (socket, _) = socket.into_parts();
         handler.abort();
         assert!(handler.await.is_err_and(|error| error.is_cancelled()));
         assert_eq!(slots.available_permits(), 0);
         drop(socket);
+        assert_eq!(slots.available_permits(), 1);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn accepted_publication_retires_upgraded_io_without_releasing_its_permit_early()
+    -> TestResult {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (owner, slots, handler, accepted) = upgraded_socket().await?;
+        let (mut socket, ingress) = accepted.into_parts();
+        assert_eq!(ingress.publication().service_id().as_str(), "internal-test");
+        assert_eq!(ingress.publication().plane(), crate::OnionPlane::Internal);
+        assert!(!ingress.is_client());
+        assert!(ingress.publication().is_live());
+        owner.retire();
+        assert!(!ingress.publication().is_live());
+        assert_eq!(
+            socket.write_u8(1).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(slots.available_permits(), 0);
+        drop(socket);
+        handler.await?;
         assert_eq!(slots.available_permits(), 1);
         Ok(())
     }
