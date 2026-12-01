@@ -590,6 +590,10 @@ fn test_install_script_never_enables_or_starts_a_unit() -> TestResult {
         "show",
         r#"unit_state=$(systemctl show -p LoadState -p ActiveState "$unit"); then"#,
     );
+    const WARDEN_SHOW: (&str, &str) = (
+        "show",
+        r#"warden_state=$(systemctl show --property=ActiveState --value "$warden_unit") ||"#,
+    );
 
     let script = read_repo_file("harw-dod/scripts/install.sh")?;
     let install = shell_function(&script, "install_package")?;
@@ -624,6 +628,11 @@ fn test_install_script_never_enables_or_starts_a_unit() -> TestResult {
         .filter(|(verb, _)| *verb == "show")
         .collect();
     assert_eq!(uninstall_queries, [UNINSTALL_SHOW]);
+    let warden_upgrade = shell_function(&script, "check_legacy_warden_upgrade")?;
+    assert_eq!(systemctl_calls(warden_upgrade.iter().copied()), [WARDEN_SHOW]);
+    assert!(warden_upgrade.iter().filter_map(|line| code_line(line)).any(|line| {
+        line == "for warden_unit in harw-warden.socket harw-warden.service; do"
+    }));
 
     let mut scoped_calls = Vec::new();
     for (verb, line) in systemctl_calls(script.lines()) {
@@ -638,7 +647,7 @@ fn test_install_script_never_enables_or_starts_a_unit() -> TestResult {
     }
     assert_eq!(
         scoped_calls,
-        [LEGACY_SHOW, LEGACY_STOP, LEGACY_SHOW, UNINSTALL_SHOW],
+        [LEGACY_SHOW, LEGACY_STOP, LEGACY_SHOW, WARDEN_SHOW, UNINSTALL_SHOW],
         "install.sh has an extra systemctl show or stop outside the reviewed helpers"
     );
     Ok(())
@@ -1175,6 +1184,12 @@ mod staged {
 set -eu
 printf '%s\n' "$*" >> "$HARW_TEST_SYSTEMCTL_LOG"
 case "$*" in
+    'show --property=ActiveState --value harw-warden.socket')
+        printf '%s\n' "${HARW_TEST_WARDEN_STATE:-inactive}"
+        ;;
+    'show --property=ActiveState --value harw-warden.service')
+        printf '%s\n' "${HARW_TEST_WARDEN_SERVICE_STATE:-inactive}"
+        ;;
     'show --property=ActiveState --value harw-probe-fs.service')
         read -r state < "$HARW_TEST_PROBE_STATE"
         printf '%s\n' "$state"
@@ -1729,10 +1744,46 @@ esac
         assert_eq!(
             calls.lines().collect::<Vec<_>>(),
             [
+                "show --property=ActiveState --value harw-warden.socket",
+                "show --property=ActiveState --value harw-warden.service",
                 "show --property=ActiveState --value harw-probe-fs.service",
                 "daemon-reload",
             ]
         );
+
+        // The additional read-only Warden guard must refuse before either
+        // replacing its executable or stopping any service, even when the
+        // unrelated legacy filesystem probe is already inactive.
+        let warden = stage.path(&format!("{}/harw-warden", paths.libexecdir));
+        let before = fs::read(&warden).map_err(ctx("read installed Warden fixture"))?;
+        for (socket, service, queries) in [
+            ("active", "inactive", 1),
+            ("activating", "inactive", 1),
+            ("inactive", "active", 2),
+            ("inactive", "deactivating", 2),
+        ] {
+            fs::write(&log, "").map_err(ctx("clear the systemctl log"))?;
+            let refused = stage
+                .host_command("install", &bin, &log, &paths)?
+                .env("HARW_TEST_PROBE_STATE", &state)
+                .env("HARW_TEST_STOP_BEHAVIOR", "stop")
+                .env("HARW_TEST_WARDEN_STATE", socket)
+                .env("HARW_TEST_WARDEN_SERVICE_STATE", service)
+                .output()
+                .map_err(ctx("run guarded Warden upgrade fixture"))?;
+            assert!(!refused.status.success());
+            assert_eq!(
+                fs::read(&warden).map_err(ctx("read unmodified Warden fixture"))?,
+                before
+            );
+            let calls = fs::read_to_string(&log).map_err(ctx("read the systemctl log"))?;
+            assert_eq!(calls.lines().count(), queries);
+            assert!(calls.lines().all(|line| matches!(
+                line,
+                "show --property=ActiveState --value harw-warden.socket"
+                    | "show --property=ActiveState --value harw-warden.service"
+            )));
+        }
         Ok(())
     }
 
