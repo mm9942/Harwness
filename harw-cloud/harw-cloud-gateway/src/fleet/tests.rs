@@ -1,0 +1,413 @@
+use super::*;
+
+fn peer(node: &str, fingerprint: u8) -> PeerBinding {
+    PeerBinding {
+        node: node.into(),
+        fingerprint: [fingerprint; 32],
+        onion: format!("{}.onion:443", node),
+    }
+}
+
+fn admin(tenant: &str) -> Member {
+    Member {
+        tenant: tenant.into(),
+        user: "user".into(),
+        device: "device".into(),
+        node: "owner-device".into(),
+        fingerprint: [42; 32],
+        issued_revision: 1,
+    }
+}
+
+fn grant(role: Role, endpoint: &PeerBinding) -> RoleGrant {
+    RoleGrant {
+        role,
+        host: admin("tenant"),
+        endpoint: endpoint.clone(),
+    }
+}
+
+struct Fleet {
+    old: HubJournal,
+    candidate: HubJournal,
+    worker: WorkerJournal,
+    request: TransferRequest,
+    candidate_peer: PeerBinding,
+    worker_peer: PeerBinding,
+}
+
+fn fleet() -> Fleet {
+    let candidate_peer = peer("candidate", 2);
+    let worker_peer = peer("worker", 3);
+    let mut old = HubJournal::genesis("fleet".into(), peer("old", 1), admin("tenant")).unwrap();
+    old.apply_membership(
+        &admin("tenant"),
+        1,
+        "grant-candidate",
+        [1; 32],
+        MembershipChange::Grant(grant(Role::HubCandidate, &candidate_peer)),
+    )
+    .unwrap();
+    old.apply_membership(
+        &admin("tenant"),
+        2,
+        "grant-worker",
+        [2; 32],
+        MembershipChange::Grant(grant(Role::Worker, &worker_peer)),
+    )
+    .unwrap();
+    let expected = old.active().unwrap().clone();
+    old.record_enrollment(&worker_peer, &expected).unwrap();
+    let worker = WorkerJournal::enrolled(
+        "fleet".into(),
+        "tenant".into(),
+        worker_peer.clone(),
+        expected.clone(),
+    )
+    .unwrap();
+    let mut candidate = HubJournal::candidate("fleet".into(), candidate_peer.clone()).unwrap();
+    let preparation = candidate.prepare(&expected, "prep").unwrap();
+    let request = TransferRequest {
+        id: "move".into(),
+        digest: [3; 32],
+        expected,
+        preparation,
+    };
+    Fleet {
+        old,
+        candidate,
+        worker,
+        request,
+        candidate_peer,
+        worker_peer,
+    }
+}
+
+#[test]
+fn exact_manager_binding_and_receipt_scope_precede_revision_check() {
+    let mut fleet = fleet();
+    let operation = MembershipChange::Revoke(Role::Worker, fleet.worker_peer);
+    assert_eq!(
+        fleet
+            .old
+            .apply_membership(&admin("foreign"), 3, "revoke", [4; 32], operation.clone()),
+        Err(FleetError::Denied)
+    );
+    assert_eq!(
+        fleet
+            .old
+            .apply_membership(&admin("tenant"), 2, "revoke", [4; 32], operation.clone()),
+        Err(FleetError::Stale)
+    );
+    assert_eq!(
+        fleet
+            .old
+            .apply_membership(&admin("tenant"), 3, "revoke", [4; 32], operation.clone()),
+        Ok(4)
+    );
+    assert_eq!(
+        fleet
+            .old
+            .apply_membership(&admin("tenant"), 3, "revoke", [4; 32], operation.clone()),
+        Ok(4)
+    );
+    assert_eq!(
+        fleet
+            .old
+            .apply_membership(&admin("tenant"), 3, "revoke", [5; 32], operation),
+        Err(FleetError::Conflict)
+    );
+    let mut replaced_device = admin("tenant");
+    replaced_device.issued_revision = 2;
+    assert_eq!(
+        fleet.old.snapshot(&replaced_device),
+        Err(FleetError::Denied)
+    );
+}
+
+#[test]
+fn reservation_freezes_mutations_and_rejects_competing_candidate() {
+    let mut fleet = fleet();
+    let intent = fleet
+        .old
+        .reserve(&admin("tenant"), fleet.request.clone())
+        .unwrap();
+    assert_eq!(fleet.old.active(), Err(FleetError::Frozen));
+    let mut competitor = fleet.request.clone();
+    competitor.id = "another".into();
+    competitor.preparation.endpoint = peer("other", 8);
+    assert_eq!(
+        fleet.old.reserve(&admin("tenant"), competitor),
+        Err(FleetError::Frozen)
+    );
+    assert_eq!(
+        fleet.old.reserve(&admin("tenant"), fleet.request.clone()),
+        Ok(intent)
+    );
+    fleet.request.digest = [9; 32];
+    assert_eq!(
+        fleet.old.reserve(&admin("tenant"), fleet.request),
+        Err(FleetError::Conflict)
+    );
+    assert_eq!(fleet.old.checkpoint(), Err(FleetError::AwaitingWorkerFence));
+    assert_eq!(fleet.candidate.active(), Err(FleetError::Unavailable));
+}
+
+#[test]
+fn revoked_workers_remain_barrier_obligations_until_their_real_fence() {
+    let mut fleet = fleet();
+    fleet
+        .old
+        .apply_membership(
+            &admin("tenant"),
+            3,
+            "revoke",
+            [4; 32],
+            MembershipChange::Revoke(Role::Worker, fleet.worker_peer.clone()),
+        )
+        .unwrap();
+    let expected = fleet.old.active().unwrap().clone();
+    fleet.request.preparation = fleet.candidate.prepare(&expected, "after-revoke").unwrap();
+    fleet.request.expected = expected;
+    let intent = fleet.old.reserve(&admin("tenant"), fleet.request).unwrap();
+    assert_eq!(intent.obligations, vec![fleet.worker_peer.clone()]);
+    assert_eq!(fleet.old.checkpoint(), Err(FleetError::AwaitingWorkerFence));
+    let ack = fleet
+        .worker
+        .pre_fence(&intent.previous.endpoint, &intent)
+        .unwrap();
+    assert_eq!(
+        fleet.old.record_fence(&peer("imposter", 9), ack.clone()),
+        Err(FleetError::Denied)
+    );
+    fleet
+        .old
+        .record_fence(&fleet.worker_peer, ack.clone())
+        .unwrap();
+    fleet.old.record_fence(&fleet.worker_peer, ack).unwrap();
+    assert!(fleet.old.checkpoint().is_ok());
+}
+
+#[test]
+fn stage_and_surrender_require_exact_checkpoint_and_predecessor() {
+    let mut fleet = fleet();
+    let intent = fleet.old.reserve(&admin("tenant"), fleet.request).unwrap();
+    let ack = fleet
+        .worker
+        .pre_fence(&intent.previous.endpoint, &intent)
+        .unwrap();
+    fleet.old.record_fence(&fleet.worker_peer, ack).unwrap();
+    let checkpoint = fleet.old.checkpoint().unwrap();
+    let mut invalid = checkpoint.clone();
+    invalid.snapshot.revision -= 1;
+    assert_eq!(
+        fleet
+            .candidate
+            .stage(&intent.previous.endpoint, invalid, [5; 32]),
+        Err(FleetError::Invalid)
+    );
+    let stage = fleet
+        .candidate
+        .stage(&intent.previous.endpoint, checkpoint, [5; 32])
+        .unwrap();
+    let mut wrong_stage = stage.clone();
+    wrong_stage.checkpoint_digest = [6; 32];
+    assert_eq!(
+        fleet
+            .old
+            .surrender(&fleet.candidate_peer, wrong_stage, [5; 32]),
+        Err(FleetError::Conflict)
+    );
+    assert_eq!(fleet.candidate.active(), Err(FleetError::Unavailable));
+    let decision = fleet
+        .old
+        .surrender(&fleet.candidate_peer, stage.clone(), [5; 32])
+        .unwrap();
+    assert_eq!(
+        fleet.old.surrender(&fleet.candidate_peer, stage, [5; 32]),
+        Ok(decision.clone())
+    );
+    assert_eq!(fleet.old.active(), Err(FleetError::Withdrawn));
+    assert_eq!(
+        fleet.candidate.commit(&fleet.candidate_peer, &decision),
+        Err(FleetError::Denied)
+    );
+    let receipt = fleet
+        .candidate
+        .commit(&intent.previous.endpoint, &decision)
+        .unwrap();
+    assert_eq!(receipt.current.generation, 2);
+    assert_eq!(
+        fleet.candidate.commit(&intent.previous.endpoint, &decision),
+        Ok(receipt.clone())
+    );
+    assert_eq!(
+        fleet.candidate.outcome(&admin("tenant"), "missing"),
+        Ok(TransferOutcome::Unknown)
+    );
+    assert_eq!(
+        fleet.candidate.outcome(&admin("tenant"), "move"),
+        Ok(TransferOutcome::Committed(receipt.clone()))
+    );
+    assert_eq!(
+        fleet.old.outcome(&admin("tenant"), "move"),
+        Ok(TransferOutcome::Surrendered(decision))
+    );
+    fleet
+        .old
+        .record_commit(&fleet.candidate_peer, receipt.clone())
+        .unwrap();
+    assert_eq!(
+        fleet.old.outcome(&admin("tenant"), "move"),
+        Ok(TransferOutcome::Committed(receipt))
+    );
+}
+
+#[test]
+fn accepted_worker_effect_survives_fence_and_adoption_but_old_control_stops() {
+    let mut fleet = fleet();
+    let scope = Control {
+        fleet: "fleet".into(),
+        actor: admin("tenant"),
+        worker: fleet.worker_peer.clone(),
+        id: "job-1".into(),
+        digest: [7; 32],
+        hub: fleet.request.expected.clone(),
+    };
+    fleet
+        .old
+        .reserve_control(&admin("tenant"), scope.clone())
+        .unwrap();
+    assert_eq!(
+        fleet.worker.accept(&scope.hub.endpoint, &scope, true),
+        Ok(Admission::New)
+    );
+    let intent = fleet.old.reserve(&admin("tenant"), fleet.request).unwrap();
+    let ack = fleet
+        .worker
+        .pre_fence(&scope.hub.endpoint, &intent)
+        .unwrap();
+    assert_eq!(
+        fleet.worker.pre_fence(&scope.hub.endpoint, &intent),
+        Ok(ack.clone())
+    );
+    fleet.old.record_fence(&fleet.worker_peer, ack).unwrap();
+    let mut delayed = scope.clone();
+    delayed.id = "job-2".into();
+    assert_eq!(
+        fleet.worker.accept(&scope.hub.endpoint, &delayed, true),
+        Err(FleetError::Frozen)
+    );
+    assert_eq!(
+        fleet.worker.accept(&scope.hub.endpoint, &scope, true),
+        Ok(Admission::Existing)
+    );
+    let checkpoint = fleet.old.checkpoint().unwrap();
+    let stage = fleet
+        .candidate
+        .stage(&scope.hub.endpoint, checkpoint, [5; 32])
+        .unwrap();
+    let decision = fleet
+        .old
+        .surrender(&fleet.candidate_peer, stage, [5; 32])
+        .unwrap();
+    let receipt = fleet
+        .candidate
+        .commit(&scope.hub.endpoint, &decision)
+        .unwrap();
+    assert!(!fleet.candidate.worker_adopted(&fleet.worker_peer));
+    assert_eq!(
+        fleet.worker.adopt(
+            &scope.hub.endpoint,
+            &fleet.candidate_peer,
+            &decision,
+            &receipt,
+            false
+        ),
+        Err(FleetError::Denied)
+    );
+    let adoption = fleet
+        .worker
+        .adopt(
+            &scope.hub.endpoint,
+            &fleet.candidate_peer,
+            &decision,
+            &receipt,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        fleet.worker.adopt(
+            &scope.hub.endpoint,
+            &fleet.candidate_peer,
+            &decision,
+            &receipt,
+            true
+        ),
+        Ok(adoption.clone())
+    );
+    assert_eq!(
+        fleet.worker.accept(&scope.hub.endpoint, &delayed, true),
+        Err(FleetError::Stale)
+    );
+    assert_eq!(
+        fleet.worker.accepted(&admin("tenant"), "job-1"),
+        Some(&scope)
+    );
+    fleet
+        .candidate
+        .record_adoption(&fleet.worker_peer, &adoption)
+        .unwrap();
+    assert!(fleet.candidate.worker_adopted(&fleet.worker_peer));
+    delayed.hub = receipt.current;
+    assert_eq!(
+        fleet.worker.accept(&fleet.candidate_peer, &delayed, false),
+        Err(FleetError::Denied)
+    );
+    assert_eq!(
+        fleet.worker.accept(&fleet.candidate_peer, &delayed, true),
+        Ok(Admission::New)
+    );
+}
+
+#[test]
+fn a_competing_preparation_cannot_replace_the_sticky_candidate_intent() {
+    let mut fleet = fleet();
+    let expected = fleet.request.expected.clone();
+    assert_eq!(
+        fleet.candidate.prepare(&expected, "competitor"),
+        Err(FleetError::Conflict)
+    );
+    assert_eq!(
+        fleet.candidate.prepare(&expected, "prep"),
+        Ok(fleet.request.preparation)
+    );
+}
+
+#[test]
+fn beginning_a_handover_requires_the_actual_initiators_hosting_role() {
+    let mut fleet = fleet();
+    let outsider_peer = peer("different-device-hub", 7);
+    let mut grant = grant(Role::HubCandidate, &outsider_peer);
+    grant.host.device = "different-device".into();
+    grant.host.node = "different-device-node".into();
+    grant.host.fingerprint = [8; 32];
+    fleet
+        .old
+        .apply_membership(
+            &admin("tenant"),
+            3,
+            "grant-other",
+            [4; 32],
+            MembershipChange::Grant(grant),
+        )
+        .unwrap();
+    let expected = fleet.old.active().unwrap().clone();
+    let mut outsider = HubJournal::candidate("fleet".into(), outsider_peer).unwrap();
+    fleet.request.preparation = outsider.prepare(&expected, "other").unwrap();
+    fleet.request.expected = expected;
+    assert_eq!(
+        fleet.old.reserve(&admin("tenant"), fleet.request),
+        Err(FleetError::Denied)
+    );
+}

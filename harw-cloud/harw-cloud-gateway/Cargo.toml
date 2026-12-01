@@ -48,6 +48,8 @@ hub-owner-process-custody = ["hub-owner-process-proof", "hub-owner-local-host"]
 hub-owner-create-receipt = ["dep:aws-lc-rs", "dep:harw-session-host", "dep:serde_json"]
 hub-owner-readiness = ["hub-owner-create-receipt", "hub-owner-netsec", "dep:tower-service"]
 hub-owner-placement-listener = ["hub-owner-process-proof", "dep:tower-service"]
+hub-fleet = ["dep:serde_json"]
+hub-fleet-onion = ["hub-fleet", "hub-owner-onion"]
 hub-owner-onion = ["hub-owner-placement-listener", "dep:harw-onion", "harw-onion/service"]
 proxy = ["dep:pingora", "pingora/proxy"]
 

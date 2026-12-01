@@ -4,6 +4,8 @@
 //! forwarding is not implemented.
 
 pub mod config;
+#[cfg(all(unix, feature = "hub-fleet"))]
+pub mod fleet;
 #[cfg(all(unix, feature = "hub-owner-liveness"))]
 pub mod owner_ingress;
 #[cfg(unix)]
