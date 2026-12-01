@@ -1231,8 +1231,15 @@ impl WorkerProcessBinding {
     /// Checks the current job state and the original retained pidfd.
     #[must_use]
     pub fn is_live(&self) -> bool {
+        self.while_live(|| ()).is_some()
+    }
+
+    /// Performs one nonblocking transport poll under the stop transition
+    /// lock. The callback must not re-enter the job manager or run application
+    /// code. An operation that was not live at admission is never polled.
+    pub fn while_live<T>(&self, poll_transport: impl FnOnce() -> T) -> Option<T> {
         let state = lock(&self.entry.state);
-        state.monitored
+        let live = state.monitored
             && state.meta.state == JobState::Running
             && !state.stopping
             && !state.meta.stop_requested
@@ -1241,7 +1248,8 @@ impl WorkerProcessBinding {
                 .leader
                 .as_ref()
                 .and_then(OwnLeader::live_pidfd_pid)
-                == Some(self.pid)
+                == Some(self.pid);
+        live.then(poll_transport)
     }
 
     /// Resolves when the job ceases to be monitored or stops.
@@ -2788,10 +2796,20 @@ impl JobManager {
     /// Sendet `signal` an die Gruppe von `entry`, wartet die Gnadenfrist ab
     /// und eskaliert zu SIGKILL (Kern von [`JobManager::stop`]).
     async fn deliver_stop(&self, entry: &Arc<JobEntry>, signal: JobSignal) {
-        let (meta, monitored) = {
-            let state = lock(&entry.state);
-            (state.meta.clone(), state.monitored)
+        let (meta, monitored, publish_stop) = {
+            let mut state = lock(&entry.state);
+            let publish = state.monitored
+                && !state.meta.state.is_terminal()
+                && state.meta.pid.is_some()
+                && !state.meta.stop_requested;
+            if publish {
+                state.meta.stop_requested = true;
+            }
+            (state.meta.clone(), state.monitored, publish)
         };
+        if publish_stop {
+            entry.bump();
+        }
         let Some(pid) = meta.pid else {
             return;
         };
@@ -2802,7 +2820,6 @@ impl JobManager {
         };
 
         if monitored && !meta.state.is_terminal() {
-            lock(&entry.state).meta.stop_requested = true;
             entry.persist();
             if let Err(err) = signal_entry(entry, &meta, signal) {
                 debug!(job_id = %meta.job_id, error = %err, "job stop: signal failed");

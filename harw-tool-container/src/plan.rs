@@ -310,6 +310,8 @@ pub enum Stage<'a> {
     Create,
     /// `inspect`: read back what the engine actually applied.
     Inspect(&'a ContainerId),
+    /// Lookup by the generated name to reconcile a lost create result.
+    InspectRun,
     /// `start --attach`: run the workload and stream its output. Only with a
     /// [`VerifiedContainer`], which [`ContainerPlan::authorize_start`] hands
     /// out after identity, read-back and source revalidation all hold.
@@ -367,6 +369,8 @@ pub struct ContainerPlan {
     connection: Option<String>,
     create: Vec<String>,
     name: String,
+    owner: String,
+    run_id: String,
     profile: Profile,
     image: ImageRef,
     timeout_s: u32,
@@ -489,6 +493,8 @@ impl ContainerPlan {
             fingerprint: argv_sha256_hex(&args),
             create: args,
             name,
+            owner: config.owner.clone(),
+            run_id: config.run_id.clone(),
             profile,
             image: request.image.clone(),
             timeout_s,
@@ -502,6 +508,12 @@ impl ContainerPlan {
     #[must_use]
     pub fn executable(&self) -> &str {
         &self.executable
+    }
+
+    /// The operator-configured engine connection, if selected.
+    #[must_use]
+    pub fn connection(&self) -> Option<&str> {
+        self.connection.as_deref()
     }
 
     /// The `create` argument vector, one element per argument.
@@ -532,6 +544,11 @@ impl ContainerPlan {
                 return Ok(args);
             }
             Stage::Create => return Ok(self.create.clone()),
+            Stage::InspectRun => {
+                args.extend(["inspect", "--type=container", "--"].map(str::to_owned));
+                args.push(self.name.clone());
+                return Ok(args);
+            }
             Stage::Inspect(id) => {
                 args.extend(["inspect", "--type=container"].map(str::to_owned));
                 id
@@ -544,7 +561,7 @@ impl ContainerPlan {
                 verified.id()
             }
             Stage::Remove(id) => {
-                args.extend(["rm", "--force"].map(str::to_owned));
+                args.extend(["rm", "--force", "--ignore"].map(str::to_owned));
                 id
             }
         };
@@ -603,6 +620,21 @@ impl ContainerPlan {
     /// [`ContainerPolicyError::InvalidMount`] when a source changed.
     pub fn revalidate_sources(&self) -> Result<(), ContainerPolicyError> {
         self.mounts.iter().try_for_each(Mount::revalidate)
+    }
+
+    /// The exact owner and run labels persisted for cleanup.
+    #[must_use]
+    pub fn run_owner(&self) -> (&str, &str) {
+        (&self.owner, &self.run_id)
+    }
+
+    /// Verifies recovered ownership before using a name lookup's immutable ID.
+    #[must_use]
+    pub fn matches_run(&self, name: &str, owner: &str, run_id: &str, profile: &str) -> bool {
+        name.strip_prefix('/').unwrap_or(name) == self.name
+            && owner == self.owner
+            && run_id == self.run_id
+            && profile == self.profile.as_str()
     }
 
     /// The container name (`harw-<run id>`). It labels the container for

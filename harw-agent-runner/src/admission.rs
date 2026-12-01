@@ -462,17 +462,19 @@ pub fn render_text(
 /// script can test a host without starting the agent.
 ///
 /// # Errors
-/// Whatever `load` and [`crate::verify::root_ir`] return.
+/// Invalid artifacts and the same bundle validation errors as actual startup.
 pub fn run_requirements(
     load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>,
     json: bool,
     allow_degraded: bool,
 ) -> Result<ExitCode, RunnerError> {
-    let (_artifact, bundle) = load()?;
-    let ir = crate::verify::root_ir(&bundle)?;
+    let (artifact, bundle) = load()?;
+    let agent = harw_runtime::EmbeddedAgent::from_bundle(bundle, &artifact)
+        .map_err(RunnerError::Runtime)?;
+    let ir = agent.root_ir();
     let host = HostReport::probe();
     let mut verdict = Verdict::evaluate(&ir.requirements, &host, allow_degraded);
-    let transport = bundle.header.transport;
+    let transport = agent.transport();
     if let Err(error) = harw_runtime::deployment::admit_deployed_local_transport(transport) {
         verdict.admitted = false;
         verdict.missing.push(AdmissionFinding {

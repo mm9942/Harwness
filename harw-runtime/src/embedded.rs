@@ -77,9 +77,12 @@ impl EmbeddedAgent {
                 blobs.insert(reference.blake3, bytes.to_vec());
             }
         }
-        if !agent_irs.contains_key(&bundle.header.root) {
+        let indexed_root = bundle.root().ok_or_else(|| RuntimeError::Config {
+            detail: format!("bundle root '{}' has no agent entry", bundle.header.root),
+        })?;
+        if indexed_root.ir != bundle.header.ir {
             return Err(RuntimeError::Config {
-                detail: format!("bundle root '{}' has no agent entry", bundle.header.root),
+                detail: "bundle root header differs from the indexed agent entry".to_owned(),
             });
         }
         let root = &agent_irs[&bundle.header.root];

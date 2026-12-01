@@ -533,6 +533,81 @@ fn test_requirements_json_reports_requirements_host_and_verdict() -> TestResult 
 }
 
 #[test]
+fn requirements_rejects_the_same_inconsistent_artifacts_as_startup() -> TestResult {
+    use harw_agent_artifact::{AgentInput as BundleAgent, ArtifactBuilder, Bundle, BundleBuilder};
+    use harw_agent_dsl::ir_v2::AgentIr;
+
+    let (_source, artifact) = compile_worker("required")?;
+    let bundle = Bundle::from_artifact(&artifact)?;
+    let root = bundle.root().ok_or("root entry missing")?;
+    let input = |ir| BundleAgent {
+        id: root.id.clone(),
+        name: root.name.clone(),
+        ir,
+        files: Vec::new(),
+        children: Vec::new(),
+    };
+
+    let mut different: AgentIr = serde_json::from_value(root.ir.clone())?;
+    different.specialization = "changed".to_owned();
+    let mut header = serde_json::to_value(&bundle.header)?;
+    header["ir"] = serde_json::to_value(different.with_snapshot())?;
+    let different_header = artifact
+        .payloads()
+        .iter()
+        .fold(ArtifactBuilder::new(&header), |builder, payload| {
+            builder.add_payload(
+                payload.kind().clone(),
+                payload.path(),
+                payload.bytes().to_vec(),
+            )
+        })
+        .build()?;
+
+    let mut broker_root: AgentIr = serde_json::from_value(root.ir.clone())?;
+    broker_root.requirements.local_broker = true;
+    let missing_manifest =
+        BundleBuilder::new(input(serde_json::to_value(broker_root.with_snapshot())?)).build()?;
+
+    let (_child_source, child_artifact) = compile_worker("child")?;
+    let child_bundle = Bundle::from_artifact(&child_artifact)?;
+    let mut child: AgentIr = serde_json::from_value(child_bundle.header.ir)?;
+    child.requirements.local_broker = true;
+    let child_id = child.id.to_string();
+    let child_broker = BundleBuilder::new(input(root.ir.clone()))
+        .add_agent(BundleAgent {
+            id: child_id,
+            name: "child".to_owned(),
+            ir: serde_json::to_value(child.with_snapshot())?,
+            files: Vec::new(),
+            children: Vec::new(),
+        })
+        .build()?;
+
+    let out = tempfile::tempdir()?;
+    for (name, artifact, error) in [
+        ("header", different_header, "bundle root header differs"),
+        ("manifest", missing_manifest, "broker requirement disagrees"),
+        ("child", child_broker, "broker requirement disagrees"),
+    ] {
+        let exe = build_agent_binary(out.path(), name, &artifact)?;
+        for args in [
+            &["--requirements", "--json", "--allow-degraded"][..],
+            &["--offline-echo", "hello"][..],
+        ] {
+            let finished = run_with_timeout(&exe, args, out.path(), SHORT_TIMEOUT)?;
+            assert_ne!(finished.code, Some(0), "{name}: {}", finished.stdout);
+            assert!(
+                finished.stderr.contains(error),
+                "{name}: {}",
+                finished.stderr
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_a_target_mismatch_is_refused_at_startup() -> TestResult {
     // No real host is `plan9`: the compiled requirements name a foreign
     // target, so admission must refuse before any interface starts.

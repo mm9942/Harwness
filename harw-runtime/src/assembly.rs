@@ -2708,7 +2708,10 @@ impl RuntimeAssemblyBuilder {
                 .permissions()
                 .contains(harw_authority::Permission::ManageContainers)
         {
-            match crate::container_wiring::provider_from_config(&config.harness.tools.container) {
+            match crate::container_wiring::provider_from_config(
+                &config.harness.tools.container,
+                &spec.home,
+            ) {
                 Ok(provider) => {
                     registry_builder = registry_builder.tool_provider(Arc::new(provider));
                 }

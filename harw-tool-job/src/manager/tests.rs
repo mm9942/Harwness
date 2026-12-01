@@ -361,6 +361,64 @@ async fn workload_ipc_binding_is_exact_single_use_and_revoked_with_the_job() -> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn worker_ipc_revocation_wakes_immediately_while_child_ignores_term() -> TestResult {
+    use std::{
+        future::Future as _,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let env = Env::new()?;
+    let prepared = env
+        .prepare_piped(&["/bin/sh", "-c", "trap '' TERM; echo ready; read _"])
+        .await?;
+    let mut piped = env
+        .manager
+        .start_piped_with_origin(
+            request("worker", "owner", &[]),
+            prepared,
+            DEFAULT_MAX_PIPED_LINE_BYTES,
+            JobOrigin::agent_child("child"),
+        )
+        .await
+        .map_err(ctx("start worker"))?;
+    let ready = tokio::time::timeout(LIMIT, piped.stdout_lines.recv())
+        .await
+        .map_err(ctx("worker ready"))?
+        .ok_or(TestError::Missing("worker readiness"))?
+        .map_err(ctx("worker stdout"))?;
+    assert_eq!(ready, "ready");
+
+    let binding = env
+        .manager
+        .bind_worker_ipc(&piped.job_id, "owner", "child")
+        .ok_or(TestError::Missing("worker binding"))?;
+    let mut revoked = pin!(binding.revoked());
+    let mut stop = pin!(
+        env.manager
+            .stop(&piped.job_id, Caller::Agent("owner"), JobSignal::Term)
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(revoked.as_mut().poll(&mut cx), Poll::Pending);
+    let stop_pending = stop.as_mut().poll(&mut cx).is_pending();
+    let revoked_now = revoked.as_mut().poll(&mut cx).is_ready();
+    let process_alive = test_process_alive(binding.pid().get(), None);
+
+    env.manager
+        .stop(&piped.job_id, Caller::Agent("owner"), JobSignal::Kill)
+        .await
+        .map_err(ctx("stop fixture"))?;
+    assert!(stop_pending);
+    assert!(process_alive);
+    assert!(
+        revoked_now,
+        "the existing waiter must wake before process exit"
+    );
+    Ok(())
+}
+
 /// W20-A: a piped start with [`JobOrigin::agent_child`] (the job child
 /// backend's path) records `AgentChild` in `meta.json` and in `Started`;
 /// the R18 tool fields stay empty.

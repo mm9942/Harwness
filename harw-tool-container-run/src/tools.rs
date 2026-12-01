@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use harw_authority::Permission;
 use harw_tool_container::{
@@ -94,7 +92,6 @@ impl ContainerToolConfig {
 
 struct Shared {
     config: ContainerToolConfig,
-    counter: AtomicU64,
 }
 
 /// Provider of `container.images` and `container.run`.
@@ -116,10 +113,7 @@ impl ContainerToolProvider {
     #[must_use]
     pub fn new(config: ContainerToolConfig) -> Self {
         Self {
-            shared: Arc::new(Shared {
-                config,
-                counter: AtomicU64::new(0),
-            }),
+            shared: Arc::new(Shared { config }),
         }
     }
 }
@@ -293,13 +287,7 @@ impl ContainerToolExecutor {
             .canonical_root()
             .to_string_lossy()
             .into_owned();
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let run_id = format!(
-            "r{stamp:x}{:x}",
-            self.shared.counter.fetch_add(1, Ordering::Relaxed)
-        );
+        let run_id = format!("r{}", harw_types::WorkId::new().as_str());
         let workspace = harw_tool_container::HostPath::canonicalize(&workspace)?;
         let mut run_config = RunConfig::new(
             &config.executable,

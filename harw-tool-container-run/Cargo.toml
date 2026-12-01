@@ -13,6 +13,7 @@ harw-command = { path = "../harw-command" }
 harw-job = { path = "../harw-job" }
 harw-authority = { path = "../harw-authority" }
 harw-extension-api = { path = "../harw-extension-api" }
+harw-fsutil = { path = "../harw-fsutil" }
 harw-tool-container = { path = "../harw-tool-container" }
 harw-tools = { path = "../harw-tools" }
 harw-types = { path = "../harw-types" }

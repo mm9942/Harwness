@@ -5686,6 +5686,7 @@ dependencies = [
  "harw-authority",
  "harw-command",
  "harw-extension-api",
+ "harw-fsutil",
  "harw-job",
  "harw-tool-container",
  "harw-tools",
