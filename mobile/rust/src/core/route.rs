@@ -423,7 +423,7 @@ impl Dialer {
                 ClientChannel::Files => self.tor_client().map_err(|_| onion_unavailable())?
                     .dial_files_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Files),
                 ClientChannel::Dod => {
-                    let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable())?;
+                    let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
                     client.dial_isolated(locator, scope, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Dod)
                 },
                 _ => unreachable!("optional channel selected by the caller"),
