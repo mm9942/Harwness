@@ -2099,7 +2099,7 @@ async fn current_review_refuses_exact_job_before_its_lease_is_published() -> Tes
 
 struct ParkedPreparation {
     entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<AttemptContext>>>,
-    resume: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    resume: std::sync::Mutex<Option<std::sync::mpsc::Receiver<bool>>>,
 }
 
 impl Executor for ParkedPreparation {
@@ -2111,11 +2111,14 @@ impl Executor for ParkedPreparation {
         let resume = self.resume.lock().unwrap().take()?;
         Some(Box::new(move || {
             let _ = entered.send(ctx);
-            resume
-                .recv_timeout(LIMIT)
-                .map_err(|error| super::RuntimeError::TaskFailed {
-                    detail: error.to_string(),
-                })
+            let success =
+                resume
+                    .recv_timeout(LIMIT)
+                    .map_err(|error| super::RuntimeError::TaskFailed {
+                        detail: error.to_string(),
+                    })?;
+            assert!(success, "preparation worker panic fixture");
+            Ok(())
         }))
     }
 
@@ -2124,7 +2127,7 @@ impl Executor for ParkedPreparation {
         _: &JobSpec,
         _: &AttemptContext,
     ) -> Result<StartedAttempt<Self::Identity>, super::RuntimeError> {
-        panic!("a cancelled preparation must never launch")
+        panic!("a cancelled or failed preparation must never launch")
     }
 
     fn probe(&self, _: &Self::Identity) -> Result<Probe, super::RuntimeError> {
@@ -2140,10 +2143,15 @@ impl Executor for ParkedPreparation {
     }
 }
 
-#[tokio::test]
-async fn attempt_preparation_follows_claim_and_cancellation_refuses_launch() -> TestResult {
-    let fixture = Fixture::new()?;
-    let owner = runner("attempt-preparation")?;
+async fn park_preparation(
+    fixture: &Fixture,
+    ttl: Duration,
+) -> TestResult<(
+    Coordinator<FsJobRecordStore, ParkedPreparation>,
+    JobHandle,
+    AttemptContext,
+    std::sync::mpsc::Sender<bool>,
+)> {
     let (entered_tx, entered) = tokio::sync::oneshot::channel();
     let (resume, resume_rx) = std::sync::mpsc::channel();
     let coordinator = Coordinator::new(
@@ -2152,7 +2160,8 @@ async fn attempt_preparation_follows_claim_and_cancellation_refuses_launch() -> 
             entered: std::sync::Mutex::new(Some(entered_tx)),
             resume: std::sync::Mutex::new(Some(resume_rx)),
         },
-        CoordinatorConfig::new(owner, fixture.workspace()).with_lease_ttl(LIMIT * 2),
+        CoordinatorConfig::new(runner("attempt-preparation")?, fixture.workspace())
+            .with_lease_ttl(ttl),
     )
     .map_err(ctx("coordinator"))?;
     let ready = coordinator
@@ -2170,6 +2179,14 @@ async fn attempt_preparation_follows_claim_and_cancellation_refuses_launch() -> 
         .await
         .map_err(ctx("begin preparation within deadline"))?
         .map_err(ctx("begin preparation"))?;
+    Ok((coordinator, handle, attempt, resume))
+}
+
+#[tokio::test]
+async fn attempt_preparation_follows_claim_and_cancellation_refuses_launch() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (coordinator, handle, attempt, resume) =
+        park_preparation(&fixture, Duration::from_secs(3)).await?;
     let job = coordinator
         .store()
         .load(&attempt.job_id)
@@ -2179,10 +2196,59 @@ async fn attempt_preparation_follows_claim_and_cancellation_refuses_launch() -> 
     let sidecar = read_attempt(coordinator.store(), attempt.attempt_id.as_str())?
         .ok_or_else(|| TestError::Unexpected("missing durable attempt".into()))?;
     assert_eq!(sidecar.state, LifecycleState::Starting);
+    let expires_at = job
+        .lease
+        .ok_or_else(|| TestError::Unexpected("missing live lease".into()))?
+        .expires_at;
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let current = coordinator
+                .store()
+                .load(&attempt.job_id)
+                .map_err(ctx("read renewed lease"))?;
+            if current
+                .lease
+                .is_some_and(|lease| lease.expires_at > expires_at)
+            {
+                assert_eq!(current.lease_epoch, attempt.lease_epoch);
+                break Ok::<_, TestError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(ctx("preparation must renew the original lease"))??;
     handle.cancel();
-    resume.send(()).map_err(ctx("finish preparation"))?;
+    resume.send(true).map_err(ctx("finish preparation"))?;
     let result = wait(handle).await?;
     assert_eq!(result.state, LifecycleState::Cancelled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn attempt_preparation_panic_records_terminal_failure_without_launch() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (coordinator, handle, attempt, resume) = park_preparation(&fixture, LIMIT).await?;
+    resume
+        .send(false)
+        .map_err(ctx("trigger preparation panic"))?;
+    let result = wait(handle).await?;
+    assert_eq!(result.state, LifecycleState::Failed);
+    assert!(
+        result
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("preparation worker panic fixture"))
+    );
+    let job = coordinator
+        .store()
+        .load(&attempt.job_id)
+        .map_err(ctx("read durable job failure"))?;
+    assert_eq!(job.job.state, JobState::Failed);
+    assert!(job.lease.is_none());
+    let sidecar = read_attempt(coordinator.store(), attempt.attempt_id.as_str())?
+        .ok_or_else(|| TestError::Unexpected("missing terminal attempt".into()))?;
+    assert_eq!(sidecar.state, LifecycleState::Failed);
     Ok(())
 }
 

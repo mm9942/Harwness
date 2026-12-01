@@ -92,7 +92,8 @@ use super::attempt::{AttemptRecord, attempt_id_for};
 use super::capture::{Output, OutputCapture};
 use super::error::RuntimeError;
 use super::executor::{
-    AttemptContext, AttemptEvent, AttemptRun, Executor, OutputFiles, Probe, StdioHandoff,
+    AttemptContext, AttemptEvent, AttemptPreparation, AttemptRun, Executor, OutputFiles, Probe,
+    StdioHandoff,
 };
 use super::frames::{DEFAULT_FRAME_BUFFER, FrameTap, JobFrame, JobFrames};
 use super::store::{CoordinatorStore, ExistingJobReview};
@@ -1987,13 +1988,22 @@ where
     record.apply(LifecycleEvent::Start, Timestamp::now())?;
     persist(inner, &record).await?;
 
-    let preparation = match inner.executor.prepare(spec, &ctx) {
-        Some(prepare) => tokio::task::spawn_blocking(prepare)
-            .await
-            .map_err(|error| RuntimeError::TaskFailed {
-                detail: error.to_string(),
-            })?,
-        None => Ok(()),
+    let preparation = if let Some(prepare) = inner.executor.prepare(spec, &ctx) {
+        let (result, lease_lost) = prepare_claimed_attempt(inner, claim, prepare).await;
+        if let Some(detail) = lease_lost {
+            record.cancellation = Some(CancellationCause::LeaseLost);
+            return Ok(AttemptEnd {
+                ctx,
+                record,
+                output: Output::default(),
+                event: LifecycleEvent::LoseLease,
+                reason: Some(format!("lease lost: {detail}")),
+                write_record: false,
+            });
+        }
+        result
+    } else {
+        Ok(())
     };
 
     let deadline = match spec.resources.wall_timeout {
@@ -2127,6 +2137,35 @@ where
         });
     }
     Ok(supervise(inner, claim, ctx, record, run, spec.sandbox, cancel).await)
+}
+
+/// Keeps the existing lease while staging and joins the blocking task even
+/// after cancellation or lease loss. Staging has no process effects, so a
+/// late result can be discarded at the final fence.
+async fn prepare_claimed_attempt<S: CoordinatorStore, E: Executor>(
+    inner: &Arc<Inner<S, E>>,
+    claim: &JobClaim,
+    prepare: AttemptPreparation,
+) -> (Result<(), RuntimeError>, Option<String>) {
+    let mut task = tokio::task::spawn_blocking(prepare);
+    let period = heartbeat_period(&inner.config);
+    let mut heartbeat = tokio::time::interval_at(Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut lease_lost = None;
+    let result = loop {
+        tokio::select! {
+            joined = &mut task => break match joined {
+                Ok(result) => result,
+                Err(error) => Err(RuntimeError::TaskFailed { detail: error.to_string() }),
+            },
+            _ = heartbeat.tick(), if lease_lost.is_none() => match renew(inner, claim).await {
+                Ok(()) => {},
+                Err(error) if error.is_lease_lost() => lease_lost = Some(error.to_string()),
+                Err(error) => tracing::warn!(job = %claim.job.id, %error, "lease renewal failed during preparation; retrying"),
+            },
+        }
+    };
+    (result, lease_lost)
 }
 
 /// Waits until the attempt reports its exit (or the executor vanished).
