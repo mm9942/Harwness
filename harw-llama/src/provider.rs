@@ -1003,7 +1003,7 @@ impl LocalGgufProvider {
             cancel,
             stream: None,
             compact_vision: self.compact_vision_workers(),
-            context_check: ModelContextCheck::default(),
+            context_check: capture_model_context_check(),
         })
     }
 
