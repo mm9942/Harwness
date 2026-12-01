@@ -52,6 +52,18 @@ pub(super) fn render_viewport(
     })
 }
 
+fn provider_spinner_prefix(spinner: &str, retry: Option<std::time::Duration>) -> String {
+    if let Some(wait) = retry {
+        let seconds = wait.as_secs().saturating_add(u64::from(wait.subsec_nanos() > 0));
+        return tr_args(
+            "chrome.provider_retry",
+            "{spinner} Rate limited · Retry in {seconds}s · ",
+            &[("spinner", spinner), ("seconds", &seconds.to_string())],
+        );
+    }
+    tr_args("chrome.thinking", "{spinner} thinking… · ", &[("spinner", spinner)])
+}
+
 pub(super) fn render_viewport_scoped(
     frame: &mut ratatui::Frame<'_>,
     app: &ChatApp,
@@ -299,11 +311,8 @@ pub(super) fn render_viewport_scoped(
     // Statuszeile ist die einzige dauerhaft sichtbare Zeile außerhalb der
     // History, deshalb landet die Animation hier statt am Input-Präfix.
     let spinner_prefix = if spinner.is_active() {
-        tr_args(
-            "chrome.thinking",
-            "{spinner} thinking… · ",
-            &[("spinner", spinner.glyph())],
-        )
+        let retry = app.provider_retry.as_ref().and_then(|progress| progress.remaining());
+        provider_spinner_prefix(spinner.glyph(), retry)
     } else {
         String::new()
     };

@@ -98,6 +98,7 @@ impl ChatApp {
             // Runde 6, Teil B.
             operator_shell: operator_shell::OperatorShellJobs::new(),
             active_cancel: None,
+            provider_retry: None,
             cancel_requested_at: None,
             queue_kept_at: None,
             escape_armed: false,

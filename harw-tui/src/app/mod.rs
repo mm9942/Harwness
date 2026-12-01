@@ -218,6 +218,7 @@ use unicode_width::UnicodeWidthStr;
 use harw_authority::SandboxSpec;
 use harw_config::harness_config::ReasoningDisplayMode;
 use harw_core::cancel::{CancelReason, CancelToken};
+use harw_core::model::ModelRetryProgress;
 use harw_core::turn_loop::TurnControl;
 use harw_core::{
     AgentSession, CompactionPlan, ConversationHistory, CoreError, InteractionMode,
@@ -974,6 +975,7 @@ pub struct ChatApp {
     /// Kooperativer Abbruchgriff für den gerade laufenden Turn. `Ctrl+C`
     /// löst ihn auch dann aus, wenn kein Freigabe-Dialog sichtbar ist.
     active_cancel: Option<CancelToken>,
+    provider_retry: Option<ModelRetryProgress>,
     /// Zeitpunkt, zu dem `Ctrl+C` zuletzt einen Abbruch angefordert hat,
     /// solange dieser noch aussteht. Rein transienter Statuszeilen-Hinweis
     /// (siehe [`render_viewport`]) — im Gegensatz zu `push_line` erzeugt das
@@ -3846,6 +3848,8 @@ async fn run_turn_streaming(
     // cooperative checkpoints instead of merely queuing a character.
     let cancel = CancelToken::new();
     app.active_cancel = Some(cancel.clone());
+    let retry_progress = ModelRetryProgress::default();
+    app.provider_retry = Some(retry_progress.clone());
     // Die direkt von der TUI getriebene Root-Session ist ebenfalls ein
     // sichtbarer Agentenlauf. Ohne diese Projektion konnte der Status unten
     // "denkt…" zeigen, während der Agenten-Dock "0 aktiv" meldete.
@@ -3909,7 +3913,11 @@ async fn run_turn_streaming(
         TurnInput::user(text)
             .with_images(images)
             .with_file_context(file_context)
-            .with_control(TurnControl::new().with_cancel(cancel)),
+            .with_control(
+                TurnControl::new()
+                    .with_cancel(cancel)
+                    .with_retry_progress(retry_progress),
+            ),
         approval_driver,
         approvals,
         host_permit_prompts,
@@ -3934,6 +3942,7 @@ async fn run_turn_streaming(
     // Runde 5, Teil O: Abbruchgrund für spät verarbeitete `TurnAborted` merken.
     turn_safety::end_turn(app);
     app.active_cancel = None;
+    app.provider_retry = None;
     // Turn ist beendet (egal ob normal, per Fehler oder per Abbruch) — der
     // transiente Abbruch-Hinweis hat damit ausgedient. Derselbe Reset gilt
     // für den "Warteschlange wird gesendet"-Hinweis.
@@ -3957,25 +3966,21 @@ async fn run_turn_streaming(
     Ok(())
 }
 
-/// Maximale Wartezeit nach einem Rate-Limit in Sekunden, die automatisch
-/// abgewartet wird. Darüber hinaus wird dem User eine manuelle Retry-Bitte
-/// angezeigt, aber die Session bleibt geöffnet.
-///
-/// Obergrenze je Wartephase. Anthropic meldet `retry-after` oft bei 60–120 s;
-/// über diesem Deckel ist weitere automatische Warterei nicht mehr
-/// produktiv — dann bekommt der User die Kontrolle zurück.
-const RATE_LIMIT_AUTO_RETRY_CAP_SECS: u64 = 120;
-
-/// Maximale Gesamtzahl automatischer Rate-Limit-Versuche (Erstversuch
-/// eingeschlossen). Harte Anbieter-Limits können mehrere aufeinanderfolgende
-/// 429 liefern; ein einzelner Retry reicht dort nicht aus.
-const RATE_LIMIT_MAX_ATTEMPTS: u32 = 3;
-
-/// Re-enters the core turn loop without appending the already-persisted user
-/// message a second time. A rate-limited turn is returned to `Idle` by core,
-/// so an input without `user_text` is the safe retry path for that same turn.
-fn rate_limit_retry_input() -> TurnInput {
-    TurnInput::default()
+fn rate_limit_notice(language: harw_config::UiLanguage, retry_after_secs: Option<u64>) -> String {
+    match retry_after_secs.filter(|secs| *secs > 0) {
+        Some(secs) => crate::i18n::tr_args_for(
+            language,
+            "app_notices.provider_rate_limit_after",
+            "Rate limit reached. Try again after at least {seconds}s.",
+            &[("seconds", &secs.to_string())],
+        ),
+        None => tr_for(
+            language,
+            "app_notices.provider_rate_limit",
+            "Rate limit reached. Try again later.",
+        )
+        .to_owned(),
+    }
 }
 
 /// Treibt einen Turn und animiert währenddessen den Spinner.
@@ -4015,22 +4020,12 @@ fn rate_limit_retry_input() -> TurnInput {
 /// `TurnEvent::ItemAdded`; der Index-Weg gilt nur noch ohne Verdichtung, sonst
 /// greift ein Rückfall ohne Index (siehe `app/final_reply.rs`).
 ///
-/// Wenn der Provider HTTP 429 zurückgibt ([`ModelError::RateLimited`]), läuft
-/// eine budgetierte Retry-Schleife: bis zu [`RATE_LIMIT_MAX_ATTEMPTS`]
-/// Versuche, je Wartephase `retry_after_secs` (gedeckelt auf
-/// [`RATE_LIMIT_AUTO_RETRY_CAP_SECS`]) plus einem deterministischen Jitter
-/// von bis zu 25 %, damit parallele Clients nicht im Gleichtakt erneut
-/// an denselben Anbieter-Limiter schlagen. Die Chat-Session wird dabei
-/// **nicht** beendet:
-/// - Irgendein Versuch erfolgreich → Antwort wie gewohnt (`Ok(Some(..))`,
-///   ggf. `Ok(None)` — siehe oben).
-/// - Budget erschöpft, weiterhin 429 → `Ok(Some("⏱ Rate limit — …"))`; der
-///   User kann erneut senden.
-/// - Anderer Fehler → `Err(TuiError::Core(...))` (normaler Fehlerfall).
+/// Der Provider verwaltet Retry-After und das gesamte Wartebudget. Die TUI
+/// zeigt den laufenden Countdown und gibt nach einem endgültigen 429 die
+/// Kontrolle an den Eingabebereich zurück.
 ///
 /// # Freigaben und Kind-Wiederaufnahme (AP W5-03)
-/// Beide Ausgänge — der Erstversuch **und** der Rate-Limit-Retry — münden in
-/// dasselbe `outcome` und laufen anschließend durch
+/// Das Turn-Ergebnis läuft durch
 /// [`ApprovalDriver::drive_to_completion`]. Der Treiber liefert immer
 /// [`TurnOutcome::Completed`]; erst danach wird die letzte Assistant-Antwort
 /// gezogen. Der frühere Rückgabewert „pausiert (noch nicht unterstützt)" — der
@@ -4096,31 +4091,16 @@ async fn drive_turn_animated(
     // Runde 6, Teil C: Schlussantwort/Verdichtung gelten je Turn.
     turn_state.final_reply = final_reply::FinalReplyCapture::default();
 
-    // Rate-Limit-Retry-Schleife: Erstversuch plus bis zu
-    // RATE_LIMIT_MAX_ATTEMPTS-1 Wiederholungen. Jeder Versuch läuft durch
-    // dieselbe animierte Select-Schleife; nur das TurnInput unterscheidet
-    // sich — Retries nutzen `rate_limit_retry_input()`, damit die bereits
-    // persistierte User-Message nicht doppelt angehängt wird.
     let mut input_open = true;
-    let mut pending_input = Some(input);
-    let mut attempt: u32 = 0;
-    // B6: Zustand für die Host-Permit-Frage, analog zu
-    // `drive_pauses_to_completion`. Überlebt bewusst Rate-Limit-Retries
-    // (deklariert vor der äußeren `loop`), damit eine während eines
-    // Versuchs geöffnete Frage nicht durch einen erneuten Versuch verloren
-    // geht.
     let mut host_permit_shown_at: Option<Instant> = None;
     let mut host_permit_prompts_open = true;
 
-    let outcome = loop {
-        attempt += 1;
-        let turn_input = pending_input.take().unwrap_or_else(rate_limit_retry_input);
-
+    let (outcome, rate_limit_delay) = {
         // Turn-Future in einen Block scopen, damit der `&mut session`-Borrow
         // freigegeben wird, bevor wir `session.history()` lesen.
         let result = {
             let (session, store, model) = gateway.borrow_turn_ctx();
-            let turn = run_turn(session, model, store, turn_input);
+            let turn = run_turn(session, model, store, input);
             tokio::pin!(turn);
             loop {
                 tokio::select! {
@@ -4337,48 +4317,23 @@ async fn drive_turn_animated(
         };
 
         match result {
-            Err(CoreError::Model(ModelError::RateLimited {
-                retry_after_secs, ..
-            })) if attempt < RATE_LIMIT_MAX_ATTEMPTS => {
-                // Wartezeit: provider-Hinweis, gedeckelt, plus deterministischer
-                // Jitter (bis 25 %, abgeleitet aus der Versuchsnummer), damit
-                // parallele Clients nicht im Gleichtakt erneut auf denselben
-                // Limiter schlagen.
-                let base = retry_after_secs.min(RATE_LIMIT_AUTO_RETRY_CAP_SECS);
-                let jitter = (base / 4)
-                    .min(15)
-                    .saturating_mul(u64::from(attempt - 1) % 2);
-                let wait_secs = base.saturating_add(jitter);
-                let deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
-                while tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(SPINNER_INTERVAL).await;
-                    spinner.tick();
-                    app.drain_agent_events();
-                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
-                }
-                // Nächster Schleifendurchlauf: leerer Retry-Input.
+            Err(CoreError::Model(ModelError::RateLimited { retry_after_secs, .. })) => {
+                (None, Some(Some(retry_after_secs)))
             }
-            // Budget erschöpft und weiterhin 429 → Session am Leben lassen,
-            // User informieren; er kann erneut senden.
-            Err(CoreError::Model(ModelError::RateLimited {
-                retry_after_secs, ..
-            })) => {
-                return Ok(Some(format!(
-                    "⏱ Rate limit — provider busy; retry in {}s ({} attempts used)",
-                    retry_after_secs, attempt
-                )));
-            }
-            // Kein Rate-Limit: normaler Fehler oder Erfolg.
-            other => break other.map_err(|error| TuiError::Core(error.to_string()))?,
+            Err(CoreError::Model(ModelError::Transient {
+                status: Some(429),
+                retry_after_secs,
+                ..
+            })) => (None, Some(retry_after_secs)),
+            other => (Some(other.map_err(|error| TuiError::Core(error.to_string()))?), None),
         }
     };
 
-    // AP W5-03: Beide Ausgänge oben (Erstversuch und Rate-Limit-Retry) landen
-    // in `outcome` und werden hier gemeinsam abgearbeitet. `drive_to_completion`
-    // liefert immer `Completed`; jede Pause wird entweder beantwortet oder zum
-    // typisierten Fehler.
-    if !matches!(outcome, TurnOutcome::Completed) {
+    // The provider-owned retry budget is exhausted on an error. Paused
+    // turns use the existing approval/child resume driver.
+    if let Some(outcome) = outcome
+        && !matches!(outcome, TurnOutcome::Completed)
+    {
         drive_pauses_to_completion(
             guard,
             app,
@@ -4418,6 +4373,10 @@ async fn drive_turn_animated(
         if app.take_needs_terminal_reassert() {
             guard.reassert_terminal_modes();
         }
+    }
+    if let Some(delay) = rate_limit_delay {
+        app.push_line(Role::System, rate_limit_notice(app.language, delay));
+        return Ok(None);
     }
     let reply = final_reply::select_final_reply(
         &turn_state.final_reply,

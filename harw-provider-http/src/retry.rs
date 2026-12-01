@@ -37,9 +37,9 @@
 //! echte Zeit.
 //!
 //! ## Abbruch
-//! Vor jedem Versuch und während jeder Wartezeit wird der
-//! [`CancelToken`] geprüft; ein Abbruch liefert [`ModelError::Cancelled`].
-//! Ein laufender Versuch selbst wird nicht unterbrochen.
+//! Der Hüllen-Token und der Request-Token können den laufenden Versuch
+//! und jede Backoff-Wartezeit abbrechen. HTTP-429-Wartezeiten melden einen
+//! lokalen Countdown, falls der aufrufende Turn ihn beobachtet.
 //!
 //! ## Nebenläufigkeit
 //! [`RetryingProvider`] ist `Send + Sync`, wenn `P` es ist. [`ThreadSleeper`]
@@ -48,9 +48,8 @@
 //!
 //! ## Fehler
 //! Der innere Fehler des letzten Versuchs; [`ModelError::Cancelled`] bei
-//! Abbruch. Kann der Timer nicht gestartet werden
-//! ([`HttpProviderError::TimerUnavailable`]), wird der letzte Fehler
-//! unverändert zurückgegeben.
+//! Abbruch. Kann der Timer nicht gestartet werden, wird die letzte Fehlerkategorie mit dem letzten Retry-After erhalten.
+//! Bei HTTP 429 ist die zurückgegebene Diagnose auf numerische Metadaten begrenzt.
 //!
 //! # Examples
 //! ```rust,no_run
@@ -65,6 +64,7 @@
 
 use crate::error::HttpProviderError;
 use harw_core::cancel::CancelToken;
+use harw_core::model::begin_rate_limit_wait;
 use harw_core::{ModelError, ModelFuture, ModelProvider, ModelRequest, ModelResponse};
 use std::collections::hash_map::RandomState;
 use std::future::Future;
@@ -291,41 +291,43 @@ pub fn rate_limit_decision(
         unit.clamp(0.0, 1.0)
     };
     let backoff = policy.rate_limit_backoff_delay(retry_index, unit);
-    let delay = hint.max(backoff) + (hint / 10).mul_f64(unit);
+    let Some(delay) = hint.max(backoff).checked_add((hint / 10).mul_f64(unit)) else {
+        return RetryDecision::GiveUp;
+    };
     match waited.checked_add(delay) {
         Some(total) if total <= policy.rate_limit_budget => RetryDecision::Retry(delay),
         _ => RetryDecision::GiveUp,
     }
 }
 
-/// Ergänzt die Meldung eines endgültig aufgegebenen 429 um Versuche und
-/// Wartezeit, damit sichtbar ist, dass gewartet wurde (und wie lange).
+/// Keep the final 429 category and server delay without retaining the
+/// upstream body in terminal messages, logs or the conversation history.
 fn annotate_rate_limit_give_up(error: ModelError, attempts: u32, waited: Duration) -> ModelError {
-    if attempts <= 1 && waited.is_zero() {
-        return error;
-    }
-    let note = |message: String| {
-        format!(
-            "{message} (aufgegeben nach {attempts} Versuchen und {} s Wartezeit)",
-            waited.as_secs()
-        )
+    let summary = || {
+        if attempts <= 1 && waited.is_zero() {
+            "provider returned HTTP 429".to_owned()
+        } else {
+            format!(
+                "provider returned HTTP 429 (aufgegeben nach {attempts} Versuchen und {} s Wartezeit)",
+                waited.as_secs()
+            )
+        }
     };
     match error {
         ModelError::RateLimited {
-            retry_after_secs,
-            message,
+            retry_after_secs, ..
         } => ModelError::RateLimited {
             retry_after_secs,
-            message: note(message),
+            message: summary(),
         },
         ModelError::Transient {
             status: Some(429),
             retry_after_secs,
-            message,
+            ..
         } => ModelError::Transient {
             status: Some(429),
             retry_after_secs,
-            message: note(message),
+            message: summary(),
         },
         other => other,
     }
@@ -434,12 +436,6 @@ impl RetrySleeper for ThreadSleeper {
     }
 }
 
-// Ergebnis des Wettlaufs zwischen Wartezeit und Abbruch.
-enum Waited {
-    Elapsed(Result<(), HttpProviderError>),
-    Cancelled,
-}
-
 /// Provider-Hülle mit Wiederholung vorübergehender Fehler.
 ///
 /// # Description
@@ -500,48 +496,55 @@ impl<P: ModelProvider> RetryingProvider<P> {
         &self.policy
     }
 
-    // Wartet `delay` ab oder bricht bei Cancel früher ab.
-    async fn wait(&self, delay: Duration) -> Waited {
-        let mut sleep = self.sleeper.sleep(delay);
-        let cancelled = self.cancel.cancelled();
-        let mut cancelled = std::pin::pin!(cancelled);
-        std::future::poll_fn(move |cx| {
-            if cancelled.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Waited::Cancelled);
-            }
-            sleep.as_mut().poll(cx).map(Waited::Elapsed)
+    async fn wait(
+        &self,
+        delay: Duration,
+        request_cancel: Option<&CancelToken>,
+        rate_limited: bool,
+    ) -> Option<Result<(), HttpProviderError>> {
+        self.unless_cancelled(request_cancel, async {
+            let _progress = if rate_limited {
+                begin_rate_limit_wait(delay)
+            } else {
+                None
+            };
+            self.sleeper.sleep(delay).await
         })
         .await
     }
 
-    // Racet einen einzelnen Versuch (`self.inner.respond(request)`) gegen
-    // BEIDE Abbruchsignale: den Hüllen-Token (`self.cancel`, i. d. R. nie
-    // gesetzt — siehe `with_cancel`) und den Request-eigenen Token
-    // (`request.cancel`, W3/C-CANCEL). Bislang lief nur `wait()` zwischen
-    // Versuchen gegen `self.cancel`; der eigentliche Modell-Aufruf racete
-    // gegen nichts. Kein `tokio::select!`, weil dieses Crate `tokio` ohne
-    // das Feature `macros` einbindet — manuelles `poll_fn`-Racing wie schon
-    // bei `wait()`.
     async fn race_respond(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
         let request_cancel = request.cancel.clone();
-        let mut respond = self.inner.respond(request);
-        let self_cancelled = self.cancel.cancelled();
-        let mut self_cancelled = std::pin::pin!(self_cancelled);
-        let request_cancelled = async move {
+        self.unless_cancelled(request_cancel.as_ref(), async {
+            self.inner.respond(request).await
+        })
+        .await
+        .unwrap_or(Err(ModelError::Cancelled))
+    }
+
+    // Poll both cancellation sources before any attempt or timer work.
+    // The operation is itself an async block, so until its first poll it
+    // has not called the provider or started a sleeper.
+    async fn unless_cancelled<T>(
+        &self,
+        request_cancel: Option<&CancelToken>,
+        operation: impl Future<Output = T>,
+    ) -> Option<T> {
+        let mut operation = std::pin::pin!(operation);
+        let mut self_cancelled = std::pin::pin!(self.cancel.cancelled());
+        let mut request_cancelled = std::pin::pin!(async move {
             match request_cancel {
                 Some(token) => token.cancelled().await,
                 None => std::future::pending().await,
             }
-        };
-        let mut request_cancelled = std::pin::pin!(request_cancelled);
+        });
         std::future::poll_fn(move |cx| {
-            if self_cancelled.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(ModelError::Cancelled));
+            if self_cancelled.as_mut().poll(cx).is_ready()
+                || request_cancelled.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(None);
             }
-            if request_cancelled.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(ModelError::Cancelled));
-            }
-            respond.as_mut().poll(cx)
+            operation.as_mut().poll(cx).map(Some)
         })
         .await
     }
@@ -559,9 +562,6 @@ impl<P: ModelProvider> ModelProvider for RetryingProvider<P> {
             let mut rate_limit_retries: u32 = 0;
             let mut rate_limit_waited = Duration::ZERO;
             loop {
-                if self.cancel.is_cancelled() {
-                    return Err(ModelError::Cancelled);
-                }
                 // Je Versuch ein Klon: 429-Wiederholungen sind nicht mehr
                 // durch `max_attempts` begrenzt, der letzte Versuch ist also
                 // nicht im Voraus bekannt.
@@ -596,15 +596,13 @@ impl<P: ModelProvider> ModelProvider for RetryingProvider<P> {
                 let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
                 if hint.is_some() {
                     rate_limit_retries = rate_limit_retries.saturating_add(1);
-                    rate_limit_waited = rate_limit_waited.saturating_add(delay);
                     tracing::warn!(
                         attempt,
                         delay_ms,
-                        waited_ms = u64::try_from(rate_limit_waited.as_millis())
-                            .unwrap_or(u64::MAX),
+                        waited_ms =
+                            u64::try_from(rate_limit_waited.as_millis()).unwrap_or(u64::MAX),
                         budget_ms = u64::try_from(self.policy.rate_limit_budget.as_millis())
                             .unwrap_or(u64::MAX),
-                        error = %error,
                         "waiting for provider rate limit (HTTP 429) before retrying"
                     );
                 } else {
@@ -613,17 +611,26 @@ impl<P: ModelProvider> ModelProvider for RetryingProvider<P> {
                         attempt,
                         max_attempts,
                         delay_ms,
-                        error = %error,
                         "retrying transient model error"
                     );
                 }
-                match self.wait(delay).await {
-                    Waited::Cancelled => return Err(ModelError::Cancelled),
-                    Waited::Elapsed(Err(timer_error)) => {
-                        tracing::warn!(error = %timer_error, "retry backoff unavailable");
-                        return Err(error);
+                match self
+                    .wait(delay, request.cancel.as_ref(), hint.is_some())
+                    .await
+                {
+                    None => return Err(ModelError::Cancelled),
+                    Some(Err(_)) => {
+                        tracing::warn!("retry backoff unavailable");
+                        return Err(annotate_rate_limit_give_up(
+                            error,
+                            attempt,
+                            rate_limit_waited,
+                        ));
                     }
-                    Waited::Elapsed(Ok(())) => {}
+                    Some(Ok(())) if hint.is_some() => {
+                        rate_limit_waited = rate_limit_waited.saturating_add(delay);
+                    }
+                    Some(Ok(())) => {}
                 }
                 attempt = attempt.saturating_add(1);
             }
@@ -994,6 +1001,220 @@ mod tests {
             harw_core::ConversationHistory::new(),
             Vec::new(),
         )
+    }
+
+    type SleepSignal = tokio::sync::oneshot::Sender<Result<(), HttpProviderError>>;
+
+    #[derive(Default)]
+    struct ManualSleeper(Mutex<Option<(Duration, SleepSignal)>>);
+
+    impl ManualSleeper {
+        fn pending(&self) -> TestResult<(Duration, SleepSignal)> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .ok_or(crate::test_support::TestError::Missing(
+                    "scheduled retry wait",
+                ))
+        }
+    }
+
+    impl RetrySleeper for ManualSleeper {
+        fn sleep(&self, delay: Duration) -> SleepFuture {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((delay, send));
+            Box::pin(async move {
+                receive.await.unwrap_or_else(|_| {
+                    Err(HttpProviderError::TimerUnavailable {
+                        reason: "manual timer closed".to_owned(),
+                    })
+                })
+            })
+        }
+    }
+
+    struct ScriptedProvider {
+        calls: AtomicU64,
+        results: Mutex<std::collections::VecDeque<Result<ModelResponse, ModelError>>>,
+    }
+
+    impl ModelProvider for ScriptedProvider {
+        fn respond(&self, _: ModelRequest) -> ModelFuture<'_> {
+            // Count construction as an attempt. A cancelled request must
+            // never even call this method.
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let result = self
+                .results
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_else(|| Err(ModelError::RequestFailed("unexpected attempt".into())));
+            Box::pin(std::future::ready(result))
+        }
+    }
+
+    fn scripted_retry(
+        sleeper: Arc<ManualSleeper>,
+        results: impl IntoIterator<Item = Result<ModelResponse, ModelError>>,
+    ) -> RetryingProvider<ScriptedProvider> {
+        RetryingProvider::new(
+            ScriptedProvider {
+                calls: AtomicU64::new(0),
+                results: Mutex::new(results.into_iter().collect()),
+            },
+            policy(),
+        )
+        .with_sleeper(sleeper)
+        .with_jitter(Arc::new(FixedJitter(0.0)))
+    }
+
+    fn provider_429() -> ModelError {
+        ModelError::Transient {
+            status: Some(429),
+            retry_after_secs: Some(23),
+            message: "opaque upstream body marked PRIVATE-FIXTURE".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn request_cancel_interrupts_retry_wait_without_an_extra_attempt() -> TestResult {
+        use harw_core::model::ModelRetryProgress;
+
+        let sleep = Arc::new(ManualSleeper::default());
+        let provider = scripted_retry(sleep.clone(), [Err(provider_429())]);
+        let request_cancel = CancelToken::new();
+        let progress = ModelRetryProgress::default();
+        let mut request = empty_request();
+        request.cancel = Some(request_cancel.clone());
+        let mut future = Box::pin(progress.observe(provider.respond(request)));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        let (delay, signal) = sleep.pending()?;
+        assert_eq!(delay, Duration::from_secs(23));
+        assert!(
+            progress
+                .remaining()
+                .is_some_and(|remaining| !remaining.is_zero() && remaining <= delay)
+        );
+        assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 1);
+
+        request_cancel.cancel(CancelReason::User);
+        // Keep the timer pending while polling: cancellation must finish
+        // without waiting for it and drop the sleeper.
+        assert!(matches!(
+            future.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ModelError::Cancelled))
+        ));
+        assert_eq!(progress.remaining(), None);
+        assert!(signal.send(Ok(())).is_err());
+        assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ready_retry_timer_cannot_beat_wrapper_cancellation() -> TestResult {
+        use harw_core::model::ModelRetryProgress;
+
+        let sleep = Arc::new(ManualSleeper::default());
+        let stop = CancelToken::new();
+        let provider =
+            scripted_retry(sleep.clone(), [Err(provider_429())]).with_cancel(stop.clone());
+        let progress = ModelRetryProgress::default();
+        let mut future = Box::pin(progress.observe(provider.respond(empty_request())));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        let (_, signal) = sleep.pending()?;
+
+        stop.cancel(CancelReason::User);
+        assert!(signal.send(Ok(())).is_ok());
+        assert!(matches!(
+            future.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ModelError::Cancelled))
+        ));
+        assert_eq!(progress.remaining(), None);
+        assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_or_failure_after_real_retry_wait_clears_the_countdown() -> TestResult {
+        use harw_core::model::ModelRetryProgress;
+
+        for succeeds in [true, false] {
+            let sleep = Arc::new(ManualSleeper::default());
+            let terminal = if succeeds {
+                Ok(ModelResponse::text("answer"))
+            } else {
+                Err(ModelError::RequestFailed("non-retryable".into()))
+            };
+            let provider = scripted_retry(sleep.clone(), [Err(provider_429()), terminal]);
+            let progress = ModelRetryProgress::default();
+            let mut future = Box::pin(progress.observe(provider.respond(empty_request())));
+            let mut cx = Context::from_waker(Waker::noop());
+
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            assert!(progress.remaining().is_some());
+            let (_, signal) = sleep.pending()?;
+            assert!(signal.send(Ok(())).is_ok());
+            match (future.as_mut().poll(&mut cx), succeeds) {
+                (Poll::Ready(Ok(response)), true) => {
+                    assert_eq!(response.message.as_deref(), Some("answer"))
+                }
+                (Poll::Ready(Err(ModelError::RequestFailed(message))), false) => {
+                    assert_eq!(message, "non-retryable")
+                }
+                (outcome, _) => {
+                    return Err(crate::test_support::TestError::Unexpected(format!(
+                        "{outcome:?}"
+                    )));
+                }
+            }
+            assert_eq!(progress.remaining(), None);
+            assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_waiting_call_clears_only_its_observed_window() -> TestResult {
+        use harw_core::model::ModelRetryProgress;
+
+        let sleep = Arc::new(ManualSleeper::default());
+        let provider = scripted_retry(sleep.clone(), [Err(provider_429())]);
+        let progress = ModelRetryProgress::default();
+        let mut future = Box::pin(progress.observe(provider.respond(empty_request())));
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let (_, signal) = sleep.pending()?;
+        assert!(progress.remaining().is_some());
+        drop(future);
+        assert_eq!(progress.remaining(), None);
+        assert!(signal.send(Ok(())).is_err());
+        assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_rate_limit_preserves_delay_without_provider_body_or_another_wait() -> TestResult
+    {
+        let sleep = Arc::new(ManualSleeper::default());
+        let mut provider = scripted_retry(sleep.clone(), [Err(provider_429())]);
+        provider.policy.rate_limit_budget = Duration::from_secs(10);
+        let result = provider.respond(empty_request()).await;
+        assert!(matches!(
+            result,
+            Err(ModelError::Transient { status: Some(429), retry_after_secs: Some(23), message })
+                if message == "provider returned HTTP 429"
+        ));
+        assert!(sleep.pending().is_err());
+        assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     /// Regression (Export 429): mit `retry-after: 30` gaben Kinder nach drei

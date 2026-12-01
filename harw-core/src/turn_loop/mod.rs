@@ -3520,7 +3520,11 @@ async fn drive_turn(
                 )
                 .await;
             }
-            result = crate::model::with_current_session(respond_session, model.respond(request)) => result,
+            result = crate::model::with_current_session(
+                respond_session,
+                control.retry_progress(),
+                async { model.respond(request).await },
+            ) => result,
         };
         // `ModelError::Cancelled` can also surface from inside `respond()`
         // itself (a cancel-aware provider observed the token before this

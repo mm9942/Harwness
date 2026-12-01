@@ -127,14 +127,9 @@ pub struct ModelRequest {
     /// Provider in sein Wire-Format rendert (`render_tool_result`, W3/C-PROTO).
     /// `None` lässt den Provider seine eigene Grenze wählen.
     pub tool_result_max_bytes: Option<usize>,
-    /// Optionaler Abbruch-Token (W3/C-CANCEL), gegen den ein Provider seinen
-    /// laufenden Modell-Aufruf racen kann (z. B. via `tokio::select!` mit
-    /// [`CancelToken::cancelled`]). `None` heißt: kein Abbruchpfad für diesen
-    /// Request — der Aufruf läuft unabbrechbar bis zur regulären
-    /// Antwort/zum regulären Fehler. Ein cancelter Token führt zu
-    /// [`ModelError::Cancelled`]; diese Struktur bereitet nur das Feld vor,
-    /// die tatsächliche `select!`-Verdrahtung ist Folgearbeit in
-    /// `harw-provider-http`/`turn_loop.rs`.
+    /// Optional request cancellation raced by cancellation-aware providers.
+    /// The HTTP retry adapter observes it both inside an attempt and while
+    /// waiting to retry. The core outer turn also races its own cancellation.
     pub cancel: Option<CancelToken>,
     /// Identität des anfragenden Agenten für optionale Gateway-Header
     /// (`x-harw-*`). `None` heißt: kein Identitäts-Header für diesen Request
@@ -1558,22 +1553,27 @@ mod tests {
     }
 }
 
+mod retry_progress;
+pub use retry_progress::{ModelRetryProgress, ModelRetryWait, begin_rate_limit_wait};
+
 tokio::task_local! {
-    /// Session, deren Turn gerade das Modell aufruft (gesetzt von der Turn-Schleife).
+    /// Session whose turn is calling the provider.
     static CURRENT_SESSION: harw_types::SessionId;
 }
 
-/// Die Session, für die der aktuell laufende Modellaufruf gemacht wird; `None` außerhalb eines Turns.
+/// Die Session, für die der aktuell laufende Modellaufruf gemacht wird; \`None\` außerhalb eines Turns.
 /// So kann ein Modell-Wrapper (z. B. der der Telefon-App) pro Session eine andere Persona einsetzen.
 #[must_use]
 pub fn current_session_id() -> Option<harw_types::SessionId> {
     CURRENT_SESSION.try_with(Clone::clone).ok()
 }
 
-/// Führt `future` mit gesetzter aktueller Session aus (siehe [`current_session_id`]).
 pub(crate) async fn with_current_session<F: std::future::Future>(
     session: harw_types::SessionId,
+    retry_progress: Option<ModelRetryProgress>,
     future: F,
 ) -> F::Output {
-    CURRENT_SESSION.scope(session, future).await
+    CURRENT_SESSION
+        .scope(session, retry_progress::scope(retry_progress, future))
+        .await
 }

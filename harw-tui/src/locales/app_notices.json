@@ -514,5 +514,29 @@
     "ko": "내보내기 저장: {path}",
     "vi": "Đã lưu bản xuất: {path}",
     "hi": "निर्यात सहेजा: {path}"
+  },
+  "app_notices.provider_rate_limit": {
+    "en": "Rate limit reached. Try again later.",
+    "de": "Rate-Limit erreicht. Versuche es später erneut.",
+    "es": "Se alcanzó el límite de solicitudes. Inténtalo más tarde.",
+    "fr": "La limite de requêtes est atteinte. Réessayez plus tard.",
+    "pt": "O limite de solicitações foi atingido. Tente novamente mais tarde.",
+    "ja": "レート制限に達しました。時間をおいて再試行してください。",
+    "zh-CN": "已达到请求限制。请稍后重试。",
+    "ko": "요청 한도에 도달했습니다. 나중에 다시 시도하세요.",
+    "vi": "Đã chạm giới hạn yêu cầu. Hãy thử lại sau.",
+    "hi": "अनुरोधों की दर सीमा पूरी हो गई है। बाद में फिर प्रयास करें।"
+  },
+  "app_notices.provider_rate_limit_after": {
+    "en": "Rate limit reached. Try again after at least {seconds}s.",
+    "de": "Rate-Limit erreicht. Versuche es frühestens in {seconds} s erneut.",
+    "es": "Se alcanzó el límite de solicitudes. Espera al menos {seconds} s antes de reintentar.",
+    "fr": "La limite de requêtes est atteinte. Attendez au moins {seconds} s avant de réessayer.",
+    "pt": "O limite de solicitações foi atingido. Aguarde pelo menos {seconds} s para tentar novamente.",
+    "ja": "レート制限に達しました。少なくとも{seconds}秒待ってから再試行してください。",
+    "zh-CN": "已达到请求限制。请至少等待 {seconds} 秒再重试。",
+    "ko": "요청 한도에 도달했습니다. 최소 {seconds}초 후에 다시 시도하세요.",
+    "vi": "Đã chạm giới hạn yêu cầu. Hãy đợi ít nhất {seconds} giây rồi thử lại.",
+    "hi": "अनुरोधों की दर सीमा पूरी हो गई है। फिर प्रयास करने से पहले कम से कम {seconds} सेकंड प्रतीक्षा करें।"
   }
 }

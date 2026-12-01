@@ -1556,6 +1556,34 @@ fn ctrl_c_during_busy_after_window_expiry_does_not_hard_quit() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn provider_retry_countdown_replaces_thinking_in_active_viewport() -> TestResult {
+    let mut app = test_chat_app()?;
+    app.language = harw_config::UiLanguage::English;
+    let progress = ModelRetryProgress::default();
+    app.provider_retry = Some(progress.clone());
+    let mut spinner = Spinner::new();
+    spinner.start();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20))
+        .map_err(ctx("test terminal"))?;
+    let mut screen = || -> TestResult<String> {
+        terminal.draw(|frame| render_viewport(frame, &app, &spinner, None)).map_err(ctx("draw"))?;
+        Ok(terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect())
+    };
+
+    progress.observe(async {
+        let _wait = harw_core::model::begin_rate_limit_wait(Duration::from_secs(23));
+        let waiting = screen()?;
+        assert!(waiting.contains("Rate limited · Retry in "), "{waiting}");
+        assert!(!waiting.contains("thinking… · "), "{waiting}");
+        Ok::<(), TestError>(())
+    }).await?;
+    let thinking = screen()?;
+    assert!(!thinking.contains("Rate limited"), "{thinking}");
+    assert!(thinking.contains("thinking… · "), "{thinking}");
+    Ok(())
+}
+
 /// PL-97 C4b: die Statuszeile nennt nach dem ersten Ctrl+C die
 /// tatsächliche Wirkung — während eines Turns beendet der zweite Druck
 /// alles sofort (Not-Aus), im Leerlauf ohne Jobs nur die App.
