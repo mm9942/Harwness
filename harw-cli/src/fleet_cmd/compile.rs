@@ -4,6 +4,7 @@ use harwness_sdk::fleet::{FleetCompileOutcome, FleetCompileReceipt, FleetWorkerP
 
 use super::hosted_turn::{read_profile, read_text, sdk_context};
 
+#[path = "compile/owner.rs"]
 pub(super) mod owner;
 
 pub(super) enum Action {
