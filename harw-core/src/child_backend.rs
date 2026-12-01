@@ -86,14 +86,14 @@ pub struct ChildProjectGrant {
     pub child: SessionId,
     pub role: String,
     pub cancel: CancelToken,
-    pub expires_at: harw_types::Timestamp,
+    pub expires_at: jiff::Timestamp,
 }
 
 impl ChildProjectGrant {
     /// Whether this admission can still authorize staging or delivery.
     #[must_use]
     pub fn is_current(&self) -> bool {
-        !self.cancel.is_cancelled() && harw_types::Timestamp::now() < self.expires_at
+        !self.cancel.is_cancelled() && jiff::Timestamp::now() < self.expires_at
     }
 }
 
