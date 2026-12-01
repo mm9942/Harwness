@@ -497,6 +497,10 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
 
 @Composable
 private fun ProfileDetails(profile: MobileCommandProfile) {
+    if (profile.account == "root" && profile.cwd == "/root" &&
+        (profile.id == "owner-root" || profile.id.startsWith("owner-root-"))) {
+        Text(stringResource(R.string.owner_host_command_notice), color = MaterialTheme.colorScheme.error)
+    }
     Text("Account: ${profile.account}\nWorkspace: ${profile.cwd}")
     Text("Exact arguments", style = MaterialTheme.typography.labelLarge)
     profile.argv.forEach { arg -> Text("\"${visibleOperatorCommandArgument(arg)}\"", fontFamily = FontFamily.Monospace) }
