@@ -1591,7 +1591,7 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
             Ok(dod::Snapshot {
                 as_of_unix: 2, source: dod::ExportSource::System, installed: true,
                 warden: dod::WardenState::Unknown, health: dod::ReadState::Missing,
-                health_written_unix: None, health_stale: None, sensors: Vec::new(), probes: None,
+                health_written_unix: None, health_stale: None, sensors: Vec::new(), sensors_truncated: false, probes: None, coverage: None,
                 findings_state: dod::ReadState::Missing, findings_complete: false, verified_empty: false,
                 owner_status: Some(if current { "source current" } else { "source unavailable" }.into()),
                 findings: Vec::new(), verdicts: None, feed_head: None, feed: None,

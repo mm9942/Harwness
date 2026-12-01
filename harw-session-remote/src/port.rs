@@ -360,6 +360,8 @@ impl SessionPort for RemotePort {
             let snapshot: harw_protocol::dod::Snapshot = self.connection.call(
                 harw_protocol::methods::METHOD_DOD_SNAPSHOT, &request, Effect::None).await?;
             snapshot.validate()?;
+            snapshot.validate_replay(request.feed.as_ref())?;
+            snapshot.validate_verdict_page(request.verdict_before.as_ref())?;
             if snapshot.inbox.as_ref().and_then(|inbox| inbox.receipt.as_ref())
                 .is_some_and(|receipt| request.receipt_request_id.as_deref() != Some(receipt.request.request_id.as_str()))
             {

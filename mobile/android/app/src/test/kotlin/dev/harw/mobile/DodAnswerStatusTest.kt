@@ -13,7 +13,7 @@ class DodAnswerStatusTest {
     private val request = MobileDodAnswerRequest("request", MobileDodTicket("epoch", "finding", "digest", 2uL),
         MobileDodAnswer.TREAT_AS_LOW)
     private val receipt = MobileDodAnswerReceipt(request, 42, MobileDodDisposition.SKIPPED_CURRENT_TRIAGE)
-    private val pending = DodAnswerStatus(loaded = true, pending = request, pendingAnswerScope = "actor-a")
+    private val pending = DodAnswerStatus(loaded = true, unresolved = listOf(request), recipient = "actor-a")
 
     @Test
     fun foreignOrUnverifiedActorCannotGetLookupId() {

@@ -29,7 +29,7 @@ internal fun dodAlertFrame(snapshot: MobileDodSnapshot): DodAlertFrame = DodAler
     verified = snapshot.source == "system" && snapshot.findingsState == "readable",
     healthy = snapshot.source == "system" && snapshot.health == "readable" &&
         snapshot.healthStale == false && snapshot.sensors.isNotEmpty() &&
-        snapshot.sensors.all { it.state == "bound" },
+        !snapshot.sensorsTruncated && snapshot.sensors.all { it.state == "bound" && it.readings != null && it.errors != null },
     head = snapshot.feedHead,
     hasUnpositionedHistory = snapshot.findings.any { it.instance == null || it.sequence == null },
     dropped = snapshot.probes?.dropped,

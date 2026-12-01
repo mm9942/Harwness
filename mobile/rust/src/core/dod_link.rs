@@ -138,9 +138,10 @@ impl MobileCore {
                 detail: "DoD request already in progress".into(),
             })?;
             if let Some(port) = connection.port.as_ref() {
-                report_bearer_revocation(&link, port)?;
                 if port.connection().route_retired() {
                     retire(&mut connection.port);
+                } else {
+                    report_bearer_revocation(&link, port)?;
                 }
             }
             if connection.port.is_none() {
@@ -157,11 +158,10 @@ impl MobileCore {
                 let connected = match connected {
                     Ok(connected) => connected,
                     Err(error) => match error.kind() {
-                        ConnectFailureKind::AuthorityRevoked if shared.state().same_link(&link) => {
-                            link.fail(LinkIssue::revoked());
-                            return Err(MobileError::Revoked);
-                        }
-                        ConnectFailureKind::AuthorityDenied | ConnectFailureKind::UnsupportedRoute => return Err(denied()),
+                        // Failed negotiation cannot attest revocation of the
+                        // primary bearer. Its own authenticated link owns that lifecycle.
+                        ConnectFailureKind::AuthorityRevoked | ConnectFailureKind::AuthorityDenied |
+                        ConnectFailureKind::UnsupportedRoute => return Err(denied()),
                         ConnectFailureKind::Cancelled => return Err(MobileError::Disconnected),
                         _ => return Err(unavailable()),
                     },
@@ -186,6 +186,10 @@ impl MobileCore {
                 () = link.stop.cancelled() => return Err(MobileError::Disconnected),
                 result = tokio::time::timeout(REQUEST_DEADLINE, call(port, hello)) => result,
             };
+            if !shared.state().same_link(&link) || port.connection().route_retired() {
+                retire(&mut connection.port);
+                return Err(MobileError::Disconnected);
+            }
             report_bearer_revocation(&link, port)?;
             let result = match result {
                 Ok(Ok(reply)) => Ok(reply),

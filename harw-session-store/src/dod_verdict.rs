@@ -1509,10 +1509,26 @@ impl VerdictStore {
         &self,
         limit: usize,
     ) -> VerdictStoreResult<(VerdictChainSummary, Vec<VerdictRecord>)> {
+        self.records_before(limit, None).map(|(summary, rows, _)| (summary, rows))
+    }
+
+    /// Read a bounded page immediately before an exact retained chain record.
+    /// A missing or changed cursor returns an empty page with a gap.
+    pub fn records_before(
+        &self, limit: usize, before: Option<VerdictRef>,
+    ) -> VerdictStoreResult<(VerdictChainSummary, Vec<VerdictRecord>, bool)> {
         let limit = limit.min(64);
         self.read_verified(
-            || std::collections::VecDeque::with_capacity(limit),
-            |recent, record| {
+            || (std::collections::VecDeque::with_capacity(limit), before.is_none()),
+            |(recent, matched), record| {
+                if let Some(cursor) = before {
+                    if record.seq() == cursor.seq {
+                        *matched = record.record_hash() == cursor.verdict_digest;
+                    }
+                    if record.seq() >= cursor.seq {
+                        return;
+                    }
+                }
                 if limit == 0 {
                     return;
                 }
@@ -1522,7 +1538,9 @@ impl VerdictStore {
                 recent.push_back(record.clone());
             },
         )
-        .map(|(summary, recent)| (summary, recent.into_iter().collect()))
+        .map(|(summary, (recent, matched))| {
+            (summary, if matched { recent.into_iter().collect() } else { Vec::new() }, !matched)
+        })
     }
 
     /// Entfernt abgelaufene Segmente, ohne die Prüfbarkeit der Kette zu
@@ -3377,6 +3395,14 @@ mod tests {
             vec![2, 3]
         );
         assert!(store.recent_records(0).map_err(ctx("zero"))?.1.is_empty());
+        let boundary = rows.first().ok_or(TestError::Missing("page boundary"))?;
+        let before = VerdictRef { seq: boundary.seq(), verdict_digest: boundary.record_hash() };
+        let (_, prior, gap) = store.records_before(2, Some(before)).map_err(ctx("previous page"))?;
+        assert!(!gap);
+        assert_eq!(prior.iter().map(VerdictRecord::seq).collect::<Vec<_>>(), vec![1]);
+        let substituted = VerdictRef { verdict_digest: ContentDigest::of(b"another chain"), ..before };
+        let (_, prior, gap) = store.records_before(2, Some(substituted)).map_err(ctx("wrong page"))?;
+        assert!(gap && prior.is_empty());
         let segments = listed_segments(&store)?;
         let (_, first) = segments
             .first()

@@ -9,6 +9,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.harw_mobile_ffi.MobileDodAnswer
 import uniffi.harw_mobile_ffi.MobileDodAnswerReceipt
@@ -23,123 +24,144 @@ internal sealed interface DodAnswerResult {
 
 internal data class DodAnswerStatus(
     val scope: DodAlertScope? = null,
+    val recipient: String? = null,
     val loaded: Boolean = false,
     val sending: Boolean = false,
-    val pending: MobileDodAnswerRequest? = null,
-    val pendingAnswerScope: String? = null,
+    val unresolved: List<MobileDodAnswerRequest> = emptyList(),
     val receipt: MobileDodAnswerReceipt? = null,
     val message: String? = null,
+    internal val binding: Any = Any(),
 ) {
-    fun receiptLookup(activeActor: String?): String? =
-        pending?.requestId?.takeIf { !sending && activeActor != null && pendingAnswerScope == activeActor }
+    fun receiptLookup(activeActor: String?, preferred: String? = null): String? {
+        if (sending || activeActor == null || recipient != activeActor) return null
+        if (preferred != null && unresolved.any { it.requestId == preferred }) return preferred
+        return unresolved.lastOrNull()?.requestId
+    }
 
     fun exactReceipt(activeActor: String?, candidates: List<MobileDodAnswerReceipt>): MobileDodAnswerReceipt? {
         if (receiptLookup(activeActor) == null) return null
-        return candidates.firstOrNull { it.request == pending }
+        return candidates.firstOrNull { it.request in unresolved }
     }
+
+    fun mayAnswer(ticket: MobileDodTicket): Boolean = loaded && !sending &&
+        receipt?.request?.ticket != ticket && unresolved.none { it.ticket == ticket }
 }
 
-/** Owns authorization aftermath outside the composition. Storage is written
- * before transport admission. Restoring a record can only query its receipt.
- */
+private typealias StoredDodAnswer = DodPendingRecord<DodSourceScope, MobileDodTicket, MobileDodAnswerRequest>
+
+/** Retain encrypted same-recipient recovery records before transport admission. */
 internal class DodAnswerStore(
     private val store: DeviceStore,
     private val storage: Mutex,
     private val jobs: CoroutineScope,
     private val current: () -> DodAlertScope?,
-    private val answer: suspend (DodAlertScope, MobileDodAnswerRequest) -> DodAnswerResult,
+    private val answer: suspend (DodAlertScope, String, Any, MobileDodAnswerRequest) -> DodAnswerResult,
 ) {
     private val status = MutableStateFlow(DodAnswerStatus())
     val state = status.asStateFlow()
 
-    suspend fun activate(scope: DodAlertScope?) {
-        status.value = DodAnswerStatus(scope)
-        if (scope == null) return
-        val restored = storageResult { read()?.takeIf { it.source == scope.source } }
-        if (current() != scope) return
-        status.value = restored.fold(
-            onSuccess = { DodAnswerStatus(scope, loaded = true, pending = it?.request, pendingAnswerScope = it?.actorScope) },
-            onFailure = { DodAnswerStatus(scope, message = "Could not read the encrypted answer status.") },
-        )
+    fun activate(scope: DodAlertScope?) { status.value = DodAnswerStatus(scope) }
+
+    /** The recipient is learned only from an authenticated current inbox. */
+    fun bindRecipient(scope: DodAlertScope, actor: String?) {
+        if (current() != scope || status.value.scope != scope || status.value.recipient == actor) return
+        val bound = DodAnswerStatus(scope, actor)
+        status.value = bound
+        if (actor == null) return
+        jobs.launch {
+            val restored = storageResult { read() }
+            publish(scope, actor, bound.binding) { before ->
+                restored.fold(
+                    onSuccess = { before.copy(loaded = true, unresolved = exact(scope, actor, it)) },
+                    onFailure = { before.copy(message = "Could not read the encrypted answer status.") },
+                )
+            }
+        }
     }
 
-    fun submit(scope: DodAlertScope, actorScope: String, request: MobileDodAnswerRequest) {
+    fun recipientCurrent(scope: DodAlertScope, actor: String, binding: Any): Boolean =
+        current() == scope && status.value.let { it.scope == scope && it.recipient == actor && it.binding === binding }
+
+    fun submit(scope: DodAlertScope, actor: String, request: MobileDodAnswerRequest, viewCurrent: () -> Boolean) {
         val before = status.value
-        if (current() != scope || before.scope != scope || !before.loaded || before.sending || before.pending != null) return
+        val binding = before.binding
+        if (!viewCurrent() || !recipientCurrent(scope, actor, binding) || !before.mayAnswer(request.ticket)) return
         status.value = before.copy(sending = true, message = null)
         jobs.launch {
-            val record = StoredDodAnswer(scope.source, actorScope, request)
+            val record = StoredDodAnswer(scope.source, actor, request.requestId, request.ticket, request)
             val wrote = storageResult {
-                if (current() != scope || read()?.source == scope.source) return@storageResult false
-                val plain = record.encode()
-                try { store.writeDodAnswer(plain) } finally { plain.fill(0) }
+                val retained = read()
+                if (!recipientCurrent(scope, actor, binding) ||
+                    !dodAnswerAdmissible(retained, scope.source, actor, request.ticket, request.requestId)) {
+                    return@storageResult false
+                }
+                write(retained + record)
                 true
             }
             if (wrote.getOrNull() != true) {
-                val restored = storageResult { read()?.takeIf { it.source == scope.source } }
-                publish(scope) { it.copy(sending = false, pending = restored.getOrNull()?.request,
-                    pendingAnswerScope = restored.getOrNull()?.actorScope, loaded = restored.isSuccess,
+                val restored = storageResult { read() }
+                publish(scope, actor, binding) { before -> before.copy(sending = false, loaded = restored.isSuccess,
+                    unresolved = restored.getOrNull()?.let { exact(scope, actor, it) } ?: before.unresolved,
                     message = "Could not record this answer before sending.") }
                 return@launch
             }
-            publish(scope) { it.copy(pending = request, pendingAnswerScope = actorScope) }
-            when (val result = answer(scope, request)) {
-                is DodAnswerResult.Accepted -> complete(scope, record, result.receipt)
-                DodAnswerResult.Unavailable -> complete(scope, record, null)
-                DodAnswerResult.Unknown -> publish(scope) { it.copy(sending = false,
+            publish(scope, actor, binding) { it.copy(unresolved = it.unresolved + request) }
+            if (!recipientCurrent(scope, actor, binding)) return@launch
+            if (!viewCurrent()) {
+                complete(scope, binding, record, null)
+                return@launch
+            }
+            when (val result = answer(scope, actor, binding, request)) {
+                is DodAnswerResult.Accepted -> complete(scope, binding, record, result.receipt)
+                DodAnswerResult.Unavailable -> complete(scope, binding, record, null)
+                DodAnswerResult.Unknown -> publish(scope, actor, binding) { it.copy(sending = false,
                     message = "Outcome unknown. Check the retained receipt on this source.") }
             }
         }
     }
 
-    fun reconcile(scope: DodAlertScope, actorScope: String?, receipt: MobileDodAnswerReceipt?) {
+    fun reconcile(scope: DodAlertScope, actor: String?, receipt: MobileDodAnswerReceipt?) {
         val before = status.value
-        val request = before.pending ?: return
-        if (actorScope == null || before.pendingAnswerScope != actorScope || current() != scope ||
-            before.scope != scope || before.sending || receipt?.request != request) return
+        val request = receipt?.request ?: return
+        val binding = before.binding
+        if (actor == null || request !in before.unresolved || before.sending || !recipientCurrent(scope, actor, binding)) return
         status.value = before.copy(sending = true)
-        jobs.launch { complete(scope, StoredDodAnswer(scope.source, actorScope, request), receipt) }
+        jobs.launch { complete(scope, binding, StoredDodAnswer(scope.source, actor, request.requestId, request.ticket, request), receipt) }
     }
 
-    fun acknowledgeUnknown(scope: DodAlertScope, expected: MobileDodAnswerRequest) {
-        val before = status.value
-        val actorScope = before.pendingAnswerScope ?: return
-        if (current() != scope || before.scope != scope || before.sending || before.pending != expected) return
-        status.value = before.copy(sending = true)
-        jobs.launch {
-            val cleared = storageResult {
-                if (read() == StoredDodAnswer(scope.source, actorScope, expected)) store.clearDodAnswer()
-            }.isSuccess
-            publish(scope) { it.copy(sending = false, pending = expected.takeUnless { cleared },
-                pendingAnswerScope = actorScope.takeUnless { cleared },
-                message = if (cleared) "Previous answer outcome remains unknown."
-                    else "Could not clear the encrypted answer status.") }
-        }
-    }
-
-    private suspend fun complete(
-        scope: DodAlertScope, record: StoredDodAnswer, receipt: MobileDodAnswerReceipt?,
-    ) {
+    private suspend fun complete(scope: DodAlertScope, binding: Any, record: StoredDodAnswer, receipt: MobileDodAnswerReceipt?) {
         val cleared = storageResult {
-            if (read() == record) store.clearDodAnswer()
+            val retained = read()
+            if (record in retained) write(retained.filterNot { it == record })
         }.isSuccess
-        publish(scope) {
-            it.copy(sending = false, pending = record.request.takeUnless { cleared }, receipt = receipt,
-                pendingAnswerScope = record.actorScope.takeUnless { cleared },
+        publish(scope, record.recipient, binding) {
+            it.copy(sending = false, unresolved = if (cleared) it.unresolved - record.request else it.unresolved,
+                receipt = receipt,
                 message = if (cleared) {
                     if (receipt == null) "Answer unavailable before sending." else null
                 } else "Could not clear the encrypted answer status. Check the retained receipt.")
         }
     }
 
-    private fun read(): StoredDodAnswer? {
-        val plain = store.readDodAnswer() ?: return null
-        return try { StoredDodAnswer.decode(plain) } finally { plain.fill(0) }
+    private fun exact(scope: DodAlertScope, actor: String, retained: List<StoredDodAnswer>): List<MobileDodAnswerRequest> =
+        dodPendingFor(retained, scope.source, actor).map { it.request }
+
+    private fun read(): List<StoredDodAnswer> {
+        val plain = store.readDodAnswer() ?: return emptyList()
+        return try { DodAnswerDocument.decode(plain) } finally { plain.fill(0) }
     }
 
-    private fun publish(scope: DodAlertScope, state: (DodAnswerStatus) -> DodAnswerStatus) {
-        val before = status.value
-        if (current() == scope && before.scope == scope) status.value = state(before)
+    private fun write(records: List<StoredDodAnswer>) {
+        if (records.isEmpty()) {
+            store.clearDodAnswer()
+        } else {
+            val plain = DodAnswerDocument.encode(records)
+            try { store.writeDodAnswer(plain) } finally { plain.fill(0) }
+        }
+    }
+
+    private fun publish(scope: DodAlertScope, actor: String, binding: Any, update: (DodAnswerStatus) -> DodAnswerStatus) {
+        if (recipientCurrent(scope, actor, binding)) status.value = update(status.value)
     }
 
     private suspend fun <T> storageResult(action: () -> T): Result<T> = withContext(Dispatchers.IO) {
@@ -152,31 +174,46 @@ internal class DodAnswerStore(
     }
 }
 
-private data class StoredDodAnswer(
-    val source: DodSourceScope, val actorScope: String, val request: MobileDodAnswerRequest,
-) {
-    fun encode(): ByteArray = JSONObject()
-        .put("profile", source.profile).put("device", source.device)
-        .put("actor", actorScope)
-        .put("request", request.requestId).put("answer", request.answer.name)
-        .put("epoch", request.ticket.ownerEpoch).put("revision", request.ticket.revision.toString())
-        .put("finding", request.ticket.findingId).put("digest", request.ticket.recordDigest)
-        .toString().encodeToByteArray()
+private object DodAnswerDocument {
+    private const val MaxRecords = 256
+    private val uuid = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    private val digest = Regex("^[0-9a-f]{64}$")
+    private val profileKey = Regex("^[A-Za-z0-9_-]{43}$")
+    private val deviceId = Regex("^phone-[0-9a-f]{32}$")
 
-    companion object {
-        private val uuid = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-        private val digest = Regex("^[0-9a-f]{64}$")
-        private val profileKey = Regex("^[A-Za-z0-9_-]{43}$")
-        private val deviceId = Regex("^phone-[0-9a-f]{32}$")
+    fun encode(records: List<StoredDodAnswer>): ByteArray {
+        require(records.size in 1..MaxRecords)
+        return JSONObject().put("version", 2).put("records", JSONArray().apply {
+            for (record in records) {
+                put(JSONObject().put("profile", record.source.profile).put("device", record.source.device)
+                    .put("actor", record.recipient).put("request", record.requestId).put("answer", record.request.answer.name)
+                    .put("epoch", record.ticket.ownerEpoch).put("revision", record.ticket.revision.toString())
+                    .put("finding", record.ticket.findingId).put("digest", record.ticket.recordDigest))
+            }
+        }).toString().encodeToByteArray()
+    }
 
-        fun decode(plain: ByteArray): StoredDodAnswer {
-            val json = JSONObject(plain.decodeToString(throwOnInvalidSequence = true))
-            fun match(key: String, regex: Regex) = json.getString(key).also { require(regex.matches(it)) }
-            val scope = DodSourceScope(match("profile", profileKey), match("device", deviceId))
-            val ticket = MobileDodTicket(match("epoch", uuid), match("finding", uuid), match("digest", digest),
-                json.getString("revision").toULong().also { require(it > 0uL) })
-            return StoredDodAnswer(scope, match("actor", digest), MobileDodAnswerRequest(match("request", uuid), ticket,
-                MobileDodAnswer.valueOf(json.getString("answer"))))
+    fun decode(plain: ByteArray): List<StoredDodAnswer> {
+        val json = JSONObject(plain.decodeToString(throwOnInvalidSequence = true))
+        if (!json.has("version")) return listOf(decodeRecord(json))
+        require(json.getInt("version") == 2)
+        val records = json.getJSONArray("records")
+        require(records.length() in 1..MaxRecords)
+        return buildList {
+            for (index in 0 until records.length()) {
+                val record = decodeRecord(records.getJSONObject(index))
+                require(dodAnswerAdmissible(this, record.source, record.recipient, record.ticket, record.requestId))
+                add(record)
+            }
         }
+    }
+
+    private fun decodeRecord(json: JSONObject): StoredDodAnswer {
+        fun match(key: String, regex: Regex) = json.getString(key).also { require(regex.matches(it)) }
+        val scope = DodSourceScope(match("profile", profileKey), match("device", deviceId))
+        val ticket = MobileDodTicket(match("epoch", uuid), match("finding", uuid), match("digest", digest),
+            json.getString("revision").toULong().also { require(it > 0uL) })
+        val request = MobileDodAnswerRequest(match("request", uuid), ticket, MobileDodAnswer.valueOf(json.getString("answer")))
+        return StoredDodAnswer(scope, match("actor", digest), request.requestId, ticket, request)
     }
 }

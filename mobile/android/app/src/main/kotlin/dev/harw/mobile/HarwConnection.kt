@@ -1313,15 +1313,15 @@ internal class HarwConnection(private val context: Context, private val localBac
     /** Scoped exactly to the current authenticated device and connection.
      * A lost response is ambiguous; never silently resend a mutation.
      */
-    private suspend fun answerDod(expectedScope: DodAlertScope, request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest): DodAnswerResult {
+    private suspend fun answerDod(expectedScope: DodAlertScope, actorScope: String, binding: Any, request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest): DodAnswerResult {
         val native = core ?: return DodAnswerResult.Unavailable
-        fun current() = core === native && dodAlertScope(state.value) == expectedScope
+        fun current() = core === native && dodAnswers.recipientCurrent(expectedScope, actorScope, binding)
         if (!current()) return DodAnswerResult.Unavailable
         val result = try {
             withContext(Dispatchers.IO) {
                 if (!current()) DodAnswerResult.Unavailable
                 else {
-                    val receipt = native.dodAnswer(expectedScope.link, request)
+                    val receipt = native.dodAnswer(expectedScope.link, actorScope, request)
                     if (receipt.request == request) DodAnswerResult.Accepted(receipt)
                     else DodAnswerResult.Unknown
                 }

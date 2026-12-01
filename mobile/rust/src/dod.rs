@@ -8,8 +8,8 @@ pub struct MobileDodSensor {
     pub id: String,
     pub state: String,
     pub last_ok_unix: Option<i64>,
-    pub readings: u64,
-    pub errors: u64,
+    pub readings: Option<u64>,
+    pub errors: Option<u64>,
     pub reason: Option<String>,
 }
 
@@ -23,15 +23,29 @@ pub struct MobileDodFinding {
     pub instance: Option<String>,
     pub sequence: Option<u64>,
     pub scope_obfuscated: bool,
+    pub basis: Option<String>,
+    pub sensor: Option<String>,
+    pub record_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodProbeCounters {
-    pub connected: u64,
-    pub events: u64,
-    pub dropped: u64,
-    pub rejected: u64,
-    pub decode_errors: u64,
+    pub connected: Option<u64>,
+    pub events: Option<u64>,
+    pub dropped: Option<u64>,
+    pub rejected: Option<u64>,
+    pub decode_errors: Option<u64>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodHealthCoverage {
+    pub filesystem: String,
+    pub advisory_db: String,
+    pub docker_cgroupfs: String,
+    pub ipc_listener: String,
+    pub landlock: String,
+    pub requested_abi: Option<u32>,
+    pub effective_abi: Option<u32>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -53,6 +67,14 @@ pub struct MobileDodVerdictPage {
     pub state: String,
     pub retained_total: Option<u64>,
     pub rows: Vec<MobileDodVerdict>,
+    pub next_before: Option<MobileDodVerdictCursor>,
+    pub cursor_lost: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileDodVerdictCursor {
+    pub sequence: u64,
+    pub verdict_digest: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -146,6 +168,8 @@ pub struct MobileDodQuery {
     pub journal_after: Option<MobileDodJournalCursor>,
     pub question_after: Option<MobileDodQuestionCursor>,
     pub receipt_request_id: Option<String>,
+    #[uniffi(default = None)]
+    pub verdict_before: Option<MobileDodVerdictCursor>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -320,7 +344,9 @@ pub struct MobileDodSnapshot {
     pub health_written_unix: Option<i64>,
     pub health_stale: Option<bool>,
     pub sensors: Vec<MobileDodSensor>,
+    pub sensors_truncated: bool,
     pub probes: Option<MobileDodProbeCounters>,
+    pub coverage: Option<MobileDodHealthCoverage>,
     pub findings_state: String,
     pub findings_complete: bool,
     pub findings: Vec<MobileDodFinding>,
@@ -359,6 +385,7 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             health: read_state(value.health),
             health_written_unix: value.health_written_unix,
             health_stale: value.health_stale,
+            sensors_truncated: value.sensors_truncated,
             sensors: value.sensors.into_iter().map(|row| MobileDodSensor {
                 id: row.id,
                 state: match row.state {
@@ -368,13 +395,31 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
                     dod::SensorState::Unknown => "unknown",
                 }.into(),
                 last_ok_unix: row.last_ok_unix,
-                readings: row.readings,
-                errors: row.errors,
+                readings: row.readings_reported.then_some(row.readings),
+                errors: row.errors_reported.then_some(row.errors),
                 reason: row.reason,
             }).collect(),
             probes: value.probes.map(|row| MobileDodProbeCounters {
-                connected: row.connected, events: row.events, dropped: row.dropped,
-                rejected: row.rejected, decode_errors: row.decode_errors,
+                connected: row.reported.filter(|known| known.connected).map(|_| row.connected),
+                events: row.reported.filter(|known| known.events).map(|_| row.events),
+                dropped: row.reported.filter(|known| known.dropped).map(|_| row.dropped),
+                rejected: row.reported.filter(|known| known.rejected).map(|_| row.rejected),
+                decode_errors: row.reported.filter(|known| known.decode_errors).map(|_| row.decode_errors),
+            }),
+            coverage: value.coverage.map(|coverage| MobileDodHealthCoverage {
+                filesystem: coverage_state(coverage.filesystem).into(),
+                advisory_db: coverage_state(coverage.advisory_db).into(),
+                docker_cgroupfs: coverage_state(coverage.docker_cgroupfs).into(),
+                ipc_listener: coverage_state(coverage.ipc_listener).into(),
+                landlock: match coverage.landlock {
+                    dod::LandlockState::FullyEnforced => "fully enforced",
+                    dod::LandlockState::PartiallyEnforced => "partially enforced",
+                    dod::LandlockState::NotEnforced => "not enforced",
+                    dod::LandlockState::Failed => "setup failed",
+                    dod::LandlockState::Unknown => "unknown",
+                }.into(),
+                requested_abi: coverage.landlock_requested_abi,
+                effective_abi: coverage.landlock_effective_abi,
             }),
             findings_state: read_state(value.findings_state),
             findings_complete: value.findings_complete,
@@ -389,6 +434,9 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             }),
             verdicts: value.verdicts.map(|page| MobileDodVerdictPage {
                 state: read_state(page.state), retained_total: page.retained_total,
+                cursor_lost: page.cursor_lost, next_before: page.next_before.map(|cursor| MobileDodVerdictCursor {
+                    sequence: cursor.sequence, verdict_digest: cursor.verdict_digest,
+                }),
                 rows: page.rows.into_iter().map(|row| MobileDodVerdict {
                     sequence: row.sequence, finding_id: row.finding_id,
                     classification: row.classification, severity: row.severity,
@@ -401,6 +449,20 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
     }
 }
 
+fn coverage_state(state: dod::CoverageState) -> &'static str {
+    match state {
+        dod::CoverageState::Available => "available",
+        dod::CoverageState::Fresh => "fresh",
+        dod::CoverageState::NotDetected => "not detected",
+        dod::CoverageState::Disabled => "disabled",
+        dod::CoverageState::Missing => "missing",
+        dod::CoverageState::Unsupported => "unsupported",
+        dod::CoverageState::Degraded => "degraded",
+        dod::CoverageState::Stale => "stale",
+        dod::CoverageState::Unknown => "unknown",
+    }
+}
+
 fn cursor(row: dod::FeedCursor) -> MobileDodCursor {
     MobileDodCursor { instance: row.instance, sequence: row.sequence }
 }
@@ -408,7 +470,13 @@ fn cursor(row: dod::FeedCursor) -> MobileDodCursor {
 fn finding(row: dod::FindingRow) -> MobileDodFinding {
     MobileDodFinding { id: row.id, rule: row.rule, severity: row.severity,
         observed_unix: row.observed_unix, summary: row.summary,
-        instance: row.instance, sequence: row.sequence, scope_obfuscated: row.scope_obfuscated }
+        instance: row.instance, sequence: row.sequence, scope_obfuscated: row.scope_obfuscated,
+        basis: row.basis.map(|basis| match basis {
+            dod::FindingBasis::Observed => "direct observation",
+            dod::FindingBasis::Correlated => "correlated observation",
+            dod::FindingBasis::Inferred => "inference",
+            dod::FindingBasis::Unknown => "unknown",
+        }.into()), sensor: row.sensor, record_digest: row.record_digest }
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -430,8 +498,12 @@ impl MobileCore {
                 let answer_supported = supports(features::DOD_ANSWER_V1);
                 let paging_supported = supports(features::DOD_INBOX_PAGES_V1);
                 let include_inbox = query.include_inbox && supports(features::DOD_INBOX_V1);
+                let include_verdicts = query.include_verdicts && supports(features::DOD_VERDICTS_V1);
                 let request = dod::SnapshotRequest {
-                    include_verdicts: query.include_verdicts && supports(features::DOD_VERDICTS_V1),
+                    include_verdicts,
+                    verdict_before: query.verdict_before.filter(|_| include_verdicts).map(|cursor| dod::VerdictCursor {
+                        sequence: cursor.sequence, verdict_digest: cursor.verdict_digest,
+                    }),
                     include_inbox,
                     journal_after: query.journal_after.filter(|_| include_inbox).map(|cursor|
                         dod::DispatchJournalCursor { owner_epoch: cursor.owner_epoch, sequence: cursor.sequence }),
@@ -449,9 +521,58 @@ impl MobileCore {
     }
 
     /// One exact answer; no automatic resend or generic command route.
-    pub fn dod_answer(&self, expected_link: u64, request: MobileDodAnswerRequest) -> Result<MobileDodAnswerReceipt, MobileError> {
+    pub fn dod_answer(
+        &self, expected_link: u64, expected_recipient: String, request: MobileDodAnswerRequest,
+    ) -> Result<MobileDodAnswerReceipt, MobileError> {
         let request: dod::AnswerRequest = request.into();
-        self.dod_call(expected_link, features::DOD_ANSWER_V1, move |port, _| port.dod_answer(request))
-            .map(Into::into)
+        self.dod_call(expected_link, features::DOD_ANSWER_V1, move |port, _| {
+            Box::pin(async move {
+                // Recheck the actor on the very socket that will carry the
+                // mutation, including after auxiliary-route reacquisition.
+                let snapshot = port.dod_snapshot(dod::SnapshotRequest {
+                    include_inbox: true,
+                    ..dod::SnapshotRequest::default()
+                }).await?;
+                if snapshot.source != dod::ExportSource::System || snapshot.health_stale != Some(false) ||
+                    !snapshot.inbox.as_ref().is_some_and(|inbox| {
+                        inbox.source_current && inbox.answer_scope.as_deref() == Some(expected_recipient.as_str())
+                    }) {
+                    return Err(harw_protocol::PortError::Denied("DoD answer recipient changed or unavailable".into()));
+                }
+                port.dod_answer(request).await
+            })
+        }).map(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_health_numbers_without_presence_are_unknown() {
+        let mut wire = serde_json::json!({
+            "as_of_unix": 20, "source": "system", "installed": true,
+            "warden": "unknown", "health": "readable", "health_written_unix": 19,
+            "health_stale": false, "sensors": [{
+                "id": "exec", "state": "bound", "last_ok_unix": null,
+                "readings": 0, "errors": 0, "reason": null,
+            }],
+            "probes": {"connected": 0, "events": 0, "dropped": 0, "rejected": 0, "decode_errors": 0},
+            "findings_state": "missing", "findings_complete": false, "findings": [],
+        });
+        let legacy = MobileDodSnapshot::from(serde_json::from_value::<dod::Snapshot>(wire.clone()).unwrap());
+        assert_eq!(legacy.sensors[0].readings, None);
+        assert_eq!(legacy.probes.unwrap().decode_errors, None);
+        assert!(legacy.coverage.is_none());
+        wire["sensors"][0]["readings_reported"] = true.into();
+        wire["probes"]["reported"] = serde_json::json!({
+            "connected": false, "events": false, "dropped": false,
+            "rejected": false, "decode_errors": true,
+        });
+        let current = MobileDodSnapshot::from(serde_json::from_value::<dod::Snapshot>(wire).unwrap());
+        assert_eq!(current.sensors[0].readings, Some(0));
+        assert_eq!(current.sensors[0].errors, None);
+        assert_eq!(current.probes.unwrap().decode_errors, Some(0));
     }
 }

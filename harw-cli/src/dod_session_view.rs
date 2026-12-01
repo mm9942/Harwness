@@ -68,10 +68,12 @@ pub(crate) fn snapshot(
         }
     }
     let status = &snapshot.status;
+    // Unknown producer layouts do not establish current sensor evidence or counts.
+    let health = status.health.as_ref().filter(|report| report.schema_version == 1);
     let verified_current_capture = verified
         && !source_unstable
         && snapshot.findings.is_some()
-        && status.health.as_ref().is_some_and(|health| {
+        && health.is_some_and(|health| {
             health.written_at <= now && !health.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)
         });
     let owner_status = match owner {
@@ -101,10 +103,7 @@ pub(crate) fn snapshot(
         ExportState::Missing => wire::ReadState::Missing,
         ExportState::Unreadable { .. } => wire::ReadState::Unreadable,
     };
-    let sensors = status
-        .health
-        .as_ref()
-        .map(|report| {
+    let sensors = health.map(|report| {
             report
                 .sensors
                 .iter()
@@ -118,8 +117,10 @@ pub(crate) fn snapshot(
                         SensorHealthState::Unknown => wire::SensorState::Unknown,
                     },
                     last_ok_unix: row.last_ok_at.map(|t| t.unix_timestamp()),
-                    readings: row.readings_total,
-                    errors: row.errors_total,
+                    readings: row.readings_total.unwrap_or_default(),
+                    errors: row.errors_total.unwrap_or_default(),
+                    readings_reported: row.readings_total.is_some(),
+                    errors_reported: row.errors_total.is_some(),
                     reason: row
                         .degrade_reason
                         .as_deref()
@@ -130,6 +131,7 @@ pub(crate) fn snapshot(
         .unwrap_or_default();
     let finding_row = |row: &harw_dod_client::FindingLine| {
         let position = row.instance.as_ref().zip(row.seq);
+        let known = verified && !source_unstable && row.schema_version.is_some_and(|version| (3..=4).contains(&version));
         wire::FindingRow {
             id: bounded(row.finding_id.as_str(), wire::MAX_LABEL_BYTES),
             rule: bounded(&row.rule_id, wire::MAX_LABEL_BYTES),
@@ -139,6 +141,13 @@ pub(crate) fn snapshot(
             instance: position.map(|(instance, _)| instance.clone()),
             sequence: position.map(|(_, seq)| seq),
             scope_obfuscated: row.scope_obfuscated,
+            basis: row.hardness.filter(|_| known).map(|basis| match basis {
+                harw_dod_client::findings::FindingHardness::Observed => wire::FindingBasis::Observed,
+                harw_dod_client::findings::FindingHardness::Correlated => wire::FindingBasis::Correlated,
+                harw_dod_client::findings::FindingHardness::Inferred => wire::FindingBasis::Inferred,
+            }),
+            sensor: row.dispatch.as_ref().filter(|_| known && row.schema_version == Some(4)).map(|source| source.sensor.clone()),
+            record_digest: row.record_digest.clone().filter(|_| known),
         }
     };
     let findings = snapshot
@@ -199,15 +208,27 @@ pub(crate) fn snapshot(
             rows: page.lines.iter().map(&finding_row).collect(),
         })
     });
+    let verdict_before = request.verdict_before.as_ref().map(|cursor| {
+        let verdict_digest = cursor.verdict_digest.parse().map_err(|_| {
+            harw_protocol::PortError::Protocol("invalid DoD verdict cursor".into())
+        })?;
+        Ok::<_, harw_protocol::PortError>(harw_session_store::dod_verdict::VerdictRef {
+            seq: cursor.sequence, verdict_digest,
+        })
+    }).transpose()?;
     let verdicts = request.include_verdicts.then(|| {
         let store = owner.map_or_else(
             || harw_session_store::dod_verdict::VerdictStore::new(home),
             harw_runtime::dod_watch::DodWatch::verdict_store,
         );
-        match store.recent_records(wire::MAX_VERDICTS) {
-            Ok((summary, rows)) => wire::VerdictPage {
+        match store.records_before(wire::MAX_VERDICTS, verdict_before) {
+            Ok((summary, rows, cursor_lost)) => wire::VerdictPage {
                 state: wire::ReadState::Readable,
                 retained_total: Some(summary.records),
+                cursor_lost,
+                next_before: rows.first().filter(|first| first.seq() > summary.first_seq).map(|first| wire::VerdictCursor {
+                    sequence: first.seq(), verdict_digest: first.record_hash().to_string(),
+                }),
                 rows: rows
                     .iter()
                     .map(|record| wire::VerdictRow {
@@ -227,6 +248,8 @@ pub(crate) fn snapshot(
             Err(_) => wire::VerdictPage {
                 state: wire::ReadState::Unreadable,
                 retained_total: None,
+                next_before: None,
+                cursor_lost: false,
                 rows: Vec::new(),
             },
         }
@@ -246,26 +269,31 @@ pub(crate) fn snapshot(
             harw_dod_client::WardenState::Disabled => wire::WardenState::Disabled,
             harw_dod_client::WardenState::Unknown => wire::WardenState::Unknown,
         },
-        health: state(&status.health_export),
-        health_written_unix: status
-            .health
-            .as_ref()
-            .map(|r| r.written_at.unix_timestamp()),
-        health_stale: status
-            .health
-            .as_ref()
-            .map(|r| r.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)),
+        health: if status.health.is_some() && health.is_none() {
+            wire::ReadState::Unknown
+        } else {
+            state(&status.health_export)
+        },
+        health_written_unix: health.map(|r| r.written_at.unix_timestamp()),
+        health_stale: health.map(|r| r.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)),
         sensors,
-        probes: status
-            .health
-            .as_ref()
+        sensors_truncated: health.is_some_and(|report| report.sensors_truncated),
+        coverage: health.filter(|_| verified).and_then(health_coverage),
+        probes: health
             .and_then(|r| r.ipc)
             .map(|i| wire::ProbeCounters {
-                connected: i.probes_connected,
-                events: i.events_total,
-                dropped: i.dropped_total,
-                rejected: i.peers_rejected_total,
-                decode_errors: i.decode_errors_total,
+                connected: i.probes_connected.unwrap_or_default(),
+                events: i.events_total.unwrap_or_default(),
+                dropped: i.dropped_total.unwrap_or_default(),
+                rejected: i.peers_rejected_total.unwrap_or_default(),
+                decode_errors: i.decode_errors_total.unwrap_or_default(),
+                reported: Some(wire::ProbeCounterPresence {
+                    connected: i.probes_connected.is_some(),
+                    events: i.events_total.is_some(),
+                    dropped: i.dropped_total.is_some(),
+                    rejected: i.peers_rejected_total.is_some(),
+                    decode_errors: i.decode_errors_total.is_some(),
+                }),
             }),
         findings_state: if snapshot.findings.is_some() {
             wire::ReadState::Readable
@@ -301,5 +329,43 @@ pub(crate) fn snapshot(
         },
     };
     result.validate()?;
+    result.validate_replay(request.feed.as_ref())?;
+    result.validate_verdict_page(request.verdict_before.as_ref())?;
     Ok(result)
+}
+
+fn health_coverage(report: &harw_dod_client::HealthReport) -> Option<harw_protocol::dod::HealthCoverage> {
+    use harw_dod_client::{CoverageState as C, LandlockOutcome as L};
+    use harw_protocol::dod as wire;
+    if report.coverage.is_none() && report.landlock.is_none() {
+        return None;
+    }
+    let coverage = report.coverage.unwrap_or_default();
+    let map = |state| match state {
+        C::Available => wire::CoverageState::Available,
+        C::Fresh => wire::CoverageState::Fresh,
+        C::NotDetected => wire::CoverageState::NotDetected,
+        C::Disabled => wire::CoverageState::Disabled,
+        C::Missing => wire::CoverageState::Missing,
+        C::Unsupported => wire::CoverageState::Unsupported,
+        C::Degraded => wire::CoverageState::Degraded,
+        C::Stale => wire::CoverageState::Stale,
+        C::Unknown => wire::CoverageState::Unknown,
+    };
+    let landlock = report.landlock;
+    Some(wire::HealthCoverage {
+        filesystem: map(coverage.filesystem),
+        advisory_db: map(coverage.advisory_db),
+        docker_cgroupfs: map(coverage.docker_cgroupfs),
+        ipc_listener: map(coverage.ipc_listener),
+        landlock: match landlock.map(|value| value.outcome).unwrap_or_default() {
+            L::FullyEnforced => wire::LandlockState::FullyEnforced,
+            L::PartiallyEnforced => wire::LandlockState::PartiallyEnforced,
+            L::NotEnforced => wire::LandlockState::NotEnforced,
+            L::Failed => wire::LandlockState::Failed,
+            L::Unknown => wire::LandlockState::Unknown,
+        },
+        landlock_requested_abi: landlock.and_then(|value| value.requested_abi),
+        landlock_effective_abi: landlock.and_then(|value| value.effective_abi),
+    })
 }

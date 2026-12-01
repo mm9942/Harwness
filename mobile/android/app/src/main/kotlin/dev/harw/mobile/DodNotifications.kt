@@ -115,6 +115,7 @@ private class DodAlertObservation(
 
     private fun updateInbox(inbox: MobileDodInbox?, authoritative: Boolean = true): Boolean {
         val update = journal.update(inbox?.journalFrame())
+        val sourceRecovered = ownerCurrent == false && inbox?.sourceCurrent == true
         val sourceLost = when (inbox?.sourceCurrent) {
             false -> ownerCurrent != false
             null -> authoritative && ownerCurrent == true
@@ -123,6 +124,8 @@ private class DodAlertObservation(
         ownerCurrent = inbox?.sourceCurrent
         if (current() && (update.notices.isNotEmpty() || sourceLost)) {
             notifications.post(scope, DodNotificationKind.Dispatch, dispatchMessage(update.notices, sourceLost))
+        } else if (sourceRecovered) {
+            notifications.cancel(scope, DodNotificationKind.Dispatch)
         }
 
         val question = questions.update(inbox?.let {

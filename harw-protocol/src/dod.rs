@@ -53,6 +53,9 @@ pub struct SnapshotRequest {
     /// Read the bounded model verdict page on demand, not on every poll.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_verdicts: bool,
+    /// Older model verdicts before an exact sequence and verified record digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict_before: Option<VerdictCursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<FeedRequest>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -116,6 +119,9 @@ pub struct FeedPage {
 
 impl SnapshotRequest {
     pub fn validate(&self) -> Result<(), crate::PortError> {
+        if self.verdict_before.as_ref().is_some_and(|cursor| !self.include_verdicts || !cursor.valid()) {
+            return Err(crate::PortError::Protocol("invalid DoD verdict cursor".into()));
+        }
         if self
             .feed
             .as_ref()
@@ -599,6 +605,24 @@ pub struct VerdictPage {
     /// None when chain verification failed. Counts only retained records.
     pub retained_total: Option<u64>,
     pub rows: Vec<VerdictRow>,
+    /// The exact oldest displayed record, when older retained rows exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<VerdictCursor>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cursor_lost: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerdictCursor {
+    pub sequence: u64,
+    pub verdict_digest: String,
+}
+
+impl VerdictCursor {
+    fn valid(&self) -> bool {
+        self.sequence > 0 && digest_hex(&self.verdict_digest)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -608,6 +632,10 @@ pub struct SensorRow {
     pub last_ok_unix: Option<i64>,
     pub readings: u64,
     pub errors: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub readings_reported: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub errors_reported: bool,
     pub reason: Option<String>,
 }
 
@@ -618,6 +646,65 @@ pub struct ProbeCounters {
     pub dropped: u64,
     pub rejected: u64,
     pub decode_errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<ProbeCounterPresence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeCounterPresence {
+    pub connected: bool,
+    pub events: bool,
+    pub dropped: bool,
+    pub rejected: bool,
+    pub decode_errors: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageState {
+    Available,
+    Fresh,
+    NotDetected,
+    Disabled,
+    Missing,
+    Unsupported,
+    Degraded,
+    Stale,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandlockState {
+    FullyEnforced,
+    PartiallyEnforced,
+    NotEnforced,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Producer-reported collection coverage and Sentinel sandbox state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthCoverage {
+    pub filesystem: CoverageState,
+    pub advisory_db: CoverageState,
+    pub docker_cgroupfs: CoverageState,
+    pub ipc_listener: CoverageState,
+    pub landlock: LandlockState,
+    pub landlock_requested_abi: Option<u32>,
+    pub landlock_effective_abi: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingBasis {
+    Observed,
+    Correlated,
+    Inferred,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,6 +719,12 @@ pub struct FindingRow {
     pub sequence: Option<u64>,
     #[serde(default)]
     pub scope_obfuscated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<FindingBasis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -644,7 +737,11 @@ pub struct Snapshot {
     pub health_written_unix: Option<i64>,
     pub health_stale: Option<bool>,
     pub sensors: Vec<SensorRow>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sensors_truncated: bool,
     pub probes: Option<ProbeCounters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<HealthCoverage>,
     pub findings_state: ReadState,
     /// False for truncated/rotated tails or a bounded recent page.
     pub findings_complete: bool,
@@ -684,16 +781,60 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Validate the page against the exact cursor the caller supplied.
+    pub fn validate_replay(&self, request: Option<&FeedRequest>) -> Result<(), crate::PortError> {
+        let Some(page) = &self.feed else { return Ok(()); };
+        let invalid = || crate::PortError::Protocol("invalid DoD feed continuation".into());
+        let after = request.ok_or_else(invalid)?.after.as_ref();
+        let Some(first) = page.rows.first() else {
+            return if page.next.as_ref() == after && !page.more
+                && (page.gap || self.feed_head.as_ref() == after)
+            {
+                Ok(())
+            } else {
+                Err(invalid())
+            };
+        };
+        if page.next.as_ref() == after || (page.more && page.next == self.feed_head) {
+            return Err(invalid());
+        }
+        if !page.gap && match after {
+            Some(after) if first.instance.as_deref() == Some(after.instance.as_str()) =>
+                after.sequence.checked_add(1) != first.sequence,
+            _ => first.sequence != Some(1),
+        } {
+            return Err(invalid());
+        }
+        if !page.gap && !page.more && page.next != self.feed_head {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub fn validate_verdict_page(&self, before: Option<&VerdictCursor>) -> Result<(), crate::PortError> {
+        if self.verdicts.as_ref().is_some_and(|page| {
+            (page.cursor_lost && before.is_none()) || before.is_some_and(|cursor| {
+                page.rows.last().is_some_and(|row| row.sequence >= cursor.sequence)
+            })
+        }) {
+            return Err(crate::PortError::Protocol("invalid DoD verdict continuation".into()));
+        }
+        Ok(())
+    }
+
     fn valid_health(&self) -> bool {
         let attributes_present = self.health_written_unix.is_some() && self.health_stale.is_some();
         if self.health != ReadState::Readable {
             return self.sensors.is_empty()
+                && !self.sensors_truncated
                 && self.probes.is_none()
+                && self.coverage.is_none()
                 && self.health_written_unix.is_none()
                 && self.health_stale.is_none();
         }
         let mut sensors = std::collections::BTreeSet::new();
         attributes_present
+            && (self.coverage.is_none() || self.source == ExportSource::System)
             && self.sensors.len() <= MAX_SENSORS
             && self.sensors.iter().all(|row| {
                 label(&row.id)
@@ -726,7 +867,8 @@ impl Snapshot {
         self.feed_head.as_ref().is_none_or(FeedCursor::valid)
             && self.feed.as_ref().is_none_or(FeedPage::valid)
             && self.findings.len() <= MAX_FINDINGS
-            && self.findings.iter().all(FindingRow::valid)
+            && self.findings.iter().all(|row| row.valid()
+                && (verified || (row.basis.is_none() && row.sensor.is_none() && row.record_digest.is_none())))
     }
 }
 
@@ -740,6 +882,8 @@ impl FindingRow {
             && label(&self.rule)
             && label(&self.severity)
             && self.summary.len() <= MAX_SUMMARY_BYTES
+            && self.sensor.as_deref().is_none_or(label)
+            && self.record_digest.as_deref().is_none_or(digest_hex)
             && match (&self.instance, self.sequence) {
                 (Some(instance), Some(sequence)) => FeedCursor {
                     instance: instance.clone(),
@@ -791,12 +935,19 @@ fn follow(first: &FindingRow, second: &FindingRow) -> bool {
 impl VerdictPage {
     fn valid(&self) -> bool {
         if self.state != ReadState::Readable {
-            return self.retained_total.is_none() && self.rows.is_empty();
+            return self.retained_total.is_none() && self.rows.is_empty()
+                && self.next_before.is_none() && !self.cursor_lost;
         }
         if self.rows.len() > MAX_VERDICTS
             || self
                 .retained_total
                 .is_none_or(|n| n < self.rows.len() as u64)
+            || (self.cursor_lost && (!self.rows.is_empty() || self.next_before.is_some()))
+            || self.next_before.as_ref().is_some_and(|cursor| {
+                !cursor.valid() || self.rows.first().is_none_or(|row| {
+                    row.sequence != cursor.sequence || row.verdict_digest != cursor.verdict_digest
+                })
+            })
         {
             return false;
         }
@@ -834,7 +985,9 @@ mod tests {
             health_written_unix: None,
             health_stale: None,
             sensors: Vec::new(),
+            sensors_truncated: false,
             probes: None,
+            coverage: None,
             findings_state: ReadState::Missing,
             findings_complete: false,
             verified_empty: false,
@@ -901,6 +1054,30 @@ mod tests {
             cursor.revision = 0;
         }
         assert!(request.validate().is_err());
+    }
+
+    #[test]
+    fn replay_cannot_skip_a_contiguous_boundary_or_advertise_a_repeated_cursor() {
+        let pos = |sequence| FeedCursor { instance: "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(), sequence };
+        let row = |position: FeedCursor| FindingRow {
+            id: "finding".into(), rule: "rule".into(), severity: "low".into(), observed_unix: 1,
+            summary: "evidence".into(), instance: Some(position.instance), sequence: Some(position.sequence),
+            scope_obfuscated: false, basis: None, sensor: None, record_digest: None,
+        };
+        let request = FeedRequest { after: Some(pos(4)) };
+        let mut snapshot = empty();
+        snapshot.feed_head = Some(pos(7));
+        snapshot.feed = Some(FeedPage { gap: false, more: true, next: Some(pos(5)), rows: vec![row(pos(5))] });
+        assert!(snapshot.validate_replay(Some(&request)).is_ok());
+        let page = snapshot.feed.as_mut().unwrap();
+        page.rows = vec![row(pos(6))];
+        page.next = Some(pos(6));
+        assert!(snapshot.validate_replay(Some(&request)).is_err());
+        let page = snapshot.feed.as_mut().unwrap();
+        page.gap = true;
+        assert!(snapshot.validate_replay(Some(&request)).is_ok());
+        snapshot.feed.as_mut().unwrap().next = Some(pos(4));
+        assert!(snapshot.validate_replay(Some(&request)).is_err());
     }
 
     #[test]

@@ -777,7 +777,7 @@ fn health_summary_view(snapshot: &DodSnapshot) -> Value {
             "profile": report.profile.as_deref().map(bounded),
             "sensors": report.sensors.len(),
             "degraded": report.degraded_sensors(),
-            "ipc_decode_errors_total": report.ipc.as_ref().map(|ipc| ipc.decode_errors_total),
+            "ipc_decode_errors_total": report.ipc.as_ref().and_then(|ipc| ipc.decode_errors_total),
             "landlock": report.landlock,
             "warnings": sentinel_health_warnings(report),
         }),
@@ -2357,10 +2357,10 @@ fn health_view(report: &HealthReport, now: OffsetDateTime) -> Value {
 
 fn sentinel_health_warnings(report: &HealthReport) -> Vec<String> {
     let mut warnings = Vec::new();
-    if let Some(ipc) = &report.ipc
-        && ipc.decode_errors_total > 0
+    if let Some(errors) = report.ipc.and_then(|ipc| ipc.decode_errors_total)
+        && errors > 0
     {
-        warnings.push(format!("{} IPC decode errors", ipc.decode_errors_total));
+        warnings.push(format!("{errors} IPC decode errors"));
     }
     if let Some(landlock) = report.landlock {
         use harw_dod_client::LandlockOutcome;
@@ -2451,13 +2451,14 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
         "{:<20} {:<9} {:>10} {:>8}  {:<20}  reason",
         "sensor", "health", "readings", "errors", "last ok"
     ));
+    let count = |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |value| value.to_string());
     for sensor in &report.sensors {
         lines.push(format!(
             "{:<20} {:<9} {:>10} {:>8}  {:<20}  {}",
             bounded(&sensor.id),
             sensor_state_label(sensor.health),
-            sensor.readings_total,
-            sensor.errors_total,
+            count(sensor.readings_total),
+            count(sensor.errors_total),
             sensor
                 .last_ok_at
                 .map(rfc3339)
@@ -2472,7 +2473,7 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
     if let Some(ipc) = &report.ipc {
         lines.push(format!(
             "ipc: {} probes connected, {} events, {} dropped",
-            ipc.probes_connected, ipc.events_total, ipc.dropped_total
+            count(ipc.probes_connected), count(ipc.events_total), count(ipc.dropped_total)
         ));
     }
     lines.join("\n")
@@ -3898,24 +3899,25 @@ mod tests {
                         health: SensorHealthState::Bound,
                         degrade_reason: None,
                         last_ok_at: Some(now()),
-                        readings_total: 42,
-                        errors_total: 0,
+                        readings_total: Some(42),
+                        errors_total: Some(0),
                     },
                     SensorHealthEntry {
                         id: "tcp-connect".to_owned(),
                         health: SensorHealthState::Degraded,
                         degrade_reason: Some("probe gone".to_owned()),
                         last_ok_at: None,
-                        readings_total: 3,
-                        errors_total: 7,
+                        readings_total: Some(3),
+                        errors_total: Some(7),
                     },
                 ],
+                sensors_truncated: false,
                 ipc: Some(IpcCounters {
-                    probes_connected: 1,
-                    events_total: 45,
-                    dropped_total: 0,
-                    peers_rejected_total: 0,
-                    decode_errors_total: 0,
+                    probes_connected: Some(1),
+                    events_total: Some(45),
+                    dropped_total: Some(0),
+                    peers_rejected_total: Some(0),
+                    decode_errors_total: Some(0),
                 }),
                 landlock: None,
                 coverage: None,
@@ -4461,7 +4463,7 @@ mod tests {
             .ipc
             .as_mut()
             .ok_or(TestError::Missing("IPC counters"))?
-            .decode_errors_total = 1;
+            .decode_errors_total = Some(1);
         health.landlock = Some(harw_dod_client::LandlockHealth {
             outcome: harw_dod_client::LandlockOutcome::NotEnforced,
             requested_abi: Some(1),

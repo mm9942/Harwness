@@ -285,7 +285,7 @@ internal class DeviceStore(private val context: Context) {
         const val FormatVersion: Byte = 1
         const val IvBytes = 12
         const val MaxStateDocumentBytes = 1024 * 1024
-        const val MaxDodAnswerBytes = 2048
+        const val MaxDodAnswerBytes = MaxStateDocumentBytes
         const val TagBytes = 16
         val AssociatedData = KeyAlias.toByteArray(Charsets.UTF_8)
         val DodAssociatedData = "$KeyAlias:exact-dod-answer-v1".encodeToByteArray()

@@ -77,34 +77,33 @@ pub struct SensorHealthEntry {
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_ok_at: Option<OffsetDateTime>,
     /// Readings since sentinel start.
-    #[serde(default)]
-    pub readings_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readings_total: Option<u64>,
     /// Errors since sentinel start.
-    #[serde(default)]
-    pub errors_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errors_total: Option<u64>,
 }
 
 /// Probe IPC counters of the sentinel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcCounters {
     /// Probes currently connected.
-    #[serde(default)]
-    pub probes_connected: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes_connected: Option<u64>,
     /// Events received since start.
-    #[serde(default)]
-    pub events_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_total: Option<u64>,
     /// Events dropped since start.
-    #[serde(default)]
-    pub dropped_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_total: Option<u64>,
     /// IPC peers refused by the sentinel's `SO_PEERCRED` allowlist since
-    /// start (PL-100 WP0.5); `0` for a sentinel that predates the field.
-    #[serde(default)]
-    pub peers_rejected_total: u64,
+    /// start (PL-100 WP0.5), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers_rejected_total: Option<u64>,
     /// Messages of admitted probes the sentinel discarded since start
-    /// because they were malformed or oversized (PL-100 WP1); `0` for a
-    /// sentinel that predates the field. Expected: `0`.
-    #[serde(default)]
-    pub decode_errors_total: u64,
+    /// because they were malformed or oversized (PL-100 WP1), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_errors_total: Option<u64>,
 }
 
 /// Outcome of the sentinel's Landlock self-restriction (PL-100 WP0.7).
@@ -227,6 +226,9 @@ pub struct HealthReport {
     /// Sensor rows (at most [`MAX_SENSORS`]).
     #[serde(default)]
     pub sensors: Vec<SensorHealthEntry>,
+    /// The bounded reader omitted additional producer rows.
+    #[serde(skip)]
+    pub sensors_truncated: bool,
     /// IPC counters, if reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipc: Option<IpcCounters>,
@@ -266,6 +268,7 @@ impl HealthReport {
         };
         self.config_digest = label(self.config_digest);
         self.profile = label(self.profile);
+        self.sensors_truncated |= self.sensors.len() > MAX_SENSORS;
         self.sensors.truncate(MAX_SENSORS);
         for sensor in &mut self.sensors {
             sensor.id = sanitize(&sensor.id, MAX_LABEL_BYTES, '?');
@@ -369,7 +372,7 @@ mod tests {
             Some("retry budget exhausted")
         );
         assert_eq!(report.sensors[2].health, SensorHealthState::Unknown);
-        assert_eq!(report.sensors[2].readings_total, 0);
+        assert_eq!(report.sensors[2].readings_total, None);
         assert_eq!(report.degraded_sensors(), 1);
         assert_eq!(report.ipc.map(|ipc| ipc.dropped_total), Some(2));
 
@@ -397,17 +400,17 @@ mod tests {
             "spool": {"state": "ok"}
         }"#;
         let report: HealthReport = serde_json::from_str(newer)?;
-        assert_eq!(report.ipc.map(|ipc| ipc.peers_rejected_total), Some(3));
+        assert_eq!(report.ipc.and_then(|ipc| ipc.peers_rejected_total), Some(3));
         assert_eq!(report.ipc.map(|ipc| ipc.events_total), Some(7));
         let older: HealthReport = serde_json::from_str(SAMPLE)?;
-        assert_eq!(older.ipc.map(|ipc| ipc.peers_rejected_total), Some(0));
+        assert_eq!(older.ipc.and_then(|ipc| ipc.peers_rejected_total), None);
         Ok(())
     }
 
     /// PL-100 WP1: the sentinel reports discarded probe messages as
-    /// `ipc.decode_errors_total`; older files without the field read as `0`.
+    /// `ipc.decode_errors_total`; older files leave it unknown.
     #[test]
-    fn reads_the_ipc_decode_error_total_and_defaults_it() -> TestResult {
+    fn legacy_ipc_omission_is_distinct_from_a_reported_zero() -> TestResult {
         let newer = r#"{
             "schema_version": 1,
             "written_at": "2026-10-28T10:00:00Z",
@@ -415,12 +418,13 @@ mod tests {
                     "peers_rejected_total": 0, "decode_errors_total": 4}
         }"#;
         let report: HealthReport = serde_json::from_str(newer)?;
-        assert_eq!(report.ipc.map(|ipc| ipc.decode_errors_total), Some(4));
+        assert_eq!(report.ipc.and_then(|ipc| ipc.decode_errors_total), Some(4));
         let older: HealthReport = serde_json::from_str(SAMPLE)?;
-        assert_eq!(older.ipc.map(|ipc| ipc.decode_errors_total), Some(0));
+        assert_eq!(older.ipc.and_then(|ipc| ipc.decode_errors_total), None);
+        assert_eq!(report.ipc.and_then(|ipc| ipc.dropped_total), Some(0));
         let json = serde_json::to_string(&report)?;
         let again: HealthReport = serde_json::from_str(&json)?;
-        assert_eq!(again.ipc.map(|ipc| ipc.decode_errors_total), Some(4));
+        assert_eq!(again.ipc.and_then(|ipc| ipc.decode_errors_total), Some(4));
         Ok(())
     }
 
@@ -571,6 +575,7 @@ mod tests {
         )?;
         let report = read_health(&path)?.ok_or("report expected")?;
         assert_eq!(report.sensors.len(), MAX_SENSORS);
+        assert!(report.sensors_truncated);
         Ok(())
     }
 }
