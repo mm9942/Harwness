@@ -79,10 +79,9 @@ pub(super) async fn persist_background_results(
 
 #[cfg(test)]
 mod tests {
-    use harw_extension_api::{
-        AgentSpawner, AgentSuggestions, ExtensionRegistryBuilder, SandboxSpec, SpawnFuture,
-        SpawnInput,
-    };
+    use harw_authority::SandboxSpec;
+    use harw_catalog::AgentSuggestions;
+    use harw_extension_api::{AgentSpawner, ExtensionRegistryBuilder, SpawnFuture, SpawnInput};
     use harw_types::{AgentRole, ItemId, SessionId, background_result::BackgroundSource};
 
     use super::*;
@@ -287,6 +286,71 @@ mod ambiguous_append {
         ) -> ExtFuture<'a, StateStoreResult<ConversationHistory>> {
             self.store.load_history(session)
         }
+    }
+
+    #[tokio::test]
+    async fn expired_child_question_replays_exactly_after_lost_persistence_ack() {
+        let (send, _events) = tokio::sync::mpsc::unbounded_channel();
+        let spawner = Arc::new(crate::ManagedAgentSpawner::new(
+            Arc::new(Mutex::new(crate::SessionManager::new(send.clone()))),
+            crate::ChildLimits::conservative(),
+        ));
+        let registry = ExtensionRegistryBuilder::default()
+            .spawner(spawner.clone())
+            .build();
+        let mut session = AgentSession::new(AgentRole::Assistant, None, registry, send);
+        let parent = session.id().clone();
+        let child = SessionId::new();
+        let comms = spawner.child_comms();
+        comms.open_journal(&child, &parent, "executor", None);
+        let (question_id, reply) = comms
+            .ask_parent(&child, &parent, "executor", "Original question?")
+            .unwrap();
+        let original = comms.pending_results(&parent).pop().unwrap();
+        assert!(comms.has_pending_question(&child));
+
+        let store = LostAcknowledgement {
+            store: InMemoryStateStore::new(),
+            lose_next_notice: AtomicBool::new(true),
+        };
+        let model = EchoModelProvider::new("an unexpected second model turn");
+        assert!(
+            run_turn(
+                &mut session,
+                &model,
+                &store,
+                TurnInput::user("only real prompt"),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(comms.pending_results(&parent), vec![original.clone()]);
+        comms.drop_question(&child, question_id);
+        comms.close_journal(&child);
+        assert!(reply.await.is_err());
+        assert!(!comms.has_pending_question(&child));
+        assert!(comms.parent_message_is_stale(&comms.peek_parent_messages(&parent)[0]));
+
+        session.recover().unwrap();
+        let outcome = run_turn(
+            &mut session,
+            &model,
+            &store,
+            TurnInput {
+                background_only: true,
+                ..TurnInput::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        assert!(comms.pending_results(&parent).is_empty());
+        assert!(!comms.has_pending_question(&child));
+        let durable = store.load_history(&parent).await.unwrap();
+        assert!(matches!(
+            durable.items(),
+            [TurnItem::UserMessage(_), TurnItem::BackgroundResult(item)] if item.result == original
+        ));
     }
 
     #[tokio::test]
