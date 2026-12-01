@@ -6,3 +6,15 @@ mod store;
 
 pub use machine::*;
 pub use store::{HubStore, PrivateJournal, WorkerStore};
+
+#[cfg(feature = "hub-fleet-onion")]
+mod onion;
+#[cfg(feature = "hub-fleet-onion")]
+mod runtime;
+#[cfg(feature = "hub-fleet-onion")]
+pub mod wire;
+
+#[cfg(feature = "hub-fleet-onion")]
+pub use onion::{FleetDialer, FleetTrust, serve_fleet_onion};
+#[cfg(feature = "hub-fleet-onion")]
+pub use runtime::FleetRuntime;

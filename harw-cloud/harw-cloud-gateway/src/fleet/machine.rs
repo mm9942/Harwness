@@ -578,6 +578,22 @@ impl HubJournal {
         self.state.as_ref()?.grant(role, endpoint)
     }
 
+    pub fn membership_retry(
+        &self,
+        actor: &Member,
+        id: &str,
+        digest: Digest,
+    ) -> Result<Option<u64>> {
+        let state = self.snapshot(actor)?;
+        let Some(record) = state.membership_operations.iter().find(|row| row.id == id) else {
+            return Ok(None);
+        };
+        if record.digest != digest {
+            return Err(FleetError::Conflict);
+        }
+        Ok(Some(record.revision))
+    }
+
     pub fn apply_membership(
         &mut self,
         actor: &Member,
@@ -983,6 +999,18 @@ impl HubJournal {
         Ok(decision)
     }
 
+    pub fn validate_staged_policy(
+        &self,
+        permitted: impl FnOnce(&FleetSnapshot) -> bool,
+    ) -> Result<()> {
+        match &self.phase {
+            HubPhase::Staged { checkpoint, .. } if permitted(&checkpoint.snapshot) => Ok(()),
+            HubPhase::Staged { .. } => Err(FleetError::Denied),
+            HubPhase::Active { .. } => Ok(()),
+            _ => Err(FleetError::Stale),
+        }
+    }
+
     pub fn commit(
         &mut self,
         sender: &PeerBinding,
@@ -1084,6 +1112,15 @@ impl HubJournal {
             .iter()
             .find(|record| record.request.id == id)
             .map_or(TransferOutcome::Unknown, |row| row.outcome.clone()))
+    }
+
+    pub fn receipt_is_current(&self, expected: &CommitReceipt) -> bool {
+        self.active()
+            .is_ok_and(|current| current.continues(&expected.current))
+            && self.state.as_ref().is_some_and(|state| {
+                state.handovers.iter().any(|row|
+                matches!(&row.outcome, TransferOutcome::Committed(receipt) if receipt == expected))
+            })
     }
 
     pub fn worker_adopted(&self, worker: &PeerBinding) -> bool {
