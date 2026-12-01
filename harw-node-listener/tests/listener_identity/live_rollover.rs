@@ -348,6 +348,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         "wrong-generation candidate probe"
     );
     expected.candidate.generation -= 1;
+    drop(transport);
     let mut wrong_peer = connect(&rig.unknown).await?;
     assert_eq!(
         wrong_peer
@@ -358,6 +359,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         StatusCode::FORBIDDEN,
         "unknown-member candidate probe"
     );
+    drop(wrong_peer);
 
     let receipt_path = rig._dir.path().join("recorded-commit.json");
     let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -507,19 +509,30 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         .await
         .map_err(|error| format!("managed committed session acquisition: {error:?}"))?;
     assert_eq!(current.authenticated_node(), Some(&rig.gateway.id));
-    for path in &dedicated_paths {
-        let response = transport
-            .send_request(dedicated_request(*path)?)
+    // Separate Tor dials may outlast the HTTP/1 idle header deadline.
+    if !dedicated_paths.is_empty() {
+        let mut committed_control = connect(&rig.enrolled)
             .await
-            .map_err(|error| format!("committed candidate dedicated request {path}: {error:?}"))?;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "committed {path}");
-        assert!(
-            response
-                .headers()
-                .get(harw_protocol::channel::ONION_SERVICE_HEADER)
-                .is_none()
-        );
+            .map_err(|error| format!("committed candidate control connection: {error}"))?;
+        for path in &dedicated_paths {
+            let response = committed_control
+                .send_request(dedicated_request(*path)?)
+                .await
+                .map_err(|error| {
+                    format!("committed candidate dedicated request {path}: {error:?}")
+                })?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "committed {path}");
+            assert!(
+                response
+                    .headers()
+                    .get(harw_protocol::channel::ONION_SERVICE_HEADER)
+                    .is_none()
+            );
+        }
     }
+    let mut revoked_member = connect(&rig.enrolled)
+        .await
+        .map_err(|error| format!("pre-revocation candidate connection: {error}"))?;
     DeviceRegistry::new(rig._dir.path()).mark_revoked(&member.device)?;
     assert!(
         staging
@@ -528,7 +541,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
             .is_none()
     );
     assert_eq!(
-        transport
+        revoked_member
             .send_request(probe(&expected)?)
             .await
             .map_err(|error| format!("revoked-member candidate probe: {error:?}"))?
