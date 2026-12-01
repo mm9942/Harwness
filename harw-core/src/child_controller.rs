@@ -1119,6 +1119,34 @@ struct ControllerChildIo<'a> {
 }
 
 impl crate::child_backend::ChildIo for ControllerChildIo<'_> {
+    fn model_export(
+        &self,
+        admission: crate::child_backend::ChildModelAdmission,
+    ) -> Option<crate::child_backend::ChildModelExport> {
+        let record = self.spawner.child_record(&self.child)?;
+        if record.status != ChildStatus::Running || record.role != self.role {
+            return None;
+        }
+        let root = self.spawner.root_for(&record.child)?;
+        let cancel = self.spawner.child_cancel_token(&record.child)?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let expires = record.lease_expires_at;
+        let admission: crate::child_backend::ChildModelAdmission = Arc::new(move || {
+            !cancel.is_cancelled() && Timestamp::now() < expires && admission()
+        });
+        let route = (self.spawner.child_model_exports.as_ref()?)(&record, admission.clone())?;
+        Some(crate::child_backend::ChildModelExport {
+            route,
+            admission,
+            root,
+            parent: record.parent,
+            child: record.child,
+            role: record.role,
+        })
+    }
+
     fn on_event(&self, event_json: serde_json::Value) {
         let observer = self.spawner.progress_observer();
         observer.on_progress(&self.child);
@@ -2531,6 +2559,7 @@ pub struct ManagedAgentSpawner {
     /// the in-process session below. `None` (the default) keeps every
     /// existing behavior unchanged.
     child_backend: Option<Arc<dyn crate::child_backend::ChildBackend>>,
+    child_model_exports: Option<crate::child_backend::ChildModelExportFactory>,
     /// Freigabemodus der Wurzel dieses Baums (dieselbe Zelle, der die
     /// Kind-Ketten über `ApprovalModeCell::follower` folgen). Liest er
     /// [`harw_extension_api::ApprovalMode::FullAccess`], bekommt ein über [`Self::child_backend`]
@@ -3292,6 +3321,7 @@ impl ManagedAgentSpawner {
             child_approvals: Arc::new(crate::child_approval::ChildApprovalRelay::default()),
             // Wave 3, part 3C.
             child_backend: None,
+            child_model_exports: None,
             approval_mode: None,
         }
     }
@@ -3308,6 +3338,16 @@ impl ManagedAgentSpawner {
         backend: Arc<dyn crate::child_backend::ChildBackend>,
     ) -> Self {
         self.child_backend = Some(backend);
+        self
+    }
+
+    /// Enables exact provider exports for locally admitted backend children.
+    #[must_use]
+    pub fn with_child_model_exports(
+        mut self,
+        exports: crate::child_backend::ChildModelExportFactory,
+    ) -> Self {
+        self.child_model_exports = Some(exports);
         self
     }
 

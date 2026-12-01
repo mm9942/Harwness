@@ -4,7 +4,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -90,6 +90,7 @@ struct Lease {
     child: String,
     deadline: Instant,
     cancellation: CancelToken,
+    model: OnceLock<Arc<dyn harw_core::ModelProvider>>,
 }
 
 /// The connection-bound evidence a LocalBroker worker presents to its
@@ -122,6 +123,27 @@ impl WorkerMountEvidence {
     pub(crate) fn turn_token(&self, bundle: &ArtifactDigest, child: &str) -> Option<CancelToken> {
         self.current(bundle, child)
             .map(|lease| lease.cancellation.child())
+    }
+
+    pub(crate) fn install_model(
+        &self,
+        bundle: &ArtifactDigest,
+        child: &str,
+        provider: Arc<dyn harw_core::ModelProvider>,
+    ) -> io::Result<()> {
+        self.current(bundle, child)
+            .ok_or_else(refused)?
+            .model
+            .set(provider)
+            .map_err(|_| refused())
+    }
+
+    pub(crate) fn model(
+        &self,
+        bundle: &ArtifactDigest,
+        child: &str,
+    ) -> Option<Arc<dyn harw_core::ModelProvider>> {
+        self.current(bundle, child)?.model.get().cloned()
     }
 }
 
@@ -174,6 +196,7 @@ async fn request_mount_grant(
         child: child.to_owned(),
         deadline,
         cancellation: CancelToken::new(),
+        model: OnceLock::new(),
     })
 }
 
@@ -393,6 +416,7 @@ mod tests {
             child: "leaf".to_owned(),
             deadline: Instant::now() + Duration::from_secs(2),
             cancellation: harw_types::cancel::CancelToken::new(),
+            model: OnceLock::new(),
         });
         let evidence = WorkerMountEvidence(Arc::downgrade(&lease));
         let pending = evidence
@@ -417,6 +441,7 @@ mod tests {
                 child: "leaf".to_owned(),
                 deadline: Instant::now() + Duration::from_secs(10),
                 cancellation: CancelToken::new(),
+                model: OnceLock::new(),
             },
         );
         let evidence = mounted.evidence();
@@ -449,6 +474,7 @@ mod tests {
                 child: "leaf".to_owned(),
                 deadline: Instant::now() + ttl,
                 cancellation: CancelToken::new(),
+                model: OnceLock::new(),
             },
         );
         let evidence = mounted.evidence();
@@ -504,6 +530,7 @@ mod tests {
                 child: "leaf".to_owned(),
                 deadline: Instant::now() + Duration::from_secs(2),
                 cancellation: CancelToken::new(),
+                model: OnceLock::new(),
             })
         };
         let lease = make_lease();

@@ -26,10 +26,11 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use harw_agent_dsl::ir_v2::Budget;
-use harw_types::SessionId;
 use harw_types::cancel::CancelToken;
+use harw_types::{ModelId, ProviderId, SessionId};
 
 use crate::child_comms::ChildEndCause;
 use crate::child_controller::ChildUsage;
@@ -41,6 +42,34 @@ pub type ChildBackendFuture<'a> = Pin<Box<dyn Future<Output = ChildRunOutcome> +
 /// [`ChildIo::on_approval_request`]: the parent's raw reply text, mirroring
 /// the child protocol's `Answer.text` (plan §3C).
 pub type ChildAnswerFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+
+/// Live job admission to recheck immediately before a provider dispatch.
+pub type ChildModelAdmission = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Trusted factory for the provider pinned by a current child admission.
+pub type ChildModelExportFactory = Arc<
+    dyn Fn(&crate::child_controller::ChildRecord, ChildModelAdmission) -> Option<ChildModelRoute>
+        + Send
+        + Sync,
+>;
+
+/// Fixed provider and model selected by the admitted parent's model factory.
+pub struct ChildModelRoute {
+    pub provider: Arc<dyn crate::ModelProvider>,
+    pub provider_id: Option<ProviderId>,
+    pub model_id: Option<ModelId>,
+    pub output_cap: u32,
+}
+
+/// A parent-owned export, bound to the exact admitted child lineage.
+pub struct ChildModelExport {
+    pub route: ChildModelRoute,
+    pub admission: ChildModelAdmission,
+    pub root: SessionId,
+    pub parent: SessionId,
+    pub child: SessionId,
+    pub role: String,
+}
 
 /// Rights a child run may use: the child's current effective rights as the
 /// parent's runtime sees them — exactly what the same child would get
@@ -117,6 +146,11 @@ pub struct ChildRunSpec {
 /// at most one outstanding `on_question`/`on_approval_request` future per
 /// question/request id.
 pub trait ChildIo: Send + Sync {
+    /// Offers a fixed, no-fallback model route for the current admitted run.
+    fn model_export(&self, _admission: ChildModelAdmission) -> Option<ChildModelExport> {
+        None
+    }
+
     /// A translated child event (the backend's own JSON shape; job backends
     /// use the child protocol's `Event.sdk_event`).
     fn on_event(&self, event_json: serde_json::Value);

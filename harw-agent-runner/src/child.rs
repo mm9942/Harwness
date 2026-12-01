@@ -74,6 +74,11 @@ use crate::context::RunnerContext;
 /// The child's stdin as a bounded frame reader.
 type StdinFrames<R> = FrameReader<BufReader<R>>;
 
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+type ModelReplies = Option<Arc<crate::worker_model::WorkerModelClient>>;
+#[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+type ModelReplies = ();
+
 /// Runs this process as the child named `agent_id` in `ctx`'s bundle,
 /// speaking `harwness.agent-child/v1` over stdio.
 ///
@@ -210,6 +215,10 @@ async fn run_child_async(
     let mut parent_rights: Option<ChildRights> = None;
     let mut budget: Option<Budget> = None;
     let mut mode = harwness_sdk::Mode::Plan;
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    let mut model_replies: ModelReplies = None;
+    #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+    let model_replies: ModelReplies = ();
 
     // The first `Task` starts the run; `Rights`/`Budget`/`Mode` may arrive
     // before it and are applied once the session exists. `Cancel` or a
@@ -231,6 +240,28 @@ async fn run_child_async(
             }
         };
         match decode_line::<ParentToChild>(&line) {
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            Ok(ParentToChild::TextModelV1) => {
+                let Some(attempt) = mount_cancellation
+                    .as_ref()
+                    .filter(|_| model_replies.is_none())
+                else {
+                    return fail_with(
+                        outbound_tx,
+                        writer,
+                        "unexpected worker model export".to_owned(),
+                    )
+                    .await;
+                };
+                let client = Arc::new(crate::worker_model::WorkerModelClient::new(
+                    outbound_tx.clone(),
+                    attempt.clone(),
+                ));
+                if let Err(error) = ctx.agent.install_worker_model(client.clone()) {
+                    return fail_with(outbound_tx, writer, error.to_string()).await;
+                }
+                model_replies = Some(client);
+            }
             Ok(ParentToChild::Task {
                 task,
                 context,
@@ -327,6 +358,7 @@ async fn run_child_async(
                 outbound,
                 reader_started,
                 done,
+                model_replies,
             )
             .await;
             (broken, stdin)
@@ -491,8 +523,15 @@ async fn supervise_controls(
     outbound: mpsc::UnboundedSender<ChildToParent>,
     started: oneshot::Sender<()>,
     done: oneshot::Receiver<()>,
+    model_replies: ModelReplies,
 ) -> bool {
-    let mut read = pin!(run_reader(stdin, approvals, cancellation, outbound));
+    let mut read = pin!(run_reader(
+        stdin,
+        approvals,
+        cancellation,
+        outbound,
+        model_replies
+    ));
     let initial_poll = poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
     let _ = started.send(());
     match initial_poll {
@@ -517,13 +556,26 @@ async fn run_reader(
     approvals: Arc<RelayApprovals>,
     cancel: ChildCancellation,
     outbound: mpsc::UnboundedSender<ChildToParent>,
+    model_replies: ModelReplies,
 ) -> bool {
+    #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+    let _ = model_replies;
     loop {
         let message = match stdin.next_frame().await {
             Ok(Some(line)) => match decode_line::<ParentToChild>(&line) {
                 Ok(ParentToChild::Answer { question_id, text }) => {
                     approvals.resolve(&question_id, text);
                     continue;
+                }
+                #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+                Ok(ParentToChild::ModelReply { number, reply }) => {
+                    if model_replies
+                        .as_ref()
+                        .is_some_and(|client| client.reply(number, reply).is_ok())
+                    {
+                        continue;
+                    }
+                    "unexpected worker model reply; child cancelled".to_owned()
                 }
                 Ok(ParentToChild::Cancel) => {
                     cancel.cancel(CancelReason::Parent);
@@ -930,7 +982,16 @@ mod tests {
         let (ready, opened) = oneshot::channel();
         let (_finish, done) = oneshot::channel();
         let cancellation = ChildCancellation::Mounted(token.clone());
-        supervise_controls(&mut frames, approvals, cancellation, outbound, ready, done).await;
+        supervise_controls(
+            &mut frames,
+            approvals,
+            cancellation,
+            outbound,
+            ready,
+            done,
+            ModelReplies::default(),
+        )
+        .await;
         opened.await?;
         assert!(
             token.is_cancelled(),
@@ -955,7 +1016,16 @@ mod tests {
         let cancellation = ChildCancellation::Mounted(token.clone());
         let reader = tokio::spawn(async move {
             let mut frames = FrameReader::new(BufReader::new(read));
-            supervise_controls(&mut frames, approvals, cancellation, outbound, ready, done).await
+            supervise_controls(
+                &mut frames,
+                approvals,
+                cancellation,
+                outbound,
+                ready,
+                done,
+                ModelReplies::default(),
+            )
+            .await
         });
         opened.await?;
         let (building, started) = oneshot::channel();

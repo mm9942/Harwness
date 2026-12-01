@@ -668,6 +668,11 @@ fn fill_stderr_tail(
 /// sends `Result`, the process exits without one (a crash), or a protocol
 /// violation makes the stream unusable.
 pub(crate) trait ProtocolLines {
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    fn take_model_export(&mut self) -> Option<crate::worker_model::WorkerModelBroker> {
+        None
+    }
+
     fn next_line(
         &mut self,
     ) -> impl std::future::Future<Output = Result<Option<String>, FrameReadError>> + Send;
@@ -749,13 +754,24 @@ pub(crate) async fn drive_protocol(
         Ok(_) | Err(_) => {
             return ChildRunOutcome {
                 status: ChildRunStatus::Failed {
-                    reason: format!("expected Hello as the child's first frame, got: {line}"),
+                    reason: "expected Hello as the child's first frame".to_owned(),
                 },
                 text: None,
                 usage: ChildUsage::default(),
                 continuation: None,
             };
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    let mut model_export = stdout_lines.take_model_export();
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if model_export.is_some()
+        && write_frame(stdin, &ParentToChild::TextModelV1)
+            .await
+            .is_err()
+    {
+        crash_if_stream_ended!();
     }
 
     // Rights, then the task itself.
@@ -821,6 +837,39 @@ pub(crate) async fn drive_protocol(
     loop {
         let line = next_line_or_end!();
         match decode_line::<ChildToParent>(&line) {
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            Ok(ChildToParent::ModelRequest { number, prompt }) => {
+                let Some(model) = model_export.as_mut() else {
+                    return failed_outcome("worker model export is unavailable".to_owned());
+                };
+                let response = Box::pin(drive_model_request(
+                    stdout_lines,
+                    model,
+                    number,
+                    prompt,
+                    spec,
+                    io,
+                ))
+                .await;
+                let reply = match response {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        let mut outcome = failed_outcome(error.to_string());
+                        outcome.usage.tokens = model.observed_fresh_tokens();
+                        return outcome;
+                    }
+                };
+                if write_frame(stdin, &ParentToChild::ModelReply { number, reply })
+                    .await
+                    .is_err()
+                {
+                    crash_if_stream_ended!();
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            Ok(ChildToParent::ModelCancel { .. }) => {
+                return failed_outcome("worker model request ended".to_owned());
+            }
             Ok(ChildToParent::Hello { .. }) => {
                 // A second Hello is a protocol violation, not a reason to
                 // restart the handshake.
@@ -890,14 +939,29 @@ pub(crate) async fn drive_protocol(
                 // is ignored rather than trusted.
                 let continuation =
                     continuation.filter(|_| status == ChildResultStatus::BudgetExhausted);
+                let usage = from_wire_usage(usage);
+                #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+                let usage = {
+                    let mut usage = usage;
+                    if let Some(model) = &model_export {
+                        usage.tokens = usage.tokens.max(model.observed_fresh_tokens());
+                    }
+                    usage
+                };
                 return ChildRunOutcome {
                     status: from_wire_status(status),
                     text,
-                    usage: from_wire_usage(usage),
+                    usage,
                     continuation,
                 };
             }
             Err(error) => {
+                #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+                if let Some(model) = &model_export {
+                    let mut outcome = failed_outcome("malformed mounted worker frame".to_owned());
+                    outcome.usage.tokens = model.observed_fresh_tokens();
+                    return outcome;
+                }
                 return ChildRunOutcome {
                     status: ChildRunStatus::Failed {
                         reason: error.to_string(),
@@ -912,6 +976,36 @@ pub(crate) async fn drive_protocol(
 }
 
 /// A [`ChildRunStatus::Failed`] outcome with nothing else to report.
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+async fn drive_model_request(
+    input: &mut impl ProtocolLines,
+    model: &mut crate::worker_model::WorkerModelBroker,
+    number: u32,
+    prompt: harw_runtime::deployment::worker_provider::WorkerPrompt,
+    spec: &ChildRunSpec,
+    io: &dyn ChildIo,
+) -> std::io::Result<harw_runtime::deployment::worker_provider::WorkerTextReply> {
+    let mut response = std::pin::pin!(model.respond(number, prompt, &spec.cancel));
+    loop {
+        tokio::select! {
+            biased;
+            () = spec.cancel.cancelled() => return Err(std::io::Error::other("worker model request ended")),
+            line = input.next_line() => {
+                let line = line.map_err(|_| std::io::Error::other("worker control stream failed"))?
+                    .ok_or_else(|| std::io::Error::other("worker model caller disconnected"))?;
+                match decode_line::<ChildToParent>(&line) {
+                    Ok(ChildToParent::Event { sdk_event }) => io.on_event(sdk_event),
+                    Ok(ChildToParent::ModelCancel { number: cancelled }) if cancelled == number => {
+                        return Err(std::io::Error::other("worker model caller abandoned the request"));
+                    }
+                    _ => return Err(std::io::Error::other("unexpected control while the worker model was pending")),
+                }
+            }
+            result = &mut response => return result,
+        }
+    }
+}
+
 fn failed_outcome(reason: String) -> ChildRunOutcome {
     ChildRunOutcome {
         status: ChildRunStatus::Failed { reason },
@@ -1055,6 +1149,7 @@ mod tests {
         .with_brokered_worker(crate::brokered_child::BrokeredWorker {
             mode: crate::brokered_child::WorkerMode::Native,
             offline_echo: true,
+            model_export: false,
             bundle_digest: "fixture".to_owned(),
         });
         let spec = spec(harw_types::cancel::CancelToken::new());

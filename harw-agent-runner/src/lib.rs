@@ -48,6 +48,8 @@ pub mod admission;
 pub mod args;
 #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
 mod brokered_child;
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+mod worker_model;
 mod child;
 mod child_protocol;
 pub mod context;

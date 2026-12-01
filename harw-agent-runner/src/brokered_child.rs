@@ -41,6 +41,7 @@ use tokio::{
 use crate::{
     child_protocol::{FrameReadError, FrameReader},
     job_child_backend::{ProtocolLines, drive_protocol},
+    worker_model::WorkerModelBroker,
 };
 
 pub(crate) const BOOTSTRAP_PROTOCOL: &str = "local-broker-v1";
@@ -80,6 +81,7 @@ pub(crate) enum WorkerMode {
 pub(crate) struct BrokeredWorker {
     pub(crate) mode: WorkerMode,
     pub(crate) offline_echo: bool,
+    pub(crate) model_export: bool,
     pub(crate) bundle_digest: String,
 }
 
@@ -345,13 +347,19 @@ pub(crate) async fn run(
     spec: &ChildRunSpec,
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
-    let outcome = match &worker.mode {
-        WorkerMode::Native => run_attempt(worker, None, manager, workspace, spec, io).await,
-        WorkerMode::RequiredNative(native) => {
-            run_attempt(worker, Some(native), manager, workspace, spec, io).await
-        }
-        WorkerMode::RootlessContainer(image) => {
-            run_container_attempt(image, worker, manager, workspace, spec, io).await
+    let outcome = if worker.model_export && !matches!(&worker.mode, WorkerMode::RequiredNative(_)) {
+        Err(error(
+            "model export requires an enrolled native LocalBroker worker",
+        ))
+    } else {
+        match &worker.mode {
+            WorkerMode::Native => run_attempt(worker, None, manager, workspace, spec, io).await,
+            WorkerMode::RequiredNative(native) => {
+                run_attempt(worker, Some(native), manager, workspace, spec, io).await
+            }
+            WorkerMode::RootlessContainer(image) => {
+                run_container_attempt(image, worker, manager, workspace, spec, io).await
+            }
         }
     };
     match outcome {
@@ -434,6 +442,14 @@ async fn run_attempt(
     if required.is_some_and(|native| native.agent != spec.agent_id) {
         return Err(error("native worker deployment does not admit this child"));
     }
+    let model_export = if worker.model_export {
+        Some(WorkerModelBroker::prepare(spec, io)?)
+    } else {
+        if required.is_some() && !worker.offline_echo {
+            return Err(error("required worker has no admitted provider export"));
+        }
+        None
+    };
     let workspace = workspace.ok_or_else(|| error("worker needs a dedicated workspace"))?;
     let parent = worker_staging_parent(&manager.config().state_dir, workspace, uid)?;
     let staging = tempfile::Builder::new()
@@ -458,7 +474,7 @@ async fn run_attempt(
     if required.is_some() {
         command.env("HARW_EMBEDDED_TRANSPORT_PROFILE", "local-broker");
     }
-    if worker.offline_echo {
+    if worker.offline_echo && model_export.is_none() {
         command.arg("--offline-echo");
     }
     let launch = isolated_worker_launch(
@@ -528,7 +544,16 @@ async fn run_attempt(
     let expected_bundle = bundle.as_deref().unwrap_or(&worker.bundle_digest);
     let result = match broker {
         Ok(broker) => {
-            drive_attempt(broker, spec, io, expected_bundle, mount, Some(&job.status)).await
+            drive_attempt(
+                broker,
+                spec,
+                io,
+                expected_bundle,
+                mount,
+                Some(&job.status),
+                model_export,
+            )
+            .await
         }
         Err(error) => Err(error),
     };
@@ -543,11 +568,12 @@ async fn drive_attempt(
     expected_bundle: &str,
     mount: Option<ArtifactDigest>,
     record: Option<&harw_tool_job::JobStatus>,
+    model_export: Option<WorkerModelBroker>,
 ) -> Result<ChildRunOutcome, SetupError> {
     Ok(broker
         .run(
             &(record, spec, io, expected_bundle, mount),
-            |channel, (record, spec, io, expected_bundle, mount)| {
+            move |channel, (record, spec, io, expected_bundle, mount)| {
                 Box::pin(async move {
                     if let Some(bundle) = mount {
                         tokio::time::timeout(
@@ -558,12 +584,16 @@ async fn drive_attempt(
                         .map_err(io::Error::other)??;
                     }
                     let operation = channel.operation();
+                    if let Some(model) = &model_export {
+                        model.attach(operation.clone());
+                    }
                     let (read, mut write) = tokio::io::split(channel);
                     let mut reader = BrokerFrames {
                         frames: FrameReader::new(BufReader::new(read)),
                         operation,
                         expected_hello: (spec.agent_id.as_str(), *expected_bundle),
                         native_record: *record,
+                        model_export,
                     };
                     Ok(drive_protocol(&mut write, &mut reader, spec, *io).await)
                 })
@@ -632,7 +662,18 @@ async fn run_container_attempt(
             result.unwrap_or_else(|_| Err(error("container worker provisioning timed out"))),
     };
     let result = match broker {
-        Ok(broker) => drive_attempt(broker, spec, io, &deployment.bundle_digest, None, None).await,
+        Ok(broker) => {
+            drive_attempt(
+                broker,
+                spec,
+                io,
+                &deployment.bundle_digest,
+                None,
+                None,
+                None,
+            )
+            .await
+        }
         Err(error) => Err(error),
     };
     worker.finish().await?;
@@ -804,9 +845,14 @@ struct BrokerFrames<'a, R> {
     operation: WorkerIpcOperation,
     expected_hello: (&'a str, &'a str),
     native_record: Option<&'a harw_tool_job::JobStatus>,
+    model_export: Option<WorkerModelBroker>,
 }
 
 impl<R: AsyncBufRead + Unpin + Send> ProtocolLines for BrokerFrames<'_, R> {
+    fn take_model_export(&mut self) -> Option<WorkerModelBroker> {
+        self.model_export.take()
+    }
+
     async fn next_line(&mut self) -> Result<Option<String>, FrameReadError> {
         let line = self.frames.next_frame().await?;
         if line.is_some() {
@@ -965,13 +1011,51 @@ mod tests {
     #[ignore = "requires a disposable nonroot delegated cgroup and the built runner binary"]
     async fn required_native_worker_runs_through_the_real_mounted_job_owner()
     -> Result<(), SetupError> {
+        run_required_worker(false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable nonroot delegated cgroup and the built runner binary"]
+    async fn required_native_worker_consumes_the_admitted_parent_model_over_ipc()
+    -> Result<(), SetupError> {
+        run_required_worker(true).await
+    }
+
+    async fn run_required_worker(model_export: bool) -> Result<(), SetupError> {
         use harw_agent_compiler::{AgentInput, Compiler, CompilerEnv, CompilerOptions};
         use harw_command::{HostPortOptions, JobCommandPort};
-        use harw_core::child_backend::{ChildAnswerFuture, ChildBackend, ChildBackendRights};
+        use harw_core::child_backend::{
+            ChildAnswerFuture, ChildBackend, ChildBackendRights, ChildModelAdmission,
+            ChildModelExport, ChildModelRoute,
+        };
         use harw_types::{SessionId, cancel::CancelToken};
 
-        struct NoInteractions;
-        impl ChildIo for NoInteractions {
+        struct FixtureIo {
+            parent: SessionId,
+            child: SessionId,
+            role: String,
+            model_export: bool,
+        }
+
+        impl ChildIo for FixtureIo {
+            fn model_export(&self, admission: ChildModelAdmission) -> Option<ChildModelExport> {
+                self.model_export.then(|| ChildModelExport {
+                    route: ChildModelRoute {
+                        provider: Arc::new(harw_core::EchoModelProvider::new(
+                            "encrypted parent model export",
+                        )),
+                        provider_id: None,
+                        model_id: None,
+                        output_cap: 256,
+                    },
+                    admission,
+                    root: self.parent.clone(),
+                    parent: self.parent.clone(),
+                    child: self.child.clone(),
+                    role: self.role.clone(),
+                })
+            }
+
             fn on_event(&self, _: serde_json::Value) {}
 
             fn on_question<'a>(&'a self, _: String, _: String) -> ChildAnswerFuture<'a> {
@@ -1070,25 +1154,36 @@ admitted = ["fs.read"]
             .with_brokered_worker(BrokeredWorker {
                 mode: WorkerMode::RequiredNative(enrolled),
                 offline_echo: true,
+                model_export,
                 bundle_digest: ArtifactDigest::of(b"independent parent").to_string(),
             });
         let parent = SessionId::new();
+        let child = SessionId::new();
+        let caller = FixtureIo {
+            parent: parent.clone(),
+            child: child.clone(),
+            role: worker_agent.clone(),
+            model_export,
+        };
         let outcome = tokio::time::timeout(
             Duration::from_secs(40),
             backend.run(
                 ChildRunSpec {
-                    child: SessionId::new(),
+                    child,
                     parent: parent.clone(),
                     agent_id: worker_agent,
                     task: "mounted worker echo".to_owned(),
                     context: None,
                     continue_from: None,
                     rights: ChildBackendRights::default(),
-                    budget: None,
+                    budget: model_export.then(|| harw_agent_dsl::ir_v2::Budget {
+                        max_tokens: Some(4096),
+                        ..Default::default()
+                    }),
                     live_mode: false,
                     cancel: CancelToken::new(),
                 },
-                &NoInteractions,
+                &caller,
             ),
         )
         .await?;
@@ -1125,7 +1220,12 @@ admitted = ["fs.read"]
             ))
             .into());
         }
-        assert_eq!(outcome.text.as_deref(), Some("offline echo"));
+        let expected = if model_export {
+            "encrypted parent model export"
+        } else {
+            "offline echo"
+        };
+        assert_eq!(outcome.text.as_deref(), Some(expected));
         assert!(record.meta.state.is_terminal());
         assert!(ready);
         assert!(handoff);

@@ -1862,6 +1862,24 @@ impl RuntimeAssemblyBuilder {
         let model_source = model.ok_or_else(|| RuntimeError::Provider {
             detail: "no model source was given to the runtime builder".to_owned(),
         })?;
+        let model_source =
+            if embedded_transport == Some(crate::deployment::TransportProfile::LocalBroker) {
+                match spec
+                    .embedded
+                    .as_deref()
+                    .and_then(crate::EmbeddedAgent::worker_model)
+                {
+                    Some(provider) => ModelSource::Override(provider),
+                    None if matches!(&model_source, ModelSource::Echo(_)) => model_source,
+                    None => {
+                        return Err(RuntimeError::Provider {
+                            detail: "the mounted worker has no admitted model export".into(),
+                        });
+                    }
+                }
+            } else {
+                model_source
+            };
         let stores = stores.ok_or_else(|| RuntimeError::Store {
             detail: "no stores were given to the runtime builder".to_owned(),
         })?;
@@ -2927,6 +2945,16 @@ impl RuntimeAssemblyBuilder {
                 root_session_id: &root_session_id,
                 root_model_id: root_model_id.clone(),
                 offline_echo,
+                #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+                child_model_exports: spec.child_backend.as_ref().and_then(|_| {
+                    crate::deployment::worker_provider::parent_export_factory(
+                        Arc::clone(&config),
+                        spec.home.clone(),
+                        secret_resolver.clone(),
+                        offline_echo.then(|| Arc::clone(&default_tree_model)),
+                        source_is_configured,
+                    )
+                }),
                 spawn_context: &spawn_context,
                 reasoning_effort: spec.reasoning_effort,
                 activation: &activation,
@@ -6600,6 +6628,8 @@ struct SpawnerInputs<'a> {
     /// `true` bei [`ModelSource::Echo`]: Kind-Fenster ohne bekanntes Modell
     /// sind dann [`OFFLINE_ECHO_CONTEXT_WINDOW_TOKENS`] ([`session_model_limits`]).
     offline_echo: bool,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    child_model_exports: Option<harw_core::child_backend::ChildModelExportFactory>,
     /// Der eine Spawn-Kontext des Laufs (Sandbox, Trace, Decke).
     spawn_context: &'a SpawnContext,
     /// Der gewählte Reasoning-Effort, falls einer gesetzt ist.
@@ -6705,6 +6735,8 @@ fn build_spawner(
         root_session_id,
         root_model_id,
         offline_echo,
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        child_model_exports,
         spawn_context,
         reasoning_effort,
         activation,
@@ -6947,6 +6979,10 @@ fn build_spawner(
     // Welle 3C: ein gesetztes `RuntimeSpec::child_backend` lässt jedes über
     // diesen Spawner admittierte Kind über dieses `ChildBackend` laufen
     // (z. B. `harw-agent-runner`s `JobChildBackend`) statt in-process.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if let Some(exports) = child_model_exports {
+        spawner = spawner.with_child_model_exports(exports);
+    }
     if let Some(backend) = child_backend {
         // Welle 6: der Freigabemodus der Wurzel, damit ein Job-Kind
         // `full_access` nur erbt, wenn die Wurzel gerade Full Access hat.

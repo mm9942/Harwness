@@ -59,7 +59,10 @@ pub(crate) enum ChildBrokerDeployment {
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     MountedAttempt,
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-    Enabled(crate::brokered_child::WorkerMode),
+    Enabled {
+        mode: crate::brokered_child::WorkerMode,
+        model_export: bool,
+    },
 }
 
 /// Resolves deployment policy before any job-backed child can start.
@@ -74,9 +77,29 @@ pub(crate) fn configured_child_broker(
         )),
         Ok("local-broker") => {
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-            return crate::brokered_child::WorkerMode::from_deployment(&agent.digest().to_string())
-                .map(ChildBrokerDeployment::Enabled)
-                .map_err(|error| RunnerError::Usage(error.to_string()));
+            {
+                let mode =
+                    crate::brokered_child::WorkerMode::from_deployment(&agent.digest().to_string())
+                        .map_err(|error| RunnerError::Usage(error.to_string()))?;
+                let model_export =
+                    match std::env::var("HARW_EMBEDDED_CHILD_PROVIDER_EXPORT").as_deref() {
+                        Err(std::env::VarError::NotPresent) => false,
+                        Ok("text-v1") => true,
+                        _ => {
+                            return Err(RunnerError::Usage(
+                                "unknown embedded child provider export configuration".into(),
+                            ));
+                        }
+                    };
+                if model_export
+                    && !matches!(&mode, crate::brokered_child::WorkerMode::RequiredNative(_))
+                {
+                    return Err(RunnerError::Usage(
+                        "model export requires an enrolled native LocalBroker worker".into(),
+                    ));
+                }
+                Ok(ChildBrokerDeployment::Enabled { mode, model_export })
+            }
             #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
             Err(RunnerError::Usage(
                 "local-broker child transport is unavailable".to_owned(),
@@ -265,11 +288,12 @@ impl RunnerContext {
             None => backend,
         };
         #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-        if let ChildBrokerDeployment::Enabled(mode) = &self.brokered_children {
+        if let ChildBrokerDeployment::Enabled { mode, model_export } = &self.brokered_children {
             return Ok(Arc::new(backend.with_brokered_worker(
                 crate::brokered_child::BrokeredWorker {
                     mode: mode.clone(),
                     offline_echo: self.args.offline_echo,
+                    model_export: *model_export,
                     bundle_digest: self.agent.digest().to_string(),
                 },
             )));

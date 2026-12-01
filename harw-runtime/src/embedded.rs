@@ -246,6 +246,37 @@ impl EmbeddedAgent {
             .and_then(|evidence| evidence.turn_token(&self.digest, self.root_id()))
     }
 
+    /// Attaches the adapter selected on the exact authenticated worker link.
+    ///
+    /// # Errors
+    /// The mount is absent, retired, or already has a model route.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub fn install_worker_model(
+        &self,
+        provider: std::sync::Arc<dyn harw_core::ModelProvider>,
+    ) -> RuntimeResult<()> {
+        let missing = || RuntimeError::Config {
+            detail: "worker model export is absent, retired or already installed".into(),
+        };
+        self.worker_mount
+            .as_ref()
+            .ok_or_else(missing)?
+            .install_model(&self.digest, self.root_id(), provider)
+            .map_err(|_| missing())
+    }
+
+    /// The model installed on this artifact's exact live worker link.
+    #[must_use]
+    pub fn worker_model(&self) -> Option<std::sync::Arc<dyn harw_core::ModelProvider>> {
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        return self
+            .worker_mount
+            .as_ref()?
+            .model(&self.digest, self.root_id());
+        #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+        None
+    }
+
     /// Selects a bundled agent as the root while retaining the parent's
     /// current permission ceiling.
     ///
