@@ -58,3 +58,41 @@ internal fun remoteTerminalInput(text: String, ctrl: Boolean = false, alt: Boole
     val payload = if (alt) "\u001b$input" else input
     return payload.toByteArray(Charsets.UTF_8).takeIf { it.size <= bound }
 }
+
+internal data class TerminalModifiers(
+    val ctrl: Boolean = false,
+    val alt: Boolean = false,
+    val shift: Boolean = false,
+)
+
+internal fun terminalTypedText(text: String, keys: TerminalModifiers): ByteArray? {
+    val shifted = if (keys.shift && text.length == 1 && text[0] in 'a'..'z') text.uppercase() else text
+    return remoteTerminalInput(shifted, keys.ctrl, keys.alt)
+}
+
+internal fun terminalSpecialKey(key: TerminalKey, applicationCursor: Boolean, keys: TerminalModifiers): ByteArray? {
+    val modifier = 1 + (if (keys.shift) 1 else 0) + (if (keys.alt) 2 else 0) + (if (keys.ctrl) 4 else 0)
+    val navigation = when (key) {
+        TerminalKey.Up -> "A"
+        TerminalKey.Down -> "B"
+        TerminalKey.Right -> "C"
+        TerminalKey.Left -> "D"
+        TerminalKey.Home -> "H"
+        TerminalKey.End -> "F"
+        else -> null
+    }
+    val numbered = when (key) {
+        TerminalKey.Delete -> 3
+        TerminalKey.PageUp -> 5
+        TerminalKey.PageDown -> 6
+        else -> null
+    }
+    val code = when {
+        modifier > 1 && navigation != null -> "\u001b[1;$modifier$navigation"
+        modifier > 1 && numbered != null -> "\u001b[$numbered;$modifier~"
+        key == TerminalKey.Tab && keys.shift -> "\u001b[Z"
+        key == TerminalKey.Backspace && keys.ctrl -> "\b"
+        else -> remoteTerminalKey(key, applicationCursor)
+    }
+    return remoteTerminalInput(code, alt = keys.alt && (navigation == null && numbered == null))
+}

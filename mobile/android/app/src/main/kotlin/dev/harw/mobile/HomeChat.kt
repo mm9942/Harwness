@@ -13,8 +13,9 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.SmartToy
-import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.ListAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -161,7 +162,7 @@ private fun HomeShortcutStack(
                     HomeShortcutLabel(Icons.Outlined.SmartToy, stringResource(R.string.directory_cloud_assistant), cloudShortcutDetail(shortcut, R.string.directory_on_server))
                 }
                 HomeAction.Settings -> HomeAccentShortcut(onClick = onSettings, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.Settings, stringResource(R.string.directory_settings))
+                    HomeShortcutLabel(Icons.Rounded.Settings, stringResource(R.string.directory_settings))
                 }
                 HomeAction.Library -> HomeAccentShortcut(onClick = onLibrary, enabled = shortcut.enabled) {
                     HomeShortcutLabel(Icons.Outlined.Bookmarks, stringResource(R.string.directory_library), if (shortcut.enabled) stringResource(R.string.directory_local_encrypted) else stringResource(R.string.directory_local_profile_only))
@@ -170,13 +171,13 @@ private fun HomeShortcutStack(
                     HomeShortcutLabel(Icons.Outlined.Bookmarks, stringResource(R.string.directory_cloud_library), cloudShortcutDetail(shortcut, R.string.directory_on_gateway))
                 }
                 HomeAction.CloudFiles -> HomeAccentShortcut(onClick = onCloudFiles, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.Folder, stringResource(R.string.cloud_files_title))
+                    HomeShortcutLabel(Icons.Outlined.Folder, stringResource(R.string.cloud_files_shortcut))
                 }
                 HomeAction.OperatorCommands -> HomeAccentShortcut(onClick = onOperatorCommands, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.Terminal, stringResource(R.string.operator_commands_title))
+                    HomeShortcutLabel(Icons.Outlined.ListAlt, stringResource(R.string.operator_commands_shortcut))
                 }
                 HomeAction.RemoteTerminal -> HomeAccentShortcut(onClick = onRemoteTerminal, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.Terminal, stringResource(R.string.remote_terminal_title))
+                    HomeShortcutLabel(Icons.Outlined.Terminal, stringResource(R.string.remote_terminal_shortcut))
                 }
                 HomeAction.NewSession -> HomeAccentShortcut(onClick = onNewSession, enabled = shortcut.enabled) {
                     HomeShortcutLabel(Icons.Outlined.Add, stringResource(R.string.directory_new_session))

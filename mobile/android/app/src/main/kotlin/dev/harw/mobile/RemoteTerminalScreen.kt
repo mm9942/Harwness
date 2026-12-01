@@ -2,28 +2,35 @@ package dev.harw.mobile
 
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,21 +39,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customAccessibilityActions
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -54,36 +64,27 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.delay
 import uniffi.harw_mobile_ffi.MobileTerminalPhase
 import uniffi.harw_mobile_ffi.MobileTerminalStatus
 
 @Composable
 internal fun RemoteTerminalScreen(visit: RemoteTerminalVisit, onBack: () -> Unit) {
-    BackHandler {
-        if (visit.active != null) visit.showSources() else onBack()
-    }
-    Column(Modifier.fillMaxSize().imePadding()) {
-        HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = visit::showSources) { Text("Sources") }
-            for (tab in visit.tabs) key(tab.key) {
-                val label = "${tab.number} · ${tab.status.nodeId}"
-                if (visit.active === tab) Button(onClick = {}, enabled = false) { Text(label) }
-                else OutlinedButton(onClick = { visit.focus(tab) }) { Text(label) }
-            }
-        }
-        val tab = visit.active
+    val tab = visit.active
+    BackHandler(enabled = tab == null, onBack = onBack)
+    Column(Modifier.fillMaxSize().imePadding().background(TerminalBackground)) {
         if (tab == null) {
+            HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
+            TerminalTabRow(visit, Modifier.fillMaxWidth().padding(horizontal = 10.dp))
             TerminalSources(visit, Modifier.weight(1f))
         } else {
-            key(tab.key) { TerminalWindow(visit, tab, Modifier.weight(1f)) }
+            key(tab.key) { TerminalWindow(visit, tab, onBack, Modifier.weight(1f)) }
         }
     }
     visit.plan?.let { plan ->
@@ -179,69 +180,243 @@ private fun TerminalReceipt(status: MobileTerminalStatus, modifier: Modifier = M
 }
 
 @Composable
-private fun TerminalWindow(visit: RemoteTerminalVisit, tab: RemoteTerminalVisit.Tab, modifier: Modifier) {
+private fun TerminalTabRow(visit: RemoteTerminalVisit, modifier: Modifier = Modifier) {
+    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        TerminalControl("Sources", onClick = visit::showSources)
+        for (tab in visit.tabs) key(tab.key) {
+            TerminalControl("${tab.number} · ${tab.status.nodeId}", selected = visit.active === tab) {
+                if (visit.active !== tab) visit.focus(tab)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TerminalControl(label: String, description: String? = null, selected: Boolean = false, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.height(48.dp).semantics {
+            if (description != null) contentDescription = description
+        },
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Box(Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun TerminalWindow(
+    visit: RemoteTerminalVisit,
+    tab: RemoteTerminalVisit.Tab,
+    onBack: () -> Unit,
+    modifier: Modifier,
+) {
     val ticket = visit.writer
     val status = tab.status
-    var receiptLaidOut by remember(ticket) { mutableStateOf(false) }
-    LaunchedEffect(ticket, receiptLaidOut) {
-        if (ticket != null && receiptLaidOut) {
+    var controls by remember { mutableStateOf(false) }
+    var info by remember { mutableStateOf(false) }
+    var keyboardRequest by remember(ticket) { mutableStateOf(false) }
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    var ime by remember(ticket) { mutableStateOf<TerminalImeView?>(null) }
+    var modifiers by remember(ticket) { mutableStateOf(TerminalModifiers()) }
+    var receiptLaidOut by remember(ticket, status.requestId, status.writerEpoch) { mutableStateOf(false) }
+    val startGate = ticket != null && !visit.inputReady && status.phase == MobileTerminalPhase.ATTACHED
+    val clipboard = LocalClipboardManager.current
+    LaunchedEffect(ticket, receiptLaidOut, status.requestId, status.writerEpoch) {
+        if (ticket != null && receiptLaidOut && startGate) {
             withFrameNanos {}
             withFrameNanos {}
             visit.displayed(ticket, status)
         }
     }
-    val density = LocalDensity.current
-    val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 17.sp, textDirection = TextDirection.Ltr)
-    val measurer = rememberTextMeasurer()
-    val glyph = measurer.measure(AnnotatedString("M"), style = style).size
-    val clipboard = LocalClipboardManager.current
-    Column(modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-        TerminalReceipt(status, Modifier.onGloballyPositioned {
-            val clipped = it.boundsInWindow()
-            receiptLaidOut = it.size.height > 0 && it.size.width > 0 &&
-                clipped.height + 0.5f >= it.size.height && clipped.width + 0.5f >= it.size.width
-        })
-        tab.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (status.phase == MobileTerminalPhase.ATTACHED) {
-                TextButton(onClick = { visit.detach(tab) }) { Text("Detach") }
-            }
-            TextButton(onClick = { visit.disconnect(tab) }) { Text("Disconnect tab") }
-            if (tab.screen != null) {
-                TextButton(onClick = { visit.copyText(tab)?.let { clipboard.setText(AnnotatedString(it)) } }) { Text("Copy screen") }
-            }
+    LaunchedEffect(keyboardRequest, info) {
+        if (keyboardRequest && !info) {
+            withFrameNanos {}
+            ime?.openKeyboard()
+            keyboardRequest = false
         }
-        val snapshot = tab.screen
-        if (snapshot != null) {
-            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().clipToBounds().background(TerminalBackground)) {
-                val rowHeight = with(density) { glyph.height.coerceAtLeast(1).toDp() }
-                val cols = with(density) { (maxWidth.toPx() / glyph.width.coerceAtLeast(1)).toInt() }.coerceIn(12, 160).toUShort()
-                val rows = with(density) { (maxHeight.toPx() / glyph.height.coerceAtLeast(1)).toInt() }.coerceIn(4, 64).toUShort()
-                LaunchedEffect(ticket, visit.inputReady, rows, cols) {
-                    if (ticket != null && visit.inputReady) visit.resize(ticket, rows, cols)
-                }
-                Column(Modifier.fillMaxSize().pointerInput(ticket, rowHeight) {
-                    var displacement = 0f
-                    detectVerticalDragGestures(
-                        onDragStart = { displacement = 0f },
-                        onVerticalDrag = { _, amount -> displacement += amount },
-                        onDragEnd = {
-                            val lines = (displacement / rowHeight.toPx()).toInt().coerceIn(-200, 200)
-                            if (ticket != null && lines != 0) visit.scroll(ticket, lines.toShort())
+    }
+    BackHandler {
+        when {
+            info -> info = false
+            controls -> controls = false
+            else -> visit.showSources()
+        }
+    }
+    fun toggleControls() {
+        controls = !controls
+        if (!controls) info = false
+    }
+    val snapshot = tab.screen
+    val applicationCursor = snapshot?.applicationCursor == true
+    fun send(bytes: ByteArray?) {
+        if (ticket != null && bytes != null) visit.send(ticket, bytes)
+    }
+    fun sendText(text: String, keys: TerminalModifiers = modifiers) {
+        send(terminalTypedText(text, keys))
+        modifiers = TerminalModifiers()
+    }
+    fun sendKey(key: TerminalKey, keys: TerminalModifiers = modifiers) {
+        send(terminalSpecialKey(key, applicationCursor, keys))
+        modifiers = TerminalModifiers()
+    }
+
+    val targetInset = if (controls) 60.dp else 0.dp
+    val inset by animateDpAsState(targetInset, tween(durationMillis = 180), label = "terminal-controls")
+    Column(modifier.fillMaxWidth().background(TerminalBackground)) {
+        if (startGate) {
+            TerminalReceipt(status, Modifier.padding(12.dp).onGloballyPositioned {
+                val clipped = it.boundsInWindow()
+                receiptLaidOut = it.size.height > 0 && it.size.width > 0 &&
+                    clipped.height + 0.5f >= it.size.height && clipped.width + 0.5f >= it.size.width
+            })
+        }
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+            TerminalViewport(
+                visit, tab, Modifier.fillMaxSize().padding(top = inset),
+                geometrySettled = inset == targetInset,
+                onTap = ::toggleControls,
+                onKeyboard = { ime?.openKeyboard() },
+                canType = ticket != null && visit.inputReady,
+            )
+            if (ticket != null && visit.inputReady && status.phase == MobileTerminalPhase.ATTACHED) {
+                key(ticket) {
+                    AndroidView(
+                        modifier = Modifier.align(Alignment.BottomStart).size(1.dp),
+                        factory = { context -> TerminalImeView(context).also { ime = it } },
+                        update = { view ->
+                            view.onCommit = { sendText(it) }
+                            view.onBackspace = { sendKey(TerminalKey.Backspace) }
+                            view.onEnter = { sendKey(TerminalKey.Enter) }
+                            view.onHardwareKey = hardware@{ event ->
+                                val keys = modifiers.with(event)
+                                val special = physicalTerminalKey(event.keyCode)
+                                if (special != null) {
+                                    sendKey(special, keys)
+                                    return@hardware true
+                                }
+                                val cp = event.getUnicodeChar(if (event.isShiftPressed) AndroidKeyEvent.META_SHIFT_ON else 0)
+                                if (cp <= 0 || !Character.isValidCodePoint(cp)) return@hardware false
+                                sendText(String(Character.toChars(cp)), keys)
+                                true
+                            }
                         },
                     )
-                }) {
-                    for (row in snapshot.rows) {
-                        Text(styled(row), modifier = Modifier.fillMaxWidth().height(rowHeight), style = style, softWrap = false, maxLines = 1)
+                }
+            }
+            if (inset > 0.dp) {
+                Box(Modifier.fillMaxWidth().height(inset).clipToBounds()) {
+                    Row(
+                        Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        TerminalControl("←", description = "Leave terminal", onClick = onBack)
+                        TerminalTabRow(visit, Modifier.weight(1f))
+                        TerminalControl("ⓘ", description = "Terminal connection details", selected = info) { info = !info }
+                        Text("Onion", Modifier.padding(horizontal = 3.dp), color = MaterialTheme.colorScheme.tertiary,
+                            style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
-            if (snapshot.scrollback > 0u) Text("Scrollback · ${snapshot.scrollback} rows above live view", style = MaterialTheme.typography.bodySmall)
         }
-        if (ticket != null && visit.inputReady && status.phase == MobileTerminalPhase.ATTACHED) {
-            key(ticket) { TerminalKeyboard(visit, ticket, snapshot?.applicationCursor == true) }
-        } else if (status.phase == MobileTerminalPhase.ATTACHED) {
-            Text("Waiting for the terminal receipt and writer epoch to be displayed.")
+        if (ticket != null && visit.inputReady && keyboardVisible) {
+            TerminalAccessoryBar(
+                modifiers, onModifiers = { modifiers = it },
+                onKey = { sendKey(it) },
+                onPaste = { clipboard.getText()?.text?.let { sendText(it, TerminalModifiers()) } },
+            )
+        }
+    }
+    if (info) {
+        AlertDialog(
+            onDismissRequest = { info = false },
+            title = { Text(if (status.phase == MobileTerminalPhase.ATTACHED) "Attached PTY" else "Terminal details") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    TerminalReceipt(status)
+                    tab.notice?.let { Text(it) }
+                    val scrollback = snapshot?.scrollback ?: 0u.toUShort()
+                    if (scrollback > 0u) Text("Scrollback · ${scrollback} rows above live view")
+                    if (ticket != null && visit.inputReady) {
+                        TextButton(onClick = { info = false; keyboardRequest = true }) { Text("Keyboard") }
+                    }
+                    if (status.phase == MobileTerminalPhase.ATTACHED) {
+                        TextButton(onClick = { info = false; visit.detach(tab) }) { Text("Detach") }
+                    }
+                    TextButton(onClick = { info = false; visit.disconnect(tab) }) { Text("Disconnect tab") }
+                    if (snapshot != null) {
+                        TextButton(onClick = { visit.copyText(tab)?.let { clipboard.setText(AnnotatedString(it)) } }) {
+                            Text("Copy screen")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { info = false }) { Text("Close") } },
+        )
+    }
+}
+
+@Composable
+private fun TerminalViewport(
+    visit: RemoteTerminalVisit,
+    tab: RemoteTerminalVisit.Tab,
+    modifier: Modifier,
+    geometrySettled: Boolean,
+    onTap: () -> Unit,
+    onKeyboard: () -> Unit,
+    canType: Boolean,
+) {
+    val ticket = visit.writer
+    val snapshot = tab.screen
+    val density = LocalDensity.current
+    val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 17.sp, textDirection = TextDirection.Ltr)
+    val glyph = rememberTextMeasurer().measure(AnnotatedString("M"), style = style).size
+    val tap by rememberUpdatedState(onTap)
+    val keyboard by rememberUpdatedState(onKeyboard)
+    BoxWithConstraints(
+        modifier.background(TerminalBackground).clipToBounds()
+            .semantics {
+                contentDescription = "Terminal"
+                onClick(label = "Show or hide terminal controls") { tap(); true }
+                if (canType) {
+                    customAccessibilityActions = listOf(CustomAccessibilityAction("Show terminal keyboard") { keyboard(); true })
+                }
+            }
+            .pointerInput(canType) {
+                detectTapGestures(onTap = { tap() }, onDoubleTap = if (canType) ({ keyboard() }) else null)
+            },
+    ) {
+        val rowHeight = with(density) { glyph.height.coerceAtLeast(1).toDp() }
+        val cols = with(density) { (maxWidth.toPx() / glyph.width.coerceAtLeast(1)).toInt() }.coerceIn(12, 160).toUShort()
+        val rows = with(density) { (maxHeight.toPx() / glyph.height.coerceAtLeast(1)).toInt() }.coerceIn(4, 64).toUShort()
+        LaunchedEffect(ticket, canType, geometrySettled, rows, cols) {
+            if (ticket != null && canType && geometrySettled) {
+                delay(110) // Coalesce the control/IME animation into one settled geometry.
+                visit.resize(ticket, rows, cols)
+            }
+        }
+        Column(Modifier.fillMaxSize().pointerInput(ticket, rowHeight) {
+            var displacement = 0f
+            detectVerticalDragGestures(
+                onDragStart = { displacement = 0f },
+                onVerticalDrag = { _, amount -> displacement += amount },
+                onDragEnd = {
+                    val lines = (displacement / rowHeight.toPx()).toInt().coerceIn(-200, 200)
+                    if (ticket != null && lines != 0) visit.scroll(ticket, lines.toShort())
+                },
+            )
+        }) {
+            if (snapshot != null) {
+                for (row in snapshot.rows) {
+                    Text(styled(row), modifier = Modifier.fillMaxWidth().height(rowHeight), style = style, color = TerminalForeground, softWrap = false, maxLines = 1)
+                }
+            } else {
+                tab.notice?.let { Text(it, Modifier.padding(12.dp), color = TerminalForeground) }
+            }
         }
     }
 }
@@ -268,54 +443,29 @@ private fun styled(row: RemoteTerminalVisit.Row): AnnotatedString = buildAnnotat
 }
 
 @Composable
-private fun TerminalKeyboard(visit: RemoteTerminalVisit, ticket: RemoteTerminalInputGate.Ticket<RemoteTerminalVisit.Tab>, applicationCursor: Boolean) {
-    val clipboard = LocalClipboardManager.current
-    var ime by remember { mutableStateOf(TextFieldValue()) }
-    var ctrl by remember { mutableStateOf(false) }
-    var alt by remember { mutableStateOf(false) }
-    fun send(text: String, control: Boolean = ctrl, alternate: Boolean = alt) {
-        ime = TextFieldValue()
-        ctrl = false
-        alt = false
-        val bytes = remoteTerminalInput(text, control, alternate) ?: return
-        visit.send(ticket, bytes)
-    }
-    fun key(key: TerminalKey) { send(remoteTerminalKey(key, applicationCursor), control = false) }
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TextButton(onClick = { ctrl = !ctrl }) { Text(if (ctrl) "Ctrl on" else "Ctrl") }
-        TextButton(onClick = { alt = !alt }) { Text(if (alt) "Alt on" else "Alt") }
-        TextButton(onClick = { clipboard.getText()?.text?.let { send(it, control = false, alternate = false) } }) { Text("Paste") }
-        for ((label, code) in listOf("Esc" to TerminalKey.Escape, "Tab" to TerminalKey.Tab, "Enter" to TerminalKey.Enter,
-            "Backspace" to TerminalKey.Backspace, "↑" to TerminalKey.Up, "↓" to TerminalKey.Down,
-            "←" to TerminalKey.Left, "→" to TerminalKey.Right)) {
-            TextButton(onClick = { key(code) }) { Text(label) }
+private fun TerminalAccessoryBar(
+    keys: TerminalModifiers,
+    onModifiers: (TerminalModifiers) -> Unit,
+    onKey: (TerminalKey) -> Unit,
+    onPaste: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        TerminalControl("Ctrl", selected = keys.ctrl) { onModifiers(keys.copy(ctrl = !keys.ctrl)) }
+        TerminalControl("Alt", selected = keys.alt) { onModifiers(keys.copy(alt = !keys.alt)) }
+        TerminalControl("Shift", selected = keys.shift) { onModifiers(keys.copy(shift = !keys.shift)) }
+        for ((label, code) in listOf(
+            "Del" to TerminalKey.Delete, "←" to TerminalKey.Left, "↑" to TerminalKey.Up,
+            "↓" to TerminalKey.Down, "→" to TerminalKey.Right, "Esc" to TerminalKey.Escape,
+            "Tab" to TerminalKey.Tab, "Home" to TerminalKey.Home, "End" to TerminalKey.End,
+            "PgUp" to TerminalKey.PageUp, "PgDn" to TerminalKey.PageDown, "Enter" to TerminalKey.Enter,
+        )) {
+            TerminalControl(label) { onKey(code) }
         }
+        TerminalControl("Paste", onClick = onPaste)
     }
-    OutlinedTextField(
-        value = ime,
-        onValueChange = { changed ->
-            ime = changed
-            if (changed.composition == null && changed.text.isNotEmpty()) send(changed.text)
-        },
-        modifier = Modifier.fillMaxWidth().onFocusChanged { if (!it.isFocused) ime = TextFieldValue() }.onPreviewKeyEvent { event ->
-            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-            val native = event.nativeKeyEvent
-            val special = physicalTerminalKey(native.keyCode)
-            if (special != null) {
-                send(remoteTerminalKey(special, applicationCursor), control = false, alternate = native.isAltPressed || alt)
-                return@onPreviewKeyEvent true
-            }
-            if (!native.isCtrlPressed && !native.isAltPressed) return@onPreviewKeyEvent false
-            val codePoint = native.getUnicodeChar(if (native.isShiftPressed) AndroidKeyEvent.META_SHIFT_ON else 0)
-            if (!Character.isValidCodePoint(codePoint) || codePoint <= 0) return@onPreviewKeyEvent false
-            send(String(Character.toChars(codePoint)), control = native.isCtrlPressed || ctrl, alternate = native.isAltPressed || alt)
-            true
-        },
-        label = { Text("Terminal input") },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, autoCorrectEnabled = false),
-        keyboardActions = KeyboardActions(onDone = { key(TerminalKey.Enter) }),
-    )
 }
 
 private fun physicalTerminalKey(keyCode: Int): TerminalKey? = when (keyCode) {

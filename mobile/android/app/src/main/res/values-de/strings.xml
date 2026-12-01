@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="cloud_files_shortcut">Dateien</string>
+    <string name="remote_terminal_shortcut">Shell</string>
+    <string name="operator_commands_shortcut">Befehle</string>
     <string name="operator_commands_title">Operator-Befehle</string>
     <string name="remote_terminal_title">Remote-Terminal</string>
     <string name="operator_commands_review_target">Entwurf zur Prüfung für</string>
