@@ -435,6 +435,7 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
     // Werkzeug-Spezifikationen, gebündelte Skill-Manifeste); kein Workspace,
     // kein Netz, kein Sitzungszustand, kein Sandbox-Recht.
     "tool.index",
+    harw_tools::spec::TOOL_DESCRIBE_NAME,
     // Bewusst entfernt (W1-05, Register F-014, G-003, G-004, F-043, G-068):
     // - `plan`, `goal`: deklarieren `model_tool(approval = "always")` und
     //   mutieren PlanStore bzw. Ziel; die Auto-Freigabe überstimmte die

@@ -205,6 +205,7 @@ pub fn run(root: &Path, args: &TreeArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "fsread.tree",
     description = "Renders a directory tree of the workspace like tree: -L max_depth (default 3, max 16), -d dirs_only, -a all, bounded by limit (default 500, hard 5000). Use when you need the layout of a project instead of running tree or many ls calls. Returns JSON {tree: text, entries:[{path,depth,type}], directories, files, truncated}. Symlinks are shown as 'name -> target' and never entered; secret directories (.ssh, ...) are not descended.",
+    model_description = "Shows workspace directory layout. Depth defaults to 3 (max 16), entries to 500 (max 5000). Shows symlinks without entering them. Skips secret directories.",
     permission = "read_workspace",
     parallel_safe,
     skill = "fsread-tools"

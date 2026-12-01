@@ -2,10 +2,10 @@
 
 use super::{
     AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, PreparedApprovals, TOOL_CALL_REFUSED_PREFIX,
-    TurnControl, apply_tool_guard, check_approval, emit, find_parallel_executor, handoff_role,
-    message_resume_handoff, missing_tool_execution_context_result, notify_tool_outcome,
-    notify_tool_progress, output_to_result, persist_last, session_guard_applies,
-    tool_execution_context, wire_placement,
+    TurnControl, apply_tool_guard, attach_tool_description, check_approval, emit,
+    find_parallel_executor, handoff_role, message_resume_handoff,
+    missing_tool_execution_context_result, notify_tool_outcome, notify_tool_progress,
+    output_to_result, persist_last, session_guard_applies, tool_execution_context, wire_placement,
 };
 use crate::cancel::CancelReason;
 use crate::error::{CoreError, CoreResult};
@@ -252,8 +252,7 @@ pub(super) async fn try_execute_parallel_calls(
             }
             continue;
         };
-        let execution_context = execution_context
-            .clone()
+        let execution_context = attach_tool_description(session, execution_context.clone(), &call)
             .with_lifetime_guard(permit.lifetime_guard());
         let tool_name = call.name.to_string();
         let tool_span = tracing::info_span!(target: "harw_core::turn_loop", "tool.call", tool_name = %tool_name);

@@ -2241,6 +2241,44 @@ fn append_hint(result: &mut ToolCallResult, hint: &str) {
     }
 }
 
+/// Attach only the requested, currently active provider metadata. Catalog
+/// references and tool arguments cannot select another session or grant rights.
+fn attach_tool_description(
+    session: &AgentSession,
+    context: ToolExecutionContext,
+    call: &ToolCall,
+) -> ToolExecutionContext {
+    if call.name.as_str() != harw_tools::spec::TOOL_DESCRIBE_NAME {
+        return context;
+    }
+    let Some(name) = call
+        .arguments
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return context;
+    };
+    let name = ToolName::new(name);
+    let spec = session
+        .registry()
+        .tool_providers()
+        .iter()
+        .find_map(|provider| {
+            if !tool_enabled(session, provider.as_ref(), &name) {
+                return None;
+            }
+            let spec = provider
+                .tools()
+                .into_iter()
+                .find(|spec| spec.name() == name.as_str())?;
+            provider.tool_source_is_current().then_some(spec)
+        });
+    match spec {
+        Some(spec) => context.with_described_tool(spec),
+        None => context,
+    }
+}
+
 /// Builds the authority passed across the final tool-execution boundary.
 ///
 /// This is deliberately derived from session state rather than `TurnInput`
@@ -3138,7 +3176,8 @@ async fn resume_after_approval_with_store(
                                     control.cancel_token(),
                                 ) {
                                     Ok(execution_context) => {
-                                        let execution_context = execution_context.with_lifetime_guard(permit.lifetime_guard());
+                                        let execution_context = attach_tool_description(session, execution_context, &pending.call)
+                                            .with_lifetime_guard(permit.lifetime_guard());
                                         let started = std::time::Instant::now();
                                         let (outcome, placement) = tokio::select! {
                                             biased;
@@ -4464,7 +4503,8 @@ async fn drive_turn(
                             control.cancel_token(),
                         ) {
                             Ok(execution_context) => {
-                                let execution_context = execution_context.with_lifetime_guard(permit.lifetime_guard());
+                                let execution_context = attach_tool_description(session, execution_context, &call)
+                                    .with_lifetime_guard(permit.lifetime_guard());
                                 let started = std::time::Instant::now();
                                 // Fix B (Moduldoku „Siebter Nachtrag"): racet
                                 // den Aufruf selbst gegen `control`s

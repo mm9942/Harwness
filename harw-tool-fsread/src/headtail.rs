@@ -358,6 +358,7 @@ pub fn run_tail(root: &Path, args: &TailArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "fsread.head",
     description = "Returns the first lines (-n, default 10, max 5000) or bytes (-c) of a workspace text file like head. Use when you need only the beginning of a file instead of running head or reading it whole. Returns JSON {content, lines_returned, bytes_returned, file_size, truncated, more_available}; output is capped at 48 KiB and binary files are refused.",
+    model_description = "Reads the first lines (default 10, max 5000) or bytes of workspace text. Output capped at 48 KiB. Binary files are refused.",
     permission = "read_workspace",
     parallel_safe,
     skill = "fsread-tools"
@@ -374,6 +375,7 @@ async fn fsread_head(
 #[harw_macros::tool(
     name = "fsread.tail",
     description = "Returns the last lines (-n, default 10, max 5000) or bytes (-c) of a workspace text file like tail, or everything from a given line (from_line, the -n +N form). Use when you need the end of a log or file instead of running tail. Returns JSON {content, lines_returned, file_size, truncated, more_available}; searches the last 1 MiB, output capped at 48 KiB keeping the end, binary files refused.",
+    model_description = "Reads the last lines (default 10, max 5000), bytes, or text from from_line. Searches the last 1 MiB and retains the end within 48 KiB. Binary files are refused.",
     permission = "read_workspace",
     parallel_safe,
     skill = "fsread-tools"

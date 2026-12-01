@@ -5244,6 +5244,9 @@ fn install_operation_model_tools(
         let services = Arc::clone(services);
         let provider = ModelToolProvider::new(exposed, move |execution_context| {
             let mut service_map = services.service_map(ServiceSurface::ModelTool);
+            if let Some(spec) = execution_context.described_tool() {
+                service_map.insert(spec.clone());
+            }
             if let Some(operator) = local_operator {
                 service_map.insert(operator);
             }
@@ -8111,6 +8114,7 @@ impl RuntimeAssembly {
                     Arc::new(crate::guard_wiring::DriftTracer) as Arc<dyn DriftObserver>
                 ))
                 .with_pitfall_advisor(self.pitfall_advisor.clone());
+        session.set_compact_tool_schemas(true);
         // Addendum C: die Verdichtungs-Zusammenfassung nutzt die interne
         // Modellstelle `CompactionSummary`, sofern sie nicht auf das
         // Hauptmodell aufgelöst hat (dann bleibt `AgentSession` unverändert
@@ -10436,6 +10440,79 @@ mod tests {
             .build()
             .map_err(ctx("LocalEcho montiert"))?;
         assert!(echo.take_plan_ui_requests().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn root_request_shortens_authored_help_without_removing_admitted_tools() -> TestResult {
+        let fixture = build_fixture()?;
+        let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+        let assembly = fixture_builder(EntryKind::Tui, &fixture)
+            .session_events(events.clone())
+            .build()
+            .map_err(ctx("assemble TUI root"))?;
+        let mut root = assembly
+            .new_root_session(
+                assembly.root_session_id().clone(),
+                events,
+                turn_events,
+                None,
+            )
+            .map_err(ctx("create TUI root"))?;
+        assert!(root.session.compact_tool_schemas());
+
+        async fn record_tools(
+            session: &mut AgentSession,
+            store: &harw_core::InMemoryStateStore,
+        ) -> TestResult<Vec<harw_tools::ToolSpec>> {
+            let model = harw_core::testing::RecordingModelProvider::with_response("ok");
+            harw_core::run_turn(
+                session,
+                &model,
+                store,
+                harw_core::TurnInput::user("Check the fixture workspace."),
+            )
+            .await
+            .map_err(ctx("run full TUI profile"))?;
+            Ok(model
+                .last()
+                .ok_or(TestError::Missing("captured root model request"))?
+                .tools)
+        }
+
+        let store = harw_core::InMemoryStateStore::new();
+        let projected = record_tools(&mut root.session, &store).await?;
+        root.session.set_compact_tool_schemas(false);
+        let full = record_tools(&mut root.session, &store).await?;
+        assert_eq!(projected.len(), full.len());
+        let mut authored = 0;
+        for (original, concise) in full.iter().zip(&projected) {
+            let (harw_tools::ToolSpec::Function(original), harw_tools::ToolSpec::Function(concise)) =
+                (original, concise);
+            assert_eq!(original.name, concise.name);
+            assert_eq!(original.strict, concise.strict, "{}", original.name);
+            assert_eq!(original.parameters, concise.parameters, "{}", original.name);
+            authored += usize::from(original.description != concise.description);
+        }
+        let full_bytes = serde_json::to_vec(&full)
+            .map_err(ctx("full tool bytes"))?
+            .len();
+        let projected_bytes = serde_json::to_vec(&projected)
+            .map_err(ctx("authored tool bytes"))?
+            .len();
+        assert!(
+            authored >= 6,
+            "only {authored} descriptions changed in the real TUI request"
+        );
+        assert!(
+            projected_bytes < full_bytes,
+            "serialized tool arrays: full={full_bytes}, authored={projected_bytes}"
+        );
+        assert!(projected.iter().any(|spec| spec.name() == "tool.describe"));
+
+        root.session.set_compact_tool_schemas(true);
+        assert_eq!(record_tools(&mut root.session, &store).await?, projected);
         Ok(())
     }
 

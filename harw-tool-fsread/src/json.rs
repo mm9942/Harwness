@@ -310,6 +310,7 @@ impl ClassifyLabel for serde_json::Error {
 #[harw_macros::tool(
     name = "fsread.json",
     description = "Reads one value out of a workspace JSON file by path expression like jq's path access: '.a.b[0]', '.[\"key with space\"]', negative indexes, plus op=keys|length|type. Use when you need a single field of a large JSON file (package metadata, reports, configs) instead of running jq or reading the file. Returns JSON {found, type, value}; a missing path gives found=false. No filter language. File up to 8 MiB, value capped at 32 KiB with a preview beyond that.",
+    model_description = "Reads a workspace JSON path (dot/bracket syntax, negative indexes) or its keys/length/type from a file up to 8 MiB. No filters. Missing path gives found=false. Values over 32 KiB get a preview.",
     permission = "read_workspace",
     parallel_safe,
     skill = "fsread-tools"

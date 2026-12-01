@@ -8,6 +8,7 @@
 //!   family one compact line per tool: name, capability class, first
 //!   sentence of the real description, linked skill and the profiles that
 //!   register it. The text is the table, `data` the same content as JSON.
+//! - `tool.describe` — full provider help for one currently active registered tool.
 //! - `harw tool list [FAMILY]` and `harw tool describe NAME`
 //!   (`harw-cli/src/tool_cmd.rs`) render through [`index_view`] and
 //!   [`describe_view`], so the terminal and the model see the same index.
@@ -29,12 +30,13 @@
 //!   manifests and the providers' `TOOL_SKILLS`).
 //!
 //! # Trust boundary
-//! Read-only over static data of this binary: no workspace read, no network,
+//! The index is read-only over static data of this binary: no workspace read, no network,
 //! no session state, no configuration. Auto-approved
 //! (`harw_registry_defaults::AUTO_APPROVED_TOOLS`) and without a sandbox
 //! right (`tool_permission` is `None`, like `ps`). The index lists every tool
 //! this binary knows, not the tools the calling session may use; it grants
-//! nothing.
+//! nothing. Description lookup uses one current session specification supplied
+//! by the dispatcher and carries no execution authority.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -72,7 +74,7 @@ impl harw_operations::FromRawArgs for ToolIndexArgs {
 /// The compact tool index for the model.
 #[operation(
     name = "tool.index",
-    summary = "Returns the compact tool index of this Harwness build: without `family` the tool families with their tool counts, with `family` one line per tool of that family with its capability class, the first sentence of its description, the skill that explains it and the profiles that register it. Read-only; lists every known tool, not only the ones you may call.",
+    summary = "Returns the compact tool index of this Harwness build: without `family` the tool families with their tool counts, with `family` one line per tool of that family with its capability class, the first sentence of its description, the skill that explains it and the profiles that register it. The index lists every known tool. Use tool.describe for the full help of an active registered tool.",
     domain = "catalog_config",
     permission = "observer",
     model_tool(readonly, approval = "none")
@@ -85,6 +87,42 @@ async fn tool_index(ctx: &OpContext, args: ToolIndexArgs) -> Result<OpOutput, Op
         text: view.text,
         data: Some(view.json),
     })
+}
+
+/// Arguments of `tool.describe`.
+#[derive(Debug, Clone, Serialize, Deserialize, harw_macros::OpArgs)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDescribeArgs {
+    /// Exact name of a tool available in the current session.
+    pub name: String,
+}
+
+impl harw_operations::FromRawArgs for ToolDescribeArgs {
+    fn from_raw_args(_tokens: &[String]) -> Result<Self, OpError> {
+        Err(OpError::NotAvailable(
+            "`tool.describe` has no command surface (use `harw tool describe NAME`)".to_owned(),
+        ))
+    }
+}
+
+/// Full provider-authored help for one active tool.
+#[operation(
+    name = "tool.describe",
+    summary = "Returns full help and argument schema for one active registered tool by exact name. Discovery carries no permission or approval.",
+    domain = "catalog_config",
+    permission = "observer",
+    model_tool(readonly, approval = "none")
+)]
+async fn tool_describe(ctx: &OpContext, args: ToolDescribeArgs) -> Result<OpOutput, OpError> {
+    let spec = ctx
+        .service::<ToolSpec>()
+        .filter(|spec| spec.name() == args.name.as_str())
+        .ok_or_else(|| {
+            OpError::NotAvailable("No active registered tool with that name.".to_owned())
+        })?;
+    let text = serde_json::to_string(spec)
+        .map_err(|_| OpError::Execution("Could not encode tool help.".to_owned()))?;
+    Ok(OpOutput { text, data: None })
 }
 
 /// A rendered view: the text form and the JSON form of the same content.
@@ -438,7 +476,7 @@ mod tests {
     fn tool_index_permission_parity_with_the_registry_defaults() {
         assert_eq!(
             harw_registry_defaults::profile::TOOL_INDEX_TOOLS,
-            [TOOL_INDEX_TOOL]
+            [TOOL_INDEX_TOOL, harw_tools::spec::TOOL_DESCRIBE_NAME]
         );
         assert!(harw_registry_defaults::AUTO_APPROVED_TOOLS.contains(&TOOL_INDEX_TOOL));
         assert!(!harw_registry_defaults::ALWAYS_ASK_TOOLS.contains(&TOOL_INDEX_TOOL));
@@ -838,6 +876,7 @@ mod tests {
             .collect();
         for expected in [
             TOOL_INDEX_TOOL,
+            harw_tools::spec::TOOL_DESCRIBE_NAME,
             "dod.status",
             "ps",
             "status",
@@ -995,6 +1034,37 @@ mod tests {
             if index.get(tool).is_none_or(|entry| entry.summary.is_none()) {
                 return Err(TestError::Unexpected(format!("{tool}: no summary")));
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_describe_returns_only_the_full_active_snapshot() -> TestResult {
+        let operations = cli_operations();
+        let spec = known_specs(Some(&operations))
+            .remove("fs.read")
+            .ok_or(TestError::Missing("registered fs.read spec"))?;
+        let mut services = ServiceMap::new();
+        services.insert(spec.clone());
+        services.insert(operations);
+        let context = crate::knowledge_test_support::op_context(services)?;
+        let result = ToolDescribeOperation
+            .run(&context, OpInput::model_tool(json!({"name": "fs.read"})))
+            .await
+            .map_err(ctx("describe active fs.read"))?;
+        assert_eq!(
+            result.text,
+            serde_json::to_string(&spec).map_err(ctx("encode original spec"))?
+        );
+
+        for name in ["dod.related", "no.such_tool"] {
+            let result = ToolDescribeOperation
+                .run(&context, OpInput::model_tool(json!({"name": name})))
+                .await;
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(_))),
+                "{name}: {result:?}"
+            );
         }
         Ok(())
     }

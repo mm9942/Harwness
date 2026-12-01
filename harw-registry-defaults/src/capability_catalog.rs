@@ -554,6 +554,7 @@ pub const CATALOG: &[CapabilityEntry] = &[
     // Tool index (PL-97 B2): static data of this binary (catalog, profiles,
     // tool specs, bundled skill manifests); read-only, auto-approved.
     row!("tool.index", TOOL, Meta),
+    row!("tool.describe", TOOL, Meta),
     // skill catalog (always there)
     row!("skills.search", SKILLS, Meta, always),
     row!("skills.load", SKILLS, Meta, always),

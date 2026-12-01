@@ -188,6 +188,7 @@ pub fn run_status(root: &Path, args: &StatusArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "git.status",
     description = "Reports the git status of the workspace repository like git status --porcelain: current branch (with upstream ahead/behind), staged, unstaged, conflicted, untracked and optionally ignored paths. Use when you need to know what changed or whether the tree is clean instead of running git status. Options: untracked (normal|all|no), ignored, paths (literal paths), limit. Returns JSON {head, operation, clean, counts, entries[{area,status,path}], truncated}. Read-only, pure Rust (no git process); .git must be inside the workspace; no core.autocrlf/attribute filters.",
+    model_description = "Shows branch and staged, unstaged, conflicted, untracked or ignored changes. Read-only, no git process, filters, or autocrlf. Git metadata must be inside the workspace.",
     permission = "read_workspace",
     parallel_safe
 )]
@@ -363,6 +364,7 @@ pub fn run_diff(root: &Path, args: &DiffArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "git.diff",
     description = "Shows changes like git diff, read-only and in pure Rust. Default: index vs working tree (unstaged); staged=true: HEAD vs index (git diff --cached); base: that commit vs working tree/index; base+target: two commits. Options: paths (literal), format (patch|stat|name_only|name_status), context, ignore_whitespace, max_files. Returns JSON {comparison, files[{path,status,additions,deletions,binary}], patch, truncated}. The patch is capped at 40 KiB; secret files (.env, keys) are listed but their contents are never shown; binary files only as 'Binary files differ'; no rename detection.",
+    model_description = "Shows read-only git changes: index/worktree by default, HEAD/index if staged, or revision comparisons. Patch <=40 KiB. Secret contents omitted, binary files marked, no rename detection.",
     permission = "read_workspace",
     parallel_safe
 )]
@@ -467,6 +469,7 @@ pub fn run_log(root: &Path, args: &LogArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "git.log",
     description = "Lists commit history like git log, read-only and in pure Rust. Options: rev (default HEAD, or A..B), max_count (default 20, max 500), skip, author, grep, since/until (YYYY-MM-DD), paths (commits touching them), first_parent, no_merges. Returns JSON {commits[{commit,short,parents,author,committer,subject,body}], truncated}. Newest committer date first. Use for 'who changed what when'; no history simplification or rename following.",
+    model_description = "Lists read-only Git history (HEAD or A..B), newest committer date first. Filter by author, message, dates, paths or merges. Default 20, max 500. No rename following or history simplification.",
     permission = "read_workspace",
     parallel_safe
 )]
@@ -559,6 +562,7 @@ pub fn run_show(root: &Path, args: &ShowArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "git.show",
     description = "Shows a git object like git show, read-only and in pure Rust: a commit (header, message and diff against its first parent), an annotated tag, a tree listing, or a file at a revision via rev=<rev>:<path> (e.g. HEAD~2:src/lib.rs). Options: format (patch|stat|name_only|name_status), diff, context, paths, max_files. Returns JSON with kind and content; blobs capped at 32 KiB, patches at 40 KiB (see truncated). Secret files (.env, keys) are never shown.",
+    model_description = "Shows a read-only Git commit with first-parent diff, tag, tree or rev:path blob. Patches <=40 KiB, blobs <=32 KiB. Secret files are never shown.",
     permission = "read_workspace",
     parallel_safe
 )]
@@ -616,6 +620,7 @@ pub fn run_branch(root: &Path, args: &BranchArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "git.branch",
     description = "Lists branches like git branch -vv, read-only and in pure Rust: local branches with tip, subject, date, current marker and upstream ahead/behind; optionally remote-tracking branches and tags. Options: remotes, tags, pattern (* and ?), limit. Returns JSON {head, branches[], total, truncated}. Cannot create, delete or switch branches. Remote URLs are never shown.",
+    model_description = "Lists local Git branches and upstream counts, optionally remote-tracking branches and tags. Read-only. Never reveals remote URLs.",
     permission = "read_workspace",
     parallel_safe
 )]
@@ -690,6 +695,7 @@ pub fn run_blame(root: &Path, args: &BlameArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "git.blame",
     description = "Shows which commit last changed each line of a file, like git blame, read-only and in pure Rust. Arguments: path (required), rev (default HEAD), start_line/end_line, max_lines (default 200, max 2000). Returns JSON {lines[{line,commit,text}], commits{short->{commit,author,email,date,summary}}, truncated, approximate}. Blames the committed file (not uncommitted edits); does not follow renames or moved code; secret files are refused.",
+    model_description = "Shows commit attribution for lines of a committed Git file (HEAD by default). Default 200, max 2000 lines. Ignores uncommitted edits, renames and moved code. Secret files are refused.",
     permission = "read_workspace",
     parallel_safe
 )]

@@ -143,6 +143,7 @@ fn fixture_session(
     home: &Path,
     disabled_id: Option<&str>,
     policy_cost: u32,
+    tools: Arc<dyn ToolProvider>,
 ) -> TestResult<AgentSession> {
     let tenant = TenantId::from_str("fixture-tenant");
     let workspace = WorkspaceId::from_str("fixture-workspace");
@@ -208,7 +209,7 @@ fn fixture_session(
         )?,
     ]);
     let registry = ExtensionRegistryBuilder::default()
-        .tool_provider(Arc::new(FixtureTools))
+        .tool_provider(tools)
         .instructions_provider(Arc::new(LegacyInstructions))
         .context_provider(Arc::new(context))
         .map_err(ctx("fixture context provider"))?
@@ -371,6 +372,23 @@ async fn run_fixture(
     disabled_id: Option<&str>,
     policy_cost: u32,
 ) -> TestResult<(Value, ModelRequest)> {
+    run_fixture_with_tools(
+        fixture,
+        disabled_id,
+        policy_cost,
+        Arc::new(FixtureTools),
+        false,
+    )
+    .await
+}
+
+async fn run_fixture_with_tools(
+    fixture: WireFixture,
+    disabled_id: Option<&str>,
+    policy_cost: u32,
+    tools: Arc<dyn ToolProvider>,
+    compact: bool,
+) -> TestResult<(Value, ModelRequest)> {
     let home = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}/v1", listener.local_addr()?);
@@ -395,7 +413,8 @@ async fn run_fixture(
         .map_err(ctx("construct loopback HTTP backend"))?,
         requests: Mutex::new(Vec::new()),
     };
-    let mut session = fixture_session(home.path(), disabled_id, policy_cost)?;
+    let mut session = fixture_session(home.path(), disabled_id, policy_cost, tools)?;
+    session.set_compact_tool_schemas(compact);
     let store = InMemoryStateStore::new();
     let run = async {
         let outcome = run_turn(&mut session, &backend, &store, TurnInput::user(USER))
@@ -560,6 +579,81 @@ async fn workflow_semantic_selection_and_admitted_trust_blocks_reach_each_http_a
                 .iter()
                 .any(|(label, reason)| label.starts_with("skill:wire-check")
                     && reason == "over-budget")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn authored_help_reaches_each_http_wire_without_schema_or_choice_drift() -> TestResult {
+    for fixture in ADAPTERS {
+        let run = |compact| {
+            run_fixture_with_tools(
+                fixture,
+                Some("workflow"),
+                4,
+                Arc::new(harw_tool_fs::FsToolProvider::new()),
+                compact,
+            )
+        };
+        let (full, full_request) = run(false).await?;
+        let (concise, concise_request) = run(true).await?;
+        assert_eq!(
+            concise["tool_choice"], full["tool_choice"],
+            "{}",
+            fixture.api
+        );
+        assert_eq!(
+            concise.pointer(fixture.max_output),
+            full.pointer(fixture.max_output)
+        );
+        let full_tools = full["tools"]
+            .as_array()
+            .ok_or(TestError::Missing("full wire tools"))?;
+        let concise_tools = concise["tools"]
+            .as_array()
+            .ok_or(TestError::Missing("concise wire tools"))?;
+        assert_eq!(full_tools.len(), concise_tools.len(), "{}", fixture.api);
+        let description_path = if fixture.api == "openai-chat" {
+            "/function/description"
+        } else {
+            "/description"
+        };
+        let mut shorter = 0;
+        for (original, projected) in full_tools.iter().zip(concise_tools) {
+            let name = wire_text(original, fixture.tool_name)?;
+            assert_eq!(wire_text(projected, fixture.tool_name)?, name);
+            if matches!(name, "fs_read" | "fs_list") {
+                assert!(
+                    wire_text(projected, description_path)?.len()
+                        < wire_text(original, description_path)?.len()
+                );
+                let mut expected = original.clone();
+                *expected
+                    .pointer_mut(description_path)
+                    .ok_or(TestError::Missing("full description"))? =
+                    json!(wire_text(projected, description_path)?);
+                assert_eq!(&expected, projected, "{name} on {}", fixture.api);
+                shorter += 1;
+            } else {
+                assert_eq!(original, projected, "{name} on {}", fixture.api);
+            }
+        }
+        assert_eq!(shorter, 2);
+        let full_bytes = serde_json::to_vec(full_tools)
+            .map_err(ctx("full wire tool bytes"))?
+            .len();
+        let concise_bytes = serde_json::to_vec(concise_tools)
+            .map_err(ctx("concise wire tool bytes"))?
+            .len();
+        assert!(
+            concise_bytes < full_bytes,
+            "{}: full={full_bytes}, concise={concise_bytes}",
+            fixture.api
+        );
+        assert!(
+            request_size_breakdown(&concise_request).tool_schema_bytes
+                < request_size_breakdown(&full_request).tool_schema_bytes
         );
     }
     Ok(())

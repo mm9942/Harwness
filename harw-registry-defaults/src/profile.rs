@@ -1070,7 +1070,7 @@ pub fn lockfile_read_provider() -> Arc<dyn ToolProvider> {
 
 // ── PL-97 B2: Werkzeug-Index ────────────────────────────────────────────────
 
-/// The read-only model tool `tool.index` (PL-97 B2, PL-88,
+/// The read-only model discovery tools `tool.index` and `tool.describe` (PL-97 B2, PL-88,
 /// `harw-ops/src/tool_index_op.rs`): the tool families with their counts, or
 /// one line per tool of a family (class, linked skill, profiles, first
 /// sentence of the real description).
@@ -1080,12 +1080,11 @@ pub fn lockfile_read_provider() -> Arc<dyn ToolProvider> {
 /// (`model_tool(readonly, approval = "none")`); a root session serves it
 /// through its operation model-tool provider. Unlike the `dod.*` reads,
 /// which `harw-runtime/src/children.rs` mounts role-bound for the triage
-/// children (PL-97 D4), no child registry serves `tool.index`. It
-/// reads only static data of this binary (catalog, profiles, tool specs,
-/// bundled skill manifests), needs no sandbox right
-/// ([`crate::authority::tool_permission`] is `None`, like `ps`) and stands in
-/// [`crate::AUTO_APPROVED_TOOLS`].
-pub const TOOL_INDEX_TOOLS: &[&str] = &["tool.index"];
+/// children (PL-97 D4), these are root operations. `tool.index` reads
+/// catalog, profile and skill metadata. `tool.describe` reads one currently
+/// active provider specification. Both are in [`crate::AUTO_APPROVED_TOOLS`]
+/// and need no sandbox right ([`crate::authority::tool_permission`] is `None`).
+pub const TOOL_INDEX_TOOLS: &[&str] = &["tool.index", harw_tools::spec::TOOL_DESCRIBE_NAME];
 
 /// The tool → skill bindings `#[tool(skill = "...")]` of the concrete
 /// providers [`profile_tool_providers`] constructs, as `(tool, skill)` (PL-97

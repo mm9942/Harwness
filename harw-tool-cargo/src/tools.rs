@@ -629,6 +629,7 @@ fn workspace_root(context: &ToolExecutionContext) -> PathBuf {
 #[harw_macros::tool(
     name = "cargo.check",
     description = "Type-checks Rust code like cargo check without producing binaries: select packages (-p, --workspace, --exclude), features (--features, --all-features, --no-default-features), targets (--all-targets, --lib, --bins, --tests, ...) and --release/--profile, --locked, --offline. Use when you want compile errors and warnings of a package or workspace instead of running cargo check by hand. Returns JSON {status, exit_code, duration_ms, errors, warnings, diagnostics:[{level, code, message, file, line, column}], log} with errors listed first; the raw log is only a clipped tail. Runs through the sandboxed shell tool and needs execute permission.",
+    model_description = "Type-checks selected Rust packages/targets/features without binaries. Returns compiler diagnostics (errors first) and a clipped log. Sandbox shell, execute permission.",
     permission = "execute_process",
     state = ShellDelegate
 )]
@@ -658,6 +659,7 @@ async fn cargo_check(
 #[harw_macros::tool(
     name = "cargo.build",
     description = "Compiles Rust code like cargo build: select packages (-p, --workspace, --exclude), features, targets (--lib, --bins, --all-targets, --bin NAME) and --release/--profile, --locked, --offline, -j. Use when you need to build artifacts or see build errors instead of running cargo build by hand. Returns JSON {status, exit_code, duration_ms, errors, warnings, diagnostics:[{level, code, message, file, line, column}], profile, cargo_took, log}; the raw log is only a clipped tail. Writes into target/ inside the sandbox only; needs execute permission and normally user approval.",
+    model_description = "Builds selected Rust artifacts under sandbox target/ and reports compiler diagnostics, timing and clipped log. Requires execute permission and normally user approval.",
     permission = "execute_process",
     state = ShellDelegate
 )]
@@ -687,6 +689,7 @@ async fn cargo_build(
 #[harw_macros::tool(
     name = "cargo.clippy",
     description = "Lints Rust code like cargo clippy: package/feature/target selection as for cargo.check, no_deps (--no-deps) and typed lint levels deny (-D), warn (-W), allow (-A) after '--' (lint names only, for example warnings or clippy::pedantic). Use when you want clippy warnings with file:line instead of running cargo clippy by hand. Returns JSON {status, exit_code, errors, warnings, diagnostics:[{level, message, file, line, column}], log}; clippy --fix is not offered. Runs through the sandboxed shell tool and needs execute permission.",
+    model_description = "Lints selected Rust code with typed lint levels and no --fix. Returns compiler diagnostics and log. Sandbox shell, execute permission.",
     permission = "execute_process",
     state = ShellDelegate
 )]
@@ -716,6 +719,7 @@ async fn cargo_clippy(
 #[harw_macros::tool(
     name = "cargo.test",
     description = "Runs Rust tests like cargo test: package/feature/target selection, a test_filter (TESTNAME), no_run, doc (--doc), no_fail_fast and harness_args after '--' restricted to an allowlist (--nocapture, --show-output, --ignored, --include-ignored, --exact, -q, --test-threads=N, --skip=NAME). Use when you need pass/fail counts and the failing tests with their panic location instead of running cargo test by hand. Returns JSON {status: ok|tests_failed|failed, tests:{passed, failed, ignored, filtered_out, failed_tests, failures:[{name, location, message}]}, diagnostics, duration_ms, log}; the raw log is only a clipped tail. Runs through the sandboxed shell tool and needs execute permission.",
+    model_description = "Tests selected Rust targets (filter, compile-only or doc tests as selected). Harness flags are allowlisted. Returns test counts, failures, diagnostics and clipped log. Sandbox shell, execute permission.",
     permission = "execute_process",
     state = ShellDelegate
 )]
@@ -746,6 +750,7 @@ async fn cargo_test(
 #[harw_macros::tool(
     name = "cargo.fmt_check",
     description = "Checks Rust formatting like cargo fmt --check without changing any file: -p/package, all (--all). Use when you want to know which files need formatting instead of running cargo fmt --check by hand. Returns JSON {status: ok|needs_formatting|failed, diffs, files_with_diffs, listed:[{file, line}], log}. Never writes files; runs through the sandboxed shell tool and needs execute permission.",
+    model_description = "Checks Rust formatting and lists affected files without writing. Sandbox shell, execute permission.",
     permission = "execute_process",
     parallel_safe,
     state = ShellDelegate
@@ -778,6 +783,7 @@ async fn cargo_fmt_check(
 #[harw_macros::tool(
     name = "cargo.tree",
     description = "Shows the dependency tree like cargo tree: -p/package, workspace, exclude, invert (-i), depth, duplicates (-d), edges (-e normal, build, dev, features, ...), prefix, features, locked, offline. Use when you need to know why a crate is pulled in or which versions are duplicated instead of running cargo tree by hand. Returns JSON {tree: text, lines, truncated, status}; the text is capped at 48 KiB. Runs through the sandboxed shell tool and needs execute permission.",
+    model_description = "Shows Cargo dependencies, including inverse or duplicate views. Output capped at 48 KiB. Sandbox shell, execute permission.",
     permission = "execute_process",
     state = ShellDelegate
 )]
@@ -802,6 +808,7 @@ async fn cargo_tree(
 #[harw_macros::tool(
     name = "cargo.doc",
     description = "Builds Rust documentation like cargo doc: package/feature selection, lib, bins, no_deps (--no-deps), document_private_items, release/profile, locked, offline. Use when you need rustdoc warnings or the generated documentation path instead of running cargo doc by hand. Returns JSON {status, errors, warnings, diagnostics:[{level, message, file, line, column}], generated, log}; --open is not offered. Writes into target/doc inside the sandbox only; needs execute permission.",
+    model_description = "Builds selected Rust documentation under sandbox target/doc and reports diagnostics. No --open. Requires execute permission.",
     permission = "execute_process",
     state = ShellDelegate
 )]
@@ -831,6 +838,7 @@ async fn cargo_doc(
 #[harw_macros::tool(
     name = "cargo.metadata",
     description = "Summarizes the workspace like cargo metadata --format-version 1: workspace packages with version, manifest path, targets, features and dependency count, plus the number and names of external packages; no_deps (--no-deps), features, all_features, no_default_features, locked, offline. Use when you need the structure of a Cargo workspace instead of running cargo metadata and parsing megabytes of JSON. Returns JSON {workspace_members:[{name, version, manifest, targets, features, dependencies}], workspace_member_count, external_package_count, external_packages, truncated}; absolute paths are never returned. Runs through the sandboxed shell tool and needs execute permission.",
+    model_description = "Summarizes Cargo workspace members, targets, features and dependencies without absolute paths. Sandbox shell, execute permission.",
     permission = "execute_process",
     state = ShellDelegate
 )]
@@ -1074,6 +1082,7 @@ async fn preflight_changes(
 #[harw_macros::tool(
     name = "cargo.test_one",
     description = "Runs exactly ONE Rust test (cargo test -p PACKAGE --lib|--test T --locked TEST -- --exact) and only when that will not recompile a large part of the workspace. Arguments: package (workspace member), target (\"lib\" or \"test:<integration test name>\"), test (exact test path), optional timeout_secs (default 300, max 600). A deterministic pre-flight check (no compilation) computes which workspace crates cargo would rebuild from the uncommitted changes and the dependency closure of the package; if more than 3 crates would rebuild, or Cargo.toml, Cargo.lock, rust-toolchain, .cargo/config.toml or a build.rs changed, nothing is run and the result is {status: \"refused\", reason: would_recompile|global_invalidation, rebuild_count, threshold, rebuild_set, changed_packages, changed_global_files, hint}. Otherwise returns the cargo.test result {status: ok|tests_failed|failed|no_test_matched, tests:{passed, failed, failures:[{name, location, message}]}, diagnostics, log} plus a guard summary. No --workspace, no free-form arguments. Runs through the sandboxed shell tool and needs execute permission; because it executes workspace test code it always asks for approval (an allow rule or a remembered approval never covers it).",
+    model_description = "Runs one locked exact Rust test in one package/target. Preflight refuses if over 3 crates would rebuild or a global build input changed. No free-form flags. Sandbox shell, execute permission and fresh approval every time.",
     permission = "execute_process",
     state = ShellDelegate
 )]

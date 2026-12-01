@@ -9063,6 +9063,47 @@ fn collect_tools_uses_only_admitted_authored_projection_and_rejects_contract_dri
     Ok(())
 }
 
+#[test]
+fn discovery_help_follows_activation_and_exposes_only_the_requested_full_spec() -> TestResult {
+    let provider = Arc::new(AuthoredProjectionProvider {
+        change_contract: false,
+    });
+    let mut session = make_session(provider.clone(), SessionActivation::new(ToolProfile::Full));
+    session.set_compact_tool_schemas(true);
+    let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), test_sandbox()?);
+    let mut call = ToolCall {
+        id: Default::default(),
+        name: ToolName::new(harw_tools::spec::TOOL_DESCRIBE_NAME),
+        arguments: serde_json::json!({"name": "fs.read"}),
+    };
+    let described = attach_tool_description(&session, context.clone(), &call);
+    let full = provider.tools();
+    assert_eq!(described.described_tool(), full.first());
+    assert_ne!(
+        described.described_tool(),
+        collect_tools(&session)
+            .map_err(ctx("projected tools"))?
+            .first()
+    );
+
+    call.name = ToolName::new("other.tool");
+    assert!(
+        attach_tool_description(&session, context.clone(), &call)
+            .described_tool()
+            .is_none()
+    );
+    call.name = ToolName::new(harw_tools::spec::TOOL_DESCRIBE_NAME);
+    let mut disabled = SessionActivation::new(ToolProfile::Full);
+    disabled.disable_tool(ToolName::new("fs.read"));
+    session = session.with_activation(disabled);
+    assert!(
+        attach_tool_description(&session, context, &call)
+            .described_tool()
+            .is_none()
+    );
+    Ok(())
+}
+
 // ------------------------------------------------------------------
 // R18 D-D (RP-T6): Platzierung aus den Ausführer-Metadaten
 // ------------------------------------------------------------------

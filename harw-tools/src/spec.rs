@@ -4,6 +4,9 @@
 use crate::schema::JsonSchema;
 use serde::Serialize;
 
+/// Name of the built-in operation that describes one active tool.
+pub const TOOL_DESCRIBE_NAME: &str = "tool.describe";
+
 /// Newtype für Tool-Namen.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 #[serde(transparent)]
