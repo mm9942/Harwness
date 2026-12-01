@@ -315,6 +315,52 @@ async fn test_start_with_origin_records_call_id_and_tool() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workload_ipc_binding_is_exact_single_use_and_revoked_with_the_job() -> TestResult {
+    let env = Env::new()?;
+    let prepared = env.prepare_piped(&["/bin/cat"]).await?;
+    let piped = env
+        .manager
+        .start_piped_with_origin(
+            request("agent-child-demo", "parent-session", &["ancestor-session"]),
+            prepared,
+            DEFAULT_MAX_PIPED_LINE_BYTES,
+            JobOrigin::agent_child("child-session-7"),
+        )
+        .await
+        .map_err(ctx("start broker candidate"))?;
+    let id = piped.job_id.clone();
+    assert!(
+        env.manager
+            .bind_worker_ipc(&id, "ancestor-session", "child-session-7")
+            .is_none()
+    );
+    assert!(
+        env.manager
+            .bind_worker_ipc(&id, "parent-session", "child-session-8")
+            .is_none()
+    );
+    let binding = env
+        .manager
+        .bind_worker_ipc(&id, "parent-session", "child-session-7")
+        .ok_or(TestError::Missing("live worker binding"))?;
+    assert_eq!(binding.job_id(), &id);
+    assert_eq!(binding.source(), piped.status.meta.harw_instance);
+    assert_eq!(Some(binding.pid().get()), piped.status.meta.pid);
+    assert!(
+        env.manager
+            .bind_worker_ipc(&id, "parent-session", "child-session-7")
+            .is_none()
+    );
+    drop(piped.stdin);
+    tokio::time::timeout(LIMIT, binding.revoked())
+        .await
+        .map_err(ctx("worker binding revoked after exit"))?;
+    assert!(!binding.is_live());
+    Ok(())
+}
+
 /// W20-A: a piped start with [`JobOrigin::agent_child`] (the job child
 /// backend's path) records `AgentChild` in `meta.json` and in `Started`;
 /// the R18 tool fields stay empty.

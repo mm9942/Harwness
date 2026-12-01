@@ -8,6 +8,10 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Layer A remote node transport: mutually authenticated node channels (rustls/aws-lc-rs TLS 1.3 with X25519MLKEM768 + ML-DSA-65 node transcripts bound to the TLS exporter), Hyper/Tower service exposure and the read-only DoD uplink (WP-15)."
 
+[features]
+# Independently provisioned, Linux-only worker IPC.
+workload-ipc = []
+
 # Every external crate below is already in the workspace `Cargo.lock` at
 # exactly the version named here; this crate adds no package and no new C
 # provider. See README.md, "Which TLS / crypto stack and why".

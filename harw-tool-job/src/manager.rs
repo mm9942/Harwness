@@ -843,6 +843,8 @@ struct EntryState {
     /// `meta.stop_requested`: ein Neustart beendet jeden Stop, ein
     /// verwaister Vermerk in `meta.json` sperrt die Meldung also nie.
     stopping: bool,
+    #[cfg(target_os = "linux")]
+    worker_ipc_bound: bool,
 }
 
 /// Ein Job im Register.
@@ -883,6 +885,8 @@ impl JobEntry {
                 milestones: 0,
                 monitored,
                 stopping: false,
+                #[cfg(target_os = "linux")]
+                worker_ipc_bound: false,
             }),
             persist_lock: Mutex::new(()),
             #[cfg(test)]
@@ -1194,6 +1198,63 @@ pub const MIN_RUNNING_JOBS: usize = 1;
 /// Größte Obergrenze laufender Prozess-Jobs (wie `[jobs] max_running`).
 pub const MAX_RUNNING_JOBS: usize = 256;
 
+/// Single-use binding to the PID of a live JobManager-owned agent child.
+/// The job monitor retains the pidfd, owns stop and publishes revocation.
+#[cfg(target_os = "linux")]
+pub struct WorkerProcessBinding {
+    entry: Arc<JobEntry>,
+    id: JobId,
+    source: String,
+    pid: std::num::NonZeroU32,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerProcessBinding {
+    /// The production job record, scoped to this JobManager.
+    #[must_use]
+    pub fn job_id(&self) -> &JobId {
+        &self.id
+    }
+
+    /// The manager incarnation persisted in the job's start record.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The exact worker leader in the job owner's PID namespace.
+    #[must_use]
+    pub fn pid(&self) -> std::num::NonZeroU32 {
+        self.pid
+    }
+
+    /// Checks the current job state and the original retained pidfd.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        let state = lock(&self.entry.state);
+        state.monitored
+            && state.meta.state == JobState::Running
+            && !state.stopping
+            && !state.meta.stop_requested
+            && self
+                .entry
+                .leader
+                .as_ref()
+                .and_then(OwnLeader::live_pidfd_pid)
+                == Some(self.pid)
+    }
+
+    /// Resolves when the job ceases to be monitored or stops.
+    pub async fn revoked(&self) {
+        let mut changes = self.entry.changes.subscribe();
+        while self.is_live() {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// Verwaltet die Prozess-Jobs einer harw-Sitzung.
 pub struct JobManager {
     config: JobManagerConfig,
@@ -1431,6 +1492,48 @@ impl JobManager {
             Some(entry) if caller.may_control(&lock(&entry.state).meta.owner) => Ok(entry),
             _ => Err(JobError::NotFound(id.to_string())),
         }
+    }
+
+    /// Binds one encrypted worker connection to the exact live child
+    /// started by the requesting parent. Ancestors and reconstructed jobs
+    /// do not inherit this per-attempt power.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn bind_worker_ipc(
+        &self,
+        id: &JobId,
+        parent_session: &str,
+        child_session: &str,
+    ) -> Option<WorkerProcessBinding> {
+        let entry = self.entry(id, Caller::Agent(parent_session)).ok()?;
+        let mut state = lock(&entry.state);
+        let exact_origin = matches!(
+            state.meta.origin.as_ref(),
+            Some(ManagedJobOrigin::AgentChild { child_session_id }) if child_session_id == child_session
+        );
+        if state.worker_ipc_bound
+            || !state.monitored
+            || state.meta.state != JobState::Running
+            || state.stopping
+            || state.meta.stop_requested
+            || state.meta.harw_instance != self.instance
+            || state.meta.owner.session != parent_session
+            || !exact_origin
+        {
+            return None;
+        }
+        let pid = entry.leader.as_ref()?.live_pidfd_pid()?;
+        if state.meta.pid != Some(pid.get()) {
+            return None;
+        }
+        state.worker_ipc_bound = true;
+        drop(state);
+        Some(WorkerProcessBinding {
+            entry,
+            id: id.clone(),
+            source: self.instance.clone(),
+            pid,
+        })
     }
 
     /// Aktuelle Obergrenze gleichzeitig laufender Jobs (`[jobs] max_running`

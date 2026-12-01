@@ -262,6 +262,16 @@ impl OwnLeader {
         (leader, identity)
     }
 
+    /// The exact supervised leader, proven with the pidfd retained at launch.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn live_pidfd_pid(&self) -> Option<std::num::NonZeroU32> {
+        let process = self.process.as_ref()?;
+        if process.has_exited().ok()? {
+            return None;
+        }
+        std::num::NonZeroU32::new(process.pid())
+    }
+
     /// Ob der Führer beendet ist (ein Zombie zählt als beendet).
     #[cfg(target_os = "linux")]
     #[must_use]

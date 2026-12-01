@@ -24,6 +24,8 @@ pub use harw_agent_artifact::{TransportManifest, TransportProfile};
 pub mod cloud_compile_handoff;
 #[cfg(feature = "cloud-workload-placement")]
 pub mod cloud_placement;
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+pub mod worker_ipc;
 
 /// Ein montierbarer Dienst, grob nach Autoritätsklasse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -237,7 +239,7 @@ pub fn compiled_transport_profiles() -> Vec<TransportProfile> {
             AgentPeer => cfg!(feature = "eop-agent-peer"),
             ClientGateway => cfg!(feature = "eop-client-gateway"),
             DualPlane => cfg!(feature = "eop-dual-plane"),
-            LocalBroker => cfg!(feature = "eop-local-broker") && cfg!(unix),
+            LocalBroker => cfg!(feature = "eop-local-broker") && cfg!(target_os = "linux"),
         })
         .collect()
 }
