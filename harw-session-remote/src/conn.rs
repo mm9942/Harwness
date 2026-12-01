@@ -1095,39 +1095,6 @@ async fn connect_node_onion_over_for(
     bounded(options.limits.hello_timeout, attempt).await
 }
 
-/// Complete the fixed DoD application-channel handshake over prepared
-/// Onion I/O. The authenticating verifier selects the exact reviewed pin.
-#[cfg(feature = "onion-files")]
-pub async fn connect_node_dod_channel_over<I>(
-    io: I,
-    expected_node: &NodeId,
-    local: &LocalNode,
-    verifier: &dyn NodeVerifier,
-    options: ConnectOptions,
-    transport: &ClientOptions,
-) -> Result<RemoteConnection, RemoteError>
-where
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let attempt = async {
-        let client =
-            NodeTransportClient::connect_over(io, local, expected_node, verifier, transport)
-                .await
-                .map_err(|error| match error {
-                    harw_node_transport::TransportError::Handshake(
-                        harw_node_transport::HandshakeError::PeerMismatch { .. }
-                        | harw_node_transport::HandshakeError::Verify(_),
-                    ) => RemoteError::SourceIdentity,
-                    other => RemoteError::Connect(format!("node transport: {other}")),
-                })?;
-        if verified_node_key(&client, expected_node).is_none() {
-            return Err(RemoteError::SourceIdentity);
-        }
-        upgrade_authenticated_node(client, &options, false, ClientChannel::Dod).await
-    };
-    bounded(options.limits.hello_timeout, attempt).await
-}
-
 /// Read the exact sealed verification result while the authenticated HTTP
 /// channel is live. A successful upgrade intentionally expires that witness.
 pub(crate) fn verified_node_key(

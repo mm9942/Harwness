@@ -42,7 +42,7 @@ pub use conn::{
 };
 #[cfg(feature = "onion-files")]
 pub use conn::{
-    connect_node_dod_channel_over, connect_node_files_channel_over, connect_node_onion_over,
+    connect_node_files_channel_over, connect_node_onion_over,
 };
 #[cfg(feature = "operator-command")]
 pub use connector::connect_operator_command_over;

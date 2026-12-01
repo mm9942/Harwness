@@ -244,6 +244,24 @@ impl DialedOnionStream {
     }
 }
 
+/// Created exclusively by the dedicated DoD-purpose Arti dial.
+pub struct DialedDodOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
+
+impl DialedDodOnionStream {
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
+}
+
 /// Created exclusively by the dedicated Terminal-purpose Arti dial.
 pub struct DialedTerminalOnionStream {
     io: OnionStream,

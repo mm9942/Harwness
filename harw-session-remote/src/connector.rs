@@ -20,7 +20,7 @@ use harw_onion::DialedTerminalOnionStream;
 #[cfg(feature = "onion")]
 use harw_onion::{OnionClient, OnionClientConfig, OnionStream};
 #[cfg(feature = "onion-files")]
-use harw_onion::DialedOnionStream;
+use harw_onion::{DialedDodOnionStream, DialedOnionStream};
 use harw_onion::{OnionError, OnionFailureKind, OnionStage};
 use harw_onion::rotation::LocatorGeneration;
 #[cfg(any(feature = "onion", feature = "onion-files"))]
@@ -584,11 +584,7 @@ impl OnionConnector {
                         .map(OnionDial::Session),
                     OnionPurpose::Dod => self
                         .client
-                        .dial_isolated(
-                            locator,
-                            harw_onion::IsolationScope::from_label(b"harw.client-dod.v1")?,
-                            bootstrap.saturating_add(dial),
-                        )
+                        .dial_dod_retaining_client(locator, bootstrap, dial)
                         .await
                         .map(OnionDial::Dod),
                     OnionPurpose::Files => self
@@ -606,7 +602,7 @@ impl OnionConnector {
         let (io, channel) = match dialed {
             OnionDial::Session(io) => (io, ClientChannel::Session),
             OnionDial::Files(io) => (io.into_io(), ClientChannel::Files),
-            OnionDial::Dod(io) => (io, ClientChannel::Dod),
+            OnionDial::Dod(io) => (io.into_io(), ClientChannel::Dod),
         };
         options.limits.hello_timeout = options.limits.hello_timeout.max(Duration::from_secs(60));
         let deadline = checked_deadline(Instant::now(), options.limits.hello_timeout)?;
@@ -862,14 +858,14 @@ enum OnionPurpose {
 enum OnionDial {
     Session(OnionStream),
     Files(DialedOnionStream),
-    Dod(OnionStream),
+    Dod(DialedDodOnionStream),
 }
 
 /// A selected isolated stream from the caller's ordinary or protected Onion runtime.
 #[cfg(feature = "onion-files")]
 pub enum IsolatedOnionChannel {
     Files(DialedOnionStream),
-    Dod(harw_onion::OnionStream),
+    Dod(DialedDodOnionStream),
 }
 
 /// Exact peer and publication supplied by trusted enrollment.
@@ -894,15 +890,36 @@ pub async fn connect_onion_channel_over(
     cancellation: &ConnectCancellation,
     lifetime: crate::ChannelLiveness,
 ) -> Result<RemoteConnection, ConnectFailure> {
-    let (stream, channel) = match stream {
+    let (stream, dialed, channel) = match stream {
         IsolatedOnionChannel::Files(io) => {
-            if io.locator() != target.locator {
-                return Err(ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch));
-            }
-            (io.into_io(), ClientChannel::Files)
+            let locator = io.locator().clone();
+            (io.into_io(), locator, ClientChannel::Files)
         }
-        IsolatedOnionChannel::Dod(io) => (io, ClientChannel::Dod),
+        IsolatedOnionChannel::Dod(io) => {
+            let locator = io.locator().clone();
+            (io.into_io(), locator, ClientChannel::Dod)
+        }
     };
+    connect_isolated_channel(stream, &dialed, channel, target, local, verifier, options, transport, cancellation, lifetime).await
+}
+
+#[cfg(feature = "onion-files")]
+#[allow(clippy::too_many_arguments)]
+async fn connect_isolated_channel(
+    stream: harw_onion::OnionStream,
+    dialed: &OnionLocator,
+    channel: ClientChannel,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<RemoteConnection, ConnectFailure> {
+    if dialed != target.locator {
+        return Err(ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch));
+    }
     let deadline = checked_deadline(Instant::now(), options.limits.hello_timeout)?;
     let peer = SelectedPeer { node: target.node, fingerprint: Some(target.key_fingerprint) };
     let attempt = async {
@@ -1172,9 +1189,14 @@ fn onion_failure_kind(kind: OnionFailureKind) -> ConnectFailureKind {
     }
 }
 
+#[cfg(all(test, feature = "onion-files"))]
+#[path = "connector/optional_publication_tests.rs"]
+mod optional_publication_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     #[test]
     fn unqualified_handshake_close_is_unavailable_without_an_authority_verdict() {

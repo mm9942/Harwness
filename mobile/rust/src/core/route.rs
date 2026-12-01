@@ -410,12 +410,11 @@ impl Dialer {
     ) -> Result<RemoteConnection, ConnectFailure> {
         let locator = profile.onion.as_ref().ok_or_else(missing_onion)?;
         let dial = async {
-            let scope = harw_onion::IsolationScope::from_label(b"harw.client-dod.v1").map_err(ConnectFailure::from_onion)?;
             #[cfg(all(feature = "android-vpn", unix))]
             if let Some(client) = route.protected.as_ref() {
                 return match channel {
                     ClientChannel::Files => client.dial_hub_files(locator, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Files),
-                    ClientChannel::Dod => client.dial_hub_isolated(locator, scope, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Dod),
+                    ClientChannel::Dod => client.dial_hub_dod(locator, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Dod),
                     _ => unreachable!("optional channel selected by the caller"),
                 }.map_err(ConnectFailure::from_onion);
             }
@@ -424,7 +423,7 @@ impl Dialer {
                     .dial_files_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Files),
                 ClientChannel::Dod => {
                     let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
-                    client.dial_isolated(locator, scope, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Dod)
+                    client.dial_dod_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Dod)
                 },
                 _ => unreachable!("optional channel selected by the caller"),
             }.map_err(ConnectFailure::from_onion)

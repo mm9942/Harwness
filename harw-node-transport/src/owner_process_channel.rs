@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 
 use harw_types::NodeId;
 use http::Request;
+use tokio::sync::watch;
 
 use crate::handshake::{AuthenticatedPeer, CHANNEL_BINDING_LEN, Role};
 
@@ -14,6 +15,14 @@ struct ChannelState {
     exporter: [u8; CHANNEL_BINDING_LEN],
     peer_key_fingerprint: Option<[u8; 32]>,
     revoked: AtomicBool,
+    retired: watch::Sender<bool>,
+}
+
+impl ChannelState {
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.retired.send_replace(true);
+    }
 }
 
 /// A connection-bound owner-process exporter witness, minted only by the
@@ -25,6 +34,7 @@ pub struct OwnerProcessChannelBinding {
     peer: AuthenticatedPeer,
     role: Role,
     state: Weak<ChannelState>,
+    retired: watch::Receiver<bool>,
 }
 
 impl fmt::Debug for OwnerProcessChannelBinding {
@@ -57,6 +67,11 @@ impl OwnerProcessChannelBinding {
         self.state
             .upgrade()
             .is_some_and(|state| !state.revoked.load(Ordering::Acquire))
+    }
+
+    /// Await expiry of this exact HTTP witness on close or upgrade.
+    pub async fn retired(&self) {
+        let _ = self.retired.clone().wait_for(|retired| *retired).await;
     }
 
     /// Compare two handles in this process, never the node label alone.
@@ -96,7 +111,7 @@ impl OwnerProcessChannelBinding {
 
     pub(crate) fn revoke(&self) {
         if let Some(state) = self.state.upgrade() {
-            state.revoked.store(true, Ordering::Release);
+            state.revoke();
         }
     }
 }
@@ -112,15 +127,18 @@ impl LiveOwnerProcessChannel {
         role: Role,
         peer_key_fingerprint: Option<[u8; 32]>,
     ) -> (Self, OwnerProcessChannelBinding) {
+        let (retired, retirement) = watch::channel(false);
         let state = Arc::new(ChannelState {
             exporter,
             peer_key_fingerprint,
             revoked: AtomicBool::new(false),
+            retired,
         });
         let binding = OwnerProcessChannelBinding {
             peer,
             role,
             state: Arc::downgrade(&state),
+            retired: retirement,
         };
         (Self(state), binding)
     }
@@ -128,7 +146,7 @@ impl LiveOwnerProcessChannel {
 
 impl Drop for LiveOwnerProcessChannel {
     fn drop(&mut self) {
-        self.0.revoked.store(true, Ordering::Release);
+        self.0.revoke();
     }
 }
 

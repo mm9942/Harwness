@@ -182,7 +182,16 @@ async fn drive_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut shutdown = std::pin::pin!(shutdown);
+    // A task can observe a transient admission denial which never resolves
+    // the external retirement future. The first such denial ends this carrier.
+    let (denial_tx, mut denials) = mpsc::channel(1);
+    let mut shutdown = std::pin::pin!(async {
+        tokio::select! {
+            biased;
+            reason = shutdown => reason,
+            Some(reason) = denials.recv() => reason,
+        }
+    });
     let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
     let (done_tx, mut done_rx) = mpsc::channel::<Finished>(limits.response_buffer.max(1));
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Outbound>();
@@ -256,6 +265,7 @@ where
                             &limits,
                             &in_flight,
                             &done_tx,
+                            &denial_tx,
                             &mut in_flight_ids,
                             &mut hello_pending,
                             hello_done,
@@ -394,6 +404,7 @@ fn admit_request(
     limits: &WsLimits,
     in_flight: &Arc<Semaphore>,
     done_tx: &mpsc::Sender<Finished>,
+    denial_tx: &mpsc::Sender<CloseReason>,
     in_flight_ids: &mut HashSet<String>,
     hello_pending: &mut Option<String>,
     hello_done: bool,
@@ -445,22 +456,23 @@ fn admit_request(
     }
     let ports = ports.clone();
     let done_tx = done_tx.clone();
+    let denial_tx = denial_tx.clone();
     let admission = admission.cloned();
     tokio::spawn(async move {
-        if admission
-            .as_ref()
-            .is_some_and(|scope| scope.admit_request().is_err())
+        if let Some(scope) = &admission
+            && let Err(reason) = scope.admit_request()
         {
+            let _ = denial_tx.try_send(reason);
             return;
         }
         // After the operation enters its domain owner, it keeps that owner's
         // lifecycle. Transport retirement neither replays it nor fabricates an outcome.
         let dispatched = dispatch_ports(&ports, granted, request).await;
         let Ok(delivery) = done_tx.reserve().await else { return };
-        if admission
-            .as_ref()
-            .is_some_and(|scope| scope.admit_reply().is_err())
+        if let Some(scope) = &admission
+            && let Err(reason) = scope.admit_reply()
         {
+            let _ = denial_tx.try_send(reason);
             return;
         }
         // Detach of an unknown session still answers; the writer ignores it.
