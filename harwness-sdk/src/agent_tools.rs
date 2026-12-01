@@ -1,7 +1,7 @@
 //! SDK-owned handles for an independently admitted readonly agent route.
 
+use std::fmt;
 use std::sync::Arc;
-use std::{fmt, future::Future};
 
 use harw_protocol::agent_tools::{
     AgentToolPort, BoundToolCall, RuntimeBinding, RuntimeInstanceId, ScopedTools,
@@ -16,8 +16,8 @@ use harw_types::{ContentDigest, NodeId, TenantId, ToolCallId, TurnId, WorkspaceI
 use serde_json::{Value, json};
 
 use crate::{
-    RemoteCallErrorKind, RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage, Result,
-    SdkError, SessionId,
+    BoxFuture, RemoteCallErrorKind, RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage,
+    Result, SdkError, SessionId,
 };
 
 /// The exact destination session, workspace and admitted standalone runtime.
@@ -450,7 +450,9 @@ impl AgentToolContext {
         let profile = profile.clone();
         let proof = zeroize::Zeroizing::new(*proof.0);
         self.0
-            .admit(async move { owner.open(&profile, target, &proof).await })
+            .admit(Box::pin(async move {
+                owner.open(&profile, target, &proof).await
+            }))
             .await
     }
 }
@@ -458,7 +460,7 @@ impl AgentToolContext {
 impl InternalRuntime {
     async fn admit<P: AgentToolPort + 'static>(
         self: &Arc<Self>,
-        open: impl Future<Output = Result<(P, ScopedToolTarget)>> + Send + 'static,
+        open: BoxFuture<'static, Result<(P, ScopedToolTarget)>>,
     ) -> Result<AgentToolSession> {
         let executor = self
             .executor
@@ -533,16 +535,15 @@ impl InternalRuntime {
         ))
         .map_err(|_| SdkError::invalid("target", "invalid scoped destination"))?;
         let cancel = ConnectCancellation::new();
-        let connection = connector
-            .connect(
-                &profile.0,
-                scope.as_bytes(),
-                std::time::Duration::from_secs(30),
-                &cancel,
-            )
-            .await
-            .map_err(RemoteConnectError::from_remote)?;
-        let wire = AgentToolConnection::connect(connection, proof, &cancel)
+        let connection = Box::pin(connector.connect(
+            &profile.0,
+            scope.as_bytes(),
+            std::time::Duration::from_secs(30),
+            &cancel,
+        ))
+        .await
+        .map_err(RemoteConnectError::from_remote)?;
+        let wire = Box::pin(AgentToolConnection::connect(connection, proof, &cancel))
             .await
             .map_err(RemoteConnectError::from_remote)?;
         let target = ScopedToolTarget {

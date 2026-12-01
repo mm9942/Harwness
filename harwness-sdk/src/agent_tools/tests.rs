@@ -150,7 +150,7 @@ async fn scoped_source_confirms_while_the_embedding_executor_is_blocked() -> Tes
     let owner = Arc::downgrade(&context.0);
     let (progress, confirmations) = mpsc::channel();
     let opened = confirming_port(&context, progress)?;
-    let session = context.0.admit(async move { Ok(opened) }).await?;
+    let session = context.0.admit(Box::pin(async move { Ok(opened) })).await?;
     drop(context);
 
     // Keep the single executor worker occupied, as synchronous session
@@ -193,14 +193,14 @@ async fn dropping_a_scoped_connect_aborts_pending_admission() -> TestResult {
 
     let (begin, began) = tokio::sync::oneshot::channel();
     let (mut keep_pending, closed) = tokio::sync::oneshot::channel::<()>();
-    let mut connect = Box::pin(context.0.admit(async move {
+    let mut connect = Box::pin(context.0.admit(Box::pin(async move {
         let _ = begin.send(());
         let _ = closed.await;
         Err::<(ConfirmingPort, ScopedToolTarget), _>(SdkError::invalid(
             "admission",
             "the pending fixture closed",
         ))
-    }));
+    })));
     tokio::time::timeout(Duration::from_secs(3), async {
         tokio::select! {
             result = &mut connect => panic!("the pending fixture connected: {result:?}"),
@@ -228,7 +228,7 @@ fn dropping_a_call_after_the_embedder_stops_cancels_the_exact_connection() -> Te
         started: sent,
         cancelled: cancel,
     });
-    let session = caller.block_on(context.0.admit(async move { Ok((wire, target)) }))?;
+    let session = caller.block_on(context.0.admit(Box::pin(async move { Ok((wire, target)) })))?;
     let call = session.prepare(AgentTool::ReadFile, "file.txt")?;
     let mut execute = Box::pin(call.run());
     let started = caller
