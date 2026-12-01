@@ -1,5 +1,6 @@
 //! Composition of terminal CLI commands with the selected enrolled profile.
 
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -231,6 +232,15 @@ async fn open(
 ) -> Result<(), String> {
     let size = remote_terminal::local_size().map_err(|error| error.to_string())?;
     let mut intent = OpenIntent::new(profile, size).map_err(display_error)?;
+    publish_open_intent(
+        &mut io::stderr().lock(),
+        target.profile.label(),
+        target.profile.node_id().as_str(),
+        &target.local_profile,
+        profile,
+        intent.request_id(),
+    )
+    .map_err(|error| format!("could not publish terminal Open request ID: {error}"))?;
     let event = match connection.begin_open(&mut intent).await {
         Ok(()) => connection.next_event().await,
         Err(error) => Err(error),
@@ -275,6 +285,21 @@ async fn open(
     }
 }
 
+fn publish_open_intent(
+    output: &mut impl io::Write,
+    alias: &str,
+    node: &str,
+    enrollment: &str,
+    profile: &str,
+    request: &str,
+) -> io::Result<()> {
+    writeln!(
+        output,
+        "Terminal Open request {request} on host {alias} ({node}) as local profile {enrollment}, execution profile {profile}",
+    )?;
+    output.flush()
+}
+
 async fn interactive(
     target: &TerminalTarget,
     connection: &mut TerminalConnection,
@@ -297,14 +322,14 @@ async fn interactive(
     match remote_terminal::run(connection, &session, &caption, &mut offset).await {
         Ok(outcome) => {
             print_session(target, &outcome.snapshot);
-            println!("output_offset={offset}");
+            println!("applied_output_offset={offset}");
             if outcome.unconfirmed_input {
                 eprintln!("Pending terminal input has no confirmed outcome.");
             }
             Ok(())
         }
         Err(error) => Err(format!(
-            "{error}; terminal={}:{} output_offset={offset}",
+            "{error}; terminal={}:{} applied_output_offset={offset}",
             session.handle.id, session.handle.epoch
         )),
     }
@@ -333,6 +358,18 @@ fn display_error(error: TerminalError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_request_identity_is_flushed_to_the_operator() -> io::Result<()> {
+        let mut output = io::BufWriter::new(Vec::new());
+        let request = "11111111111111111111111111111111";
+        publish_open_intent(&mut output, "lab", "lab-node", "local", "ops", request)?;
+        let visible = String::from_utf8_lossy(output.get_ref());
+        assert!(visible.contains(request));
+        assert!(visible.contains("host lab (lab-node) as local profile local, execution profile ops"));
+        assert!(output.buffer().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn direct_and_unix_targets_cannot_connect_to_terminal() {

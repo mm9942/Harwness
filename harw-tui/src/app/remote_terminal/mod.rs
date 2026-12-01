@@ -50,7 +50,8 @@ fn content_size(cols: u16, rows: u16) -> TerminalSize {
 }
 
 /// Acquires exclusive raw terminal ownership until detach, exit, or I/O error.
-/// Updates `output_offset` only after a frame has been rendered.
+/// A nonzero offset resumes bytes into a fresh VT screen. `output_offset`
+/// advances after a frame applies the bytes, including while viewing scrollback.
 pub async fn run(
     connection: &mut TerminalConnection,
     attached: &TerminalSnapshot,
@@ -70,7 +71,7 @@ pub async fn run(
         attempted_size: attached.size,
         input: Vec::new(),
         max_input: connection.limits().max_block_bytes as usize,
-        notice: "F12 Detach · Shift+PgUp/PgDn scroll".into(),
+        notice: initial_notice(*output_offset),
         detach: false,
     };
     let outcome = tokio::select! {
@@ -86,6 +87,14 @@ pub async fn run(
             error
         }
     })
+}
+
+fn initial_notice(offset: u64) -> String {
+    if offset == 0 {
+        "F12 Detach · Shift+PgUp/PgDn scroll".into()
+    } else {
+        format!("Byte continuation at {offset} · Fresh screen · F12 Detach")
+    }
 }
 
 struct FlushInput;
@@ -273,6 +282,14 @@ impl Surface {
         });
     }
 
+    fn display_notice(&self) -> String {
+        if self.parser.screen().scrollback() == 0 {
+            self.notice.clone()
+        } else {
+            format!("Scrollback · Output continues applying · {}", self.notice)
+        }
+    }
+
     fn draw(&self, frame: &mut Frame<'_>) {
         let area = frame.area();
         if area.height == 0 {
@@ -304,7 +321,7 @@ impl Surface {
             }
         }
         frame.render_widget(
-            Paragraph::new(self.notice.as_str()).style(Style::default().fg(Color::Cyan)),
+            Paragraph::new(self.display_notice()).style(Style::default().fg(Color::Cyan)),
             Rect::new(area.x, area.bottom() - 1, area.width, 1),
         );
     }
