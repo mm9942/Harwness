@@ -28,6 +28,7 @@ use std::fmt;
 use std::str::FromStr;
 mod error;
 mod scope;
+pub mod rotation;
 
 pub use scope::IsolationScope;
 
