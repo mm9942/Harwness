@@ -190,9 +190,13 @@ fn operator_timeout(app: &ChatApp) -> Duration {
 /// # Nebenläufigkeit
 /// Muss in einer Tokio-Runtime laufen (`tokio::spawn`).
 pub(super) fn start(app: &mut ChatApp, command: String) {
+    let Ok(sandbox) = app.sandbox() else {
+        app.push_line(super::Role::System, "Local shell is unavailable on a hosted attachment.");
+        return;
+    };
     let language = app.language;
     let cancel = CancelToken::new();
-    let request = command_exec::operator_command(app.sandbox(), &command, operator_timeout(app))
+    let request = command_exec::operator_command(sandbox, &command, operator_timeout(app))
         .with_cancel(cancel.clone());
     let cwd = request.cwd().display().to_string();
     app.last_shell_command = Some(command.clone());
@@ -353,6 +357,7 @@ mod tests {
         assert!(message.contains("hallo-host"), "{message}");
         let cwd = app
             .sandbox()
+            .map_err(ctx("fixture workspace authority"))?
             .workspace()
             .canonical_root()
             .display()

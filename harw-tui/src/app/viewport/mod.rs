@@ -464,8 +464,8 @@ pub(super) fn render_viewport_scoped(
         Seg::new(
             150,
             vec![
-                format!(" {spinner_prefix}Shift+Tab: {permission}"),
-                format!(" {spinner_prefix}{permission}"),
+                if app.sandbox.is_some() { format!(" {spinner_prefix}Shift+Tab: {permission}") } else { format!(" {spinner_prefix}Hosted") },
+                if app.sandbox.is_some() { format!(" {spinner_prefix}{permission}") } else { format!(" {spinner_prefix}Hosted") },
             ],
         ),
         Seg::new(
@@ -797,7 +797,7 @@ pub(super) fn render_viewport_scoped(
     // im Shell-Modus (eigene Akzentfarbe für Rahmen und Prompt, eigener
     // Titel/Hinweis) — `is_shell_mode_input` ist eine reine Prädikatsfunktion
     // auf dem noch nicht abgeschickten Text, siehe dort.
-    let shell_mode = is_shell_mode_input(app.input.text());
+    let shell_mode = app.sandbox.is_some() && is_shell_mode_input(app.input.text());
     let prompt_style = if shell_mode {
         style::shell_mode_style(theme)
     } else {

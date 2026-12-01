@@ -3,9 +3,10 @@
 //!
 //! Endpoint-Auflösung: `--socket PATH`, sonst `--host ALIAS` (lokaler
 //! Alias-Speicher, S07), sonst der Standard-Socket
-//! `$XDG_RUNTIME_DIR/harw/session.sock`. Unix- und Node-Verbindungen nutzen
-//! `RemotePort` und `harw_tui::attach::run_attach`.
+//! `$XDG_RUNTIME_DIR/harw/session.sock`. Interactive pinned node attachments
+//! use the fullscreen ChatApp. Unix sockets and pipelines retain line attach.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,6 +24,8 @@ use harw_tui::attach::{resolve_session, run_attach};
 use harw_types::{IngressSurface, NodeId};
 
 use crate::cli::AttachArgs;
+
+mod hosted;
 
 /// Relativer Pfad des Standard-Sockets unterhalb von `$XDG_RUNTIME_DIR`.
 ///
@@ -221,6 +224,25 @@ fn run_target(
         .build()
         .map_err(|e| format!("Runtime konnte nicht gestartet werden: {e}"))?;
     runtime.block_on(async move {
+        if matches!(&target, Target::Node { .. })
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+        {
+            let home = crate::home::resolve_home(home_override)?;
+            let source = Arc::new(hosted::PinnedSource::load(home.clone(), target).await?);
+            let sources = harw_tui::TuiClientSources::default();
+            #[cfg(all(unix, feature = "onion-terminal-client"))]
+            let sources = sources.with_terminals(Arc::new(
+                crate::terminal_cmd::WorkspaceSources::new(home.clone()),
+            ));
+            #[cfg(all(unix, feature = "onion-operator-command-client"))]
+            let sources = sources.with_operator_commands(Arc::new(
+                crate::operator_command_cmd::WorkspaceSources::new(home),
+            ));
+            return harw_tui::hosted::run_hosted_attach(source, args.session.clone(), sources)
+                .await
+                .map_err(|error| error.to_string());
+        }
         let options = ConnectOptions::new("harw attach");
         #[cfg(all(unix, feature = "onion-operator-command-client"))]
         let command_home = crate::home::resolve_home(home_override.clone()).ok();
@@ -339,7 +361,6 @@ impl NodeCustodyConfig {
         Ok(Self { node, infrastructure })
     }
 
-    #[cfg(all(unix, feature = "onion-operator-command-client"))]
     pub(crate) fn same_custody(&self, other: &Self) -> bool {
         self.node == other.node
             && self.infrastructure.auth_socket == other.infrastructure.auth_socket

@@ -1,0 +1,902 @@
+//! Hosted session composition of the ordinary ChatApp viewport and editor.
+
+use std::collections::{HashSet, VecDeque};
+
+use harw_protocol::session_wire::{
+    ApprovalRespondParams, CatalogLive, ClientCaps, HostedState, SessionSummary,
+};
+use harw_protocol::{ApprovalKind, ApprovalRequest, Cursor, SessionFrame};
+use harw_session_client::{describe, hosted_state_word};
+use harw_types::{ApprovalId, ItemId, ReviewDecision, TurnId};
+
+use crate::hosted::{
+    Action, Attached, AttachmentRef, Driver, DriverEvent, HostedConnector, SessionRef,
+};
+use crate::runtime_root::TuiClientSources;
+use crate::sanitize::sanitize_inline;
+
+use super::*;
+
+const HOSTED_HELP: &str = "Hosted chat: /sessions, /new [title], /status, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /detach.";
+
+pub(crate) async fn run(
+    source: Arc<dyn HostedConnector>,
+    initial: Option<String>,
+    sources: TuiClientSources,
+) -> Result<(), TuiError> {
+    let source_label = format!(
+        "{} · {}",
+        sanitize_inline(source.alias()),
+        sanitize_inline(source.node())
+    );
+    let mut view = View::new(source_label);
+    let mut app = ChatApp::hosted(SessionId::new(), view.title());
+    app.push_line(Role::System, HOSTED_HELP);
+    app.refresh_cell_aspect();
+    let mut guard = TerminalGuard::enter()?;
+    let (tui_tx, mut tui_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedTuiEvent>();
+    let (harw_tx, mut harw_rx) = crate::events::harw_event_channel();
+    let (wake, frame_rx) = crate::frame_requester::frame_channel();
+    let scheduler = tokio::spawn(frame_scheduler(frame_rx, tui_tx.clone()));
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    let capture = sources.terminal.as_ref().map(|factory| {
+        let workspace = remote_terminal::Workspace::new(
+            Arc::clone(factory),
+            tokio::runtime::Handle::current(),
+            wake.clone(),
+        );
+        let capture = workspace.capture();
+        app.terminal_workspace = Some(RefCell::new(workspace));
+        capture
+    });
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    if let Some(factory) = sources.commands.as_ref() {
+        app.command_workspace = Some(pinned_command::Workspace::new(
+            Arc::clone(factory),
+            tokio::runtime::Handle::current(),
+            Some(wake.clone()),
+        ));
+    }
+    let _ = sources;
+    let reader = crate::input_reader::spawn_input_reader(
+        tui_tx,
+        crate::hard_kill::HardKill::hosted_client(),
+        #[cfg(all(unix, feature = "onion-terminal"))]
+        capture,
+    );
+    let mut driver = Driver::start(source, initial);
+    let mut spinner = Spinner::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    wake.schedule_frame();
+    let result = async {
+        'view_loop: loop {
+            tokio::select! {
+                input = tui_rx.recv() => {
+                    let Some(input) = input else { break };
+                    let event = match route_workspace_input(&mut app, input) {
+                        Ok(event) => event,
+                        Err(redraw) => {
+                            if redraw { wake.schedule_frame(); }
+                            continue;
+                        }
+                    };
+                    if matches!(event, TuiEvent::Draw) {
+                        draw_viewport(&mut guard, &app, &spinner, app.pending_quit.map(|arm| arm.label))?;
+                        view.did_draw(&app);
+                    } else if view.handle_input(&mut app, event, &harw_tx, &driver) {
+                        wake.schedule_frame();
+                    }
+                    // Bind a composer effect to the attachment visible during
+                    // this key event, before a queued attach can change it.
+                    while let Ok(effect) = harw_rx.try_recv() {
+                        if view.handle_effect(&mut app, effect, &driver) {
+                            break 'view_loop;
+                        }
+                    }
+                }
+                event = driver.events.recv() => {
+                    let Some(event) = event else { break };
+                    view.apply(&mut app, event);
+                    wake.schedule_frame();
+                }
+                _ = tick.tick() => {
+                    if view.tick(&mut app, &mut spinner) { wake.schedule_frame(); }
+                }
+            }
+        }
+        Ok(())
+    }.await;
+    drop(reader);
+    scheduler.abort();
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.take() {
+        if workspace.borrow().visible() {
+            remote_terminal::flush_local_input();
+        }
+        drop(workspace);
+    }
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    drop(app.command_workspace.take());
+    drop(guard);
+    driver.finish().await;
+    result
+}
+
+struct View {
+    source: String,
+    connection: &'static str,
+    sessions: Vec<(SessionRef, SessionSummary)>,
+    selected: Option<SessionRef>,
+    target: Option<AttachmentRef>,
+    head: Option<Cursor>,
+    state: Option<HostedState>,
+    caps: ClientCaps,
+    active: Option<TurnId>,
+    turns: TurnEventState,
+    items: HashSet<ItemId>,
+    completed_tools: HashSet<harw_types::ToolCallId>,
+    usages: HashSet<TurnId>,
+    approvals: VecDeque<ApprovalRequest>,
+    approval_shown: Option<Instant>,
+    deciding: Option<ApprovalId>,
+}
+
+impl View {
+    fn new(source: String) -> Self {
+        Self {
+            source,
+            connection: "connecting",
+            sessions: Vec::new(),
+            selected: None,
+            target: None,
+            head: None,
+            state: None,
+            caps: ClientCaps::NONE,
+            active: None,
+            turns: TurnEventState::default(),
+            items: HashSet::new(),
+            completed_tools: HashSet::new(),
+            usages: HashSet::new(),
+            approvals: VecDeque::new(),
+            approval_shown: None,
+            deciding: None,
+        }
+    }
+
+    fn title(&self) -> String {
+        let mut title = format!("{} · {}", self.source, self.connection);
+        if let Some(state) = self.state.as_ref() {
+            title.push_str(" · ");
+            title.push_str(hosted_state_word(state));
+        }
+        if self.selected.is_some() && self.connection == "connected" && !self.caps.steer {
+            title.push_str(" · observe-only");
+        }
+        title
+    }
+
+    fn notice(app: &mut ChatApp, text: &str) {
+        for line in text.lines() {
+            app.push_line(Role::System, sanitize_inline(line));
+        }
+    }
+
+    fn apply(&mut self, app: &mut ChatApp, event: DriverEvent) {
+        match event {
+            DriverEvent::Connection(state) => {
+                self.connection = state;
+                if state != "connected" {
+                    self.head = None;
+                    self.target = None;
+                    self.clear_approvals(app);
+                }
+            }
+            DriverEvent::Notice(text) => {
+                self.deciding = None;
+                Self::notice(app, &text);
+            }
+            DriverEvent::Sources(sessions) => self.open_picker(app, sessions),
+            DriverEvent::Attached(attached) => self.attach(app, attached),
+            DriverEvent::Frame(reference, frame, head)
+                if self.selected.as_ref() == Some(&reference) =>
+            {
+                self.frame(app, frame);
+                self.head = head;
+            }
+            DriverEvent::Catalog(reference, live) if self.selected.as_ref() == Some(&reference) => {
+                Self::model(app, live)
+            }
+            DriverEvent::ApprovalDone(reference, id)
+                if self.selected.as_ref() == Some(&reference) =>
+            {
+                self.remove_approval(app, &id)
+            }
+            _ => {}
+        }
+        app.title_override = Some(self.title());
+    }
+
+    fn attach(&mut self, app: &mut ChatApp, attached: Attached) {
+        let same = self.selected.as_ref() == Some(&attached.reference.session);
+        self.selected = Some(attached.reference.session.clone());
+        self.target = Some(attached.reference);
+        self.head = attached.ready_head;
+        self.state = Some(attached.summary.state);
+        if !matches!(
+            self.state,
+            Some(
+                HostedState::Running
+                    | HostedState::WaitingForApproval
+                    | HostedState::WaitingForChild
+            )
+        ) {
+            self.active = None;
+            app.clear_live_stream();
+        }
+        self.caps = attached.caps;
+        self.clear_approvals(app);
+        if attached.reset {
+            self.turns = TurnEventState::default();
+            self.items.clear();
+            self.completed_tools.clear();
+            self.usages.clear();
+            self.active = None;
+            let mut next = ChatApp::hosted(attached.summary.session_id.clone(), self.title());
+            if same {
+                std::mem::swap(&mut next.input, &mut app.input);
+            }
+            #[cfg(all(unix, feature = "onion-terminal"))]
+            {
+                next.terminal_workspace = app.terminal_workspace.take();
+            }
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            {
+                next.command_workspace = app.command_workspace.take().map(|mut workspace| {
+                    if !same {
+                        workspace.hide();
+                    }
+                    workspace
+                });
+            }
+            next.refresh_cell_aspect();
+            next.full_redraw.set(true);
+            *app = next;
+            Self::notice(
+                app,
+                &format!("Hosted session {}", attached.summary.session_id.as_str()),
+            );
+        }
+        if let Some(title) = attached.summary.title {
+            app.set_session_title(sanitize_inline(&title));
+        }
+        if let Some(model) = attached.summary.model {
+            Self::model(
+                app,
+                CatalogLive {
+                    provider: None,
+                    model: Some(model),
+                },
+            );
+        }
+    }
+
+    fn model(app: &mut ChatApp, live: CatalogLive) {
+        if let Some(model) = live.model {
+            let _ = app
+                .session_controller
+                .set_active_model(sanitize_inline(&model));
+        }
+        if let Some(provider) = live.provider {
+            let _ = app
+                .session_controller
+                .set_active_provider(sanitize_inline(&provider));
+        }
+    }
+
+    fn open_picker(&mut self, app: &mut ChatApp, sessions: Vec<(SessionRef, SessionSummary)>) {
+        self.sessions = sessions;
+        if self.sessions.is_empty() {
+            app.overlay = None;
+            Self::notice(
+                app,
+                "No hosted sessions on this worker. Enter /new to create one explicitly.",
+            );
+            return;
+        }
+        if app.pending_approval_dialog.is_some() {
+            Self::notice(
+                app,
+                "A session approval is pending. Open /sessions after resolving it.",
+            );
+            return;
+        }
+        app.open_session_picker(
+            self.sessions
+                .iter()
+                .map(|(_, row)| crate::SessionEntry {
+                    id: row.session_id.as_str().to_owned(),
+                    title: sanitize_inline(row.title.as_deref().unwrap_or("Untitled")),
+                    last_active: row.updated_at.into(),
+                    project_label: Some(self.source.clone()),
+                    turns: None,
+                    badge: None,
+                })
+                .collect(),
+        );
+    }
+
+    fn frame(&mut self, app: &mut ChatApp, frame: SessionFrame) {
+        match frame {
+            SessionFrame::Turn(event) => self.turn(app, event),
+            SessionFrame::Child {
+                agent,
+                parent,
+                role,
+                event,
+            } => {
+                app.child_stream
+                    .apply(&agent, parent.as_ref(), &role, &event);
+                app.absorb_child_stream_handles();
+            }
+            SessionFrame::Session(SessionEvent::TurnCompleted { turn_id, usage, .. }) => {
+                self.add_usage(app, turn_id, usage);
+            }
+            SessionFrame::Session(SessionEvent::SessionConfigured { model, .. }) => {
+                Self::model(
+                    app,
+                    CatalogLive {
+                        provider: None,
+                        model: Some(model),
+                    },
+                );
+            }
+            SessionFrame::Session(SessionEvent::SessionClosed { reason, .. }) => {
+                self.state = Some(HostedState::Closed);
+                self.active = None;
+                self.caps = ClientCaps::OBSERVE;
+                self.target = None;
+                self.clear_approvals(app);
+                let closed = reason.map_or_else(
+                    || "Session closed.".to_owned(),
+                    |reason| format!("Session closed — {reason}"),
+                );
+                Self::notice(app, &closed);
+            }
+            SessionFrame::Session(SessionEvent::SessionError { message, .. })
+            | SessionFrame::Session(SessionEvent::SessionFailed {
+                reason: message, ..
+            }) => Self::notice(app, &message),
+            SessionFrame::Snapshot {
+                turn_id,
+                assistant_text,
+                reasoning_text,
+                ..
+            } => {
+                self.active = Some(turn_id);
+                self.state = Some(HostedState::Running);
+                app.live_stream = assistant_text;
+                app.live_reasoning = reasoning_text.unwrap_or_default();
+            }
+            SessionFrame::ApprovalRequested(request) => self.queue_approval(app, request),
+            SessionFrame::ApprovalResolved { request_id, .. } => {
+                self.remove_approval(app, &request_id)
+            }
+            SessionFrame::Job {
+                work_id,
+                kind,
+                state,
+                summary,
+            } => {
+                let summary = summary.map_or_else(String::new, |text| format!(" — {text}"));
+                Self::notice(app, &format!("Job {work_id} · {kind} · {state}{summary}"));
+            }
+            SessionFrame::Resync { reason, .. } => {
+                Self::notice(app, &format!("Host rotated transcript history — {reason}"))
+            }
+            _ => {}
+        }
+    }
+
+    fn turn(&mut self, app: &mut ChatApp, event: TurnEvent) {
+        match event {
+            TurnEvent::ItemAdded { turn_id, item } => self.item(app, turn_id, item),
+            TurnEvent::TurnStarted { turn_id, .. } => {
+                self.active = Some(turn_id);
+                self.state = Some(HostedState::Running);
+                app.clear_live_stream();
+            }
+            TurnEvent::TurnCompleted { turn_id, usage } => {
+                if let Some(usage) = usage {
+                    self.add_usage(app, turn_id.clone(), usage);
+                }
+                self.finish_turn(app, &turn_id);
+            }
+            TurnEvent::TurnAborted { turn_id } => {
+                self.finish_turn(app, &turn_id);
+                Self::notice(app, "Hosted turn interrupted.");
+            }
+            TurnEvent::TurnFailed {
+                turn_id, reason, ..
+            } => {
+                self.finish_turn(app, &turn_id);
+                Self::notice(app, &reason);
+            }
+            TurnEvent::ToolCallCompleted { ref call_id, .. }
+                if !self.completed_tools.insert(call_id.clone()) => {}
+            other => {
+                handle_turn_event(app, &mut self.turns, other);
+            }
+        }
+    }
+
+    fn item(&mut self, app: &mut ChatApp, turn_id: TurnId, item: TurnItem) {
+        match item {
+            TurnItem::UserMessage(message) if self.items.insert(message.id.clone()) => {
+                app.push_line(Role::User, visible_message_text(&message.content));
+            }
+            TurnItem::AssistantMessage(message) if self.items.insert(message.id.clone()) => {
+                app.clear_live_stream();
+                app.push_line(Role::Assistant, visible_message_text(&message.content));
+            }
+            TurnItem::ToolCall(call)
+                if !self.turns.pending_tool_cells.contains_key(&call.call_id) =>
+            {
+                handle_turn_event(
+                    app,
+                    &mut self.turns,
+                    TurnEvent::ToolCallRequested {
+                        turn_id,
+                        call_id: call.call_id,
+                        tool_name: call.tool_name,
+                        arguments: call.arguments,
+                    },
+                );
+            }
+            TurnItem::ToolResult(result) if self.completed_tools.insert(result.call_id.clone()) => {
+                handle_turn_event(
+                    app,
+                    &mut self.turns,
+                    TurnEvent::ToolCallCompleted {
+                        turn_id,
+                        call_id: result.call_id,
+                        result: result.result,
+                        duration_ms: result.duration_ms,
+                        placement: None,
+                    },
+                );
+            }
+            TurnItem::Reasoning(_) | TurnItem::Error(_) => {
+                handle_turn_event(app, &mut self.turns, TurnEvent::ItemAdded { turn_id, item });
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_turn(&mut self, app: &mut ChatApp, turn: &TurnId) {
+        if self.active.as_ref() == Some(turn) {
+            self.active = None;
+            self.state = Some(HostedState::Idle);
+            app.clear_live_stream();
+        }
+    }
+
+    fn add_usage(&mut self, app: &mut ChatApp, turn: TurnId, usage: TokenUsage) {
+        if self.usages.insert(turn) {
+            app.total_usage.add(&usage);
+        }
+    }
+
+    fn handle_input(
+        &mut self,
+        app: &mut ChatApp,
+        event: TuiEvent,
+        bus: &HarwEventSender,
+        driver: &Driver,
+    ) -> bool {
+        if app
+            .pending_quit
+            .is_some_and(|arm| arm.at.elapsed() > QUIT_HINT_WINDOW)
+        {
+            app.pending_quit = None;
+        }
+        if let Some(redraw) = scroll_routing::route_scroll_input(app, &event) {
+            return redraw;
+        }
+        match event {
+            TuiEvent::Key(key) => {
+                let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c' | 'C'));
+                let ctrl_d = key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('d' | 'D'));
+                if ctrl_c && app.pending_quit.is_none() && self.request_interrupt(app, driver) {
+                    app.pending_quit = Some(QuitArm {
+                        label: "Ctrl+C",
+                        at: Instant::now(),
+                    });
+                    return true;
+                }
+                if !ctrl_c && !ctrl_d && app.pending_approval_dialog.is_some() {
+                    self.approval_key(app, key, driver);
+                    return true;
+                }
+                // Shared composer and overlay routing, without local runtime hotkeys.
+                crate::i18n::with_language(app.language, || {
+                    key_routing::scroll_and_composer_key(app, key, bus)
+                })
+            }
+            TuiEvent::Paste(_)
+                if app.overlay.is_some() || app.pending_approval_dialog.is_some() =>
+            {
+                false
+            }
+            TuiEvent::Paste(text) => {
+                app.input
+                    .insert_paste(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                app.sync_popup();
+                true
+            }
+            TuiEvent::Resize(_, _) => {
+                self.approval_shown = None;
+                app.full_redraw.set(true);
+                app.refresh_cell_aspect();
+                true
+            }
+            TuiEvent::Mouse(_) | TuiEvent::Draw => false,
+        }
+    }
+
+    fn handle_effect(&mut self, app: &mut ChatApp, event: HarwEvent, driver: &Driver) -> bool {
+        match event {
+            HarwEvent::Quit => return true,
+            HarwEvent::SystemMessage(text) => Self::notice(app, &text),
+            HarwEvent::Submit(text) => {
+                if let (Some(reference), Some(head)) = (self.target.clone(), self.head)
+                    && self.connection == "connected"
+                    && self.caps.steer
+                {
+                    self.send(app, driver, Action::Submit(reference, head, text));
+                } else {
+                    Self::notice(
+                        app,
+                        "A connected, caught-up session with steering access is required to submit.",
+                    );
+                    self.restore_draft(app, &text);
+                }
+            }
+            HarwEvent::Command(line) => return self.command(app, driver, &line),
+        }
+        false
+    }
+
+    fn command(&self, app: &mut ChatApp, driver: &Driver, line: &str) -> bool {
+        let line = line.trim();
+        let (command, arg) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(cmd, rest)| (cmd, rest.trim()));
+        let arg = (!arg.is_empty()).then(|| arg.to_owned());
+        let action = match command {
+            "/detach" | "/quit" | "/q" => return true,
+            "/help" => {
+                Self::notice(app, HOSTED_HELP);
+                return false;
+            }
+            "/sessions" => Action::Discover,
+            "/new" => Action::New(arg),
+            "/reconnect" => Action::Reconnect,
+            "/command" | "/terminal" => {
+                Self::notice(
+                    app,
+                    "This attachment has no active operator command or terminal route for that action.",
+                );
+                return false;
+            }
+            "/interrupt" => {
+                if !self.request_interrupt(app, driver) {
+                    Self::notice(app, "No interruptible hosted turn is visible.");
+                }
+                return false;
+            }
+            "/resume" => {
+                let target = arg.as_deref().and_then(|id| {
+                    self.sessions
+                        .iter()
+                        .find(|(target, _)| target.id.as_str() == id)
+                });
+                let Some((target, _)) = target else {
+                    self.send(app, driver, Action::Discover);
+                    return false;
+                };
+                Action::Attach(target.clone())
+            }
+            "/status" => {
+                let (provider, model) = app.live_model();
+                Self::notice(
+                    app,
+                    &format!(
+                        "{} · model {} · provider {}",
+                        self.title(),
+                        model.as_deref().unwrap_or("unknown"),
+                        provider.as_deref().unwrap_or("unknown")
+                    ),
+                );
+                return false;
+            }
+            command if command.starts_with('!') => {
+                Self::notice(
+                    app,
+                    "Local shell is unavailable on a hosted attachment. Use an explicitly selected operator command or terminal when available.",
+                );
+                return false;
+            }
+            command => {
+                let Some(reference) = self.target.clone() else {
+                    Self::notice(app, "Select a hosted session or use /new first.");
+                    return false;
+                };
+                match (command, arg) {
+                    ("/model" | "/models", model) => Action::Model(reference, model),
+                    ("/mode", Some(mode)) => Action::Mode(reference, mode),
+                    ("/effort", Some(effort)) => Action::Effort(reference, effort),
+                    ("/continue", None) => Action::Resume(reference),
+                    ("/commands", None) => Action::Commands(reference),
+                    _ if command.starts_with('/') => Action::Command(reference, line.to_owned()),
+                    _ => {
+                        Self::notice(
+                            app,
+                            "This local action is unavailable on a hosted attachment.",
+                        );
+                        return false;
+                    }
+                }
+            }
+        };
+        self.send(app, driver, action);
+        false
+    }
+
+    fn send(&self, app: &mut ChatApp, driver: &Driver, action: Action) -> bool {
+        match driver.send(action) {
+            Ok(()) => true,
+            Err(action) => {
+                if let Action::Submit(_, _, draft) = action {
+                    self.restore_draft(app, &draft);
+                }
+                Self::notice(
+                    app,
+                    "The hosted request queue is unavailable. Try again after checking the connection.",
+                );
+                false
+            }
+        }
+    }
+
+    fn restore_draft(&self, app: &mut ChatApp, text: &str) {
+        if app.input.text().is_empty() {
+            app.input.insert_str(text);
+            app.sync_popup();
+        }
+    }
+
+    fn request_interrupt(&self, app: &mut ChatApp, driver: &Driver) -> bool {
+        match (self.target.clone(), self.active.clone()) {
+            (Some(reference), Some(turn)) if self.caps.steer && self.connection == "connected" => {
+                self.send(app, driver, Action::Interrupt(reference, turn))
+            }
+            _ => false,
+        }
+    }
+
+    fn clear_approvals(&mut self, app: &mut ChatApp) {
+        self.approvals.clear();
+        self.approval_shown = None;
+        self.deciding = None;
+        app.pending_approval_dialog = None;
+    }
+
+    fn queue_approval(&mut self, app: &mut ChatApp, request: ApprovalRequest) {
+        if request.is_expired(jiff::Timestamp::now())
+            || self.approvals.iter().any(|entry| entry.id == request.id)
+        {
+            return;
+        }
+        if !self.caps.approve {
+            Self::notice(
+                app,
+                &format!("Approval pending on worker — {}", request.summary),
+            );
+            return;
+        }
+        self.approvals.push_back(request);
+        if app.pending_approval_dialog.is_none() {
+            self.show_approval(app);
+        }
+    }
+
+    fn remove_approval(&mut self, app: &mut ChatApp, id: &ApprovalId) {
+        let was_current = self
+            .approvals
+            .front()
+            .is_some_and(|request| &request.id == id);
+        self.approvals.retain(|request| &request.id != id);
+        if was_current {
+            self.show_approval(app);
+        }
+    }
+
+    fn show_approval(&mut self, app: &mut ChatApp) {
+        self.approval_shown = None;
+        self.deciding = None;
+        app.pending_approval_dialog = self
+            .approvals
+            .front()
+            .filter(|request| !request.is_expired(jiff::Timestamp::now()))
+            .map(|request| {
+                // The common renderer takes a ToolCall shape. The work id is
+                // display-only, and responding always uses the exact approval id.
+                let summary = describe(request);
+                let wall_seconds = request
+                    .timeout_at
+                    .as_second()
+                    .saturating_sub(jiff::Timestamp::now().as_second());
+                let deadline =
+                    Instant::now() + Duration::from_secs(wall_seconds.clamp(0, 86_400) as u64);
+                ApprovalDialog::new(ApprovalDialogRequest {
+                    call: ToolCall {
+                        id: harw_types::ToolCallId::from_str(summary.call_id),
+                        name: ToolName::new(summary.tool),
+                        arguments: summary.arguments,
+                    },
+                    cwd: match &request.kind {
+                        ApprovalKind::Exec { cwd, .. } => Some(cwd.clone()),
+                        _ => None,
+                    },
+                    justification: Some(request.summary.clone()),
+                    risk: Some(request.risk.to_string()),
+                    origin: Some(self.source.clone()),
+                    remember_rule: None,
+                    deadline,
+                    reason_input_enabled: true,
+                })
+                .once_only()
+            });
+        if app.pending_approval_dialog.is_some() {
+            // The approval replaces the editor. It must not be hidden behind
+            // an open session picker or an auxiliary workspace.
+            app.overlay = None;
+        }
+    }
+
+    fn did_draw(&mut self, app: &ChatApp) {
+        let visible = app.pending_approval_dialog.is_some()
+            && app
+                .last_regions
+                .get()
+                .dialog
+                .is_some_and(|area| area.width >= 12 && area.height >= 6);
+        if visible {
+            self.approval_shown.get_or_insert_with(Instant::now);
+        } else {
+            self.approval_shown = None;
+        }
+    }
+
+    fn approval_key(&mut self, app: &mut ChatApp, key: KeyEvent, driver: &Driver) {
+        if self.deciding.is_some() {
+            return;
+        }
+        let Some(shown) = self.approval_shown else {
+            return;
+        };
+        let Some(dialog) = app.pending_approval_dialog.as_mut() else {
+            return;
+        };
+        let Some(request) = self
+            .approvals
+            .front()
+            .filter(|a| !a.is_expired(jiff::Timestamp::now()))
+        else {
+            return;
+        };
+        let DialogAction::Decided(choice) =
+            dialog.handle_key(key, approval_dialog_key_is_armed(key, shown.elapsed()))
+        else {
+            return;
+        };
+        let (decision, reason) = match choice {
+            ApprovalChoice::Approve => {
+                let decision = [ReviewDecision::ApprovedOnce, ReviewDecision::Approved]
+                    .into_iter()
+                    .find(|decision| request.decisions.contains(decision));
+                (decision, None)
+            }
+            ApprovalChoice::Reject { reason } => (
+                request
+                    .decisions
+                    .contains(&ReviewDecision::Rejected)
+                    .then_some(ReviewDecision::Rejected),
+                reason,
+            ),
+            _ => (None, None),
+        };
+        let (Some(reference), Some(decision)) = (self.target.clone(), decision) else {
+            return;
+        };
+        let request_id = request.id.clone();
+        if self.send(
+            app,
+            driver,
+            Action::Approval(
+                reference,
+                ApprovalRespondParams {
+                    request_id: request_id.clone(),
+                    decision,
+                    reason,
+                },
+            ),
+        ) {
+            self.deciding = Some(request_id);
+        }
+    }
+
+    fn tick(&mut self, app: &mut ChatApp, spinner: &mut Spinner) -> bool {
+        let mut redraw = false;
+        let before = self.approvals.len();
+        if self
+            .approvals
+            .front()
+            .is_some_and(|approval| approval.is_expired(jiff::Timestamp::now()))
+        {
+            self.approvals
+                .retain(|approval| !approval.is_expired(jiff::Timestamp::now()));
+            self.show_approval(app);
+        }
+        redraw |= before != self.approvals.len();
+        if self.active.is_some() || app.pending_approval_dialog.is_some() {
+            spinner.tick();
+            redraw = true;
+        }
+        redraw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_protocol::items::AssistantMessageItem;
+
+    use super::*;
+
+    #[test]
+    fn hosted_projection_has_no_local_authority() {
+        let app = ChatApp::hosted(SessionId::new(), "worker · pinned-node".into());
+        assert!(app.sandbox().is_err());
+        assert!(app.runtime().is_none());
+        assert!(app.adapters().is_empty());
+    }
+
+    #[test]
+    fn a_final_item_rendered_by_replay_and_live_appears_once() {
+        let mut view = View::new("worker".into());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let turn_id = TurnId::new();
+        let item = TurnItem::AssistantMessage(AssistantMessageItem {
+            id: ItemId::new(),
+            content: vec![ContentPart::Text {
+                text: "host response".into(),
+            }],
+            phase: Some(harw_types::MessagePhase::FinalAnswer),
+        });
+        view.turn(
+            &mut app,
+            TurnEvent::ItemAdded {
+                turn_id: turn_id.clone(),
+                item: item.clone(),
+            },
+        );
+        view.turn(&mut app, TurnEvent::ItemAdded { turn_id, item });
+        assert_eq!(app.cells.len(), 1);
+        assert!(
+            matches!(app.export_entries.as_slice(), [ExportEntry::Assistant(text)] if text == "host response")
+        );
+    }
+}

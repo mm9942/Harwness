@@ -911,7 +911,7 @@ mod tests {
         let recorder = crate::mission::stop_job::tests::RecordingJobs::new();
         let output = crate::command_exec::execute_command_as(
             &recorder.adapters(),
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             harw_operations::PermissionTier::Operator,
             &line,
@@ -933,7 +933,7 @@ mod tests {
             .collect();
         let output = crate::command_exec::execute_command_as(
             &adapters,
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             harw_operations::PermissionTier::Owner,
             &line,
@@ -1009,7 +1009,7 @@ mod tests {
             .collect();
         let output = crate::command_exec::execute_command_as(
             &adapters,
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             harw_operations::PermissionTier::Observer,
             &line,

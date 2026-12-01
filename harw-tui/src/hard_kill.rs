@@ -271,6 +271,8 @@ struct Bindings {
 enum WorkSource {
     /// Die Fußzeile ([`publish_work_running`]).
     Footer,
+    /// Hosted clients never own a local process tree or job.
+    Disabled,
     /// Eigener Schalter (Tests).
     #[cfg(test)]
     Flag(AtomicBool),
@@ -337,6 +339,15 @@ impl HardKill {
             },
             std::process::id(),
             WorkSource::Footer,
+        )
+    }
+
+    /// Hosted clients detach or interrupt through their pinned SessionPort.
+    pub(crate) fn hosted_client() -> Self {
+        Self::with(
+            Mode { stop_jobs: false, kill_processes: false, exit_after: None },
+            std::process::id(),
+            WorkSource::Disabled,
         )
     }
 
@@ -416,6 +427,7 @@ impl HardKill {
     fn work_running(&self, jobs: Option<&Arc<JobManager>>) -> bool {
         let turn = match &self.inner.work {
             WorkSource::Footer => WORK_RUNNING.load(Ordering::SeqCst),
+            WorkSource::Disabled => false,
             #[cfg(test)]
             WorkSource::Flag(flag) => flag.load(Ordering::SeqCst),
         };

@@ -49,6 +49,7 @@ pub mod export;
 pub mod fixed_agent;
 pub(crate) mod frame_requester;
 pub mod gateway;
+pub mod hosted;
 // PL-97 C4b: fester Not-Aus (2× Ctrl+C) und seine Prozessbaum-Rückfallebene.
 pub(crate) mod hard_kill;
 pub(crate) mod help_overlay;

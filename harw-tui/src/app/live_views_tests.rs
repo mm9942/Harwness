@@ -111,7 +111,7 @@ async fn try_op(
     let persistence: Arc<dyn SelectionPersistence> = recorder.clone();
     let output = command_data::execute_command_with_data(
         env.app.adapters(),
-        env.app.sandbox(),
+        env.app.sandbox().map_err(ctx("fixture workspace authority"))?,
         env.app.session_id(),
         runtime_commands::caller_tier(rt.principal()),
         raw,

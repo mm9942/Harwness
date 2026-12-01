@@ -697,7 +697,7 @@ pub(super) fn scroll_and_composer_key(app: &mut ChatApp, key: KeyEvent, bus: &Ha
     // plan (Plan Schritt 5). Nur außerhalb eines offenen `/command`-Popups:
     // sonst hätte dieselbe Taste zwei Bedeutungen (Popup-Navigation vs.
     // Moduszyklus).
-    if action == Some(KeyAction::CyclePermissionMode) && !app.has_popup() {
+    if action == Some(KeyAction::CyclePermissionMode) && !app.has_popup() && app.sandbox.is_some() {
         // `handle_key` läuft ausschließlich außerhalb eines laufenden Turns
         // (während eines Turns übernimmt `handle_busy_event`) — der Wechsel
         // wirkt hier also sofort, nicht vorgemerkt.

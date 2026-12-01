@@ -101,6 +101,7 @@ pub mod pinned_command;
 mod turn_events;
 mod key_routing;
 mod viewport;
+pub(crate) mod hosted;
 mod error;
 mod composition;
 mod session_overlays;
@@ -1051,7 +1052,7 @@ pub struct ChatApp {
     /// Geteilt (`Arc`), damit Busy-Tasks sie ohne Kopie mitnehmen.
     adapters: Arc<[CommandAdapter]>,
     /// Authority-Boundary für alle Operation-Dispatches dieser Chat-Session.
-    sandbox: SandboxSpec,
+    sandbox: Option<SandboxSpec>,
     /// Stabile Session-ID, die in jeden [`harw_operations::OpContext`] dieser
     /// Session einfließt.
     session_id: SessionId,
@@ -1907,15 +1908,17 @@ async fn process_pending_fetches(app: &mut ChatApp) -> bool {
         return false;
     }
     for (target, command) in requests {
-        let result = fetch_command_data(
-            app.language,
-            app.runtime.as_ref(),
-            &app.adapters,
-            &app.sandbox,
-            &app.session_id,
-            &command,
-        )
-        .await;
+        let result = match app.sandbox() {
+            Ok(sandbox) => fetch_command_data(
+                app.language,
+                app.runtime.as_ref(),
+                &app.adapters,
+                sandbox,
+                &app.session_id,
+                &command,
+            ).await,
+            Err(error) => Err(error.to_string()),
+        };
         apply_fetch_result(app, target, result);
     }
     true
@@ -1962,11 +1965,10 @@ fn poll_dod_mark(app: &mut ChatApp) -> bool {
     if !app.dod_mark.due(now) || tokio::runtime::Handle::try_current().is_err() {
         return changed;
     }
-    let Some(runtime) = app.runtime.clone() else {
+    let (Some(runtime), Some(sandbox)) = (app.runtime.clone(), app.sandbox.clone()) else {
         return changed;
     };
     let adapters = Arc::clone(&app.adapters);
-    let sandbox = app.sandbox.clone();
     let session_id = app.session_id.clone();
     let waker = app.dod_mark_waker.clone();
     let (tx, read) = tokio::sync::oneshot::channel();
@@ -3337,7 +3339,7 @@ pub(crate) async fn run_loop(
                                                     command_data::execute_command_with_data_for(
                                                         app.language,
                                                         app.adapters(),
-                                                        app.sandbox(),
+                                                        app.sandbox()?,
                                                         app.session_id(),
                                                         caller_tier,
                                                         &raw,
@@ -3364,7 +3366,7 @@ pub(crate) async fn run_loop(
                                                     let (outcome, slash_result) = crate::command_exec::dispatch_command_with_shell_result_for(
                                                         language,
                                                         app.adapters(),
-                                                        app.sandbox(),
+                                                        app.sandbox()?,
                                                         app.session_id(),
                                                         caller_tier,
                                                         &raw,
@@ -4998,8 +5000,8 @@ async fn apply_approval_decision(
     let tool_name = prompt.tool_name().to_owned();
 
     if let ApprovalChoice::ApproveAndRemember(rule) = &choice {
-        match app.runtime() {
-            Some(rt) => {
+        match (app.runtime(), app.sandbox()) {
+            (Some(rt), Ok(sandbox)) => {
                 rt.services().allow_rules().add(ApprovalRule {
                     tool: tool_name.clone(),
                     pattern: Some(rule.clone()),
@@ -5013,7 +5015,7 @@ async fn apply_approval_decision(
                 let output = crate::command_exec::execute_command_as_for(
                     app.language,
                     app.adapters(),
-                    app.sandbox(),
+                    sandbox,
                     app.session_id(),
                     runtime_commands::caller_tier(rt.principal()),
                     &command,
@@ -5027,7 +5029,7 @@ async fn apply_approval_decision(
                     "tui.approval.remember_rule_persist_attempted"
                 );
             }
-            None => {
+            _ => {
                 tracing::warn!(tool = %tool_name, rule = %rule, "tui.approval.remember_rule_no_runtime");
                 app.push_line(
                     Role::System,
@@ -5044,8 +5046,8 @@ async fn apply_approval_decision(
     // Sitzung nur im Speicher, Projekt zusätzlich über `/permissions allow
     // … --project` (ConfigWriter), erst jetzt nach der Bestätigung.
     if let ApprovalChoice::ApproveAndLearn { offer, scope } = &choice {
-        let message = match app.runtime() {
-            Some(rt) => {
+        let message = match (app.runtime(), app.sandbox()) {
+            (Some(rt), Ok(sandbox)) => {
                 rt.services().allow_rules().add(offer.rule(*scope));
                 if let Some(auto) = rt.auto_mode() {
                     auto.forget_learned(&harw_runtime::LearnKey {
@@ -5058,7 +5060,7 @@ async fn apply_approval_decision(
                     let output = crate::command_exec::execute_command_as_for(
                         app.language,
                         app.adapters(),
-                        app.sandbox(),
+                        sandbox,
                         app.session_id(),
                         runtime_commands::caller_tier(rt.principal()),
                         &command,
@@ -5077,7 +5079,7 @@ async fn apply_approval_decision(
                 };
                 format!("Künftig erlaubt ({scope_text}): {}", offer.display)
             }
-            None => format!(
+            _ => format!(
                 "„Künftig erlauben“ für {} gilt nur für diesen Aufruf — keine \
                  Laufzeit-Montage zum Speichern verfügbar.",
                 offer.display

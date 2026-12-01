@@ -65,6 +65,7 @@ harw-tools = { path = "../harw-tools" }
 # hohen Terminals (src/panes.rs).
 harw-tui-layout = { path = "../harw-tui-layout" }
 harw-session-store = { path = "../harw-session-store" }
+harw-session-client = { path = "../harw-session-client" }
 harw-types = { path = "../harw-types" }
 # `unstable-rendered-line-info` schaltet `Paragraph::line_count` frei. Ohne sie
 # müsste die Chat-Historie ihre Zeilen doppelt zählen (einmal ungewrappt für den

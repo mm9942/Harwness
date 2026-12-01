@@ -358,7 +358,7 @@ mod tests {
         let en_job = crate::command_data::execute_command_with_data_for(
             en.interface_language(),
             &adapters,
-            en.sandbox(),
+            en.sandbox().map_err(ctx("fixture workspace authority"))?,
             en.session_id(),
             crate::PermissionTier::Operator,
             "/effort high",
@@ -371,7 +371,7 @@ mod tests {
         let de_job = crate::command_data::execute_command_with_data_for(
             de.interface_language(),
             &adapters,
-            de.sandbox(),
+            de.sandbox().map_err(ctx("fixture workspace authority"))?,
             de.session_id(),
             crate::PermissionTier::Operator,
             "/effort high",

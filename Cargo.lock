@@ -6089,6 +6089,7 @@ dependencies = [
  "harw-registry-defaults",
  "harw-runtime",
  "harw-sandbox",
+ "harw-session-client",
  "harw-session-remote",
  "harw-session-store",
  "harw-step-list",

@@ -1,7 +1,4 @@
 //! Grammatik von `harw attach` (W00 W04/W06, Scope S09).
-//!
-//! Skelett: nur die Argumentform ist eingefroren; `attach_cmd::run` meldet
-//! noch „nicht implementiert“.
 
 use std::path::PathBuf;
 
@@ -17,7 +14,7 @@ pub struct AttachArgs {
     /// Lokalen Host-Socket (AF_UNIX) statt des Standard-Sockets verwenden.
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, conflicts_with = "host")]
     pub socket: Option<PathBuf>,
-    /// Alias eines Own-Cloud-Hosts aus dem lokalen Host-Alias-Speicher.
+    /// Alias eines Own-Cloud-Hosts. Ein interaktives Terminal öffnet die Vollbildansicht.
     #[arg(long, value_name = "ALIAS", value_hint = ValueHint::Other)]
     pub host: Option<String>,
 }

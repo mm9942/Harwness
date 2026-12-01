@@ -4380,7 +4380,7 @@ async fn settings_panel_keeps_failed_save_and_committed_warning_visible_after_re
             app.language,
             app.runtime(),
             app.adapters(),
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             raw,
         )
@@ -4404,7 +4404,7 @@ async fn settings_panel_keeps_failed_save_and_committed_warning_visible_after_re
             app.language,
             app.runtime(),
             app.adapters(),
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             raw,
         )
@@ -4456,7 +4456,7 @@ async fn settings_changes_preserve_unrelated_session_stream_override() -> TestRe
             language,
             app.runtime(),
             app.adapters(),
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             command,
         )

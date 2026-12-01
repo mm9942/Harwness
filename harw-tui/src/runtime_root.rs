@@ -610,9 +610,9 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
 #[derive(Default)]
 pub struct TuiClientSources {
     #[cfg(all(unix, feature = "onion-terminal"))]
-    terminal: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
+    pub(crate) terminal: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
     #[cfg(all(unix, feature = "onion-operator-command"))]
-    commands: Option<Arc<dyn crate::app::pinned_command::CommandSourceFactory>>,
+    pub(crate) commands: Option<Arc<dyn crate::app::pinned_command::CommandSourceFactory>>,
 }
 
 impl TuiClientSources {
@@ -1870,7 +1870,7 @@ pub(crate) mod tests {
                 runtime.app.interface_language(),
                 Some(&assembly),
                 runtime.app.adapters(),
-                runtime.app.sandbox(),
+                runtime.app.sandbox().map_err(ctx("fixture workspace authority"))?,
                 runtime.app.session_id(),
                 "/settings set tui.language ja",
             )

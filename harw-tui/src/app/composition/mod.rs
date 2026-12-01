@@ -51,9 +51,28 @@ impl ChatApp {
         session_id: SessionId,
         memory: Option<std::sync::Arc<dyn harw_memory::Memory>>,
     ) -> Self {
+        Self::compose(adapters, Some(sandbox), session_id, memory)
+    }
+
+    pub(in crate::app) fn hosted(session_id: SessionId, source: String) -> Self {
+        let mut app = Self::compose(Vec::new(), None, session_id, None);
+        app.title_override = Some(source);
+        app
+    }
+
+    fn compose(
+        adapters: Vec<CommandAdapter>,
+        sandbox: Option<SandboxSpec>,
+        session_id: SessionId,
+        memory: Option<Arc<dyn harw_memory::Memory>>,
+    ) -> Self {
         // Die persistente Historie wird beim Erzeugen in den Editor gespielt,
         // damit die Pfeiltasten sofort auch Eingaben früherer Sitzungen finden.
-        let input_history = InputHistoryStore::open(INPUT_HISTORY_CAP);
+        let input_history = if sandbox.is_some() {
+            InputHistoryStore::open(INPUT_HISTORY_CAP)
+        } else {
+            InputHistoryStore::transient(INPUT_HISTORY_CAP)
+        };
         let mut input = InputEditor::new();
         for entry in input_history.load() {
             input.push_history(entry);
