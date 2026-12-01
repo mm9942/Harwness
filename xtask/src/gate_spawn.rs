@@ -260,6 +260,39 @@ mod tests {
     }
 
     #[test]
+    fn control_processes_stay_inside_their_private_adapters() -> TestResult {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir.join("..");
+        for path in [
+            "harw-agent-runner/src/brokered_child.rs",
+            "harw-cli/src/admin/web.rs",
+            "harw-dod/crates/harw-escalator/src/service.rs",
+            "mobile/rust/src/bin/mobile-bootstrap.rs",
+        ] {
+            let code = fs::read_to_string(root.join(path)).map_err(ctx("read caller"))?;
+            assert!(!starts_process(&non_test_code(&code)), "{path}");
+        }
+        for (path, commands) in [
+            (
+                "harw-dod/crates/harw-escalator/src/service/polkit.rs",
+                &["Command::new(\"/usr/bin/pkcheck\")"][..],
+            ),
+            (
+                "mobile/rust/src/bin/mobile-bootstrap/process.rs",
+                &["AsyncCommand::new(bin)", "Command::new(env::current_exe()?)"][..],
+            ),
+        ] {
+            let source = fs::read_to_string(root.join(path)).map_err(ctx("read adapter"))?;
+            let code = non_test_code(&source);
+            assert_eq!(code.matches("Command::new(").count(), commands.len(), "{path}");
+            for command in commands {
+                assert!(code.contains(command), "{path} lacks {command}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn comments_and_the_test_module_are_ignored() {
         let source = "// Command::new(\"x\")\nfn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() { Command::new(\"x\"); }\n}\n";
         assert!(!starts_process(&non_test_code(source)));

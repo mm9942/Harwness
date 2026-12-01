@@ -546,6 +546,14 @@ mod tests {
     }
 
     #[test]
+    fn bounded_restart_rejects_non_unit_arguments_before_starting_systemctl() {
+        assert!(matches!(
+            SystemdServiceManager::new().restart_bounded("--help"),
+            Err(ServiceError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
     fn test_daemon_reload_args() {
         assert_eq!(daemon_reload_args(), vec!["daemon-reload".to_owned()]);
     }

@@ -2262,6 +2262,29 @@ mod tests {
     }
 
     #[test]
+    fn only_the_reviewed_netfilter_package_can_extend_the_warden_budget() {
+        let names: Vec<String> = (0..MAX_WARDEN_RUNTIME_DEPS)
+            .map(|index| format!("crate-{index}"))
+            .collect();
+        let mut internal: Vec<&str> = names.iter().map(String::as_str).collect();
+        let baseline = closure_with(&internal, &[], Vec::new());
+        internal.push("harw-dod-nft");
+        let reviewed = closure_with(&internal, &[], Vec::new());
+        assert!(evaluate_dependency_budget(&reviewed).is_green());
+        assert!(netfilter_budget_violation(&reviewed, &baseline).is_none());
+
+        let unexpected_internal = closure_with(&["other-internal"], &[], Vec::new());
+        assert!(netfilter_budget_violation(&reviewed, &unexpected_internal).is_some());
+        let additional_external = closure_with(&internal, &["external-overhead"], Vec::new());
+        assert!(netfilter_budget_violation(&additional_external, &baseline).is_some());
+
+        internal.pop();
+        internal.push("unreviewed-crate");
+        let unrelated = closure_with(&internal, &[], Vec::new());
+        assert!(!evaluate_dependency_budget(&unrelated).is_green());
+    }
+
+    #[test]
     fn test_evaluate_dependency_budget_one_over_max_turns_red() {
         // Vormals `test_evaluate_dependency_budget_thirteenth_edge_turns_red`
         // gegen die feste Zahl 13 (aus der ursprünglichen, in sich
