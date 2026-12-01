@@ -55,6 +55,20 @@ pub enum WorkloadIpcError {
     /// Worker process did not prove the required local isolation.
     #[error("worker kernel isolation or private bootstrap is unavailable")]
     Isolation,
+    /// The effective UID maps to zero in the immediate parent user namespace.
+    #[error(
+        "worker kernel isolation check failed: effective UID maps to UID 0 in the parent user namespace"
+    )]
+    IsolationParentRoot,
+    /// The effective UID could not be established from a narrow UID map.
+    #[error("worker kernel isolation check failed: no narrow effective UID mapping")]
+    IsolationUidMap,
+    /// The inherited bootstrap descriptor is not a FIFO.
+    #[error("worker kernel isolation check failed: bootstrap input is not a FIFO")]
+    IsolationPipe,
+    /// The attempt working directory could not be proved read-only.
+    #[error("worker kernel isolation check failed: working directory is not observed as read-only")]
+    IsolationWorkspace,
     /// The configured deadline is outside the IPC policy bounds.
     #[error("invalid workload IPC handshake deadline")]
     Deadline,
@@ -290,6 +304,23 @@ pub fn verify_worker_isolation() -> Result<(), WorkloadIpcError> {
     use std::os::unix::fs::FileTypeExt as _;
     let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
     let euid = rustix::process::geteuid().as_raw();
+    let stdin = std::fs::metadata("/proc/self/fd/0")?;
+    let restricted = rustix::fs::statvfs(".")
+        .map(|stat| stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY));
+    check_worker_isolation(
+        &uid_map,
+        euid,
+        stdin.file_type().is_fifo(),
+        restricted == Ok(true),
+    )
+}
+
+fn check_worker_isolation(
+    uid_map: &str,
+    euid: u32,
+    stdin_fifo: bool,
+    readonly_cwd: bool,
+) -> Result<(), WorkloadIpcError> {
     let mapped = uid_map.lines().find_map(|line| {
         let mut fields = line.split_whitespace().map(str::parse::<u32>);
         let (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(len))) =
@@ -302,14 +333,16 @@ pub fn verify_worker_isolation() -> Result<(), WorkloadIpcError> {
             .then(|| outside.checked_add(offset))
             .flatten()
     });
-    let stdin = std::fs::metadata("/proc/self/fd/0")?;
-    let restricted = rustix::fs::statvfs(".")
-        .map(|stat| stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY));
-    if mapped.is_none_or(|uid| uid == 0 || uid == u32::MAX)
-        || !stdin.file_type().is_fifo()
-        || restricted != Ok(true)
-    {
-        return Err(WorkloadIpcError::Isolation);
+    match mapped {
+        Some(0) => return Err(WorkloadIpcError::IsolationParentRoot),
+        Some(uid) if uid != u32::MAX => {}
+        _ => return Err(WorkloadIpcError::IsolationUidMap),
+    }
+    if !stdin_fifo {
+        return Err(WorkloadIpcError::IsolationPipe);
+    }
+    if !readonly_cwd {
+        return Err(WorkloadIpcError::IsolationWorkspace);
     }
     Ok(())
 }
@@ -418,6 +451,32 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn worker_isolation_reports_the_failed_kernel_check() {
+        let rootless = "0 400000123 1";
+        assert!(check_worker_isolation(rootless, 0, true, true).is_ok());
+        assert!(matches!(
+            check_worker_isolation("0 0 1", 0, true, true),
+            Err(WorkloadIpcError::IsolationParentRoot)
+        ));
+        assert!(matches!(
+            check_worker_isolation("0 0 4294967295", 400000123, true, true),
+            Err(WorkloadIpcError::IsolationUidMap)
+        ));
+        assert!(matches!(
+            check_worker_isolation(rootless, 1, true, true),
+            Err(WorkloadIpcError::IsolationUidMap)
+        ));
+        assert!(matches!(
+            check_worker_isolation(rootless, 0, false, true),
+            Err(WorkloadIpcError::IsolationPipe)
+        ));
+        assert!(matches!(
+            check_worker_isolation(rootless, 0, true, false),
+            Err(WorkloadIpcError::IsolationWorkspace)
+        ));
+    }
 
     #[tokio::test]
     async fn workload_key_proof_binds_service_transcript_purpose() -> TestResult {
