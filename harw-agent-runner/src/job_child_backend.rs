@@ -671,6 +671,14 @@ pub(crate) trait ProtocolLines {
     fn next_line(
         &mut self,
     ) -> impl std::future::Future<Output = Result<Option<String>, FrameReadError>> + Send;
+
+    fn on_hello(&mut self, _agent: &str, _digest: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn on_result(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl ProtocolLines for StdoutSource {
@@ -719,7 +727,11 @@ pub(crate) async fn drive_protocol(
     // protocol version.
     let line = next_line_or_end!();
     match decode_line::<ChildToParent>(&line) {
-        Ok(ChildToParent::Hello { protocol, .. }) => {
+        Ok(ChildToParent::Hello {
+            protocol,
+            agent_id,
+            digest,
+        }) => {
             if let Err(error) = verify_protocol(&protocol) {
                 return ChildRunOutcome {
                     status: ChildRunStatus::Failed {
@@ -729,6 +741,9 @@ pub(crate) async fn drive_protocol(
                     usage: ChildUsage::default(),
                     continuation: None,
                 };
+            }
+            if let Err(error) = stdout_lines.on_hello(&agent_id, &digest) {
+                return failed_outcome(error.to_string());
             }
         }
         Ok(_) | Err(_) => {
@@ -868,6 +883,9 @@ pub(crate) async fn drive_protocol(
                 usage,
                 continuation,
             }) => {
+                if let Err(error) = stdout_lines.on_result() {
+                    return failed_outcome(error.to_string());
+                }
                 // Only a budget end is resumable; a token on any other end
                 // is ignored rather than trusted.
                 let continuation =
@@ -1044,6 +1062,65 @@ mod tests {
         let outcome = backend.run(spec, &RecordingIo).await;
         assert!(matches!(outcome.status, ChildRunStatus::Failed { .. }));
         assert!(manager.list(Caller::Agent(parent.as_str())).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn child_milestones_require_matching_hello_and_typed_result() -> TestResult {
+        #[derive(Default)]
+        struct FixtureFrames {
+            lines: std::collections::VecDeque<String>,
+            milestones: Vec<&'static str>,
+        }
+        impl ProtocolLines for FixtureFrames {
+            async fn next_line(&mut self) -> Result<Option<String>, FrameReadError> {
+                Ok(self.lines.pop_front())
+            }
+            fn on_hello(&mut self, agent: &str, digest: &str) -> std::io::Result<()> {
+                if (agent, digest) != ("fixture-child", "bundle-a") {
+                    return Err(std::io::Error::other("wrong admitted artifact"));
+                }
+                self.milestones.push("ready");
+                Ok(())
+            }
+            fn on_result(&mut self) -> std::io::Result<()> {
+                self.milestones.push("handoff");
+                Ok(())
+            }
+        }
+        let hello = |agent: &str, digest: &str, protocol: &str| {
+            serde_json::json!({"type":"hello", "agent_id":agent, "digest":digest, "protocol":protocol}).to_string()
+        };
+        let version = crate::child_protocol::PROTOCOL_VERSION;
+        let valid_hello = hello("fixture-child", "bundle-a", version);
+        let result = r#"{"type":"result","status":"failed","text":"fixture","usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"tool_calls":0,"wall_time_ms":0}}"#;
+        for (lines, expected) in [
+            (vec![], &[][..]),
+            (vec![hello("wrong", "bundle-a", version)], &[][..]),
+            (vec![hello("fixture-child", "bundle-b", version)], &[][..]),
+            (
+                vec![hello("fixture-child", "bundle-a", "wrong-version")],
+                &[][..],
+            ),
+            (vec![valid_hello.clone()], &["ready"][..]),
+            (
+                vec![valid_hello.clone(), "malformed".to_owned()],
+                &["ready"][..],
+            ),
+            (
+                vec![valid_hello, result.to_owned()],
+                &["ready", "handoff"][..],
+            ),
+        ] {
+            let mut reader = FixtureFrames {
+                lines: lines.into(),
+                ..Default::default()
+            };
+            let spec = spec(harw_types::cancel::CancelToken::new());
+            let _outcome =
+                drive_protocol(&mut tokio::io::sink(), &mut reader, &spec, &RecordingIo).await;
+            assert_eq!(reader.milestones, expected);
+        }
         Ok(())
     }
 

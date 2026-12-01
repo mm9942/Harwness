@@ -3,7 +3,7 @@
 use std::{
     io::{self, Write as _},
     num::NonZeroU32,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -38,7 +38,7 @@ use tokio::{
 };
 
 use crate::{
-    child_protocol::{ChildToParent, FrameReadError, FrameReader, decode_line},
+    child_protocol::{FrameReadError, FrameReader},
     job_child_backend::{ProtocolLines, drive_protocol},
 };
 
@@ -215,6 +215,40 @@ pub(crate) async fn run(
     }
 }
 
+fn worker_staging_parent(
+    state_dir: &Path,
+    workspace: &Path,
+    uid: u32,
+) -> Result<PathBuf, SetupError> {
+    let state_dir = state_dir.canonicalize()?;
+    let workspace = workspace.canonicalize()?;
+    if state_dir.starts_with(&workspace)
+        || state_dir.starts_with("/tmp")
+        || state_dir == Path::new("/")
+    {
+        return Err(error(
+            "worker staging must be outside the project and writable sandbox paths",
+        ));
+    }
+    let state = std::fs::symlink_metadata(&state_dir)?;
+    if !state.is_dir() || state.uid() != uid || state.mode() & 0o022 != 0 {
+        return Err(error(
+            "worker staging requires an owner-controlled state directory",
+        ));
+    }
+    let parent = state_dir.join("isolated-workers");
+    match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = std::fs::symlink_metadata(&parent)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o777 != 0o700 {
+        return Err(error("worker staging is not a private owned directory"));
+    }
+    Ok(parent)
+}
+
 async fn run_attempt(
     worker: &BrokeredWorker,
     manager: &Arc<JobManager>,
@@ -234,10 +268,13 @@ async fn run_attempt(
             "isolated worker has no persistent continuation store",
         ));
     }
-    let root = workspace.ok_or_else(|| error("worker needs a dedicated workspace"))?;
+    let workspace = workspace.ok_or_else(|| error("worker needs a dedicated workspace"))?;
+    let parent = worker_staging_parent(&manager.config().state_dir, workspace, uid)?;
     let staging = tempfile::Builder::new()
-        .prefix(".harw-worker-")
-        .tempdir_in(root)?;
+        .prefix("attempt-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let root = staging.path();
     let executable = staging.path().join("runner");
     let mut command = Command::new(&executable);
     command
@@ -248,7 +285,7 @@ async fn run_attempt(
             BOOTSTRAP_PROTOCOL,
         ])
         .env_clear()
-        .env("HARW_HOME", staging.path().join("home"))
+        .env("HARW_HOME", "/tmp/harw-worker")
         .env("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE", "local-broker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -271,7 +308,7 @@ async fn run_attempt(
     }
     // /proc/self/exe pins the artifact inode that is already executing.
     std::fs::copy("/proc/self/exe", &executable)?;
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500))?;
     // Keep ownership through startup even if the caller's biased cancellation
     // drops this future while the command port is returning the process.
     let request = StartRequest {
@@ -311,7 +348,6 @@ async fn run_attempt(
     };
     let result = match broker {
         Ok(broker) => {
-            persist_milestone(&job.status, "broker-ready")?;
             drive_attempt(broker, spec, io, &worker.bundle_digest, Some(&job.status)).await
         }
         Err(error) => Err(error),
@@ -337,14 +373,10 @@ async fn drive_attempt(
                     let mut reader = BrokerFrames {
                         frames: FrameReader::new(BufReader::new(read)),
                         operation,
-                        expected_hello: Some((spec.agent_id.as_str(), *expected_bundle)),
+                        expected_hello: (spec.agent_id.as_str(), *expected_bundle),
+                        native_record: *record,
                     };
-                    let outcome = drive_protocol(&mut write, &mut reader, spec, *io).await;
-                    reader.operation.admit()?;
-                    if let Some(record) = record {
-                        persist_milestone(record, "broker-handoff")?;
-                    }
-                    Ok(outcome)
+                    Ok(drive_protocol(&mut write, &mut reader, spec, *io).await)
                 })
             },
         )
@@ -368,12 +400,13 @@ async fn run_container_attempt(
     if uid == 0 {
         return Err(error("rootful worker launch is refused"));
     }
-    let root = workspace
-        .and_then(Path::to_str)
-        .ok_or_else(|| error("worker needs a dedicated workspace"))?;
-    let root = HostPath::canonicalize(root)?;
-    let staging = tempfile::Builder::new().prefix("harw-broker-").tempdir()?;
-    let (endpoint, listener) = WorkerBrokerSocket::bind(staging.path())?;
+    let workspace = workspace.ok_or_else(|| error("worker needs a dedicated workspace"))?;
+    let parent = worker_staging_parent(&manager.config().state_dir, workspace, uid)?;
+    let staging = tempfile::Builder::new()
+        .prefix("attempt-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let (root, endpoint, listener) = container_mounts(staging.path())?;
     listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(listener)?;
     let run_id = format!("r{}", harw_types::WorkId::new().as_str());
@@ -415,6 +448,25 @@ async fn run_container_attempt(
     };
     worker.finish().await?;
     result
+}
+
+fn container_mounts(
+    staging: &Path,
+) -> Result<
+    (
+        HostPath,
+        WorkerBrokerSocket,
+        std::os::unix::net::UnixListener,
+    ),
+    SetupError,
+> {
+    let (endpoint, listener) = WorkerBrokerSocket::bind(staging)?;
+    let workspace = staging.join("workspace");
+    std::fs::DirBuilder::new().mode(0o700).create(&workspace)?;
+    let workspace = workspace
+        .to_str()
+        .ok_or_else(|| error("worker workspace path is not UTF-8"))?;
+    Ok((HostPath::canonicalize(workspace)?, endpoint, listener))
 }
 
 fn attempt_limit(spec: &ChildRunSpec) -> Duration {
@@ -561,27 +613,38 @@ async fn accept_peer(
 struct BrokerFrames<'a, R> {
     frames: FrameReader<R>,
     operation: WorkerIpcOperation,
-    expected_hello: Option<(&'a str, &'a str)>,
-}
-
-fn matches_hello(line: &str, agent: &str, bundle: &str) -> bool {
-    matches!(decode_line::<ChildToParent>(line), Ok(ChildToParent::Hello { agent_id, digest, .. }) if agent_id == agent && digest == bundle)
+    expected_hello: (&'a str, &'a str),
+    native_record: Option<&'a harw_tool_job::JobStatus>,
 }
 
 impl<R: AsyncBufRead + Unpin + Send> ProtocolLines for BrokerFrames<'_, R> {
     async fn next_line(&mut self) -> Result<Option<String>, FrameReadError> {
         let line = self.frames.next_frame().await?;
-        if let Some(line) = &line {
+        if line.is_some() {
             self.operation.admit().map_err(FrameReadError::Io)?;
-            if let Some((agent, bundle)) = self.expected_hello.take()
-                && !matches_hello(line, agent, bundle)
-            {
-                return Err(FrameReadError::Io(io::Error::other(
-                    "worker agent or bundle differs from its admitted attempt",
-                )));
-            }
         }
         Ok(line)
+    }
+
+    fn on_hello(&mut self, agent: &str, digest: &str) -> io::Result<()> {
+        if (agent, digest) != self.expected_hello {
+            return Err(io::Error::other(
+                "worker agent or bundle differs from its admitted attempt",
+            ));
+        }
+        self.operation.record_protocol_ready()?;
+        if let Some(record) = self.native_record {
+            persist_milestone(record, "broker-ready")?;
+        }
+        Ok(())
+    }
+
+    fn on_result(&mut self) -> io::Result<()> {
+        self.operation.record_protocol_handoff()?;
+        if let Some(record) = self.native_record {
+            persist_milestone(record, "broker-handoff")?;
+        }
+        Ok(())
     }
 }
 
@@ -653,6 +716,34 @@ mod tests {
     use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
 
     #[test]
+    fn native_staging_inside_project_is_refused_before_any_file_is_created()
+    -> Result<(), SetupError> {
+        let project = tempfile::tempdir()?;
+        let state = project.path().join("state");
+        std::fs::create_dir(&state)?;
+        let uid = rustix::process::geteuid().as_raw();
+        assert!(worker_staging_parent(&state, project.path(), uid).is_err());
+        assert!(!state.join("isolated-workers").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn container_worker_workspace_contains_only_private_scratch() -> Result<(), SetupError> {
+        let project = tempfile::tempdir()?;
+        let _foreign_socket =
+            std::os::unix::net::UnixListener::bind(project.path().join("foreign.sock"))?;
+        let staging = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let (workspace, _, _broker) = container_mounts(staging.path())?;
+        let root = Path::new(workspace.as_str());
+        assert_eq!(root, staging.path().join("workspace"));
+        assert_eq!(std::fs::read_dir(root)?.count(), 0);
+        assert!(!root.starts_with(project.path()));
+        Ok(())
+    }
+
+    #[test]
     fn verified_worker_image_binds_publisher_digest_and_bundle() -> Result<(), SetupError> {
         let reference = format!("registry.example/worker@sha256:{}", "ab".repeat(32));
         let other_reference = format!("registry.example/worker@sha256:{}", "cd".repeat(32));
@@ -680,13 +771,5 @@ mod tests {
             VerifiedWorkerImage::verify(&reference, "bundle-a", &other_key, &signature).is_err()
         );
         Ok(())
-    }
-
-    #[test]
-    fn broker_hello_rejects_another_bundle_and_child() {
-        let hello = r#"{"type":"hello","protocol":"harwness.agent-child/v1","agent_id":"worker","digest":"bundle-a"}"#;
-        assert!(matches_hello(hello, "worker", "bundle-a"));
-        assert!(!matches_hello(hello, "other", "bundle-a"));
-        assert!(!matches_hello(hello, "worker", "bundle-b"));
     }
 }

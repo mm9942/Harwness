@@ -156,7 +156,7 @@ impl NodeTransportClient {
         io: tokio::net::UnixStream,
         local: &LocalNode,
         expected_peer: &harw_types::NodeId,
-        verifier: &crate::PinnedPeers,
+        verifier: &crate::TranscriptWrappedVerifier<crate::PinnedPeers>,
         timeout: Duration,
     ) -> Result<(
         AuthenticatedPeer,
