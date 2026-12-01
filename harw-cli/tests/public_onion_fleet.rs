@@ -36,6 +36,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[path = "public_onion_fleet/client.rs"]
 mod client;
+#[path = "public_onion_fleet/root_files.rs"]
+mod root_files;
 #[path = "public_onion_fleet/workload.rs"]
 mod workload;
 
@@ -527,8 +529,18 @@ async fn adopt_both(
 #[tokio::test(flavor = "multi_thread")]
 async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -> TestResult {
     let root = tempfile::tempdir()?;
+    run_fixture(root.path(), run_scenario).await
+}
+
+async fn run_fixture<F>(
+    root: &Path,
+    start: impl FnOnce(PathBuf, Arc<RunningSites>) -> F,
+) -> TestResult
+where
+    F: Future<Output = TestResult> + Send + 'static,
+{
     let running = Arc::new(RunningSites::default());
-    let mut scenario = tokio::spawn(run_scenario(root.path().to_path_buf(), running.clone()));
+    let mut scenario = tokio::spawn(start(root.to_path_buf(), running.clone()));
     let result: TestResult = match tokio::time::timeout(SCENARIO_BUDGET, &mut scenario).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => Err(error.into()),

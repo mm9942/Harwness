@@ -50,7 +50,7 @@ impl UserMembershipResolver for MemberBinding {
 }
 
 #[derive(Default)]
-struct ParkedTurn {
+pub(super) struct ParkedTurn {
     started: Notify,
     release: Notify,
 }
@@ -83,7 +83,7 @@ impl ModelProvider for EchoProvider {
     }
 }
 
-fn production_session_host(
+pub(super) fn production_session_host(
     state: &Path,
     transcripts: &Path,
     worker: &str,
@@ -205,8 +205,6 @@ impl Workload {
             NodeTransportServer::new(site.node.local.clone(), verifier, ServerOptions::default())?;
         let mapper = Arc::new(RegistryIdentityMapper::new(&state));
         let listener = NodeListener::new(server, host.clone(), mapper, WsLimits::default());
-        let activation = listener.activate_accepted()?;
-        let intake = listener.intake();
         let live = Arc::new(AtomicBool::new(true));
         let admitted = live.clone();
         runtime.mount_hosted_turns(
@@ -215,39 +213,7 @@ impl Workload {
             locator.to_string(),
             Arc::new(move || admitted.load(Ordering::Acquire)),
         )?;
-        sites
-            .add(&label, || {
-                let (stop, retire) = oneshot::channel();
-                let task = tokio::spawn(async move {
-                    struct RetireOnDrop(Arc<AtomicBool>);
-                    impl Drop for RetireOnDrop {
-                        fn drop(&mut self) {
-                            self.0.store(false, Ordering::Release);
-                        }
-                    }
-                    let _live = RetireOnDrop(live);
-                    let _activation = activation;
-                    let incoming = move |stream| {
-                        let intake = intake.clone();
-                        async move {
-                            let _ = intake.serve_onion(stream, Duration::from_secs(8)).await;
-                        }
-                    };
-                    let mut retire = std::pin::pin!(retire);
-                    let publisher = tokio::select! {
-                        _ = retire.as_mut() => return Ok(()),
-                        publisher = OnionServer::launch_verified(server_config, |_| {}, incoming) => publisher?,
-                    };
-                    let _ = retire.await;
-                    publisher.stop_and_join().await;
-                    Ok(())
-                });
-                RunningSite {
-                    stop: Some(stop),
-                    task: Some(task),
-                }
-            })
-            .await;
+        publish_listener(sites, &label, server_config, listener, live).await?;
         Ok(Self {
             session,
             worker,
@@ -312,4 +278,49 @@ impl Drop for Workload {
     fn drop(&mut self) {
         self.gate.release.notify_one();
     }
+}
+
+pub(super) async fn publish_listener(
+    sites: &RunningSites,
+    label: &str,
+    server_config: OnionServerConfig,
+    listener: NodeListener,
+    live: Arc<AtomicBool>,
+) -> TestResult {
+    let activation = listener.activate_accepted()?;
+    let intake = listener.intake();
+    sites
+        .add(label, || {
+            let (stop, retire) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                struct RetireOnDrop(Arc<AtomicBool>);
+                impl Drop for RetireOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _live = RetireOnDrop(live);
+                let _activation = activation;
+                let incoming = move |stream| {
+                    let intake = intake.clone();
+                    async move {
+                        let _ = intake.serve_onion(stream, Duration::from_secs(8)).await;
+                    }
+                };
+                let mut retire = std::pin::pin!(retire);
+                let publisher = tokio::select! {
+                    _ = retire.as_mut() => return Ok(()),
+                    publisher = OnionServer::launch_verified(server_config, |_| {}, incoming) => publisher?,
+                };
+                let _ = retire.await;
+                publisher.stop_and_join().await;
+                Ok(())
+            });
+            RunningSite {
+                stop: Some(stop),
+                task: Some(task),
+            }
+        })
+        .await;
+    Ok(())
 }
