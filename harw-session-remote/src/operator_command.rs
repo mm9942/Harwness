@@ -32,6 +32,10 @@ pub enum CommandError {
     Timeout,
     #[error("invalid operator command reply")]
     Protocol,
+    #[error(
+        "operator command stream access withdrawn; inspect the original receipt for the outcome"
+    )]
+    StreamDenied,
     #[error("operator command outcome is unknown; inspect the original receipt on the same target")]
     OutcomeUnknown,
 }
@@ -263,6 +267,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 Ok(Event::Output(output))
             }
             Message::Text(text) => match decode(text.as_bytes()).map_err(|_| unknown)? {
+                Server::Error {
+                    code: Refusal::Denied,
+                } => Err(CommandError::StreamDenied),
                 Server::Finished { status }
                     if status.is_valid()
                         && status.receipt == track.status.receipt

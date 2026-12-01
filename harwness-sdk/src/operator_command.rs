@@ -62,17 +62,41 @@ impl OperatorCommandClient {
             Box::pin(connector.connect_operator_command(&self.profile.0, &cancellation))
                 .await
                 .map_err(RemoteConnectError::from_remote)?;
+        Ok(self.connection(connection))
+    }
+
+    /// Internal platform composition using a command-isolated stream from the
+    /// platform's existing Tor owner. The stream still passes locator matching,
+    /// pinned mutual authentication and command negotiation.
+    #[cfg(feature = "operator-command-shared-carrier")]
+    #[doc(hidden)]
+    pub async fn connect_over(
+        &self,
+        stream: harw_onion::DialedOperatorCommandOnionStream,
+        transport: &harw_node_transport::ClientOptions,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<OperatorCommandConnection> {
+        let (local, verifier) = self.context.operator_command_identity();
+        let connection = harw_session_remote::connect_operator_command_over(
+            stream, &self.profile.0, local, verifier, transport, cancellation,
+        )
+        .await
+        .map_err(RemoteConnectError::from_remote)?;
+        Ok(self.connection(connection))
+    }
+
+    fn connection(&self, connection: remote::Connection) -> OperatorCommandConnection {
         let profiles = connection
             .profiles()
             .iter()
             .cloned()
             .map(OperatorCommandProfile::from_remote)
             .collect();
-        Ok(OperatorCommandConnection {
+        OperatorCommandConnection {
             connection,
             profiles,
             scope: Arc::clone(&self.scope),
-        })
+        }
     }
 
     /// Create a single-use command intent. Save its receipt before submitting.
@@ -322,6 +346,8 @@ pub enum OperatorCommandError {
     Timeout,
     /// The peer returned an invalid or unexpected reply.
     Protocol,
+    /// The authenticated server denied further stream access. The execution outcome is unknown.
+    StreamDenied,
     /// A mutation or its final result could not be confirmed. Reconcile on the original source.
     OutcomeUnknown,
 }
@@ -340,6 +366,9 @@ impl fmt::Display for OperatorCommandError {
             Self::Transport => "operator command connection ended",
             Self::Timeout => "operator command reply exceeded its deadline",
             Self::Protocol => "invalid operator command reply",
+            Self::StreamDenied => {
+                "operator command stream access withdrawn; use the original receipt for the outcome"
+            }
             Self::OutcomeUnknown => {
                 "operator command outcome is unknown. Use the original receipt on the same target."
             }
@@ -363,6 +392,7 @@ impl OperatorCommandError {
             E::Transport => Self::Transport,
             E::Timeout => Self::Timeout,
             E::OutcomeUnknown => Self::OutcomeUnknown,
+            E::StreamDenied => Self::StreamDenied,
             _ => Self::Protocol,
         }
     }
@@ -527,6 +557,28 @@ mod tests {
                 changed.validate_receipt(&receipt),
                 Err(OperatorCommandError::ForeignSource)
             );
+        }
+    }
+
+    #[cfg(feature = "operator-command-shared-carrier")]
+    #[test]
+    fn shared_carrier_context_rejects_an_unpinned_descriptor_before_signing() {
+        let trusted = target("server-a", "11", 443);
+        let local = crate::NodeCredentials::new("caller-a", vec![4; 1952], OfflineSigner)
+            .expect("valid test credential")
+            .0;
+        let context = NodeContext::from_transport_node(local, std::slice::from_ref(&trusted))
+            .expect("trusted source");
+        assert!(context.operator_commands(&trusted).is_ok());
+        for (foreign, kind) in [
+            (target("server-a", "22", 443), crate::RemoteConnectErrorKind::PinMismatch),
+            (target("server-b", "11", 443), crate::RemoteConnectErrorKind::UnknownPeer),
+        ] {
+            assert!(matches!(
+                context.operator_commands(&foreign),
+                Err(crate::SdkError::RemoteConnect(error))
+                    if error.kind() == kind
+            ));
         }
     }
 

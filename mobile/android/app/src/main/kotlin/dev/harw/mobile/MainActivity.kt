@@ -184,6 +184,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onPause() {
+        window.closeOperatorCommands()
         cloudLibrary = cloudLibrary.pause()
         cloudAssistant = null
         if (assistantDev?.retainOnlyLockedBiometricPrompt() != true) {
@@ -314,10 +315,25 @@ internal open class MainActivity : HarwLocaleActivity() {
                         }
                     } else {
                         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                            Workspace()
-                            DodDestinationOverlay()
+                            val commands = window.operatorCommands
+                            if (commands == null) {
+                                Workspace()
+                                DodDestinationOverlay()
+                            } else {
+                                OperatorCommandsScreen(commands, window::closeOperatorCommands) { text ->
+                                    val state = cloud.state.value
+                                    if (window.operatorCommands === commands && !viewLocal &&
+                                        state.online && state.profile?.serverNodeId == commands.chatNode &&
+                                        window.openOperatorCommandDraft(ChatFileOwner.of(state), text)
+                                    ) {
+                                        window.closeOperatorCommands()
+                                    }
+                                }
+                            }
                         }
-                        if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null && window.cloudFiles == null) UpdateHost(openRequested = openUpdate)
+                        if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null && window.cloudFiles == null &&
+                            window.operatorCommands == null
+                        ) UpdateHost(openRequested = openUpdate)
                     }
                 }
             }
@@ -348,6 +364,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     private fun closeExternalSurfaces() {
+        window.closeOperatorCommands()
         window.closeCloudFiles()
         cloudLibrary = cloudLibrary.close()
         cloudAssistant = null
@@ -445,6 +462,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onDestroy() {
+        window.closeOperatorCommands()
         cloudLibrary = CloudLibraryNavigation()
         cloudAssistant = null
         libraryPick = null
@@ -526,6 +544,14 @@ internal open class MainActivity : HarwLocaleActivity() {
             if (viewLocal || !fileOwner()) return
             preparePrivateWindow()
             window.openCloudFiles(app, cloud, fileOwner)
+        }
+        fun openOperatorCommands() {
+            if (viewLocal || lifecycle.currentState != Lifecycle.State.RESUMED || window.newChat != null) return
+            val access = cloud.operatorCommandAccess() ?: return
+            preparePrivateWindow()
+            window.openOperatorCommands(access) {
+                !viewLocal && !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED
+            }
         }
         var availableCloudAssistant by remember(cloudEligible, cloudProfile, cloudGeneration) {
             mutableStateOf<CloudAssistantTarget?>(null)
@@ -742,6 +768,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 assistantDev = canOpenAssistant, privateLibrary = canOpenAssistant,
                 viewingLocal = viewLocal, cloudAssistant = availableCloudAssistant != null,
                 cloudLibrary = availableCloudLibrary != null, cloudFiles = fileOwner(),
+                operatorCommands = OperatorCommandAnchor.of(cloudState) != null,
             )
         } else emptyList()
         // Automatisch verbinden: beim Start, nach Fehlern (mit Pause) und wenn ein Profil neu hinzukommt.
@@ -1057,6 +1084,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         val files = window.chatFiles[fileSlot]
                         val epoch = targetState.generation
                         if (window.newChat == draft && ChatFileOwner.of(target.state.value) == fileSlot.owner &&
+                            (draft.operatorCommandOwner == null || draft.operatorCommandOwner == fileSlot.owner) &&
                             epoch != null && epoch == target.state.value.generation && files.readyFor(epoch) &&
                             (message.isNotBlank() || images.isNotEmpty() || files.isNotEmpty())) {
                             target.startChat(
@@ -1181,6 +1209,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
                     onCloudFiles = ::openCloudFiles,
+                    onOperatorCommands = ::openOperatorCommands,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, null) },
                     overlayShortcuts = true,
@@ -1264,6 +1293,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
                     onCloudFiles = ::openCloudFiles,
+                    onOperatorCommands = ::openOperatorCommands,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, key?.takeIf { it.isNotEmpty() }) },
                 ) { modifier ->
@@ -1386,6 +1416,20 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
     var dodRoute by mutableStateOf<DodRoute?>(null)
+    var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
+        private set
+
+    fun openOperatorCommands(access: OperatorCommandAccess, foreground: () -> Boolean) {
+        closeOperatorCommands()
+        if (!access.current() || !foreground()) return
+        operatorCommands = OperatorCommandsVisit(viewModelScope, access, foreground, ::closeOperatorCommands)
+    }
+
+    fun closeOperatorCommands() {
+        val previous = operatorCommands
+        operatorCommands = null
+        previous?.close()
+    }
 
     // Configuration changes keep the authorized visit, including its native link and one
     // outstanding picker request. No remote labels, selectors or URI enter SavedStateHandle.
@@ -1416,6 +1460,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         val text: String, val owner: ChatFileOwner, val images: List<DraftImage>,
     )
     override fun onCleared() {
+        closeOperatorCommands()
         closeCloudFiles()
         chatFileRequests.discardWhere { true }
         chatFiles.clearAll()
@@ -1451,21 +1496,28 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         newChat = NewChatDraft(local = local, projectKey = projectKey, text = lastNewChatText)
     }
 
+    fun openOperatorCommandDraft(owner: ChatFileOwner, text: String): Boolean {
+        if (newChat != null || owner.local || owner.profile == null || owner.device == null) return false
+        newChat = NewChatDraft(local = false, text = text, operatorCommandOwner = owner)
+        return true
+    }
+
     /** Verwirft den Entwurf; der getippte Text bleibt fuer den naechsten neuen Chat erhalten. */
     fun closeNewChat() {
         newChat?.let { clearNewChatFiles(it.draftId) }
-        lastNewChatText = newChat?.text.orEmpty()
+        if (newChat?.operatorCommandOwner == null) lastNewChatText = newChat?.text.orEmpty()
         newChat = null
     }
 
     /** Die Session ist angelegt: der Entwurf geht in der echten Unterhaltung auf. */
     fun finishNewChat() {
         newChat?.let { clearNewChatFiles(it.draftId) }
-        lastNewChatText = ""
+        if (newChat?.operatorCommandOwner == null) lastNewChatText = ""
         newChat = null
     }
 
     fun newChatBackend(local: Boolean) {
+        if (newChat?.operatorCommandOwner != null) return
         newChat?.takeIf { it.local != local }?.let { clearNewChatFiles(it.draftId) }
         newChat = newChat?.let { if (it.local == local) it else it.copy(local = local, draftId = UUID.randomUUID().toString(), projectKey = null, model = null, uiaId = null, error = null) }
     }
@@ -1520,6 +1572,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     private fun clearDraftsAfterProfileChange() {
+        if (newChat?.operatorCommandOwner != null) closeNewChat()
         firstMessages = firstMessages.filterValues { it.owner.local }
         drafts = emptyMap()
         chatFileRequests.discardWhere { !it.owner.local }

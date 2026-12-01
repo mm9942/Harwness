@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use harwness_sdk::{
     BoxFuture, OperatorCommandChannel, OperatorCommandClient, OperatorCommandConnection,
-    OperatorCommandError, OperatorCommandEvent, OperatorCommandReceipt, OperatorCommandStatus,
+    OperatorCommandError, OperatorCommandEvent, OperatorCommandReceipt, OperatorCommandState,
+    OperatorCommandStatus,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -129,6 +130,7 @@ struct Run {
     report: String,
     stdout: Capture,
     stderr: Capture,
+    share_allowed: bool,
 }
 
 impl Run {
@@ -152,6 +154,7 @@ impl Run {
             report: format!("{label} · submitting {profile}"),
             stdout: Capture::default(),
             stderr: Capture::default(),
+            share_allowed: false,
         })
     }
 
@@ -166,7 +169,7 @@ impl Run {
     }
 
     fn share(&self) -> Option<String> {
-        if self.stdout.text.is_empty() && self.stderr.text.is_empty() {
+        if !self.share_allowed || (self.stdout.text.is_empty() && self.stderr.text.is_empty()) {
             return None;
         }
         let stdout = share_excerpt(&self.stdout);
@@ -177,6 +180,23 @@ impl Run {
             sanitize_reveal_inline(&self.node),
             serde_json::json!({"stdout": stdout, "stderr": stderr}),
         ))
+    }
+
+    fn settle_capture(&mut self, result: Result<OperatorCommandState, OperatorCommandError>) {
+        self.share_allowed = matches!(
+            result,
+            Ok(OperatorCommandState::Exited
+                | OperatorCommandState::Cancelled
+                | OperatorCommandState::TimedOut
+                | OperatorCommandState::Refused)
+        );
+        if self.share_allowed {
+            self.stdout.finish();
+            self.stderr.finish();
+        } else {
+            self.stdout = Capture::default();
+            self.stderr = Capture::default();
+        }
     }
 }
 
@@ -520,7 +540,11 @@ fn write_stream(
     stream: &Capture,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    for line in stream.text[cursor.displayed..].split_terminator('\n') {
+    let Some(unshown) = stream.text.get(cursor.displayed..) else {
+        *cursor = StreamCursor::default();
+        return Ok(());
+    };
+    for line in unshown.split_terminator('\n') {
         writeln!(out, "{label} | {line}")?;
     }
     cursor.displayed = stream.text.len();
@@ -687,22 +711,26 @@ async fn work(
                     }
                     OperatorCommandEvent::Finished(status) => {
                         check_report(&*source, &receipt, &status)?;
-                        update_run(shared, |run| run.report = status_report(&label, &status));
-                        break;
+                        return Ok(status);
                     }
                     _ => return Err(OperatorCommandError::OutcomeUnknown),
                 }
             }
         }
-        Ok(())
+        Ok(accepted)
     }
     .await;
     update_run(shared, |run| {
-        run.stdout.finish();
-        run.stderr.finish();
-        if let Err(error) = result {
-            run.report = format!("{label} · stream · {}", receipt_error(error));
-        }
+        run.settle_capture(
+            result
+                .as_ref()
+                .map(|status| status.state)
+                .map_err(|error| *error),
+        );
+        run.report = match result {
+            Ok(status) => status_report(&label, &status),
+            Err(error) => format!("{label} · stream · {}", receipt_error(error)),
+        };
     });
     Ok(())
 }

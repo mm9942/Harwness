@@ -29,6 +29,8 @@ agent-tools = ["onion", "dep:harw-onion", "dep:harw-tool-remote", "dep:zeroize",
 terminal = ["onion", "harw-session-remote/terminal"]
 # Separately admitted, fixed-profile human commands over Onion.
 operator-command = ["onion", "harw-session-remote/operator-command", "dep:hex"]
+# Internal platform adapter for an already-owned, command-isolated Tor carrier.
+operator-command-shared-carrier = ["operator-command", "dep:harw-onion"]
 # Rohe Erweiterungspunkte (eigene `ToolProvider`/`ContextProvider`/
 # `ModelProvider`, `secrets:`-Resolver). KEINE semver-Zusage.
 unstable-internals = ["dep:harw-provider-http"]

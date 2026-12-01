@@ -75,8 +75,53 @@ pub(crate) fn fixture_with_captured_output(text: &str) -> Result<Workspace, Stri
         report: "fixture".into(),
         stdout,
         stderr: Capture::default(),
+        share_allowed: true,
     });
     Ok(workspace)
+}
+
+#[tokio::test]
+async fn withheld_or_unconfirmed_stream_output_cannot_be_shared_and_receipt_survives()
+-> Result<(), String> {
+    for state in [
+        Ok(OperatorCommandState::Revoked),
+        Ok(OperatorCommandState::OutcomeUnknown),
+        Err(OperatorCommandError::StreamDenied),
+        Err(OperatorCommandError::OutcomeUnknown),
+    ] {
+        let mut workspace = fixture_with_captured_output("private output")?;
+        assert!(workspace.input("/command show").is_none());
+        let mut cursor = LineCursor::default();
+        let mut shown = Vec::new();
+        workspace
+            .write_line_updates(&mut cursor, &mut shown)
+            .map_err(|error| error.to_string())?;
+        assert!(String::from_utf8_lossy(&shown).contains("private output"));
+        let receipt = {
+            let mut view = workspace.shared.state();
+            let run = view.run.as_mut().ok_or("missing fixture")?;
+            run.share_allowed = false;
+            run.stderr
+                .push(0, b"private stderr")
+                .map_err(|()| "capture stderr")?;
+            assert!(run.share().is_none());
+            run.settle_capture(state);
+            assert!(run.stdout.text.is_empty() && run.stderr.text.is_empty());
+            run.receipt.token()
+        };
+        assert!(workspace.input("/command share lab").is_none());
+        let mut after = Vec::new();
+        workspace
+            .write_line_updates(&mut cursor, &mut after)
+            .map_err(|error| error.to_string())?;
+        assert!(!String::from_utf8_lossy(&after).contains("private output"));
+        let view = workspace.shared.state();
+        assert_eq!(
+            view.run.as_ref().map(|run| run.receipt.token()),
+            Some(receipt)
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -239,6 +284,7 @@ async fn cancel_selects_one_connection_for_the_original_receipt() -> Result<(), 
         report: receipt_error(OperatorCommandError::OutcomeUnknown),
         stdout: Capture::default(),
         stderr: Capture::default(),
+        share_allowed: false,
     });
 
     assert_eq!(workspace.input("/command cancel other"), None);
@@ -281,6 +327,7 @@ async fn only_an_explicit_share_returns_bounded_untrusted_text_without_receipt()
         report: String::new(),
         stdout,
         stderr: Capture::default(),
+        share_allowed: true,
     });
     for line in [
         "/command show",

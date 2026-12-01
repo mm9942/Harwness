@@ -40,6 +40,8 @@ pub(crate) mod archive;
 pub(crate) mod media_preview;
 pub(crate) mod cloud_library;
 pub(crate) mod cloud_files;
+#[cfg(feature = "onion")]
+pub(crate) mod operator_command;
 pub(crate) mod chat_files;
 pub(crate) mod manual_cloud_work;
 pub(crate) mod route;
