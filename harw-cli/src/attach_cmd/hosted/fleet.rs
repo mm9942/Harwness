@@ -858,11 +858,13 @@ impl PreparedFleetAction for Transfer {
             this.source.journal()?.reserve(this.record.clone())?;
             let first = this.current.fleet.begin_handover(&mut this.operation).await;
             let first = first.map_err(|error| uncertain(&this.record, error))?;
-            let outcome = advance_reviewed(first, this.workers.len(), async |stage| {
-                this.review_predecessor(stage).await?;
-                this.current
+            let transfer = &this;
+            let outcome = advance_reviewed(first, this.workers.len(), move |stage| async move {
+                transfer.review_predecessor(stage).await?;
+                transfer
+                    .current
                     .fleet
-                    .advance_handover(&this.operation)
+                    .advance_handover(&transfer.operation)
                     .await
                     .map_err(display)
             })
@@ -1140,11 +1142,14 @@ fn uncertain(record: &journal::Record, error: impl std::fmt::Display) -> String 
     )
 }
 
-async fn advance_reviewed(
+async fn advance_reviewed<F>(
     mut outcome: FleetHandoverOutcome,
     reviewed_workers: usize,
-    mut advance: impl AsyncFnMut(FleetHandoverOutcome) -> Result<FleetHandoverOutcome, String>,
-) -> Result<FleetHandoverOutcome, String> {
+    mut advance: impl FnMut(FleetHandoverOutcome) -> F + Send,
+) -> Result<FleetHandoverOutcome, String>
+where
+    F: Future<Output = Result<FleetHandoverOutcome, String>> + Send,
+{
     // The predecessor durably fences at most one Worker per Pending advance.
     // Staging/surrender and committing the successor each have a separate step.
     for _ in 0..reviewed_workers.saturating_add(1) {
@@ -1596,9 +1601,9 @@ mod tests {
 
         let mut replies = [Pending, Pending, Surrendered, Committed { generation: 2 }].into_iter();
         let mut requested = Vec::new();
-        let outcome = advance_reviewed(Pending, 2, async |outcome| {
+        let outcome = advance_reviewed(Pending, 2, |outcome| {
             requested.push(outcome);
-            replies.next().ok_or("unexpected extra mutation".to_owned())
+            std::future::ready(replies.next().ok_or("unexpected extra mutation".to_owned()))
         })
         .await?;
         assert_eq!(requested, [Pending, Pending, Pending, Surrendered]);
@@ -1611,23 +1616,23 @@ mod tests {
         use FleetHandoverOutcome::{Pending, Unknown};
 
         let mut attempts = 0;
-        let outcome = advance_reviewed(Pending, 2, async |_| {
+        let outcome = advance_reviewed(Pending, 2, |_| {
             attempts += 1;
-            Ok(Unknown)
+            std::future::ready(Ok(Unknown))
         })
         .await?;
         assert_eq!(outcome, Unknown);
         assert_eq!(attempts, 1);
-        let lost = advance_reviewed(Pending, 2, async |_| {
+        let lost = advance_reviewed(Pending, 2, |_| {
             attempts += 1;
-            Err("reply lost".into())
+            std::future::ready(Err("reply lost".into()))
         })
         .await;
         assert!(lost.is_err());
         assert_eq!(attempts, 2);
-        let outcome = advance_reviewed(Pending, 2, async |_| {
+        let outcome = advance_reviewed(Pending, 2, |_| {
             attempts += 1;
-            Ok(Pending)
+            std::future::ready(Ok(Pending))
         })
         .await?;
         assert_eq!(outcome, Pending);
