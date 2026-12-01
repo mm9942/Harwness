@@ -29,7 +29,7 @@ mod rollover;
 #[cfg(all(unix, feature = "onion"))]
 pub(super) use rollover::present as rollover_present;
 
-pub(super) struct PinnedSource {
+pub(crate) struct PinnedSource {
     enrollment: Arc<Enrollment>,
     target: Target,
     alias: String,
@@ -40,8 +40,11 @@ pub(super) struct PinnedSource {
     #[cfg(all(unix, feature = "onion"))]
     rollover_role: Option<rollover::TargetRole>,
     #[cfg(all(unix, feature = "onion"))]
-    rollover: tokio::sync::OnceCell<Arc<harw_session_remote::rollover::MountedRollover>>,
+    rollover: Arc<ManagedTarget>,
 }
+
+#[cfg(all(unix, feature = "onion"))]
+type ManagedTarget = tokio::sync::OnceCell<Arc<harw_session_remote::rollover::MountedRollover>>;
 
 struct Enrollment {
     home: PathBuf,
@@ -53,6 +56,10 @@ struct Enrollment {
     local: LocalNode,
     caller: receipts::Caller,
     verifier: Arc<dyn NodeVerifier>,
+    #[cfg(all(unix, feature = "onion"))]
+    managed_targets: std::sync::Mutex<
+        std::collections::BTreeMap<(String, [u8; 32]), std::sync::Weak<ManagedTarget>>,
+    >,
     #[cfg(any(
         feature = "onion",
         feature = "eop-client",
@@ -121,7 +128,7 @@ impl Enrollment {
 }
 
 impl PinnedSource {
-    pub(super) async fn load(home: PathBuf, target: Target) -> Result<Self, String> {
+    pub(crate) async fn load(home: PathBuf, target: Target) -> Result<Self, String> {
         let profile = harw_home::active_profile_name(&home);
         let profile_dir =
             crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile)?;
@@ -147,6 +154,8 @@ impl PinnedSource {
             },
             local,
             verifier: Arc::new(TranscriptWrappedVerifier::new(peers)),
+            #[cfg(all(unix, feature = "onion"))]
+            managed_targets: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(any(
                 feature = "onion",
                 feature = "eop-client",
@@ -216,6 +225,25 @@ impl PinnedSource {
         };
         #[cfg(all(unix, feature = "onion"))]
         let rollover_role = rollover::TargetRole::load(&enrollment, alias, expected_node, &route)?;
+        #[cfg(all(unix, feature = "onion"))]
+        let rollover = if let Some(role) = &rollover_role {
+            let key = (alias.clone(), role.commitment());
+            let mut active = enrollment
+                .managed_targets
+                .lock()
+                .map_err(|_| "Managed target state unavailable")?;
+            active.retain(|_, entry| entry.strong_count() > 0);
+            match active.get(&key).and_then(std::sync::Weak::upgrade) {
+                Some(shared) => shared,
+                None => {
+                    let shared = Arc::new(ManagedTarget::new());
+                    active.insert(key, Arc::downgrade(&shared));
+                    shared
+                }
+            }
+        } else {
+            Arc::new(ManagedTarget::new())
+        };
         Ok(Self {
             enrollment,
             alias: alias.clone(),
@@ -227,8 +255,63 @@ impl PinnedSource {
             #[cfg(all(unix, feature = "onion"))]
             rollover_role,
             #[cfg(all(unix, feature = "onion"))]
-            rollover: tokio::sync::OnceCell::new(),
+            rollover,
         })
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "onion",
+        any(
+            feature = "onion-terminal-client",
+            feature = "onion-operator-command-client"
+        )
+    ))]
+    pub(crate) fn for_target(&self, target: Target) -> Result<Self, String> {
+        let pins = self
+            .enrollment
+            .current_pins()
+            .map_err(|error| error.to_string())?;
+        let source = Self::from_target(self.enrollment.clone(), target, &pins)?;
+        source.verify().map_err(|error| error.to_string())?;
+        Ok(source)
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "onion",
+        any(
+            feature = "onion-terminal-client",
+            feature = "onion-operator-command-client"
+        )
+    ))]
+    pub(crate) fn require_managed(&self) -> Result<(), String> {
+        if self.rollover_role.is_none() {
+            return Err("The managed Onion selection changed.".into());
+        }
+        self.verify().map_err(|error| error.to_string())
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "onion",
+        any(
+            feature = "onion-terminal-client",
+            feature = "onion-operator-command-client",
+            feature = "onion-fleet"
+        )
+    ))]
+    pub(crate) async fn managed_owner(
+        &self,
+    ) -> Result<Option<Arc<harw_session_remote::rollover::MountedRollover>>, String> {
+        self.verify_caller()
+            .await
+            .map_err(|error| error.to_string())?;
+        self.verify().map_err(|error| error.to_string())?;
+        self.rollover()
+            .await
+            .map(|owner| owner.cloned())
+            .map_err(|error| error.to_string())
     }
 
     fn journal(&self) -> Result<receipts::Journal, PortError> {
@@ -266,12 +349,22 @@ impl PinnedSource {
         let cancellation = ConnectCancellation::new();
         #[cfg(all(unix, feature = "onion"))]
         if let Some(owner) = self.rollover().await? {
-            owner.synchronize(&cancellation).await.map_err(rollover_failure)?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+            owner
+                .synchronize_before(deadline, &cancellation)
+                .await
+                .map_err(rollover_failure)?;
             self.verify()?;
-            let connection = owner.acquire_channel(
-                harw_protocol::channel::ClientChannel::Session, b"cli-hosted-session", options,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(120), &cancellation,
-            ).await.map_err(rollover_failure)?;
+            let connection = owner
+                .acquire_channel(
+                    harw_protocol::channel::ClientChannel::Session,
+                    b"cli-hosted-session",
+                    options,
+                    deadline,
+                    &cancellation,
+                )
+                .await
+                .map_err(rollover_failure)?;
             self.verify()?;
             if connection.authenticated_node() != Some(&self.node) {
                 return Err(PortError::Revoked);
@@ -351,8 +444,13 @@ impl HostedConnector for PinnedSource {
             return Err(PortError::Revoked);
         }
         #[cfg(all(unix, feature = "onion"))]
-        if self.rollover_role.as_ref().is_some_and(|role| !role.current(&self.enrollment.profile_dir)) {
-            return Err(PortError::Revoked);
+        match self.rollover_role.as_ref() {
+            Some(role) if role.current(&self.enrollment.profile_dir) => {}
+            None if matches!(
+                rollover_present(&self.enrollment.profile_dir, &self.alias),
+                Ok(false)
+            ) => {}
+            _ => return Err(PortError::Revoked),
         }
         Ok(())
     }

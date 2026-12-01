@@ -182,6 +182,8 @@ impl CommandEnrollment {
 struct CommandTarget {
     enrollment: Arc<CommandEnrollment>,
     client: OperatorCommandClient,
+    #[cfg(feature = "onion")]
+    managed: Option<Arc<crate::attach_cmd::hosted::PinnedSource>>,
 }
 
 impl CommandTarget {
@@ -192,21 +194,59 @@ impl CommandTarget {
         let enrollment =
             CommandEnrollment::load(home, enrolled_profile, pins, std::slice::from_ref(&profile))
                 .await?;
-        Self::selected(Arc::new(enrollment), &profile)
+        #[cfg(feature = "onion")]
+        let managed = crate::attach_cmd::target_rollover(&enrollment.home, target, None).await?;
+        Self::selected(
+            Arc::new(enrollment),
+            &profile,
+            #[cfg(feature = "onion")]
+            managed,
+        )
+        .await
     }
 
-    fn selected(
+    async fn selected(
         enrollment: Arc<CommandEnrollment>,
         profile: &ConnectionProfile,
+        #[cfg(feature = "onion")] managed: Option<Arc<crate::attach_cmd::hosted::PinnedSource>>,
     ) -> Result<Self, String> {
         let client = enrollment
             .context
             .operator_commands(profile)
             .map_err(|error| error.to_string())?;
-        Ok(Self { enrollment, client })
+        #[cfg(feature = "onion")]
+        let client = match &managed {
+            Some(source) => client
+                .with_managed_rollover(
+                    source
+                        .managed_owner()
+                        .await?
+                        .ok_or("Managed command enrollment changed")?,
+                )
+                .map_err(|error| error.to_string())?,
+            None => client,
+        };
+        Ok(Self {
+            enrollment,
+            client,
+            #[cfg(feature = "onion")]
+            managed,
+        })
     }
 
     fn require_same_identity(&self) -> Result<(), String> {
+        #[cfg(feature = "onion")]
+        match &self.managed {
+            Some(source) => source.require_managed()?,
+            None if crate::attach_cmd::target_rollover_present(
+                &self.enrollment.home,
+                self.client.label(),
+            )? =>
+            {
+                return Err("The command's managed Onion selection changed.".into());
+            }
+            None => {}
+        }
         self.enrollment.check()
     }
 
@@ -272,6 +312,8 @@ pub(crate) struct WorkspaceSources {
     home: PathBuf,
     profile: String,
     enrollment: OnceCell<Arc<CommandEnrollment>>,
+    #[cfg(feature = "onion")]
+    hosted: Option<Arc<crate::attach_cmd::hosted::PinnedSource>>,
 }
 
 impl WorkspaceSources {
@@ -280,7 +322,18 @@ impl WorkspaceSources {
             profile: harw_home::active_profile_name(&home),
             home,
             enrollment: OnceCell::new(),
+            #[cfg(feature = "onion")]
+            hosted: None,
         }
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn with_hosted(
+        mut self,
+        source: Arc<crate::attach_cmd::hosted::PinnedSource>,
+    ) -> Self {
+        self.hosted = Some(source);
+        self
     }
 
     async fn target(&self, alias: &str) -> Result<CommandTarget, String> {
@@ -310,7 +363,16 @@ impl WorkspaceSources {
             })
             .await?;
         enrollment.check()?;
-        CommandTarget::selected(Arc::clone(enrollment), &profile)
+        #[cfg(feature = "onion")]
+        let managed =
+            crate::attach_cmd::target_rollover(&self.home, target, self.hosted.as_deref()).await?;
+        CommandTarget::selected(
+            Arc::clone(enrollment),
+            &profile,
+            #[cfg(feature = "onion")]
+            managed,
+        )
+        .await
     }
 }
 

@@ -88,12 +88,22 @@ impl CloudFilesClient {
             #[cfg(feature = "cloud-files-shared-carrier")]
             Carrier::Pinned(connector) => self.connect_pinned(connector, options, &stop).await?,
             Carrier::Managed(owner) => {
-                owner.synchronize(&stop).await.map_err(managed_failure)?;
+                let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
+                owner
+                    .synchronize_before(deadline, &stop)
+                    .await
+                    .map_err(managed_failure)?;
                 let purpose = crate::rollover::unique_purpose().map_err(managed_failure)?;
-                let connection = owner.acquire_channel(
-                    harw_protocol::channel::ClientChannel::Files, &purpose, options,
-                    tokio::time::Instant::now() + RPC_TIMEOUT, &stop,
-                ).await.map_err(managed_failure)?;
+                let connection = owner
+                    .acquire_channel(
+                        harw_protocol::channel::ClientChannel::Files,
+                        &purpose,
+                        options,
+                        deadline,
+                        &stop,
+                    )
+                    .await
+                    .map_err(managed_failure)?;
                 RemotePort::from_rollover(connection, owner.clone())
             }
         };

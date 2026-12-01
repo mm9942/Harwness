@@ -23,6 +23,7 @@ pub struct RolloverAdmissionOwner(watch::Sender<CommittedRoutes>);
 #[derive(Clone)]
 pub struct RolloverAdmission {
     scope: Arc<RouteScope>,
+    genesis: OnionLocator,
     routes: watch::Receiver<CommittedRoutes>,
     receipts: mpsc::Sender<CommitReceiptRequest>,
 }
@@ -88,6 +89,7 @@ impl AuthenticatedCommitAck {
 impl RolloverAdmissionOwner {
     pub fn from_durable_routes(
         scope: RouteScope,
+        genesis: OnionLocator,
         routes: CommittedRoutes,
     ) -> Result<
         (
@@ -110,6 +112,7 @@ impl RolloverAdmissionOwner {
             Self(owner),
             RolloverAdmission {
                 scope: Arc::new(scope),
+                genesis,
                 routes,
                 receipts,
             },
@@ -130,6 +133,21 @@ impl RolloverAdmissionOwner {
     }
 }
 
+impl RolloverAdmission {
+    /// Check the exact live publisher currently admitted for new work.
+    pub fn current_publication(&self, publication: &OnionPublication) -> bool {
+        if self.routes.has_changed().is_err() {
+            return false;
+        }
+        let routes = self.routes.borrow();
+        routes.admit_mutations
+            && publication.is_live()
+            && publication.plane() == harw_onion::OnionPlane::Client
+            && publication.service_id().as_str() == self.scope.service
+            && matches_version(&routes.active, publication)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ScopedPublication {
     admission: RolloverAdmission,
@@ -139,11 +157,11 @@ pub(crate) struct ScopedPublication {
 
 impl ScopedPublication {
     pub(crate) fn mutating(&self) -> bool {
-        if !self.open() {
-            return false;
-        }
-        let routes = self.admission.routes.borrow();
-        routes.admit_mutations && matches_version(&routes.active, &self.publication)
+        self.admission.current_publication(&self.publication)
+    }
+
+    pub(crate) fn logical_locator(&self) -> Option<&OnionLocator> {
+        self.mutating().then_some(&self.admission.genesis)
     }
 
     pub(crate) fn replying(&self) -> bool {

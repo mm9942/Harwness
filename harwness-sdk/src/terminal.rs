@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use harw_session_remote::{ConnectCancellation, terminal as remote};
+use harw_session_remote::{ConnectCancellation, rollover::MountedRollover, terminal as remote};
 
 use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
 
@@ -12,6 +12,7 @@ use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
 pub struct TerminalClient {
     context: NodeContext,
     profile: ConnectionProfile,
+    managed: Option<Arc<MountedRollover>>,
     scope: Arc<()>,
 }
 
@@ -20,8 +21,21 @@ impl TerminalClient {
         Self {
             context,
             profile,
+            managed: None,
             scope: Arc::new(()),
         }
+    }
+
+    /// Select an explicitly enrolled rollover owner for this exact remote and caller.
+    #[doc(hidden)]
+    pub fn with_managed_rollover(mut self, owner: Arc<MountedRollover>) -> crate::Result<Self> {
+        if !owner.matches_profile(&self.profile.0)
+            || !owner.matches_recipient(self.context.rollover_identity())
+        {
+            return Err(crate::SdkError::Rollover(crate::RolloverError::Scope));
+        }
+        self.managed = Some(owner);
+        Ok(self)
     }
 
     /// The selected profile's display label.
@@ -43,8 +57,20 @@ impl TerminalClient {
     /// # Errors
     /// Configuration, pinned authentication, transport, or terminal admission failed.
     pub async fn connect(&self) -> crate::Result<TerminalConnection> {
-        let connector = self.context.onion_connector().await?;
         let cancel = ConnectCancellation::new();
+        if let Some(owner) = &self.managed {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+            owner
+                .synchronize_before(deadline, &cancel)
+                .await
+                .map_err(crate::SdkError::Rollover)?;
+            let connection = owner
+                .connect_terminal(deadline, &cancel)
+                .await
+                .map_err(crate::SdkError::Rollover)?;
+            return Ok(self.connection(connection));
+        }
+        let connector = self.context.onion_connector().await?;
         let connection = Box::pin(connector.connect_terminal(&self.profile.0, &cancel))
             .await
             .map_err(RemoteConnectError::from_remote)?;
@@ -61,6 +87,9 @@ impl TerminalClient {
         transport: &harw_node_transport::ClientOptions,
         cancellation: &ConnectCancellation,
     ) -> crate::Result<TerminalConnection> {
+        if self.managed.is_some() {
+            return Err(crate::SdkError::Rollover(crate::RolloverError::Scope));
+        }
         let (local, verifier) = self.context.shared_carrier_identity();
         let connection = harw_session_remote::connect_terminal_over(
             stream, &self.profile.0, local, verifier, transport, cancellation,
@@ -81,6 +110,7 @@ impl TerminalClient {
             .collect();
         TerminalConnection {
             connection,
+            _rollover: self.managed.clone(),
             scope: Arc::clone(&self.scope),
             profiles,
         }
@@ -500,6 +530,7 @@ impl TerminalError {
 /// including an input block, may await a reply at a time.
 pub struct TerminalConnection {
     connection: remote::TerminalConnection,
+    _rollover: Option<Arc<MountedRollover>>,
     scope: Arc<()>,
     profiles: Vec<TerminalProfile>,
 }

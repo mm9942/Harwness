@@ -206,6 +206,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     )?;
     let (admission, gate, mut receipts) = RolloverAdmissionOwner::from_durable_routes(
         scope.clone(),
+        primary_pub.locator().clone(),
         CommittedRoutes {
             active: offer.prior.clone(),
             admit_mutations: true,
@@ -275,7 +276,23 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
                 .body(full_body(body))?,
         )
     };
+    let dedicated_paths: Vec<&str> = [
+        #[cfg(feature = "onion-terminal")]
+        harw_protocol::terminal::TERMINAL_WS_PATH,
+        #[cfg(feature = "onion-operator-command")]
+        harw_protocol::operator_command::PATH,
+    ]
+    .into();
+    let dedicated_request = |path| {
+        http::Request::get(path)
+            .header(header::HOST, "localhost")
+            .body(harw_node_transport::empty_body())
+    };
     let mut transport = connect(&rig.enrolled).await?;
+    for path in &dedicated_paths {
+        let response = transport.send_request(dedicated_request(*path)?).await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
     let response = transport.send_request(probe(&expected)?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let body = Limited::new(response.into_body(), MAX_ROLLOVER_MESSAGE)
@@ -446,6 +463,16 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         )
         .await?;
     assert_eq!(current.authenticated_node(), Some(&rig.gateway.id));
+    for path in &dedicated_paths {
+        let response = transport.send_request(dedicated_request(*path)?).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(
+            response
+                .headers()
+                .get(harw_protocol::channel::ONION_SERVICE_HEADER)
+                .is_none()
+        );
+    }
     DeviceRegistry::new(rig._dir.path()).mark_revoked(&member.device)?;
     assert!(
         staging

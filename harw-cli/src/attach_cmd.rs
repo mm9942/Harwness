@@ -25,7 +25,7 @@ use harw_types::{IngressSurface, NodeId};
 
 use crate::cli::AttachArgs;
 
-mod hosted;
+pub(crate) mod hosted;
 
 /// Relativer Pfad des Standard-Sockets unterhalb von `$XDG_RUNTIME_DIR`.
 ///
@@ -198,6 +198,47 @@ pub(crate) fn resolve_target(args: &AttachArgs) -> Result<Target, String> {
     default_socket(env("XDG_RUNTIME_DIR").as_deref()).map(Target::Unix)
 }
 
+#[cfg(all(
+    unix,
+    feature = "onion",
+    any(
+        feature = "onion-terminal-client",
+        feature = "onion-operator-command-client"
+    )
+))]
+pub(crate) fn target_rollover_present(home: &Path, alias: &str) -> Result<bool, String> {
+    let active = harw_home::active_profile_name(home);
+    let state = crate::session_serve_remote::remote_state_dir_for_profile(home, &active)?;
+    hosted::rollover_present(&state, alias)
+}
+
+#[cfg(all(
+    unix,
+    feature = "onion",
+    any(
+        feature = "onion-terminal-client",
+        feature = "onion-operator-command-client"
+    )
+))]
+pub(crate) async fn target_rollover(
+    home: &Path,
+    target: Target,
+    origin: Option<&hosted::PinnedSource>,
+) -> Result<Option<Arc<hosted::PinnedSource>>, String> {
+    let Target::Node { alias, .. } = &target else {
+        return Ok(None);
+    };
+    if !target_rollover_present(home, alias)? {
+        return Ok(None);
+    }
+    let source = match origin {
+        Some(origin) => origin.for_target(target)?,
+        None => hosted::PinnedSource::load(home.to_path_buf(), target).await?,
+    };
+    source.require_managed()?;
+    Ok(Some(Arc::new(source)))
+}
+
 /// Führt `harw attach` aus.
 ///
 /// # Errors
@@ -270,13 +311,19 @@ fn run_target(
             let source = Arc::new(hosted::PinnedSource::load(home.clone(), target).await?);
             let sources = harw_tui::TuiClientSources::default();
             #[cfg(all(unix, feature = "onion-terminal-client"))]
-            let sources = sources.with_terminals(Arc::new(
-                crate::terminal_cmd::WorkspaceSources::new(home.clone()),
-            ));
+            let sources = {
+                let terminals = crate::terminal_cmd::WorkspaceSources::new(home.clone());
+                #[cfg(feature = "onion")]
+                let terminals = terminals.with_hosted(source.clone());
+                sources.with_terminals(Arc::new(terminals))
+            };
             #[cfg(all(unix, feature = "onion-operator-command-client"))]
-            let sources = sources.with_operator_commands(Arc::new(
-                crate::operator_command_cmd::WorkspaceSources::new(home),
-            ));
+            let sources = {
+                let commands = crate::operator_command_cmd::WorkspaceSources::new(home);
+                #[cfg(feature = "onion")]
+                let commands = commands.with_hosted(source.clone());
+                sources.with_operator_commands(Arc::new(commands))
+            };
             return harw_tui::hosted::run_hosted_attach(source, args.session.clone(), sources)
                 .await
                 .map_err(|error| error.to_string());

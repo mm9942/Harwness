@@ -1187,16 +1187,7 @@ pub(crate) async fn open_node_socket_for(
     if channel != ClientChannel::Session
         || expected_locator_generation != harw_onion::rotation::LocatorGeneration::FIRST
     {
-        let headers = upgraded.response.headers();
-        let service = exact_header(headers, ONION_SERVICE_HEADER);
-        let locator_generation = exact_header(headers, ONION_LOCATOR_GENERATION_HEADER)
-            .and_then(|value| value.parse::<u64>().ok());
-        let publication_generation = exact_header(headers, ONION_PUBLICATION_GENERATION_HEADER)
-            .and_then(|value| value.parse::<u64>().ok());
-        if service != Some(CLIENT_ONION_SERVICE)
-            || locator_generation != Some(expected_locator_generation.get())
-            || !publication_generation.is_some_and(|generation| generation > 0)
-        {
+        if !matches_publication(upgraded.response.headers(), expected_locator_generation) {
             return Err(NodeUpgradeError::Wire(RemoteError::SourceIdentity));
         }
     }
@@ -1208,6 +1199,20 @@ pub(crate) async fn open_node_socket_for(
     )
     .await;
     Ok((ws, authenticated_node))
+}
+
+pub(crate) fn matches_publication(
+    headers: &http::HeaderMap,
+    expected: harw_onion::rotation::LocatorGeneration,
+) -> bool {
+    let service = exact_header(headers, ONION_SERVICE_HEADER);
+    let locator_generation = exact_header(headers, ONION_LOCATOR_GENERATION_HEADER)
+        .and_then(|value| value.parse::<u64>().ok());
+    let publication_generation = exact_header(headers, ONION_PUBLICATION_GENERATION_HEADER)
+        .and_then(|value| value.parse::<u64>().ok());
+    service == Some(CLIENT_ONION_SERVICE)
+        && locator_generation == Some(expected.get())
+        && publication_generation.is_some_and(|generation| generation > 0)
 }
 
 fn exact_header<'a>(headers: &'a http::HeaderMap, name: &'static str) -> Option<&'a str> {

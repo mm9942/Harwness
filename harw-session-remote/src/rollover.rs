@@ -20,6 +20,11 @@ pub use store::{PinCheckpoint, RoutePinStore};
 mod managed;
 #[cfg(feature = "onion")]
 pub(crate) use managed::RolloverMonitor;
+#[cfg(all(
+    feature = "onion",
+    any(feature = "terminal", feature = "operator-command")
+))]
+pub(crate) use managed::by_deadline;
 #[cfg(feature = "onion")]
 pub use managed::{CheckpointOwner, MountedRollover, PinMount, RolloverPhase, RolloverStatus};
 

@@ -1,4 +1,4 @@
-//! Fleet control is available only through sealed client-plane Onion ingress.
+//! Fleet control requires sealed Onion ingress for its independently pinned service.
 //! It uses pinned node transport and an independent current authorization
 //! provider. Neither a request body nor a profile import supplies authority.
 
@@ -17,14 +17,12 @@ use harw_node_transport::{
     ServerOptions, empty_body, full_body, owner_process_channel_binding_of,
 };
 use harw_onion::{
-    AcceptedOnionIngress, AcceptedOnionStream, OnionError, OnionLocator, OnionServer,
-    OnionServerConfig, OnionSupervisor,
+    AcceptedOnionIngress, AcceptedOnionStream, OnionAggregateLimits, OnionError, OnionLocator,
+    OnionPlane, OnionServer, OnionServerConfig, OnionServiceId, OnionServiceManager,
+    OnionServiceSpec, OnionSupervisor, rotation::LocatorGeneration,
 };
 #[cfg(feature = "hub-fleet-protected-service")]
-use harw_onion::{
-    OnionServiceId, ProtectedOnionNetwork, ProtectedOnionPublisher, ProtectedOnionRole,
-    rotation::LocatorGeneration,
-};
+use harw_onion::{ProtectedOnionNetwork, ProtectedOnionPublisher, ProtectedOnionRole};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use serde::Serialize;
@@ -77,7 +75,7 @@ pub async fn serve_fleet_onion<F: Future<Output = ()>>(
     verifier: Arc<dyn NodeVerifier>,
     shutdown: F,
 ) -> std::result::Result<(), OnionError> {
-    let ingress = FleetOnionTransport::new(runtime, &mut config, verifier)?;
+    let ingress = FleetOnionTransport::new(runtime, &mut config, verifier, OnionPlane::Client)?;
     let handle = move |stream| ingress.clone().accept(stream);
     let mut shutdown = std::pin::pin!(shutdown);
     let server = tokio::select! {
@@ -89,6 +87,33 @@ pub async fn serve_fleet_onion<F: Future<Output = ()>>(
     shutdown.as_mut().await;
     supervisor.stop_and_join().await;
     Ok(())
+}
+
+/// Start the hosted Worker's independent control publisher under the same
+/// process budget as the primary client publisher and its temporary candidate.
+pub fn start_hosted_worker_control(
+    runtime: Arc<FleetRuntime>,
+    mut config: OnionServerConfig,
+    verifier: Arc<dyn NodeVerifier>,
+    limits: OnionAggregateLimits,
+) -> std::result::Result<OnionSupervisor, OnionError> {
+    if runtime.local().role != Role::Worker {
+        return Err(OnionError::Identity(
+            "Fleet control publisher requires a Worker role",
+        ));
+    }
+    let id = OnionServiceId::new("harw-fleet-control")?;
+    let ingress = FleetOnionTransport::new(runtime, &mut config, verifier, OnionPlane::Internal)?;
+    let manager = OnionServiceManager::new(
+        limits,
+        [OnionServiceSpec {
+            id: id.clone(),
+            plane: OnionPlane::Internal,
+            locator_generation: LocatorGeneration::FIRST,
+            config,
+        }],
+    )?;
+    manager.start(&id, |_| {}, move |stream| ingress.clone().accept(stream))
 }
 
 /// Native inputs already selected by the local role owner. The journal and
@@ -157,7 +182,7 @@ async fn mount_protected_fleet(
         )?,
     );
     let id = OnionServiceId::new(runtime.local().node.clone())?;
-    let ingress = FleetOnionTransport::with_transport(runtime, &mut config, transport)?;
+    let ingress = FleetOnionTransport::with_transport(runtime, &mut config, transport, OnionPlane::Client)?;
     role.launch(
         id,
         locator_generation,
@@ -172,6 +197,7 @@ struct FleetOnionTransport {
     runtime: Arc<FleetRuntime>,
     transport: IngressTransport,
     target: OnionLocator,
+    plane: OnionPlane,
 }
 
 #[derive(Clone)]
@@ -195,15 +221,17 @@ impl FleetOnionTransport {
         runtime: Arc<FleetRuntime>,
         config: &mut OnionServerConfig,
         verifier: Arc<dyn NodeVerifier>,
+        plane: OnionPlane,
     ) -> std::result::Result<Self, OnionError> {
         let transport = fixed_transport(runtime.dialer.local.clone(), verifier)?;
-        Self::with_transport(runtime, config, transport)
+        Self::with_transport(runtime, config, transport, plane)
     }
 
     fn with_transport(
         runtime: Arc<FleetRuntime>,
         config: &mut OnionServerConfig,
         transport: IngressTransport,
+        plane: OnionPlane,
     ) -> std::result::Result<Self, OnionError> {
         let target = canonical_locator(runtime.local())
             .map_err(|_| OnionError::Service("invalid Fleet service locator".into()))?;
@@ -227,16 +255,22 @@ impl FleetOnionTransport {
             ));
         }
         config.expected_locator = Some(target.clone());
+
         Ok(Self {
             runtime,
             transport,
             target,
+            plane,
+
         })
     }
 
     async fn accept(self, stream: AcceptedOnionStream) {
         let (io, ingress) = stream.into_parts();
-        if !ingress.is_client() || ingress.publication().locator() != &self.target {
+        if ingress.publication().plane() != self.plane
+            || ingress.publication().locator() != &self.target
+            || !ingress.publication().is_live()
+        {
             return;
         }
         let transport = match &self.transport {
@@ -258,6 +292,7 @@ impl FleetOnionTransport {
             runtime: self.runtime,
             ingress: Arc::new(ingress),
             target: self.target,
+            plane: self.plane,
         };
         let _ = tokio::time::timeout(
             REQUEST_TIMEOUT,
@@ -272,6 +307,7 @@ struct FleetService {
     runtime: Arc<FleetRuntime>,
     ingress: Arc<AcceptedOnionIngress>,
     target: OnionLocator,
+    plane: OnionPlane,
 }
 
 impl<B> Service<Request<B>> for FleetService
@@ -294,7 +330,8 @@ where
             if request.method() != Method::POST
                 || request.uri().query().is_some()
                 || service.ingress.publication().locator() != &service.target
-                || !service.ingress.is_client()
+                || service.ingress.publication().plane() != service.plane
+                || !service.ingress.publication().is_live()
             {
                 return Ok(refusal());
             }
@@ -306,7 +343,7 @@ where
             }
             let response = service
                 .runtime
-                .route(request, witness, service.ingress.clone())
+                .route(request, witness, service.ingress.clone(), service.plane)
                 .await;
             Ok(response)
         })

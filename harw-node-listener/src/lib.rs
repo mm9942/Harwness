@@ -148,6 +148,20 @@ struct ClientStreamScope {
 }
 
 impl ClientStreamScope {
+    #[cfg(all(
+        target_os = "linux",
+        feature = "onion-rollover",
+        any(feature = "onion-terminal", feature = "onion-operator-command")
+    ))]
+    fn publication_headers<B>(&self, response: Response<B>) -> Response<B> {
+        if self.rollover.is_some()
+            && let Some(ingress) = self.onion.as_ref()
+        {
+            return channel_publication_headers(response, ingress.publication());
+        }
+        response
+    }
+
     fn current(&self) -> bool {
         #[cfg(feature = "onion-rollover")]
         if self.rollover.as_ref().is_some_and(|route| !route.mutating()) {
@@ -408,9 +422,21 @@ impl UpgradeHandler {
                 return status(StatusCode::SERVICE_UNAVAILABLE, "host unavailable");
             }
         };
+        if let Some(scope) = scope.clone() {
+            port.bind_transport_admission(Arc::new(move || scope.current()));
+        }
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         if let Some(ingress) = files_ingress {
             if channel == ClientChannel::Session {
+                #[cfg(feature = "onion-rollover")]
+                if let Some(rollover) = scope.as_ref().and_then(|scope| scope.rollover.as_ref()) {
+                    if let Some(logical) = rollover.logical_locator() {
+                        port.bind_managed_fleet_turn_onion(&ingress, logical);
+                    }
+                } else {
+                    port.bind_fleet_turn_onion(&ingress);
+                }
+                #[cfg(not(feature = "onion-rollover"))]
                 port.bind_fleet_turn_onion(&ingress);
             }
             if matches!(channel, ClientChannel::Session | ClientChannel::Dod) {
@@ -445,9 +471,6 @@ impl UpgradeHandler {
                     }),
                 );
             }
-        }
-        if let Some(scope) = scope.clone() {
-            port.bind_transport_admission(Arc::new(move || scope.current()));
         }
         let limits = self.limits;
         match upgrade::upgrade_server_for(
@@ -635,14 +658,16 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
             if !rollover.mutating() {
                 return Box::pin(async { Ok(box_response(status(StatusCode::SERVICE_UNAVAILABLE, ""))) });
             }
-            // These dedicated ports have their own connection lifetimes.
-            // Managed rotation enables only the explicitly fenced families.
-            if ![harw_protocol::session_wire::SESSION_WS_PATH, CLIENT_FILES_PATH, CLIENT_DOD_PATH]
-                .contains(&request.uri().path())
-            {
+            if !managed_client_path(request.uri().path()) {
                 return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
             }
         }
+        let scope = Arc::new(ClientStreamScope {
+            admission: admission.clone(),
+            onion: self.onion.clone(),
+            #[cfg(feature = "onion-rollover")]
+            rollover: self.rollover.clone(),
+        });
         #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
         if request.uri().path() == harw_protocol::terminal::TERMINAL_WS_PATH {
             let route = self.terminal.clone().zip(self.onion.clone());
@@ -652,7 +677,7 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                     return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
                 };
                 Ok(box_response(
-                    route.upgrade(&handler, ingress, admission, request).await,
+                    route.upgrade(&handler, ingress, scope, request).await,
                 ))
             });
         }
@@ -665,7 +690,7 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                     return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
                 };
                 Ok(box_response(
-                    route.upgrade(&handler, ingress, admission, request).await,
+                    route.upgrade(&handler, ingress, scope, request).await,
                 ))
             });
         }
@@ -777,12 +802,6 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
         let onion = self.onion.clone().and_then(|ingress| {
             owner_process_channel_binding_of(&request).map(|binding| (ingress, binding))
         });
-        let scope = Arc::new(ClientStreamScope {
-            admission,
-            onion: self.onion.clone(),
-            #[cfg(feature = "onion-rollover")]
-            rollover: self.rollover.clone(),
-        });
         Box::pin(async move {
             Ok(box_response(
                 handler
@@ -798,6 +817,24 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
             ))
         })
     }
+}
+
+#[cfg(feature = "onion-rollover")]
+fn managed_client_path(path: &str) -> bool {
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    if path == harw_protocol::terminal::TERMINAL_WS_PATH {
+        return true;
+    }
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    if path == harw_protocol::operator_command::PATH {
+        return true;
+    }
+    [
+        harw_protocol::session_wire::SESSION_WS_PATH,
+        CLIENT_FILES_PATH,
+        CLIENT_DOD_PATH,
+    ]
+    .contains(&path)
 }
 
 /// Explicit ingress for the fixed owner route and fenced device reservation.

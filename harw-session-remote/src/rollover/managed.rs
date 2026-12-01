@@ -8,8 +8,8 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::{
-    ConnectCancellation, ConnectOptions, HandoverSource, ManagedOnionRollover, OnionConnector,
-    RemoteConnection,
+    ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectOptions, ConnectStage,
+    HandoverSource, ManagedOnionRollover, OnionConnector, RemoteConnection,
 };
 
 use super::*;
@@ -170,6 +170,13 @@ impl MountedRollover {
                 .is_some_and(|locator| locator.to_string() == enrollment.root.locator)
     }
 
+    /// Match the exact local recipient independently selected by this caller.
+    pub fn matches_recipient(&self, identity: &harw_node_transport::NodeIdentity) -> bool {
+        let enrollment = self.store.enrollment();
+        identity.node_id.as_str() == enrollment.scope.recipient_node
+            && identity.public_key == enrollment.recipient_key
+    }
+
     /// Read the durable pin and retain the resolved checkpoint without dialing.
     pub async fn status(&self) -> Result<RolloverStatus> {
         let mut workflow = self.workflow.lock().await;
@@ -216,6 +223,15 @@ impl MountedRollover {
             self.carrier.retire_current();
         }
         result
+    }
+
+    /// Synchronize within the caller's existing absolute connection budget.
+    pub async fn synchronize_before(
+        &self,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<RolloverStatus> {
+        by_deadline(deadline, cancellation, self.synchronize(cancellation)).await
     }
 
     async fn synchronize_once(&self, cancellation: &ConnectCancellation) -> Result<RolloverStatus> {
@@ -281,7 +297,45 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<Arc<RemoteConnection>> {
-        let mut workflow = self.workflow.lock().await;
+        let _workflow = self.authorize_acquisition(deadline, cancellation).await?;
+        self.carrier
+            .acquire_channel(channel, purpose, options, deadline, cancellation)
+            .await
+    }
+
+    /// Negotiate a separately authorized Terminal socket on the exact active
+    /// managed publication and the caller's existing deadline.
+    #[cfg(feature = "terminal")]
+    pub async fn connect_terminal(
+        &self,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::terminal::TerminalConnection> {
+        let _workflow = self.authorize_acquisition(deadline, cancellation).await?;
+        self.carrier.terminal(deadline, cancellation).await
+    }
+
+    /// Negotiate one separately authorized Command socket on the exact active
+    /// managed publication. Its operation remains single-use.
+    #[cfg(feature = "operator-command")]
+    pub async fn connect_operator_command(
+        &self,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::operator_command::Connection> {
+        let _workflow = self.authorize_acquisition(deadline, cancellation).await?;
+        self.carrier.operator_command(deadline, cancellation).await
+    }
+
+    async fn authorize_acquisition(
+        &self,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<tokio::sync::MutexGuard<'_, Workflow>> {
+        let mut workflow = by_deadline(deadline, cancellation, async {
+            Ok(self.workflow.lock().await)
+        })
+        .await?;
         let current = match self.store.current() {
             Ok(current) => current,
             Err(error) => {
@@ -296,9 +350,7 @@ impl MountedRollover {
         if current.committed.is_some() && workflow.confirmed != Some(current.active_record()) {
             return Err(RolloverError::OutcomeUncertain);
         }
-        self.carrier
-            .acquire_channel(channel, purpose, options, deadline, cancellation)
-            .await
+        Ok(workflow)
     }
 
     async fn advance(
@@ -422,6 +474,31 @@ impl MountedRollover {
     }
 }
 
+pub(crate) async fn by_deadline<T>(
+    deadline: Instant,
+    cancellation: &ConnectCancellation,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if cancellation.is_cancelled() {
+        return Err(ConnectFailure::new(
+            ConnectStage::Configuration,
+            ConnectFailureKind::Cancelled,
+        )
+        .into());
+    }
+    if Instant::now() >= deadline {
+        return Err(
+            ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::Timeout).into(),
+        );
+    }
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::Cancelled).into()),
+        () = tokio::time::sleep_until(deadline) => Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::Timeout).into()),
+        result = operation => result,
+    }
+}
+
 fn retain(
     scope: &RouteScope,
     owner: &dyn CheckpointOwner,
@@ -471,5 +548,44 @@ fn status(
         progress,
         commit_confirmed: confirmed == Some(snapshot.active_record()),
         drain_until_ms: None,
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn caller_deadline_and_cancellation_stop_a_queued_workflow() {
+        let workflow = tokio::sync::Mutex::new(());
+        let held = workflow.lock().await;
+        let cancellation = ConnectCancellation::new();
+        let expired = by_deadline(Instant::now(), &cancellation, async {
+            Ok(workflow.lock().await)
+        })
+        .await;
+        assert!(matches!(
+            expired,
+            Err(RolloverError::Connect(error)) if error.kind() == ConnectFailureKind::Timeout
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (cancelled, ()) = tokio::join!(
+            by_deadline(deadline, &cancellation, async { Ok(workflow.lock().await) }),
+            async {
+                cancellation.cancel();
+            },
+        );
+        assert!(matches!(
+            cancelled,
+            Err(RolloverError::Connect(error)) if error.kind() == ConnectFailureKind::Cancelled
+        ));
+        drop(held);
+        assert!(
+            by_deadline(deadline, &ConnectCancellation::new(), async {
+                Ok(workflow.lock().await)
+            })
+            .await
+            .is_ok()
+        );
     }
 }

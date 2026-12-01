@@ -321,7 +321,7 @@ impl FleetReceiptReader {
         let actor = ActorPin::from_context(&self.context)?;
         receipt.require_source(&actor, profile)?;
         require_pin(&self.context, &self.trust, profile)?;
-        let port = turn_port(&self.context, profile).await?;
+        let port = turn_port(&self.context, profile, self.worker_routes.get(profile)).await?;
         require_pin(&self.context, &self.trust, profile)?;
         let reply = port.fleet_turn_receipt(receipt.0.original.clone()).await;
         require_pin(&self.context, &self.trust, profile)?;
@@ -337,19 +337,46 @@ impl FleetReceiptReader {
 
 async fn open_turn(client: &FleetClient, profile: &ConnectionProfile) -> Result<RemotePort> {
     require_pin(&client.context, &client.trust, profile)?;
-    turn_port(&client.context, profile).await
+    turn_port(&client.context, profile, client.worker_routes.get(profile)).await
 }
 
 async fn turn_port(
     context: &crate::NodeContext,
     profile: &ConnectionProfile,
+    managed: Option<&std::sync::Arc<harw_session_remote::rollover::MountedRollover>>,
 ) -> Result<RemotePort> {
     let mut options = ConnectOptions::new("fleet hosted turn");
     options.features.push(fleet_turn::FEATURE.into());
+    if let Some(owner) = managed {
+        let cancellation = harw_session_remote::ConnectCancellation::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        owner
+            .synchronize_before(deadline, &cancellation)
+            .await
+            .map_err(managed_failure)?;
+        let connection = owner
+            .acquire_channel(
+                harw_protocol::channel::ClientChannel::Session,
+                b"sdk-fleet-hosted-turn",
+                options,
+                deadline,
+                &cancellation,
+            )
+            .await
+            .map_err(managed_failure)?;
+        return Ok(RemotePort::from_rollover_session(connection, owner.clone()));
+    }
     let (connection, _) = Box::pin(context.connect(profile, RoutePolicy::OnionOnly, options))
         .await
         .map_err(|_| FleetError::Unavailable)?;
     Ok(RemotePort::new(connection))
+}
+
+fn managed_failure(error: harw_session_remote::rollover::RolloverError) -> FleetError {
+    match error {
+        harw_session_remote::rollover::RolloverError::Scope => FleetError::Denied,
+        _ => FleetError::Unavailable,
+    }
 }
 
 #[cfg(test)]

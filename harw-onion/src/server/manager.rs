@@ -102,6 +102,10 @@ pub struct OnionCandidatePublisher {
 }
 
 impl OnionCandidatePublisher {
+    pub fn status(&self) -> tokio::sync::watch::Receiver<super::OnionPublisherStatus> {
+        self.supervisor.status()
+    }
+
     pub async fn wait_published(&self, timeout: Duration) -> Option<OnionPublication> {
         self.supervisor.wait_published(timeout).await
     }

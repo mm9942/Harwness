@@ -64,11 +64,15 @@ enum Authority {
 struct Ingress {
     channel: OwnerProcessChannelBinding,
     onion: Arc<AcceptedOnionIngress>,
+    plane: harw_onion::OnionPlane,
 }
 
 impl Ingress {
     fn live(&self) -> bool {
-        self.onion.is_client() && !self.channel.is_dialer() && self.channel.is_live()
+        self.onion.publication().plane() == self.plane
+            && self.onion.publication().is_live()
+            && !self.channel.is_dialer()
+            && self.channel.is_live()
     }
 
     fn owner(&self, trust: &dyn FleetTrust, member: &Member) -> Result<()> {
@@ -194,6 +198,7 @@ impl FleetRuntime {
         request: Request<B>,
         channel: OwnerProcessChannelBinding,
         onion: Arc<AcceptedOnionIngress>,
+        plane: harw_onion::OnionPlane,
     ) -> Response<NodeBody>
     where
         B: BodyExt + Send + Unpin + 'static,
@@ -202,7 +207,11 @@ impl FleetRuntime {
         let Ok(_permit) = self.capacity.try_acquire() else {
             return reply::<()>(Err(FleetError::Unavailable));
         };
-        let ingress = Ingress { channel, onion };
+        let ingress = Ingress {
+            channel,
+            onion,
+            plane,
+        };
         let path = request.uri().path().to_owned();
         if path != PROBE_PATH && !self.trust.role_is_current() {
             return refusal();

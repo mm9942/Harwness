@@ -263,6 +263,44 @@ struct Manager<T: ReusableChannel> {
 struct State<T: ReusableChannel> {
     network: NonZeroU64,
     entries: HashMap<ChannelKey, Entry<T>>,
+    #[cfg(feature = "onion")]
+    network_fence: ConnectCancellation,
+    #[cfg(all(
+        feature = "onion",
+        any(feature = "terminal", feature = "operator-command")
+    ))]
+    dedicated: usize,
+}
+
+#[cfg(all(
+    feature = "onion",
+    any(feature = "terminal", feature = "operator-command")
+))]
+pub(crate) struct DedicatedChannel<T: ReusableChannel> {
+    manager: Arc<Manager<T>>,
+    pub(crate) lifetime: crate::ChannelLiveness,
+}
+
+#[cfg(all(
+    feature = "onion",
+    any(feature = "terminal", feature = "operator-command")
+))]
+impl<T: ReusableChannel> Drop for DedicatedChannel<T> {
+    fn drop(&mut self) {
+        self.manager.lock().dedicated -= 1;
+    }
+}
+
+impl<T: ReusableChannel> State<T> {
+    fn channel_count(&self) -> usize {
+        let count = self.entries.len();
+        #[cfg(all(
+            feature = "onion",
+            any(feature = "terminal", feature = "operator-command")
+        ))]
+        let count = count + self.dedicated;
+        count
+    }
 }
 
 enum Entry<T: ReusableChannel> {
@@ -353,6 +391,13 @@ impl<T: ReusableChannel> ChannelManager<T> {
             state: Mutex::new(State {
                 network: generation,
                 entries: HashMap::new(),
+                #[cfg(feature = "onion")]
+                network_fence: ConnectCancellation::new(),
+                #[cfg(all(
+                    feature = "onion",
+                    any(feature = "terminal", feature = "operator-command")
+                ))]
+                dedicated: 0,
             }),
             slots: Arc::new(Semaphore::new(limits.parallel_dials)),
             limits,
@@ -374,6 +419,8 @@ impl<T: ReusableChannel> ChannelManager<T> {
                 return Err(failure(ConnectFailureKind::Configuration));
             }
             state.network = generation;
+            #[cfg(feature = "onion")]
+            std::mem::replace(&mut state.network_fence, ConnectCancellation::new()).cancel();
             std::mem::take(&mut state.entries)
         };
         for entry in entries.into_values() {
@@ -417,6 +464,56 @@ impl<T: ReusableChannel> ChannelManager<T> {
         for entry in entries {
             entry.retire();
         }
+    }
+
+    #[cfg(all(
+        feature = "onion",
+        any(feature = "terminal", feature = "operator-command")
+    ))]
+    pub(crate) async fn reserve_dedicated(
+        &self,
+        carrier: &CarrierFence,
+        cancellation: &ConnectCancellation,
+        deadline: Instant,
+    ) -> Result<(DedicatedChannel<T>, tokio::sync::OwnedSemaphorePermit), ConnectFailure> {
+        let (network, lifetime) = {
+            let state = self.0.lock();
+            (
+                state.network,
+                crate::ChannelLiveness::new(
+                    state.network_fence.clone(),
+                    Some(carrier.0.as_ref().clone()),
+                ),
+            )
+        };
+        if cancellation.is_cancelled() || lifetime.is_retired() {
+            return Err(failure(ConnectFailureKind::Cancelled));
+        }
+        if Instant::now() >= deadline {
+            return Err(failure(ConnectFailureKind::Timeout));
+        }
+        let dial = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(failure(ConnectFailureKind::Cancelled)),
+            () = lifetime.retired() => return Err(failure(ConnectFailureKind::Cancelled)),
+            () = tokio::time::sleep_until(deadline) => return Err(failure(ConnectFailureKind::Timeout)),
+            permit = self.0.slots.clone().acquire_owned() => permit.map_err(|_| failure(ConnectFailureKind::Cancelled))?,
+        };
+        let mut state = self.0.lock();
+        if state.network != network || lifetime.is_retired() {
+            return Err(failure(ConnectFailureKind::Cancelled));
+        }
+        if state.channel_count() >= self.0.limits.channels {
+            return Err(failure(ConnectFailureKind::Unavailable));
+        }
+        state.dedicated += 1;
+        Ok((
+            DedicatedChannel {
+                manager: self.0.clone(),
+                lifetime,
+            },
+            dial,
+        ))
     }
 
     /// Reuse a ready channel or start one bounded single-flight negotiation.
@@ -465,7 +562,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
             {
                 (flight.waiter()?, false, None)
             } else {
-                if state.entries.len() >= self.0.limits.channels
+                if state.channel_count() >= self.0.limits.channels
                     && !state.entries.contains_key(&key)
                 {
                     return Err(failure(ConnectFailureKind::Unavailable));
@@ -712,6 +809,73 @@ mod tests {
             },
             &ConnectOptions::new("fixture"),
         )?)
+    }
+
+    #[cfg(all(
+        feature = "onion",
+        any(feature = "terminal", feature = "operator-command")
+    ))]
+    #[tokio::test]
+    async fn managed_dedicated_capacity_and_retirement_leave_the_sibling_live() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::new(
+            NonZeroU64::MIN,
+            ChannelLimits {
+                channels: 2,
+                parallel_dials: 1,
+                ..ChannelLimits::default()
+            },
+        )?;
+        let original = manager.network_generation();
+        let old_scope = CarrierFence::default();
+        let sibling_scope = CarrierFence::default();
+        let replacement_scope = CarrierFence::default();
+        let cancellation = ConnectCancellation::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (old, permit) = manager
+            .reserve_dedicated(&old_scope, &cancellation, deadline)
+            .await?;
+        drop(permit);
+        let (sibling, permit) = manager
+            .reserve_dedicated(&sibling_scope, &cancellation, deadline)
+            .await?;
+        drop(permit);
+
+        assert!(matches!(
+            manager.reserve_dedicated(&replacement_scope, &cancellation, deadline).await,
+            Err(error) if error.kind() == ConnectFailureKind::Unavailable
+        ));
+        manager.retire_carrier(&old_scope);
+        assert!(old.lifetime.is_retired());
+        assert!(!sibling.lifetime.is_retired());
+        assert_eq!(manager.network_generation(), original);
+        assert!(matches!(
+            manager.reserve_dedicated(&replacement_scope, &cancellation, deadline).await,
+            Err(error) if error.kind() == ConnectFailureKind::Unavailable
+        ));
+        drop(old);
+        let (replacement, permit) = manager
+            .reserve_dedicated(&replacement_scope, &cancellation, deadline)
+            .await?;
+        assert!(!replacement.lifetime.is_retired());
+
+        let cancel_waiter = ConnectCancellation::new();
+        let result = tokio::join!(
+            manager.reserve_dedicated(&sibling_scope, &cancel_waiter, deadline),
+            async {
+                cancel_waiter.cancel();
+            }
+        )
+        .0;
+        assert!(matches!(result, Err(error) if error.kind() == ConnectFailureKind::Cancelled));
+        assert!(matches!(
+            manager.reserve_dedicated(&sibling_scope, &cancellation, Instant::now()).await,
+            Err(error) if error.kind() == ConnectFailureKind::Timeout
+        ));
+        drop(permit);
+        manager.advance_network(original.checked_add(1).ok_or("network fixture")?)?;
+        assert!(replacement.lifetime.is_retired());
+        assert!(sibling.lifetime.is_retired());
+        Ok(())
     }
 
     #[tokio::test]

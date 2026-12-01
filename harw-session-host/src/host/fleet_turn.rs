@@ -119,6 +119,29 @@ impl HostConnection {
         }
     }
 
+    /// Preserve the provisioned Fleet owner address under a generation-managed
+    /// publication. The listener binds the exact physical transport gate first.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    #[doc(hidden)]
+    pub fn bind_managed_fleet_turn_onion(
+        &mut self,
+        ingress: &harw_onion::AcceptedOnionIngress,
+        logical: &harw_onion::OnionLocator,
+    ) {
+        if ingress.is_client()
+            && self.wire_minor.load(Ordering::Acquire) == 0
+            && self.transport_admission.is_some()
+            && self.require_transport_admission().is_ok()
+            && self
+                .host
+                .fleet_turns
+                .get()
+                .is_some_and(|mount| mount.owner.onion == logical.to_string())
+        {
+            self.fleet_turn_onion = Some(logical.to_string());
+        }
+    }
+
     pub(super) fn supports_fleet_turn(&self) -> bool {
         self.identity.zone == TrustZone::Remote
             && self.identity.strength == AuthStrength::MutualTls

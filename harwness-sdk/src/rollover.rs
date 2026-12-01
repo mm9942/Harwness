@@ -26,6 +26,8 @@ pub struct ManagedRolloverTarget {
     owner: Arc<MountedRollover>,
     source: RemoteSource,
     profile: ConnectionProfile,
+    #[cfg(any(feature = "terminal", feature = "operator-command"))]
+    context: NodeContext,
 }
 
 impl NodeContext {
@@ -59,6 +61,8 @@ impl NodeContext {
             owner: Arc::new(mounted),
             source: RemoteSource::authenticated(profile.node_id().to_owned(), key),
             profile: profile.clone(),
+            #[cfg(any(feature = "terminal", feature = "operator-command"))]
+            context: self.clone(),
         })
     }
 }
@@ -75,6 +79,40 @@ impl ManagedRolloverTarget {
     pub fn cloud_files(&self) -> Result<crate::CloudFilesClient> {
         crate::CloudFilesClient::from_managed_rollover(self.profile.clone(), self.owner.clone())
             .map_err(SdkError::Rollover)
+    }
+
+    /// Open separately granted Terminal connections on the managed publication.
+    #[cfg(feature = "terminal")]
+    pub fn terminal(&self) -> Result<crate::TerminalClient> {
+        self.context
+            .terminal(&self.profile)?
+            .with_managed_rollover(self.owner.clone())
+    }
+
+    /// Open separately granted fixed-command connections on the managed publication.
+    #[cfg(feature = "operator-command")]
+    pub fn operator_commands(&self) -> Result<crate::OperatorCommandClient> {
+        self.context
+            .operator_commands(&self.profile)?
+            .with_managed_rollover(self.owner.clone())
+    }
+
+    /// Apply this exact, enrolled Worker route to a Fleet coordinator's Worker operations.
+    #[cfg(all(unix, feature = "fleet"))]
+    pub fn fleet_worker(
+        &self,
+        client: crate::fleet::FleetClient,
+    ) -> std::result::Result<crate::fleet::FleetClient, crate::fleet::FleetError> {
+        client.with_managed_worker(&self.profile, self.owner.clone())
+    }
+
+    /// Apply this Worker route to read-only recovery of original Fleet receipts.
+    #[cfg(all(unix, feature = "fleet"))]
+    pub fn fleet_worker_receipts(
+        &self,
+        reader: crate::fleet::FleetReceiptReader,
+    ) -> std::result::Result<crate::fleet::FleetReceiptReader, crate::fleet::FleetError> {
+        reader.with_managed_worker(&self.profile, self.owner.clone())
     }
 
     /// Read the local generation and verified durable pin state without dialing.
@@ -96,8 +134,9 @@ impl ManagedRolloverTarget {
         options: ConnectOptions,
     ) -> Result<(RemotePort, RemoteSource)> {
         let cancellation = ConnectCancellation::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         self.owner
-            .synchronize(&cancellation)
+            .synchronize_before(deadline, &cancellation)
             .await
             .map_err(SdkError::Rollover)?;
         let connection = self
@@ -106,7 +145,7 @@ impl ManagedRolloverTarget {
                 ClientChannel::Session,
                 b"sdk-session",
                 options,
-                tokio::time::Instant::now() + Duration::from_secs(120),
+                deadline,
                 &cancellation,
             )
             .await

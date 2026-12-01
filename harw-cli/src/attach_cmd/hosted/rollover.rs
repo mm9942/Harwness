@@ -122,6 +122,10 @@ impl TargetRole {
         }))
     }
 
+    pub(super) fn commitment(&self) -> Digest {
+        self.commitment
+    }
+
     pub(super) fn current(&self, root: &Path) -> bool {
         read_config(root, &self.name)
             .ok()

@@ -11,6 +11,7 @@ use harw_cloud_gateway::fleet::{
 };
 use harw_node_transport::{NodeIdentity, node_key_fingerprint};
 use harw_onion::OnionLocator;
+use harw_session_remote::rollover::MountedRollover;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{ConnectionProfile, NodeContext};
@@ -32,6 +33,59 @@ mod tests;
 
 type Result<T> = std::result::Result<T, FleetError>;
 type Trust = Arc<dyn Fn(&ConnectionProfile) -> bool + Send + Sync>;
+
+#[derive(Clone, Default)]
+struct WorkerRoutes(Vec<(ConnectionProfile, Arc<MountedRollover>)>);
+
+impl WorkerRoutes {
+    fn enroll(
+        &mut self,
+        context: &NodeContext,
+        profile: &ConnectionProfile,
+        owner: Arc<MountedRollover>,
+    ) -> Result<()> {
+        context
+            .require_fleet_pin(profile)
+            .map_err(|_| FleetError::Denied)?;
+        if !owner.matches_profile(&profile.0)
+            || !owner.matches_recipient(context.rollover_identity())
+        {
+            return Err(FleetError::ForeignSource);
+        }
+        if let Some(existing) = self.get(profile) {
+            return Arc::ptr_eq(existing, &owner)
+                .then_some(())
+                .ok_or(FleetError::Conflict);
+        }
+        if self.0.len() >= 64 {
+            return Err(FleetError::Capacity);
+        }
+        self.0.push((profile.clone(), owner));
+        Ok(())
+    }
+
+    fn get(&self, profile: &ConnectionProfile) -> Option<&Arc<MountedRollover>> {
+        self.0
+            .iter()
+            .find_map(|(selected, owner)| (selected == profile).then_some(owner))
+    }
+
+    fn commands(
+        &self,
+        context: &NodeContext,
+        profile: &ConnectionProfile,
+    ) -> Result<crate::OperatorCommandClient> {
+        let client = context
+            .operator_commands(profile)
+            .map_err(|_| FleetError::Denied)?;
+        match self.get(profile) {
+            Some(owner) => client
+                .with_managed_rollover(owner.clone())
+                .map_err(|_| FleetError::Denied),
+            None => Ok(client),
+        }
+    }
+}
 
 /// A Fleet coordination or Worker admission failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -363,6 +417,7 @@ pub struct FleetClient {
     actor: ActorPin,
     expected_fleet: Option<String>,
     trust: Option<Trust>,
+    worker_routes: WorkerRoutes,
 }
 
 /// Read-only access to the original Worker after a coordinator change.
@@ -370,6 +425,7 @@ pub struct FleetClient {
 pub struct FleetReceiptReader {
     context: NodeContext,
     trust: Option<Trust>,
+    worker_routes: WorkerRoutes,
 }
 
 impl NodeContext {
@@ -398,6 +454,7 @@ impl NodeContext {
             actor,
             expected_fleet: expected_fleet.map(str::to_owned),
             trust: None,
+            worker_routes: WorkerRoutes::default(),
         })
     }
 
@@ -407,11 +464,23 @@ impl NodeContext {
         FleetReceiptReader {
             context: self.clone(),
             trust: None,
+            worker_routes: WorkerRoutes::default(),
         }
     }
 }
 
 impl FleetClient {
+    /// Use a managed transport for this exact Worker application route.
+    #[doc(hidden)]
+    pub fn with_managed_worker(
+        mut self,
+        profile: &ConnectionProfile,
+        owner: Arc<MountedRollover>,
+    ) -> Result<Self> {
+        self.worker_routes.enroll(&self.context, profile, owner)?;
+        Ok(self)
+    }
+
     /// Adds an application trust check such as re-reading its active profile
     /// and approved peer pins. This check can only narrow the context trust.
     #[must_use]
@@ -483,6 +552,7 @@ impl FleetClient {
         FleetReceiptReader {
             context: self.context.clone(),
             trust: self.trust.clone(),
+            worker_routes: self.worker_routes.clone(),
         }
     }
 
@@ -569,6 +639,17 @@ impl FleetClient {
 }
 
 impl FleetReceiptReader {
+    /// Use this managed Worker route to read original application receipts.
+    #[doc(hidden)]
+    pub fn with_managed_worker(
+        mut self,
+        profile: &ConnectionProfile,
+        owner: Arc<MountedRollover>,
+    ) -> Result<Self> {
+        self.worker_routes.enroll(&self.context, profile, owner)?;
+        Ok(self)
+    }
+
     /// Adds an application trust check that can only narrow the context's pin.
     #[must_use]
     pub fn with_current_trust(

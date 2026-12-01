@@ -22,7 +22,7 @@ mod surrender;
 pub mod wire;
 
 #[cfg(feature = "hub-fleet-onion")]
-pub use onion::{FleetTrust, serve_fleet_onion};
+pub use onion::{FleetTrust, serve_fleet_onion, start_hosted_worker_control};
 #[cfg(feature = "hub-fleet-protected-service")]
 pub use onion::{
     ProtectedFleetHub, ProtectedFleetIngressPins, ProtectedFleetOwnerClient, ProtectedFleetOwnerConfig,

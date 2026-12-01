@@ -677,13 +677,14 @@ async fn terminal_over(
     )
     .await?
     .map_err(node_failure)?;
-    finish_terminal(client, peer, cancellation).await
+    finish_terminal(client, peer, None, cancellation).await
 }
 
 #[cfg(feature = "terminal")]
 async fn finish_terminal(
     client: NodeTransportClient,
     peer: SelectedPeer<'_>,
+    publication: Option<LocatorGeneration>,
     cancellation: &ConnectCancellation,
 ) -> Result<TerminalConnection, ConnectFailure> {
     if !verified_node_key(&client, peer.node).is_some_and(|key| Some(key) == peer.fingerprint) {
@@ -707,6 +708,14 @@ async fn finish_terminal(
             .map_err(|_| {
                 ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
             })?;
+        if publication.is_some_and(|generation| {
+            !crate::conn::matches_publication(upgraded.response.headers(), generation)
+        }) {
+            return Err(ConnectFailure::new(
+                ConnectStage::Upgrade,
+                ConnectFailureKind::PinMismatch,
+            ));
+        }
         Ok::<_, ConnectFailure>(upgraded)
     })
     .await??;
@@ -794,6 +803,16 @@ async fn operator_command_over(
     )
     .await?
     .map_err(node_failure)?;
+    finish_operator_command(client, peer, None, cancellation).await
+}
+
+#[cfg(feature = "operator-command")]
+async fn finish_operator_command(
+    client: NodeTransportClient,
+    peer: SelectedPeer<'_>,
+    publication: Option<LocatorGeneration>,
+    cancellation: &ConnectCancellation,
+) -> Result<OperatorCommandConnection, ConnectFailure> {
     if !verified_node_key(&client, peer.node).is_some_and(|key| Some(key) == peer.fingerprint) {
         return Err(ConnectFailure::new(
             ConnectStage::NodeHandshake,
@@ -820,6 +839,14 @@ async fn operator_command_over(
             .map_err(|_| {
                 ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
             })?;
+        if publication.is_some_and(|generation| {
+            !crate::conn::matches_publication(upgraded.response.headers(), generation)
+        }) {
+            return Err(ConnectFailure::new(
+                ConnectStage::Upgrade,
+                ConnectFailureKind::PinMismatch,
+            ));
+        }
         Ok::<_, ConnectFailure>(upgraded)
     })
     .await??;

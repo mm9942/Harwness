@@ -82,6 +82,12 @@ impl Named {
         }
     }
 
+    async fn rollover(
+        &self,
+    ) -> Result<Option<Arc<harw_session_remote::rollover::MountedRollover>>, String> {
+        self.pinned.managed_owner().await
+    }
+
     fn view(&self) -> FleetPeerView {
         FleetPeerView {
             alias: self.peer.alias.clone(),
@@ -499,6 +505,10 @@ impl HostedFleetSource for Source {
                 .context
                 .operator_commands(&selected.peer.profile)
                 .map_err(display)?;
+            let commands = match selected.peer.rollover().await? {
+                Some(owner) => commands.with_managed_rollover(owner).map_err(display)?,
+                None => commands,
+            };
             let connection = Box::pin(commands.connect()).await.map_err(display)?;
             self.verify().await?;
             selected.peer.pinned.verify().map_err(display)?;
@@ -511,8 +521,15 @@ impl HostedFleetSource for Source {
             let (current, snapshot) = self.observe().await?;
             let (selected, worker) = self.select(&current, &snapshot, &node)?;
             let id = operation_id()?;
-            let process = current
-                .fleet
+            let fleet = match selected.peer.rollover().await? {
+                Some(owner) => current
+                    .fleet
+                    .clone()
+                    .with_managed_worker(&selected.peer.profile, owner)
+                    .map_err(display)?,
+                None => current.fleet.clone(),
+            };
+            let process = fleet
                 .prepare_process(&worker, &profile, id.clone())
                 .await
                 .map_err(display)?;
@@ -651,9 +668,18 @@ impl HostedFleetSource for Source {
                 }
                 journal::Kind::Process { .. } => {
                     let receipt = OperatorCommandReceipt::parse(&record.token).map_err(display)?;
-                    let status = context
-                        .fleet_receipts()
-                        .with_current_trust(trust(&approved, &self.0.active, &self.0.selection))
+                    let reader = context.fleet_receipts().with_current_trust(trust(
+                        &approved,
+                        &self.0.active,
+                        &self.0.selection,
+                    ));
+                    let reader = match original.rollover().await? {
+                        Some(owner) => reader
+                            .with_managed_worker(&original.profile, owner)
+                            .map_err(display)?,
+                        None => reader,
+                    };
+                    let status = reader
                         .process(&original.profile, &receipt)
                         .await
                         .map_err(display)?;

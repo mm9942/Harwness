@@ -762,6 +762,27 @@ impl RemoteIngress {
     ) -> Result<(), String> {
         use harw_onion::{OnionPlane, OnionPublisherStatus};
 
+        if let Some(rollover) = self.rollover.as_ref() {
+            let (logical, current) = rollover.fleet_binding();
+            let owner = self.task.abort_handle();
+            let shutdown = self.shutdown.subscribe();
+            let live = Arc::new(move || !*shutdown.borrow() && !owner.is_finished() && current());
+            self.fleet = Some(
+                crate::fleet_cmd::mount_hosted_worker(
+                    home,
+                    remote_dir,
+                    config,
+                    identity,
+                    logical,
+                    live,
+                    self.host.clone(),
+                    &self.intake,
+                    true,
+                )
+                .await?,
+            );
+            return Ok(());
+        }
         for publisher in self.onion.iter().rev() {
             let Some(publication) = publisher.wait_published(Duration::from_secs(8)).await else { continue; };
             if publication.plane() != OnionPlane::Client { continue; }
@@ -770,12 +791,26 @@ impl RemoteIngress {
             let expected = locator.clone();
             let owner = self.task.abort_handle();
             let shutdown = self.shutdown.subscribe();
-            let live = Arc::new(move || !*shutdown.borrow() && !owner.is_finished()
-                && matches!(&*status.borrow(), OnionPublisherStatus::Published(current)
-                    if current.plane() == OnionPlane::Client && current.is_live() && current.locator() == &expected));
-            self.fleet = Some(crate::fleet_cmd::mount_hosted_worker(
-                home, remote_dir, config, identity, locator, live, self.host.clone(), &self.intake,
-            ).await?);
+            let live = Arc::new(move || {
+                !*shutdown.borrow()
+                    && !owner.is_finished()
+                    && matches!(&*status.borrow(), OnionPublisherStatus::Published(current)
+                    if current.plane() == OnionPlane::Client && current.is_live() && current.locator() == &expected)
+            });
+            self.fleet = Some(
+                crate::fleet_cmd::mount_hosted_worker(
+                    home,
+                    remote_dir,
+                    config,
+                    identity,
+                    locator,
+                    live,
+                    self.host.clone(),
+                    &self.intake,
+                    false,
+                )
+                .await?,
+            );
             return Ok(());
         }
         Err("a hosted-turn fleet worker requires the gateway's live client Onion publication".into())

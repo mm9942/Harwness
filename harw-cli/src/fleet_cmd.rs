@@ -668,6 +668,7 @@ pub(crate) async fn mount_hosted_worker(
     live: harw_session_host::FleetTurnCurrent,
     host: harw_session_host::SessionHost,
     intake: &harw_node_listener::StreamIntake,
+    managed_rollover: bool,
 ) -> Result<MountedFleetWorker, String> {
     let prepared = prepare(home, config).await?;
     let instance = prepared
@@ -687,7 +688,7 @@ pub(crate) async fn mount_hosted_worker(
     let processes_enabled = prepared.config.enable_fixed_processes;
     #[cfg(not(feature = "onion-fleet-process"))]
     let _ = intake;
-    let (control, service_config, verifier) = prepared.open_runtime()?;
+    let (control, mut service_config, verifier) = prepared.open_runtime()?;
     control
         .mount_hosted_turns(host, instance, onion.to_string(), live.clone())
         .map_err(|err| err.to_string())?;
@@ -701,6 +702,25 @@ pub(crate) async fn mount_hosted_worker(
             .map_err(|error| error.to_string())?;
     }
     let (stop, mut shutdown) = tokio::sync::watch::channel(false);
+    if managed_rollover {
+        service_config.limits.max_circuits = service_config.limits.max_circuits.min(24);
+        service_config.limits.max_streams = service_config.limits.max_streams.min(24);
+        let publisher = harw_cloud_gateway::fleet::start_hosted_worker_control(
+            control,
+            service_config,
+            verifier,
+            crate::onion_internal::DUAL_LIMITS,
+        )
+        .map_err(|error| error.to_string())?;
+        let task = tokio::spawn(async move {
+            let _ = shutdown.wait_for(|requested| *requested).await;
+            publisher.stop_and_join().await;
+        });
+        return Ok(MountedFleetWorker {
+            stop,
+            task: Some(task),
+        });
+    }
     let task = tokio::spawn(async move {
         let retire = async move {
             let _ = shutdown.wait_for(|requested| *requested).await;

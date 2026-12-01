@@ -26,9 +26,7 @@ use tokio::time::{interval, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-use harw_session_host::listeners::ListenerAdmission;
-
-use crate::{LiveGuard, OnionIngress, UpgradeHandler, status};
+use crate::{ClientStreamScope, LiveGuard, OnionIngress, UpgradeHandler, status};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -49,10 +47,10 @@ impl TerminalRoute {
         self,
         handler: &UpgradeHandler,
         onion: Arc<OnionIngress>,
-        admission: ListenerAdmission,
+        scope: Arc<ClientStreamScope>,
         request: Request<B>,
     ) -> Response<Full<Bytes>> {
-        if !onion.is_client() || !admission.enabled() || handler.host.is_draining() {
+        if !onion.is_client() || !scope.current() || handler.host.is_draining() {
             return status(StatusCode::SERVICE_UNAVAILABLE, "");
         }
         let Ok(peer) = peer_of(&request) else {
@@ -108,8 +106,10 @@ impl TerminalRoute {
         };
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
+        let carrier = scope.clone();
         let current = Arc::new(move || {
             !*revoked.borrow()
+                && carrier.current()
                 && port.identity_is_current()
                 && mapper.terminal_identity_current(port.identity())
         });
@@ -132,10 +132,12 @@ impl TerminalRoute {
             Err(Refusal::Denied) => return status(StatusCode::FORBIDDEN, ""),
             Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, ""),
         };
-        if !admission.enabled() || handler.host.is_draining() || !onion.is_client() {
+        if !scope.current() || handler.host.is_draining() || !onion.is_client() {
             return status(StatusCode::SERVICE_UNAVAILABLE, "");
         }
         let host = handler.host.clone();
+        #[cfg(feature = "onion-rollover")]
+        let publication = scope.clone();
         let config = WebSocketConfig::default()
             .read_buffer_size(MAX_TERMINAL_BINARY_BYTES)
             .write_buffer_size(0)
@@ -149,16 +151,19 @@ impl TerminalRoute {
             TERMINAL_WS_SUBPROTOCOL,
             move |socket| async move {
                 let _guard = guard;
-                let drain = admission.clone();
-                let available = || admission.enabled() && !host.is_draining() && onion.is_client();
+                let available = || scope.current() && !host.is_draining() && onion.is_client();
                 tokio::select! {
                     biased;
-                    () = drain.retired() => {}
+                    () = scope.retired() => {}
                     () = run(socket, access, closed, slot, available) => {}
                 }
             },
         ) {
-            Ok(response) => response.map(|_| Full::new(Bytes::new())),
+            Ok(response) => {
+                #[cfg(feature = "onion-rollover")]
+                let response = publication.publication_headers(response);
+                response.map(|_| Full::new(Bytes::new()))
+            }
             Err(error) => upgrade::rejection_response(&error),
         }
     }
@@ -265,6 +270,10 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             }
             inbound = socket.next() => {
                 let Some(Ok(message)) = inbound else { return };
+                if !available() {
+                    send_control(&mut socket, Server::Error { code: Refusal::Unavailable }).await;
+                    return;
+                }
                 let response = match message {
                     Message::Text(text) => match Client::decode(text.as_bytes()) {
                         Ok(control) => dispatch(access.clone(), &mut attached, control).await,

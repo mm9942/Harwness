@@ -13,7 +13,6 @@ use harw_protocol::operator_command::{
     Server, decode,
 };
 use harw_session_host::ConnectionId;
-use harw_session_host::listeners::ListenerAdmission;
 use harw_session_ws::upgrade;
 use harw_terminal::operator_command::{
     OperatorCommandAccess, OperatorCommandIdentity, OperatorCommandRun, OperatorCommandService,
@@ -30,7 +29,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
-use crate::{LiveGuard, OnionIngress, UpgradeHandler, status};
+use crate::{ClientStreamScope, LiveGuard, OnionIngress, UpgradeHandler, status};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -59,10 +58,10 @@ impl CommandRoute {
         self,
         handler: &UpgradeHandler,
         onion: Arc<OnionIngress>,
-        admission: ListenerAdmission,
+        scope: Arc<ClientStreamScope>,
         request: Request<B>,
     ) -> Response<Full<Bytes>> {
-        if !onion.is_client() || !admission.enabled() || handler.host.is_draining() {
+        if !onion.is_client() || !scope.current() || handler.host.is_draining() {
             return status(StatusCode::SERVICE_UNAVAILABLE, "");
         }
         let Ok(peer) = peer_of(&request) else {
@@ -125,7 +124,11 @@ impl CommandRoute {
                 node: peer_node.clone(),
                 fingerprint: key_fingerprint,
             },
-            current: current.clone(),
+            current: {
+                let current = current.clone();
+                let scope = scope.clone();
+                Arc::new(move || scope.current() && current())
+            },
             target: service.node().clone(),
         });
         let identity = OperatorCommandIdentity {
@@ -151,7 +154,7 @@ impl CommandRoute {
                 "",
             );
         }
-        if !onion.is_client() || !admission.enabled() || host.is_draining() {
+        if !onion.is_client() || !scope.current() || host.is_draining() {
             return status(StatusCode::SERVICE_UNAVAILABLE, "");
         }
         let config = WebSocketConfig::default()
@@ -160,6 +163,8 @@ impl CommandRoute {
             .max_write_buffer_size(MAX_CONTROL_BYTES + 1024)
             .max_message_size(Some(MAX_CONTROL_BYTES))
             .max_frame_size(Some(MAX_CONTROL_BYTES));
+        #[cfg(feature = "onion-rollover")]
+        let publication = scope.clone();
         match upgrade::upgrade_server_for(
             request,
             config,
@@ -167,20 +172,22 @@ impl CommandRoute {
             SUBPROTOCOL,
             move |socket| async move {
                 let _guard = guard;
-                let publication = onion.publication().clone();
-                let retirement = admission.clone();
+                let effect_scope = scope.clone();
                 let available: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                    onion.is_client() && admission.enabled() && !host.is_draining()
+                    onion.is_client() && effect_scope.current() && !host.is_draining()
                 });
                 tokio::select! {
                     biased;
-                    () = retirement.retired() => {}
-                    () = publication.retired() => {}
+                    () = scope.retired() => {}
                     () = serve(socket, access, closed, available, fleet) => {}
                 }
             },
         ) {
-            Ok(response) => response.map(|_| Full::new(Bytes::new())),
+            Ok(response) => {
+                #[cfg(feature = "onion-rollover")]
+                let response = publication.publication_headers(response);
+                response.map(|_| Full::new(Bytes::new()))
+            }
             Err(error) => upgrade::rejection_response(&error),
         }
     }

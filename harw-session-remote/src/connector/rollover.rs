@@ -27,6 +27,9 @@ use crate::rollover::{
 
 type Result<T> = std::result::Result<T, RolloverError>;
 
+#[cfg(any(feature = "terminal", feature = "operator-command"))]
+mod dedicated;
+
 /// Explicit opt-in owner of managed channels for one separately provisioned
 /// client service. Its lifetime also owns the cross-process carrier lease.
 pub struct ManagedOnionRollover {
@@ -276,29 +279,7 @@ impl ManagedOnionRollover {
         };
         let enrollment = self.store.enrollment();
         require_pins(&self.connector, enrollment)?;
-        let (snapshot, fence) = {
-            let mut active = self.active();
-            let snapshot = match self.store.current() {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    if !matches!(error, RolloverError::Conflict) {
-                        self.retire(&mut active);
-                    }
-                    return Err(error);
-                }
-            };
-            if active
-                .as_ref()
-                .is_some_and(|pin| pin.record != snapshot.active_record())
-            {
-                self.retire(&mut active);
-            }
-            let pin = active.get_or_insert_with(|| ActivePin {
-                record: snapshot.active_record(),
-                fence: CarrierFence::default(),
-            });
-            (snapshot, pin.fence.clone())
-        };
+        let (snapshot, fence) = self.active_route()?;
         let locator = snapshot.active().clone();
         let scope = &enrollment.scope;
         let channel_scope = ClientChannelScope {
@@ -420,6 +401,30 @@ impl ManagedOnionRollover {
             self.retire(&mut active);
         }
         current
+    }
+
+    fn active_route(&self) -> Result<(PinSnapshot, CarrierFence)> {
+        let mut active = self.active();
+        let snapshot = match self.store.current() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                if !matches!(error, RolloverError::Conflict) {
+                    self.retire(&mut active);
+                }
+                return Err(error);
+            }
+        };
+        if active
+            .as_ref()
+            .is_some_and(|pin| pin.record != snapshot.active_record())
+        {
+            self.retire(&mut active);
+        }
+        let pin = active.get_or_insert_with(|| ActivePin {
+            record: snapshot.active_record(),
+            fence: CarrierFence::default(),
+        });
+        Ok((snapshot, pin.fence.clone()))
     }
 
     fn active(&self) -> MutexGuard<'_, Option<ActivePin>> {

@@ -322,15 +322,25 @@ impl DodClient {
                 #[cfg(feature = "dod-shared-carrier")]
                 Carrier::Pinned(connector) => self.connect_pinned(connector, options).await,
                 Carrier::Managed(owner, purpose) => {
-                    owner.synchronize(&self.stop).await.map_err(|_| DodError::Unavailable)?;
-                    let connection = owner.acquire_channel(
-                        harw_protocol::channel::ClientChannel::Dod, purpose, options,
-                        tokio::time::Instant::now() + RPC_TIMEOUT, &self.stop,
-                    ).await.map_err(|error| match error {
-                        crate::RolloverError::Connect(failure) => connect_failure(failure),
-                        crate::RolloverError::Scope => DodError::Denied,
-                        _ => DodError::Unavailable,
-                    })?;
+                    let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
+                    owner
+                        .synchronize_before(deadline, &self.stop)
+                        .await
+                        .map_err(|_| DodError::Unavailable)?;
+                    let connection = owner
+                        .acquire_channel(
+                            harw_protocol::channel::ClientChannel::Dod,
+                            purpose,
+                            options,
+                            deadline,
+                            &self.stop,
+                        )
+                        .await
+                        .map_err(|error| match error {
+                            crate::RolloverError::Connect(failure) => connect_failure(failure),
+                            crate::RolloverError::Scope => DodError::Denied,
+                            _ => DodError::Unavailable,
+                        })?;
                     Ok(RemotePort::from_rollover(connection, owner.clone()))
                 }
             }

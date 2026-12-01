@@ -33,7 +33,8 @@ struct TerminalEnrollment {
     pins: String,
     custody: NodeCustodyConfig,
     caller: Caller,
-    connector: OnionConnector,
+    local: harw_node_transport::LocalNode,
+    connector: OnceCell<OnionConnector>,
 }
 
 impl TerminalEnrollment {
@@ -51,17 +52,6 @@ impl TerminalEnrollment {
             local.node_id().as_str(),
             &local.identity.public_key,
         );
-        let (peers, _) = crate::session_listener::parse_peers(&pins);
-        let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
-        let tor_root = pin_directory.join("terminal-tor-client");
-        let state = tor_root.join("state");
-        let cache = tor_root.join("cache");
-        for path in [&tor_root, &state, &cache] {
-            crate::session_serve::private_dir(path)?;
-        }
-        let connector =
-            OnionConnector::launch(local, verifier, &OnionClientConfig::new(state, cache))
-                .map_err(|error| error.to_string())?;
         Ok(Self {
             home,
             local_profile,
@@ -69,8 +59,31 @@ impl TerminalEnrollment {
             pins,
             custody,
             caller,
-            connector,
+            local,
+            connector: OnceCell::new(),
         })
+    }
+
+    async fn connector(&self) -> Result<&OnionConnector, String> {
+        self.connector
+            .get_or_try_init(|| async {
+                let (peers, _) = crate::session_listener::parse_peers(&self.pins);
+                let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
+                let tor_root = self.pin_directory.join("terminal-tor-client");
+                let state = tor_root.join("state");
+                let cache = tor_root.join("cache");
+                for path in [&tor_root, &state, &cache] {
+                    crate::session_serve::private_dir(path)?;
+                }
+                let connector = OnionConnector::launch(
+                    self.local.clone(),
+                    verifier,
+                    &OnionClientConfig::new(state, cache),
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(connector)
+            })
+            .await
     }
 
     fn check_enrollment(&self) -> Result<NodeCustodyConfig, String> {
@@ -118,6 +131,8 @@ struct TerminalTarget {
     profile: ConnectionProfile,
     binding: Binding,
     enrollment: Arc<TerminalEnrollment>,
+    #[cfg(feature = "onion")]
+    managed: Option<Arc<crate::attach_cmd::hosted::PinnedSource>>,
 }
 
 impl TerminalTarget {
@@ -157,10 +172,24 @@ impl TerminalTarget {
             profile,
             binding,
             enrollment,
+            #[cfg(feature = "onion")]
+            managed: None,
         })
     }
 
     fn require_current_route(&self) -> Result<(), String> {
+        #[cfg(feature = "onion")]
+        match &self.managed {
+            Some(source) => source.require_managed()?,
+            None if crate::attach_cmd::target_rollover_present(
+                &self.enrollment.home,
+                &self.binding.alias,
+            )? =>
+            {
+                return Err("The terminal's managed Onion selection changed.".into());
+            }
+            None => {}
+        }
         let (alias, endpoint, node) = alias_target(&self.binding.alias)?;
         if alias != self.binding.alias
             || node != self.binding.node
@@ -184,10 +213,37 @@ impl TerminalTarget {
     async fn connect(&self) -> Result<TerminalConnection, String> {
         self.enrollment.require_same_identity().await?;
         self.require_current_route()?;
+        let cancellation = ConnectCancellation::new();
+        #[cfg(feature = "onion")]
+        if let Some(source) = &self.managed {
+            let owner = source
+                .managed_owner()
+                .await?
+                .ok_or("Managed terminal enrollment changed")?;
+            if !owner.matches_profile(&self.profile)
+                || !owner.matches_recipient(&self.enrollment.local.identity)
+            {
+                return Err("Managed terminal enrollment changed".into());
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+            owner
+                .synchronize_before(deadline, &cancellation)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.require_current_route()?;
+            let connection = owner
+                .connect_terminal(deadline, &cancellation)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.enrollment.require_same_identity().await?;
+            self.require_current_route()?;
+            return Ok(connection);
+        }
         let connection = Box::pin(
             self.enrollment
-                .connector
-                .connect_terminal(&self.profile, &ConnectCancellation::new()),
+                .connector()
+                .await?
+                .connect_terminal(&self.profile, &cancellation),
         )
         .await
         .map_err(|error| format!("{}: {error}", self.profile.label()))?;
@@ -259,6 +315,8 @@ pub(crate) struct WorkspaceSources {
     home: PathBuf,
     local_profile: String,
     enrollment: OnceCell<Arc<TerminalEnrollment>>,
+    #[cfg(feature = "onion")]
+    hosted: Option<Arc<crate::attach_cmd::hosted::PinnedSource>>,
 }
 
 impl WorkspaceSources {
@@ -268,7 +326,18 @@ impl WorkspaceSources {
             home,
             local_profile,
             enrollment: OnceCell::new(),
+            #[cfg(feature = "onion")]
+            hosted: None,
         }
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn with_hosted(
+        mut self,
+        source: Arc<crate::attach_cmd::hosted::PinnedSource>,
+    ) -> Self {
+        self.hosted = Some(source);
+        self
     }
 
     async fn target(&self, alias: &str) -> Result<TerminalTarget, String> {
@@ -284,7 +353,22 @@ impl WorkspaceSources {
                     .map(Arc::new)
             })
             .await?;
-        TerminalTarget::new(target, enrollment.clone())
+        #[cfg(feature = "onion")]
+        let managed = crate::attach_cmd::target_rollover(
+            &self.home,
+            Target::Node {
+                alias: target.0.clone(),
+                endpoint: target.1.clone(),
+                expected_node: target.2.clone(),
+                route: NodeRoute::OnionOnly,
+            },
+            self.hosted.as_deref(),
+        )
+        .await?;
+        let source = TerminalTarget::new(target, enrollment.clone())?;
+        #[cfg(feature = "onion")]
+        let source = TerminalTarget { managed, ..source };
+        Ok(source)
     }
 
     async fn current_caller(&self) -> Result<Caller, String> {

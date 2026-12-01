@@ -481,14 +481,19 @@ pub async fn start_from_config(
     if std::env::var_os("HARW_ONION_ROLLOVER_CONFIG").is_some()
         && (!plan.onion
             || !cfg!(all(target_os = "linux", feature = "onion"))
-            || terminal_config.is_some()
-            || operator_command_config.is_some()
-            || fleet_worker_config.is_some()
             || private_remote_writer
             || direct_owner_status_instance.is_some()
             || plan.provider_link_device.is_some())
     {
         return Err("managed Onion rollover requires the Linux client session listener with generation-fenced routes".into());
+    }
+    if std::env::var_os("HARW_ONION_ROLLOVER_CONFIG").is_some()
+        && fleet_worker_config.is_some()
+        && std::env::var_os("HARW_AGENT_INTERNAL_CONFIG").is_some()
+    {
+        return Err(
+            "managed Onion rollover has capacity for one independent control publisher".into(),
+        );
     }
     let mut config = RemoteServeConfig::new(state_dir, home, cwd);
     #[cfg(all(target_os = "linux", feature = "onion"))]

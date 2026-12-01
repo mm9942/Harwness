@@ -85,6 +85,10 @@ impl View {
 }
 
 impl Journal {
+    pub(crate) fn genesis_locator(&self) -> Result<OnionLocator> {
+        locator(&self.genesis)
+    }
+
     pub(crate) fn open(
         path: &Path,
         signer: LocatorSigner,

@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use harw_session_remote::{ConnectCancellation, operator_command as remote};
+use harw_session_remote::{
+    ConnectCancellation, operator_command as remote, rollover::MountedRollover,
+};
 
 use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
 
@@ -16,6 +18,7 @@ pub(crate) use receipt::ReceiptSource;
 pub struct OperatorCommandClient {
     context: NodeContext,
     profile: ConnectionProfile,
+    managed: Option<Arc<MountedRollover>>,
     scope: Arc<ReceiptSource>,
 }
 
@@ -28,8 +31,21 @@ impl OperatorCommandClient {
         Self {
             context,
             profile,
+            managed: None,
             scope: Arc::new(source),
         }
+    }
+
+    /// Select an explicitly enrolled rollover owner for this exact remote and caller.
+    #[doc(hidden)]
+    pub fn with_managed_rollover(mut self, owner: Arc<MountedRollover>) -> crate::Result<Self> {
+        if !owner.matches_profile(&self.profile.0)
+            || !owner.matches_recipient(self.context.rollover_identity())
+        {
+            return Err(crate::SdkError::Rollover(crate::RolloverError::Scope));
+        }
+        self.managed = Some(owner);
+        Ok(self)
     }
 
     /// The exact node selected for all commands through this client.
@@ -56,8 +72,20 @@ impl OperatorCommandClient {
     /// Connect to the independently granted command capability on a dedicated circuit.
     /// A connection performs one submit, status, or cancel operation.
     pub async fn connect(&self) -> crate::Result<OperatorCommandConnection> {
-        let connector = self.context.onion_connector().await?;
         let cancellation = ConnectCancellation::new();
+        if let Some(owner) = &self.managed {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+            owner
+                .synchronize_before(deadline, &cancellation)
+                .await
+                .map_err(crate::SdkError::Rollover)?;
+            let connection = owner
+                .connect_operator_command(deadline, &cancellation)
+                .await
+                .map_err(crate::SdkError::Rollover)?;
+            return Ok(self.connection(connection));
+        }
+        let connector = self.context.onion_connector().await?;
         let connection =
             Box::pin(connector.connect_operator_command(&self.profile.0, &cancellation))
                 .await
@@ -76,6 +104,9 @@ impl OperatorCommandClient {
         transport: &harw_node_transport::ClientOptions,
         cancellation: &ConnectCancellation,
     ) -> crate::Result<OperatorCommandConnection> {
+        if self.managed.is_some() {
+            return Err(crate::SdkError::Rollover(crate::RolloverError::Scope));
+        }
         let (local, verifier) = self.context.shared_carrier_identity();
         let connection = harw_session_remote::connect_operator_command_over(
             stream, &self.profile.0, local, verifier, transport, cancellation,
@@ -94,6 +125,7 @@ impl OperatorCommandClient {
             .collect();
         OperatorCommandConnection {
             connection,
+            _rollover: self.managed.clone(),
             profiles,
             scope: Arc::clone(&self.scope),
         }
@@ -401,6 +433,7 @@ impl OperatorCommandError {
 /// One dedicated command socket. Acknowledged stream output is scoped to it.
 pub struct OperatorCommandConnection {
     connection: remote::Connection,
+    _rollover: Option<Arc<MountedRollover>>,
     profiles: Vec<OperatorCommandProfile>,
     scope: Arc<ReceiptSource>,
 }

@@ -72,9 +72,8 @@ impl FleetClient {
     ) -> Result<FleetProcess> {
         self.require_worker(worker)?;
         let command = self
-            .context
-            .operator_commands(&worker.profile.service)
-            .map_err(|_| FleetError::Denied)?;
+            .worker_routes
+            .commands(&self.context, &worker.profile.service)?;
         let mut connection = Box::pin(command.connect())
             .await
             .map_err(|_| FleetError::Unavailable)?;
@@ -170,10 +169,7 @@ impl FleetReceiptReader {
         receipt: &OperatorCommandReceipt,
     ) -> Result<OperatorCommandStatus> {
         require_pin(&self.context, &self.trust, profile)?;
-        let client = self
-            .context
-            .operator_commands(profile)
-            .map_err(|_| FleetError::Denied)?;
+        let client = self.worker_routes.commands(&self.context, profile)?;
         client
             .validate_receipt(receipt)
             .map_err(|error| map_command_error(error, false))?;
