@@ -3638,6 +3638,7 @@ mod chain_tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
 
+    use harw_job_core::spec::JobWriteScope;
     use harw_job_core::{
         AttemptId, EnforcementState as S, JobSpec, ResourceRequest, RunnerId, SandboxProfileName,
         SandboxReport, SandboxRequirement,
@@ -4168,7 +4169,6 @@ mod chain_tests {
 
     #[test]
     fn empty_write_scope_mounts_worker_artifacts_read_only() -> TestResult {
-        use std::os::unix::fs::PermissionsExt as _;
         let scene = scene()?;
         let mount = TrampolineMount {
             exec_path: PathBuf::from(TRAMPOLINE),
