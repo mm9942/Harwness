@@ -233,7 +233,7 @@ impl ConfiguredRollover {
             );
             let result = tokio::select! {
                 biased;
-                _ = stop.wait_for(|requested| *requested) => Ok(()),
+                () = wait_for_shutdown(&mut stop) => Ok(()),
                 result = rotate => result,
             };
             if let Err(error) = result {
@@ -255,7 +255,7 @@ impl ConfiguredRollover {
             while self.journal.current().is_ok() {
                 tokio::select! {
                     biased;
-                    _ = stop.wait_for(|requested| *requested) => break,
+                    () = wait_for_shutdown(&mut stop) => break,
                     request = receipts.recv() => {
                         let Some(request) = request else { break; };
                         self.receipt(request, &owner, false, false).await;
@@ -641,6 +641,10 @@ impl Drop for RunningRollover {
     fn drop(&mut self) {
         self.shutdown.send_replace(true);
     }
+}
+
+async fn wait_for_shutdown(stop: &mut watch::Receiver<bool>) {
+    drop(stop.wait_for(|requested| *requested).await);
 }
 
 async fn retire_candidate(
