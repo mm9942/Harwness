@@ -19,8 +19,15 @@ Status: DRAFT, incremental implementation. Baseline #177 `f19d155cb9f2991b67585e
 - [Encrypted communication and key lifecycle](07-encrypted-communication.md)
 - [Make-before-break Onion rotation](08-onion-rotation.md)
 - [Rotation integration and rollout](09-rotation-integration.md)
+- [E2EE architecture and endpoint matrix](10-e2ee-architecture.md)
+- [E2EE credentials, wire and rekey](11-e2ee-keys-protocol.md)
+- [Encrypted queues and objects](12-e2ee-queues-artifacts.md)
+- [E2EE rotation and recovery](13-e2ee-rotation-recovery.md)
+- [E2EE delivery gates](14-e2ee-delivery-gates.md)
 
 ## Dependency sequence
 DON-01 generic scope/service provenance → DON-02 multi-service ownership and identity → DON-03 separate ingress and peer policy → OCH-01 channel admission and manager → OCH-02 files and DoD → OCH-03 session/terminal/jobs/tools; EOP-01 profiles can proceed alongside DON-01, EOP-02 compiler and runner after profile contract; AIP-01 internal authenticated probe only after DON-03, AIP-02 messaging and AIP-03 remote jobs after independent destination admission. Comnet is explicitly out of scope; generic transport must not import Harw domain crates.
 
 ENC/ROT are cross-cutting tracks: ENC-01 inventory and typed policy, ROT-01 pure locator constraints can start immediately; signed handover and rotation require DON multi-service provenance, dedicated signing policy, durable pin store, real probe and exact receipt/recovery gates. No legacy destructive rotation in automated rollout.
+
+EE expands ENC-04/05/07/08 into direct endpoint protection, optional inner authenticated TLS, signed single-recipient HPKE envelopes, durable receipts and reviewed object encryption. Locator generation and endpoint key/connection/owner epochs remain independent. Do not make the root hub a generic relay.
