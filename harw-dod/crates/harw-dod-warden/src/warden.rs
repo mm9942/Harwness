@@ -623,10 +623,35 @@ impl Warden {
             Err(_) => return TimedFreezeStatus::Unknown,
             Ok(false) => {}
         }
+        if self
+            .state
+            .actions()
+            .exact_hold_dropped(&original.target, &original.finding_id, &nonce)
+            .is_ok_and(|dropped| dropped)
+            && self.original_target_discarded(&original.target)
+        {
+            return TimedFreezeStatus::Dropped;
+        }
         self.active_freeze_hold(&original.target, &original.finding_id, &nonce, clock())
             .map_or(TimedFreezeStatus::Unknown, |thaw_at| {
                 TimedFreezeStatus::Active { thaw_at }
             })
+    }
+
+    fn original_target_discarded(&self, target: &CgroupTarget) -> bool {
+        let replaced = match self.observer.kernel_id(&target.path) {
+            Ok(id) => id != target.kernel_id,
+            Err(error) => error.is_target_gone(),
+        };
+        replaced
+            && self
+                .state
+                .containment()
+                .get(target.kernel_id)
+                .is_ok_and(|entry| {
+                    entry.is_none_or(|entry| entry.target != *target || !entry.is_active())
+                })
+            && matches!(self.markers.is_present(target.kernel_id), Ok(false))
     }
 
     fn valid_early_thaw(&self, verified: &VerifiedAuthorization, now: Timestamp) -> bool {
@@ -2271,13 +2296,18 @@ mod tests {
         Ok(release)
     }
 
-    #[test]
-    fn test_early_thaw_releases_exact_durable_freeze_after_warden_restart() -> TestResult {
-        let fixture = Fixture::new()?;
+    fn original_escrow_freeze() -> TestResult<AuthorizationBody> {
         let mut original = body(&freeze()?, EscalationStage::RuleTriggered, Some(30), 42)?;
         original.approver = ApprovalActor::Operator {
             id: format!("polkit-requester:uid:1002:proposal:{}", "ab".repeat(32)),
         };
+        Ok(original)
+    }
+
+    #[test]
+    fn test_early_thaw_releases_exact_durable_freeze_after_warden_restart() -> TestResult {
+        let fixture = Fixture::new()?;
+        let original = original_escrow_freeze()?;
         let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
         let status = FreezeReceiptQuery::timed_status(original.clone());
         {
@@ -2355,10 +2385,7 @@ mod tests {
         for replaced in [false, true] {
             let fixture = Fixture::new()?;
             let warden = escalator_warden(&fixture)?;
-            let mut original = body(&freeze()?, EscalationStage::RuleTriggered, Some(30), 42)?;
-            original.approver = ApprovalActor::Operator {
-                id: format!("polkit-requester:uid:1002:proposal:{}", "ab".repeat(32)),
-            };
+            let original = original_escrow_freeze()?;
             let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
             assert!(executed(&warden.handle(&freeze, at(0)?)));
             let now = if replaced {
@@ -2386,7 +2413,17 @@ mod tests {
                 fixture.calls.calls(),
                 vec![RecordedCall::Freeze(cgroup(JOB)?)]
             );
-            if !replaced {
+            if replaced {
+                warden.expire_holds(at(30)?);
+                assert_eq!(
+                    warden.timed_freeze_status(&query, || now),
+                    TimedFreezeStatus::Dropped
+                );
+                assert_eq!(
+                    fixture.calls.calls(),
+                    vec![RecordedCall::Freeze(cgroup(JOB)?)]
+                );
+            } else {
                 warden.expire_holds(now);
                 assert_eq!(
                     warden.timed_freeze_status(&query, || now),
@@ -2405,9 +2442,47 @@ mod tests {
     }
 
     #[test]
+    fn test_conflicting_original_receipts_leave_the_freeze_unchanged() -> TestResult {
+        let fixture = Fixture::new()?;
+        let warden = escalator_warden(&fixture)?;
+        let original = original_escrow_freeze()?;
+        let request = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+        assert!(executed(&warden.handle(&request, at(0)?)));
+        let mut conflict = read_verified(fixture.dir.path())
+            .map_err(ctx("durable original receipts"))?
+            .into_iter()
+            .find(|row| row.entry.event == LedgerEvent::Executed)
+            .ok_or(TestError::Missing("original terminal row"))?
+            .entry;
+        conflict.event = LedgerEvent::Failed;
+        warden
+            .state()
+            .actions()
+            .append(at(1)?, &conflict)
+            .map_err(ctx("append conflicting receipt"))?;
+
+        let now = at(2)?;
+        assert_eq!(
+            warden.timed_freeze_status(&FreezeReceiptQuery::timed_status(original), || now),
+            TimedFreezeStatus::Unknown
+        );
+        let release = signed_early_thaw(&"2a".repeat(16), 61)?;
+        let release = signed(KEY_OLD, "escalator", &release.action, release.clone())?;
+        assert_eq!(
+            denied(&warden.handle(&release, now)),
+            Some(Denial::TargetChanged)
+        );
+        assert_eq!(
+            fixture.calls.calls(),
+            vec![RecordedCall::Freeze(cgroup(JOB)?)]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_pending_freeze_stays_unknown_across_backward_clock_step() -> TestResult {
-        use std::cell::Cell;
         use harw_dod_warden_proto::{FreezeReceipt, FreezeReceiptQuery};
+        use std::cell::Cell;
 
         let fixture = Fixture::new()?;
         let policy = all_actions_policy(&["harw.slice"], DenyList::builtin())?;

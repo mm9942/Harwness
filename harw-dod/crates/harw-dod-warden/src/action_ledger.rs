@@ -403,6 +403,22 @@ impl ActionLedger {
         }))
     }
 
+    /// Checks for a durable timer decision to discard the original hold.
+    pub(crate) fn exact_hold_dropped(
+        &self,
+        target: &CgroupTarget,
+        finding: &FindingId,
+        freeze_nonce: &str,
+    ) -> WardenResult<bool> {
+        let state = self.state.lock().map_err(|_| WardenError::StatePoisoned)?;
+        Ok(state.freeze_receipts.iter().any(|entry| {
+            entry.event == LedgerEvent::HoldDropped
+                && entry.target == *target
+                && matches!(&entry.origin, LedgerOrigin::HoldTimer { finding_id, nonce }
+                    if finding_id == finding && nonce == freeze_nonce)
+        }))
+    }
+
     /// Returns the hash of the newest record (or [`genesis_hash`] when empty).
     ///
     /// # Errors
@@ -429,16 +445,19 @@ impl ActionLedger {
 }
 
 fn containment_terminal(entry: &LedgerEntry) -> bool {
-    if !matches!(entry.event, LedgerEvent::Executed | LedgerEvent::Failed) {
-        return false;
-    }
     match (&entry.action, &entry.origin) {
         (
             WardenAction::FreezeCgroup { .. } | WardenAction::ThawCgroup { .. },
             LedgerOrigin::Authorization { key_id, .. },
-        ) => key_id.as_str() == "escalator",
+        ) => {
+            key_id.as_str() == "escalator"
+                && matches!(entry.event, LedgerEvent::Executed | LedgerEvent::Failed)
+        }
         (WardenAction::ThawCgroup { .. }, LedgerOrigin::HoldTimer { .. }) => {
-            entry.event == LedgerEvent::Executed
+            matches!(
+                entry.event,
+                LedgerEvent::Executed | LedgerEvent::HoldDropped
+            )
         }
         _ => false,
     }

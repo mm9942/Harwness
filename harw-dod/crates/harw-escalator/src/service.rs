@@ -402,8 +402,8 @@ impl ReviewSource {
                             original: Some(original),
                         })
                     }
-                    TimedFreezeStatus::Released => {
-                        mark_original_released(journal, id.digest(), entry)?;
+                    TimedFreezeStatus::Released | TimedFreezeStatus::Dropped => {
+                        mark_original_settled(journal, id.digest(), entry)?;
                         Err(denied().into())
                     }
                     _ => Err(denied().into()),
@@ -873,7 +873,7 @@ fn dispatch(
         authorization: ticket,
         submission_started: false,
         outcome: Outcome::Unresolved,
-        hold_released: false,
+        hold_settled: false,
     };
     let journal = request.journal;
     journal.begin(journal_key, &entry)?;
@@ -1016,7 +1016,7 @@ fn record_outcome(journal: &Journal, key: JournalKey, entry: &Entry, outcome: Ou
     {
         if let Some(original) = &entry.proposal.original {
             let _ =
-                journal.mark_hold_released(key.digest, &original.approval_digest, &original.nonce);
+                journal.mark_hold_settled(key.digest, &original.approval_digest, &original.nonce);
         }
     }
     outcome
@@ -1032,10 +1032,10 @@ fn settle_hold(journal: &Journal, key: JournalKey, entry: &Entry, policy: &Polic
     if entry.holds_original()
         && matches!(
             timed_freeze_status(entry, policy),
-            Ok(TimedFreezeStatus::Released)
+            Ok(TimedFreezeStatus::Released | TimedFreezeStatus::Dropped)
         )
     {
-        let _ = mark_original_released(journal, key.digest, entry);
+        let _ = mark_original_settled(journal, key.digest, entry);
     }
 }
 
@@ -1060,12 +1060,12 @@ fn settle_old_holds(journal: &Journal, policy: &Policy) -> Result<()> {
     Ok(())
 }
 
-fn mark_original_released(
+fn mark_original_settled(
     journal: &Journal,
     digest: ContentDigest,
     entry: &Entry,
 ) -> io::Result<()> {
-    journal.mark_hold_released(
+    journal.mark_hold_settled(
         digest,
         &entry.proposal.digest,
         &thaw_binding::nonce_hex(&entry.authorization.nonce),

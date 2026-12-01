@@ -42,7 +42,7 @@ pub(super) struct Entry {
     pub submission_started: bool,
     pub outcome: Outcome,
     #[serde(default)]
-    pub hold_released: bool,
+    pub hold_settled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub(super) struct JournalKey {
 impl Entry {
     pub(super) fn holds_original(&self) -> bool {
         self.proposal.action.is_freeze()
-            && !self.hold_released
+            && !self.hold_settled
             && matches!(
                 self.outcome,
                 Outcome::ObservedFrozen | Outcome::RecordedExecution
@@ -291,7 +291,7 @@ impl Journal {
         self.write(&entry_name(digest), &entry, false)
     }
 
-    pub(super) fn mark_hold_released(
+    pub(super) fn mark_hold_settled(
         &self,
         digest: ContentDigest,
         original_approval: &str,
@@ -310,7 +310,7 @@ impl Journal {
             return Err(invalid());
         }
         if entry.holds_original() {
-            entry.hold_released = true;
+            entry.hold_settled = true;
             self.write(&entry_name(key), &entry, false)?;
         }
         Ok(())

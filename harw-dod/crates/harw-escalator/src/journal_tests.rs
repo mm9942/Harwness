@@ -80,7 +80,7 @@ fn entry(digest: ContentDigest, nonce: u8) -> Result<Entry, Box<dyn std::error::
         },
         submission_started: false,
         outcome: Outcome::Unresolved,
-        hold_released: false,
+        hold_settled: false,
     })
 }
 
@@ -241,10 +241,10 @@ fn test_thaw_has_an_independent_one_shot_identity_and_retains_its_freeze_until_r
     restarted.finish(key, Outcome::ObservedThawed)?;
     assert!(
         restarted
-            .mark_hold_released(digest, &freeze.proposal.digest, &"01".repeat(16))
+            .mark_hold_settled(digest, &freeze.proposal.digest, &"01".repeat(16))
             .is_err()
     );
-    restarted.mark_hold_released(digest, &freeze.proposal.digest, &"2a".repeat(16))?;
+    restarted.mark_hold_settled(digest, &freeze.proposal.digest, &"2a".repeat(16))?;
     assert!(restarted.prepare(200_000, 199_999, Action::Freeze)?);
     assert!(restarted.entries()?.is_empty());
     assert!(!restarted.prepare(120, 100, Action::Freeze)?);

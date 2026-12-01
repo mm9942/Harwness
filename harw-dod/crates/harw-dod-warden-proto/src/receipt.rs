@@ -84,6 +84,8 @@ pub enum TimedFreezeStatus {
     },
     /// An exact durable release was recorded for the original hold.
     Released,
+    /// The Warden discarded the original hold after its cgroup disappeared.
+    Dropped,
     /// There is insufficient evidence to authorize early Thaw or report release.
     Unknown,
 }
