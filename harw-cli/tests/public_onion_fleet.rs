@@ -36,6 +36,9 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[path = "public_onion_fleet/client.rs"]
 mod client;
+#[cfg(feature = "onion-fleet-process")]
+#[path = "public_onion_fleet/fixed_process.rs"]
+mod fixed_process;
 #[path = "public_onion_fleet/root_files.rs"]
 mod root_files;
 #[path = "public_onion_fleet/workload.rs"]
@@ -243,6 +246,15 @@ impl FleetTrust for ProvisionedTrust {
 
     fn member_is_current(&self, member: &Member) -> bool {
         self.owner_is_current(member)
+    }
+
+    fn command_owner(&self, origin: &harw_protocol::fleet_process::C1Origin) -> Option<Member> {
+        (self.owner_is_current(&self.owner)
+            && origin.tenant.as_str() == self.owner.tenant
+            && origin.device.as_str() == self.owner.device
+            && origin.node.as_str() == self.owner.node
+            && origin.fingerprint == self.owner.fingerprint)
+            .then(|| self.owner.clone())
     }
 
     fn service(&self, node: &str, fingerprint: [u8; 32], role: Role) -> Option<PeerBinding> {
@@ -529,7 +541,10 @@ async fn adopt_both(
 #[tokio::test(flavor = "multi_thread")]
 async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -> TestResult {
     let root = tempfile::tempdir()?;
-    run_fixture(root.path(), run_scenario).await
+    run_fixture(root.path(), |root, sites| {
+        run_scenario(root, sites, ScenarioOptions::default())
+    })
+    .await
 }
 
 async fn run_fixture<F>(
@@ -554,7 +569,19 @@ where
     result.and(shutdown)
 }
 
-async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
+#[derive(Default)]
+struct ScenarioOptions {
+    #[cfg(feature = "onion-fleet-process")]
+    fixed_process: Option<fixed_process::KernelFixture>,
+}
+
+async fn run_scenario(
+    root: PathBuf,
+    running: Arc<RunningSites>,
+    options: ScenarioOptions,
+) -> TestResult {
+    #[cfg(not(feature = "onion-fleet-process"))]
+    let _ = options;
     let owner = client::PackagedClient::provision(&root, &running).await?;
     let outsider = TestNode::new("other-tenant-device")?;
     let member = Member {
@@ -569,6 +596,11 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
     let b = Site::new(&root, "hub-b", Role::HubCandidate)?;
     let one = Site::new(&root, "worker-one", Role::Worker)?;
     let two = Site::new(&root, "worker-two", Role::Worker)?;
+    #[cfg(feature = "onion-fleet-process")]
+    let commands = match &options.fixed_process {
+        Some(fixture) => Some(fixture.admit(&member, &one).await?),
+        None => None,
+    };
 
     let lose_confirmation = Arc::new(AtomicBool::new(false));
     let a_key = SurrenderKey::new(lose_confirmation.clone())?;
@@ -628,24 +660,29 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
     let b_runtime = hub_runtime(&b, trust.clone(), tor.clone(), Some(a_start), b_key.clone())?;
     let one_runtime = worker_runtime(&one, trust.clone(), tor.clone())?;
     let two_runtime = worker_runtime(&two, trust.clone(), tor.clone())?;
+    let enrollment = workload::SessionEnrollment {
+        trust: trust.clone(),
+        outsider: outsider.local.node_id(),
+        verifier: verifier.clone(),
+    };
     let first_workload = workload::Workload::publish(
         &root,
         &one,
         &one_runtime,
-        trust.clone(),
-        outsider.local.node_id(),
-        verifier.clone(),
+        enrollment.clone(),
         &running,
+        #[cfg(feature = "onion-fleet-process")]
+        commands,
     )
     .await?;
     let second_workload = workload::Workload::publish(
         &root,
         &two,
         &two_runtime,
-        trust.clone(),
-        outsider.local.node_id(),
-        verifier.clone(),
+        enrollment,
         &running,
+        #[cfg(feature = "onion-fleet-process")]
+        None,
     )
     .await?;
     for (site, runtime) in [
@@ -748,6 +785,12 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
     );
 
     let worker_one = before.select_worker(&snapshot, &first_workload.worker)?;
+    #[cfg(feature = "onion-fleet-process")]
+    let original_process = if options.fixed_process.is_some() {
+        Some(fixed_process::run(&before, &worker_one).await?)
+    } else {
+        None
+    };
     let placement = before
         .resolve_hosted_turn(&worker_one, first_session.id())
         .await?;
@@ -809,6 +852,24 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
             .await
             .is_err()
     );
+    #[cfg(feature = "onion-fleet-process")]
+    if let Some((receipt, final_status)) = original_process {
+        let recovered = original_receipts
+            .process(&first_workload.session, &receipt)
+            .await?;
+        assert_eq!(recovered.state, final_status.state);
+        assert_eq!(recovered.exit_code, Some(0));
+        assert_eq!(recovered.stdout_bytes, final_status.stdout_bytes);
+        assert_eq!(recovered.receipt.token(), receipt.token());
+        assert_eq!(
+            original_receipts
+                .process(&second_workload.session, &receipt)
+                .await
+                .expect_err("C1 receipt must remain bound to the original Worker"),
+            FleetError::ForeignSource,
+        );
+        return Ok(());
+    }
     let reopened_worker = RemoteHarwness::builder()
         .onion(&recovered_context, &first_workload.session)
         .connect()

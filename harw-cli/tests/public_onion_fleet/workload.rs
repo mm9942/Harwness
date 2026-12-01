@@ -142,16 +142,29 @@ pub(super) struct Workload {
     gate: Arc<ParkedTurn>,
 }
 
+#[derive(Clone)]
+pub(super) struct SessionEnrollment<'a> {
+    pub(super) trust: Arc<ProvisionedTrust>,
+    pub(super) outsider: &'a NodeId,
+    pub(super) verifier: Arc<dyn NodeVerifier>,
+}
+
 impl Workload {
     pub(super) async fn publish(
         root: &Path,
         site: &Site,
         runtime: &Arc<FleetRuntime>,
-        trust: Arc<ProvisionedTrust>,
-        outsider: &NodeId,
-        verifier: Arc<dyn NodeVerifier>,
+        enrollment: SessionEnrollment<'_>,
         sites: &RunningSites,
+        #[cfg(feature = "onion-fleet-process")] commands: Option<
+            Arc<harw_terminal::operator_command::OperatorCommandService>,
+        >,
     ) -> TestResult<Self> {
+        let SessionEnrollment {
+            trust,
+            outsider,
+            verifier,
+        } = enrollment;
         let label = format!("{}-sessions", site.binding.node);
         let state = root.join(format!("{label}-state"));
         let transcripts = root.join(format!("{label}-transcripts"));
@@ -205,6 +218,13 @@ impl Workload {
             NodeTransportServer::new(site.node.local.clone(), verifier, ServerOptions::default())?;
         let mapper = Arc::new(RegistryIdentityMapper::new(&state));
         let listener = NodeListener::new(server, host.clone(), mapper, WsLimits::default());
+        #[cfg(feature = "onion-fleet-process")]
+        let has_commands = commands.is_some();
+        #[cfg(feature = "onion-fleet-process")]
+        let listener = match commands {
+            Some(service) => listener.with_operator_commands(service)?,
+            None => listener,
+        };
         let live = Arc::new(AtomicBool::new(true));
         let admitted = live.clone();
         runtime.mount_hosted_turns(
@@ -213,6 +233,12 @@ impl Workload {
             locator.to_string(),
             Arc::new(move || admitted.load(Ordering::Acquire)),
         )?;
+        #[cfg(feature = "onion-fleet-process")]
+        if has_commands {
+            listener
+                .intake()
+                .install_fleet_processes(runtime.enable_fixed_processes()?)?;
+        }
         publish_listener(sites, &label, server_config, listener, live).await?;
         Ok(Self {
             session,
