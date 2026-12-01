@@ -1240,7 +1240,7 @@ mod tests {
 
     fn seeded() -> TestResult<(
         tempfile::TempDir,
-        harw_home::ResolvedHomeContext,
+        std::sync::Arc<harw_home::ResolvedHomeContext>,
         OpContext,
         SharedLiveConfig,
     )> {

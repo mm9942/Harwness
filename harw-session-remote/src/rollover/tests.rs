@@ -266,7 +266,7 @@ fn corrupt_state_and_unknown_write_outcome_fail_closed() -> TestResult {
     let staged = store.stage_at(initial.revision(), offer, 150)?;
     let valid = std::fs::read(&state_path)?;
     let marker = serde_json::to_vec(&serde_json::json!({
-        "root": enrollment.root_digest, "before": [1; 32], "after": [2; 32],
+        "root": enrollment.root_digest, "before": ([1_u8; 32]), "after": ([2_u8; 32]),
     }))?;
     write_private(&marker_path, &marker)?;
     assert!(matches!(
