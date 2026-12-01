@@ -1096,7 +1096,8 @@ mod tests {
             ChildAnswerFuture, ChildBackend, ChildBackendRights, ChildModelAdmission,
             ChildModelExport, ChildModelRoute, ChildProjectGrant, ChildProjectRoot,
         };
-        use harw_types::{SessionId, Timestamp, cancel::CancelToken};
+        use harw_types::{SessionId, cancel::CancelToken};
+        use jiff::Timestamp;
 
         let model_export = matches!(case, FixtureCase::Provider);
         let project_read = matches!(case, FixtureCase::Project);
