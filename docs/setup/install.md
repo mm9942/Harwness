@@ -97,6 +97,9 @@ and every executable declared by that layout. The official Linux layout
 (`1 linux-product`) requires both launchers, the Cloud Files helper and
 the job trampoline. Pre-v0.11.0 archives without a manifest continue to
 use their existing installation and update rules.
+For the first upgrade from a pre-v0.11.0 installation, use the current
+binary installer or `make install` to install both launchers. The updater
+in the old executable copies the helper names it shipped with.
 
 ### (b) Source installer
 
