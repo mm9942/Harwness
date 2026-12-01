@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Permissions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -13,11 +13,14 @@ use harw_fsutil::{
 };
 use harw_job_core::AttemptId;
 
-use super::{CompileBundlePlan, CompileFileMode, PinnedCompileInputs, bundle_plan::MAX_DEPTH};
+use super::{
+    CompileBundlePlan, CompileFileMode, PinnedBundle, PinnedCompileInputs, bundle_plan::MAX_DEPTH,
+};
 
 pub(super) const SOURCE: &str = "source";
 pub(super) const TOOLCHAIN: &str = "toolchain";
 pub(super) const OUTPUT: &str = "output";
+pub(super) const CARGO_HOME: &str = "cargo-home";
 const MAX_TREE_WALK_TIME: Duration = Duration::from_secs(30);
 
 /// A fresh workspace for one durably claimed attempt. File operations stay
@@ -43,8 +46,13 @@ impl MaterializedCompile {
         let source = create_dir(&root, Path::new(SOURCE))?;
         let toolchain = create_dir(&root, Path::new(TOOLCHAIN))?;
         let output = create_dir(&root, Path::new(OUTPUT))?;
-        write_tree(&source, &inputs.source_plan, &inputs.source_bytes)?;
-        write_tree(&toolchain, &inputs.toolchain_plan, &inputs.toolchain_bytes)?;
+        write_tree(&source, &inputs.source)?;
+        write_tree(&toolchain, &inputs.toolchain)?;
+        let cargo = create_dir(&output, Path::new(CARGO_HOME))?;
+        if let Some((_, dependencies)) = &inputs.dependencies {
+            write_tree(&cargo, dependencies)?;
+            verify_tree(&cargo, &dependencies.plan)?;
+        }
         let stage = Self {
             path: parent_path.join(attempt.as_str()),
             parent,
@@ -63,12 +71,8 @@ impl MaterializedCompile {
 
     pub(super) fn verify(&self, inputs: &PinnedCompileInputs) -> io::Result<()> {
         self.verify_location()?;
-        verify_tree(&self.source, &inputs.source_plan, &inputs.source_bytes)?;
-        verify_tree(
-            &self.toolchain,
-            &inputs.toolchain_plan,
-            &inputs.toolchain_bytes,
-        )?;
+        verify_tree(&self.source, &inputs.source.plan)?;
+        verify_tree(&self.toolchain, &inputs.toolchain.plan)?;
         self.verify_location()
     }
 
@@ -115,7 +119,12 @@ impl MaterializedCompile {
         Ok(stage)
     }
 
-    pub(super) fn read_artifact(&self, relative: &Path, max: u64) -> io::Result<Vec<u8>> {
+    pub(super) fn read_artifact<T>(
+        &self,
+        relative: &Path,
+        max: u64,
+        read: impl FnOnce(&mut dyn Read, u64) -> io::Result<T>,
+    ) -> io::Result<T> {
         self.verify_location()?;
         let parent = relative.parent().ok_or_else(invalid_tree)?;
         let name = Path::new(relative.file_name().ok_or_else(invalid_tree)?);
@@ -138,11 +147,11 @@ impl MaterializedCompile {
         if !accepted(&before) {
             return Err(invalid_tree());
         }
-        let mut bytes = Vec::new();
-        (&file).take(before.len() + 1).read_to_end(&mut bytes)?;
+        let mut reader = (&file).take(before.len());
+        let result = read(&mut reader, before.len())?;
         let after = file.metadata()?;
         if !accepted(&after)
-            || after.len() != bytes.len() as u64
+            || reader.limit() != 0
             || before.len() != after.len()
             || before.ctime() != after.ctime()
             || before.ctime_nsec() != after.ctime_nsec()
@@ -151,7 +160,7 @@ impl MaterializedCompile {
             return Err(invalid_tree());
         }
         self.verify_location()?;
-        Ok(bytes)
+        Ok(result)
     }
 }
 
@@ -186,9 +195,11 @@ fn verify_dir(dir: &File, uid: u32, device: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn write_tree(root: &File, plan: &CompileBundlePlan, bytes: &[u8]) -> io::Result<()> {
+fn write_tree(root: &File, bundle: &PinnedBundle) -> io::Result<()> {
+    bundle.unchanged()?;
     let mut created = BTreeSet::new();
-    for file in plan.files() {
+    let mut buffer = vec![0; 128 * 1024];
+    for file in bundle.plan.files() {
         let path = Path::new(file.path());
         let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
             return Err(invalid_tree());
@@ -209,15 +220,15 @@ fn write_tree(root: &File, plan: &CompileBundlePlan, bytes: &[u8]) -> io::Result
             Path::new(leaf),
             OpenMode::write_create_new(0o600),
         )?;
-        output.write_all(bytes.get(file.bundle_range()).ok_or_else(invalid_tree)?)?;
+        bundle.copy_entry(file, &mut output, &mut buffer)?;
         output.set_permissions(Permissions::from_mode(file_permissions(file.mode())))?;
         output.sync_all()?;
         dir.sync_all()?;
     }
-    Ok(())
+    bundle.unchanged()
 }
 
-fn verify_tree(root: &File, plan: &CompileBundlePlan, bytes: &[u8]) -> io::Result<()> {
+fn verify_tree(root: &File, plan: &CompileBundlePlan) -> io::Result<()> {
     let mut expected = BTreeMap::new();
     for file in plan.files() {
         let path = Path::new(file.path());
@@ -253,18 +264,17 @@ fn verify_tree(root: &File, plan: &CompileBundlePlan, bytes: &[u8]) -> io::Resul
         return Err(invalid_tree());
     }
 
-    let mut buffer = [0; 16 * 1024];
     for planned in plan.files() {
-        let expected = bytes.get(planned.bundle_range()).ok_or_else(invalid_tree)?;
         let path = Path::new(planned.path());
         let mut file = open_beneath(root.as_fd(), path, OpenMode::read_only())?;
+        let len = planned.bundle_range().len() as u64;
         let verify_file = |file: &File| -> io::Result<()> {
             let meta = file.metadata()?;
             if !meta.is_file()
                 || meta.uid() != owner.uid()
                 || meta.dev() != owner.dev()
                 || meta.nlink() != 1
-                || meta.len() != expected.len() as u64
+                || meta.len() != len
                 || meta.mode() & 0o7777 != file_permissions(planned.mode())
             {
                 return Err(invalid_tree());
@@ -272,11 +282,10 @@ fn verify_tree(root: &File, plan: &CompileBundlePlan, bytes: &[u8]) -> io::Resul
             Ok(())
         };
         verify_file(&file)?;
-        for chunk in expected.chunks(buffer.len()) {
-            file.read_exact(&mut buffer[..chunk.len()])?;
-            if buffer[..chunk.len()] != *chunk {
-                return Err(invalid_tree());
-            }
+        let mut digest = blake3::Hasher::new();
+        digest.update_reader((&mut file).take(len + 1))?;
+        if digest.finalize().as_bytes() != planned.digest().as_bytes() {
+            return Err(invalid_tree());
         }
         verify_file(&file)?;
         let opened = file.metadata()?;
@@ -329,13 +338,19 @@ mod tests {
         bundle
     }
 
-    fn inputs() -> PinnedCompileInputs {
+    fn inputs(root: &Path) -> PinnedCompileInputs {
         let source = bundle(
             "source",
             &[
+                (
+                    ".cargo/config.toml",
+                    "data",
+                    b"[alias]\nxtask = \"run --package xtask --quiet --\"",
+                ),
                 ("Cargo.lock", "data", b"pinned-lock"),
                 ("Cargo.toml", "data", b"pinned-manifest"),
                 ("src/lib.rs", "data", b"fn fixture() {}"),
+                ("src/wëird name.txt", "data", b"fixture data"),
             ],
         );
         let toolchain = bundle(
@@ -345,19 +360,40 @@ mod tests {
                 ("bin/rustc", "executable", b"pinned-rustc"),
             ],
         );
-        PinnedCompileInputs {
-            source_digest: ContentDigest::of(&source),
-            toolchain_digest: ContentDigest::of(&toolchain),
-            source_plan: CompileBundlePlan::validate(&source, super::super::BundleRole::Source)
-                .unwrap(),
-            toolchain_plan: CompileBundlePlan::validate(
-                &toolchain,
-                super::super::BundleRole::Toolchain,
-            )
-            .unwrap(),
-            source_bytes: source.into_boxed_slice(),
-            toolchain_bytes: toolchain.into_boxed_slice(),
+        let dependencies = bundle(
+            "dependencies",
+            &[
+                (
+                    "registry/cache/local/harw-fixture-0.1.0.crate",
+                    "data",
+                    b"pinned dependency",
+                ),
+                ("registry/index/local/config.json", "data", b"{}"),
+            ],
+        );
+        let path = root.join("pinned");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let source_digest = ContentDigest::of(&source);
+        let toolchain_digest = ContentDigest::of(&toolchain);
+        let dependencies_digest = ContentDigest::of(&dependencies);
+        for (role, digest, bytes) in [
+            ("source", source_digest, source),
+            ("toolchain", toolchain_digest, toolchain),
+            ("dependencies", dependencies_digest, dependencies),
+        ] {
+            let file = path.join(format!("{role}-{digest}"));
+            fs::write(&file, bytes).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         }
+        PinnedCompileInputs::load_reviewed(
+            &path,
+            source_digest,
+            toolchain_digest,
+            Some(dependencies_digest),
+            super::super::CompileLimits::default(),
+        )
+        .unwrap()
     }
 
     fn root() -> tempfile::TempDir {
@@ -370,10 +406,19 @@ mod tests {
     #[test]
     fn compile_attempt_stages_exact_bytes_and_never_reuses_a_directory() {
         let root = root();
-        let inputs = inputs();
+        let inputs = inputs(root.path());
         let id = AttemptId::new("compile-attempt").unwrap();
         let stage = MaterializedCompile::create(root.path(), &id, &inputs).unwrap();
         stage.verify(&inputs).unwrap();
+        assert_eq!(
+            fs::read(
+                stage
+                    .path()
+                    .join("output/cargo-home/registry/cache/local/harw-fixture-0.1.0.crate")
+            )
+            .unwrap(),
+            b"pinned dependency"
+        );
         assert_eq!(
             fs::read(stage.path().join("source/Cargo.lock")).unwrap(),
             b"pinned-lock"
@@ -402,7 +447,7 @@ mod tests {
     #[test]
     fn compile_attempt_rejects_replaced_links_bytes_and_unplanned_entries() {
         let root = root();
-        let inputs = inputs();
+        let inputs = inputs(root.path());
         let id = AttemptId::new("compile-attempt").unwrap();
         let stage = MaterializedCompile::create(root.path(), &id, &inputs).unwrap();
         let source = stage.path().join("source");
@@ -431,7 +476,7 @@ mod tests {
     #[test]
     fn compile_attempt_rejects_directory_alias_and_renamed_parent() {
         let root = root();
-        let inputs = inputs();
+        let inputs = inputs(root.path());
         let parent = root.path().join("private");
         fs::create_dir(&parent).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
@@ -449,7 +494,7 @@ mod tests {
     #[test]
     fn compile_attempt_reads_only_a_bounded_original_output() {
         let root = root();
-        let inputs = inputs();
+        let inputs = inputs(root.path());
         let id = AttemptId::new("compile-attempt").unwrap();
         let stage = MaterializedCompile::create(root.path(), &id, &inputs).unwrap();
         let output = stage.path().join(OUTPUT).join("target");
@@ -459,15 +504,33 @@ mod tests {
         fs::set_permissions(&artifact, fs::Permissions::from_mode(0o755)).unwrap();
         let reopened = MaterializedCompile::reopen(root.path(), &id).unwrap();
         let path = Path::new("target/fixture");
+        let read = |file: &mut dyn Read, _: u64| {
+            let mut output = Vec::new();
+            file.read_to_end(&mut output)?;
+            Ok(output)
+        };
         assert_eq!(
-            reopened.read_artifact(path, 16).unwrap(),
+            reopened.read_artifact(path, 16, read).unwrap(),
             b"\x7fELF fixture"
         );
-        assert!(reopened.read_artifact(path, 4).is_err());
+        assert!(reopened.read_artifact(path, 4, read).is_err());
         fs::hard_link(&artifact, output.join("other")).unwrap();
-        assert!(reopened.read_artifact(path, 16).is_err());
+        assert!(reopened.read_artifact(path, 16, read).is_err());
         fs::remove_file(artifact).unwrap();
         symlink(output.join("other"), output.join("fixture")).unwrap();
-        assert!(reopened.read_artifact(path, 16).is_err());
+        assert!(reopened.read_artifact(path, 16, read).is_err());
+    }
+
+    #[test]
+    fn compile_attempt_rejects_modified_large_input_descriptor() {
+        let root = root();
+        let inputs = inputs(root.path());
+        let source = root
+            .path()
+            .join("pinned")
+            .join(format!("source-{}", inputs.source_digest));
+        fs::write(&source, b"different owner-store contents").unwrap();
+        let id = AttemptId::new("compile-attempt").unwrap();
+        assert!(MaterializedCompile::create(root.path(), &id, &inputs).is_err());
     }
 }

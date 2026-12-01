@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use harw_cloud_gateway::fleet::wire::{
-    CompileArtifactSummary, CompileAttempt, CompileOutcome, CompileSelector,
+    CompileArtifactProblem, CompileArtifactSummary, CompileAttempt, CompileOutcome, CompileSelector,
 };
 use harw_cloud_gateway::fleet::{
     CompileAdmission, CompileFuture, CompileLookup, FleetCompileOwner, FleetError, FleetRuntime,
@@ -32,7 +32,7 @@ use harw_runtime::deployment::cloud_compile_handoff::owner::{
     CompileStarted, CurrentCompileAuthority, LinuxCompileOwner, PlatformFile,
 };
 use harw_runtime::deployment::cloud_compile_handoff::{
-    CompilePlacement, CompileRegistration, OwnerCompileIntent, PinnedCompileInputs,
+    CompileLimits, CompilePlacement, CompileRegistration, OwnerCompileIntent, PinnedCompileInputs,
 };
 use harw_runtime::deployment::cloud_placement::{
     CandidateSelection, CloudWorkload, CloudWorkloadPolicy, ObservedDeployment,
@@ -71,6 +71,9 @@ struct LocalConfig {
     bundle_store: PathBuf,
     source: ContentDigest,
     toolchain: ContentDigest,
+    dependencies: Option<ContentDigest>,
+    #[serde(default)]
+    limits: CompileLimits,
     binary: String,
     target: String,
     platform: Vec<FilePin>,
@@ -295,10 +298,12 @@ impl Loaded {
             expected_work: config.work.clone(),
             fleet: None,
         };
-        let input = PinnedCompileInputs::load_from_owner_store(
+        let input = PinnedCompileInputs::load_reviewed(
             &config.bundle_store,
             config.source,
             config.toolchain,
+            config.dependencies,
+            config.limits,
         )
         .map_err(|error| error.to_string())?;
         let bwrap = BwrapExecutor::discover().map_err(|error| error.to_string())?;
@@ -564,11 +569,18 @@ impl FleetCompileOwner for Mounted {
                     CompileReadOutcome::Pending(record) => CompileOutcome::Pending(attempt(record)),
                     CompileReadOutcome::Failed(record) => CompileOutcome::Failed(attempt(record)),
                     CompileReadOutcome::OutcomeUnknown => CompileOutcome::OutcomeUnknown,
+                    CompileReadOutcome::ArtifactUnverified { original, problem } => {
+                        CompileOutcome::ArtifactUnverified {
+                            original: attempt(original),
+                            problem: artifact_problem(problem),
+                        }
+                    }
                     CompileReadOutcome::Artifact(artifact) => {
                         CompileOutcome::Artifact(CompileArtifactSummary {
                             original: attempt(artifact.original),
                             source: *artifact.source.as_bytes(),
                             toolchain: *artifact.toolchain.as_bytes(),
+                            dependencies: artifact.dependencies.map(|pin| *pin.as_bytes()),
                             sha256: artifact.sha256,
                             bytes: artifact.bytes,
                             target: artifact.target,
@@ -587,6 +599,23 @@ fn attempt(original: CompileStarted) -> CompileAttempt {
     CompileAttempt {
         work: original.work.as_str().to_owned(),
         attempt: original.attempt.as_str().to_owned(),
+    }
+}
+
+fn artifact_problem(
+    problem: harw_runtime::deployment::cloud_compile_handoff::owner::CompileArtifactProblem,
+) -> CompileArtifactProblem {
+    use harw_runtime::deployment::cloud_compile_handoff::owner::CompileArtifactProblem as LocalProblem;
+    match problem {
+        LocalProblem::SandboxProofMissing => CompileArtifactProblem::SandboxProofMissing,
+        LocalProblem::InputVerificationFailed => CompileArtifactProblem::InputVerificationFailed,
+        LocalProblem::ExpectedExecutableMissingOrUnsafe => {
+            CompileArtifactProblem::ExpectedExecutableMissingOrUnsafe
+        }
+        LocalProblem::ArtifactPublicationFailed => {
+            CompileArtifactProblem::ArtifactPublicationFailed
+        }
+        LocalProblem::ReceiptUnavailable => CompileArtifactProblem::ReceiptUnavailable,
     }
 }
 

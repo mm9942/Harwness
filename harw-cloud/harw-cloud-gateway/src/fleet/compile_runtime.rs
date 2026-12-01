@@ -499,12 +499,14 @@ fn valid_compile_outcome(outcome: CompileOutcome) -> Result<CompileOutcome> {
     };
     let valid = match &outcome {
         CompileOutcome::Pending(attempt) | CompileOutcome::Failed(attempt) => ids(attempt),
+        CompileOutcome::ArtifactUnverified { original, .. } => ids(original),
         CompileOutcome::Artifact(artifact) => {
             ids(&artifact.original)
                 && artifact.source != [0; 32]
                 && artifact.toolchain != [0; 32]
                 && artifact.sha256 != [0; 32]
-                && (1..=64 * 1024 * 1024).contains(&artifact.bytes)
+                && artifact.dependencies.is_none_or(|pin| pin != [0; 32])
+                && (1..=2 * 1024 * 1024 * 1024).contains(&artifact.bytes)
                 && super::super::machine::valid_id(&artifact.target)
                 && super::super::machine::valid_id(&artifact.binary)
         }

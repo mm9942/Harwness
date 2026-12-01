@@ -22,7 +22,7 @@ mod turn;
 mod compile;
 
 pub use compile::{
-    FleetCompile, FleetCompileArtifact, FleetCompileAttempt, FleetCompileOutcome, FleetCompileReceipt,
+    FleetCompile, FleetCompileArtifact, FleetCompileArtifactProblem, FleetCompileAttempt, FleetCompileOutcome, FleetCompileReceipt,
 };
 pub use handover::{
     FleetHandover, FleetHandoverOutcome, FleetHandoverReceipt, FleetLocalCandidate,

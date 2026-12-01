@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::future::Future;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use harw_agent_artifact::ArtifactDigest;
 use harw_fsutil::{
-    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, open_beneath, open_dir_at, open_dir_nofollow,
-    write_atomic_at_with_outcome,
+    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, atomic::write_atomic_file_at_with_outcome,
+    open_beneath, open_dir_at, open_dir_nofollow, write_atomic_at_with_outcome,
 };
 use harw_job_core::spec::JobWriteScope;
 use harw_job_core::{
@@ -39,15 +39,13 @@ use sha2::{Digest, Sha256};
 
 use super::materialize::{MaterializedCompile, OUTPUT, SOURCE, TOOLCHAIN, open_private_root};
 use super::{
-    CloudWorkloadPolicy, CompilePlacement, CompilePreflightError, CompileRegistration,
-    ObservedDeployment, OwnerCompileIntent, PinnedCompileInputs, WorkloadDecision, bound_payload,
-    expected_job_input, timestamp,
+    CloudWorkloadPolicy, CompileLimits, CompilePlacement, CompilePreflightError,
+    CompileRegistration, ObservedDeployment, OwnerCompileIntent, PinnedCompileInputs,
+    WorkloadDecision, bound_payload, expected_job_input, timestamp,
 };
 
 const RECIPE: &str = "harw.owner-local.compile.cargo-binary-locked-offline.v1";
-const MAX_FILE: u64 = 64 * 1024 * 1024;
-const MAX_STAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_STAGE_INODES: u64 = 131_072;
+const MAX_PLATFORM_FILE: u64 = 64 * 1024 * 1024;
 const MAX_PLATFORM_FILES: usize = 32;
 const WATCH_TICK: Duration = Duration::from_secs(1);
 const MAX_RECEIPT_BYTES: u64 = 16 * 1024;
@@ -124,6 +122,8 @@ impl CargoBinary {
         &self,
         mut payload: serde_json::Value,
         policy: ContentDigest,
+        dependencies: Option<ContentDigest>,
+        limits: CompileLimits,
     ) -> serde_json::Value {
         payload["domain"] = serde_json::json!(RECIPE);
         payload["binary"] = serde_json::json!(self.name);
@@ -133,6 +133,8 @@ impl CargoBinary {
         payload["trampoline"] = serde_json::json!(self.trampoline);
         payload["policy_digest"] = serde_json::json!(policy);
         payload["local_registration"] = serde_json::json!(self.registration);
+        payload["dependencies"] = serde_json::json!(dependencies);
+        payload["limits"] = serde_json::json!(limits);
         payload
     }
 
@@ -165,7 +167,13 @@ impl CompileRegistration {
             return Err(CompilePreflightError::Placement);
         }
         let policy = placement.policy.digest();
-        let payload = binary.bound_approval(bound_payload(&intent, owner, placement)?, policy);
+        let limits = inputs.limits();
+        let payload = binary.bound_approval(
+            bound_payload(&intent, owner, placement)?,
+            policy,
+            inputs.dependency_digest(),
+            limits,
+        );
         let mut spec = expected_job_input(&intent.scope, &payload)?.spec;
         // The persisted template is deliberately inert in generic executors.
         spec.program = "/".to_owned();
@@ -181,7 +189,13 @@ impl CompileRegistration {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        spec.resources.file_size_max = Some(MAX_FILE);
+        spec.resources.file_size_max = Some(limits.artifact_bytes);
+        spec.resources.cpu_max = Some(harw_job_core::spec::CpuBandwidth::cpus(limits.cpu_count));
+        spec.resources.memory_max = Some(limits.memory_bytes);
+        spec.resources.pids_max = Some(limits.process_count);
+        spec.resources.wall_timeout = Some(jiff::SignedDuration::from_secs(i64::from(
+            limits.runtime_seconds,
+        )));
         let job_input = JobSpecEnvelope::new(spec).map_err(|_| CompilePreflightError::Binding)?;
         Ok(Self {
             intent,
@@ -255,6 +269,7 @@ pub struct CompileArtifact {
     pub job_binding: ContentDigest,
     pub source: ContentDigest,
     pub toolchain: ContentDigest,
+    pub dependencies: Option<ContentDigest>,
     pub target: String,
     pub binary: String,
     pub digest: ArtifactDigest,
@@ -267,7 +282,30 @@ pub enum CompileReadOutcome {
     Pending(CompileStarted),
     Artifact(CompileArtifact),
     Failed(CompileStarted),
+    ArtifactUnverified {
+        original: CompileStarted,
+        problem: CompileArtifactProblem,
+    },
     OutcomeUnknown,
+}
+
+/// Why an authoritative successful job could not prove an immutable artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompileArtifactProblem {
+    SandboxProofMissing,
+    InputVerificationFailed,
+    ExpectedExecutableMissingOrUnsafe,
+    ArtifactPublicationFailed,
+    ReceiptUnavailable,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnverifiedArtifact {
+    original: CompileStarted,
+    job_binding: ContentDigest,
+    problem: CompileArtifactProblem,
 }
 
 struct ApprovedBuild {
@@ -320,6 +358,8 @@ impl ApprovedBuild {
             let payload = self.binary().bound_approval(
                 bound_payload(intent, &current.owner, placement)?,
                 current.policy.digest(),
+                self.inputs.dependency_digest(),
+                self.inputs.limits(),
             );
             if !super::owner_matches(&current.owner, &intent.scope)
                 || payload != self.registration.approval_payload
@@ -356,48 +396,129 @@ impl ApprovedBuild {
     }
 
     fn finish(&self, result: JobResult) -> io::Result<()> {
-        if !result.is_success()
-            || result.job_id != self.registration.intent.work
-            || result.exit != Some(ExitOutcome::Exited(0))
+        if !result.is_success() || result.job_id != self.registration.intent.work {
+            return Ok(());
+        }
+        self.check(false).map_err(io::Error::other)?;
+        let original = CompileStarted {
+            work: result.job_id.clone(),
+            attempt: result.attempt_id.clone(),
+        };
+        let verified = self.finish_verified(result, original.clone());
+        if let Err(problem) = verified {
+            self.check(false).map_err(io::Error::other)?;
+            let store = open_private_root(&self.artifacts)?;
+            rustix::fs::flock(&store, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+            let failure = format!("unverified-{}", original.work);
+            let record = UnverifiedArtifact {
+                original,
+                problem,
+                job_binding: self.binding()?,
+            };
+            publish(
+                &store,
+                &failure,
+                &serde_json::to_vec(&record).map_err(io::Error::other)?,
+            )?;
+            tracing::warn!(?problem, "compile completed without a verified artifact");
+        }
+        Ok(())
+    }
+
+    fn finish_verified(
+        &self,
+        result: JobResult,
+        original: CompileStarted,
+    ) -> Result<(), CompileArtifactProblem> {
+        use CompileArtifactProblem::{
+            ArtifactPublicationFailed, ExpectedExecutableMissingOrUnsafe, InputVerificationFailed,
+            SandboxProofMissing,
+        };
+        if result.exit != Some(ExitOutcome::Exited(0))
             || !result
                 .sandbox
                 .is_some_and(|report| report.satisfies(SandboxRequirement::Required))
         {
-            return Ok(());
+            return Err(SandboxProofMissing);
         }
-        self.check(false).map_err(io::Error::other)?;
-        let stage = MaterializedCompile::reopen(&self.stage, &result.attempt_id)?;
-        stage.verify(&self.inputs)?;
+        let stage = MaterializedCompile::reopen(&self.stage, &result.attempt_id)
+            .map_err(|_| InputVerificationFailed)?;
+        stage
+            .verify(&self.inputs)
+            .map_err(|_| InputVerificationFailed)?;
         let binary = self.binary();
-        let bytes = stage.read_artifact(&binary.artifact_path(), MAX_FILE)?;
-        if !bytes.starts_with(b"\x7fELF") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "compiler did not produce an ELF artifact",
-            ));
-        }
-        stage.verify(&self.inputs)?;
-        self.verify_platform()?;
+        let output = binary.artifact_path();
+        let max = self.inputs.limits().artifact_bytes;
+        let hashes = stage
+            .read_artifact(&output, max, |read, len| {
+                hash_artifact(read, len, io::sink())
+            })
+            .map_err(|_| ExpectedExecutableMissingOrUnsafe)?;
+        stage
+            .verify(&self.inputs)
+            .map_err(|_| InputVerificationFailed)?;
+        self.verify_platform()
+            .map_err(|_| InputVerificationFailed)?;
+        self.persist_artifact(original, &stage, &output, hashes, max)
+            .map_err(|_| ArtifactPublicationFailed)
+    }
+
+    fn persist_artifact(
+        &self,
+        original: CompileStarted,
+        stage: &MaterializedCompile,
+        output: &Path,
+        hashes: ArtifactHashes,
+        max: u64,
+    ) -> io::Result<()> {
         self.check(false).map_err(io::Error::other)?;
+        let binary = self.binary();
         let artifact = CompileArtifact {
-            original: CompileStarted {
-                work: result.job_id,
-                attempt: result.attempt_id,
-            },
+            original,
             recipe: RECIPE.to_owned(),
             job_binding: self.binding()?,
             source: self.inputs.source_digest,
             toolchain: self.inputs.toolchain_digest,
+            dependencies: self.inputs.dependency_digest(),
             target: binary.target.clone(),
             binary: binary.name.clone(),
-            digest: ArtifactDigest::of(&bytes),
-            sha256: Sha256::digest(&bytes).into(),
-            bytes: bytes.len() as u64,
+            digest: hashes.blake3,
+            sha256: hashes.sha256,
+            bytes: hashes.bytes,
         };
         let store = open_private_root(&self.artifacts)?;
         rustix::fs::flock(&store, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
         let object = format!("artifact-{}", artifact.digest);
-        publish(&store, &object, &bytes)?;
+        match inspect_object(&store, &object, max, |read, len| {
+            hash_artifact(read, len, io::sink())
+        }) {
+            Ok(existing) if existing == hashes => store.sync_all()?,
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let result = write_atomic_file_at_with_outcome(
+                    store.as_fd(),
+                    OsStr::new(&object),
+                    AtomicWriteOptions::private(),
+                    |file| {
+                        let copied = stage.read_artifact(&output, max, |read, len| {
+                            hash_artifact(read, len, file)
+                        })?;
+                        if copied != hashes {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "compiler output changed during publication",
+                            ));
+                        }
+                        self.check(false).map_err(io::Error::other)?;
+                        Ok(())
+                    },
+                )?;
+                if let AtomicWriteOutcome::DurabilityUncertain(error) = result {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
         self.check(false).map_err(io::Error::other)?;
         let receipt = format!("receipt-{}", artifact.original.work);
         publish(
@@ -405,6 +526,23 @@ impl ApprovedBuild {
             &receipt,
             &serde_json::to_vec(&artifact).map_err(io::Error::other)?,
         )
+    }
+
+    fn unverified_artifact_problem(
+        &self,
+        original: &CompileStarted,
+    ) -> io::Result<CompileArtifactProblem> {
+        let store = open_private_root(&self.artifacts)?;
+        let failure = format!("unverified-{}", original.work);
+        let bytes = read_object(&store, &failure, MAX_RECEIPT_BYTES)?;
+        let row: UnverifiedArtifact = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if &row.original != original || row.job_binding != self.binding()? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unverified artifact receipt differs from original work",
+            ));
+        }
+        Ok(row.problem)
     }
 }
 
@@ -466,7 +604,12 @@ impl Executor for CompileExecutor {
                 return Err(refused("attempt differs from the approved offline compile"));
             }
             shared.check(true).map_err(authority_error)?;
-            verify_budget(&shared.stage).map_err(stage_error)?;
+            let available = verify_budget(&shared.stage, &shared.inputs).map_err(stage_error)?;
+            if available < shared.inputs.minimum_workspace_bytes() {
+                return Err(refused(
+                    "compile workspace lacks space for the pinned inputs and approved artifact",
+                ));
+            }
             let staged = MaterializedCompile::create(&shared.stage, &attempt, &shared.inputs)
                 .map_err(stage_error)?;
             shared.verify_platform().map_err(stage_error)?;
@@ -588,7 +731,10 @@ impl LinuxCompileOwner {
         }
         *bwrap = bwrap
             .clone()
-            .with_tmpfs_size(NonZeroU64::new(256 * 1024 * 1024).expect("positive tmpfs bound"))
+            .with_tmpfs_size(
+                NonZeroU64::new(inputs.limits().scratch_bytes)
+                    .expect("validated compile scratch bound"),
+            )
             .with_pinned_platform_files(
                 binary
                     .platform
@@ -596,7 +742,7 @@ impl LinuxCompileOwner {
                     .map(|file| file.path.clone())
                     .collect(),
             );
-        verify_budget(&stage).map_err(stage_error)?;
+        verify_budget(&stage, &inputs).map_err(stage_error)?;
         open_private_root(&config.artifacts).map_err(stage_error)?;
         let shared = Arc::new(ApprovedBuild {
             registration,
@@ -689,12 +835,32 @@ impl LinuxCompileOwner {
         let Some(original) = self.original_attempt()? else {
             return Ok(CompileReadOutcome::OutcomeUnknown);
         };
-        if let Some(artifact) = self.artifact(&original)? {
-            return Ok(CompileReadOutcome::Artifact(artifact));
-        }
         let record = self.bound_record()?;
         if record.job.state == harw_job_core::JobState::Running {
-            return Ok(CompileReadOutcome::Pending(original));
+            return Ok(
+                if record
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| !lease.is_expired(Timestamp::now()))
+                {
+                    CompileReadOutcome::Pending(original)
+                } else {
+                    CompileReadOutcome::OutcomeUnknown
+                },
+            );
+        }
+        if record.job.state == harw_job_core::JobState::Succeeded {
+            let problem = match self.artifact(&original) {
+                Ok(Some(artifact)) => return Ok(CompileReadOutcome::Artifact(artifact)),
+                Ok(None) => self
+                    .shared
+                    .unverified_artifact_problem(&original)
+                    .unwrap_or(CompileArtifactProblem::ReceiptUnavailable),
+                Err(error @ RuntimeError::PermissionDenied { .. }) => return Err(error),
+                Err(_) => CompileArtifactProblem::ArtifactPublicationFailed,
+            };
+            self.shared.check(false).map_err(authority_error)?;
+            return Ok(CompileReadOutcome::ArtifactUnverified { original, problem });
         }
         let final_result = self
             .coordinator
@@ -871,6 +1037,7 @@ impl LinuxCompileOwner {
             || artifact.job_binding != shared.binding().map_err(stage_error)?
             || artifact.source != shared.inputs.source_digest
             || artifact.toolchain != shared.inputs.toolchain_digest
+            || artifact.dependencies != shared.inputs.dependency_digest()
             || artifact.target != shared.binary().target
             || artifact.binary != shared.binary().name
         {
@@ -879,10 +1046,16 @@ impl LinuxCompileOwner {
             ));
         }
         let name = format!("artifact-{}", artifact.digest);
-        let bytes = read_object(&store, &name, MAX_FILE).map_err(stage_error)?;
-        if bytes.len() as u64 != artifact.bytes
-            || ArtifactDigest::of(&bytes) != artifact.digest
-            || <[u8; 32]>::from(Sha256::digest(&bytes)) != artifact.sha256
+        let hashes = inspect_object(
+            &store,
+            &name,
+            shared.inputs.limits().artifact_bytes,
+            |read, len| hash_artifact(read, len, io::sink()),
+        )
+        .map_err(stage_error)?;
+        if hashes.bytes != artifact.bytes
+            || hashes.blake3 != artifact.digest
+            || hashes.sha256 != artifact.sha256
         {
             return Err(refused(
                 "compile artifact bytes differ from the original receipt",
@@ -957,7 +1130,7 @@ fn verify_platform_file(pin: &PlatformFile) -> io::Result<()> {
             && meta.uid() == 0
             && meta.nlink() == 1
             && meta.mode() & 0o7022 == 0
-            && (0 < meta.len() && meta.len() <= MAX_FILE)
+            && (0 < meta.len() && meta.len() <= MAX_PLATFORM_FILE)
     };
     if !secure(&meta) || pin.path.canonicalize()? != pin.path {
         return Err(io::Error::new(
@@ -982,26 +1155,40 @@ fn verify_platform_file(pin: &PlatformFile) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_budget(path: &Path) -> io::Result<()> {
+fn verify_budget(path: &Path, inputs: &PinnedCompileInputs) -> io::Result<u64> {
     let root = open_private_root(path)?;
     let stat = rustix::fs::fstatfs(&root)?;
     let capacity = rustix::fs::fstatvfs(&root)?;
+    let limits = inputs.limits();
     if i128::from(stat.f_type) != i128::from(TMPFS_SUPER_MAGIC)
-        || capacity.f_frsize.saturating_mul(capacity.f_blocks) > MAX_STAGE_BYTES
+        || capacity.f_frsize.saturating_mul(capacity.f_blocks) > limits.workspace_bytes
         || capacity.f_frsize == 0
         || capacity.f_blocks == 0
         || capacity.f_files == 0
-        || capacity.f_files > MAX_STAGE_INODES
+        || capacity.f_files > limits.workspace_inodes
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "compile workspace needs a bounded private tmpfs",
         ));
     }
-    Ok(())
+    Ok(capacity.f_frsize.saturating_mul(capacity.f_bavail))
 }
 
 fn read_object(root: &File, name: &str, max: u64) -> io::Result<Vec<u8>> {
+    inspect_object(root, name, max, |reader, _| {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn inspect_object<T>(
+    root: &File,
+    name: &str,
+    max: u64,
+    read: impl FnOnce(&mut dyn Read, u64) -> io::Result<T>,
+) -> io::Result<T> {
     match harw_fsutil::entry_type_at(root.as_fd(), Path::new(name))? {
         Some(harw_fsutil::EntryType::File) => {}
         None => return Err(io::Error::from(io::ErrorKind::NotFound)),
@@ -1026,9 +1213,13 @@ fn read_object(root: &File, name: &str, max: u64) -> io::Result<Vec<u8>> {
             "unsafe compile artifact",
         ));
     }
-    let mut bytes = Vec::new();
-    (&file).take(meta.len() + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != meta.len()
+    let mut reader = (&file).take(meta.len());
+    let result = read(&mut reader, meta.len())?;
+    let after = file.metadata()?;
+    if reader.limit() != 0
+        || meta.len() != after.len()
+        || meta.ctime() != after.ctime()
+        || meta.ctime_nsec() != after.ctime_nsec()
         || !harw_fsutil::same_file_at(root.as_fd(), Path::new(name), &file)?
     {
         return Err(io::Error::new(
@@ -1036,7 +1227,53 @@ fn read_object(root: &File, name: &str, max: u64) -> io::Result<Vec<u8>> {
             "changed compile artifact",
         ));
     }
-    Ok(bytes)
+    Ok(result)
+}
+
+#[derive(PartialEq, Eq)]
+struct ArtifactHashes {
+    bytes: u64,
+    sha256: [u8; 32],
+    blake3: ArtifactDigest,
+}
+
+fn hash_artifact(
+    reader: &mut dyn Read,
+    len: u64,
+    mut sink: impl Write,
+) -> io::Result<ArtifactHashes> {
+    let mut header = [0; 4];
+    reader.read_exact(&mut header)?;
+    if header != *b"\x7fELF" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "compiler did not produce an ELF artifact",
+        ));
+    }
+    let mut sha256 = Sha256::new();
+    let mut blake3 = blake3::Hasher::new();
+    sha256.update(header);
+    blake3.update(&header);
+    sink.write_all(&header)?;
+    let mut remaining = len
+        .checked_sub(4)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    let mut buffer = vec![0; 128 * 1024];
+    while remaining != 0 {
+        let count =
+            usize::try_from(remaining.min(buffer.len() as u64)).map_err(io::Error::other)?;
+        let part = &mut buffer[..count];
+        reader.read_exact(part)?;
+        sha256.update(&*part);
+        blake3.update(part);
+        sink.write_all(part)?;
+        remaining -= count as u64;
+    }
+    Ok(ArtifactHashes {
+        bytes: len,
+        sha256: sha256.finalize().into(),
+        blake3: ArtifactDigest::from_bytes(*blake3.finalize().as_bytes()),
+    })
 }
 
 fn publish(root: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -1141,7 +1378,12 @@ mod tests {
         )
         .unwrap();
         let policy = ContentDigest::of(b"owner placement configuration");
-        let payload = binary.bound_approval(serde_json::json!({}), policy);
+        let payload = binary.bound_approval(
+            serde_json::json!({}),
+            policy,
+            None,
+            CompileLimits::default(),
+        );
         assert_eq!(payload["domain"], RECIPE);
         assert_eq!(payload["binary"], "fixture");
         assert_eq!(payload["target"], "x86_64-unknown-linux-gnu");

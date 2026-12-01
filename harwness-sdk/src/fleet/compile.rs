@@ -2,6 +2,7 @@ use harw_cloud_gateway::fleet::wire::{
     COMPILE_LOOKUP_PATH, COMPILE_START_PATH, CompileSelector, CompileStartRequest,
 };
 pub use harw_cloud_gateway::fleet::wire::{
+    CompileArtifactProblem as FleetCompileArtifactProblem,
     CompileArtifactSummary as FleetCompileArtifact, CompileAttempt as FleetCompileAttempt,
     CompileOutcome as FleetCompileOutcome,
 };

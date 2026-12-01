@@ -6,8 +6,12 @@
 //! comparison, not a claim or a portable authority grant.
 
 use std::fmt;
-use std::io::Read;
+#[cfg(any(test, all(target_os = "linux", feature = "cloud-compile-owner")))]
+use std::io::Write;
+use std::io::{self, Read};
 use std::os::fd::AsFd;
+#[cfg(any(test, all(target_os = "linux", feature = "cloud-compile-owner")))]
+use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -33,31 +37,28 @@ use super::cloud_placement::{
 };
 
 mod bundle_plan;
+mod limits;
 #[cfg(any(test, all(target_os = "linux", feature = "cloud-compile-owner")))]
 mod materialize;
 #[cfg(all(target_os = "linux", feature = "cloud-compile-owner"))]
 pub mod owner;
 
-pub use bundle_plan::{CompileBundlePlan, CompileFileMode, CompilePlannedFile};
 use bundle_plan::BundleRole;
+pub use bundle_plan::{CompileBundlePlan, CompileFileMode, CompilePlannedFile};
+pub use limits::CompileLimits;
 
 const APPROVAL_DOMAIN: &str = "harw.owner-local.compile.cargo-test-locked-offline.v3";
 const MAX_APPROVAL_AGE: SignedDuration = SignedDuration::from_secs(300);
 
-const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_TOOLCHAIN_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Exact content pins for two trusted owner-local input bundles. Retains only
-/// immutable copies; changes to the store after verification cannot substitute
-/// bytes in this value. A pin includes a strict file-only plan, not proof
-/// that a materializer, usable executable, or supported worker exists.
+/// Exact content pins for owner-local input bundles. Retains opened private
+/// files and verified plans without allocating their entire payloads.
 pub struct PinnedCompileInputs {
     source_digest: ContentDigest,
     toolchain_digest: ContentDigest,
-    source_bytes: Box<[u8]>,
-    toolchain_bytes: Box<[u8]>,
-    source_plan: CompileBundlePlan,
-    toolchain_plan: CompileBundlePlan,
+    source: PinnedBundle,
+    toolchain: PinnedBundle,
+    dependencies: Option<(ContentDigest, PinnedBundle)>,
+    limits: CompileLimits,
 }
 
 impl PinnedCompileInputs {
@@ -73,7 +74,22 @@ impl PinnedCompileInputs {
         source: ContentDigest,
         toolchain: ContentDigest,
     ) -> Result<Self, CompilePreflightError> {
-        if source == toolchain {
+        Self::load_reviewed(root, source, toolchain, None, CompileLimits::default())
+    }
+
+    /// Reads a bounded separately pinned offline Cargo registry cache in
+    /// addition to the source and toolchain. All limits are locally reviewed.
+    pub fn load_reviewed(
+        root: &Path,
+        source: ContentDigest,
+        toolchain: ContentDigest,
+        dependencies: Option<ContentDigest>,
+        limits: CompileLimits,
+    ) -> Result<Self, CompilePreflightError> {
+        if source == toolchain
+            || dependencies.is_some_and(|pin| pin == source || pin == toolchain)
+            || !limits.valid()
+        {
             return Err(CompilePreflightError::InputPin);
         }
         let relative_root = root
@@ -84,43 +100,144 @@ impl PinnedCompileInputs {
         let store = open_beneath(system_root.as_fd(), relative_root, OpenMode::read_only())
             .map_err(|_| CompilePreflightError::InputPin)?;
         ensure_owned_directory(&store).map_err(|_| CompilePreflightError::InputPin)?;
-        let meta = store.metadata().map_err(|_| CompilePreflightError::InputPin)?;
+        let meta = store
+            .metadata()
+            .map_err(|_| CompilePreflightError::InputPin)?;
         if !meta.is_dir() || meta.mode() & 0o077 != 0 {
             return Err(CompilePreflightError::InputPin);
         }
 
-        let source_bytes = read_pinned_asset(&store, meta.uid(), "source", source, MAX_SOURCE_BYTES)?;
-        let toolchain_bytes =
-            read_pinned_asset(&store, meta.uid(), "toolchain", toolchain, MAX_TOOLCHAIN_BYTES)?;
-        let source_plan = CompileBundlePlan::validate(&source_bytes, BundleRole::Source)
-            .ok_or(CompilePreflightError::InputManifest)?;
-        let toolchain_plan = CompileBundlePlan::validate(&toolchain_bytes, BundleRole::Toolchain)
-            .ok_or(CompilePreflightError::InputManifest)?;
+        let limits_for = |bytes| (bytes, limits.files_per_bundle);
+        let source_bundle = read_pinned_asset(
+            &store,
+            meta.uid(),
+            "source",
+            source,
+            BundleRole::Source,
+            limits_for(limits.source_bytes),
+        )?;
+        let toolchain_bundle = read_pinned_asset(
+            &store,
+            meta.uid(),
+            "toolchain",
+            toolchain,
+            BundleRole::Toolchain,
+            limits_for(limits.toolchain_bytes),
+        )?;
+        let dependencies = dependencies
+            .map(|pin| {
+                read_pinned_asset(
+                    &store,
+                    meta.uid(),
+                    "dependencies",
+                    pin,
+                    BundleRole::Dependencies,
+                    limits_for(limits.dependency_bytes),
+                )
+                .map(|bundle| (pin, bundle))
+            })
+            .transpose()?;
         Ok(Self {
             source_digest: source,
             toolchain_digest: toolchain,
-            source_bytes,
-            toolchain_bytes,
-            source_plan,
-            toolchain_plan,
+            source: source_bundle,
+            toolchain: toolchain_bundle,
+            dependencies,
+            limits,
         })
     }
 
-    /// Sizes of the immutable in-process source and toolchain snapshots.
+    /// Sizes of the verified source and toolchain snapshots.
     #[must_use]
     pub fn byte_lengths(&self) -> (usize, usize) {
-        (self.source_bytes.len(), self.toolchain_bytes.len())
+        (self.source.bytes, self.toolchain.bytes)
     }
 
     /// Source and toolchain plans in that order. The pin retains the exact
     /// bytes on which each plan was validated.
     #[must_use]
     pub const fn plans(&self) -> (&CompileBundlePlan, &CompileBundlePlan) {
-        (&self.source_plan, &self.toolchain_plan)
+        (&self.source.plan, &self.toolchain.plan)
+    }
+
+    /// Independently reviewed offline dependency bundle, if any.
+    #[must_use]
+    pub fn dependency_digest(&self) -> Option<ContentDigest> {
+        self.dependencies.as_ref().map(|(pin, _)| *pin)
+    }
+
+    /// Quotas bound to these input objects.
+    #[must_use]
+    pub const fn limits(&self) -> CompileLimits {
+        self.limits
+    }
+
+    #[cfg(all(target_os = "linux", feature = "cloud-compile-owner"))]
+    fn minimum_workspace_bytes(&self) -> u64 {
+        self.source.bytes as u64
+            + self.toolchain.bytes as u64
+            + self
+                .dependencies
+                .as_ref()
+                .map_or(0, |(_, bundle)| bundle.bytes as u64)
+            + self.limits.artifact_bytes
     }
 
     fn matches(&self, intent: &OwnerCompileIntent) -> bool {
         self.source_digest == intent.source && self.toolchain_digest == intent.toolchain
+    }
+}
+
+struct PinnedBundle {
+    file: std::fs::File,
+    meta: std::fs::Metadata,
+    bytes: usize,
+    plan: CompileBundlePlan,
+}
+
+impl PinnedBundle {
+    fn unchanged(&self) -> io::Result<()> {
+        let current = self.file.metadata()?;
+        ensure_private_regular(&self.file)?;
+        if current.uid() != self.meta.uid()
+            || current.nlink() != 1
+            || current.len() != self.meta.len()
+            || current.ctime() != self.meta.ctime()
+            || current.ctime_nsec() != self.meta.ctime_nsec()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pinned compile object changed",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, all(target_os = "linux", feature = "cloud-compile-owner")))]
+    fn copy_entry(
+        &self,
+        item: &CompilePlannedFile,
+        mut writer: impl Write,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        let range = item.bundle_range();
+        let mut digest = blake3::Hasher::new();
+        let mut position = range.start;
+        while position < range.end {
+            let count = (range.end - position).min(buffer.len());
+            self.file
+                .read_exact_at(&mut buffer[..count], position as u64)?;
+            digest.update(&buffer[..count]);
+            writer.write_all(&buffer[..count])?;
+            position += count;
+        }
+        if digest.finalize().as_bytes() != item.digest().as_bytes() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pinned compile entry changed",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -129,33 +246,36 @@ fn read_pinned_asset(
     owner_uid: u32,
     purpose: &str,
     expected: ContentDigest,
-    max_bytes: u64,
-) -> Result<Box<[u8]>, CompilePreflightError> {
+    role: BundleRole,
+    (max_bytes, max_files): (u64, usize),
+) -> Result<PinnedBundle, CompilePreflightError> {
     let name = format!("{purpose}-{expected}");
     let file = open_beneath(root.as_fd(), Path::new(&name), OpenMode::read_only())
         .map_err(|_| CompilePreflightError::InputPin)?;
     ensure_private_regular(&file).map_err(|_| CompilePreflightError::InputPin)?;
-    let meta = file.metadata().map_err(|_| CompilePreflightError::InputPin)?;
+    let meta = file
+        .metadata()
+        .map_err(|_| CompilePreflightError::InputPin)?;
     let len = meta.len();
     if meta.uid() != owner_uid || meta.nlink() != 1 || len == 0 || len > max_bytes {
         return Err(CompilePreflightError::InputPin);
     }
-    let limit = len + 1;
-    let capacity = usize::try_from(limit).map_err(|_| CompilePreflightError::InputPin)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(capacity).map_err(|_| CompilePreflightError::InputPin)?;
-    (&file).take(limit)
-        .read_to_end(&mut bytes)
+    let bytes = usize::try_from(len).map_err(|_| CompilePreflightError::InputPin)?;
+    let (plan, digest) = CompileBundlePlan::read((&file).take(len), bytes, role, max_files)
+        .ok_or(CompilePreflightError::InputManifest)?;
+    if digest.as_bytes() != expected.as_bytes() {
+        return Err(CompilePreflightError::InputPin);
+    }
+    let pinned = PinnedBundle {
+        file,
+        meta,
+        bytes,
+        plan,
+    };
+    pinned
+        .unchanged()
         .map_err(|_| CompilePreflightError::InputPin)?;
-    if u64::try_from(bytes.len()).ok() != Some(len) || ContentDigest::of(&bytes) != expected {
-        return Err(CompilePreflightError::InputPin);
-    }
-    let after = file.metadata().map_err(|_| CompilePreflightError::InputPin)?;
-    ensure_private_regular(&file).map_err(|_| CompilePreflightError::InputPin)?;
-    if after.uid() != owner_uid || after.nlink() != 1 || after.len() != len {
-        return Err(CompilePreflightError::InputPin);
-    }
-    Ok(bytes.into_boxed_slice())
+    Ok(pinned)
 }
 
 /// Bindings resolved by the local job owner, not received in a client request.
@@ -207,7 +327,9 @@ impl fmt::Display for CompilePreflightError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Owner => "compile preflight requires the exact authenticated local owner",
-            Self::InputPin => "compile preflight requires exact owner-private source and toolchain snapshots",
+            Self::InputPin => {
+                "compile preflight requires exact owner-private source and toolchain snapshots"
+            }
             Self::InputManifest => "compile input manifest failed closed validation",
             Self::Placement => "compile preflight placement is stale, unavailable, or not compile",
             Self::Binding => "compile preflight cannot construct the registered job contract",
@@ -291,7 +413,7 @@ impl CompileRegistration {
         if !owner_matches(owner, &intent.scope) {
             return Err(CompilePreflightError::Owner);
         }
-        if !inputs.matches(&intent) {
+        if !inputs.matches(&intent) || inputs.dependency_digest().is_some() {
             return Err(CompilePreflightError::InputPin);
         }
         let payload = bound_payload(&intent, owner, placement)?;
@@ -336,13 +458,7 @@ impl CompileRegistration {
         jobs: &'a S,
     ) -> Result<CompileClaimPrerequisite<'a, S>, CompilePreflightError> {
         let checked_at = placement.now;
-        let record = self.verified_ready_snapshot(
-            owner,
-            inputs,
-            placement,
-            approvals,
-            jobs,
-        )?;
+        let record = self.verified_ready_snapshot(owner, inputs, placement, approvals, jobs)?;
         Ok(CompileClaimPrerequisite {
             registration: self,
             approvals,
@@ -416,7 +532,12 @@ impl CompileRegistration {
         let current = bound_payload(intent, owner, placement)?;
         #[cfg(all(target_os = "linux", feature = "cloud-compile-owner"))]
         let current = if let Some(binary) = &self.binary {
-            binary.bound_approval(current, policy_digest)
+            binary.bound_approval(
+                current,
+                policy_digest,
+                inputs.dependency_digest(),
+                inputs.limits(),
+            )
         } else {
             current
         };
@@ -506,9 +627,11 @@ fn expected_job_input(
     let scope_id = JobScopeId::new(format!("cloud-compile:{}", ContentDigest::of(&scope_bytes)))
         .map_err(|_| CompilePreflightError::Binding)?;
     let payload_bytes = serde_json::to_vec(payload).map_err(|_| CompilePreflightError::Binding)?;
-    let receipt_key =
-        IdempotencyKey::new(format!("cloud-compile-v3:{}", ContentDigest::of(&payload_bytes)))
-            .map_err(|_| CompilePreflightError::Binding)?;
+    let receipt_key = IdempotencyKey::new(format!(
+        "cloud-compile-v3:{}",
+        ContentDigest::of(&payload_bytes)
+    ))
+    .map_err(|_| CompilePreflightError::Binding)?;
     let spec = JobSpec::command("cargo")
         .args(["test", "--locked", "--offline"])
         .resources(ResourceRequest {

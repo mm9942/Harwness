@@ -90,6 +90,7 @@ pub struct CompileArtifactSummary {
     pub original: CompileAttempt,
     pub source: Digest,
     pub toolchain: Digest,
+    pub dependencies: Option<Digest>,
     pub sha256: Digest,
     pub bytes: u64,
     pub target: String,
@@ -102,7 +103,18 @@ pub enum CompileOutcome {
     Pending(CompileAttempt),
     Artifact(CompileArtifactSummary),
     Failed(CompileAttempt),
+    ArtifactUnverified { original: CompileAttempt, problem: CompileArtifactProblem },
     OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompileArtifactProblem {
+    SandboxProofMissing,
+    InputVerificationFailed,
+    ExpectedExecutableMissingOrUnsafe,
+    ArtifactPublicationFailed,
+    ReceiptUnavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

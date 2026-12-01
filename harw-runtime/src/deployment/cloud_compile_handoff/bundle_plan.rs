@@ -1,6 +1,7 @@
 //! Strict, uncompressed file-only compile inputs. Parsing never writes to disk.
 
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::io::Read;
 use std::ops::Range;
 
 use harw_types::ContentDigest;
@@ -8,17 +9,19 @@ use serde::Deserialize;
 
 const MAGIC: &[u8] = b"HARW-COMPILE-BUNDLE\0";
 const VERSION: u8 = 1;
-const MAX_MANIFEST_BYTES: usize = 512 * 1024;
-const MAX_FILES: usize = 4096;
+const MAX_MANIFEST_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 240;
 const MAX_COMPONENT_BYTES: usize = 96;
 pub(super) const MAX_DEPTH: usize = 16;
+const ALIAS_CONFIG_MAX: usize = 64 * 1024;
+const ALIAS_CONFIG: &str = ".cargo/config.toml";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum BundleRole {
     Source,
     Toolchain,
+    Dependencies,
 }
 
 /// Closed file modes. Ownership, links, times, special modes and extended
@@ -56,6 +59,7 @@ pub struct CompilePlannedFile {
     path: String,
     mode: CompileFileMode,
     range: Range<usize>,
+    digest: ContentDigest,
 }
 
 impl CompilePlannedFile {
@@ -76,6 +80,10 @@ impl CompilePlannedFile {
     pub fn bundle_range(&self) -> Range<usize> {
         self.range.clone()
     }
+
+    pub(super) const fn digest(&self) -> ContentDigest {
+        self.digest
+    }
 }
 
 /// Fully checked metadata; materialization and executable verification are
@@ -86,26 +94,47 @@ pub struct CompileBundlePlan {
 }
 
 impl CompileBundlePlan {
-    /// Files in strictly ascending, exact, ASCII path order.
+    /// Files in strictly ascending exact UTF-8 byte order.
     #[must_use]
     pub fn files(&self) -> &[CompilePlannedFile] {
         &self.files
     }
 
-    pub(super) fn validate(bytes: &[u8], expected_role: BundleRole) -> Option<Self> {
-        let rest = bytes.strip_prefix(MAGIC)?;
-        let len_bytes: [u8; 4] = rest.get(..4)?.try_into().ok()?;
+    pub(super) fn read(
+        mut reader: impl Read,
+        total: usize,
+        expected_role: BundleRole,
+        max_files: usize,
+    ) -> Option<(Self, blake3::Hash)> {
+        let mut whole = blake3::Hasher::new();
+        let mut prefix = [0; MAGIC.len()];
+        reader.read_exact(&mut prefix).ok()?;
+        if prefix.as_slice() != MAGIC {
+            return None;
+        }
+        whole.update(&prefix);
+        let mut len_bytes = [0; 4];
+        reader.read_exact(&mut len_bytes).ok()?;
+        whole.update(&len_bytes);
         let len = usize::try_from(u32::from_be_bytes(len_bytes)).ok()?;
         if len == 0 || len > MAX_MANIFEST_BYTES {
             return None;
         }
         let payload_start = MAGIC.len().checked_add(4)?.checked_add(len)?;
-        let json_start = MAGIC.len().checked_add(4)?;
-        let manifest: Manifest = serde_json::from_slice(bytes.get(json_start..payload_start)?).ok()?;
+        if payload_start > total {
+            return None;
+        }
+        let mut json = Vec::new();
+        json.try_reserve_exact(len).ok()?;
+        json.resize(len, 0);
+        reader.read_exact(&mut json).ok()?;
+        whole.update(&json);
+        let manifest: Manifest = serde_json::from_slice(&json).ok()?;
+        drop(json);
         if manifest.version != VERSION
             || manifest.role != expected_role
             || manifest.files.is_empty()
-            || manifest.files.len() > MAX_FILES
+            || manifest.files.len() > max_files
         {
             return None;
         }
@@ -113,41 +142,70 @@ impl CompileBundlePlan {
         let mut names = BTreeMap::new();
         let mut files = Vec::<CompilePlannedFile>::with_capacity(manifest.files.len());
         let mut cursor = payload_start;
-        let mut required_a = false;
-        let mut required_b = false;
+        let mut required_a = expected_role == BundleRole::Dependencies;
+        let mut required_b = required_a;
+        let mut buffer = vec![0; 128 * 1024];
         for file in manifest.files {
-            if files.last().is_some_and(|previous| previous.path.as_str() >= file.path.as_str())
-                || !valid_path(&file.path)
+            if files
+                .last()
+                .is_some_and(|previous| previous.path.as_str() >= file.path.as_str())
+                || !valid_path(&file.path, expected_role)
                 || !accepted_mode(expected_role, &file)
                 || !record_path(&file.path, &mut names)
             {
                 return None;
             }
             let end = cursor.checked_add(file.bytes)?;
-            let contents = bytes.get(cursor..end)?;
-            if ContentDigest::of(contents) != file.digest {
+            if end > total {
+                return None;
+            }
+            let mut item = blake3::Hasher::new();
+            let mut alias_config = if file.path == ALIAS_CONFIG {
+                if file.bytes > ALIAS_CONFIG_MAX {
+                    return None;
+                }
+                Some(Vec::with_capacity(file.bytes))
+            } else {
+                None
+            };
+            let mut remaining = file.bytes;
+            while remaining != 0 {
+                let part = remaining.min(buffer.len());
+                reader.read_exact(&mut buffer[..part]).ok()?;
+                whole.update(&buffer[..part]);
+                item.update(&buffer[..part]);
+                if let Some(config) = &mut alias_config {
+                    config.extend_from_slice(&buffer[..part]);
+                }
+                remaining -= part;
+            }
+            if item.finalize().as_bytes() != file.digest.as_bytes()
+                || alias_config.is_some_and(|config| !safe_alias_config(&config))
+            {
                 return None;
             }
             match expected_role {
                 BundleRole::Source => {
-                    required_a |= file.path == "Cargo.toml" && !contents.is_empty();
-                    required_b |= file.path == "Cargo.lock" && !contents.is_empty();
+                    required_a |= file.path == "Cargo.toml" && file.bytes != 0;
+                    required_b |= file.path == "Cargo.lock" && file.bytes != 0;
                 }
                 BundleRole::Toolchain => {
-                    if file.mode == CompileFileMode::Executable && !contents.is_empty() {
+                    if file.mode == CompileFileMode::Executable && file.bytes != 0 {
                         required_a |= file.path == "bin/cargo";
                         required_b |= file.path == "bin/rustc";
                     }
                 }
+                BundleRole::Dependencies => {}
             }
             files.push(CompilePlannedFile {
                 path: file.path,
                 mode: file.mode,
                 range: cursor..end,
+                digest: file.digest,
             });
             cursor = end;
         }
-        (required_a && required_b && cursor == bytes.len()).then_some(Self { files })
+        (required_a && required_b && cursor == total).then(|| (Self { files }, whole.finalize()))
     }
 }
 
@@ -157,15 +215,38 @@ fn accepted_mode(role: BundleRole, file: &ManifestFile) -> bool {
         BundleRole::Toolchain => {
             file.mode == CompileFileMode::Data || file.path.starts_with("bin/")
         }
+        BundleRole::Dependencies => {
+            file.mode == CompileFileMode::Data
+                && ["registry/cache/", "registry/index/", "registry/src/"]
+                    .iter()
+                    .any(|prefix| file.path.starts_with(prefix))
+        }
     }
 }
 
-fn valid_path(path: &str) -> bool {
+fn safe_alias_config(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return false;
+    };
+    table.len() == 1
+        && table
+            .get("alias")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|aliases| {
+                aliases.len() == 1 && aliases.get("xtask").is_some_and(toml::Value::is_str)
+            })
+}
+
+fn valid_path(path: &str, role: BundleRole) -> bool {
     if path.is_empty() || path.len() > MAX_PATH_BYTES {
         return false;
     }
     let mut parts = path.split('/');
     let mut depth = 0;
+    let alias_config = role == BundleRole::Source && path == ALIAS_CONFIG;
     parts.all(|part| {
         depth += 1;
         if depth > MAX_DEPTH
@@ -174,21 +255,32 @@ fn valid_path(path: &str) -> bool {
             || part == "."
             || part == ".."
             || part.ends_with('.')
-            || !part.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+            || !part.chars().all(|ch| {
+                !ch.is_control() && !matches!(ch, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
             })
         {
             return false;
         }
         let lower = part.to_ascii_lowercase();
-        let stem = lower.split_once('.').map_or(lower.as_str(), |(stem, _)| stem);
-        !matches!(
-            lower.as_str(),
-            ".git" | ".cargo" | "rust-toolchain" | "rust-toolchain.toml"
-        ) && !matches!(stem, "con" | "prn" | "aux" | "nul")
-            && !stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt")).is_some_and(
-                |suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"),
+        let stem = lower
+            .split_once('.')
+            .map_or(lower.as_str(), |(stem, _)| stem);
+        (lower != ".cargo" || alias_config)
+            && !matches!(
+                lower.as_str(),
+                ".git"
+                    | "rust-toolchain"
+                    | "rust-toolchain.toml"
+                    | "credentials"
+                    | "credentials.toml"
             )
+            && !matches!(stem, "con" | "prn" | "aux" | "nul")
+            && !stem
+                .strip_prefix("com")
+                .or_else(|| stem.strip_prefix("lpt"))
+                .is_some_and(|suffix| {
+                    matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                })
     })
 }
 
@@ -198,14 +290,16 @@ fn record_path(path: &str, names: &mut BTreeMap<String, (String, bool)>) -> bool
     path.match_indices('/')
         .map(|(index, _)| (&path[..index], true))
         .chain(std::iter::once((path, false)))
-        .all(|(prefix, directory)| match names.entry(prefix.to_ascii_lowercase()) {
-            Entry::Vacant(entry) => {
-                entry.insert((prefix.to_owned(), directory));
-                true
-            }
-            Entry::Occupied(entry) => {
-                let (stored_name, stored_directory) = entry.get();
-                directory && *stored_directory && stored_name.as_str() == prefix
-            }
-        })
+        .all(
+            |(prefix, directory)| match names.entry(prefix.to_lowercase()) {
+                Entry::Vacant(entry) => {
+                    entry.insert((prefix.to_owned(), directory));
+                    true
+                }
+                Entry::Occupied(entry) => {
+                    let (stored_name, stored_directory) = entry.get();
+                    directory && *stored_directory && stored_name.as_str() == prefix
+                }
+            },
+        )
 }

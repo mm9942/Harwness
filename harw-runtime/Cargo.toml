@@ -11,7 +11,7 @@ rust-version.workspace = true
 [features]
 default = ["browser"]
 browser = ["harw-registry-defaults/browser"]
-cloud-workload-placement = ["dep:harw-placement-model"]
+cloud-workload-placement = ["dep:harw-placement-model", "dep:blake3"]
 cloud-compile-owner = ["cloud-workload-placement", "dep:harw-job-store", "harw-job-runtime/bwrap", "dep:rustix", "dep:sha2"]
 # Embedded transport availability. Runtime enablement and admission are separate.
 eop-client = ["dep:harw-session-remote", "harw-session-remote/onion"]
@@ -23,6 +23,7 @@ eop-local-broker = ["dep:harw-node-transport", "harw-node-transport/workload-ipc
 
 
 [dependencies]
+blake3 = { workspace = true, optional = true }
 harw-node-transport = { path = "../harw-node-transport", optional = true }
 harw-onion = { path = "../harw-onion", optional = true }
 harw-session-remote = { path = "../harw-session-remote", optional = true }
