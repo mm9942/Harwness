@@ -405,6 +405,7 @@ async fn reused_model_id_gets_new_wire_ids_and_cancel_matches_only_its_call() ->
     );
     cancel.cancel(harw_types::cancel::CancelReason::User);
     assert!(matches!(execution.await, Err(ToolsError::Cancelled)));
+    tokio::time::timeout(Duration::from_secs(3), wire.cancel_observed.notified()).await?;
     let seen = wire
         .calls_seen
         .lock()

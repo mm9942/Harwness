@@ -127,9 +127,11 @@ impl RemoteToolExecutor {
             None => Some(self.port.call_tool(params).await),
         };
         let Some(answer) = answer else {
-            // Der Ausführer hat den Abbruch selbst gesehen: `tool.cancel`
-            // genau hier, nicht zusätzlich im `Drop` des Wächters.
-            if let Some(cancel) = guard.disarm() {
+            // The core can still drop this executor after the token wins.
+            // Transfer a scoped cancel to the connection before yielding.
+            if self.scoped_executor.is_some() {
+                drop(guard);
+            } else if let Some(cancel) = guard.disarm() {
                 send_cancel(self.port.as_ref(), cancel).await;
             }
             return PlacedToolOutput {
@@ -255,16 +257,17 @@ async fn send_cancel(port: &dyn ToolPort, params: ToolCancelParams) {
     }
 }
 
-/// Sendet `tool.cancel`, wenn ein laufender Aufruf verworfen wird.
+/// Sendet `tool.cancel`, wenn ein laufender Aufruf endet oder verworfen wird,
+/// solange der Wächter scharf ist.
 ///
 /// # Beschreibung
 /// Der Turn-Loop racet jeden Aufruf gegen seinen `CancelToken` und verwirft
 /// bei einem Treffer das Future des Ausführers, bevor dieser den Abbruch
 /// selbst sehen kann. Solange der Wächter scharf ist, schickt sein `Drop`
 /// deshalb `tool.cancel` über den Executor der Verbindung oder die aktuelle
-/// Tokio-Runtime des lokalen Aufrufers. `disarm` macht ihn
-/// unscharf, sobald die Antwort da ist oder der Ausführer selbst abbricht —
-/// so geht `tool.cancel` höchstens einmal hinaus.
+/// Tokio-Runtime des lokalen Aufrufers. `disarm` macht ihn bei einer Antwort
+/// unscharf. Der Legacy-Ausführer übernimmt die Parameter selbst, wenn er
+/// den Abbruch sieht. So geht `tool.cancel` höchstens einmal hinaus.
 struct CancelOnDrop<'a> {
     port: Arc<dyn ToolPort>,
     executor: Option<&'a tokio::runtime::Handle>,

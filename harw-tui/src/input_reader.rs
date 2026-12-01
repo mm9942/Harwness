@@ -1,9 +1,9 @@
-//! Blockierender Terminal-Eingabe-Leser für die harw-tui (Spec-Abschnitt 2.4, SLICE 3).
+//! Terminal-Eingabe-Leser für die harw-tui (Spec-Abschnitt 2.4, SLICE 3).
 //!
 //! # Verantwortung
-//! Dieses Modul besitzt genau einen Baustein: [`spawn_input_reader`]. Es startet
-//! einen dedizierten OS-Thread, der `crossterm::event::read()` blockierend
-//! aufruft, jedes Roh-Ereignis über [`crate::tui_event::from_crossterm`] in ein
+//! [`spawn_input_reader`] startet einen dedizierten OS-Thread, der auf
+//! Crossterm-Ereignisse wartet und jedes relevante Roh-Ereignis über
+//! [`crate::tui_event::from_crossterm`] in ein
 //! [`crate::tui_event::TuiEvent`] übersetzt und in einen `tokio::sync::mpsc`-Kanal einspeist. So
 //! bleibt der async `tokio::select!`-Loop frei von blockierender I/O.
 //!
@@ -21,11 +21,9 @@
 //! eigenes Beenden-Ereignis senden. Siehe [`crate::hard_kill`].
 //!
 //! # Nebenläufigkeit
-//! Der Reader läuft auf einem eigenen `std::thread`. Er hält einen
-//! `UnboundedSender<QueuedTuiEvent>`; sobald der Empfänger (im Event-Loop) abgegeben
-//! wird, schlägt das nächste `send` fehl und der Thread beendet sich. Ein noch
-//! im `read()` blockierter Thread endet erst mit dem nächsten Terminal-Ereignis
-//! (oder dem Prozess-Ende) — das ist für einen sauberen TUI-Exit unkritisch.
+//! Der Reader hält den Eingabekanal bis zu seinem Ende. Ein geschlossener
+//! Empfänger beendet die Verarbeitung vor dem Fokus-Routing. Der Besitzer
+//! stoppt den Thread beim Drop und wartet auf ihn, bevor die TTY freigegeben wird.
 //!
 //! # Fehler
 //! Das Modul erzeugt keine eigenen Fehlertypen. Ein `read()`-Fehler oder ein
@@ -39,26 +37,49 @@
 //! let (tx, mut rx) = unbounded_channel();
 //! let handle = spawn_input_reader(tx, hard_kill);
 //! // ... im async-Loop: rx.recv().await verarbeiten ...
-//! let _ = handle; // Thread endet, sobald rx abgegeben wird.
+//! drop(handle); // Der Eingabe-Thread ist beendet.
 //! ```
 
+use std::io;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crossterm::event::{self, Event};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::hard_kill::{CtrlCDetector, DOUBLE_PRESS_WINDOW, HardKill, screen_event};
 use crate::tui_event::{QueuedTuiEvent, from_crossterm};
 
+const TTY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Owns the sole TTY reader for the lifetime of the chat loop.
+pub(crate) struct InputReader {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for InputReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Startet den blockierenden Eingabe-Leser-Thread.
 ///
 /// # Beschreibung
-/// Spawnt einen OS-Thread, der in einer Endlosschleife `crossterm::event::read()`
-/// aufruft. Jedes gelesene Ereignis wird via [`from_crossterm`] gefiltert:
+/// Spawnt einen OS-Thread, der auf Crossterm-Ereignisse wartet.
+/// Jedes gelesene Ereignis wird via [`from_crossterm`] gefiltert:
 /// relevante Ereignisse (Key-Press/Repeat, Maus, Paste, Resize) werden als
 /// [`crate::tui_event::TuiEvent`] über `tx` gesendet; ignorierte Ereignisse (Key-Release, Fokus)
-/// werden verworfen. Die Schleife endet, sobald `read()` einen Fehler liefert oder das
-/// `send` fehlschlägt (Empfänger abgegeben).
+/// werden verworfen. Die Schleife endet, sobald der Besitzer wegfällt, der Kanal
+/// geschlossen ist oder Crossterm einen Fehler liefert.
 ///
 /// # Argumente
 /// - `tx`: Sende-Ende des Eingabe-Kanals; Ownership
@@ -66,13 +87,11 @@ use crate::tui_event::{QueuedTuiEvent, from_crossterm};
 /// - `hard_kill` (`HardKill`): der Not-Aus, den ein Doppel-Ctrl+C auslöst.
 ///
 /// # Rückgabe
-/// Ein [`JoinHandle<()>`] auf den gestarteten Thread. Der Aufrufer muss ihn nicht
-/// zwingend joinen — beim TUI-Exit reicht es, den Empfänger abzugeben.
+/// Der [`InputReader`] hält den Thread und beendet ihn beim Drop.
 ///
 /// # Nebenläufigkeit
-/// Startet genau einen neuen `std::thread`. `crossterm::event::read()` blockiert,
-/// bis ein Terminal-Ereignis vorliegt; deshalb ist die Leseschleife bewusst
-/// vom async-Runtime getrennt.
+/// Startet genau einen neuen `std::thread`. Eine begrenzte Wartezeit erlaubt
+/// das Beenden auch bei einer inaktiven TTY.
 ///
 /// # Beispiele
 /// ```ignore
@@ -88,16 +107,32 @@ pub(crate) fn spawn_input_reader(
     #[cfg(all(unix, feature = "onion-terminal"))] terminal: Option<
         crate::app::remote_terminal::Capture,
     >,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
+) -> InputReader {
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop);
+    let thread = thread::spawn(move || {
         read_input(
             tx,
             hard_kill,
             #[cfg(all(unix, feature = "onion-terminal"))]
             terminal,
-            crossterm::event::read,
+            || next_terminal_event(&reader_stop),
         );
-    })
+    });
+    InputReader {
+        stop,
+        thread: Some(thread),
+    }
+}
+
+fn next_terminal_event(stop: &AtomicBool) -> io::Result<Option<Event>> {
+    while !stop.load(Ordering::Acquire) {
+        if event::poll(TTY_POLL_INTERVAL)? && !stop.load(Ordering::Acquire) {
+            let event = event::read()?;
+            return Ok((!stop.load(Ordering::Acquire)).then_some(event));
+        }
+    }
+    Ok(None)
 }
 
 fn read_input(
@@ -106,14 +141,15 @@ fn read_input(
     #[cfg(all(unix, feature = "onion-terminal"))] terminal: Option<
         crate::app::remote_terminal::Capture,
     >,
-    mut read: impl FnMut() -> std::io::Result<crossterm::event::Event>,
+    mut read: impl FnMut() -> io::Result<Option<Event>>,
 ) {
     let mut detector = CtrlCDetector::new(DOUBLE_PRESS_WINDOW);
     #[cfg(all(unix, feature = "onion-terminal"))]
     let mut last_chat_generation = None;
-    // `while let Ok(..)`: ein Lese-Fehler (z. B. geschlossenes stdin)
-    // beendet die Schleife automatisch.
-    while let Ok(event) = read() {
+    while let Ok(Some(event)) = read() {
+        if tx.is_closed() {
+            break;
+        }
         #[cfg(all(unix, feature = "onion-terminal"))]
         let (event, generation) = if let Some(route) = terminal.as_ref() {
             let Some((event, generation)) = route.route(event) else {
@@ -183,19 +219,31 @@ mod tests {
 
         let mut running = Some((rx, workspace));
         let mut reads = 0;
-        read_input(tx, HardKill::live(), Some(capture), || {
+        read_input(tx, HardKill::inert(), Some(capture), || {
             reads += 1;
             // The TTY owner can quit while its reader is already in read().
             drop(running.take());
             if reads <= 2 {
-                Ok(Event::Key(KeyEvent::new(
+                Ok(Some(Event::Key(KeyEvent::new(
                     KeyCode::Char('x'),
                     KeyModifiers::NONE,
-                )))
+                ))))
             } else {
                 Err(io::Error::from(io::ErrorKind::UnexpectedEof))
             }
         });
         assert_eq!(reads, 1, "the retired capture kept reading the TTY");
+    }
+
+    #[test]
+    #[ignore = "run in a disposable pseudo-terminal with no input"]
+    fn dropping_the_reader_owner_releases_a_silent_pty() -> Result<(), Box<dyn std::error::Error>> {
+        let _terminal = crate::app::TerminalGuard::enter()?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let reader = spawn_input_reader(tx, HardKill::inert(), None);
+        assert!(!rx.is_closed(), "the TTY reader should hold the sender");
+        drop(reader);
+        assert!(rx.is_closed(), "the old TTY reader still holds the sender");
+        Ok(())
     }
 }
