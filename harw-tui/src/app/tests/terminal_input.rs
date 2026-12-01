@@ -81,11 +81,18 @@ async fn process_ready_inputs<F: Future>(mut drive: Pin<&mut F>) {
 
 async fn check_busy_input(
     mut app: ChatApp,
-    prepare: impl FnOnce(&ChatApp, &remote_terminal::Capture) -> TestResult<Vec<TuiEvent>>,
+    prepare: impl FnOnce(
+        &ChatApp,
+        &remote_terminal::Capture,
+        &mut TerminalGuard,
+        &Spinner,
+    ) -> TestResult<Vec<TuiEvent>>,
     terminal_visible: bool,
 ) -> TestResult {
     let capture = install_workspace(&mut app);
-    let inputs = prepare(&app, &capture)?;
+    let mut spinner = Spinner::new();
+    let mut guard = TerminalGuard::enter().map_err(ctx("enter the fixture PTY"))?;
+    let inputs = prepare(&app, &capture, &mut guard, &spinner)?;
     let (handler, mut approvals) = TuiApprovalHandler::new();
     let driver = ApprovalDriver::new(Arc::clone(&handler));
     let sandbox = test_sandbox()?;
@@ -105,8 +112,6 @@ async fn check_busy_input(
     let (_permit_tx, mut permits) = mpsc::unbounded_channel();
     let (_turn_tx, mut turns) = mpsc::unbounded_channel();
     let mut state = TurnEventState::default();
-    let mut spinner = Spinner::new();
-    let mut guard = TerminalGuard::enter().map_err(ctx("enter the fixture PTY"))?;
 
     {
         let drive = drive_turn_animated(
@@ -150,7 +155,7 @@ async fn check_busy_input(
 async fn busy_alt_t_opens_the_terminal_and_drops_queued_chat_input() -> TestResult {
     check_busy_input(
         test_chat_app()?,
-        |_, capture| {
+        |_, capture, _, _| {
             Ok(vec![
                 chat_input(capture, toggle_event())?,
                 chat_input(capture, Event::Paste("draft from old focus".into()))?,
@@ -166,9 +171,10 @@ async fn busy_alt_t_opens_the_terminal_and_drops_queued_chat_input() -> TestResu
 async fn busy_terminal_pump_cannot_restore_an_old_chat_input() -> TestResult {
     check_busy_input(
         test_chat_app()?,
-        |app, capture| {
+        |app, capture, guard, spinner| {
             let stale = chat_input(capture, Event::Paste("draft from old focus".into()))?;
             workspace(app)?.borrow_mut().toggle();
+            draw_viewport(guard, app, spinner, None).map_err(ctx("display terminal focus"))?;
             assert!(capture.route(toggle_event()).is_none());
             Ok(vec![stale])
         },
@@ -187,7 +193,10 @@ async fn paused_modal_cannot_receive_input_captured_before_terminal_focus() -> T
         &capture,
         Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
     )?;
+    let mut spinner = Spinner::new();
+    let mut guard = TerminalGuard::enter().map_err(ctx("enter the fixture PTY"))?;
     workspace(&app)?.borrow_mut().toggle();
+    draw_viewport(&mut guard, &app, &spinner, None).map_err(ctx("display terminal focus"))?;
 
     // A real Sudo dialog receives the pause loop's events before its tool
     // approval dialog. The test only owns an in-memory prompt and reply.
@@ -227,8 +236,6 @@ async fn paused_modal_cannot_receive_input_captured_before_terminal_focus() -> T
     let (_permit_tx, mut permits) = mpsc::unbounded_channel();
     let (_turn_tx, mut turns) = mpsc::unbounded_channel();
     let mut state = TurnEventState::default();
-    let mut spinner = Spinner::new();
-    let mut guard = TerminalGuard::enter().map_err(ctx("enter the fixture PTY"))?;
     {
         let drive = drive_pauses_to_completion(
             &mut guard,
