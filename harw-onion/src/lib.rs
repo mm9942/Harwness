@@ -29,6 +29,7 @@ use std::str::FromStr;
 mod error;
 mod publication;
 mod scope;
+pub mod rotation;
 
 pub use publication::{OnionPlane, OnionPublication, OnionServiceId};
 
