@@ -43,7 +43,7 @@ pub struct EngineRun {
     /// Process result.
     pub output: RunOutput,
     /// The read-back the container passed **before** it was started (always
-    /// present: a container that could not be verified never runs).
+    /// present for a started container).
     pub readback: Option<Readback>,
 }
 
@@ -230,6 +230,31 @@ impl ContainerEngine for PodmanEngine {
         cancel: Option<&'a CancelToken>,
     ) -> EngineFuture<'a, Result<EngineRun, EngineError>> {
         Box::pin(async move {
+            let cancelled_before_start = || EngineRun {
+                output: RunOutput {
+                    cancelled: true,
+                    ..RunOutput::default()
+                },
+                readback: None,
+            };
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Ok(cancelled_before_start());
+            }
+            // Resolve rootless from the same engine and connection as create.
+            // A use of --userns on a rootful engine is insufficient.
+            let rootless = self.short(plan, Stage::Rootless).await?;
+            if !rootless.is_success()
+                || rootless.truncated
+                || rootless.stdout.trim_ascii() != b"true"
+            {
+                return Err(EngineError::Unverified(
+                    "the selected Podman engine did not prove rootless operation".to_owned(),
+                ));
+            }
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Ok(cancelled_before_start());
+            }
+
             // 1. create: the container exists, nothing runs.
             let created = self.short(plan, Stage::Create).await?;
             if !created.is_success() {
@@ -280,6 +305,11 @@ impl ContainerEngine for PodmanEngine {
                     });
                 }
             };
+
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                self.remove(plan, &id).await;
+                return Ok(cancelled_before_start());
+            }
 
             // 4. start attached. The Podman client itself is a normal
             // job-runtime command; cancellation and the wall-clock limit are
@@ -370,7 +400,7 @@ mod tests {
         let path = dir.join("podman");
         let script = format!(
             "#!/bin/sh
-d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  create) echo {CID} ;;\n  inspect) cat \"$d/inspect.json\" ;;\n  start) {run_body} ;;\n  rm) echo removed >> \"$d/rm.log\" ;;\nesac\n"
+d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  info) if [ -f \"$d/rootless\" ]; then cat \"$d/rootless\"; else echo true; fi ;;\n  create) echo {CID} ;;\n  inspect) cat \"$d/inspect.json\" ;;\n  start) {run_body} ;;\n  rm) echo removed >> \"$d/rm.log\" ;;\nesac\n"
         );
         std::fs::write(&path, script)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
@@ -417,6 +447,31 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
     }
 
     #[tokio::test]
+    async fn rootful_engine_is_refused_before_any_container_is_created() -> TestResult {
+        let (bin, ws, exe) = setup("exit 99")?;
+        let plan = plan(&exe, ws.path(), None)?;
+        std::fs::write(bin.path().join("rootless"), "false\n")?;
+        std::fs::write(bin.path().join("inspect.json"), inspect_json(&plan, |_| {}))?;
+        let result = engine(bin.path())?.run(&plan, None).await;
+        assert!(matches!(result, Err(EngineError::Unverified(reason))
+            if reason.contains("rootless")));
+        assert_eq!(calls(bin.path()), ["info"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_does_not_contact_the_engine() -> TestResult {
+        let (bin, ws, exe) = setup("exit 99")?;
+        let plan = plan(&exe, ws.path(), None)?;
+        let token = CancelToken::new();
+        token.cancel(harw_types::cancel::CancelReason::User);
+        let run = engine(bin.path())?.run(&plan, Some(&token)).await?;
+        assert!(run.output.cancelled);
+        assert!(calls(bin.path()).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_verified_container_is_created_inspected_started_and_removed_in_order() -> TestResult
     {
         let (bin, ws, exe) = setup("echo out-line; echo err-line >&2; sleep 1")?;
@@ -427,7 +482,10 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
         assert_eq!(run.output.stdout.trim(), "out-line");
         assert_eq!(run.output.stderr.trim(), "err-line");
         assert!(run.readback.as_ref().is_some_and(Readback::all_enforced));
-        assert_eq!(calls(bin.path()), ["create", "inspect", "start", "rm"]);
+        assert_eq!(
+            calls(bin.path()),
+            ["info", "create", "inspect", "start", "rm"]
+        );
         Ok(())
     }
 
@@ -446,7 +504,11 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
             matches!(&result, Err(EngineError::NotEnforced(d)) if d == &["Network".to_owned()]),
             "{result:?}"
         );
-        assert_eq!(calls(bin.path()), ["create", "inspect", "rm"], "no start");
+        assert_eq!(
+            calls(bin.path()),
+            ["info", "create", "inspect", "rm"],
+            "no start"
+        );
         Ok(())
     }
 
@@ -481,7 +543,7 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
             matches!(result, Err(EngineError::Unverified(_))),
             "{result:?}"
         );
-        assert_eq!(calls(bin.path()), ["create", "inspect", "rm"]);
+        assert_eq!(calls(bin.path()), ["info", "create", "inspect", "rm"]);
         Ok(())
     }
 

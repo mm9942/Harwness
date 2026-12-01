@@ -304,6 +304,8 @@ pub struct Expected {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage<'a> {
+    /// Read rootless mode from the same configured engine used by the job.
+    Rootless,
     /// `create`: the container exists but nothing runs yet.
     Create,
     /// `inspect`: read back what the engine actually applied.
@@ -525,6 +527,10 @@ impl ContainerPlan {
             args.push(format!("--connection={connection}"));
         }
         let id = match stage {
+            Stage::Rootless => {
+                args.extend(["info", "--format", "{{.Host.Security.Rootless}}"].map(str::to_owned));
+                return Ok(args);
+            }
             Stage::Create => return Ok(self.create.clone()),
             Stage::Inspect(id) => {
                 args.extend(["inspect", "--type=container"].map(str::to_owned));
