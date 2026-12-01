@@ -177,12 +177,16 @@ pub struct PreparedCandidate {
     pub fleet: String,
     pub previous: HubBinding,
     pub endpoint: PeerBinding,
+    pub actor: Member,
+    pub nonce: Digest,
 }
 
 impl PreparedCandidate {
     fn valid(&self) -> bool {
-        valid_id(&self.id)
+        valid_operation(&self.id, self.nonce)
             && valid_id(&self.fleet)
+            && self.actor.valid()
+            && self.actor.independent_of(&self.endpoint)
             && self.previous.valid()
             && self.endpoint.valid()
             && !self.endpoint.overlaps(&self.previous.endpoint)
@@ -222,7 +226,7 @@ impl HandoverIntent {
 
     fn valid(&self) -> bool {
         valid_operation(&self.operation, self.digest)
-            && self.actor.valid()
+            && self.actor == self.preparation.actor
             && self.preparation.valid()
             && self.previous == self.preparation.previous
             && self.previous.generation.checked_add(1) == Some(self.successor)
@@ -785,12 +789,20 @@ impl HubJournal {
 
     /// Persist local candidate preparation for one exact predecessor. It
     /// grants no authority and must be paired with a live service probe.
-    pub fn prepare(&mut self, previous: &HubBinding, id: &str) -> Result<PreparedCandidate> {
+    pub fn prepare_local(
+        &mut self,
+        previous: &HubBinding,
+        actor: &Member,
+        id: &str,
+        nonce: Digest,
+    ) -> Result<PreparedCandidate> {
         let preparation = PreparedCandidate {
             id: id.into(),
             fleet: self.fleet.clone(),
             previous: previous.clone(),
             endpoint: self.local.clone(),
+            actor: actor.clone(),
+            nonce,
         };
         if !preparation.valid() {
             return Err(FleetError::Invalid);
@@ -801,8 +813,8 @@ impl HubJournal {
         match &self.phase {
             HubPhase::Standby {
                 preparation: Some(current),
-            } if current == &preparation => {
-                return Ok(preparation);
+            } if current.id == id && &current.actor == actor && &current.previous == previous => {
+                return Ok(current.clone());
             }
             HubPhase::Standby {
                 preparation: Some(current),
@@ -821,6 +833,22 @@ impl HubJournal {
             preparation: Some(preparation.clone()),
         };
         Ok(preparation)
+    }
+
+    /// Confirm only a preparation already written by this host's local device.
+    /// A remote call may read it after proving that it knows the exact nonce.
+    pub fn confirm_preparation(&self, claimed: &PreparedCandidate) -> Result<PreparedCandidate> {
+        let local = match &self.phase {
+            HubPhase::Standby {
+                preparation: Some(local),
+            } => local,
+            HubPhase::Staged { checkpoint, .. } => &checkpoint.intent.preparation,
+            _ => return Err(FleetError::Denied),
+        };
+        if claimed != local {
+            return Err(FleetError::Denied);
+        }
+        Ok(local.clone())
     }
 
     pub fn reserve(&mut self, actor: &Member, request: TransferRequest) -> Result<HandoverIntent> {
@@ -854,9 +882,10 @@ impl HubJournal {
         if state.handovers.len() == MAX_OUTCOMES {
             return Err(FleetError::Capacity);
         }
-        if state
-            .grant(Role::HubCandidate, &request.preparation.endpoint)
-            .is_none_or(|grant| &grant.host != actor)
+        if &request.preparation.actor != actor
+            || state
+                .grant(Role::HubCandidate, &request.preparation.endpoint)
+                .is_none_or(|grant| &grant.host != actor)
         {
             return Err(FleetError::Denied);
         }

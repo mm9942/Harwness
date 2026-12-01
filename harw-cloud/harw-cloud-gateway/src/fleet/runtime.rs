@@ -419,13 +419,16 @@ impl FleetRuntime {
                         if let Some(retry) = state.transfer_retry(&actor, &request.id, digest)? {
                             return Ok(Some(retry));
                         }
-                        if state.active()? != &request.expected {
+                        if state.active()? != &request.preparation.previous {
                             return Err(FleetError::Stale);
                         }
                         let grant = state
-                            .current_role(Role::HubCandidate, &request.local_candidate)
+                            .current_role(Role::HubCandidate, &request.preparation.endpoint)
                             .ok_or(FleetError::Denied)?;
-                        if grant.host != actor {
+                        if grant.host != actor
+                            || request.preparation.actor != actor
+                            || request.preparation.fleet != state.fleet()
+                        {
                             return Err(FleetError::Denied);
                         }
                         validate_grant(trust, grant)?;
@@ -439,20 +442,13 @@ impl FleetRuntime {
         }
         let prepared: PreparedCandidate = self
             .call(
-                &request.local_candidate,
+                &request.preparation.endpoint,
                 Role::HubCandidate,
                 PREPARE_PATH,
-                &PrepareRequest {
-                    id: request.preparation_id.clone(),
-                    previous: request.expected.clone(),
-                },
+                &request.preparation,
             )
             .await?;
-        if prepared.id != request.preparation_id
-            || prepared.endpoint != request.local_candidate
-            || prepared.fleet != self.fleet()
-            || prepared.previous != request.expected
-        {
+        if prepared != request.preparation {
             return Err(FleetError::Denied);
         }
         self.with_hub(move |store, trust| {
@@ -464,7 +460,7 @@ impl FleetRuntime {
                 validate_grant(
                     trust,
                     state
-                        .current_role(Role::HubCandidate, &request.local_candidate)
+                        .current_role(Role::HubCandidate, &request.preparation.endpoint)
                         .ok_or(FleetError::Denied)?,
                 )?;
                 let intent = state.reserve(
@@ -472,7 +468,7 @@ impl FleetRuntime {
                     TransferRequest {
                         id: request.id,
                         digest,
-                        expected: request.expected,
+                        expected: request.preparation.previous,
                         preparation: prepared,
                     },
                 )?;
@@ -773,7 +769,7 @@ impl FleetRuntime {
         self: &Arc<Self>,
         ingress: Ingress,
         peer: PeerBinding,
-        request: PrepareRequest,
+        request: PreparedCandidate,
     ) -> Result<PreparedCandidate> {
         let Authority::Hub {
             predecessor: Some(previous),
@@ -790,9 +786,12 @@ impl FleetRuntime {
             return Err(FleetError::Denied);
         }
         self.with_hub(move |store, trust| {
-            store.update(|state| {
+            store.read(|state| {
                 ingress.require_peer(trust, Role::HubCandidate, &peer)?;
-                state.prepare(&request.previous, &request.id)
+                if !trust.owner_is_current(&request.actor) {
+                    return Err(FleetError::Denied);
+                }
+                state.confirm_preparation(&request)
             })
         })
         .await

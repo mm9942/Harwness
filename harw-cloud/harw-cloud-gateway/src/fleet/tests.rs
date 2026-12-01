@@ -81,7 +81,9 @@ fn fleet() -> Fleet {
     old.record_enrollment(&worker_peer, &worker.enrollment().unwrap())
         .unwrap();
     let mut candidate = HubJournal::candidate("fleet".into(), candidate_peer.clone()).unwrap();
-    let preparation = candidate.prepare(&expected, "prep").unwrap();
+    let preparation = candidate
+        .prepare_local(&expected, &admin("tenant"), "prep", [61; 32])
+        .unwrap();
     let request = TransferRequest {
         id: "move".into(),
         digest: [3; 32],
@@ -182,7 +184,10 @@ fn revoked_workers_remain_barrier_obligations_until_their_real_fence() {
         )
         .unwrap();
     let expected = fleet.old.active().unwrap().clone();
-    fleet.request.preparation = fleet.candidate.prepare(&expected, "after-revoke").unwrap();
+    fleet.request.preparation = fleet
+        .candidate
+        .prepare_local(&expected, &admin("tenant"), "after-revoke", [61; 32])
+        .unwrap();
     fleet.request.expected = expected;
     let intent = fleet.old.reserve(&admin("tenant"), fleet.request).unwrap();
     let mut retiring = assignment(&fleet.worker_peer);
@@ -396,11 +401,15 @@ fn a_competing_preparation_cannot_replace_the_sticky_candidate_intent() {
     let mut fleet = fleet();
     let expected = fleet.request.expected.clone();
     assert_eq!(
-        fleet.candidate.prepare(&expected, "competitor"),
+        fleet
+            .candidate
+            .prepare_local(&expected, &admin("tenant"), "competitor", [61; 32]),
         Err(FleetError::Conflict)
     );
     assert_eq!(
-        fleet.candidate.prepare(&expected, "prep"),
+        fleet
+            .candidate
+            .prepare_local(&expected, &admin("tenant"), "prep", [61; 32]),
         Ok(fleet.request.preparation)
     );
 }
@@ -425,7 +434,9 @@ fn beginning_a_handover_requires_the_actual_initiators_hosting_role() {
         .unwrap();
     let expected = fleet.old.active().unwrap().clone();
     let mut outsider = HubJournal::candidate("fleet".into(), outsider_peer).unwrap();
-    fleet.request.preparation = outsider.prepare(&expected, "other").unwrap();
+    fleet.request.preparation = outsider
+        .prepare_local(&expected, &admin("tenant"), "other", [61; 32])
+        .unwrap();
     fleet.request.expected = expected;
     assert_eq!(
         fleet.old.reserve(&admin("tenant"), fleet.request),
@@ -461,7 +472,10 @@ fn commit_prepared(fleet: &mut Fleet) -> (SurrenderDecision, CommitReceipt) {
 
 fn return_to_old(fleet: &mut Fleet) -> TransferRequest {
     let expected = fleet.candidate.active().unwrap().clone();
-    let preparation = fleet.old.prepare(&expected, "local-return").unwrap();
+    let preparation = fleet
+        .old
+        .prepare_local(&expected, &admin("tenant"), "local-return", [61; 32])
+        .unwrap();
     TransferRequest {
         id: "return".into(),
         digest: [77; 32],
@@ -510,7 +524,10 @@ fn a_terminal_fence_discharges_only_the_revoked_worker_from_the_next_transfer() 
         )
         .unwrap();
     let expected = fleet.old.active().unwrap().clone();
-    fleet.request.preparation = fleet.candidate.prepare(&expected, "after-revoke").unwrap();
+    fleet.request.preparation = fleet
+        .candidate
+        .prepare_local(&expected, &admin("tenant"), "after-revoke", [61; 32])
+        .unwrap();
     fleet.request.expected = expected;
     commit_prepared(&mut fleet);
     let next = return_to_old(&mut fleet);
@@ -630,5 +647,40 @@ fn revoked_pending_adoption_finishes_by_durable_retirement() {
             .unwrap()
             .obligations
             .is_empty()
+    );
+}
+
+#[test]
+fn a_pinned_service_cannot_confirm_preparation_until_its_local_device_has_prepared() {
+    let mut fleet = fleet();
+    let claimed = fleet.request.preparation.clone();
+    let mut missing = HubJournal::candidate("fleet".into(), fleet.candidate_peer.clone()).unwrap();
+    assert_eq!(
+        missing.confirm_preparation(&claimed),
+        Err(FleetError::Denied)
+    );
+    assert_eq!(
+        fleet.candidate.confirm_preparation(&claimed),
+        Ok(claimed.clone())
+    );
+    let mut forged = claimed.clone();
+    forged.nonce[0] ^= 1;
+    assert_eq!(
+        fleet.candidate.confirm_preparation(&forged),
+        Err(FleetError::Denied)
+    );
+    let mut other_device = claimed.actor.clone();
+    other_device.device = "other-device".into();
+    missing
+        .prepare_local(&claimed.previous, &other_device, &claimed.id, claimed.nonce)
+        .unwrap();
+    assert_eq!(
+        missing.confirm_preparation(&claimed),
+        Err(FleetError::Denied)
+    );
+    fleet.request.preparation.actor = other_device;
+    assert_eq!(
+        fleet.old.reserve(&admin("tenant"), fleet.request),
+        Err(FleetError::Denied)
     );
 }

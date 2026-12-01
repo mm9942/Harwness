@@ -46,6 +46,13 @@ pub enum CloudFleetAction {
         #[arg(long, value_hint = ValueHint::FilePath)]
         config: PathBuf,
     },
+    /// Prepare this host's independently enrolled hub role for an exact predecessor.
+    Prepare {
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        config: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
     /// Serve one provisioned local fleet role over its pinned Onion service.
     Serve {
         #[arg(long, value_hint = ValueHint::FilePath)]

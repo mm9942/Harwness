@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    HubBinding, Membership, MembershipChange, PeerBinding, Role, RoleGrant, WorkerEnrollment,
-    WorkerObligation,
+    HubBinding, Membership, MembershipChange, PeerBinding, PreparedCandidate, Role, RoleGrant,
+    WorkerEnrollment, WorkerObligation,
 };
 
 pub const STATUS_PATH: &str = "/v1/fleet/status";
@@ -35,9 +35,7 @@ pub struct MembershipRequest {
 #[serde(deny_unknown_fields)]
 pub struct BeginRequest {
     pub id: String,
-    pub preparation_id: String,
-    pub expected: HubBinding,
-    pub local_candidate: PeerBinding,
+    pub preparation: PreparedCandidate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,13 +86,6 @@ pub(super) struct ProbeReply {
     pub endpoint: PeerBinding,
     pub role: Role,
     pub enrolled_hub: Option<WorkerEnrollment>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PrepareRequest {
-    pub id: String,
-    pub previous: HubBinding,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

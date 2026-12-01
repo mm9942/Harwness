@@ -5,6 +5,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use harw_cloud_gateway::fleet::{
     FleetDialer, FleetRuntime, FleetTrust, HubBinding, HubJournal, HubStore, Member, PeerBinding,
     Role, WorkerJournal, WorkerStore, serve_fleet_onion,
@@ -40,6 +41,7 @@ struct Config {
     journal: PathBuf,
     local: Service,
     genesis_owner_device: Option<String>,
+    preparation_owner_device: Option<String>,
     tenant: Option<String>,
     predecessor: Option<ExpectedHub>,
     service_peers: Vec<Service>,
@@ -181,10 +183,17 @@ impl FleetTrust for Trust {
     }
 }
 
+enum Mode {
+    Provision,
+    Prepare(String),
+    Serve,
+}
+
 pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(), String> {
-    let (path, provision) = match action {
-        CloudFleetAction::Provision { config } => (config, true),
-        CloudFleetAction::Serve { config } => (config, false),
+    let (path, mode) = match action {
+        CloudFleetAction::Provision { config } => (config, Mode::Provision),
+        CloudFleetAction::Prepare { config, id } => (config, Mode::Prepare(id)),
+        CloudFleetAction::Serve { config } => (config, Mode::Serve),
     };
     let source = read_private(&path, CONFIG_LIMIT)
         .ok_or("select a bounded owner-private fleet configuration")?;
@@ -313,7 +322,7 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
                 "the AuthHub service key does not match the selected fleet role pin".into(),
             );
         }
-        let signer = AuthHubNodeSigner::new(Arc::new(HubSign(auth)), &local_id)
+        let signer = AuthHubNodeSigner::new(Arc::new(HubSign(auth.clone())), &local_id)
             .and_then(|signer| signer.with_self_check(public_key.clone()))
             .map_err(|_| "fleet service signer unavailable")?;
         let identity = NodeIdentity {
@@ -331,8 +340,15 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
             services,
             netsec: NetsecOwnerLifecycle::new(netsec),
         });
-        if provision {
-            return provision_journal(&config, &trust, local_binding, predecessor);
+        match mode {
+            Mode::Provision => {
+                return provision_journal(&config, &trust, local_binding, predecessor);
+            }
+            Mode::Prepare(id) => {
+                return prepare_local(&config, &trust, &auth, &local_binding, predecessor, &id)
+                    .await;
+            }
+            Mode::Serve => {}
         }
         let tor = OnionClient::launch(&OnionClientConfig::new(
             config.outbound_state,
@@ -418,5 +434,63 @@ fn provision_journal(
             );
         }
     }
+    Ok(())
+}
+
+async fn prepare_local(
+    config: &Config,
+    trust: &Trust,
+    auth: &AuthHubClient,
+    local: &PeerBinding,
+    previous: Option<HubBinding>,
+    id: &str,
+) -> Result<(), String> {
+    if config.local.role != Role::HubCandidate {
+        return Err("fleet preparation requires the local hub candidate role".into());
+    }
+    let previous =
+        previous.ok_or("fleet preparation requires the exactly pinned current predecessor")?;
+    let selected = config
+        .preparation_owner_device
+        .as_deref()
+        .ok_or("select the current local enrolled Owner device")?;
+    let device =
+        DeviceId::try_from_str(selected).map_err(|_| "invalid enrolled fleet owner device")?;
+    let actor = trust
+        .registry
+        .fleet_owner_for_device(&device)
+        .ok_or("the local device needs current Owner enrollment")?;
+    let device_key = KeyRef::latest(NODE_IDENTITY_NAMESPACE, &actor.node)
+        .map_err(|_| "invalid local device custody reference")?;
+    let public = auth
+        .public_key(&device_key)
+        .await
+        .map_err(|_| "the enrolled device key must be held by the local AuthHub")?;
+    if node_key_fingerprint(&public.into_vec()) != Some(actor.fingerprint)
+        || actor.fingerprint == local.fingerprint
+        || actor.node == local.node
+    {
+        return Err(
+            "local device custody and independent hub-role custody do not match enrollment".into(),
+        );
+    }
+    let store =
+        HubStore::open(&config.journal, &config.fleet, local).map_err(|error| error.to_string())?;
+    let mut nonce = [0; 32];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "could not generate a fleet preparation nonce")?;
+    let prepared = store
+        .update(|journal| {
+            if !trust.owner_is_current(&actor) {
+                return Err(harw_cloud_gateway::fleet::FleetError::Denied);
+            }
+            journal.prepare_local(&previous, &actor, id, nonce)
+        })
+        .map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string(&prepared).map_err(|_| "could not encode fleet preparation")?
+    );
     Ok(())
 }

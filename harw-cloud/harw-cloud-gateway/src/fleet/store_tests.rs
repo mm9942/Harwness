@@ -32,6 +32,17 @@ fn binding(name: &str, fingerprint: u8) -> PeerBinding {
     }
 }
 
+fn admin(tenant: &str) -> Member {
+    Member {
+        tenant: tenant.into(),
+        user: "user".into(),
+        device: "device".into(),
+        node: "owner".into(),
+        fingerprint: [42; 32],
+        issued_revision: 1,
+    }
+}
+
 #[test]
 fn reopen_requires_pinned_local_identity_and_does_not_create_authority() {
     let scratch = Scratch::new();
@@ -71,22 +82,32 @@ fn reopened_hubs_have_one_writer_and_rejected_mutation_leaves_no_receipt() {
     let second = HubStore::open(&path, "fleet", &pin).unwrap();
     let applied = first.update::<()>(|state| {
         assert_eq!(second.read(|_| Ok(())), Err(FleetError::Unavailable));
-        state.prepare(&predecessor, "failed")?;
+        state.prepare_local(&predecessor, &admin("tenant"), "failed", [61; 32])?;
         Err(FleetError::Denied)
     });
     assert_eq!(applied, Err(FleetError::Denied));
     let prepared = second
-        .update(|state| state.prepare(&predecessor, "success"))
+        .update(|state| state.prepare_local(&predecessor, &admin("tenant"), "success", [61; 32]))
         .unwrap();
     drop(first);
     drop(second);
     let reopened = HubStore::open(&path, "fleet", &pin).unwrap();
     assert_eq!(
-        reopened.update(|state| state.prepare(&predecessor, "success")),
+        reopened.update(|state| state.prepare_local(
+            &predecessor,
+            &admin("tenant"),
+            "success",
+            [61; 32]
+        )),
         Ok(prepared)
     );
     assert_eq!(
-        reopened.update(|state| state.prepare(&predecessor, "failed")),
+        reopened.update(|state| state.prepare_local(
+            &predecessor,
+            &admin("tenant"),
+            "failed",
+            [61; 32]
+        )),
         Err(FleetError::Conflict)
     );
 }
@@ -108,18 +129,28 @@ fn publication_after_path_replacement_updates_only_the_locked_directory() {
         .update(|record| {
             fs::rename(&path, &moved).unwrap();
             HubStore::provision(&path, state).unwrap();
-            record.prepare(&predecessor, "durable")
+            record.prepare_local(&predecessor, &admin("tenant"), "durable", [61; 32])
         })
         .unwrap();
     let locked = HubStore::open(&moved, "fleet", &pin).unwrap();
     let replacement = HubStore::open(&path, "fleet", &pin).unwrap();
     assert_eq!(
-        locked.update(|record| record.prepare(&predecessor, "durable")),
+        locked.update(|record| record.prepare_local(
+            &predecessor,
+            &admin("tenant"),
+            "durable",
+            [61; 32]
+        )),
         Ok(prepared)
     );
     assert!(
         replacement
-            .update(|record| record.prepare(&predecessor, "different"))
+            .update(|record| record.prepare_local(
+                &predecessor,
+                &admin("tenant"),
+                "different",
+                [61; 32]
+            ))
             .is_ok()
     );
 }
