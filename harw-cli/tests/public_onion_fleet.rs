@@ -2,6 +2,8 @@
 //! Run the ignored test only where the embedded Tor clients can publish and dial.
 
 #![cfg(all(target_os = "linux", feature = "onion-fleet"))]
+// The full multi-host SDK scenario exceeds the default type-query depth.
+#![recursion_limit = "256"]
 
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
