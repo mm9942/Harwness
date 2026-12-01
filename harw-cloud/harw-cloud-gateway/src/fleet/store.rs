@@ -1,16 +1,17 @@
 //! Private, host-local coordination state. State and receipt publication share
 //! one pinned writer lock and one file/parent durability boundary.
 
-use std::fs::{self, DirBuilder, File, TryLockError};
+use std::ffi::OsStr;
+use std::fs::{File, TryLockError};
 use std::io::Read;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
-    ensure_private_regular, open_beneath, open_dir_nofollow, same_file_at,
-    write_atomic_with_outcome,
+    ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow, same_file_at,
+    write_atomic_at_with_outcome,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -84,12 +85,13 @@ impl<T: JournalState> PrivateJournal<T> {
         let parent = root.parent().ok_or(FleetError::Invalid)?;
         let parent = File::from(open_dir_nofollow(parent).map_err(|_| FleetError::Unavailable)?);
         ensure_owned_directory(&parent).map_err(|_| FleetError::Unavailable)?;
-        DirBuilder::new()
-            .mode(0o700)
-            .create(root)
-            .map_err(|_| FleetError::Unavailable)?;
+        let name = Path::new(root.file_name().ok_or(FleetError::Invalid)?);
+        if !mkdir_at(parent.as_fd(), name, 0o700).map_err(|_| FleetError::Unavailable)? {
+            return Err(FleetError::Unavailable);
+        }
+        let dir = open_dir_at(parent.as_fd(), name).map_err(|_| FleetError::Unavailable)?;
         let (fleet, local) = initial.identity();
-        let journal = Self::handles(root, fleet, local, true)?;
+        let journal = Self::handles(root, dir, fleet, local, true)?;
         {
             let locked = journal.lock()?;
             locked
@@ -106,7 +108,11 @@ impl<T: JournalState> PrivateJournal<T> {
     /// The caller obtains the local binding from its own service configuration
     /// and key custody. Imported metadata never selects the local identity.
     pub fn open(root: &Path, fleet: &str, local: &PeerBinding) -> Result<Self> {
-        let journal = Self::handles(root, fleet, local, false)?;
+        if !root.is_absolute() {
+            return Err(FleetError::Invalid);
+        }
+        let dir = File::from(open_dir_nofollow(root).map_err(|_| FleetError::Unavailable)?);
+        let journal = Self::handles(root, dir, fleet, local, false)?;
         journal.read(|_| Ok(()))?;
         Ok(journal)
     }
@@ -138,11 +144,13 @@ impl<T: JournalState> PrivateJournal<T> {
         Ok(result)
     }
 
-    fn handles(root: &Path, fleet: &str, local: &PeerBinding, create: bool) -> Result<Self> {
-        if !root.is_absolute() {
-            return Err(FleetError::Invalid);
-        }
-        let dir = File::from(open_dir_nofollow(root).map_err(|_| FleetError::Unavailable)?);
+    fn handles(
+        root: &Path,
+        dir: File,
+        fleet: &str,
+        local: &PeerBinding,
+        create: bool,
+    ) -> Result<Self> {
         check_directory(&dir)?;
         let access = if create {
             OpenMode {
@@ -237,9 +245,9 @@ impl<T: JournalState> PrivateJournal<T> {
         if bytes.len() > MAX_BYTES {
             return Err(FleetError::Capacity);
         }
-        self.current_dir()?;
-        let outcome = write_atomic_with_outcome(
-            &self.root.join(RECORD),
+        let outcome = write_atomic_at_with_outcome(
+            self.dir.as_fd(),
+            OsStr::new(RECORD),
             &bytes,
             AtomicWriteOptions::private(),
         )

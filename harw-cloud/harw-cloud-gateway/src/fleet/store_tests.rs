@@ -90,3 +90,36 @@ fn reopened_hubs_have_one_writer_and_rejected_mutation_leaves_no_receipt() {
         Err(FleetError::Conflict)
     );
 }
+
+#[test]
+fn publication_after_path_replacement_updates_only_the_locked_directory() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("coordinator");
+    let moved = scratch.0.join("pinned");
+    let pin = binding("hub", 4);
+    let predecessor = HubBinding {
+        endpoint: binding("old", 5),
+        generation: 1,
+        revision: 1,
+    };
+    let state = HubJournal::candidate("fleet".into(), pin.clone()).unwrap();
+    let original = HubStore::provision(&path, state.clone()).unwrap();
+    let prepared = original
+        .update(|record| {
+            fs::rename(&path, &moved).unwrap();
+            HubStore::provision(&path, state).unwrap();
+            record.prepare(&predecessor, "durable")
+        })
+        .unwrap();
+    let locked = HubStore::open(&moved, "fleet", &pin).unwrap();
+    let replacement = HubStore::open(&path, "fleet", &pin).unwrap();
+    assert_eq!(
+        locked.update(|record| record.prepare(&predecessor, "durable")),
+        Ok(prepared)
+    );
+    assert!(
+        replacement
+            .update(|record| record.prepare(&predecessor, "different"))
+            .is_ok()
+    );
+}
