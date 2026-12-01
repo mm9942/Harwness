@@ -201,9 +201,11 @@ impl OperatorCommandService {
         let device = identity.device.clone();
         *table.sockets.entry(device.clone()).or_default() += 1;
         Ok(OperatorCommandAccess {
-            service: Arc::clone(self),
-            identity,
-            current,
+            authority: CommandAuthority {
+                service: Arc::clone(self),
+                identity,
+                current,
+            },
             _permit: Arc::new(SocketPermit {
                 service: Arc::clone(self),
                 device,
@@ -232,13 +234,51 @@ impl Drop for SocketPermit {
 
 #[derive(Clone)]
 pub struct OperatorCommandAccess {
-    service: Arc<OperatorCommandService>,
-    identity: TerminalIdentity,
-    current: Arc<dyn Fn() -> bool + Send + Sync>,
+    authority: CommandAuthority,
     _permit: Arc<SocketPermit>,
 }
 
 impl OperatorCommandAccess {
+    pub fn ready(&self) -> Result<Vec<ProfileInfo>, Refusal> {
+        self.authority.ready()
+    }
+
+    pub fn submit(
+        &self,
+        spec: CommandSpec,
+        receipt: Receipt,
+    ) -> Result<OperatorCommandSubmission, Refusal> {
+        self.authority.submit(spec, receipt)
+    }
+
+    pub fn status(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
+        self.authority.status(receipt)
+    }
+
+    pub fn cancel(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
+        self.authority.cancel(receipt)
+    }
+
+    pub fn progress(
+        &self,
+        run: &OperatorCommandRun,
+        stdout: u64,
+        stderr: u64,
+    ) -> Result<OperatorCommandProgress, Refusal> {
+        self.authority.progress(run, stdout, stderr)
+    }
+}
+
+/// A detached execution owns its policy/recovery and job quota, never the
+/// socket admission permit belonging to the actual WebSocket handler.
+#[derive(Clone)]
+struct CommandAuthority {
+    service: Arc<OperatorCommandService>,
+    identity: TerminalIdentity,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl CommandAuthority {
     fn revision(&self, profile: &str) -> Result<u64, Refusal> {
         if !(self.current)() || !self.service.profiles.contains_key(profile) {
             return Err(Refusal::Denied);
@@ -451,9 +491,82 @@ impl OperatorCommandAccess {
     fn execute(&self, key: &str, run: &OperatorCommandRun, profile: &Profile, revision: u64) {
         let done = self.execute_inner(key, run, profile, revision);
         self.finish(key, run, done.0, done.1, done.2);
-        if let Ok(mut table) = self.service.table.lock() {
-            table.active.remove(key);
+        // An unknown cleanup still owns its node/device quota. The launcher
+        // independently fences and reaps this exact custody/lease; never
+        // interpret a lost reply as proof that its process has disappeared.
+        while !self.retire_cleaned(key, run, profile) {
+            std::thread::sleep(Duration::from_secs(1));
         }
+    }
+
+    fn retire_cleaned(&self, key: &str, run: &OperatorCommandRun, profile: &Profile) -> bool {
+        self.retire_cleaned_with(key, run, |recovery| try_recover(profile, recovery))
+    }
+
+    fn retire_cleaned_with(
+        &self,
+        key: &str,
+        run: &OperatorCommandRun,
+        cleanup: impl FnOnce(&Recovery) -> bool,
+    ) -> bool {
+        if !self.reconcile_cleanup(key, run, cleanup) {
+            return false;
+        }
+        let Ok(mut table) = self.service.table.lock() else {
+            self.service
+                .journal_unavailable
+                .store(true, Ordering::Release);
+            return false;
+        };
+        if table
+            .active
+            .get(key)
+            .is_some_and(|active| !std::ptr::eq(active.as_ref(), run))
+        {
+            self.service
+                .journal_unavailable
+                .store(true, Ordering::Release);
+            return false;
+        }
+        table.active.remove(key);
+        true
+    }
+
+    fn reconcile_cleanup(
+        &self,
+        key: &str,
+        run: &OperatorCommandRun,
+        cleanup: impl FnOnce(&Recovery) -> bool,
+    ) -> bool {
+        let recovery = match run.inner.lock() {
+            Ok(data) => data.record.recovery.clone(),
+            Err(_) => {
+                self.service
+                    .journal_unavailable
+                    .store(true, Ordering::Release);
+                return false;
+            }
+        };
+        let Some(recovery) = recovery else {
+            return true;
+        };
+        if !cleanup(&recovery) {
+            return false;
+        }
+        let Ok(mut data) = run.inner.lock() else {
+            self.service
+                .journal_unavailable
+                .store(true, Ordering::Release);
+            return false;
+        };
+        // Keep the uncertain command outcome. Cleanup confirmation proves
+        // containment completion, never that the command had no effects.
+        let retained = data.record.recovery.take();
+        if self.service.persist(key, &data.record).is_err() {
+            data.record.recovery = retained;
+            return false;
+        }
+        true
     }
 
     fn execute_inner(
@@ -681,11 +794,30 @@ fn recover(
     profiles: &BTreeMap<String, Profile>,
     node: &NodeId,
 ) -> io::Result<usize> {
+    recover_with(journal, profiles, node, try_recover)
+}
+
+fn recover_with(
+    journal: &State,
+    profiles: &BTreeMap<String, Profile>,
+    node: &NodeId,
+    mut cleanup: impl FnMut(&Profile, &Recovery) -> bool,
+) -> io::Result<usize> {
     let mut rows = Vec::new();
-    for row in journal.records::<Record>()? {
-        let (key, record) = row?;
-        if rows.len() >= MAX_RECEIPTS
-            || record.owner.node != *node
+    let mut unresolved = false;
+    for (index, row) in journal.records::<Record>()?.enumerate() {
+        if index >= MAX_RECEIPTS {
+            unresolved = true;
+            break;
+        }
+        let (key, record) = match row {
+            Ok(row) => row,
+            Err(_) => {
+                unresolved = true;
+                continue;
+            }
+        };
+        if record.owner.node != *node
             || record.revision == 0
             || !record.status.is_valid()
             || key != record_key(&record.owner, &record.status.receipt)?
@@ -694,29 +826,34 @@ fn recover(
                 .as_ref()
                 .is_some_and(|lease| !state::valid_id(&lease.id))
         {
-            return Err(io::Error::other("invalid operator command journal"));
+            unresolved = true;
+            continue;
         }
         rows.push((key, record));
     }
     let count = rows.len();
-    let mut recoveries = 0;
     for (key, mut record) in rows {
         if !record.status.state.is_final() {
             record.status.state = CommandState::OutcomeUnknown;
-            journal.put(&key, &record)?;
+            unresolved |= journal.put(&key, &record).is_err();
         }
-        if let (Some(lease), Some(profile)) =
-            (&record.recovery, profiles.get(&record.status.profile))
-            && recoveries < MAX_JOBS
-        {
-            recoveries += 1;
-            if try_recover(profile, lease) {
-                record.recovery = None;
-                journal.put(&key, &record)?;
+        if let Some(lease) = &record.recovery {
+            match profiles.get(&record.status.profile) {
+                Some(profile) if cleanup(profile, lease) => {
+                    record.recovery = None;
+                    unresolved |= journal.put(&key, &record).is_err();
+                }
+                _ => unresolved = true,
             }
         }
     }
-    Ok(count)
+    if unresolved {
+        Err(io::Error::other(
+            "operator command recovery remains unconfirmed",
+        ))
+    } else {
+        Ok(count)
+    }
 }
 
 pub struct OperatorCommandSubmission {

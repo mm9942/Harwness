@@ -270,7 +270,7 @@ fn cancellation_and_revised_grants_stop_pending_work_before_any_launcher_contact
         .expect("durable cancel request");
     assert_eq!(persisted.status.state, CommandState::Cancelling);
     assert_eq!(
-        access.execute_inner(&key, &run, profile, 1).0,
+        access.authority.execute_inner(&key, &run, profile, 1).0,
         CommandState::Cancelled
     );
     gateway
@@ -278,7 +278,7 @@ fn cancellation_and_revised_grants_stop_pending_work_before_any_launcher_contact
         .grants
         .replace(2, vec![Gateway::grant(&gateway.owner)])?;
     assert_eq!(
-        access.execute_inner(&key, &run, profile, 1).0,
+        access.authority.execute_inner(&key, &run, profile, 1).0,
         CommandState::Revoked
     );
     assert!(matches!(access.status(&receipt), Err(Refusal::Denied)));
@@ -296,14 +296,17 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
         writes.set(writes.get() + 1);
         Ok(())
     };
-    assert_eq!(access.authorize_gate(&run, profile, 1, send), Ok(()));
+    assert_eq!(
+        access.authority.authorize_gate(&run, profile, 1, send),
+        Ok(())
+    );
     assert_eq!(writes.get(), 1);
     run.inner
         .lock()
         .map_err(|_| io::Error::other("fixture state unavailable"))?
         .stop = Some(CommandState::Cancelled);
     assert_eq!(
-        access.authorize_gate(&run, profile, 1, send),
+        access.authority.authorize_gate(&run, profile, 1, send),
         Err(Refusal::Busy)
     );
     run.inner
@@ -315,7 +318,7 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
         .grants
         .replace(2, vec![Gateway::grant(&gateway.owner)])?;
     assert_eq!(
-        access.authorize_gate(&run, profile, 1, send),
+        access.authority.authorize_gate(&run, profile, 1, send),
         Err(Refusal::Denied)
     );
     assert_eq!(writes.get(), 1);
@@ -352,5 +355,256 @@ fn a_separately_granted_identity_cannot_observe_the_original_live_run() -> io::R
         .revision = 2;
     assert!(matches!(access.progress(&run, 0, 0), Err(Refusal::Denied)));
     assert!(matches!(access.status(&receipt), Err(Refusal::NotFound)));
+    Ok(())
+}
+
+fn seed_owned_recovery(gateway: &Gateway) -> io::Result<String> {
+    let (key, run) = gateway.seed_pending(command_receipt(&gateway.specification()))?;
+    let mut data = run
+        .inner
+        .lock()
+        .map_err(|_| io::Error::other("fixture lock"))?;
+    data.record.recovery = Some(Recovery {
+        profile: gateway.service.profiles["maintenance"]
+            .fingerprint()
+            .map_err(|_| io::Error::other("fixture profile"))?,
+        custody: [7; 32],
+        id: "1234567890abcdef1234567890abcdef".into(),
+    });
+    gateway.service.journal.put(&key, &data.record)?;
+    Ok(key)
+}
+
+#[test]
+fn unavailable_launcher_cannot_establish_recovery_readiness() -> io::Result<()> {
+    let gateway = Gateway::new()?;
+    let key = seed_owned_recovery(&gateway)?;
+    assert!(
+        recover(
+            &gateway.service.journal,
+            &gateway.service.profiles,
+            &gateway.owner.node
+        )
+        .is_err()
+    );
+    let record: Record = gateway
+        .service
+        .journal
+        .get(&key)?
+        .expect("retained receipt");
+    assert!(
+        record.recovery.is_some(),
+        "uncertain owned process must retain cleanup authority"
+    );
+    assert_eq!(record.status.state, CommandState::OutcomeUnknown);
+    Ok(())
+}
+
+#[test]
+fn removing_profile_cannot_hide_an_owned_recovery() -> io::Result<()> {
+    let gateway = Gateway::new()?;
+    let key = seed_owned_recovery(&gateway)?;
+    assert!(
+        recover(
+            &gateway.service.journal,
+            &BTreeMap::new(),
+            &gateway.owner.node
+        )
+        .is_err()
+    );
+    let record: Record = gateway
+        .service
+        .journal
+        .get(&key)?
+        .expect("retained receipt");
+    assert!(record.recovery.is_some());
+    Ok(())
+}
+
+#[test]
+fn recovery_visits_every_owned_lease_and_preserves_only_unconfirmed_custody() -> io::Result<()> {
+    let gateway = Gateway::new()?;
+    let profile = &gateway.service.profiles["maintenance"];
+    let mut keys = Vec::new();
+    // Historical/restart records are not bounded by the current concurrency
+    // limit. Each must still be reconciled, including after an earlier failure.
+    for index in 1..=MAX_JOBS + 1 {
+        let receipt = Receipt {
+            request_id: format!("{index:032x}"),
+            digest: command_receipt(&gateway.specification()).digest,
+        };
+        let (key, run) = gateway.seed_pending(receipt)?;
+        let mut data = run
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("fixture lock"))?;
+        data.record.recovery = Some(Recovery {
+            profile: profile
+                .fingerprint()
+                .map_err(|_| io::Error::other("fixture profile"))?,
+            custody: [7; 32],
+            id: format!("{index:032x}"),
+        });
+        gateway.service.journal.put(&key, &data.record)?;
+        keys.push(key);
+    }
+    let failed = format!("{:032x}", 1);
+    let mut visited = BTreeSet::new();
+    let result = recover_with(
+        &gateway.service.journal,
+        &gateway.service.profiles,
+        &gateway.owner.node,
+        |_, lease| {
+            visited.insert(lease.id.clone());
+            lease.id != failed
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(visited.len(), MAX_JOBS + 1);
+    let mut pending = 0;
+    for key in keys {
+        let record: Record = gateway
+            .service
+            .journal
+            .get(&key)?
+            .expect("receipt retained");
+        assert_eq!(record.status.state, CommandState::OutcomeUnknown);
+        pending += usize::from(record.recovery.is_some());
+    }
+    assert_eq!(pending, 1);
+    Ok(())
+}
+
+#[test]
+fn malformed_record_does_not_skip_other_owned_cleanup() -> io::Result<()> {
+    let gateway = Gateway::new()?;
+    let key = seed_owned_recovery(&gateway)?;
+    gateway.service.journal.put(
+        "ffffffffffffffffffffffffffffffff",
+        &serde_json::json!({"invalid_record": true}),
+    )?;
+    let mut visited = false;
+    assert!(
+        recover_with(
+            &gateway.service.journal,
+            &gateway.service.profiles,
+            &gateway.owner.node,
+            |_, _| {
+                visited = true;
+                true
+            },
+        )
+        .is_err()
+    );
+    assert!(visited);
+    let record: Record = gateway
+        .service
+        .journal
+        .get(&key)?
+        .expect("receipt retained");
+    assert!(record.recovery.is_none());
+    Ok(())
+}
+
+#[test]
+fn live_quota_waits_for_exact_launcher_cleanup_without_claiming_no_effect() -> io::Result<()> {
+    let gateway = Gateway::new()?;
+    let key = seed_owned_recovery(&gateway)?;
+    let record: Record = gateway.service.journal.get(&key)?.expect("pending receipt");
+    let run = Arc::new(OperatorCommandRun {
+        device: gateway.owner.device.clone(),
+        inner: Mutex::new(RunData {
+            record,
+            stop: None,
+            capture: Capture::default(),
+        }),
+    });
+    gateway
+        .service
+        .table
+        .lock()
+        .map_err(|_| io::Error::other("fixture lock"))?
+        .active
+        .insert(key.clone(), Arc::clone(&run));
+    let access = gateway.access().expect("fixture authorization");
+    let profile = &gateway.service.profiles["maintenance"];
+    access
+        .authority
+        .finish(&key, &run, CommandState::OutcomeUnknown, None, false);
+    assert!(!access.authority.retire_cleaned_with(&key, &run, |_| false));
+    assert_eq!(
+        gateway
+            .service
+            .table
+            .lock()
+            .map_err(|_| io::Error::other("fixture lock"))?
+            .active
+            .len(),
+        1
+    );
+    // Inject only the trusted launcher's cleanup decision. This fixture
+    // exercises the actual durable quota/outcome owner, not kernel cleanup.
+    let mut acknowledgements = 0;
+    assert!(
+        access
+            .authority
+            .retire_cleaned_with(&key, &run, |recovery| {
+                assert_eq!(
+                    recovery.profile,
+                    profile.fingerprint().expect("fixture profile")
+                );
+                assert_eq!(recovery.custody, [7; 32]);
+                assert_eq!(recovery.id, "1234567890abcdef1234567890abcdef");
+                acknowledgements += 1;
+                true
+            })
+    );
+    assert_eq!(acknowledgements, 1);
+    assert!(
+        gateway
+            .service
+            .table
+            .lock()
+            .map_err(|_| io::Error::other("fixture lock"))?
+            .active
+            .is_empty()
+    );
+    let record: Record = gateway
+        .service
+        .journal
+        .get(&key)?
+        .expect("uncertain receipt retained");
+    assert_eq!(record.status.state, CommandState::OutcomeUnknown);
+    assert!(record.recovery.is_none());
+    Ok(())
+}
+
+#[test]
+fn detached_command_authority_retains_no_socket_admission_permit() -> io::Result<()> {
+    let gateway = Gateway::new()?;
+    let access = gateway.access().expect("fixture authorization");
+    let lease_authority = access.authority.clone();
+    assert_eq!(
+        gateway
+            .service
+            .table
+            .lock()
+            .map_err(|_| io::Error::other("fixture lock"))?
+            .sockets
+            .values()
+            .sum::<usize>(),
+        1
+    );
+    drop(access);
+    assert!(
+        gateway
+            .service
+            .table
+            .lock()
+            .map_err(|_| io::Error::other("fixture lock"))?
+            .sockets
+            .is_empty()
+    );
+    assert_eq!(lease_authority.revision("maintenance"), Ok(1));
     Ok(())
 }
