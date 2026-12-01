@@ -9,12 +9,12 @@
 | A0 integration | All 30 upstream commits integrated; D1/SDK, D3 initial owner, four mobile fixes, C04 and initial C06 also composed | Merge coherent reviewed candidates and validate the combined graph |
 | D1 hardening | Reviewed slice, 1738 original affected tests, focused corrections and 18 installer tests | Descriptor-free live filesystem foundation, actual S2 producer and kernel/upgrade acceptance remain |
 | D2 sensors | Existing observations and new v4 producer; completeness defect under correction | Complete attribution, application event seams and actual overflow/export coverage |
-| D3 owner/triage | Existing inbox/journal; server correction branch extends it | Trusted descriptors/host identity, host-global lifecycle, safe cursors, real bounded model worker and durable terminal verdict recovery |
+| D3 owner/triage | Reviewed final owner/triage corrections integrated; independent local CLI inbox/answer and real foreign-UID refusal verified | Local TUI consumer, deployment and full platform acceptance remain |
 | D4 defense | Existing building blocks; full independent composition open | Escalator, approval, nft reconciliation, Warden factory and disposable-VM proof |
-| T1/T2 backend | PTY and lease code; latest 45 focused tests plus three exact runtime regressions passed | Feature-enabled listener check passed; independent review found remaining recovery/custody corrections. Full delegated cgroup/revocation/restart/live Onion acceptance remains |
-| T3 clients | Open | CLI raw-mode RAII, real TUI terminal and Android emulator/lifecycle |
-| C1 commands | Open | Separately authorized human command port, durable outcomes, bounded streams and cancellation |
-| R1/R2 tools | Open | Genuine enrolled agent principals and mixed local/remote ToolHost composition |
+| T1/T2 backend | Four reviewed correction rounds integrated through eca65ab1, including state custody, exact process recovery, inaccessible/deep workspace cleanup and retained tombstones; common selected source graph check passed at3fd80cb4 | Full delegated cgroup/revocation/restart/live Onion acceptance and packaging remain; no live kernel proof from stand-in cgroup files |
+| T3 clients | Public Rust/SDK/CLI and actual multiwindow ChatApp source integrated; full receipt visibility and queued-focus corrections integrated at99336aae | Compose/check the newest UI correction; native Android bridge/emulator/lifecycle and live PTY acceptance remain |
+| C1 commands | Isolated human-command protocol/launcher/broker/SDK/CLI source at c76bd68a+79d9303e; root reproduced and is correcting unconfirmed-recovery readiness/quota and ambiguous pin selection | Finish recovery review/native validation, integrate exact client-plane listener admission with distinct drain/revocation, then common clients, packaging and kernel acceptance |
+| R1/R2 tools | Isolated R1 read-only export/authority and actual pinned TLS+WS fixture passed at9ef75da8; scoped-provider and real mixed runtime integration passed separately | Independently reviewed internal-plane app/SDK/CLI composition, actual job/lineage authority, common feature graph and platform acceptance remain |
 | U1 views | Partial Android Security Center and in-progress mobile fixes | Scope/navigation/answer recovery/paging, complete read models and source/job correlation |
 | V1 acceptance | Open | Exact merged tests/gates, native bindings, Linux VM, physical Android and artifact provenance |
 
@@ -29,6 +29,8 @@ C01–C03 have initial source implementations, with runtime/provider verificatio
 M1–M5 remain partial and under correction, including isolated optional DoD transport, native scope fencing, navigation, durable ambiguous-answer recovery and complete replay/paging. Pure JVM fixtures are useful evidence; stub-assisted typechecks do not establish generated UniFFI or an Android product build. M6 per-device FCM remains gated by explicit consent and relay/deployment review. M7 depends on source-isolated multi-node integration. M8 depends on independently verified defense outcomes; the phone never signs Warden authority in this release.
 
 Sol-6.2 lanes now cover server/local operator, terminal SDK/CLI/TUI clients and independent terminal review; the mobile implementation is integrated with native paired-check evidence. No new signed release APK, OTA publication or production enablement has been completed for this PR. A signed candidate may be built for acceptance once implementation is coherent; publication requires the release gates.
+
+The common graph at3fd80cb4 passed the selected locked offline CLI/SDK/TUI/host test-target check and actual local DoD CLI tests. The resulting CLI ELF also passed its ignored real different-UID Unix-peer fixture, verifying refusal before HTTP/answer bytes. See the shared common verification record. Later99336aae UI changes, isolated C1/R1 and PR178 source are not covered by that older exact-head check; counts from separate runs must not be added as one suite.
 
 ## User-added PR178
 
