@@ -5632,6 +5632,7 @@ fn dock_test_running_agent(app: &mut ChatApp, id: &str, role: &str) {
             estimated_next_tokens: None,
             threshold_tokens: None,
             reserve_tokens: None,
+            diagnostics: None,
         }),
     };
     app.agent_monitor.apply(&event);
