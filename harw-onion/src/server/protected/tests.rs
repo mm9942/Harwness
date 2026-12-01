@@ -143,13 +143,14 @@ async fn roles_on_one_physical_generation_keep_independent_lifetimes() -> TestRe
 
 #[tokio::test]
 async fn retirement_wakes_both_existing_read_and_write_without_relay_activity() -> TestResult {
-    use futures::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::oneshot;
-    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::oneshot,
+    };
 
     let lifetime = CancellationToken::new();
     let (io, _peer) = tokio::io::duplex(1);
-    let (mut reader, mut writer) = RoleStream::new(Box::pin(io.compat()), &lifetime).split();
+    let (mut reader, mut writer) = tokio::io::split(RoleStream::new(Box::pin(io), &lifetime));
     // Saturate the write direction and leave the remote side entirely idle.
     writer.write_all(b"x").await?;
 
@@ -158,7 +159,11 @@ async fn retirement_wakes_both_existing_read_and_write_without_relay_activity() 
         let mut bytes = [0; 1];
         let pending = reader.read(&mut bytes);
         tokio::pin!(pending);
-        assert!(futures::poll!(&mut pending).is_pending());
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
         read_entered.send(()).unwrap();
         pending.await
     });
@@ -166,7 +171,11 @@ async fn retirement_wakes_both_existing_read_and_write_without_relay_activity() 
     let write = tokio::spawn(async move {
         let pending = writer.write(b"y");
         tokio::pin!(pending);
-        assert!(futures::poll!(&mut pending).is_pending());
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
         write_entered.send(()).unwrap();
         pending.await
     });
@@ -178,5 +187,51 @@ async fn retirement_wakes_both_existing_read_and_write_without_relay_activity() 
         let result = tokio::time::timeout(Duration::from_secs(1), operation).await??;
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotConnected));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mounted_role_keeps_only_weak_client_and_never_switches_publications() -> TestResult {
+    use crate::{OnionClientConfig, client::vpn::protected_publisher_client};
+
+    let dir = tempfile::tempdir()?;
+    let mut config = OnionServerConfig::new(dir.path().join("state"), dir.path().join("cache"));
+    let target = OnionServer::provision_identity(&config)?;
+    config.expected_locator = Some(target.clone());
+    let protector = Arc::new(CountProtection::default());
+    let (network_owner, network) =
+        ProtectedOnionNetworkOwner::new(NonZeroU64::MIN, protector.clone());
+    let role = ProtectedOnionRole::new(config.clone(), network)?;
+    let old = role.outbound();
+    let client = protected_publisher_client(
+        &OnionClientConfig::new(config.state_dir.clone(), config.cache_dir.clone()),
+        protector.clone(),
+        old.lifetime().clone(),
+    )?;
+    let count = Arc::strong_count(&client);
+    let (_publisher_owner, publication) = crate::publication::PublicationOwner::new_scoped(
+        OnionServiceId::new("test-role")?,
+        OnionPlane::Client,
+        target.clone(),
+        LocatorGeneration::FIRST,
+        Some(old.lifetime().clone()),
+    )?;
+    old.attach(&client, &publication)?;
+    assert!(old.is_live());
+    assert_eq!(Arc::strong_count(&client), count);
+    assert!(old.attach(&client, &publication).is_err());
+
+    network_owner.retire();
+    old.retired().await;
+    assert!(!publication.is_live());
+    let generation = NonZeroU64::MIN.checked_add(1).unwrap();
+    let (_next_owner, next) = ProtectedOnionNetworkOwner::new(generation, protector);
+    let next_role = ProtectedOnionRole::new(config, next)?;
+    assert!(!next_role.outbound().is_live());
+    assert!(old.attach(&client, &publication).is_err());
+    assert!(matches!(
+        old.dial_peer(&target, Duration::from_secs(1)).await,
+        Err(OnionError::RelayNetworkRetired)
+    ));
     Ok(())
 }

@@ -54,8 +54,8 @@ pub use server::{
 
 #[cfg(all(unix, feature = "protected-service"))]
 pub use server::{
-    ProtectedOnionNetwork, ProtectedOnionNetworkOwner, ProtectedOnionPublisher,
-    ProtectedPublisherRetirement, ProtectedPublisherStatus,
+    ProtectedOnionNetwork, ProtectedOnionNetworkOwner, ProtectedOnionPublisher, ProtectedOnionRole,
+    ProtectedOnionRoleClient, ProtectedPublisherRetirement, ProtectedPublisherStatus,
 };
 
 /// Virtual port an onion service listens on unless configured otherwise.

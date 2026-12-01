@@ -22,7 +22,8 @@ use harw_onion::{
 };
 #[cfg(feature = "hub-fleet-protected-service")]
 use harw_onion::{
-    OnionServiceId, ProtectedOnionNetwork, ProtectedOnionPublisher, rotation::LocatorGeneration,
+    OnionServiceId, ProtectedOnionNetwork, ProtectedOnionPublisher, ProtectedOnionRole,
+    rotation::LocatorGeneration,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
@@ -31,6 +32,8 @@ use tower_service::Service;
 
 use super::runtime::FleetRuntime;
 use super::transport::{canonical_locator, encode};
+#[cfg(feature = "hub-fleet-protected-service")]
+use super::{FleetDialer, HubBinding, HubStore, SurrenderSigner};
 use super::{FleetError, Member, PeerBinding, Result, Role};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -75,32 +78,38 @@ pub async fn serve_fleet_onion<F: Future<Output = ()>>(
     Ok(())
 }
 
-/// Start only the transport of an already composed local fleet role.
-/// This path cannot select an ordinary publisher or accept a foreign role
-/// signer. The same FleetService enforces the current independent grants.
+/// Native inputs already selected by the local role owner. The journal and
+/// trust source continue to enforce enrollment and every transition.
+#[cfg(feature = "hub-fleet-protected-service")]
+pub struct ProtectedFleetHub {
+    pub store: HubStore,
+    pub role: LocalNode,
+    pub trust: Arc<dyn FleetTrust>,
+    pub predecessor: Option<HubBinding>,
+    pub surrender: Arc<dyn SurrenderSigner>,
+}
+
+/// Compose the existing Fleet machine with one protected role-owned carrier
+/// for both the publisher and its authenticated outbound control messages.
 #[cfg(feature = "hub-fleet-protected-service")]
 pub async fn launch_fleet_onion_protected(
-    runtime: Arc<FleetRuntime>,
-    role: &LocalNode,
+    hub: ProtectedFleetHub,
     mut config: OnionServerConfig,
     locator_generation: LocatorGeneration,
     verifier: Arc<dyn NodeVerifier>,
     network: ProtectedOnionNetwork,
 ) -> std::result::Result<ProtectedOnionPublisher, OnionError> {
-    let runtime_local = &runtime.dialer.local;
-    if runtime_local.identity != role.identity || !Arc::ptr_eq(&runtime_local.signer, &role.signer) {
-        return Err(OnionError::Identity("Fleet runtime belongs to a different role signer"));
-    }
+    let role = ProtectedOnionRole::new(config.clone(), network)?;
+    let dialer = FleetDialer::for_protected_role(hub.role, role.outbound());
+    let runtime = Arc::new(
+        FleetRuntime::hub(hub.store, dialer, hub.trust, hub.predecessor, hub.surrender)
+            .map_err(|_| OnionError::Identity("Fleet role and journal do not match current pins"))?,
+    );
     let id = OnionServiceId::new(runtime.local().node.clone())?;
     let ingress = FleetOnionTransport::new(runtime, &mut config, verifier)?;
-    ProtectedOnionPublisher::launch(
-        config,
-        id,
-        locator_generation,
-        network,
-        |_| {},
-        move |stream| ingress.clone().accept(stream),
-    )
+    role.launch(id, locator_generation, |_| {}, move |stream| {
+        ingress.clone().accept(stream)
+    })
     .await
 }
 

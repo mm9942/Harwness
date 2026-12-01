@@ -8,7 +8,9 @@ use harw_node_transport::{
     ClientOptions, LocalNode, NodeIdentity, NodeTransportClient, PinnedPeers,
     TranscriptWrappedVerifier, full_body, node_key_fingerprint,
 };
-use harw_onion::{OnionClient, OnionLocator};
+#[cfg(feature = "hub-fleet-protected-service")]
+use harw_onion::ProtectedOnionRoleClient;
+use harw_onion::{OnionClient, OnionLocator, OnionStream};
 use http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde::Serialize;
@@ -22,12 +24,57 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 pub struct FleetDialer {
     pub(super) local: LocalNode,
-    tor: Arc<OnionClient>,
+    carrier: FleetCarrier,
+}
+
+#[derive(Clone)]
+enum FleetCarrier {
+    Ordinary(Arc<OnionClient>),
+    #[cfg(feature = "hub-fleet-protected-service")]
+    Protected(ProtectedOnionRoleClient),
+}
+
+impl FleetCarrier {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Ordinary(_) => true,
+            #[cfg(feature = "hub-fleet-protected-service")]
+            Self::Protected(role) => role.is_live(),
+        }
+    }
+
+    async fn retired(&self) {
+        match self {
+            Self::Ordinary(_) => std::future::pending().await,
+            #[cfg(feature = "hub-fleet-protected-service")]
+            Self::Protected(role) => role.retired().await,
+        }
+    }
+
+    async fn dial(&self, target: &OnionLocator) -> Result<OnionStream> {
+        match self {
+            Self::Ordinary(tor) => tor.dial(target, DIAL_TIMEOUT).await,
+            #[cfg(feature = "hub-fleet-protected-service")]
+            Self::Protected(role) => role.dial_peer(target, DIAL_TIMEOUT).await,
+        }
+        .map_err(|_| FleetError::Unavailable)
+    }
 }
 
 impl FleetDialer {
     pub fn new(local: LocalNode, tor: Arc<OnionClient>) -> Self {
-        Self { local, tor }
+        Self {
+            local,
+            carrier: FleetCarrier::Ordinary(tor),
+        }
+    }
+
+    #[cfg(feature = "hub-fleet-protected-service")]
+    pub(super) fn for_protected_role(local: LocalNode, role: ProtectedOnionRoleClient) -> Self {
+        Self {
+            local,
+            carrier: FleetCarrier::Protected(role),
+        }
     }
 
     /// Calls one fixed Fleet route over the independently selected and pinned
@@ -58,6 +105,9 @@ impl FleetDialer {
         {
             return Err(FleetError::Denied);
         }
+        if !self.carrier.is_live() {
+            return Err(FleetError::Unavailable);
+        }
         let locator = canonical_locator(binding)?;
         let request = Request::builder()
             .method(Method::POST)
@@ -68,14 +118,8 @@ impl FleetDialer {
         let mut peers = PinnedPeers::new();
         peers.pin_identity(remote).map_err(|_| FleetError::Denied)?;
         let verifier = TranscriptWrappedVerifier::new(peers);
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
-            // This client owns its Arti runtime and dials only the canonical
-            // destination. `dial` never falls back to TCP or a profile alias.
-            let io = self
-                .tor
-                .dial(&locator, DIAL_TIMEOUT)
-                .await
-                .map_err(|_| FleetError::Unavailable)?;
+        let request = async {
+            let io = self.carrier.dial(&locator).await?;
             let mut connection = NodeTransportClient::connect_over(
                 io,
                 &self.local,
@@ -96,6 +140,9 @@ impl FleetDialer {
             if !check() || !current() {
                 return Err(FleetError::Denied);
             }
+            if !self.carrier.is_live() {
+                return Err(FleetError::Unavailable);
+            }
             let response = connection
                 .send_request(request)
                 .await
@@ -107,13 +154,17 @@ impl FleetDialer {
                 return Err(FleetError::Unavailable);
             }
             let result: Result<O> = decode(response.into_body(), MAX_BYTES).await?;
-            if !check() {
+            if !check() || !self.carrier.is_live() || !current() {
                 return Err(FleetError::Unavailable);
             }
             result
-        })
-        .await
-        .map_err(|_| FleetError::Unavailable)?
+        };
+        tokio::select! {
+            biased;
+            () = self.carrier.retired() => Err(FleetError::Unavailable),
+            result = tokio::time::timeout(REQUEST_TIMEOUT, request) =>
+                result.map_err(|_| FleetError::Unavailable)?,
+        }
     }
 }
 

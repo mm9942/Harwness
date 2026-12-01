@@ -259,6 +259,37 @@ impl ProtectedOnionClient {
 }
 
 #[cfg(feature = "protected-service")]
+pub(crate) async fn dial_protected_role_peer(
+    client: &ArtiProtectedClient,
+    target: &OnionLocator,
+    timeout: Duration,
+) -> Result<OnionStream, OnionError> {
+    let scope = IsolationScope::from_label(b"fleet/role-control/v1")?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    dial_before_deadline(
+        deadline,
+        timeout,
+        async {
+            client
+                .bootstrap()
+                .await
+                .map_err(|error| map_arti_error(error, OnionStage::Bootstrap))
+        },
+        async {
+            let stream = client
+                .connect_with_prefs(
+                    (target.host(), target.port()),
+                    &preferences(target, scope, false),
+                )
+                .await
+                .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
+            Ok(Box::pin(stream) as OnionStream)
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "protected-service")]
 pub(crate) fn protected_publisher_client(
     config: &OnionClientConfig,
     protector: Arc<dyn RelaySocketProtector>,
@@ -447,4 +478,50 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.is_ok());
     }
 
+    #[cfg(feature = "protected-service")]
+    #[tokio::test]
+    async fn retiring_role_relay_leaves_the_chat_relay_provider_usable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        #[derive(Default)]
+        struct Physical(AtomicUsize);
+
+        impl RelaySocketProtector for Physical {
+            fn protect(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
+                let dup = std::net::TcpStream::from(socket.try_clone_to_owned()?);
+                assert!(dup.peer_addr().is_err());
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let physical = Arc::new(Physical::default());
+        let lifetime = CancellationToken::new();
+        let role = ProtectedTcp {
+            protector: physical.clone(),
+            retirement: Some(lifetime.clone()),
+        };
+        let chat = ProtectedTcp {
+            protector: physical.clone(),
+            retirement: None,
+        };
+
+        lifetime.cancel();
+        assert!(matches!(
+            role.connect(&address, &()).await,
+            Err(error) if error.kind() == io::ErrorKind::NotConnected
+        ));
+        assert_eq!(physical.0.load(Ordering::Relaxed), 0);
+        let _chat = chat.connect(&address, &()).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        assert_eq!(physical.0.load(Ordering::Relaxed), 1);
+    }
 }

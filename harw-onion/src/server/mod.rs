@@ -17,8 +17,8 @@ pub use health::OnionServiceStatus;
 pub use manager::{OnionAggregateLimits, OnionServiceManager, OnionServiceSpec};
 #[cfg(all(unix, feature = "protected-service"))]
 pub use protected::{
-    ProtectedOnionNetwork, ProtectedOnionNetworkOwner, ProtectedOnionPublisher,
-    ProtectedPublisherRetirement, ProtectedPublisherStatus,
+    ProtectedOnionNetwork, ProtectedOnionNetworkOwner, ProtectedOnionPublisher, ProtectedOnionRole,
+    ProtectedOnionRoleClient, ProtectedPublisherRetirement, ProtectedPublisherStatus,
 };
 pub use supervisor::{OnionPublisherStatus, OnionSupervisor};
 
@@ -207,7 +207,7 @@ enum LaunchNetwork {
     #[cfg(all(unix, feature = "protected-service"))]
     Protected {
         protector: Arc<dyn crate::RelaySocketProtector>,
-        lifetime: tokio_util::sync::CancellationToken,
+        outbound: ProtectedOnionRoleClient,
     },
 }
 
@@ -216,10 +216,10 @@ impl LaunchNetwork {
         match self {
             Self::Ordinary => create_client(&config.state_dir, &config.cache_dir).map(PublisherClient::Ordinary),
             #[cfg(all(unix, feature = "protected-service"))]
-            Self::Protected { protector, lifetime } => crate::client::vpn::protected_publisher_client(
+            Self::Protected { protector, outbound } => crate::client::vpn::protected_publisher_client(
                 &crate::OnionClientConfig::new(config.state_dir.clone(), config.cache_dir.clone()),
                 Arc::clone(protector),
-                lifetime.clone(),
+                outbound.lifetime().clone(),
             ).map(PublisherClient::Protected),
         }
     }
@@ -228,7 +228,7 @@ impl LaunchNetwork {
         match self {
             Self::Ordinary => false,
             #[cfg(all(unix, feature = "protected-service"))]
-            Self::Protected { lifetime, .. } => lifetime.is_cancelled(),
+            Self::Protected { outbound, .. } => outbound.lifetime().is_cancelled(),
         }
     }
 
@@ -236,7 +236,7 @@ impl LaunchNetwork {
         match self {
             Self::Ordinary => std::future::pending().await,
             #[cfg(all(unix, feature = "protected-service"))]
-            Self::Protected { lifetime, .. } => lifetime.cancelled().await,
+            Self::Protected { outbound, .. } => outbound.retired().await,
         }
     }
 
@@ -252,7 +252,7 @@ impl LaunchNetwork {
     fn lifetime(&self) -> Option<tokio_util::sync::CancellationToken> {
         match self {
             Self::Ordinary => None,
-            Self::Protected { lifetime, .. } => Some(lifetime.clone()),
+            Self::Protected { outbound, .. } => Some(outbound.lifetime().clone()),
         }
     }
 }
@@ -451,6 +451,13 @@ impl OnionServer {
             #[cfg(all(unix, feature = "protected-service"))]
             network.lifetime(),
         )?;
+        #[cfg(all(unix, feature = "protected-service"))]
+        if let LaunchNetwork::Protected { outbound, .. } = &network {
+            let PublisherClient::Protected(client) = &client else {
+                return Err(OnionError::RelayNetworkUnavailable);
+            };
+            outbound.attach(client, &publication)?;
+        }
         let stream_slots = stream_slots(config.limits, reservation.as_deref());
         let live_streams = Arc::new(AtomicUsize::new(0));
         let ctx = Arc::new(AcceptCtx {

@@ -1,5 +1,5 @@
-//! Role-owned Android publisher assembly. The application must independently
-//! build the authorised FleetRuntime with its current grants and HubStore.
+//! Native Android role publisher and protected outbound carrier assembly.
+//! The application supplies the independently authorised HubStore and trust.
 
 use std::{
     path::{Component, Path, PathBuf},
@@ -7,9 +7,10 @@ use std::{
 };
 
 use harw_cloud_gateway::fleet::{
-    FleetRuntime, PeerBinding, SurrenderSigner, SurrenderVerifier, launch_fleet_onion_protected,
+    FleetTrust, HubBinding, HubStore, PeerBinding, ProtectedFleetHub, SurrenderVerifier,
+    launch_fleet_onion_protected,
 };
-use harw_node_transport::{LocalNode, NodeVerifier};
+use harw_node_transport::NodeVerifier;
 use harw_onion::{
     OnionError, OnionLocator, OnionServerConfig, ProtectedOnionPublisher,
     rotation::LocatorGeneration,
@@ -27,6 +28,8 @@ pub(crate) mod network;
 pub struct BoundAndroidFleetPublisher {
     role: FleetHubRoleInputs,
     pin: MobileFleetHubKeyPin,
+    binding: PeerBinding,
+    surrender: SurrenderVerifier,
     custody: Arc<MobileFleetHubCustody>,
     config: OnionServerConfig,
     locator_generation: LocatorGeneration,
@@ -61,34 +64,42 @@ impl BoundAndroidFleetPublisher {
         Ok(Self {
             role,
             pin,
+            binding: binding.clone(),
+            surrender: surrender.clone(),
             custody,
             config,
             locator_generation,
         })
     }
 
-    /// The exact signer instance must be used by the independently authorised
-    /// FleetRuntime's dialer, even when other role keys have the same schema.
-    pub fn local_role(&self) -> LocalNode {
-        self.role.local.clone()
-    }
-
-    pub fn surrender_signer(&self) -> Arc<dyn SurrenderSigner> {
-        self.role.surrender.clone()
-    }
-
-    /// The caller owns the verified runtime and closes this handle on role
-    /// withdrawal. Network changes close it independently and do not relaunch.
+    /// Compose the existing Fleet Hub with the role's protected transport.
+    /// The caller owns the returned lease. Network changes retire this one
+    /// launch and require an independently authorised explicit replacement.
     pub async fn launch(
         self,
-        runtime: Arc<FleetRuntime>,
+        store: HubStore,
+        trust: Arc<dyn FleetTrust>,
+        predecessor: Option<HubBinding>,
         verifier: Arc<dyn NodeVerifier>,
     ) -> Result<ProtectedOnionPublisher, AndroidFleetPublisherError> {
         self.check_pin()?;
+        if store.local() != &self.binding
+            || !trust.surrender_verifier(&self.binding).is_some_and(|pin| {
+                pin.version() == self.surrender.version()
+                    && pin.public_key() == self.surrender.public_key()
+            })
+        {
+            return Err(MobileFleetHubCustodyError::PinMismatch.into());
+        }
         let network = network::current()?;
         let publisher = launch_fleet_onion_protected(
-            runtime,
-            &self.role.local,
+            ProtectedFleetHub {
+                store,
+                role: self.role.local.clone(),
+                trust,
+                predecessor,
+                surrender: self.role.surrender.clone(),
+            },
             self.config.clone(),
             self.locator_generation,
             verifier,

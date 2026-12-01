@@ -1019,7 +1019,9 @@ impl FleetRuntime {
             .await
             .map_err(|_| FleetError::Unavailable)?
             .ok_or(FleetError::Denied)?;
-        self.dialer.call(target, &remote, path, input).await
+        self.dialer.call_while(target, &remote, path, input, || {
+            self.trust.service_identity(target, role).as_ref() == Some(&remote)
+        }).await
     }
 
     fn observe(&self, peer: &PeerBinding) {
