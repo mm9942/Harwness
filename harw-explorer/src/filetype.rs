@@ -340,7 +340,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("big.txt");
         std::fs::write(&file, vec![b'a'; 10_000])?;
-        assert_eq!(read_head(&file)?.len(), HEAD_LEN);
+        assert_eq!(read_head(&file)?.len(), 512);
         Ok(())
     }
 }
