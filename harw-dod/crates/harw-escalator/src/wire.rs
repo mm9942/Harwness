@@ -1,0 +1,73 @@
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+pub const APPROVER_SOCKET: &str = "/run/harw-escalator/approver.sock";
+const MAX_FRAME: u64 = 4096;
+const TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub spool_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposal {
+    pub digest: String,
+    pub finding: String,
+    pub record_digest: String,
+    pub rule: String,
+    pub severity: String,
+    pub cgroup: String,
+    pub kernel_id: u64,
+    pub hold_secs: u32,
+    pub expires_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Confirmation {
+    pub digest: String,
+    pub typed_short_digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Denied,
+    ObservedFrozen,
+    Unresolved,
+}
+
+pub fn read_frame<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<T> {
+    let mut bytes = Vec::new();
+    input.take(MAX_FRAME + 1).read_until(b'\n', &mut bytes)?;
+    if bytes.len() as u64 > MAX_FRAME || bytes.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid approval frame",
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+pub fn write_frame(output: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    if bytes.len() as u64 >= MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "approval frame exceeds limit",
+        ));
+    }
+    bytes.push(b'\n');
+    output.write_all(&bytes)
+}
+
+pub fn bind_timeouts(stream: &UnixStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))
+}

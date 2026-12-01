@@ -1,0 +1,13 @@
+[Unit]
+Description=Harw DoD independent operator socket
+ConditionPathExists=/etc/harw-dod/escalator.enable
+
+[Socket]
+ListenStream=/run/harw-escalator/approver.sock
+SocketUser=root
+SocketGroup=harw-dod-approvers
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+Service=harw-escalator.service

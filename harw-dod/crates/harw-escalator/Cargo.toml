@@ -1,0 +1,28 @@
+[package]
+name = "harw-escalator"
+description = "Independent human approval and proof composition for Harw DoD"
+publish.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+harw-dod-ladder = { path = "../harw-dod-ladder" }
+harw-dod-rules = { path = "../harw-dod-rules", features = ["operator-decision"] }
+harw-dod-sentinel = { path = "../harw-dod-sentinel" }
+harw-dod-signals = { path = "../harw-dod-signals" }
+harw-dod-warden = { path = "../harw-dod-warden" }
+harw-dod-warden-proto = { path = "../harw-dod-warden-proto" }
+harw-fsutil = { path = "../../../harw-fsutil" }
+harw-types = { path = "../../../harw-types" }
+jiff = { workspace = true }
+rustix = { workspace = true, features = ["event", "net", "rand", "process"] }
+sd-listen-fds = "0.2.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

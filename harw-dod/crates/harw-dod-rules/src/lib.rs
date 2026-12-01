@@ -202,7 +202,7 @@ pub use finding::{
 // mit `Verdict::Confirmed` und erreicht so keine Stufe der
 // Eskalationsleiter; der Wert `Verdict::Confirmed` selbst bleibt öffentlich
 // (z. B. `Verdict::from_classification`), erst `triage_record` deckelt ihn.
-#[cfg(test)]
+#[cfg(any(test, feature = "operator-decision"))]
 pub use finding::{OperatorDecision, triage_record_operator};
 // Ungebundene Triage mit frei wählbarem Urteil — nur für Tests (siehe
 // `finding.rs`-Moduldoku, „Modelle beraten, Menschen bestätigen").

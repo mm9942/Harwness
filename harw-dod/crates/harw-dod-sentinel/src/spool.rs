@@ -1280,30 +1280,117 @@ impl FindingSpool {
         if !meta.is_file() {
             return Err(SpoolError::NotARegularFile { id: id.clone() });
         }
-        let limit = self.limits.max_record_bytes;
-        if meta.len() > limit {
-            return Err(SpoolError::RecordTooLarge {
-                len: meta.len(),
-                limit,
+        decode_record(file, &meta, self.limits.max_record_bytes, id, &path)
+    }
+}
+
+fn decode_record(
+    file: File,
+    meta: &std::fs::Metadata,
+    limit: u64,
+    id: &SpoolId,
+    path: &Path,
+) -> SpoolResult<Option<FindingRecord>> {
+    if meta.len() > limit {
+        return Err(SpoolError::RecordTooLarge {
+            len: meta.len(),
+            limit,
+        });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_err("read spool record", path))?;
+    let read = bytes.len() as u64;
+    if read > limit {
+        return Err(SpoolError::RecordTooLarge { len: read, limit });
+    }
+    let record: FindingRecord =
+        serde_json::from_slice(&bytes).map_err(|source| SpoolError::Decode {
+            id: id.clone(),
+            source,
+        })?;
+    if record.digest() != id.digest {
+        return Err(SpoolError::DigestMismatch { id: id.clone() });
+    }
+    Ok(Some(record))
+}
+
+/// Reader-only admission for the independent Escalator, bound to the provisioned
+/// Sentinel UID and dedicated group. It has no create, sweep or write methods.
+pub struct VerifiedSpoolReader {
+    path: PathBuf,
+    directory: File,
+    uid: u32,
+    gid: u32,
+}
+
+impl VerifiedSpoolReader {
+    /// Pin the group-readable spool directory. A missing directory is an error.
+    pub fn open(path: &Path, uid: u32, gid: u32) -> SpoolResult<Self> {
+        let directory =
+            File::from(open_dir_nofollow(path).map_err(io_err("open Escalator spool", path))?);
+        let reader = Self {
+            path: path.to_owned(),
+            directory,
+            uid,
+            gid,
+        };
+        reader.confirm()?;
+        Ok(reader)
+    }
+
+    /// Read and verify the exact canonical spool ID from the pinned directory.
+    pub fn get(&self, id: &SpoolId) -> SpoolResult<Option<FindingRecord>> {
+        self.confirm()?;
+        let name = id.file_name();
+        let path = self.path.join(&name);
+        let file = match open_beneath(
+            self.directory.as_fd(),
+            Path::new(&name),
+            OpenMode::read_only(),
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_err("open Escalator spool record", &path)(error)),
+        };
+        let meta = file
+            .metadata()
+            .map_err(io_err("stat Escalator spool record", &path))?;
+        let mode = meta.mode() & 0o7777;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != self.uid
+            || meta.gid() != self.gid
+            || mode != RECORD_FILE_MODE
+        {
+            return Err(SpoolError::InsecurePermissions { path, mode });
+        }
+        let record = decode_record(file, &meta, MAX_SLICE_RECORD_BYTES, id, &path)?;
+        self.confirm()?;
+        Ok(record)
+    }
+
+    fn confirm(&self) -> SpoolResult<()> {
+        let pinned = self
+            .directory
+            .metadata()
+            .map_err(io_err("stat pinned Escalator spool", &self.path))?;
+        let current = std::fs::symlink_metadata(&self.path)
+            .map_err(io_err("stat current Escalator spool", &self.path))?;
+        if !current.is_dir() || (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(SpoolError::DirectoryReplaced {
+                path: self.path.clone(),
             });
         }
-        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(io_err("read spool record", &path))?;
-        let read = bytes.len() as u64;
-        if read > limit {
-            return Err(SpoolError::RecordTooLarge { len: read, limit });
+        let mode = pinned.mode() & 0o7777;
+        if pinned.uid() != self.uid || pinned.gid() != self.gid || mode != 0o2750 {
+            return Err(SpoolError::InsecurePermissions {
+                path: self.path.clone(),
+                mode,
+            });
         }
-        let record: FindingRecord =
-            serde_json::from_slice(&bytes).map_err(|source| SpoolError::Decode {
-                id: id.clone(),
-                source,
-            })?;
-        if record.digest() != id.digest {
-            return Err(SpoolError::DigestMismatch { id: id.clone() });
-        }
-        Ok(Some(record))
+        Ok(())
     }
 }
 
@@ -1383,6 +1470,28 @@ mod tests {
         assert_eq!(id.digest(), record.digest());
         let back = spool.get(&id).map_err(ctx("get succeeds"))?;
         assert_eq!(back, Some(record));
+        Ok(())
+    }
+
+    #[test]
+    fn privileged_reader_refuses_writable_records_and_spool_replacement() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("fixture root"))?;
+        let path = spool_dir(&root);
+        let spool = FindingSpool::open(&path).map_err(ctx("writer"))?;
+        let id = spool.put(&one_record()?).map_err(ctx("record"))?;
+        let metadata = std::fs::metadata(&path).map_err(ctx("directory metadata"))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2750))
+            .map_err(ctx("provision dedicated reader group"))?;
+        let reader = VerifiedSpoolReader::open(&path, metadata.uid(), metadata.gid())
+            .map_err(ctx("pin reader"))?;
+        assert!(reader.get(&id).map_err(ctx("trusted read"))?.is_some());
+        let file = path.join(id.file_name());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o660))
+            .map_err(ctx("make record group-writable"))?;
+        assert!(reader.get(&id).is_err());
+        std::fs::rename(&path, root.path().join("old")).map_err(ctx("replace directory"))?;
+        std::fs::create_dir(&path).map_err(ctx("create replacement"))?;
+        assert!(reader.get(&id).is_err());
         Ok(())
     }
 
