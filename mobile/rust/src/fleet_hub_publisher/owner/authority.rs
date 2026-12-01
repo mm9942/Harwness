@@ -124,7 +124,7 @@ impl Trust {
         let mut nodes = BTreeSet::new();
         for row in &view.services {
             let node_id = NodeId::try_from_str(&row.endpoint.node).map_err(|_| Error::Denied)?;
-            if !nodes.insert(node_id.clone())
+            if !nodes.insert(node_id.as_str().to_owned())
                 || node_key_fingerprint(&row.public_key) != Some(row.endpoint.fingerprint)
             {
                 return Err(Error::Denied);
