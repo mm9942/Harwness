@@ -104,6 +104,13 @@ struct Coordinator {
     fleet: FleetClient,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SuccessorSelection {
+    operation: String,
+    generation: u64,
+    mode: journal::RouteMode,
+}
+
 struct SelectionFence {
     path: PathBuf,
     text: String,
@@ -198,14 +205,14 @@ impl Source {
         Ok(())
     }
 
-    fn selection(&self) -> Result<(Named, Option<(String, u64)>), String> {
+    fn selection(&self) -> Result<(Named, Option<SuccessorSelection>), String> {
         self.selection_from(&self.records()?)
     }
 
     fn selection_from(
         &self,
         records: &journal::Records,
-    ) -> Result<(Named, Option<(String, u64)>), String> {
+    ) -> Result<(Named, Option<SuccessorSelection>), String> {
         let hub = self.configured_hub()?;
         hub.pinned.verify().map_err(display)?;
         match retained_successor(
@@ -217,7 +224,7 @@ impl Source {
             self.0.candidate.as_ref().map(Named::full_peer).as_ref(),
         )? {
             None => Ok((hub.clone(), None)),
-            Some(binding) => {
+            Some(binding) if binding.mode == journal::RouteMode::RetainedCandidate => {
                 let named = self
                     .0
                     .candidate
@@ -226,6 +233,7 @@ impl Source {
                 named.pinned.verify().map_err(display)?;
                 Ok((named.clone(), Some(binding)))
             }
+            Some(binding) => Ok((hub.clone(), Some(binding))),
         }
     }
 
@@ -252,10 +260,16 @@ impl Source {
                 "The Fleet coordinator selection changed during readback. Refresh Status.".into(),
             );
         }
-        if let Some((_, generation)) = selected {
-            verify_successor_role(snapshot.coordinator(), generation)?;
+        let current = Coordinator { peer, fleet };
+        if let Some(binding) = selected {
+            verify_successor_role(snapshot.coordinator(), binding.generation)?;
+            if binding.mode == journal::RouteMode::ConfiguredReturn {
+                self.local_candidate(&current, &snapshot).map_err(|error| {
+                    format!("Returning to a retired Fleet hub requires a fresh local preparation for its current generation. {error}")
+                })?;
+            }
         }
-        Ok((Coordinator { peer, fleet }, snapshot))
+        Ok((current, snapshot))
     }
 
     fn local_candidate(
@@ -893,17 +907,22 @@ fn retained_successor(
     baseline: &journal::FullPeer,
     config_digest: &str,
     candidate: Option<&journal::FullPeer>,
-) -> Result<Option<(String, u64)>, String> {
+) -> Result<Option<SuccessorSelection>, String> {
     match records.routing(caller, fleet, baseline, config_digest) {
         journal::Routing::Configured => Ok(None),
         journal::Routing::Unconfirmed(reason) => Err(reason.into()),
-        journal::Routing::Committed { record, generation } => {
+        journal::Routing::Committed {
+            record,
+            generation,
+            mode,
+        } => {
             let receipt = valid_handover_receipt(record)?;
             let saved = record
                 .handover_route
                 .as_ref()
                 .ok_or("The saved successor route is missing.")?;
-            if candidate != Some(&saved.candidate) {
+            if mode == journal::RouteMode::RetainedCandidate && candidate != Some(&saved.candidate)
+            {
                 return Err("The committed successor pin, address or configured role changed. Current authority is unconfirmed.".into());
             }
             if receipt.predecessor_generation().checked_add(1) != Some(generation) {
@@ -911,7 +930,11 @@ fn retained_successor(
                     "The saved successor generation does not match the original receipt.".into(),
                 );
             }
-            Ok(Some((record.id.clone(), generation)))
+            Ok(Some(SuccessorSelection {
+                operation: record.id.clone(),
+                generation,
+                mode,
+            }))
         }
     }
 }
@@ -1070,6 +1093,7 @@ fn process_text(status: &OperatorCommandStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use journal::RouteMode::{ConfiguredReturn, ConfiguredSuccessor, RetainedCandidate};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1147,6 +1171,18 @@ mod tests {
     const HUB_B: &str = "bqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqgctzyd.onion:443";
     const HUB_C: &str = "bugq2dinbugq2dinbugq2dinbugq2dinbugq2dinbugq2dinbug2atid.onion:443";
 
+    fn selected(
+        record: &journal::Record,
+        generation: u64,
+        mode: journal::RouteMode,
+    ) -> Option<SuccessorSelection> {
+        Some(SuccessorSelection {
+            operation: record.id.clone(),
+            generation,
+            mode,
+        })
+    }
+
     #[test]
     fn fleet_reopen_selects_the_exact_committed_route_and_rechecks_live_role() -> TestResult {
         let home = tempfile::tempdir()?;
@@ -1198,7 +1234,7 @@ mod tests {
                 "configuration-one",
                 Some(&successor.binding)
             )?,
-            Some((record.id.clone(), 5)),
+            selected(&record, 5, RetainedCandidate),
         );
 
         let mut rotated = successor.binding.clone();
@@ -1295,7 +1331,7 @@ mod tests {
                 "configuration-one",
                 Some(&b.binding),
             )?,
-            Some((first.id.clone(), 5))
+            selected(&first, 5, RetainedCandidate)
         );
         journal::Journal::open(home.path())?.reserve(second.clone())?;
         let former = || {
@@ -1321,7 +1357,7 @@ mod tests {
                 "configuration-two",
                 Some(&c.binding),
             )?,
-            Some((second.id.clone(), 6))
+            selected(&second, 6, RetainedCandidate)
         );
         assert!(
             retained_successor(
@@ -1333,6 +1369,58 @@ mod tests {
                 Some(&c.binding),
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fleet_can_return_to_a_retired_enrolled_hub_with_an_explicit_new_configuration() -> TestResult
+    {
+        let home = tempfile::tempdir()?;
+        let a = peer("hub-a", 3, HUB_A);
+        let b = peer("hub-b", 4, HUB_B);
+        let c = peer("hub-c", 5, HUB_C);
+        let first = handover("handover-one", "a-to-b", &a, &b, 1);
+        let second = handover("handover-return", "b-to-a", &b, &a, 2);
+        let third = handover("handover-three", "a-to-c", &a, &c, 3);
+        let route = |base: &FixturePeer, config: &str, candidate: &FixturePeer| {
+            retained_successor(
+                &journal::Journal::read(home.path()).map_err(display)?,
+                &first.caller,
+                &first.fleet,
+                &base.binding,
+                config,
+                Some(&candidate.binding),
+            )
+        };
+        journal::Journal::open(home.path())?.reserve(first.clone())?;
+        assert!(route(&b, "b-to-a", &a).is_err());
+        journal::Journal::open(home.path())?.record_commit(&first, 2)?;
+        assert_eq!(
+            route(&b, "b-to-a", &a)?,
+            selected(&first, 2, ConfiguredSuccessor)
+        );
+        journal::Journal::open(home.path())?.reserve(second.clone())?;
+        assert!(route(&a, "a-to-c", &c).is_err());
+        journal::Journal::open(home.path())?.record_commit(&second, 3)?;
+
+        assert!(route(&a, "a-to-b", &b).is_err());
+        assert!(route(&b, "old-b-before-return", &a).is_err());
+        assert_eq!(
+            route(&b, "b-to-a", &a)?,
+            selected(&second, 3, RetainedCandidate)
+        );
+        assert_eq!(
+            route(&a, "a-to-c", &c)?,
+            selected(&second, 3, ConfiguredReturn)
+        );
+
+        journal::Journal::open(home.path())?.reserve(third.clone())?;
+        journal::Journal::open(home.path())?.record_commit(&third, 4)?;
+        assert!(route(&b, "b-to-a", &a).is_err());
+        assert_eq!(
+            route(&a, "a-to-c", &c)?,
+            selected(&third, 4, RetainedCandidate)
         );
         Ok(())
     }
@@ -1377,7 +1465,7 @@ mod tests {
                 .is_err()
         );
         journal::Journal::open(home.path())?.recover_commit(&legacy, 5, proposed)?;
-        assert_eq!(restored()?, Some((legacy.id.clone(), 5)));
+        assert_eq!(restored()?, selected(&legacy, 5, RetainedCandidate));
         Ok(())
     }
 

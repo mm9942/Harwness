@@ -115,8 +115,19 @@ impl Record {
 
 pub(super) enum Routing<'a> {
     Configured,
-    Committed { record: &'a Record, generation: u64 },
+    Committed {
+        record: &'a Record,
+        generation: u64,
+        mode: RouteMode,
+    },
     Unconfirmed(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RouteMode {
+    RetainedCandidate,
+    ConfiguredSuccessor,
+    ConfiguredReturn,
 }
 
 pub(super) struct Journal {
@@ -227,17 +238,44 @@ fn read_records(dir: &File) -> io::Result<Records> {
             "Fleet receipt journal exceeds its byte limit",
         ));
     }
-    let records: Vec<Record> = serde_json::from_slice(&bytes)?;
-    if records.len() > MAX_ENTRIES {
+    let records = match serde_json::from_slice(&bytes)? {
+        StoredRecords::Current(records) => records,
+        StoredRecords::Legacy(rows) => Records {
+            rows,
+            ..Records::default()
+        },
+    };
+    if records.rows.len() > MAX_ENTRIES {
         return Err(io::Error::other(
             "Fleet receipt journal exceeds its entry limit",
         ));
     }
-    Ok(Records(records))
+    Ok(records)
 }
 
-#[derive(Default)]
-pub(super) struct Records(Vec<Record>);
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredRecords {
+    Current(Records),
+    Legacy(Vec<Record>),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Records {
+    rows: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<RetiredBaseline>,
+}
+
+// Evicted records contribute only a fence. They cannot select an authority.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredBaseline {
+    fleet: String,
+    peer: Peer,
+    config_digests: Vec<String>,
+}
 
 impl Records {
     pub(super) fn entries<'a>(
@@ -245,7 +283,7 @@ impl Records {
         caller: &'a Caller,
         fleet: &'a str,
     ) -> impl Iterator<Item = &'a Record> {
-        self.0
+        self.rows
             .iter()
             .rev()
             .filter(move |record| record.caller == *caller && record.fleet == fleet)
@@ -258,14 +296,46 @@ impl Records {
         baseline: &FullPeer,
         config_digest: &str,
     ) -> Routing<'_> {
-        let Some((index, last)) = self.0.iter().enumerate().rev().find(|(_, record)| {
+        let stale = || {
+            Routing::Unconfirmed(
+                "This Fleet configuration previously selected a retired hub. Explicitly configure the currently authorized hub.",
+            )
+        };
+        let departure = |record: &Record| {
             record.kind == Kind::Handover
                 && record.fleet == fleet
                 && (record.baseline().overlaps(&baseline.peer)
                     || record.source.overlaps(&baseline.peer))
-        }) else {
+        };
+        let mut retired = self
+            .retired
+            .iter()
+            .filter(|fence| fence.fleet == fleet && fence.peer.overlaps(&baseline.peer));
+        let Some((index, last)) = self
+            .rows
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, record)| record.kind == Kind::Handover && record.fleet == fleet)
+        else {
+            if retired.next().is_some() {
+                return stale();
+            }
             return Routing::Configured;
         };
+        let outgoing = departure(last);
+        let incoming = last
+            .handover_route
+            .as_ref()
+            .is_some_and(|route| route.candidate.peer.overlaps(&baseline.peer));
+        let mut earlier = self.rows[..index].iter().filter(|row| departure(row));
+        if !outgoing && !incoming {
+            return if earlier.next().is_some() || retired.next().is_some() {
+                stale()
+            } else {
+                Routing::Configured
+            };
+        }
         if &last.caller != caller {
             return Routing::Unconfirmed(
                 "The enrolled Fleet caller changed. Explicitly configure the currently authorized hub.",
@@ -276,7 +346,7 @@ impl Records {
                 "A retained handover lacks an exact successor selection. Look up the original receipt.",
             );
         };
-        if route.config_digest != config_digest || &route.baseline != baseline {
+        if outgoing && (route.config_digest != config_digest || &route.baseline != baseline) {
             return Routing::Unconfirmed(
                 "The Fleet configuration or original hub pin changed after a handover. Review the saved receipt and explicitly configure the current hub.",
             );
@@ -292,34 +362,69 @@ impl Records {
         {
             return Routing::Unconfirmed("The saved handover route is inconsistent.");
         }
-        if self.0[index + 1..].iter().any(|next| {
-            next.kind == Kind::Handover
-                && next.fleet == fleet
-                && (next.baseline().overlaps(&route.candidate.peer)
-                    || next.source.overlaps(&route.candidate.peer))
-        }) {
-            return Routing::Unconfirmed(
-                "The saved successor has a newer handover. Explicitly configure the current hub.",
-            );
-        }
+        let mode = if outgoing {
+            RouteMode::RetainedCandidate
+        } else {
+            if &route.candidate != baseline {
+                return Routing::Unconfirmed(
+                    "The committed successor pin, address or configured role changed. Current authority is unconfirmed.",
+                );
+            }
+            if earlier.clone().any(|row| {
+                row.handover_route
+                    .as_ref()
+                    .is_some_and(|route| route.config_digest == config_digest)
+            }) || retired.clone().any(|fence| {
+                fence
+                    .config_digests
+                    .iter()
+                    .any(|digest| digest == config_digest)
+            }) {
+                return stale();
+            }
+            if earlier.next().is_some() || retired.next().is_some() {
+                RouteMode::ConfiguredReturn
+            } else {
+                RouteMode::ConfiguredSuccessor
+            }
+        };
         Routing::Committed {
             record: last,
             generation,
+            mode,
         }
     }
 
     fn routing_head(&self, index: usize) -> bool {
-        let row = &self.0[index];
+        let row = &self.rows[index];
         if row.kind != Kind::Handover {
             return false;
         }
-        !self.0[index + 1..].iter().any(|next| {
-            next.kind == Kind::Handover
-                && next.caller == row.caller
-                && next.fleet == row.fleet
-                && next.baseline() == row.baseline()
-                && next.source == row.source
-        })
+        !self.rows[index + 1..]
+            .iter()
+            .any(|next| next.kind == Kind::Handover && next.fleet == row.fleet)
+    }
+
+    fn remember_departure(&mut self, record: &Record, peer: &Peer) {
+        let digest = record
+            .handover_route
+            .as_ref()
+            .map(|route| &route.config_digest);
+        if let Some(fence) = self
+            .retired
+            .iter_mut()
+            .find(|fence| fence.fleet == record.fleet && &fence.peer == peer)
+        {
+            if let Some(digest) = digest.filter(|digest| !fence.config_digests.contains(digest)) {
+                fence.config_digests.push(digest.clone());
+            }
+        } else {
+            self.retired.push(RetiredBaseline {
+                fleet: record.fleet.clone(),
+                peer: peer.clone(),
+                config_digests: digest.cloned().into_iter().collect(),
+            });
+        }
     }
 }
 
@@ -327,7 +432,7 @@ impl Journal {
     pub(super) fn reserve(mut self, next: Record) -> Result<(), String> {
         if self
             .records
-            .0
+            .rows
             .iter()
             .any(|record| record.id == next.id || record.blocks(&next))
         {
@@ -342,42 +447,37 @@ impl Journal {
             );
             let aligned = match current {
                 Routing::Configured => route.predecessor == route.baseline,
-                Routing::Committed { record, generation } => {
-                    record
-                        .handover_route
-                        .as_ref()
-                        .is_some_and(|prior| prior.candidate == route.predecessor)
+                Routing::Committed {
+                    record,
+                    generation,
+                    mode,
+                } => {
+                    mode != RouteMode::RetainedCandidate
+                        && record
+                            .handover_route
+                            .as_ref()
+                            .is_some_and(|prior| prior.candidate == route.predecessor)
                         && generation == route.predecessor_generation
                 }
                 Routing::Unconfirmed(_) => false,
             };
             if !aligned
                 || next.kind != Kind::Handover
+                || route.baseline != route.predecessor
                 || next.source != route.predecessor.peer
                 || next.committed_generation.is_some()
             {
                 return Err("The Fleet coordinator selection changed before submission.".into());
             }
         }
-        if self.records.0.len() >= MAX_ENTRIES {
-            let oldest = self
-                .records
-                .0
-                .iter()
-                .enumerate()
-                .find(|(index, record)| record.settled && !self.records.routing_head(*index))
-                .map(|(index, _)| index)
-                .ok_or("Fleet receipt storage is full of unresolved operations or retained coordinator selections.")?;
-            self.records.0.remove(oldest);
-        }
-        self.records.0.push(next);
+        self.records.rows.push(next);
         self.save()
     }
 
     pub(super) fn settle(mut self, exact: &Record) -> Result<(), String> {
         let record = self
             .records
-            .0
+            .rows
             .iter_mut()
             .find(|row| row.same_operation(exact))
             .ok_or("The original Fleet receipt record changed.")?;
@@ -415,7 +515,7 @@ impl Journal {
     ) -> Result<(), String> {
         let record = self
             .records
-            .0
+            .rows
             .iter_mut()
             .find(|row| row.same_operation(exact))
             .ok_or("The original Fleet receipt record changed.")?;
@@ -445,11 +545,29 @@ impl Journal {
         self.save()
     }
 
-    fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec(&self.records.0).map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err("Fleet receipt journal is too large.".into());
-        }
+    fn save(mut self) -> Result<(), String> {
+        let bytes = loop {
+            let bytes = serde_json::to_vec(&self.records).map_err(|error| error.to_string())?;
+            if self.records.rows.len() <= MAX_ENTRIES && bytes.len() as u64 <= MAX_BYTES {
+                break bytes;
+            }
+            let oldest = self
+                .records
+                .rows
+                .iter()
+                .enumerate()
+                .find(|(index, record)| record.settled && !self.records.routing_head(*index))
+                .map(|(index, _)| index)
+                .ok_or("Fleet receipt storage is full of unresolved operations or retained coordinator selections.")?;
+            let removed = self.records.rows.remove(oldest);
+            if removed.kind == Kind::Handover {
+                self.records
+                    .remember_departure(&removed, removed.baseline());
+                if &removed.source != removed.baseline() {
+                    self.records.remember_departure(&removed, &removed.source);
+                }
+            }
+        };
         match write_atomic_at_with_outcome(
             self.dir.as_fd(),
             OsStr::new(FILE),
@@ -579,13 +697,121 @@ mod tests {
         );
         assert!(matches!(
             journal.routing(&transfer.caller, &transfer.fleet, &baseline, "config-a"),
-            Routing::Committed { record, generation: 9 } if record.same_operation(&transfer)
+            Routing::Committed { record, generation: 9, .. } if record.same_operation(&transfer)
         ));
         assert!(
             !journal
                 .entries(&transfer.caller, &transfer.fleet)
                 .any(|record| record.id == "process-0")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn older_receipt_array_reopens_without_containing_routing_authority() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let mut row = record("legacy", Kind::Handover);
+        row.settled = true;
+        let baseline = FullPeer {
+            peer: row.source.clone(),
+            public_key: "full-a".into(),
+        };
+        let writer = Journal::open(home.path())?;
+        let bytes = serde_json::to_vec(&[&row])?;
+        assert!(matches!(
+            write_atomic_at_with_outcome(
+                writer.dir.as_fd(),
+                OsStr::new(FILE),
+                &bytes,
+                AtomicWriteOptions::private(),
+            )?,
+            AtomicWriteOutcome::Committed
+        ));
+        drop(writer);
+
+        let reopened = Journal::read(home.path())?;
+        assert!(
+            reopened
+                .entries(&caller(), "test-fleet")
+                .any(|old| old.same_operation(&row))
+        );
+        assert!(matches!(
+            reopened.routing(&caller(), "test-fleet", &baseline, "new-format"),
+            Routing::Unconfirmed(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn routine_moves_can_evict_old_receipts_without_reviving_old_selections() -> TestResult {
+        fn binding(index: usize) -> FullPeer {
+            FullPeer {
+                peer: Peer {
+                    alias: format!("alias-{index}"),
+                    node: format!("node-{index}"),
+                    pin: format!("fingerprint-{index}"),
+                    onion: format!("address-{index}"),
+                },
+                public_key: format!("{index:04x}").repeat(976),
+            }
+        }
+
+        let home = tempfile::tempdir()?;
+        for index in 0..MAX_ENTRIES + 4 {
+            let predecessor = binding(index);
+            let mut transfer = record(&format!("transfer-{index}"), Kind::Handover);
+            transfer.source = predecessor.peer.clone();
+            transfer.handover_route = Some(HandoverRoute {
+                config_digest: format!("config-{index}"),
+                baseline: predecessor.clone(),
+                predecessor,
+                candidate: binding(index + 1),
+                predecessor_generation: index as u64 + 1,
+            });
+            Journal::open(home.path())?.reserve(transfer.clone())?;
+            Journal::open(home.path())?.record_commit(&transfer, index as u64 + 2)?;
+        }
+
+        let records = Journal::read(home.path())?;
+        assert!(matches!(
+            records.routing(&caller(), "test-fleet", &binding(0), "config-0"),
+            Routing::Unconfirmed(_)
+        ));
+        let index = MAX_ENTRIES + 3;
+        assert!(matches!(
+            records.routing(&caller(), "test-fleet", &binding(index), &format!("config-{index}")),
+            Routing::Committed { generation, .. } if generation == index as u64 + 2
+        ));
+        assert!(
+            !records
+                .entries(&caller(), "test-fleet")
+                .any(|row| row.id == "transfer-0")
+        );
+
+        let predecessor = binding(index + 1);
+        let mut returning = record("returning", Kind::Handover);
+        returning.source = predecessor.peer.clone();
+        returning.handover_route = Some(HandoverRoute {
+            config_digest: "config-return".into(),
+            baseline: predecessor.clone(),
+            predecessor,
+            candidate: binding(0),
+            predecessor_generation: index as u64 + 2,
+        });
+        Journal::open(home.path())?.reserve(returning.clone())?;
+        Journal::open(home.path())?.record_commit(&returning, index as u64 + 3)?;
+        let reopened = Journal::read(home.path())?;
+        assert!(matches!(
+            reopened.routing(&caller(), "test-fleet", &binding(0), "config-0"),
+            Routing::Unconfirmed(_)
+        ));
+        assert!(matches!(
+            reopened.routing(&caller(), "test-fleet", &binding(0), "new-config-0"),
+            Routing::Committed {
+                mode: RouteMode::ConfiguredReturn,
+                ..
+            }
+        ));
         Ok(())
     }
 
