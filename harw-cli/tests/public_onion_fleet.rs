@@ -36,6 +36,9 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[path = "public_onion_fleet/client.rs"]
 mod client;
+#[cfg(feature = "onion-fleet-compile")]
+#[path = "public_onion_fleet/compile_worker.rs"]
+mod compile_worker;
 #[cfg(feature = "onion-fleet-process")]
 #[path = "public_onion_fleet/fixed_process.rs"]
 mod fixed_process;
@@ -580,6 +583,22 @@ async fn run_scenario(
     running: Arc<RunningSites>,
     options: ScenarioOptions,
 ) -> TestResult {
+    run_scenario_with_compile(
+        root,
+        running,
+        options,
+        #[cfg(feature = "onion-fleet-compile")]
+        None,
+    )
+    .await
+}
+
+async fn run_scenario_with_compile(
+    root: PathBuf,
+    running: Arc<RunningSites>,
+    options: ScenarioOptions,
+    #[cfg(feature = "onion-fleet-compile")] compile: Option<compile_worker::KernelFixture>,
+) -> TestResult {
     #[cfg(not(feature = "onion-fleet-process"))]
     let _ = options;
     let owner = client::PackagedClient::provision(&root, &running).await?;
@@ -660,6 +679,14 @@ async fn run_scenario(
     let b_runtime = hub_runtime(&b, trust.clone(), tor.clone(), Some(a_start), b_key.clone())?;
     let one_runtime = worker_runtime(&one, trust.clone(), tor.clone())?;
     let two_runtime = worker_runtime(&two, trust.clone(), tor.clone())?;
+    #[cfg(feature = "onion-fleet-compile")]
+    let compile_runtime = match &compile {
+        Some(fixture) => {
+            fixture.provision(&member, &one).await?;
+            Some(Arc::clone(&one_runtime))
+        }
+        None => None,
+    };
     let enrollment = workload::SessionEnrollment {
         trust: trust.clone(),
         outsider: outsider.local.node_id(),
@@ -785,6 +812,18 @@ async fn run_scenario(
     );
 
     let worker_one = before.select_worker(&snapshot, &first_workload.worker)?;
+    #[cfg(feature = "onion-fleet-compile")]
+    let original_compile = match (&compile, compile_runtime) {
+        (Some(fixture), Some(runtime)) => {
+            let approval = fixture.approve(&member, &runtime).await?;
+            Some(
+                fixture
+                    .submit(&root, &before, &worker_one, &a, &one, &approval)
+                    .await?,
+            )
+        }
+        _ => None,
+    };
     #[cfg(feature = "onion-fleet-process")]
     let original_process = if options.fixed_process.is_some() {
         Some(fixed_process::run(&before, &worker_one).await?)
@@ -828,6 +867,10 @@ async fn run_scenario(
     let answer = format!("worker-one processed {}", workload::HOLD_PROMPT);
     assert!(!first_workload.has_answer(first_session.id(), &answer)?);
     adopt_both(&after, &operation, 2).await?;
+    #[cfg(feature = "onion-fleet-compile")]
+    if let Some(fixture) = &compile {
+        fixture.release()?;
+    }
     first_workload
         .release(&first_sessions, first_session.id())
         .await?;
@@ -846,6 +889,37 @@ async fn run_scenario(
             .await
             .is_err()
     );
+    #[cfg(feature = "onion-fleet-compile")]
+    if let (Some(fixture), Some(receipt)) = (&compile, original_compile) {
+        let artifact = fixture
+            .artifact(&recovered_context, &first_workload.worker, &receipt)
+            .await?;
+        assert!(matches!(
+            original_receipts
+                .compile(&second_workload.worker, &receipt)
+                .await,
+            Err(FleetError::ForeignSource)
+        ));
+        running.stop(&a.binding.node).await?;
+        running.stop(&one.binding.node).await?;
+        let restarted = worker_runtime(&one, trust.clone(), tor.clone())?;
+        fixture.mount(&restarted).await?;
+        running
+            .add(&one.binding.node, || {
+                RunningSite::fleet(&one, restarted, verifier.clone())
+            })
+            .await;
+        wait_for_publication(&tor, &one.binding.node, &one.binding.onion).await?;
+        fixture.reopen(&root, &one, &receipt, artifact).await?;
+        trust.enabled.store(false, Ordering::Release);
+        assert!(
+            original_receipts
+                .compile(&first_workload.worker, &receipt)
+                .await
+                .is_err()
+        );
+        return Ok(());
+    }
     assert!(
         after
             .resolve_hosted_turn(&worker_one, first_session.id())

@@ -52,6 +52,8 @@ mod cli;
 mod cloud_policy_cmd;
 #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
 mod fleet_cmd;
+#[cfg(all(target_os = "linux", feature = "onion-fleet-compile"))]
+pub use fleet_cmd::{mount_local_fleet_compile, review_local_fleet_compile};
 mod completions;
 mod connect;
 mod cycle_cmd;

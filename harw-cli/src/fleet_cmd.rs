@@ -277,6 +277,8 @@ mod process;
 #[cfg(feature = "onion-fleet-compile")]
 #[path = "fleet_cmd/compile.rs"]
 mod compile;
+#[cfg(feature = "onion-fleet-compile")]
+pub use compile::owner::{mount_local_fleet_compile, review_local_fleet_compile};
 
 pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(), String> {
     let (path, mode) = match action {
@@ -461,7 +463,7 @@ impl PreparedFleet {
         let control = Arc::new(control);
         #[cfg(feature = "onion-fleet-compile")]
         if let Some(path) = compile_registration {
-            compile::owner::mount(&control, &path).await?;
+            mount_local_fleet_compile(&control, &path).await?;
         }
         Ok((control, self.service_config, self.verifier))
     }

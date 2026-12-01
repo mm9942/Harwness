@@ -213,7 +213,28 @@ fn accepted_mode(role: BundleRole, file: &ManifestFile) -> bool {
     match role {
         BundleRole::Source => file.mode == CompileFileMode::Data,
         BundleRole::Toolchain => {
-            file.mode == CompileFileMode::Data || file.path.starts_with("bin/")
+            file.mode == CompileFileMode::Data
+                || file.path.starts_with("bin/")
+                || file
+                    .path
+                    .strip_prefix("lib/rustlib/")
+                    .is_some_and(|suffix| {
+                        let mut parts = suffix.split('/');
+                        parts.next().is_some()
+                            && parts.next() == Some("bin")
+                            && parts.next().is_some()
+                            && parts.next().is_none()
+                    })
+                || file.path.strip_prefix("lib/gcc/").is_some_and(|suffix| {
+                    let mut parts = suffix.split('/');
+                    parts.next().is_some()
+                        && parts.next().is_some()
+                        && matches!(
+                            parts.next(),
+                            Some("cc1" | "cc1plus" | "collect2" | "lto-wrapper")
+                        )
+                        && parts.next().is_none()
+                })
         }
         BundleRole::Dependencies => {
             file.mode == CompileFileMode::Data

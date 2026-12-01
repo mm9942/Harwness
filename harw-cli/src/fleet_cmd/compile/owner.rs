@@ -473,6 +473,39 @@ pub(in super::super) fn review(
             "compile review requires the exact current Worker and remote Owner enrollment".into(),
         );
     }
+    let journal = harw_cloud_gateway::fleet::WorkerStore::open(
+        &prepared.config.journal,
+        &prepared.config.fleet,
+        &prepared.local_binding,
+    )
+    .map_err(|error| error.to_string())?;
+    let enrolled = journal
+        .read(|state| state.enrollment())
+        .map_err(|error| error.to_string())?;
+    if enrolled.tenant != loaded.actor.tenant || enrolled.epoch != loaded.selector.worker_epoch {
+        return Err("compile review requires the exact durable Worker enrollment".into());
+    }
+    println!("{}", review_loaded(&loaded, approved)?);
+    Ok(())
+}
+
+/// Trusted local embedding entry point for inspecting or approving one
+/// root-provisioned compile registration against the actual Fleet Worker.
+pub fn review_local_fleet_compile(
+    runtime: &FleetRuntime,
+    path: &Path,
+    approved: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let loaded = Loaded::read(path)?;
+    if !runtime.compile_subject_current(&loaded.actor, &loaded.selector) {
+        return Err(
+            "compile review requires the exact current Worker and remote Owner enrollment".into(),
+        );
+    }
+    review_loaded(&loaded, approved)
+}
+
+fn review_loaded(loaded: &Loaded, approved: Option<&str>) -> Result<serde_json::Value, String> {
     let digest = loaded.approval_digest;
     if let Some(approval) = approved {
         if approval != digest.to_string() {
@@ -480,18 +513,18 @@ pub(in super::super) fn review(
         }
         loaded.approve()?;
     }
-    let review = serde_json::json!({
+    Ok(serde_json::json!({
         "state": if approved.is_some() { "approved_once" } else { "review_required" },
         "digest": digest,
         "registration": loaded.selector.registration,
         "actor": loaded.actor,
         "approval": loaded.registration.approval_payload(),
-    });
-    println!("{review}");
-    Ok(())
+    }))
 }
 
-pub(in super::super) async fn mount(
+/// Mounts the locally reviewed owner on its independently selected Worker.
+/// The registration must be root-owned and grant the exact kernel caller UID.
+pub async fn mount_local_fleet_compile(
     runtime: &Arc<FleetRuntime>,
     path: &Path,
 ) -> Result<(), String> {
