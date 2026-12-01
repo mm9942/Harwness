@@ -179,6 +179,10 @@ impl ClientStreamScope {
     }
 
     fn live(&self) -> bool {
+        self.client_publication_live() && self.admission.enabled()
+    }
+
+    fn client_publication_live(&self) -> bool {
         #[cfg(any(
             feature = "onion-files",
             feature = "onion-terminal",
@@ -197,7 +201,24 @@ impl ClientStreamScope {
             feature = "onion-operator-command"
         )))]
         let _ = &self.onion;
-        self.admission.enabled()
+        true
+    }
+
+    /// Final gate for an immediate mutation on this accepted stream. Acquire
+    /// managed rollover authority before the exact listener registration.
+    /// The effect must not call scope/current admission checks recursively.
+    #[cfg(all(target_os = "linux", any(
+        feature = "onion-files", feature = "onion-terminal", feature = "onion-operator-command"
+    )))]
+    fn with_live_mutation<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        if !self.client_publication_live() {
+            return None;
+        }
+        #[cfg(feature = "onion-rollover")]
+        if let Some(rollover) = &self.rollover {
+            return rollover.with_mutation(|| self.admission.with_live_registration(effect)).flatten();
+        }
+        self.admission.with_live_registration(effect)
     }
 
     async fn retired(&self) {
@@ -446,7 +467,6 @@ impl UpgradeHandler {
                 let dod_scope = scope.clone();
                 let decision_mapper = Arc::clone(&self.mapper);
                 let decision_identity = dod_identity.clone();
-                let decision_admission = admission.clone();
                 let decision_scope = scope.clone();
                 let connection_closed = closed.clone();
                 port.bind_dod_read(
@@ -463,16 +483,12 @@ impl UpgradeHandler {
                         if *closed {
                             return Err(harw_protocol::PortError::Revoked);
                         }
-                        let admission = decision_admission.as_ref().ok_or(harw_protocol::PortError::Revoked)?;
+                        let scope = decision_scope.as_ref().ok_or(harw_protocol::PortError::Revoked)?;
                         let result = decision_mapper.with_human_policy(&mut || {
-                            // Scope/current checks may read the listener registry.
-                            // Complete them before locking this exact registration.
-                            if !decision_mapper.dod_owner_current(&decision_identity)
-                                || decision_scope.as_ref().is_some_and(|scope| !scope.current())
-                            {
+                            if !decision_mapper.dod_owner_current(&decision_identity) {
                                 return Err(harw_protocol::PortError::Revoked);
                             }
-                            admission.with_live_registration(&mut *write)
+                            scope.with_live_mutation(&mut *write)
                                 .ok_or(harw_protocol::PortError::Revoked)?
                         });
                         drop(closed);

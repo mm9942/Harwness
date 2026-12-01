@@ -1919,3 +1919,38 @@ async fn dod_decision_orders_revocation_without_discarding_committed_receipt() -
     }
     Ok(())
 }
+
+#[test]
+fn human_effect_orders_host_drain_and_refuses_following_effects() -> TestResult {
+    use std::sync::{TryLockError, mpsc};
+
+    let fx = fixture()?;
+    let identity = local(1000, PermissionTier::Owner);
+    let host = &fx.host;
+    let timeout = Duration::from_secs(2);
+    std::thread::scope(|threads| {
+        let (paused, pause_seen) = mpsc::channel();
+        let (resume, decision_released) = mpsc::channel();
+        let acting = identity.clone();
+        let effect = threads.spawn(move || host.with_current_human(&acting, || {
+            paused.send(()).expect("effect reached its final gate");
+            decision_released.recv_timeout(timeout).expect("test released effect");
+        }));
+        pause_seen.recv_timeout(timeout).expect("effect paused");
+        assert!(matches!(host.inner.human_decision.try_lock(), Err(TryLockError::WouldBlock)));
+
+        let (draining, drain_started) = mpsc::channel();
+        let drain = threads.spawn(move || {
+            draining.send(()).expect("drain thread reached its operation");
+            host.drain(0);
+        });
+        drain_started.recv_timeout(timeout).expect("drain started");
+        assert!(!host.is_draining());
+        resume.send(()).expect("effect still paused");
+        assert_eq!(effect.join().expect("effect thread"), Some(()));
+        drain.join().expect("drain thread");
+        assert!(host.is_draining());
+        assert_eq!(host.with_current_human(&identity, || ()), None);
+    });
+    Ok(())
+}

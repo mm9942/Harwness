@@ -4968,7 +4968,7 @@ impl SessionPort for HostConnection {
             let policy = self.dod_policy_gate.clone();
             let authority = crate::dod_read::DodAnswerAuthority::new(Arc::clone(&current), Arc::new(move |write| {
                 // Lock order: in-process authority, carrier retirement,
-                // connection, node policy, then exact listener registration.
+                // connection, node policy, managed publication, then exact listener registration.
                 // No remote prepare, apply or journal fsync under these guards.
                 let carrier = carrier.as_ref().ok_or(PortError::Revoked)?;
                 let policy = policy.as_ref().ok_or(PortError::Revoked)?;
