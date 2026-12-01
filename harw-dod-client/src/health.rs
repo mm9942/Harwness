@@ -374,7 +374,7 @@ mod tests {
         assert_eq!(report.sensors[2].health, SensorHealthState::Unknown);
         assert_eq!(report.sensors[2].readings_total, None);
         assert_eq!(report.degraded_sensors(), 1);
-        assert_eq!(report.ipc.map(|ipc| ipc.dropped_total), Some(2));
+        assert_eq!(report.ipc.and_then(|ipc| ipc.dropped_total), Some(2));
 
         let now = OffsetDateTime::parse("2026-10-28T10:00:30Z", &Rfc3339)?;
         assert!(!report.is_stale(now, Duration::from_secs(60)));
@@ -401,7 +401,7 @@ mod tests {
         }"#;
         let report: HealthReport = serde_json::from_str(newer)?;
         assert_eq!(report.ipc.and_then(|ipc| ipc.peers_rejected_total), Some(3));
-        assert_eq!(report.ipc.map(|ipc| ipc.events_total), Some(7));
+        assert_eq!(report.ipc.and_then(|ipc| ipc.events_total), Some(7));
         let older: HealthReport = serde_json::from_str(SAMPLE)?;
         assert_eq!(older.ipc.and_then(|ipc| ipc.peers_rejected_total), None);
         Ok(())
