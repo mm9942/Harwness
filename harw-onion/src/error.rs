@@ -72,6 +72,12 @@ pub enum OnionError {
     /// The operator withdrew the service before publication.
     #[error("onion service launch cancelled")]
     ServiceCancelled,
+    /// The platform has no verified protected/bound relay network.
+    #[error("no protected Onion relay network is available")]
+    RelayNetworkUnavailable,
+    /// The exact protection and physical binding route was retired.
+    #[error("the protected Onion relay network changed")]
+    RelayNetworkRetired,
     /// The onion service failed.
     #[error("onion service: {0}")]
     Service(String),
@@ -91,7 +97,8 @@ impl OnionError {
             #[cfg(feature = "client")]
             Self::Arti { stage, .. } => *stage,
             Self::InvalidLocator(_) | Self::Config(_) => OnionStage::Configuration,
-            Self::CryptoProvider | Self::Runtime(_) => OnionStage::Runtime,
+            Self::CryptoProvider | Self::Runtime(_) | Self::RelayNetworkRetired | Self::RelayNetworkUnavailable =>
+                OnionStage::Runtime,
             Self::Bootstrap(_) | Self::BootstrapTimeout(_) => OnionStage::Bootstrap,
             Self::Outdated => OnionStage::Compatibility,
             Self::Identity(_) => OnionStage::Identity,
@@ -105,6 +112,7 @@ impl OnionError {
     pub fn failure_kind(&self) -> OnionFailureKind {
         match self {
             Self::BootstrapTimeout(_) | Self::ConnectTimeout(_) => OnionFailureKind::Timeout,
+            Self::RelayNetworkRetired | Self::RelayNetworkUnavailable => OnionFailureKind::Unavailable,
             #[cfg(feature = "client")]
             Self::Arti { source, .. } => {
                 use arti_client::HasKind;

@@ -93,7 +93,7 @@ internal class HarwVpnService : VpnService() {
     private var handoff: Job? = null
     private var hubPrepared: String? = null
     private var tun: ParcelFileDescriptor? = null
-    private var worker: Long = 0
+    @Volatile private var worker: Long = 0
     private var stoppingWorker = false
     private var tunRecovery: Job? = null
     private val tunRetries = TunRetryBudget()
@@ -322,12 +322,19 @@ internal class HarwVpnService : VpnService() {
     }
 
     @Keep
-    private fun protectRelaySocket(fd: Int): Boolean {
+    private fun protectRelaySocket(fd: Int): Boolean = protectPhysicalRelaySocket(fd, null)
+
+    @Keep
+    private fun protectRoleRelaySocket(fd: Int, expectedWorker: Long): Boolean =
+        protectPhysicalRelaySocket(fd, expectedWorker)
+
+    private fun protectPhysicalRelaySocket(fd: Int, expectedWorker: Long?): Boolean {
         val network = relayNetwork ?: return false
+        if (expectedWorker != null && worker != expectedWorker) return false
         return runCatching {
             if (!protect(fd)) return false
             ParcelFileDescriptor.fromFd(fd).use { socket -> network.bindSocket(socket.fileDescriptor) }
-            relayNetwork == network
+            relayNetwork == network && (expectedWorker == null || worker == expectedWorker)
         }.getOrDefault(false)
     }
 

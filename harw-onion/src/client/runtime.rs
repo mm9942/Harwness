@@ -88,8 +88,8 @@ pub(crate) fn progress_of(status: &BootstrapStatus) -> BootstrapProgress {
 ///
 /// The spawned task holds only the event stream, never the client itself,
 /// so it does not keep the client alive.
-pub(crate) fn spawn_progress(
-    client: &ArtiClient,
+pub(crate) fn spawn_progress<R: tor_rtcompat::Runtime>(
+    client: &TorClient<R>,
 ) -> (watch::Receiver<BootstrapProgress>, JoinHandle<()>) {
     let (sender, receiver) = watch::channel(progress_of(&client.bootstrap_status()));
     let mut events = client.bootstrap_events();

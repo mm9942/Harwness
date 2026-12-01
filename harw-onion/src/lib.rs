@@ -52,6 +52,12 @@ pub use server::{
     OnionServerConfig, OnionServiceManager, OnionServiceSpec, OnionServiceStatus, OnionSupervisor,
 };
 
+#[cfg(all(unix, feature = "protected-service"))]
+pub use server::{
+    ProtectedOnionNetwork, ProtectedOnionNetworkOwner, ProtectedOnionPublisher,
+    ProtectedPublisherRetirement, ProtectedPublisherStatus,
+};
+
 /// Virtual port an onion service listens on unless configured otherwise.
 pub const DEFAULT_VIRTUAL_PORT: u16 = 443;
 

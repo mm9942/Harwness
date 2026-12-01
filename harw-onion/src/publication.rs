@@ -57,6 +57,8 @@ struct Publication {
     locator_generation: LocatorGeneration,
     generation: u64,
     retired: watch::Receiver<bool>,
+    #[cfg(all(unix, feature = "protected-service"))]
+    scope: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl OnionPublication {
@@ -90,11 +92,23 @@ impl OnionPublication {
 
     #[must_use]
     pub fn is_live(&self) -> bool {
+        #[cfg(all(unix, feature = "protected-service"))]
+        if self.0.scope.as_ref().is_some_and(|scope| scope.is_cancelled()) {
+            return false;
+        }
         !*self.0.retired.borrow()
     }
 
     pub async fn retired(&self) {
         let mut retired = self.0.retired.clone();
+        #[cfg(all(unix, feature = "protected-service"))]
+        if let Some(scope) = &self.0.scope {
+            tokio::select! {
+                () = scope.cancelled() => {},
+                _ = retired.wait_for(|retired| *retired) => {},
+            }
+            return;
+        }
         let _ = retired.wait_for(|retired| *retired).await;
     }
 }
@@ -114,11 +128,13 @@ pub(crate) struct PublicationOwner(watch::Sender<bool>);
 
 #[cfg(feature = "service")]
 impl PublicationOwner {
-    pub(crate) fn new(
+    pub(crate) fn new_scoped(
         id: OnionServiceId,
         plane: OnionPlane,
         locator: OnionLocator,
         locator_generation: LocatorGeneration,
+        #[cfg(all(unix, feature = "protected-service"))]
+        scope: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<(Self, OnionPublication), OnionError> {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_GENERATION
@@ -134,6 +150,8 @@ impl PublicationOwner {
             locator_generation,
             generation,
             retired,
+            #[cfg(all(unix, feature = "protected-service"))]
+            scope,
         }));
         Ok((Self(owner), publication))
     }

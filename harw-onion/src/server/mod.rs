@@ -9,10 +9,17 @@ mod accept;
 mod health;
 mod identity;
 mod manager;
+#[cfg(all(unix, feature = "protected-service"))]
+mod protected;
 mod supervisor;
 
 pub use health::OnionServiceStatus;
 pub use manager::{OnionAggregateLimits, OnionServiceManager, OnionServiceSpec};
+#[cfg(all(unix, feature = "protected-service"))]
+pub use protected::{
+    ProtectedOnionNetwork, ProtectedOnionNetworkOwner, ProtectedOnionPublisher,
+    ProtectedPublisherRetirement, ProtectedPublisherStatus,
+};
 pub use supervisor::{OnionPublisherStatus, OnionSupervisor};
 
 use std::future::Future;
@@ -25,7 +32,7 @@ use safelog::DisplayRedacted;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tor_hsservice::config::OnionServiceConfigBuilder;
-use tor_hsservice::{HsNickname, OnionServiceConfig, RunningOnionService};
+use tor_hsservice::{HsNickname, OnionServiceConfig, RendRequest, RunningOnionService};
 use tracing::info;
 
 use crate::client::runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
@@ -142,7 +149,7 @@ pub struct OnionServer {
     status: watch::Receiver<OnionServiceStatus>,
     live_streams: Arc<AtomicUsize>,
     _service: Arc<RunningOnionService>,
-    _client: Arc<ArtiClient>,
+    _client: PublisherClient,
     runtime: PublisherRuntime,
     // Managed process budgets stay reserved until this service has stopped.
     _reservation: Option<Arc<manager::Reservation>>,
@@ -152,6 +159,103 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<OnionServer>();
 };
+
+#[derive(Clone)]
+enum PublisherClient {
+    Ordinary(Arc<ArtiClient>),
+    #[cfg(all(unix, feature = "protected-service"))]
+    Protected(Arc<crate::client::vpn::ArtiProtectedClient>),
+}
+
+type RendezvousRequests = futures::stream::BoxStream<'static, RendRequest>;
+
+impl PublisherClient {
+    fn progress(&self) -> (watch::Receiver<BootstrapProgress>, JoinHandle<()>) {
+        match self {
+            Self::Ordinary(client) => spawn_progress(client.as_ref()),
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected(client) => spawn_progress(client.as_ref()),
+        }
+    }
+
+    async fn launch_service(
+        self,
+        config: OnionServiceConfig,
+    ) -> Result<(Arc<RunningOnionService>, RendezvousRequests), OnionError> {
+        match self {
+            Self::Ordinary(client) => launch_service(client.as_ref(), config).await,
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected(client) => launch_service(client.as_ref(), config).await,
+        }
+    }
+}
+
+async fn launch_service<R: tor_rtcompat::Runtime>(
+    client: &arti_client::TorClient<R>,
+    config: OnionServiceConfig,
+) -> Result<(Arc<RunningOnionService>, RendezvousRequests), OnionError> {
+    client.bootstrap().await.map_err(|error| map_arti_error(error, OnionStage::Bootstrap))?;
+    let (service, requests) = client
+        .launch_onion_service(config)
+        .map_err(|error| map_arti_error(error, OnionStage::Service))?
+        .ok_or_else(|| OnionError::Service("onion service is disabled".to_owned()))?;
+    Ok((service, Box::pin(requests)))
+}
+
+enum LaunchNetwork {
+    Ordinary,
+    #[cfg(all(unix, feature = "protected-service"))]
+    Protected {
+        protector: Arc<dyn crate::RelaySocketProtector>,
+        lifetime: tokio_util::sync::CancellationToken,
+    },
+}
+
+impl LaunchNetwork {
+    fn client(&self, config: &OnionServerConfig) -> Result<PublisherClient, OnionError> {
+        match self {
+            Self::Ordinary => create_client(&config.state_dir, &config.cache_dir).map(PublisherClient::Ordinary),
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected { protector, lifetime } => crate::client::vpn::protected_publisher_client(
+                &crate::OnionClientConfig::new(config.state_dir.clone(), config.cache_dir.clone()),
+                Arc::clone(protector),
+                lifetime.clone(),
+            ).map(PublisherClient::Protected),
+        }
+    }
+
+    fn is_retired(&self) -> bool {
+        match self {
+            Self::Ordinary => false,
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected { lifetime, .. } => lifetime.is_cancelled(),
+        }
+    }
+
+    async fn retired(&self) {
+        match self {
+            Self::Ordinary => std::future::pending().await,
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected { lifetime, .. } => lifetime.cancelled().await,
+        }
+    }
+
+    fn shutdown_budget(&self) -> Option<Duration> {
+        match self {
+            Self::Ordinary => None,
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected { .. } => Some(protected::WITHDRAWAL_TIMEOUT),
+        }
+    }
+
+    #[cfg(all(unix, feature = "protected-service"))]
+    fn lifetime(&self) -> Option<tokio_util::sync::CancellationToken> {
+        match self {
+            Self::Ordinary => None,
+            Self::Protected { lifetime, .. } => Some(lifetime.clone()),
+        }
+    }
+}
 
 impl OnionServer {
     /// Read and validate the on-disk service identity without network access.
@@ -228,7 +332,29 @@ impl OnionServer {
         on_progress: P,
         handler: H,
         reservation: Option<Arc<manager::Reservation>>,
+        stop: Option<watch::Receiver<bool>>,
+    ) -> Result<Self, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Send + 'static,
+        H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self::launch_on_network(
+            config, id, plane, locator_generation, on_progress, handler, reservation, stop,
+            LaunchNetwork::Ordinary,
+        ).await
+    }
+
+    async fn launch_on_network<P, H, F>(
+        config: OnionServerConfig,
+        id: OnionServiceId,
+        plane: OnionPlane,
+        locator_generation: LocatorGeneration,
+        on_progress: P,
+        handler: H,
+        reservation: Option<Arc<manager::Reservation>>,
         mut stop: Option<watch::Receiver<bool>>,
+        network: LaunchNetwork,
     ) -> Result<Self, OnionError>
     where
         P: FnMut(&BootstrapProgress) + Send + 'static,
@@ -245,6 +371,9 @@ impl OnionServer {
         }
         let service_config = service_config(&config)?;
         identity::verify_before_launch(&config, &service_config)?;
+        if network.is_retired() {
+            return Err(OnionError::RelayNetworkRetired);
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("harw-onion")
@@ -255,28 +384,22 @@ impl OnionServer {
         let mut runtime = PublisherRuntime(Some(runtime));
         let client = {
             let _entered = handle.enter();
-            create_client(&config.state_dir, &config.cache_dir)?
+            network.client(&config)?
         };
 
         let mut tasks = TaskGuard::default();
-        let (progress, progress_task) = spawn_progress(&client);
+        let (progress, progress_task) = client.progress();
         tasks.push(progress_task);
         tasks.push(tokio::spawn(forward_progress(progress, on_progress)));
 
-        let publisher_client = Arc::clone(&client);
-        let mut launch = handle.spawn(async move {
-            publisher_client
-                .bootstrap()
-                .await
-                .map_err(|e| map_arti_error(e, OnionStage::Bootstrap))?;
-            publisher_client
-                .launch_onion_service(service_config)
-                .map_err(|e| map_arti_error(e, OnionStage::Service))?
-                .ok_or_else(|| OnionError::Service("onion service is disabled".to_owned()))
-        });
+        let mut launch = handle.spawn(client.clone().launch_service(service_config));
         let mut join_launch = false;
         let launched = tokio::select! {
             biased;
+            () = network.retired() => {
+                join_launch = true;
+                Err(OnionError::RelayNetworkRetired)
+            }
             () = stop_requested(stop.as_mut()) => {
                 join_launch = true;
                 Err(OnionError::ServiceCancelled)
@@ -295,11 +418,22 @@ impl OnionServer {
             Err(error) => {
                 if join_launch {
                     launch.abort();
-                    let _ = launch.await;
                 }
-                tasks.stop_and_join().await;
-                drop(client);
-                runtime.stop_and_join().await;
+                let cleanup = async move {
+                    if join_launch {
+                        let _ = launch.await;
+                    }
+                    tasks.stop_and_join().await;
+                    drop(client);
+                    runtime.stop_and_join().await;
+                };
+                if let Some(budget) = network.shutdown_budget() {
+                    if tokio::time::timeout(budget, cleanup).await.is_err() {
+                        tracing::warn!(stage = ?error.stage(), "protected publisher startup cleanup unconfirmed");
+                    }
+                } else {
+                    cleanup.await;
+                }
                 return Err(error);
             }
         };
@@ -312,8 +446,11 @@ impl OnionServer {
             identity::require_match(expected, &locator)?;
         }
 
-        let (publication_owner, publication) =
-            PublicationOwner::new(id, plane, locator, locator_generation)?;
+        let (publication_owner, publication) = PublicationOwner::new_scoped(
+            id, plane, locator, locator_generation,
+            #[cfg(all(unix, feature = "protected-service"))]
+            network.lifetime(),
+        )?;
         let stream_slots = stream_slots(config.limits, reservation.as_deref());
         let live_streams = Arc::new(AtomicUsize::new(0));
         let ctx = Arc::new(AcceptCtx {

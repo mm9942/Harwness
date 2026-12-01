@@ -20,6 +20,10 @@ use harw_onion::{
     AcceptedOnionIngress, AcceptedOnionStream, OnionClient, OnionError, OnionLocator, OnionServer,
     OnionServerConfig, OnionSupervisor,
 };
+#[cfg(feature = "hub-fleet-protected-service")]
+use harw_onion::{
+    OnionServiceId, ProtectedOnionNetwork, ProtectedOnionPublisher, rotation::LocatorGeneration,
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use serde::Serialize;
@@ -142,46 +146,8 @@ pub async fn serve_fleet_onion<F: Future<Output = ()>>(
     verifier: Arc<dyn NodeVerifier>,
     shutdown: F,
 ) -> std::result::Result<(), OnionError> {
-    let target = canonical_locator(runtime.local())
-        .map_err(|_| OnionError::Service("invalid Fleet service locator".into()))?;
-    if config.virtual_port != target.port() {
-        return Err(OnionError::Service(
-            "fleet Onion service port mismatch".into(),
-        ));
-    }
-    if !matches!(OnionServer::stored_identity(&config)?, Some(ref stored) if stored == &target) {
-        return Err(OnionError::Service(
-            "fleet Onion identity must already be provisioned".into(),
-        ));
-    }
-    config.expected_locator = Some(target.clone());
-    let transport = NodeTransportServer::new(
-        runtime.dialer.local.clone(),
-        verifier,
-        ServerOptions::default(),
-    )
-    .map_err(|_| OnionError::Service("fleet node transport unavailable".into()))?;
-    let handle = move |stream: AcceptedOnionStream| {
-        let (io, ingress) = stream.into_parts();
-        let transport = transport.clone();
-        let runtime = runtime.clone();
-        let target = target.clone();
-        async move {
-            if !ingress.is_client() || ingress.publication().locator() != &target {
-                return;
-            }
-            let service = FleetService {
-                runtime,
-                ingress: Arc::new(ingress),
-                target,
-            };
-            let _ = tokio::time::timeout(
-                REQUEST_TIMEOUT,
-                transport.serve_io(io, service, HANDSHAKE_TIMEOUT),
-            )
-            .await;
-        }
-    };
+    let ingress = FleetOnionTransport::new(runtime, &mut config, verifier)?;
+    let handle = move |stream| ingress.clone().accept(stream);
     let mut shutdown = std::pin::pin!(shutdown);
     let server = tokio::select! {
         biased;
@@ -192,6 +158,87 @@ pub async fn serve_fleet_onion<F: Future<Output = ()>>(
     shutdown.as_mut().await;
     supervisor.stop_and_join().await;
     Ok(())
+}
+
+/// Start only the transport of an already composed local fleet role.
+/// This path cannot select an ordinary publisher or accept a foreign role
+/// signer. The same FleetService enforces the current independent grants.
+#[cfg(feature = "hub-fleet-protected-service")]
+pub async fn launch_fleet_onion_protected(
+    runtime: Arc<FleetRuntime>,
+    role: &LocalNode,
+    mut config: OnionServerConfig,
+    locator_generation: LocatorGeneration,
+    verifier: Arc<dyn NodeVerifier>,
+    network: ProtectedOnionNetwork,
+) -> std::result::Result<ProtectedOnionPublisher, OnionError> {
+    let runtime_local = &runtime.dialer.local;
+    if runtime_local.identity != role.identity || !Arc::ptr_eq(&runtime_local.signer, &role.signer) {
+        return Err(OnionError::Identity("Fleet runtime belongs to a different role signer"));
+    }
+    let id = OnionServiceId::new(runtime.local().node.clone())?;
+    let ingress = FleetOnionTransport::new(runtime, &mut config, verifier)?;
+    ProtectedOnionPublisher::launch(
+        config,
+        id,
+        locator_generation,
+        network,
+        |_| {},
+        move |stream| ingress.clone().accept(stream),
+    )
+    .await
+}
+
+#[derive(Clone)]
+struct FleetOnionTransport {
+    runtime: Arc<FleetRuntime>,
+    transport: NodeTransportServer,
+    target: OnionLocator,
+}
+
+impl FleetOnionTransport {
+    fn new(
+        runtime: Arc<FleetRuntime>,
+        config: &mut OnionServerConfig,
+        verifier: Arc<dyn NodeVerifier>,
+    ) -> std::result::Result<Self, OnionError> {
+        let target = canonical_locator(runtime.local())
+            .map_err(|_| OnionError::Service("invalid Fleet service locator".into()))?;
+        if config.virtual_port != target.port() {
+            return Err(OnionError::Service("fleet Onion service port mismatch".into()));
+        }
+        if config.expected_locator.as_ref().is_some_and(|expected| expected != &target) {
+            return Err(OnionError::Identity("fleet Onion locator pin does not match the role"));
+        }
+        if !matches!(OnionServer::stored_identity(config)?, Some(ref stored) if stored == &target) {
+            return Err(OnionError::Service("fleet Onion identity must already be provisioned".into()));
+        }
+        config.expected_locator = Some(target.clone());
+        let transport = NodeTransportServer::new(
+            runtime.dialer.local.clone(),
+            verifier,
+            ServerOptions::default(),
+        )
+        .map_err(|_| OnionError::Service("fleet node transport unavailable".into()))?;
+        Ok(Self { runtime, transport, target })
+    }
+
+    async fn accept(self, stream: AcceptedOnionStream) {
+        let (io, ingress) = stream.into_parts();
+        if !ingress.is_client() || ingress.publication().locator() != &self.target {
+            return;
+        }
+        let service = FleetService {
+            runtime: self.runtime,
+            ingress: Arc::new(ingress),
+            target: self.target,
+        };
+        let _ = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            self.transport.serve_io(io, service, HANDSHAKE_TIMEOUT),
+        )
+        .await;
+    }
 }
 
 #[derive(Clone)]

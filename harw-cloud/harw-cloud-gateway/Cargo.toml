@@ -53,6 +53,7 @@ hub-fleet = ["dep:serde_json", "dep:harw-protocol"]
 hub-fleet-role-keys = ["hub-fleet", "dep:aws-lc-rs", "dep:harw-dod-encrypt"]
 hub-fleet-onion = ["hub-fleet-role-keys", "hub-owner-onion"]
 hub-fleet-hosted-turns = ["hub-fleet-onion", "dep:harw-session-host"]
+hub-fleet-protected-service = ["hub-fleet-onion", "harw-onion/protected-service"]
 hub-owner-onion = ["hub-owner-placement-listener", "dep:harw-onion", "harw-onion/service"]
 proxy = ["dep:pingora", "pingora/proxy"]
 

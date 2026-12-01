@@ -21,6 +21,9 @@ use jni::{EnvUnowned, JValue, JavaVM, Outcome, errors, jni_sig, jni_str};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
 use harw_session_remote::ConnectCancellation;
+#[cfg(feature = "fleet-hub-publisher")]
+use crate::fleet_hub_publisher::network as publisher_relays;
+
 
 const STARTING: i32 = 1;
 const READY: i32 = 2;
@@ -129,8 +132,12 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeSetHubGate(
             return false;
         };
         hub.claim(token, dns);
+        #[cfg(feature = "fleet-hub-publisher")]
+        publisher_relays::claim_vpn(token);
     } else {
         hub.release(token);
+        #[cfg(feature = "fleet-hub-publisher")]
+        publisher_relays::release_vpn(token);
     }
     true
 }
@@ -230,6 +237,29 @@ impl RelaySocketProtector for Callbacks {
                 &[JValue::Int(socket.as_raw_fd())],
             )?
             .z()
+        });
+        if matches!(result, Ok(true)) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+}
+
+#[cfg(feature = "fleet-hub-publisher")]
+struct PublisherRelayProtector(Arc<Callbacks>);
+
+#[cfg(feature = "fleet-hub-publisher")]
+impl RelaySocketProtector for PublisherRelayProtector {
+    fn protect(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
+        let callbacks = &self.0;
+        let result: errors::Result<bool> = callbacks.vm.attach_current_thread_for_scope(|env| {
+            env.call_method(
+                &callbacks.peer,
+                jni_str!("protectRoleRelaySocket"),
+                jni_sig!("(IJ)Z"),
+                &[JValue::Int(socket.as_raw_fd()), JValue::Long(callbacks.id)],
+            )?.z()
         });
         if matches!(result, Ok(true)) {
             Ok(())
@@ -357,6 +387,8 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeStartWithDns<'l
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (stop, stopped) = oneshot::channel();
         let callbacks = Arc::new(Callbacks { vm, peer, id });
+        #[cfg(feature = "fleet-hub-publisher")]
+        let publisher_protector = Arc::new(PublisherRelayProtector(callbacks.clone()));
         *active = Some(Active {
             id,
             stop: Some(stop),
@@ -386,6 +418,8 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeStartWithDns<'l
                 };
                 detach_hub(hub_token);
                 if let Ok(mut active) = ACTIVE.lock() {
+                    #[cfg(feature = "fleet-hub-publisher")]
+                    publisher_relays::stop_vpn(hub_token, id);
                     *active = None;
                 }
                 callbacks.status(status);
@@ -394,6 +428,8 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeStartWithDns<'l
             *active = None;
             return Ok(0);
         }
+        #[cfg(feature = "fleet-hub-publisher")]
+        publisher_relays::set_vpn(hub_token, id, publisher_protector);
         Ok(id)
     });
     match result.into_outcome() {
@@ -412,6 +448,8 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeStop(
         && let Some(active) = active.as_mut().filter(|active| active.id == id)
         && let Some(stop) = active.stop.take()
     {
+        #[cfg(feature = "fleet-hub-publisher")]
+        publisher_relays::stop_vpn(active.hub_token, id);
         detach_hub(active.hub_token);
         let _ = stop.send(());
     }

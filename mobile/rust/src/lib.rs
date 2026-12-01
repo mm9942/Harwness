@@ -13,6 +13,8 @@ mod android_vpn_jni;
 pub mod diagnostics;
 #[cfg(all(unix, feature = "fleet-hub-custody"))]
 mod fleet_hub_custody;
+#[cfg(all(unix, feature = "fleet-hub-publisher"))]
+mod fleet_hub_publisher;
 mod home;
 mod hybrid;
 mod identity;
@@ -126,6 +128,8 @@ pub use fleet_hub_custody::{
     MobileFleetHubKeyMaterialSink, MobileFleetHubKeyPin, MobileFleetHubKeyPreparation,
     MobileFleetHubKeyRetirement, MobileFleetHubKeyState, MobileFleetHubKeyStore,
 };
+#[cfg(all(unix, feature = "fleet-hub-publisher"))]
+pub use fleet_hub_publisher::{AndroidFleetPublisherError, BoundAndroidFleetPublisher};
 pub use hybrid::{
     ApiVisionChoice, ApiVisionObservation, ApiVisionStatus, HybridVisionChoice,
     HybridVisionProgress,

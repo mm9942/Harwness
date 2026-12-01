@@ -336,17 +336,34 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    async fn upgraded_socket() -> TestResult<(
+    type AcceptedFixture = (
         crate::publication::PublicationOwner,
         Arc<Semaphore>,
         tokio::task::JoinHandle<()>,
         AcceptedOnionStream,
-    )> {
-        let (owner, publication) = crate::publication::PublicationOwner::new(
-            crate::OnionServiceId::new("internal-test")?,
+    );
+
+    async fn upgraded_socket() -> TestResult<AcceptedFixture> {
+        upgraded_scoped_socket(
             crate::OnionPlane::Internal,
+            #[cfg(all(unix, feature = "protected-service"))]
+            None,
+        )
+        .await
+    }
+
+    async fn upgraded_scoped_socket(
+        plane: crate::OnionPlane,
+        #[cfg(all(unix, feature = "protected-service"))]
+        scope: Option<tokio_util::sync::CancellationToken>,
+    ) -> TestResult<AcceptedFixture> {
+        let (owner, publication) = crate::publication::PublicationOwner::new_scoped(
+            crate::OnionServiceId::new("internal-test")?,
+            plane,
             "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?,
             crate::rotation::LocatorGeneration::FIRST,
+            #[cfg(all(unix, feature = "protected-service"))]
+            scope,
         )?;
         let slots = Arc::new(Semaphore::new(1));
         let (send, mut recv) = tokio::sync::mpsc::channel(1);
@@ -442,4 +459,40 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
         Ok(())
     }
+    #[cfg(all(unix, feature = "protected-service"))]
+    #[tokio::test]
+    async fn protected_network_retirement_closes_ingress_and_leaves_sibling_publication_alive()
+    -> TestResult {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio_util::sync::CancellationToken;
+
+        let network = CancellationToken::new();
+        let scoped = network.child_token();
+        let sibling_scope = network.child_token();
+        let (_owner, slots, handler, accepted) =
+            upgraded_scoped_socket(crate::OnionPlane::Client, Some(scoped.clone())).await?;
+        let (_sibling_owner, _, sibling_handler, sibling) =
+            upgraded_scoped_socket(crate::OnionPlane::Client, Some(sibling_scope)).await?;
+        let (mut socket, ingress) = accepted.into_parts();
+        let (sibling_socket, sibling_ingress) = sibling.into_parts();
+        assert!(ingress.is_client());
+        scoped.cancel();
+        assert!(!ingress.is_client());
+        assert_eq!(
+            socket.write_u8(1).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(slots.available_permits(), 0);
+        assert!(sibling_ingress.is_client());
+        assert!(!network.is_cancelled());
+
+        network.cancel();
+        assert!(!sibling_ingress.is_client());
+        drop(socket);
+        drop(sibling_socket);
+        handler.await?;
+        sibling_handler.await?;
+        Ok(())
+    }
+
 }
