@@ -1143,3 +1143,5 @@ async fn driver_reply_denial_fences_effects_after_writer_exits() -> TestResult {
 async fn driver_drop_fences_queued_effects_without_shutdown_signal() -> TestResult {
     driver_denial_fences_queued_hello(true, false).await
 }
+
+mod legacy_background;
