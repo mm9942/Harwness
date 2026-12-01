@@ -1,5 +1,7 @@
 //! The CLI consumes the public SDK command port using its enrolled profile.
 
+mod pins;
+
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,15 +61,7 @@ impl CommandTarget {
         if invalid != 0 {
             return Err("The enrolled profile contains invalid or duplicate peer pins".into());
         }
-        let exact_pin = pins
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| line.split_once('|'))
-            .find_map(|(node, public_key)| {
-                (node.trim() == expected_node).then(|| public_key.trim())
-            })
-            .ok_or("Selected command host has no pinned key in the enrolled profile")?;
+        let exact_pin = pins::selected_pin(&pins, &expected_node)?;
         let profile = ConnectionProfile::from_json(
             &serde_json::json!({
                 "version": 1,
