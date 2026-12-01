@@ -30,6 +30,8 @@ pub mod worker_ipc;
 pub mod worker_mount;
 #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
 pub mod worker_provider;
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+pub mod worker_project;
 
 /// Ein montierbarer Dienst, grob nach Autoritätsklasse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
