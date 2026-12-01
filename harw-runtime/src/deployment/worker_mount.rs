@@ -4,17 +4,17 @@ use std::{
     future::Future as _,
     io,
     pin::Pin,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Weak},
     task::{Context, Poll},
     time::Duration,
 };
 
 use harw_agent_artifact::{ArtifactDigest, TransportProfile};
 use harw_node_transport::workload_ipc::IsolatedWorkloadIpcClient;
-use harw_types::NodeId;
+use harw_types::{
+    NodeId,
+    cancel::{CancelReason, CancelToken},
+};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -22,7 +22,9 @@ use tokio::{
 };
 
 const MOUNT_VERSION: u8 = 1;
+const MOUNT_REQUEST: u8 = 1;
 const MAX_FRAME: usize = 4096;
+const MAX_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_LEASE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Deserialize, Serialize)]
@@ -35,6 +37,13 @@ struct MountGrant {
     bundle: ArtifactDigest,
     child: String,
     lease_ms: u64,
+}
+
+pub(super) async fn read_mount_request(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+    if stream.read_u8().await? != MOUNT_REQUEST {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 pub(super) async fn write_mount_grant(
@@ -79,7 +88,7 @@ struct Lease {
     bundle: ArtifactDigest,
     child: String,
     deadline: Instant,
-    live: AtomicBool,
+    cancellation: CancelToken,
 }
 
 /// The connection-bound evidence a LocalBroker worker presents to its
@@ -96,20 +105,81 @@ impl PartialEq for WorkerMountEvidence {
 impl Eq for WorkerMountEvidence {}
 
 impl WorkerMountEvidence {
-    pub(crate) fn matches(&self, bundle: &ArtifactDigest, child: &str) -> bool {
-        self.0.upgrade().is_some_and(|lease| {
-            lease.live.load(Ordering::Acquire)
-                && Instant::now() < lease.deadline
-                && &lease.bundle == bundle
-                && lease.child == child
+    fn current(&self, bundle: &ArtifactDigest, child: &str) -> Option<Arc<Lease>> {
+        self.0.upgrade().filter(|lease| {
+            if Instant::now() >= lease.deadline {
+                lease.cancellation.cancel(CancelReason::LeaseLost);
+            }
+            !lease.cancellation.is_cancelled() && &lease.bundle == bundle && lease.child == child
         })
     }
+
+    pub(crate) fn matches(&self, bundle: &ArtifactDigest, child: &str) -> bool {
+        self.current(bundle, child).is_some()
+    }
+
+    pub(crate) fn turn_token(&self, bundle: &ArtifactDigest, child: &str) -> Option<CancelToken> {
+        self.current(bundle, child)
+            .map(|lease| lease.cancellation.child())
+    }
+}
+
+async fn request_mount_grant(
+    transport: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    broker: &NodeId,
+    worker: &NodeId,
+    bundle: ArtifactDigest,
+    child: &str,
+    setup_timeout: Duration,
+) -> io::Result<Lease> {
+    // The owner measures remaining time only after it receives this request.
+    // Taking the base instant before writing the request conservatively
+    // charges both directions of delivery and scheduling against our lease.
+    if setup_timeout.is_zero() || setup_timeout > MAX_SETUP_TIMEOUT {
+        return Err(refused());
+    }
+    let requested = Instant::now();
+    let grant = tokio::time::timeout_at(requested + setup_timeout, async {
+        transport.write_u8(MOUNT_REQUEST).await?;
+        transport.flush().await?;
+        let len = usize::from(transport.read_u16().await?);
+        if len > MAX_FRAME || len == 0 {
+            return Err(refused());
+        }
+        let mut frame = vec![0; len];
+        transport.read_exact(&mut frame).await?;
+        serde_json::from_slice::<MountGrant>(&frame).map_err(io::Error::from)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let lease = Duration::from_millis(grant.lease_ms);
+    if grant.version != MOUNT_VERSION
+        || grant.profile != TransportProfile::LocalBroker
+        || &grant.broker != broker
+        || &grant.worker != worker
+        || grant.bundle != bundle
+        || grant.child != child
+        || lease.is_zero()
+        || lease > MAX_LEASE
+    {
+        return Err(refused());
+    }
+    let deadline = requested + lease;
+    if Instant::now() >= deadline {
+        return Err(refused());
+    }
+    Ok(Lease {
+        bundle,
+        child: child.to_owned(),
+        deadline,
+        cancellation: CancelToken::new(),
+    })
 }
 
 /// Worker end of the authenticated mounted channel. EOF, deadline, and
 /// closing the channel retire its factory evidence and its application I/O.
-pub struct MountedWorkerIpc {
-    transport: IsolatedWorkloadIpcClient,
+pub struct MountedWorkerIpc<I = IsolatedWorkloadIpcClient> {
+    transport: I,
     lease: Arc<Lease>,
     expiry: Pin<Box<Sleep>>,
 }
@@ -126,40 +196,28 @@ impl MountedWorkerIpc {
         child: &str,
         setup_timeout: Duration,
     ) -> io::Result<Self> {
-        let grant = tokio::time::timeout(setup_timeout, async {
-            let len = usize::from(transport.read_u16().await?);
-            if len > MAX_FRAME || len == 0 {
-                return Err(refused());
-            }
-            let mut frame = vec![0; len];
-            transport.read_exact(&mut frame).await?;
-            serde_json::from_slice::<MountGrant>(&frame).map_err(io::Error::from)
-        })
-        .await
-        .map_err(io::Error::other)??;
-        let lease = Duration::from_millis(grant.lease_ms);
-        if grant.version != MOUNT_VERSION
-            || grant.profile != TransportProfile::LocalBroker
-            || grant.broker != transport.peer().node_id
-            || &grant.worker != transport.local_node_id()
-            || grant.bundle != bundle
-            || grant.child != child
-            || lease.is_zero()
-            || lease > MAX_LEASE
-        {
-            return Err(refused());
-        }
-        let deadline = Instant::now() + lease;
-        Ok(Self {
+        let broker = transport.peer().node_id.clone();
+        let worker = transport.local_node_id().clone();
+        let lease = request_mount_grant(
+            &mut transport,
+            &broker,
+            &worker,
+            bundle,
+            child,
+            setup_timeout,
+        )
+        .await?;
+        Ok(Self::new(transport, lease))
+    }
+}
+
+impl<I> MountedWorkerIpc<I> {
+    fn new(transport: I, lease: Lease) -> Self {
+        Self {
             transport,
-            lease: Arc::new(Lease {
-                bundle,
-                child: child.to_owned(),
-                deadline,
-                live: AtomicBool::new(true),
-            }),
-            expiry: Box::pin(tokio::time::sleep_until(deadline)),
-        })
+            expiry: Box::pin(tokio::time::sleep_until(lease.deadline)),
+            lease: Arc::new(lease),
+        }
     }
 
     /// Evidence for this exact mounted runtime.
@@ -168,12 +226,19 @@ impl MountedWorkerIpc {
         WorkerMountEvidence(Arc::downgrade(&self.lease))
     }
 
+    /// Cancellation owned by this attempt. A parent Cancel or transport
+    /// retirement closes admission for this mounted worker.
+    #[must_use]
+    pub fn cancellation(&self) -> CancelToken {
+        self.lease.cancellation.clone()
+    }
+
     fn retire(&self) {
-        self.lease.live.store(false, Ordering::Release);
+        self.lease.cancellation.cancel(CancelReason::LeaseLost);
     }
 
     fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if !self.lease.live.load(Ordering::Acquire) || self.expiry.as_mut().poll(cx).is_ready() {
+        if self.lease.cancellation.is_cancelled() || self.expiry.as_mut().poll(cx).is_ready() {
             self.retire();
             return Err(refused());
         }
@@ -181,13 +246,13 @@ impl MountedWorkerIpc {
     }
 }
 
-impl Drop for MountedWorkerIpc {
+impl<I> Drop for MountedWorkerIpc<I> {
     fn drop(&mut self) {
         self.retire();
     }
 }
 
-impl AsyncRead for MountedWorkerIpc {
+impl<I: AsyncRead + Unpin> AsyncRead for MountedWorkerIpc<I> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -206,7 +271,7 @@ impl AsyncRead for MountedWorkerIpc {
     }
 }
 
-impl AsyncWrite for MountedWorkerIpc {
+impl<I: AsyncWrite + Unpin> AsyncWrite for MountedWorkerIpc<I> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -230,8 +295,12 @@ impl AsyncWrite for MountedWorkerIpc {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.retire();
-        Pin::new(&mut self.transport).poll_shutdown(cx)
+        self.check(cx)?;
+        let next = Pin::new(&mut self.transport).poll_shutdown(cx);
+        if next.is_ready() {
+            self.retire();
+        }
+        next
     }
 }
 
@@ -301,6 +370,34 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn closing_the_owner_stream_retires_evidence_with_a_queued_task() -> TestResult {
+        let bundle = ArtifactDigest::of(b"worker");
+        let (transport, mut owner) = tokio::io::duplex(MAX_FRAME);
+        let mut mounted = MountedWorkerIpc::new(
+            transport,
+            Lease {
+                bundle,
+                child: "leaf".to_owned(),
+                deadline: Instant::now() + Duration::from_secs(10),
+                cancellation: CancelToken::new(),
+            },
+        );
+        let evidence = mounted.evidence();
+        let pending = evidence
+            .turn_token(&bundle, "leaf")
+            .ok_or("missing live turn token")?;
+        owner.write_all(b"queued task").await?;
+        owner.shutdown().await?;
+        let mut task = [0; 11];
+        mounted.read_exact(&mut task).await?;
+        assert_eq!(&task, b"queued task");
+        assert_eq!(mounted.read(&mut [0]).await?, 0);
+        tokio::time::timeout(Duration::from_secs(1), pending.cancelled()).await?;
+        assert!(evidence.turn_token(&bundle, "leaf").is_none());
+        Ok(())
+    }
+
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test(start_paused = true)]
@@ -311,7 +408,7 @@ mod tests {
                 bundle,
                 child: "leaf".to_owned(),
                 deadline: Instant::now() + Duration::from_secs(2),
-                live: AtomicBool::new(true),
+                cancellation: CancelToken::new(),
             })
         };
         let lease = make_lease();
@@ -325,7 +422,7 @@ mod tests {
 
         let lease = make_lease();
         let evidence = WorkerMountEvidence(Arc::downgrade(&lease));
-        lease.live.store(false, Ordering::Release);
+        lease.cancellation.cancel(CancelReason::LeaseLost);
         assert!(!evidence.matches(&bundle, "leaf"));
 
         let lease = make_lease();

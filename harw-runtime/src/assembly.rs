@@ -3725,6 +3725,7 @@ impl RuntimeAssemblyBuilder {
 
         Ok(RuntimeAssembly {
             spec,
+            embedded_transport,
             profile,
             config,
             config_agents,
@@ -7033,6 +7034,7 @@ fn delegation_target_info(
 /// unveränderlich.
 pub struct RuntimeAssembly {
     spec: RuntimeSpec,
+    embedded_transport: Option<crate::deployment::TransportProfile>,
     profile: EntryProfile,
     config: Arc<ResolvedConfig>,
     /// Die gesenkten Agentendefinitionen des Starts (aus
@@ -7787,6 +7789,38 @@ impl RuntimeAssembly {
         OpContext::new(session, turn, sandbox, self.services.service_map(surface))
     }
 
+    /// Revalidates the current embedded transport at an effect boundary.
+    ///
+    /// # Errors
+    /// The applicable embedded mount has retired.
+    pub fn check_embedded_transport(&self) -> RuntimeResult<()> {
+        crate::deployment::admit_embedded_agent_transport(
+            self.spec.embedded.as_deref(),
+            self.embedded_transport,
+        )
+    }
+
+    /// Admits a new turn and scopes its token to the live mounted worker
+    /// attempt when present.
+    ///
+    /// # Errors
+    /// The applicable embedded mount has retired.
+    pub fn admit_turn(&self) -> RuntimeResult<harw_types::cancel::CancelToken> {
+        self.check_embedded_transport()?;
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        if self.embedded_transport == Some(crate::deployment::TransportProfile::LocalBroker) {
+            return self
+                .spec
+                .embedded
+                .as_deref()
+                .and_then(crate::EmbeddedAgent::worker_turn_token)
+                .ok_or_else(|| RuntimeError::Config {
+                    detail: "the mounted worker attempt has ended".to_owned(),
+                });
+        }
+        Ok(harw_types::cancel::CancelToken::new())
+    }
+
     /// Erzeugt die **eine** Wurzelsitzung dieses Laufs.
     ///
     /// # Argumente
@@ -7819,6 +7853,7 @@ impl RuntimeAssembly {
         turn_events: UnboundedSender<TurnEvent>,
         responder: Option<Arc<dyn ApprovalHandler>>,
     ) -> RuntimeResult<RootSession> {
+        self.check_embedded_transport()?;
         if id != self.root_session_id {
             return Err(RuntimeError::Spawner {
                 detail: format!(

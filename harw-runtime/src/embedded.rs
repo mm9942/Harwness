@@ -239,6 +239,13 @@ impl EmbeddedAgent {
             .is_some_and(|evidence| evidence.matches(&self.digest, self.root_id()))
     }
 
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub(crate) fn worker_turn_token(&self) -> Option<harw_types::cancel::CancelToken> {
+        self.worker_mount
+            .as_ref()
+            .and_then(|evidence| evidence.turn_token(&self.digest, self.root_id()))
+    }
+
     /// Selects a bundled agent as the root while retaining the parent's
     /// current permission ceiling.
     ///

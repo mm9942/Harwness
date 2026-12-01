@@ -440,7 +440,6 @@ async fn run_attempt(
         .prefix("attempt-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
-    let root = staging.path();
     let executable = staging.path().join("runner");
     let mut command = Command::new(&executable);
     command
@@ -469,7 +468,7 @@ async fn run_attempt(
             executed_on_host: false,
             env_cleared: true,
         },
-        root,
+        staging.path(),
     )
     .map_err(io::Error::other)?;
     if spec.cancel.is_cancelled() {
@@ -492,7 +491,7 @@ async fn run_attempt(
     let request = StartRequest {
         name: format!("agent-child-{}", spec.agent_id),
         command: "isolated compiled worker".into(),
-        cwd: Some(root.to_path_buf()),
+        cwd: Some(staging.path().to_path_buf()),
         env_keys: Vec::new(),
         notify_every: Duration::ZERO,
         owner: harw_tool_job::JobOwner::new(spec.parent.as_str(), Vec::new()),

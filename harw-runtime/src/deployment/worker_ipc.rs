@@ -225,6 +225,7 @@ impl WorkerIpcChannel {
         bundle: harw_agent_artifact::ArtifactDigest,
         child: &str,
     ) -> io::Result<()> {
+        super::worker_mount::read_mount_request(self).await?;
         self.admit_operation()?;
         let (broker, worker) = self
             .operation
