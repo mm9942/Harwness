@@ -21,6 +21,8 @@
 pub mod alias;
 pub mod conn;
 mod connector;
+#[cfg(feature = "onion")]
+pub mod internal;
 mod owner_status;
 pub mod port;
 mod profile;

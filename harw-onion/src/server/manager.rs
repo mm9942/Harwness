@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{OnionServerConfig, OnionSupervisor, service_config};
+use crate::rotation::LocatorGeneration;
 use crate::{AcceptedOnionStream, BootstrapProgress, OnionError, OnionPlane, OnionServiceId};
 
 /// Aggregate upper bounds reserved by managed publishers in this process.
@@ -20,6 +21,7 @@ pub struct OnionAggregateLimits {
 pub struct OnionServiceSpec {
     pub id: OnionServiceId,
     pub plane: OnionPlane,
+    pub locator_generation: LocatorGeneration,
     pub config: OnionServerConfig,
 }
 
@@ -148,6 +150,7 @@ impl OnionServiceManager {
             spec.config.clone(),
             spec.id.clone(),
             spec.plane,
+            spec.locator_generation,
             Some(reservation),
             progress,
             handler,
@@ -309,6 +312,7 @@ mod tests {
         Ok(OnionServiceSpec {
             id: OnionServiceId::new(id)?,
             plane,
+            locator_generation: LocatorGeneration::FIRST,
             config,
         })
     }

@@ -16,16 +16,16 @@ use harw_node_transport::{
     UpgradeError, UpgradedIo, empty_body,
 };
 use harw_protocol::methods::METHOD_SESSION_HELLO;
-use harw_protocol::session_wire::{GatewayListenerInfo, HelloAck, ListenerKind};
-use harw_protocol::{ProtocolVersion, RequestEnvelope, ResponseEnvelope, WireMessage};
+use harw_protocol::session_wire::{GatewayListenerSetParams, HelloAck, HelloParams};
+use harw_protocol::{GatewayPort, ProtocolVersion, RequestEnvelope, ResponseEnvelope, SessionPort, WireMessage};
 use harw_session_host::approvals::MemoryApprovals;
 use harw_session_host::driver::{
     CancelSignal, DriverFuture, EventSink, Setting, TurnDriver, TurnInput, TurnOutcome,
 };
 use harw_session_host::replay::MemoryTranscripts;
-use harw_session_host::{ConnectionId, HostConfig, SessionHost, caps_for_tier};
+use harw_session_host::{ClientIdentity, ConnectionId, HostConfig, SessionHost, caps_for_tier, gateway_caps_for_tier};
 use harw_session_ws::{WsLimits, upgrade};
-use harw_types::{AuthStrength, DeviceId, NodeId, PermissionTier, SessionId, TenantId, TrustZone};
+use harw_types::{ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, PermissionTier, Principal, PrincipalKind, SessionId, TenantId, TrustZone};
 use http_body_util::Empty;
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
@@ -484,20 +484,36 @@ impl Rig {
         Ok((stop, task))
     }
 
-    fn set_ingress_enabled(&self, address: std::net::SocketAddr, enabled: bool) {
-        self.host.register_listener(GatewayListenerInfo {
-            name: "node".into(),
-            kind: ListenerKind::Node,
-            address: address.to_string(),
-            enabled,
-        });
+    async fn set_ingress_enabled(&self, enabled: bool) -> TestResult {
+        let owner = PermissionTier::Owner;
+        let operator = self.host.connect(ClientIdentity {
+            principal: Principal::trusted_ingress(PrincipalKind::Human, "uid:1", IngressSurface::Tui, owner),
+            tenant: None,
+            caps: caps_for_tier(owner).with(gateway_caps_for_tier(owner)),
+            device: None,
+            authenticated_node: None,
+            authenticated_key_fingerprint: None,
+            actor: ApprovalActor::Operator { id: "uid:1".into() },
+            label: "operator".into(),
+            zone: TrustZone::Local,
+            strength: AuthStrength::PeerCredential,
+            connection: ConnectionId::next(),
+            agent: None,
+        })?;
+        operator.hello(HelloParams { client_label: "operator".into(), wire_minor: 2, features: Vec::new(), requested_caps: None }).await?;
+        let listener = operator.set_listener(GatewayListenerSetParams { name: "node".into(), enabled }).await?;
+        assert_eq!(listener.enabled, enabled);
+        Ok(())
     }
 
     /// Dial the intake over a duplex stream as `client`: `Ok(Ok(ws))` when
     /// upgraded, `Ok(Err(status))` when refused with that HTTP status.
     async fn dial(&self, client: &TestNode) -> TestResult<Result<IntakeWs, u16>> {
+        self.dial_through(self.listener.intake(), client).await
+    }
+
+    async fn dial_through(&self, intake: harw_node_listener::StreamIntake, client: &TestNode) -> TestResult<Result<IntakeWs, u16>> {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let intake = self.listener.intake();
         tokio::spawn(async move {
             let _ = intake.serve(server_io, Duration::from_secs(5)).await;
         });
@@ -643,6 +659,37 @@ async fn serve_shutdown_closes_the_intake_websocket() -> TestResult {
 }
 
 #[tokio::test]
+async fn logical_listener_abort_drains_unattached_socket_and_retires_stale_intakes() -> TestResult {
+    let rig = Rig::new()?;
+    let old = rig.listener.intake();
+    let activation = rig.listener.activate_accepted()?;
+    assert!(rig.listener.activate_accepted().is_err());
+    assert_eq!(rig.host.listener_enabled("node"), Some(true));
+    let listener = rig.listener.clone();
+    let serving = tokio::spawn(async move {
+        listener.serve_activated(None, activation, std::future::pending()).await
+    });
+    let mut ws = rig.dial_through(old.clone(), &rig.enrolled).await?.map_err(|status| format!("upgrade refused with {status}"))?;
+    assert_eq!(rig.listener.handler().live().len(), 1);
+    serving.abort();
+    assert!(serving.await.is_err_and(|error| error.is_cancelled()));
+    let message = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?;
+    assert!(matches!(message, Some(Ok(Message::Close(Some(frame))))
+        if u16::from(frame.code) == harw_session_ws::codec::CloseReason::Draining.code()));
+    assert_eq!(rig.host.listener_enabled("node"), Some(false));
+    let mut server_pins = PinnedPeers::new();
+    server_pins.pin_identity(&rig.enrolled.identity)?;
+    let replacement = NodeListener::new(
+        NodeTransportServer::new(rig.gateway.local.clone(), Arc::new(server_pins), ServerOptions::default())?,
+        rig.host.clone(), Arc::new(RegistryIdentityMapper::new(rig._dir.path())), WsLimits::default(),
+    );
+    let _activated = replacement.activate_accepted()?;
+    assert!(rig.dial_through(old, &rig.enrolled).await.is_err());
+    assert!(rig.dial_through(replacement.intake(), &rig.enrolled).await?.is_ok());
+    Ok(())
+}
+
+#[tokio::test]
 async fn unregistered_intake_closes_without_a_node_handshake() -> TestResult {
     let rig = Rig::new()?;
     assert!(rig.dial(&rig.enrolled).await.is_err());
@@ -656,7 +703,7 @@ async fn disabled_ingress_refuses_tcp_and_intake_before_authentication() -> Test
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let address = tcp.local_addr()?;
     let (_stop, _task) = rig.start_serve_on(tcp).await?;
-    rig.set_ingress_enabled(address, false);
+    rig.set_ingress_enabled(false).await?;
 
     // Connect without sending an HTTP request: a late 503 is not sufficient.
     let connect_tcp = || {
@@ -672,7 +719,7 @@ async fn disabled_ingress_refuses_tcp_and_intake_before_authentication() -> Test
     assert!(rig.dial(&rig.enrolled).await.is_err());
     assert!(rig.listener.handler().live().is_empty());
 
-    rig.set_ingress_enabled(address, true);
+    rig.set_ingress_enabled(true).await?;
     let transport = tokio::time::timeout(Duration::from_secs(5), connect_tcp()).await??;
     drop(transport);
     let mut ws = rig

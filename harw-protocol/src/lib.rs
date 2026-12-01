@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod channel;
 pub mod agent_tree;
 pub mod approvals;
 pub mod cloud_files;

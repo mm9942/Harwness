@@ -20,7 +20,7 @@ mod web;
 
 use std::io::{BufRead as _, Write as _};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use harw_config::{AdminSection, ResolvedConfig};
 use secrecy::SecretString;
@@ -49,18 +49,38 @@ pub(crate) fn run(g: &GlobalArgs, action: AdminAction) -> Result<(), String> {
         AdminAction::Serve => web::serve(&home, &config),
         AdminAction::Membership { action } => membership::run(&home, action),
         AdminAction::OnionRotate { yes } => onion_rotate(&home, &config, yes),
+        AdminAction::OnionInternalIdentity { config: file, operation } => {
+            #[cfg(all(unix, feature = "onion"))]
+            {
+                use crate::cli::InternalOnionIdentityOperation as Operation;
+                use crate::onion_internal::IdentityOperation;
+                let operation = match operation {
+                    Operation::Provision => IdentityOperation::Provision,
+                    Operation::Backup => IdentityOperation::Backup,
+                    Operation::Restore => IdentityOperation::Restore,
+                };
+                crate::onion_internal::identity(&file, &client_onion_dir(&home, &config)?, operation)
+            }
+            #[cfg(not(all(unix, feature = "onion")))]
+            {
+                let _ = (file, operation);
+                Err("Die interne Onion-Identität benötigt einen Build mit Onion-Unterstützung.".into())
+            }
+        }
     }
 }
 
-fn onion_rotate(home: &Path, config: &ResolvedConfig, yes: bool) -> Result<(), String> {
+fn client_onion_dir(home: &Path, config: &ResolvedConfig) -> Result<PathBuf, String> {
     let remote_dir = crate::session_serve_remote::remote_state_dir(home)?;
     let state_dir = remote_dir.parent().map(Path::to_path_buf).unwrap_or(remote_dir);
-    let onion_dir = config
-        .harness
-        .session_listener
-        .onion_dir
-        .as_ref()
-        .map_or_else(|| state_dir.join(crate::session_listener::ONION_DIR), std::path::PathBuf::from);
+    Ok(config.harness.session_listener.onion_dir.as_ref().map_or_else(
+        || state_dir.join(crate::session_listener::ONION_DIR),
+        PathBuf::from,
+    ))
+}
+
+fn onion_rotate(home: &Path, config: &ResolvedConfig, yes: bool) -> Result<(), String> {
+    let onion_dir = client_onion_dir(home, config)?;
     if !yes {
         println!("Das ändert die .onion-Adresse dauerhaft. Alle Geräte müssen danach einmal direkt neu verbunden werden.");
         println!("Zum Ausführen: harw admin onion-rotate --yes   (Onion-Ordner: {})", onion_dir.display());

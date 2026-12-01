@@ -10,6 +10,7 @@ use tokio::time::Instant;
 
 use super::manager::Reservation;
 use super::{OnionServer, OnionServerConfig, OnionServiceStatus, stop_requested};
+use crate::rotation::LocatorGeneration;
 use crate::{
     AcceptedOnionStream, BootstrapProgress, OnionError, OnionPlane, OnionPublication,
     OnionServiceId, OnionStage, OnionStream,
@@ -55,12 +56,14 @@ impl OnionSupervisor {
         config.expected_locator = Some(server.locator().clone());
         let id = server.publication().service_id().clone();
         let plane = server.publication().plane();
+        let locator_generation = server.publication().locator_generation();
         let reservation = server._reservation.clone();
         Self::spawn(
             Some(server),
             config,
             id,
             plane,
+            locator_generation,
             reservation,
             progress,
             handler,
@@ -91,6 +94,7 @@ impl OnionSupervisor {
         config: OnionServerConfig,
         id: OnionServiceId,
         plane: OnionPlane,
+        locator_generation: LocatorGeneration,
         reservation: Option<Arc<Reservation>>,
         progress: P,
         handler: H,
@@ -116,6 +120,7 @@ impl OnionSupervisor {
                         config.clone(),
                         id.clone(),
                         plane,
+                        locator_generation,
                         progress.clone(),
                         handler.clone(),
                         reservation.clone(),

@@ -68,6 +68,9 @@ pub struct SessionListenerSection {
     /// Also publish this listener as a Tor onion service (embedded arti, in-process; needs a harw build with the `onion` cargo feature). Tor is only a transport: the node handshake and node-devices.conf stay the only authority. Default `false`.
     #[serde(default)]
     pub onion: bool,
+    /// Publish the client Onion ingress without binding a TCP socket.
+    #[serde(default)]
+    pub onion_only: bool,
     /// Absolute directory for the onion service's Tor state (the persistent onion identity, i.e. a stable .onion address), cache and the public `locator` file. `None`: `<profile>/session-host/onion`.
     #[serde(default)]
     pub onion_dir: Option<String>,
@@ -127,6 +130,7 @@ impl Default for SessionListenerSection {
             provider_link_device: None,
             shared_socket_tenant: None,
             onion: false,
+            onion_only: false,
             onion_dir: None,
             share_profile_sessions: default_share_profile_sessions(),
             share_tenant: None,

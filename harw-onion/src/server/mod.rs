@@ -29,6 +29,7 @@ use tracing::info;
 
 use crate::client::runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
 use crate::publication::PublicationOwner;
+use crate::rotation::LocatorGeneration;
 use crate::{
     AcceptedOnionStream, BootstrapProgress, DEFAULT_VIRTUAL_PORT, OnionError, OnionLocator,
     OnionPlane, OnionPublication, OnionServiceId, OnionStage, OnionStream,
@@ -184,6 +185,7 @@ impl OnionServer {
             config,
             OnionServiceId::legacy(),
             OnionPlane::Client,
+            LocatorGeneration::FIRST,
             progress,
             handler,
             None,
@@ -222,6 +224,7 @@ impl OnionServer {
         config: OnionServerConfig,
         id: OnionServiceId,
         plane: OnionPlane,
+        locator_generation: LocatorGeneration,
         on_progress: P,
         handler: H,
         reservation: Option<Arc<manager::Reservation>>,
@@ -309,7 +312,8 @@ impl OnionServer {
             identity::require_match(expected, &locator)?;
         }
 
-        let (publication_owner, publication) = PublicationOwner::new(id, plane, locator)?;
+        let (publication_owner, publication) =
+            PublicationOwner::new(id, plane, locator, locator_generation)?;
         let stream_capacity = config.limits.max_streams.min(Semaphore::MAX_PERMITS);
         let stream_slots = Arc::new(Semaphore::new(stream_capacity));
         let ctx = Arc::new(AcceptCtx {

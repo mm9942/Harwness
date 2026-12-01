@@ -36,7 +36,7 @@ pub mod file_chunk;
 pub mod limits;
 pub mod upgrade;
 
-pub use conn::{ConnectionEnd, serve_connection, serve_connection_with};
+pub use conn::{ConnectionEnd, serve_connection, serve_connection_until, serve_connection_with};
 pub use dispatch::Ports;
 pub use limits::WsLimits;
 // Skeleton (W00 D10): client crates wrap an upgraded stream without taking a

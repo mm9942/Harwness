@@ -62,7 +62,7 @@ use tokio::net::TcpListener;
 use crate::session_serve_remote::{
     CloudServiceKeys, DirectOwnerStatusInstance, RemoteIngress, RemoteServeConfig,
     direct_owner_placement_requested, private_remote_writer_requested,
-    private_writer_creation_receipts_requested, private_writer_readiness_requested, start_remote,
+    private_writer_creation_receipts_requested, private_writer_readiness_requested, start_remote_ingress,
 };
 
 /// File name of the pinned peer keys inside the remote state directory.
@@ -319,7 +319,7 @@ fn plan_share(section: &SessionListenerSection) -> Result<SharePlan, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerPlan {
     /// Address to bind.
-    pub addr: SocketAddr,
+    pub addr: Option<SocketAddr>,
     /// This gateway's node id.
     pub node: NodeId,
     /// Sandbox tier of remote sessions.
@@ -341,7 +341,10 @@ pub struct ListenerPlan {
 /// # Errors
 /// The first invalid or missing value.
 pub fn plan(section: &SessionListenerSection) -> Result<ListenerPlan, String> {
-    let addr = resolve_listen(section)?;
+    if section.onion_only && !section.onion {
+        return Err("[session_listener] onion_only requires onion = true".to_owned());
+    }
+    let addr = (!section.onion_only).then(|| resolve_listen(section)).transpose()?;
     let node = section
         .node_id
         .as_deref()
@@ -379,7 +382,7 @@ pub fn plan(section: &SessionListenerSection) -> Result<ListenerPlan, String> {
             Some(dir)
         }
     };
-    if section.onion && !cfg!(feature = "onion") {
+    if section.onion && !cfg!(all(unix, feature = "onion")) {
         return Err(
             "[session_listener] onion = true needs a harw build with the `onion` cargo feature"
                 .to_owned(),
@@ -491,22 +494,26 @@ pub async fn start_from_config(
             "session_listener: ignored malformed lines in {PEERS_FILE}"
         );
     }
+    #[cfg(all(unix, feature = "onion"))]
+    let internal = if let Some(settings) = crate::onion_internal::Settings::load()? {
+        Some(crate::onion_internal::PreparedService::prepare(settings, Some(infrastructure), Some(&local.identity)).await?)
+    } else {
+        None
+    };
     let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
-    let listener = TcpListener::bind(plan.addr)
-        .await
-        .map_err(|error| format!("session listener bind {}: {error}", plan.addr))?;
-    let mut ingress = start_remote(&config, model, local, verifier, listener).await?;
-    if plan.onion {
-        let dir = plan
-            .onion_dir
-            .clone()
-            .unwrap_or_else(|| state_dir.join(ONION_DIR));
-        match start_onion(&dir, ingress.intake()).await {
-            Ok(server) => ingress.attach(Box::new(server)),
-            Err(error) => {
-                ingress.shutdown().await;
-                return Err(error);
-            }
+    let listener = if let Some(addr) = plan.addr {
+        Some(TcpListener::bind(addr).await.map_err(|error| format!("session listener bind {addr}: {error}"))?)
+    } else {
+        None
+    };
+    let mut ingress = start_remote_ingress(&config, model, local, verifier, listener).await?;
+    #[cfg(all(unix, feature = "onion"))]
+    {
+        let dir = plan.onion_dir.clone().unwrap_or_else(|| state_dir.join(ONION_DIR));
+        let result = publish_configured_services(&mut ingress, plan.onion.then_some(dir.as_path()), internal).await;
+        if let Err(error) = result {
+            ingress.shutdown().await;
+            return Err(error);
         }
     }
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -514,16 +521,50 @@ pub async fn start_from_config(
     Ok(ingress)
 }
 
-/// Unreachable in builds without the `onion` feature: `plan` rejects onion.
-#[cfg(not(feature = "onion"))]
-async fn start_onion(
-    _dir: &Path,
-    _intake: harw_node_listener::StreamIntake,
-) -> Result<std::convert::Infallible, String> {
-    Err(
-        "[session_listener] onion = true needs a harw build with the `onion` cargo feature"
-            .to_owned(),
-    )
+#[cfg(all(unix, feature = "onion"))]
+async fn publish_configured_services(
+    ingress: &mut RemoteIngress,
+    client_dir: Option<&Path>,
+    internal: Option<crate::onion_internal::PreparedService>,
+) -> Result<(), String> {
+    use harw_onion::rotation::LocatorGeneration;
+    use harw_onion::{OnionPlane, OnionServiceId, OnionServiceManager, OnionServiceSpec};
+
+    let Some(internal) = internal else {
+        if let Some(dir) = client_dir {
+            ingress.attach_onion(start_onion(dir, ingress.intake(), None).await?);
+        }
+        return Ok(());
+    };
+    let mut specs = vec![internal.spec.clone()];
+    let client = if let Some(dir) = client_dir {
+        let mut config = prepare_client_onion(dir)?;
+        // The existing client identity is retained. A previously unconfigured
+        // client service is explicitly provisioned before dual publication.
+        if config.expected_locator.is_none() {
+            let locator = match harw_onion::OnionServer::stored_identity(&config).map_err(|error| error.to_string())? {
+                Some(locator) => locator,
+                None => harw_onion::OnionServer::provision_identity(&config).map_err(|error| error.to_string())?,
+            };
+            write_locator(&dir.join(ONION_LOCATOR_FILE), &locator)?;
+            crate::onion_identity::backup_now(dir)?;
+            config.expected_locator = Some(locator);
+        }
+        let id = OnionServiceId::new("harw-session").map_err(|error| error.to_string())?;
+        config.limits.max_circuits = crate::onion_internal::MANAGED_CLIENT_LIMIT;
+        config.limits.max_streams = crate::onion_internal::MANAGED_CLIENT_LIMIT;
+        specs.push(OnionServiceSpec { id: id.clone(), plane: OnionPlane::Client, locator_generation: LocatorGeneration::FIRST, config });
+        Some((dir, id))
+    } else {
+        None
+    };
+    let manager = OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, specs).map_err(|error| error.to_string())?;
+    let internal_supervisor = internal.start(&manager)?;
+    ingress.attach_onion(internal_supervisor);
+    if let Some((dir, id)) = client {
+        ingress.attach_onion(start_onion(dir, ingress.intake(), Some((&manager, &id))).await?);
+    }
+    Ok(())
 }
 
 /// Launches the onion service and feeds its streams into `intake`.
@@ -531,14 +572,10 @@ async fn start_onion(
 async fn start_onion(
     dir: &Path,
     intake: harw_node_listener::StreamIntake,
+    managed: Option<(&harw_onion::OnionServiceManager, &harw_onion::OnionServiceId)>,
 ) -> Result<harw_onion::OnionSupervisor, String> {
-    use harw_onion::{BootstrapProgress, OnionServer, OnionServerConfig, OnionSupervisor};
+    use harw_onion::{BootstrapProgress, OnionServer, OnionSupervisor};
 
-    crate::session_serve::private_dir(dir)?;
-    let state = dir.join("state");
-    let cache = dir.join("cache");
-    crate::session_serve::private_dir(&state)?;
-    crate::session_serve::private_dir(&cache)?;
     eprintln!("  session onion  : starting Tor (the first start can take several minutes)");
     let mut last_bucket: Option<u8> = None;
     let mut last_blocked: Option<String> = None;
@@ -563,26 +600,42 @@ async fn start_onion(
             }
         }
     };
-    // Identität zurückspielen, falls der Zustandsordner fehlt; nach dem Start automatisch sichern.
-    if crate::onion_identity::restore_if_missing(dir)
-        .map_err(|error| format!("[session_listener] onion identity recovery: {error}"))?
-    {
-        eprintln!("  session onion  : Identität aus der Sicherung wiederhergestellt");
-    }
-    let mut config = OnionServerConfig::new(state, cache);
-    config.expected_locator = crate::onion_identity::expected_locator(dir)?;
-    let server = OnionServer::launch_verified(config.clone(), on_progress.clone(), handler.clone())
-        .await
-        .map_err(|error| format!("[session_listener] onion: {error}"))?;
-    write_locator(&dir.join(ONION_LOCATOR_FILE), server.locator())?;
+    let (locator, supervisor) = if let Some((manager, id)) = managed {
+        let supervisor = manager.start(id, on_progress, handler).map_err(|error| error.to_string())?;
+        let publication = supervisor.wait_published(std::time::Duration::from_secs(600)).await
+            .ok_or("client Onion service could not publish")?;
+        (publication.locator().clone(), supervisor)
+    } else {
+        let config = prepare_client_onion(dir)?;
+        let server = OnionServer::launch_verified(config.clone(), on_progress.clone(), handler.clone())
+            .await.map_err(|error| format!("[session_listener] onion: {error}"))?;
+        let locator = server.locator().clone();
+        (locator, OnionSupervisor::start_verified(server, config, on_progress, handler))
+    };
+    write_locator(&dir.join(ONION_LOCATOR_FILE), &locator)?;
     match crate::onion_identity::backup_now(dir) {
         Ok(true) => eprintln!("  session onion  : Identität gesichert ({})", crate::onion_identity::backup_dir(dir).display()),
         Ok(false) => {}
         Err(error) => eprintln!("  session onion  : Sicherung fehlgeschlagen: {error}"),
     }
-    let _ = ONION_LOCATOR.set(server.locator().to_string());
-    tracing::info!(onion = %server.locator().redacted(), "embedded onion service started");
-    Ok(OnionSupervisor::start_verified(server, config, on_progress, handler))
+    let _ = ONION_LOCATOR.set(locator.to_string());
+    tracing::info!(onion = %locator.redacted(), "embedded onion service started");
+    Ok(supervisor)
+}
+
+#[cfg(feature = "onion")]
+fn prepare_client_onion(dir: &Path) -> Result<harw_onion::OnionServerConfig, String> {
+    crate::session_serve::private_dir(dir)?;
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    crate::session_serve::private_dir(&state)?;
+    crate::session_serve::private_dir(&cache)?;
+    if crate::onion_identity::restore_if_missing(dir).map_err(|error| format!("[session_listener] onion identity recovery: {error}"))? {
+        eprintln!("  session onion  : Identität aus der Sicherung wiederhergestellt");
+    }
+    let mut config = harw_onion::OnionServerConfig::new(state, cache);
+    config.expected_locator = crate::onion_identity::expected_locator(dir)?;
+    Ok(config)
 }
 
 /// Writes `<locator>\n` atomically (tmp file, mode 0600, rename).
@@ -627,7 +680,7 @@ mod tests {
     #[test]
     fn defaults_are_loopback_observer_without_an_approver() -> Result<(), String> {
         let plan = plan(&section())?;
-        assert!(plan.addr.ip().is_loopback());
+        assert!(plan.addr.is_some_and(|addr| addr.ip().is_loopback()));
         assert_eq!(plan.tier, PermissionTier::Observer);
         assert_eq!(plan.approval_device, None);
         Ok(())

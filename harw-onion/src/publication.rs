@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
 
+use crate::rotation::LocatorGeneration;
 use crate::{OnionError, OnionLocator};
 
 /// Stable operator-selected name of a managed Onion service.
@@ -53,6 +54,7 @@ struct Publication {
     id: OnionServiceId,
     plane: OnionPlane,
     locator: OnionLocator,
+    locator_generation: LocatorGeneration,
     generation: u64,
     retired: watch::Receiver<bool>,
 }
@@ -73,6 +75,14 @@ impl OnionPublication {
         &self.0.locator
     }
 
+    /// Durable service locator generation. Different publication launches may
+    /// use this same locator and generation after a routine restart.
+    #[must_use]
+    pub fn locator_generation(&self) -> LocatorGeneration {
+        self.0.locator_generation
+    }
+
+    /// Process-local identity of one publisher launch.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.0.generation
@@ -108,6 +118,7 @@ impl PublicationOwner {
         id: OnionServiceId,
         plane: OnionPlane,
         locator: OnionLocator,
+        locator_generation: LocatorGeneration,
     ) -> Result<(Self, OnionPublication), OnionError> {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_GENERATION
@@ -120,6 +131,7 @@ impl PublicationOwner {
             id,
             plane,
             locator,
+            locator_generation,
             generation,
             retired,
         }));

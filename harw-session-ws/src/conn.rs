@@ -20,7 +20,9 @@
 //! an acknowledgement that does not decode grants nothing (fail closed).
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use harw_protocol::session_wire::{HelloAck, error_codes};
@@ -38,6 +40,9 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::codec::{CloseReason, Inbound, decode, encode_frame, encode_response, error_response};
 use crate::dispatch::{Dispatched, Ports, dispatch_ports, is_hello};
 use crate::limits::WsLimits;
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const FILE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How a connection ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +95,7 @@ where
 
 /// Like [`serve_connection`], serving every table `ports` offers (R18).
 pub async fn serve_connection_with<S>(
-    mut ws: WebSocketStream<S>,
+    ws: WebSocketStream<S>,
     ports: Ports,
     limits: WsLimits,
     mut shutdown: watch::Receiver<bool>,
@@ -98,6 +103,24 @@ pub async fn serve_connection_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_connection_until(ws, ports, limits, async move {
+        let _ = shutdown.wait_for(|requested| *requested).await;
+        CloseReason::Draining
+    })
+    .await
+}
+
+/// Drive a bound channel until an explicit, typed retirement signal arrives.
+pub async fn serve_connection_until<S>(
+    mut ws: WebSocketStream<S>,
+    ports: Ports,
+    limits: WsLimits,
+    shutdown: impl Future<Output = CloseReason> + Send,
+) -> ConnectionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut shutdown = std::pin::pin!(shutdown);
     let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
     let (done_tx, mut done_rx) = mpsc::channel::<Finished>(limits.response_buffer.max(1));
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Outbound>();
@@ -122,11 +145,7 @@ where
         tokio::select! {
             biased;
 
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break close(&mut ws, CloseReason::Draining).await;
-                }
-            }
+            reason = shutdown.as_mut() => break close(&mut ws, reason).await,
 
             () = sleep_until(hello_deadline), if !hello_done => {
                 break close(&mut ws, CloseReason::HelloTimeout).await;
@@ -215,8 +234,8 @@ where
                         };
                         tokio::select! {
                             biased;
-                            _ = shutdown.changed() => break ConnectionEnd::Closed(CloseReason::Revoked),
-                            sent = tokio::time::timeout(limits.idle_timeout, ws.send(message)) => match sent {
+                            reason = shutdown.as_mut() => break close(&mut ws, reason).await,
+                            sent = tokio::time::timeout(limits.idle_timeout.min(FILE_WRITE_TIMEOUT), ws.send(message)) => match sent {
                                 Ok(Ok(())) => Ok(()),
                                 _ => Err(ConnectionEnd::Transport("file transfer interrupted".into())),
                             },
@@ -421,8 +440,9 @@ where
             return Ok(());
         }
     };
-    ws.send(message)
+    tokio::time::timeout(WRITE_TIMEOUT, ws.send(message))
         .await
+        .map_err(|_| ConnectionEnd::Transport("session transport write timed out".into()))?
         .map_err(|error| ConnectionEnd::Transport(error.to_string()))
 }
 
@@ -430,7 +450,7 @@ async fn close<S>(ws: &mut WebSocketStream<S>, reason: CloseReason) -> Connectio
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = ws.close(Some(reason.to_close_frame())).await;
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, ws.close(Some(reason.to_close_frame()))).await;
     ConnectionEnd::Closed(reason)
 }
 
