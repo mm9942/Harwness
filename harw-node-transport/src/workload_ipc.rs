@@ -55,11 +55,6 @@ pub enum WorkloadIpcError {
     /// Worker process did not prove the required local isolation.
     #[error("worker kernel isolation or private bootstrap is unavailable")]
     Isolation,
-    /// The effective UID maps to zero in the immediate parent user namespace.
-    #[error(
-        "worker kernel isolation check failed: effective UID maps to UID 0 in the parent user namespace"
-    )]
-    IsolationParentRoot,
     /// The effective UID could not be established from a narrow UID map.
     #[error("worker kernel isolation check failed: no narrow effective UID mapping")]
     IsolationUidMap,
@@ -295,11 +290,13 @@ impl<I> WorkloadIpc<I> {
     }
 }
 
-/// Verifies the worker's kernel context before reading its protected pipe.
-/// A namespace-local UID zero can map to a nonroot operator outside it.
+/// Checks the worker's local isolation before reading its protected pipe.
+/// A self-read UID map describes the immediate parent user namespace. Its
+/// UID zero can be nested within a rootless launch. The live job owner
+/// verifies the mapped UID in its own namespace before granting the mount.
 ///
 /// # Errors
-/// The process has no narrow rootless UID mapping, pipe, or readonly cwd.
+/// The process has no narrow UID mapping, pipe, or readonly cwd.
 pub fn verify_worker_isolation() -> Result<(), WorkloadIpcError> {
     use std::os::unix::fs::FileTypeExt as _;
     let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
@@ -333,10 +330,8 @@ fn check_worker_isolation(
             .then(|| outside.checked_add(offset))
             .flatten()
     });
-    match mapped {
-        Some(0) => return Err(WorkloadIpcError::IsolationParentRoot),
-        Some(uid) if uid != u32::MAX => {}
-        _ => return Err(WorkloadIpcError::IsolationUidMap),
+    if mapped.is_none_or(|uid| uid == u32::MAX) {
+        return Err(WorkloadIpcError::IsolationUidMap);
     }
     if !stdin_fifo {
         return Err(WorkloadIpcError::IsolationPipe);
