@@ -676,7 +676,7 @@ impl CommandAuthority {
                 );
             }
         }
-        let mut lease = match staged.started() {
+        let lease = match staged.started() {
             Ok(lease) => lease,
             Err(_) => {
                 return finish(
@@ -691,6 +691,23 @@ impl CommandAuthority {
             data.record.status.state = CommandState::Running;
         }
         let expires = Instant::now() + local::MAX_RUNTIME;
+        match self.await_completion(run, profile, revision, lease, expires) {
+            Some((state, outcome)) => (state, Some(outcome), true),
+            None => finish(
+                CommandState::OutcomeUnknown,
+                try_recover(profile, &recovery),
+            ),
+        }
+    }
+
+    fn await_completion(
+        &self,
+        run: &OperatorCommandRun,
+        profile: &Profile,
+        revision: u64,
+        mut lease: local::Lease,
+        expires: Instant,
+    ) -> Option<(CommandState, ExitOutcome)> {
         let mut stopping = None;
         let mut stdout_eof = false;
         let mut stderr_eof = false;
@@ -732,17 +749,13 @@ impl CommandAuthority {
                     }
                     local::CompletionCause::TimedOut => CommandState::TimedOut,
                 };
-                return (state, Some(completion.outcome), true);
+                return Some((state, completion.outcome));
             }
             if polled.is_err()
                 || stopping.is_some_and(|(_, deadline)| now >= deadline)
                 || now >= expires + Duration::from_secs(4)
             {
-                drop(lease);
-                return finish(
-                    CommandState::OutcomeUnknown,
-                    try_recover(profile, &recovery),
-                );
+                return None;
             }
             std::thread::sleep(TURN);
         }

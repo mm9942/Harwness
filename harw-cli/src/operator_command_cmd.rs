@@ -226,7 +226,7 @@ async fn run_command(
         .map_err(|error| error.to_string())?;
     if !connection.is_streaming() {
         eprintln!("{}", summary(&accepted));
-        return exit_code(&accepted);
+        return exit_code(accepted.state, accepted.exit_code, accepted.signal);
     }
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
@@ -266,7 +266,7 @@ async fn run_command(
                     .and_then(|()| write_text(io::stderr().lock(), &stderr.finish()))
                     .map_err(|error| error.to_string())?;
                 eprintln!("{}", summary(&status));
-                return exit_code(&status);
+                return exit_code(status.state, status.exit_code, status.signal);
             }
             _ => return Err("Unknown operator command event".into()),
         }
@@ -317,17 +317,41 @@ fn summary(status: &OperatorCommandStatus) -> String {
     )
 }
 
-fn exit_code(status: &OperatorCommandStatus) -> Result<u8, String> {
-    match status.state {
+fn exit_code(
+    state: OperatorCommandState,
+    code: Option<i32>,
+    signal: Option<i32>,
+) -> Result<u8, String> {
+    match state {
         OperatorCommandState::Exited => {
-            let code = status
-                .exit_code
-                .or_else(|| status.signal.and_then(|signal| signal.checked_add(128)))
+            let code = code
+                .or_else(|| signal.and_then(|signal| signal.checked_add(128)))
                 .and_then(|code| u8::try_from(code).ok());
             code.ok_or_else(|| "Operator command exit status is unavailable".into())
         }
         OperatorCommandState::Cancelled => Ok(130),
         OperatorCommandState::TimedOut => Ok(124),
         state => Err(format!("Operator command ended in state {state:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_exit_codes_distinguish_normal_completion_timeout_and_cancel() {
+        assert_eq!(
+            exit_code(OperatorCommandState::Exited, Some(0), None),
+            Ok(0)
+        );
+        assert_eq!(
+            exit_code(OperatorCommandState::TimedOut, None, Some(9)),
+            Ok(124)
+        );
+        assert_eq!(
+            exit_code(OperatorCommandState::Cancelled, None, Some(9)),
+            Ok(130)
+        );
     }
 }

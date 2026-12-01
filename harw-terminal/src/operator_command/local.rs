@@ -185,6 +185,25 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    #[cfg(test)]
+    pub(super) fn completion_fixture() -> io::Result<(Self, UnixStream)> {
+        let (socket, peer) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        let (stdout, stdout_writer) = io::pipe()?;
+        let (stderr, stderr_writer) = io::pipe()?;
+        drop((stdout_writer, stderr_writer));
+        Ok((
+            Self {
+                socket,
+                stdout: OwnedFd::from(stdout).into(),
+                stderr: OwnedFd::from(stderr).into(),
+                status: [0; 6],
+                received: 0,
+            },
+            peer,
+        ))
+    }
+
     pub(crate) fn stop(&self) -> io::Result<()> {
         match rustix::net::send(
             &self.socket,
