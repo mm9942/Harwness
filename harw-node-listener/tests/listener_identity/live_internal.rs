@@ -1,6 +1,6 @@
 //! Opt-in lifecycle check with an isolated Arti publisher and client.
 
-use std::{future::Future, num::NonZeroU64, os::unix::fs::DirBuilderExt, pin::Pin};
+use std::{future::Future, num::NonZeroU64, os::unix::fs::DirBuilderExt, pin::Pin, task::Poll};
 
 use harw_node_listener::internal::{
     AgentInternalIntake, InternalPeerAdmission, InternalRemoteToolsHandler,
@@ -102,7 +102,11 @@ async fn check_retirement(
         }
     };
     tokio::pin!(admitted_work);
-    assert!(futures_util::poll!(&mut admitted_work).is_pending());
+    std::future::poll_fn(|cx| {
+        assert!(admitted_work.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
     stop.send(())
         .map_err(|_| "upgraded application ended before the stop signal")?;
 
