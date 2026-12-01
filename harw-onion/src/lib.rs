@@ -27,6 +27,9 @@
 use std::fmt;
 use std::str::FromStr;
 mod error;
+mod scope;
+
+pub use scope::IsolationScope;
 
 pub use error::{OnionError, OnionStage};
 

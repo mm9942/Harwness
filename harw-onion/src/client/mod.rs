@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{BootstrapProgress, OnionError, OnionLocator, OnionStream};
+use super::{BootstrapProgress, IsolationScope, OnionError, OnionLocator, OnionStream};
 use retry::{circuit_retry_delay, dial_before_deadline, retry_circuit};
 use runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
 
@@ -108,7 +108,7 @@ impl OnionClient {
         locator: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, isolation::Purpose::Session, timeout, false, None)
+        self.dial_inner(locator, IsolationScope::SESSION, timeout, false, None)
             .await
     }
 
@@ -119,7 +119,7 @@ impl OnionClient {
         locator: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, isolation::Purpose::Session, timeout, true, None)
+        self.dial_inner(locator, IsolationScope::SESSION, timeout, true, None)
             .await
     }
 
@@ -132,7 +132,7 @@ impl OnionClient {
     ) -> Result<OnionStream, OnionError> {
         self.dial_inner(
             locator,
-            isolation::Purpose::Session,
+            IsolationScope::SESSION,
             bootstrap_timeout,
             true,
             Some(dial_timeout),
@@ -149,7 +149,7 @@ impl OnionClient {
     ) -> Result<crate::DialedOnionStream, OnionError> {
         self.dial_inner(
             locator,
-            isolation::Purpose::Files,
+            IsolationScope::FILES,
             bootstrap_timeout,
             true,
             Some(dial_timeout),
@@ -158,10 +158,23 @@ impl OnionClient {
         .map(crate::DialedOnionStream)
     }
 
+    /// Open a verified Onion stream in a caller-selected local isolation group.
+    /// Bootstrap and rendezvous share one absolute timeout; no direct fallback.
+    pub async fn dial_isolated(
+        &self,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        self.dial_inner(locator, scope, timeout, true, None)
+            .await
+            .map(crate::DialedOnionStream)
+    }
+
     async fn dial_inner(
         &self,
         locator: &OnionLocator,
-        purpose: isolation::Purpose,
+        purpose: IsolationScope,
         timeout: Duration,
         retry: bool,
         dial_timeout: Option<Duration>,
