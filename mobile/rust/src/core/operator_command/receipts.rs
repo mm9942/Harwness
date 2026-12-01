@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use harw_protocol::operator_command::valid_selector;
+use harw_protocol::operator_command::{valid_profile_cwd, valid_selector};
 use harwness_sdk::{OperatorCommandClient, OperatorCommandReceipt, OperatorCommandStatus};
 use serde::{Deserialize, Serialize};
 
@@ -159,7 +159,10 @@ impl ReceiptStore {
             return Err(Error::Storage);
         }
         let entry: StoredReceipt = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
-        if entry.id() != id || !valid_selector(&entry.profile) || !valid_selector(&entry.cwd) {
+        if entry.id() != id
+            || !valid_selector(&entry.profile)
+            || !valid_profile_cwd(&entry.profile, &entry.cwd)
+        {
             return Err(Error::Storage);
         }
         client.validate_receipt(&entry.receipt()?)?;
