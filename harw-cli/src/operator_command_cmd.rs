@@ -7,8 +7,9 @@ use std::sync::Arc;
 use harw_node_transport::AuthHubSign as _;
 use harwness_sdk::{
     ConnectionProfile, NodeContext, NodeCredentials, NodeSigner, OperatorCommandChannel,
-    OperatorCommandClient, OperatorCommandConnection, OperatorCommandEvent, OperatorCommandReceipt,
-    OperatorCommandState, OperatorCommandStatus, SigningError, operator_command_text,
+    OperatorCommandClient, OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent,
+    OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, SigningError,
+    operator_command_text,
 };
 
 use crate::attach_cmd::{NodeRoute, Target, load_enrolled_node_custody, resolve_target};
@@ -150,6 +151,13 @@ pub(crate) fn run(
         let mut connection = target.connect().await?;
         match action {
             OperatorCommandAction::Profiles { .. } => {
+                target.require_same_identity()?;
+                if connection.profiles().is_empty() {
+                    println!(
+                        "No operator command execution profiles are ready on {}",
+                        target.client.node_id()
+                    );
+                }
                 for profile in connection.profiles() {
                     println!(
                         "{} account={} workspace={} {:?}",
@@ -174,18 +182,14 @@ pub(crate) fn run(
                 .await
             }
             OperatorCommandAction::Status { receipt, .. } => {
-                let status = connection
-                    .status(receipt)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let status = connection.status(receipt).await.map_err(receipt_error)?;
+                target.require_same_identity()?;
                 println!("{}", summary(&status));
                 Ok(0)
             }
             OperatorCommandAction::Cancel { receipt, .. } => {
-                let status = connection
-                    .cancel(receipt)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let status = connection.cancel(receipt).await.map_err(receipt_error)?;
+                target.require_same_identity()?;
                 println!("{}", summary(&status));
                 Ok(0)
             }
@@ -265,10 +269,19 @@ async fn request_cancel(
     receipt: &OperatorCommandReceipt,
 ) -> Result<OperatorCommandStatus, String> {
     let mut connection = target.connect().await?;
-    connection
-        .cancel(receipt)
-        .await
-        .map_err(|error| error.to_string())
+    let status = connection.cancel(receipt).await.map_err(receipt_error)?;
+    target.require_same_identity()?;
+    Ok(status)
+}
+
+fn receipt_error(error: OperatorCommandError) -> String {
+    match error {
+        OperatorCommandError::NotFound => {
+            "The original target returned no command receipt. The outcome remains unresolved."
+                .into()
+        }
+        error => error.to_string(),
+    }
 }
 
 fn summary(status: &OperatorCommandStatus) -> String {

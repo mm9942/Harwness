@@ -272,3 +272,33 @@ fn receive_pipes(socket: &UnixStream) -> io::Result<(File, File)> {
     }
     Ok((stdout.into(), stderr.into()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::fcntl_setfl;
+
+    #[test]
+    fn descriptor_handoff_preserves_separate_streams_and_refuses_aliases() -> io::Result<()> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let (stdout, mut out_writer) = io::pipe()?;
+        let (stderr, mut err_writer) = io::pipe()?;
+        let stdout = OwnedFd::from(stdout);
+        let stderr = OwnedFd::from(stderr);
+        for read in [&stdout, &stderr] {
+            fcntl_setfl(read, fcntl_getfl(read)? | OFlags::NONBLOCK)?;
+        }
+        send_pipes(&sender, &stdout, &stderr)?;
+        let (mut out, mut err) = receive_pipes(&receiver)?;
+        out_writer.write_all(b"out")?;
+        err_writer.write_all(b"err")?;
+        let mut block = [0; 3];
+        out.read_exact(&mut block)?;
+        assert_eq!(&block, b"out");
+        err.read_exact(&mut block)?;
+        assert_eq!(&block, b"err");
+        send_pipes(&sender, &stdout, &stdout)?;
+        assert!(receive_pipes(&receiver).is_err());
+        Ok(())
+    }
+}
