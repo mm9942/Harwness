@@ -263,30 +263,23 @@ fn configured_embedded_transport() -> RuntimeResult<Option<TransportProfile>> {
     }
 }
 
-/// Checks the transport of a local executable against its deployment setting.
+/// Resolves build availability and trusted deployment selection. An entry
+/// point still has to construct and authenticate the selected transport.
 ///
 /// # Errors
-/// The configuration is malformed or cannot satisfy the manifest.
-pub fn admit_deployed_local_transport(
+/// The required transport is uncompiled or differs from deployment.
+pub fn selected_deployed_transport(
     manifest: Option<TransportManifest>,
 ) -> RuntimeResult<Option<TransportProfile>> {
-    let configured = configured_embedded_transport()?;
-    admit_local_embedded_transport(manifest, configured)?;
-    Ok(configured)
+    selected_transport(manifest, configured_embedded_transport()?)
 }
 
-/// Checks a local factory that owns no external session/agent transport.
-/// It can run legacy bundles and explicit offline bundles. Configuring a
-/// non-offline name cannot create the corresponding mount.
-///
-/// # Errors
-/// The required transport is uncompiled, unconfigured or unmounted.
-pub fn admit_local_embedded_transport(
+fn selected_transport(
     manifest: Option<TransportManifest>,
     configured: Option<TransportProfile>,
-) -> RuntimeResult<()> {
+) -> RuntimeResult<Option<TransportProfile>> {
     let Some(profile) = manifest.map(|manifest| manifest.profile).or(configured) else {
-        return Ok(());
+        return Ok(None);
     };
     let refuse = |reason| RuntimeError::Config {
         detail: format!("embedded transport profile {profile} {reason}"),
@@ -297,10 +290,41 @@ pub fn admit_local_embedded_transport(
     if configured.unwrap_or(TransportProfile::Offline) != profile {
         return Err(refuse("is not enabled by deployment configuration"));
     }
-    if profile != TransportProfile::Offline {
-        return Err(refuse("has no authenticated mount in this local factory"));
+    Ok(Some(profile))
+}
+
+fn require_local_mount(profile: Option<TransportProfile>) -> RuntimeResult<()> {
+    match profile {
+        None | Some(TransportProfile::Offline) => Ok(()),
+        Some(profile) => Err(RuntimeError::Config {
+            detail: format!(
+                "embedded transport profile {profile} has no authenticated mount in this local factory"
+            ),
+        }),
     }
-    Ok(())
+}
+
+/// Checks the transport of a local executable against its deployment setting.
+///
+/// # Errors
+/// The configuration is malformed or cannot satisfy the manifest.
+pub fn admit_deployed_local_transport(
+    manifest: Option<TransportManifest>,
+) -> RuntimeResult<Option<TransportProfile>> {
+    let selected = selected_deployed_transport(manifest)?;
+    require_local_mount(selected)?;
+    Ok(selected)
+}
+
+/// Checks a local factory that owns no external session/agent transport.
+///
+/// # Errors
+/// The required transport is uncompiled, unconfigured or unmounted.
+pub fn admit_local_embedded_transport(
+    manifest: Option<TransportManifest>,
+    configured: Option<TransportProfile>,
+) -> RuntimeResult<()> {
+    require_local_mount(selected_transport(manifest, configured)?)
 }
 
 #[cfg(test)]

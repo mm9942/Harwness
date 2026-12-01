@@ -183,7 +183,34 @@ pub(crate) fn resolve_target(args: &AttachArgs) -> Result<Target, String> {
 /// # Errors
 /// Deutscher Fehlertext: Auflösung, Verbindung oder Attach-Fehler.
 pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), String> {
+    run_target(args, home_override, resolve_target(args)?)
+}
+
+/// Runs the existing client entry for the embedded Client process profile.
+pub(crate) fn run_embedded_client(
+    args: &AttachArgs,
+    home_override: Option<PathBuf>,
+) -> Result<(), String> {
+    if args.host.is_none() {
+        return Err("embedded client requires an explicitly configured Onion host alias".to_owned());
+    }
     let target = resolve_target(args)?;
+    require_onion_client_target(&target)?;
+    run_target(args, home_override, target)
+}
+
+fn require_onion_client_target(target: &Target) -> Result<(), String> {
+    if !matches!(
+        target, Target::Node { route: NodeRoute::OnionOnly, .. }
+    ) {
+        return Err("embedded client requires a pinned Onion target".to_owned());
+    }
+    Ok(())
+}
+
+fn run_target(
+    args: &AttachArgs, home_override: Option<PathBuf>, target: Target,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -229,7 +256,7 @@ async fn connect_node_target(
     home_override: Option<PathBuf>,
     options: ConnectOptions,
 ) -> Result<harw_session_remote::RemoteConnection, String> {
-    if route == NodeRoute::OnionOnly && !cfg!(feature = "onion") {
+    if route == NodeRoute::OnionOnly && !cfg!(any(feature = "onion", feature = "eop-client")) {
         return Err(format!("Host-Alias `{alias}`: dieses harw enthält keinen Tor-Client; kein Direktrückfall"));
     }
     let home = crate::home::resolve_home(home_override)?;
@@ -250,7 +277,7 @@ async fn connect_node_target(
         NodeRoute::DirectOptIn => {
             connect_authenticated_node(alias, endpoint, expected_node, &local, &verifier, options).await
         }
-        #[cfg(feature = "onion")]
+        #[cfg(any(feature = "onion", feature = "eop-client"))]
         NodeRoute::OnionOnly => {
             use harw_onion::{OnionClientConfig, OnionLocator};
             use harw_session_remote::OnionConnector;
@@ -271,7 +298,7 @@ async fn connect_node_target(
                 .await
                 .map_err(|error| format!("Host-Alias `{alias}`: {error}"))
         }
-        #[cfg(not(feature = "onion"))]
+        #[cfg(not(any(feature = "onion", feature = "eop-client")))]
         NodeRoute::OnionOnly => Err(format!("Host-Alias `{alias}`: dieses harw enthält keinen Tor-Client")),
     }
 }
@@ -461,6 +488,21 @@ pub(crate) async fn connect_authenticated_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_client_refuses_unix_and_explicit_direct_aliases() {
+        let unix = Target::Unix(PathBuf::from("/run/unused.sock"));
+        assert!(require_onion_client_target(&unix).is_err());
+        let target = |route| Target::Node {
+            alias: "test".to_owned(),
+            endpoint: "not-dialed".to_owned(),
+            expected_node: "fixture".to_owned(),
+            route,
+        };
+        assert!(require_onion_client_target(&target(NodeRoute::DirectOptIn)).is_err());
+        assert!(require_onion_client_target(&target(NodeRoute::OnionOnly)).is_ok());
+    }
+
 
     fn args(socket: Option<&str>, host: Option<&str>) -> AttachArgs {
         AttachArgs {

@@ -54,7 +54,7 @@ owner-placement-hub-onion = ["owner-placement-hub", "onion", "harw-cloud-gateway
 jemalloc = ["dep:tikv-jemallocator"]
 
 # Explicit embedded transport profiles used by generated native crates.
-eop-client = ["harw-runtime/eop-client"]
+eop-client = ["harw-runtime/eop-client", "dep:harw-onion", "harw-onion/client", "harw-session-remote/onion"]
 eop-agent-outbound = ["harw-runtime/eop-agent-outbound"]
 eop-agent-peer = ["harw-runtime/eop-agent-peer", "onion"]
 eop-client-gateway = ["harw-runtime/eop-client-gateway", "onion"]
