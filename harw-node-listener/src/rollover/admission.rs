@@ -468,7 +468,7 @@ mod tests {
 
             let (attempting, hold_started) = mpsc::channel();
             let (finished, hold_finished) = mpsc::channel();
-            let hold = threads.spawn(|| {
+            let hold = threads.spawn(move || {
                 attempting.send(()).expect("rollover hold started");
                 owner.hold_current_mutations();
                 finished.send(()).expect("rollover hold finished");
