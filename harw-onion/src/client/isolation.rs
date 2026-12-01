@@ -6,17 +6,10 @@ use arti_client::StreamPrefs;
 use arti_client::config::BoolOrAuto;
 use arti_client::isolation::IsolationHelper;
 
-use crate::OnionLocator;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Purpose {
-    Session,
-    Files,
-    Terminal,
-}
+use crate::{IsolationScope, OnionLocator};
 
 #[derive(Clone, PartialEq, Eq)]
-struct ServiceIsolation(OnionLocator, Purpose);
+struct ServiceIsolation(OnionLocator, IsolationScope);
 
 impl fmt::Debug for ServiceIsolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -34,14 +27,18 @@ impl IsolationHelper for ServiceIsolation {
     }
 }
 
-pub(super) fn preferences(locator: &OnionLocator, purpose: Purpose, fresh: bool) -> StreamPrefs {
+pub(super) fn preferences(
+    locator: &OnionLocator,
+    scope: IsolationScope,
+    fresh: bool,
+) -> StreamPrefs {
     let mut prefs = StreamPrefs::new();
     prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
     if fresh {
         // Retain Arti's guard state while bypassing the previous circuit group.
         prefs.new_isolation_group();
     } else {
-        prefs.set_isolation(ServiceIsolation(locator.clone(), purpose));
+        prefs.set_isolation(ServiceIsolation(locator.clone(), scope));
     }
     prefs
 }
@@ -51,12 +48,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_chat_and_terminal_use_separate_groups_for_the_same_service() -> Result<(), crate::OnionError> {
+    fn custom_groups_do_not_join_compatibility_groups_or_other_targets()
+    -> Result<(), crate::OnionError> {
+        let address = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+        let target = OnionLocator::new(address, 443)?;
+        let other_port = OnionLocator::new(address, 8443)?;
+        let label = IsolationScope::from_label(b"internal/peer-control")?;
+        let custom = ServiceIsolation(target.clone(), label);
+        assert!(custom.compatible_same_type(&ServiceIsolation(target.clone(), label)));
+        assert!(!custom.compatible_same_type(&ServiceIsolation(other_port, label)));
+        for reserved in [
+            IsolationScope::SESSION,
+            IsolationScope::FILES,
+            IsolationScope::TERMINAL,
+            IsolationScope::OPERATOR_COMMAND,
+        ] {
+            assert!(
+                custom
+                    .join_same_type(&ServiceIsolation(target.clone(), reserved))
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn files_chat_and_terminal_use_separate_groups_for_the_same_service()
+    -> Result<(), crate::OnionError> {
         let locator: OnionLocator =
             "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
-        let chat = ServiceIsolation(locator.clone(), Purpose::Session);
-        let files = ServiceIsolation(locator.clone(), Purpose::Files);
-        let terminal = ServiceIsolation(locator, Purpose::Terminal);
+        let chat = ServiceIsolation(locator.clone(), IsolationScope::SESSION);
+        let files = ServiceIsolation(locator.clone(), IsolationScope::FILES);
+        let terminal = ServiceIsolation(locator, IsolationScope::TERMINAL);
         assert!(files.compatible_same_type(&files));
         assert!(!chat.compatible_same_type(&files));
         assert!(files.join_same_type(&chat).is_none());

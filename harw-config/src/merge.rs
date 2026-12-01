@@ -1384,7 +1384,7 @@ fn merge_admin(
     );
 }
 
-// `[session_listener]` — alle sechzehn Felder `GlobalOnly` und
+// `[session_listener]` — alle siebzehn Felder `GlobalOnly` und
 // sicherheitskritisch: nur die Baseline (Home) setzt sie.
 fn merge_session_listener(
     trusted: &mut HarnessConfig,
@@ -1473,6 +1473,15 @@ fn merge_session_listener(
         present("onion"),
         role,
         "session_listener.onion",
+        layer_path,
+        out,
+    );
+    global_only(
+        &mut trusted.session_listener.onion_only,
+        incoming.onion_only,
+        present("onion_only"),
+        role,
+        "session_listener.onion_only",
         layer_path,
         out,
     );

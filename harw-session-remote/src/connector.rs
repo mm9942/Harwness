@@ -60,6 +60,7 @@ pub enum ConnectStage {
     Upgrade,
     SessionHello,
     TerminalHello,
+    InternalProbe,
 }
 
 /// Stable failure classification for callers that need to decide whether to redial.
@@ -91,7 +92,7 @@ pub struct ConnectFailure {
 }
 
 impl ConnectFailure {
-    fn new(stage: ConnectStage, kind: ConnectFailureKind) -> Self {
+    pub(crate) fn new(stage: ConnectStage, kind: ConnectFailureKind) -> Self {
         Self {
             stage,
             kind,
@@ -99,7 +100,7 @@ impl ConnectFailure {
         }
     }
 
-    fn caused_by(
+    pub(crate) fn caused_by(
         stage: ConnectStage,
         kind: ConnectFailureKind,
         error: impl std::error::Error + Send + Sync + 'static,
@@ -703,7 +704,7 @@ async fn during<F: Future>(
     }
 }
 
-fn checked_deadline(start: Instant, timeout: Duration) -> Result<Instant, ConnectFailure> {
+pub(crate) fn checked_deadline(start: Instant, timeout: Duration) -> Result<Instant, ConnectFailure> {
     start.checked_add(timeout).ok_or_else(|| {
         ConnectFailure::new(
             ConnectStage::Configuration,
@@ -722,7 +723,7 @@ fn check_known(verifier: &dyn NodeVerifier, node: &NodeId) -> Result<(), Connect
     Ok(())
 }
 
-fn check_cancelled(
+pub(crate) fn check_cancelled(
     cancellation: &ConnectCancellation,
     stage: ConnectStage,
 ) -> Result<(), ConnectFailure> {
@@ -739,11 +740,11 @@ fn missing_route() -> ConnectFailure {
     )
 }
 
-fn cancelled(stage: ConnectStage) -> ConnectFailure {
+pub(crate) fn cancelled(stage: ConnectStage) -> ConnectFailure {
     ConnectFailure::new(stage, ConnectFailureKind::Cancelled)
 }
 
-fn node_failure(error: TransportError) -> ConnectFailure {
+pub(crate) fn node_failure(error: TransportError) -> ConnectFailure {
     let kind = match &error {
         TransportError::Handshake(HandshakeError::Verify(VerifyError::UnknownPeer(_))) => {
             ConnectFailureKind::UnknownPeer
@@ -818,7 +819,7 @@ fn hello_failure(error: PortError) -> ConnectFailure {
 }
 
 #[cfg(feature = "onion")]
-fn onion_failure(error: OnionError) -> ConnectFailure {
+pub(crate) fn onion_failure(error: OnionError) -> ConnectFailure {
     let stage = match error.stage() {
         OnionStage::Bootstrap => ConnectStage::TorBootstrap,
         OnionStage::Dial => ConnectStage::Dial,

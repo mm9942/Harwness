@@ -180,7 +180,38 @@ impl NodeTransportServer {
         F: Future<Output = ()>,
         G: Fn() -> bool + Clone + Send + 'static,
     {
-        Ok(self.serve_loop(listener, service, shutdown, true, admit).await?)
+        self.serve_upgradable_gated_until(listener, service, shutdown, admit, std::future::pending)
+            .await
+    }
+
+    /// Also cancel accepted handshakes and HTTP connections when the exact
+    /// listener retires. Applications own separately upgraded channel lifetimes.
+    pub async fn serve_upgradable_gated_until<S, B, F, G, C, R>(
+        &self,
+        listener: TcpListener,
+        service: S,
+        shutdown: F,
+        admit: G,
+        retired: C,
+    ) -> Result<(), UpgradeError>
+    where
+        S: tower_service::Service<Request<Incoming>, Response = Response<B>>
+            + Clone
+            + Send
+            + 'static,
+        S::Future: Send + 'static,
+        S::Error: Into<Box<dyn StdError + Send + Sync>>,
+        B: http_body::Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn StdError + Send + Sync>>,
+        F: Future<Output = ()>,
+        G: Fn() -> bool + Clone + Send + 'static,
+        C: Fn() -> R + Clone + Send + 'static,
+        R: Future<Output = ()> + Send,
+    {
+        Ok(self
+            .serve_loop(listener, service, shutdown, true, admit, retired)
+            .await?)
     }
 }
 

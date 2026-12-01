@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{BootstrapProgress, OnionError, OnionLocator, OnionStage, OnionStream};
+use super::{BootstrapProgress, IsolationScope, OnionError, OnionLocator, OnionStage, OnionStream};
 use retry::{circuit_retry_delay, dial_before_deadline, retry_circuit};
 use runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
 
@@ -112,7 +112,7 @@ impl OnionClient {
         locator: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, isolation::Purpose::Session, timeout, false, None)
+        self.dial_inner(locator, IsolationScope::SESSION, timeout, false, None)
             .await
     }
 
@@ -123,7 +123,7 @@ impl OnionClient {
         locator: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, isolation::Purpose::Session, timeout, true, None)
+        self.dial_inner(locator, IsolationScope::SESSION, timeout, true, None)
             .await
     }
 
@@ -136,7 +136,7 @@ impl OnionClient {
     ) -> Result<OnionStream, OnionError> {
         self.dial_inner(
             locator,
-            isolation::Purpose::Session,
+            IsolationScope::SESSION,
             bootstrap_timeout,
             true,
             Some(dial_timeout),
@@ -153,7 +153,7 @@ impl OnionClient {
     ) -> Result<crate::DialedOnionStream, OnionError> {
         self.dial_inner(
             locator,
-            isolation::Purpose::Files,
+            IsolationScope::FILES,
             bootstrap_timeout,
             true,
             Some(dial_timeout),
@@ -195,9 +195,18 @@ impl OnionClient {
         bootstrap_timeout: Duration,
         dial_timeout: Duration,
     ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
-        self.dial_inner(locator, isolation::Purpose::Terminal, bootstrap_timeout, true, Some(dial_timeout))
-            .await
-            .map(|io| crate::DialedTerminalOnionStream { io, locator: locator.clone() })
+        self.dial_inner(
+            locator,
+            IsolationScope::TERMINAL,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| crate::DialedTerminalOnionStream {
+            io,
+            locator: locator.clone(),
+        })
     }
 
     /// Keep the Arti runtime alive across the terminal HTTP upgrade.
@@ -207,21 +216,39 @@ impl OnionClient {
         bootstrap_timeout: Duration,
         dial_timeout: Duration,
     ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
-        self.dial_terminal(locator, bootstrap_timeout, dial_timeout).await
+        self.dial_terminal(locator, bootstrap_timeout, dial_timeout)
+            .await
             .map(|mut stream| {
                 stream.io = self.retain_stream(stream.io);
                 stream
             })
     }
 
+    /// Open neutral byte I/O in a caller-selected local isolation group.
+    /// Bootstrap and rendezvous share one timeout. The stream retains the
+    /// client across upgrades. Application authentication is separate.
+    pub async fn dial_isolated(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_inner(locator, scope, timeout, true, None)
+            .await
+            .map(|io| self.retain_stream(io))
+    }
+
     fn retain_stream(self: &Arc<Self>, io: OnionStream) -> OnionStream {
-        Box::pin(RetainedOnionStream { io, _client: Arc::clone(self) })
+        Box::pin(RetainedOnionStream {
+            io,
+            _client: Arc::clone(self),
+        })
     }
 
     async fn dial_inner(
         &self,
         locator: &OnionLocator,
-        purpose: isolation::Purpose,
+        scope: IsolationScope,
         timeout: Duration,
         retry: bool,
         dial_timeout: Option<Duration>,
@@ -229,7 +256,7 @@ impl OnionClient {
         let deadline = Instant::now() + timeout;
         let attempt = |deadline: Instant| async move {
             let connect = |fresh| async move {
-                let prefs = isolation::preferences(locator, purpose, fresh);
+                let prefs = isolation::preferences(locator, scope, fresh);
                 if fresh {
                     tracing::debug!(onion = %locator.redacted(), "retrying with a fresh onion circuit");
                 }
@@ -290,13 +317,21 @@ struct RetainedOnionStream<C> {
 }
 
 impl<C> AsyncRead for RetainedOnionStream<C> {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         self.get_mut().io.as_mut().poll_read(cx, buf)
     }
 }
 
 impl<C> AsyncWrite for RetainedOnionStream<C> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         self.get_mut().io.as_mut().poll_write(cx, buf)
     }
 
@@ -324,7 +359,8 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
-            dir.path().join("state"), dir.path().join("cache"),
+            dir.path().join("state"),
+            dir.path().join("cache"),
         ))?);
         let runtime = Arc::downgrade(&client);
         let (one, mut one_peer) = tokio::io::duplex(16);

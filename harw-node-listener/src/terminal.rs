@@ -26,7 +26,9 @@ use tokio::time::{interval, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-use crate::{LiveGuard, OnionIngress, UpgradeHandler, node_ingress_enabled, status};
+use harw_session_host::listeners::ListenerAdmission;
+
+use crate::{LiveGuard, OnionIngress, UpgradeHandler, status};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -46,9 +48,13 @@ impl TerminalRoute {
     pub(crate) async fn upgrade<B: Send + 'static>(
         self,
         handler: &UpgradeHandler,
-        _onion: Arc<OnionIngress>,
+        onion: Arc<OnionIngress>,
+        admission: ListenerAdmission,
         request: Request<B>,
     ) -> Response<Full<Bytes>> {
+        if !onion.is_client() || !admission.enabled() || handler.host.is_draining() {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "");
+        }
         let Ok(peer) = peer_of(&request) else {
             return status(StatusCode::UNAUTHORIZED, "");
         };
@@ -94,13 +100,10 @@ impl TerminalRoute {
             live: handler.live.clone(),
             connection,
         };
-        let host = Arc::clone(&handler.host);
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
         let current = Arc::new(move || {
             !*revoked.borrow()
-                && !host.is_draining()
-                && node_ingress_enabled(&host)
                 && port.identity_is_current()
                 && mapper.terminal_identity_current(port.identity())
         });
@@ -123,6 +126,10 @@ impl TerminalRoute {
             Err(Refusal::Denied) => return status(StatusCode::FORBIDDEN, ""),
             Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, ""),
         };
+        if !admission.enabled() || handler.host.is_draining() || !onion.is_client() {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "");
+        }
+        let host = handler.host.clone();
         let config = WebSocketConfig::default()
             .read_buffer_size(MAX_TERMINAL_BINARY_BYTES)
             .write_buffer_size(0)
@@ -136,7 +143,13 @@ impl TerminalRoute {
             TERMINAL_WS_SUBPROTOCOL,
             move |socket| async move {
                 let _guard = guard;
-                run(socket, access, closed, slot).await;
+                let drain = admission.clone();
+                let available = || admission.enabled() && !host.is_draining() && onion.is_client();
+                tokio::select! {
+                    biased;
+                    () = drain.retired() => {}
+                    () = run(socket, access, closed, slot, available) => {}
+                }
             },
         ) {
             Ok(response) => response.map(|_| Full::new(Bytes::new())),
@@ -163,6 +176,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     access: TerminalAccess,
     mut closed: watch::Receiver<bool>,
     mut slot: TerminalSocketPermit,
+    available: impl Fn() -> bool,
 ) {
     let negotiated = tokio::select! {
         biased;
@@ -212,6 +226,16 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     let mut idle_grants = interval(IDLE_GRANT_TURN);
     idle_grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if !available() {
+            send_control(
+                &mut socket,
+                Server::Error {
+                    code: Refusal::Unavailable,
+                },
+            )
+            .await;
+            return;
+        }
         if *closed.borrow() {
             send_control(
                 &mut socket,

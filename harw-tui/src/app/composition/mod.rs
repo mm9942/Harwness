@@ -143,6 +143,8 @@ impl ChatApp {
             pending_permission_stage: None,
             mode_before_plan: None,
             overlay: None,
+            #[cfg(all(unix, feature = "onion-terminal"))]
+            terminal_workspace: None,
             export_entries: Vec::new(),
             session_title: None,
             title_job_context: None,

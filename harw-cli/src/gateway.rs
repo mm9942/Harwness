@@ -527,11 +527,32 @@ pub fn run(
                     dod_watch.clone(),
                 )
                 .await?;
-                eprintln!("  session listener: {}", ingress.addr());
+                if let Some(addr) = ingress.addr() {
+                    eprintln!("  session listener: {addr}");
+                } else {
+                    eprintln!("  session listener: Onion ingress");
+                }
                 Some(ingress)
             }
             None => None,
         };
+        #[cfg(all(unix, feature = "onion"))]
+        let internal_only = if remote.is_none() {
+            if let Some(settings) = crate::onion_internal::Settings::load()? {
+                let service = crate::onion_internal::PreparedService::prepare(settings, config.infrastructure.as_ref(), None).await?;
+                let manager = harw_onion::OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, [service.spec.clone()])
+                    .map_err(|error| error.to_string())?;
+                Some(service.start(&manager)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(unix, feature = "onion")))]
+        if std::env::var_os("HARW_AGENT_INTERNAL_CONFIG").is_some() {
+            return Err("The internal Onion service requires a Unix Onion build.".into());
+        }
         let ingress = match session_serve {
             Some((config, model)) => {
                 let ingress = match (&remote, shared_socket_tenant) {
@@ -575,6 +596,10 @@ pub fn run(
         }
         if let Some(remote) = remote {
             remote.shutdown().await;
+        }
+        #[cfg(all(unix, feature = "onion"))]
+        if let Some(internal) = internal_only {
+            internal.stop_and_join().await;
         }
         result
     });

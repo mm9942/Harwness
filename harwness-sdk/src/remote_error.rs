@@ -25,6 +25,8 @@ pub enum RemoteConnectStage {
     SessionHello,
     /// Terminal hello and independent grant admission.
     TerminalHello,
+    /// Independently authenticated internal service probe.
+    InternalProbe,
     /// An implementation stage outside this SDK's vocabulary.
     Unknown,
 }
@@ -116,6 +118,7 @@ impl RemoteConnectError {
             remote::ConnectStage::Upgrade => RemoteConnectStage::Upgrade,
             remote::ConnectStage::SessionHello => RemoteConnectStage::SessionHello,
             remote::ConnectStage::TerminalHello => RemoteConnectStage::TerminalHello,
+            remote::ConnectStage::InternalProbe => RemoteConnectStage::InternalProbe,
             _ => RemoteConnectStage::Unknown,
         };
         let kind = match error.kind() {

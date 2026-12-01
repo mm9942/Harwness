@@ -134,7 +134,7 @@ pub(crate) fn status(
     }
 
     let enabled = section.is_some_and(|s| s.enabled);
-    let bind_loopback = section.and_then(|s| {
+    let bind_loopback = section.filter(|section| !section.onion_only).and_then(|s| {
         s.listen
             .parse::<std::net::SocketAddr>()
             .ok()

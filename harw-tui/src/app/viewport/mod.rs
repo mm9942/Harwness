@@ -17,6 +17,14 @@ pub(super) fn draw_viewport(
     spinner: &Spinner,
     quit_hint: Option<&str>,
 ) -> Result<(), TuiError> {
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref() {
+        let size = guard.terminal().size().map_err(TuiError::from)?;
+        workspace.borrow_mut().pump(remote_terminal::content_size(
+            size.width,
+            size.height.saturating_sub(1),
+        ));
+    }
     if app.full_redraw.take() {
         guard.terminal().clear().map_err(TuiError::from)?;
     }
@@ -24,6 +32,10 @@ pub(super) fn draw_viewport(
         .terminal()
         .draw(|frame| render_viewport(frame, app, spinner, quit_hint))
         .map_err(TuiError::from)?;
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref() {
+        workspace.borrow_mut().did_render();
+    }
     Ok(())
 }
 
@@ -51,6 +63,15 @@ pub(super) fn render_viewport_scoped(
     // das Rad wie bisher den Verlauf).
     app.last_regions
         .set(scroll_routing::FrameRegions::default());
+
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref().map(RefCell::borrow)
+        && workspace.visible()
+    {
+        frame.render_widget(Clear, area);
+        workspace.draw(frame);
+        return;
+    }
 
     // Vollflächige Overlays (Session-Picker, `/export`-, Modell/Provider-,
     // Effort-Auswahl) ersetzen die gesamte Viewport (Plan Schritt 6/7) —

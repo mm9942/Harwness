@@ -1190,6 +1190,9 @@ pub struct ChatApp {
     /// Effort-Auswahl), das den normalen Eingabe-/Popup-Pfad ersetzt (Plan
     /// Schritt 6/7, Welle 4a/7b).
     overlay: Option<Overlay>,
+    /// Terminal windows are independent of every chat composer and overlay.
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    pub(crate) terminal_workspace: Option<RefCell<remote_terminal::Workspace>>,
     /// Gesprächsverlauf als quellcode-unabhängige Einträge für `/export`
     /// (Contract „Nachträgliche Entscheidungen", Slice E1); parallel zu
     /// `cells` aufgebaut, weil [`HistoryCell`] keinen Text-Accessor bietet.
@@ -2971,6 +2974,27 @@ pub(crate) async fn run_loop(
             tokio::select! {
                 maybe_tev = async { match app.deferred_input.pop_front() { Some(event) => Some(event), None => tui_rx.recv().await } } => {
                     let Some(tev) = maybe_tev else { return Ok(TuiRunOutcome::Quit) };
+                    #[cfg(all(unix, feature = "onion-terminal"))]
+                    if let Some(workspace) = app.terminal_workspace.as_ref() {
+                        if workspace.borrow().visible() && !matches!(&tev, TuiEvent::Draw) {
+                            // Terminal input is delivered privately by the reader. A
+                            // queued chat key from before the focus change expires here.
+                            frame_req.schedule_frame();
+                            continue;
+                        }
+                        if matches!(&tev, TuiEvent::Key(key) if remote_terminal::toggle_key(key))
+                            && !app.sudo.is_open()
+                            && app.pending_approval_dialog.is_none()
+                            && app.pending_host_permit_dialog.is_none()
+                            && app.plan_ui.desired_height(80, app.theme).is_none()
+                        {
+                            app.pending_quit = None;
+                            workspace.borrow_mut().toggle();
+                            frame_req.schedule_frame();
+                            continue;
+                        }
+                    }
+
 
                     // Abgelaufenen Beenden-Hinweis verwerfen.
                     if let Some(arm) = app.pending_quit

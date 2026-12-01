@@ -30,6 +30,8 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 
 mod admin;
 mod onion_identity;
+#[cfg(all(unix, feature = "onion"))]
+mod onion_internal;
 mod agent_cmd;
 mod attach_cmd;
 #[cfg(all(unix, feature = "onion-terminal-client"))]

@@ -603,6 +603,31 @@ impl std::fmt::Debug for TuiRunOptions {
 /// # }
 /// ```
 pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result<(), TuiError> {
+    run_tui_inner(
+        assembly,
+        options,
+        #[cfg(all(unix, feature = "onion-terminal"))]
+        None,
+    )
+}
+
+/// Runs the ordinary chat TUI with independent, source-bound remote terminals.
+/// The CLI supplies the pinned Onion source factory.
+#[cfg(all(unix, feature = "onion-terminal"))]
+pub fn run_tui_with_terminals(
+    assembly: Arc<RuntimeAssembly>,
+    options: TuiRunOptions,
+    factory: Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>,
+) -> Result<(), TuiError> {
+    run_tui_inner(assembly, options, Some(factory))
+}
+
+fn run_tui_inner(
+    assembly: Arc<RuntimeAssembly>,
+    options: TuiRunOptions,
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    terminal_factory: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
+) -> Result<(), TuiError> {
     let TuiRunOptions {
         wiring,
         resume,
@@ -613,6 +638,18 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+        .map_err(TuiError::from)?;
+
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    let terminal_network = terminal_factory
+        .as_ref()
+        .map(|_| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+        })
+        .transpose()
         .map_err(TuiError::from)?;
 
     let RootRuntime {
@@ -752,7 +789,26 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
         let (harw_tx, mut harw_rx) = harw_event_channel();
         let (frame_req, frame_rx) = frame_channel();
         tokio::spawn(frame_scheduler(frame_rx, tui_tx.clone()));
-        let _reader = spawn_input_reader(tui_tx, hard_kill.clone());
+        #[cfg(all(unix, feature = "onion-terminal"))]
+        let terminal_capture = terminal_factory
+            .zip(terminal_network.as_ref())
+            .map(|(factory, network)| {
+                let workspace = crate::app::remote_terminal::Workspace::new(
+                    factory,
+                    network.handle().clone(),
+                    frame_req.clone(),
+                );
+                let capture = workspace.capture();
+                app.terminal_workspace = Some(std::cell::RefCell::new(workspace));
+                push_system_text(&mut app, "Alt+T opens remote terminal windows.");
+                capture
+            });
+        let _reader = spawn_input_reader(
+            tui_tx,
+            hard_kill.clone(),
+            #[cfg(all(unix, feature = "onion-terminal"))]
+            terminal_capture,
+        );
         frame_req.schedule_frame();
 
         loop {
@@ -851,7 +907,13 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
                                 Arc::clone(next_assembly.state_store()),
                                 Arc::clone(next_assembly.model()),
                             );
+                            #[cfg(all(unix, feature = "onion-terminal"))]
+                            let workspace = app.terminal_workspace.take();
                             app = next_runtime.app;
+                            #[cfg(all(unix, feature = "onion-terminal"))]
+                            {
+                                app.terminal_workspace = workspace;
+                            }
                             // Die neue App startet mit der Standardbelegung;
                             // die geladene Belegung gilt sitzungsübergreifend.
                             app.set_key_bindings(key_bindings.clone());
@@ -908,6 +970,13 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
             }
         }
     });
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.take() {
+        if workspace.borrow().visible() {
+            crate::app::remote_terminal::flush_local_input();
+        }
+        drop(workspace);
+    }
     // `guard` stellt das Terminal zurück, auch im Fehlerfall.
     drop(guard);
     // Runde 5, Teil K: laufende Hintergrund-Agenten enden mit der TUI.

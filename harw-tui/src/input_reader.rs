@@ -85,12 +85,26 @@ use crate::tui_event::{TuiEvent, from_crossterm};
 pub(crate) fn spawn_input_reader(
     tx: UnboundedSender<TuiEvent>,
     hard_kill: HardKill,
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    terminal: Option<crate::app::remote_terminal::Capture>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut detector = CtrlCDetector::new(DOUBLE_PRESS_WINDOW);
         // `while let Ok(..)`: ein Lese-Fehler (z. B. geschlossenes stdin)
         // beendet die Schleife automatisch.
         while let Ok(event) = crossterm::event::read() {
+            #[cfg(all(unix, feature = "onion-terminal"))]
+            let event = if let Some(route) = terminal.as_ref() {
+                let Some(event) = route.route(event) else {
+                    // The focused remote tty owns Ctrl-C and Ctrl-D as bytes.
+                    detector = CtrlCDetector::new(DOUBLE_PRESS_WINDOW);
+                    continue;
+                };
+                event
+            } else {
+                event
+            };
+
             // Zuerst der Not-Aus, dann erst die Weitergabe: er darf nie hinter
             // einer vollen Warteschlange oder einem schluckenden Dialog stehen.
             screen_event(&mut detector, &hard_kill, &event, Instant::now());

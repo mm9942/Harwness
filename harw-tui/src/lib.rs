@@ -135,6 +135,8 @@ pub use runtime_root::{
     FixedAgentUiRestrictions, TuiAssemblyFactory, TuiResume, TuiRunOptions, TuiSessionWiring,
     run_tui,
 };
+#[cfg(all(unix, feature = "onion-terminal"))]
+pub use runtime_root::run_tui_with_terminals;
 pub use session_picker::{PickerAction, SessionEntry, SessionPicker};
 pub use setup::{SetupApp, SetupOutcome, SetupStage, run_setup, run_setup_for};
 

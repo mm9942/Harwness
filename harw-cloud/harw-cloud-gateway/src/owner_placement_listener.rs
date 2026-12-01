@@ -121,7 +121,7 @@ where
 #[cfg(feature = "hub-owner-onion")]
 pub async fn serve_owner_placement_onion<L, A, F>(
     transport: NodeTransportServer,
-    config: harw_onion::OnionServerConfig,
+    mut config: harw_onion::OnionServerConfig,
     expected: &harw_onion::OnionLocator,
     ingress: Arc<HubTransportIngress<L, A>>,
     exchange: Arc<dyn OwnerPlacementProofExchange>,
@@ -133,42 +133,40 @@ where
     F: Future<Output = ()>,
 {
     use std::time::Duration;
-    use harw_onion::{OnionError, OnionServer, OnionStream};
+    use harw_onion::{OnionError, OnionServer, OnionStream, OnionSupervisor};
 
     if config.virtual_port != expected.port() {
         return Err(OnionError::Service("owner Hub Onion port does not match the pin".to_owned()));
     }
+    config.expected_locator = Some(expected.clone());
     let live = Arc::new(AtomicBool::new(false));
     let lifetime = ListenerLifetime(Arc::clone(&live));
     let service = OwnerPlacementService { ingress, exchange: Some(exchange), live: Arc::clone(&live) };
+    let handler = move |io: OnionStream| {
+        let service = service.clone();
+        let transport = transport.clone();
+        async move {
+            if !service.live.load(Ordering::Acquire) {
+                return;
+            }
+            // Neither idle HTTP connections nor upgrades can hold this inlet.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(30),
+                transport.serve_io(io, service, Duration::from_secs(5)),
+            ).await;
+        }
+    };
     let mut shutdown = std::pin::pin!(shutdown);
     let server = tokio::select! {
         biased;
         () = shutdown.as_mut() => return Ok(()),
-        started = OnionServer::launch(config, |_| {}, move |io: OnionStream| {
-            let service = service.clone();
-            let transport = transport.clone();
-            async move {
-                if !service.live.load(Ordering::Acquire) {
-                    return;
-                }
-                // Both Arti's stream limits and NodeTransport's connection
-                // limits remain in force. Expire an idle accepted connection
-                // and never drive HTTP Upgrade on this listener.
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    transport.serve_io(io, service, Duration::from_secs(5)),
-                ).await;
-            }
-        }) => started?,
+        started = OnionServer::launch(config.clone(), |_| {}, handler.clone()) => started?,
     };
-    if server.locator() != expected {
-        return Err(OnionError::Service("owner Hub Onion identity does not match the pin".to_owned()));
-    }
     live.store(true, Ordering::Release);
+    let supervisor = OnionSupervisor::start(server, config, |_| {}, handler);
     shutdown.as_mut().await;
     drop(lifetime);
-    server.shutdown();
+    supervisor.stop_and_join().await;
     Ok(())
 }
 
