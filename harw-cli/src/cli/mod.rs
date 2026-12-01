@@ -48,6 +48,8 @@ mod skill;
 mod tool;
 #[cfg(all(unix, feature = "onion-terminal-client"))]
 mod terminal;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+mod operator_command;
 mod uia;
 pub mod values;
 
@@ -84,6 +86,8 @@ pub use skill::*;
 pub use tool::*;
 #[cfg(all(unix, feature = "onion-terminal-client"))]
 pub use terminal::*;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+pub use operator_command::*;
 pub use uia::*;
 pub use values::*;
 
@@ -176,6 +180,10 @@ pub enum Command {
     /// Verwaltet Terminals auf einem gepinnten Onion-Knoten.
     #[cfg(all(unix, feature = "onion-terminal-client"))]
     Terminal(TerminalArgs),
+    /// Führt separat freigegebene feste Befehle auf einem gepinnten Onion-Knoten aus.
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    #[command(name = "command")]
+    OperatorCommand(OperatorCommandArgs),
 
     // ── Konfiguration ───────────────────────────────────────────────────
     /// Zeigt und ändert Konfigurationswerte und Freigaben; ohne Unterbefehl startet ein Menü.

@@ -58,9 +58,19 @@ pub struct TerminalGrant {
     pub expires_unix_secs: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GrantCapability {
+    #[default]
+    Terminal,
+    OperatorCommand,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrantPolicy {
+    #[serde(default)]
+    capability: GrantCapability,
     revision: u64,
     grants: Vec<TerminalGrant>,
 }
@@ -167,7 +177,7 @@ pub struct TerminalGrantTable {
 
 impl TerminalGrantTable {
     pub fn new(revision: u64, grants: Vec<TerminalGrant>) -> io::Result<Self> {
-        let policy = GrantPolicy { revision, grants };
+        let policy = GrantPolicy { capability: GrantCapability::Terminal, revision, grants };
         policy.validate()?;
         Ok(Self {
             file: None,
@@ -176,8 +186,16 @@ impl TerminalGrantTable {
     }
 
     pub fn from_file(path: PathBuf) -> io::Result<Self> {
+        Self::from_capability_file(path, GrantCapability::Terminal)
+    }
+
+    pub(crate) fn from_command_file(path: PathBuf) -> io::Result<Self> {
+        Self::from_capability_file(path, GrantCapability::OperatorCommand)
+    }
+
+    fn from_capability_file(path: PathBuf, capability: GrantCapability) -> io::Result<Self> {
         let (policy, watch) = GrantPublication::observe(&path)?;
-        if !watch.unchanged() {
+        if policy.policy.capability != capability || !watch.unchanged() {
             return Err(io::Error::other(
                 "terminal grant publication changed during startup",
             ));
@@ -193,7 +211,7 @@ impl TerminalGrantTable {
         if self.file.is_some() {
             return Err(io::Error::other("replace the root-owned grant file"));
         }
-        let next = GrantPolicy { revision, grants };
+        let next = GrantPolicy { capability: GrantCapability::Terminal, revision, grants };
         next.validate()?;
         let mut current = self
             .policy
@@ -206,12 +224,12 @@ impl TerminalGrantTable {
         Ok(())
     }
 
-    fn revision(&self, identity: &TerminalIdentity, profile: &str) -> Option<u64> {
+    pub(crate) fn revision(&self, identity: &TerminalIdentity, profile: &str) -> Option<u64> {
         let mut policy = self.policy.lock().ok()?;
         self.revision_of(&mut policy, identity, profile)
     }
 
-    fn commit_at_revision<T>(
+    pub(crate) fn commit_at_revision<T>(
         &self,
         identity: &TerminalIdentity,
         profile: &str,
@@ -255,6 +273,7 @@ impl TerminalGrantTable {
         let previous_file = current.file.as_ref()?;
         let next_file = next.file.as_ref()?;
         if !previous_file.same_ancestry(next_file)
+            || next.policy.capability != current.policy.capability
             || next.policy.revision < current.policy.revision
             || next.policy.revision == current.policy.revision
                 && (next.policy != current.policy || !previous_file.same_leaf(next_file))
@@ -1236,7 +1255,7 @@ impl Drop for TerminalAttachment {
     }
 }
 
-fn load_trusted<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub(crate) fn load_trusted<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     Ok(serde_json::from_slice(&read_config(&state::root_file(
         path,
     )?)?)?)

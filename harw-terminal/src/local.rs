@@ -33,7 +33,7 @@ pub(crate) fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
     Ok(rustix::net::sockopt::socket_peercred(socket)?.uid.as_raw())
 }
 
-fn connect(path: &Path, uid: u32) -> io::Result<UnixStream> {
+pub(crate) fn connect(path: &Path, uid: u32) -> io::Result<UnixStream> {
     use rustix::net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
     };
@@ -78,7 +78,7 @@ pub(crate) fn recovery_complete(
     receive_ready(&mut socket)
 }
 
-fn receive_ready(socket: &mut UnixStream) -> io::Result<()> {
+pub(crate) fn receive_ready(socket: &mut UnixStream) -> io::Result<()> {
     let mut marker = [0];
     socket.read_exact(&mut marker)?;
     if marker != [READY] {
@@ -162,7 +162,7 @@ impl PreparedLease {
     }
 }
 
-fn receive_prepared(socket: &mut UnixStream) -> io::Result<(u8, String)> {
+pub(crate) fn receive_prepared(socket: &mut UnixStream) -> io::Result<(u8, String)> {
     let mut marker = [0];
     socket.read_exact(&mut marker)?;
     if marker != [PREPARED] {

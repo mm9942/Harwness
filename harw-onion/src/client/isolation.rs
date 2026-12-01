@@ -13,6 +13,7 @@ pub(super) enum Purpose {
     Session,
     Files,
     Terminal,
+    OperatorCommand,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -56,13 +57,17 @@ mod tests {
             "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
         let chat = ServiceIsolation(locator.clone(), Purpose::Session);
         let files = ServiceIsolation(locator.clone(), Purpose::Files);
-        let terminal = ServiceIsolation(locator, Purpose::Terminal);
+        let terminal = ServiceIsolation(locator.clone(), Purpose::Terminal);
+        let command = ServiceIsolation(locator, Purpose::OperatorCommand);
         assert!(files.compatible_same_type(&files));
         assert!(!chat.compatible_same_type(&files));
         assert!(files.join_same_type(&chat).is_none());
         assert!(!files.compatible_same_type(&terminal));
         assert!(!chat.compatible_same_type(&terminal));
         assert!(terminal.join_same_type(&terminal).is_some());
+        assert!(!command.compatible_same_type(&chat));
+        assert!(!command.compatible_same_type(&files));
+        assert!(!command.compatible_same_type(&terminal));
         Ok(())
     }
 }

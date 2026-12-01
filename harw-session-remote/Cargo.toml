@@ -13,6 +13,7 @@ onion-files = []
 onion = ["onion-files", "harw-onion/client"]
 # Also usable by the protected Tor transport without selecting desktop Arti.
 terminal = ["dep:getrandom", "harw-session-ws/terminal-wire"]
+operator-command = ["dep:getrandom", "harw-session-ws/terminal-wire"]
 
 [dependencies]
 harw-onion = { path = "../harw-onion" }

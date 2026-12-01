@@ -26,6 +26,8 @@ remote = ["dep:harw-node-transport", "dep:harw-session-remote"]
 onion = ["remote", "harw-session-remote/onion"]
 # Independent authenticated Onion terminal v1 capability and I/O.
 terminal = ["onion", "harw-session-remote/terminal"]
+# Separately admitted, fixed-profile human commands over Onion.
+operator-command = ["onion", "harw-session-remote/operator-command"]
 # Rohe Erweiterungspunkte (eigene `ToolProvider`/`ContextProvider`/
 # `ModelProvider`, `secrets:`-Resolver). KEINE semver-Zusage.
 unstable-internals = ["dep:harw-provider-http"]

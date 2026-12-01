@@ -27,6 +27,8 @@ mod profile;
 pub mod reconnect;
 #[cfg(feature = "terminal")]
 pub mod terminal;
+#[cfg(feature = "operator-command")]
+pub mod operator_command;
 
 pub use alias::{AliasStore, HostAlias};
 pub use conn::{
@@ -43,6 +45,8 @@ pub use connector::{
 pub use connector::{OnionConnectBudgets, OnionConnector};
 #[cfg(feature = "terminal")]
 pub use connector::connect_terminal_over;
+#[cfg(feature = "operator-command")]
+pub use connector::connect_operator_command_over;
 #[cfg(feature = "onion")]
 pub use harw_onion::OnionClientConfig;
 pub use harw_onion::OnionLocator;
