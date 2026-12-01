@@ -37,7 +37,7 @@ pub(super) fn run(home: Option<PathBuf>, request: Request) -> Result<(), String>
         .block_on(submit(home, request))
 }
 
-fn read_text(path: &Path, max: usize) -> Result<String, String> {
+pub(super) fn read_text(path: &Path, max: usize) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     if !file
         .metadata()
@@ -55,7 +55,7 @@ fn read_text(path: &Path, max: usize) -> Result<String, String> {
     Ok(text)
 }
 
-fn binding(profile: &ConnectionProfile, onion: &OnionLocator) -> Result<PeerBinding, String> {
+pub(super) fn binding(profile: &ConnectionProfile, onion: &OnionLocator) -> Result<PeerBinding, String> {
     Ok(PeerBinding {
         node: profile.node_id().as_str().into(),
         fingerprint: node_key_fingerprint(profile.public_key()).ok_or("invalid node pin")?,

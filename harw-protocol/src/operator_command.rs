@@ -310,6 +310,8 @@ pub enum Refusal {
 pub enum Client {
     Hello,
     Submit { spec: CommandSpec, receipt: Receipt },
+    FleetPrepareV1 { profile: String, request_id: String },
+    FleetCommitV1 { nonce: [u8; 32] },
     Status { receipt: Receipt },
     Cancel { receipt: Receipt },
 }
@@ -319,6 +321,9 @@ pub enum Client {
 pub enum Server {
     Ready {
         profiles: Vec<ProfileInfo>,
+    },
+    FleetOfferV1 {
+        offer: crate::fleet_process::ProcessOffer,
     },
     Submitted {
         status: CommandStatus,

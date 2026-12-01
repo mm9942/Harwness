@@ -1,19 +1,23 @@
 //! The human operator command WebSocket on a proved accepted Onion stream.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use harw_node_transport::{owner_process_channel_binding_of, peer_of};
+use harw_protocol::fleet_process::{C1Origin, ProcessAdmission, ProcessAuthorizer, ProcessCurrent};
 use harw_protocol::operator_command::{
-    Client, MAX_CONTROL_BYTES, PATH, Refusal, SUBPROTOCOL, Server, decode,
+    Client, CommandSpec, MAX_CONTROL_BYTES, PATH, ProfileInfo, Receipt, Refusal, SUBPROTOCOL,
+    Server, decode,
 };
 use harw_session_host::ConnectionId;
 use harw_session_host::listeners::ListenerAdmission;
 use harw_session_ws::upgrade;
 use harw_terminal::operator_command::{
     OperatorCommandAccess, OperatorCommandIdentity, OperatorCommandRun, OperatorCommandService,
+    OperatorCommandSubmission,
 };
 use harw_types::{AuthStrength, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
@@ -31,11 +35,26 @@ use crate::{LiveGuard, OnionIngress, UpgradeHandler, status};
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_TURN: Duration = Duration::from_millis(25);
+const FLEET_OFFER_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
-pub(crate) struct CommandRoute(pub(crate) Arc<OperatorCommandService>);
+pub(crate) struct CommandRoute {
+    service: Arc<OperatorCommandService>,
+    fleet: Arc<OnceLock<Arc<dyn ProcessAuthorizer>>>,
+}
 
 impl CommandRoute {
+    pub(crate) fn new(service: Arc<OperatorCommandService>) -> Self {
+        Self {
+            service,
+            fleet: Arc::new(OnceLock::new()),
+        }
+    }
+
+    pub(crate) fn install_fleet(&self, gate: Arc<dyn ProcessAuthorizer>) -> Result<(), ()> {
+        self.fleet.set(gate).map_err(|_| ())
+    }
+
     pub(crate) async fn upgrade<B: Send + 'static>(
         self,
         handler: &UpgradeHandler,
@@ -97,7 +116,18 @@ impl CommandRoute {
                 && port.identity_is_current()
                 && mapper.operator_command_identity_current(port.identity())
         });
-        let service = self.0;
+        let service = self.service;
+        let fleet = self.fleet.get().cloned().map(|authorizer| FleetIngress {
+            authorizer,
+            origin: C1Origin {
+                tenant: tenant.clone(),
+                device: device.clone(),
+                node: peer_node.clone(),
+                fingerprint: key_fingerprint,
+            },
+            current: current.clone(),
+            target: service.node().clone(),
+        });
         let identity = OperatorCommandIdentity {
             tenant,
             device,
@@ -146,7 +176,7 @@ impl CommandRoute {
                     biased;
                     () = retirement.retired() => {}
                     () = publication.retired() => {}
-                    () = serve(socket, access, closed, available) => {}
+                    () = serve(socket, access, closed, available, fleet) => {}
                 }
             },
         ) {
@@ -169,6 +199,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     access: OperatorCommandAccess,
     mut closed: watch::Receiver<bool>,
     available: Arc<dyn Fn() -> bool + Send + Sync>,
+    fleet: Option<FleetIngress>,
 ) {
     if !available() || !matches!(receive(&mut socket, &mut closed).await, Ok(Client::Hello)) {
         return;
@@ -181,6 +212,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
     };
+    let fleet_profiles = fleet.as_ref().map(|_| profiles.clone());
     if !send(&mut socket, Server::Ready { profiles }).await {
         return;
     }
@@ -191,28 +223,37 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let worker = access.clone();
     match operation {
         Client::Submit { spec, receipt } => {
-            match blocking(move || worker.submit_on_ingress(spec, receipt, available.as_ref()))
-                .await
-            {
-                Ok(submission) => {
-                    let streaming = submission.run.is_some();
-                    if send(
-                        &mut socket,
-                        Server::Submitted {
-                            status: submission.status,
-                            streaming,
-                        },
-                    )
-                    .await
-                        && let Some(run) = submission.run
-                    {
-                        stream(&mut socket, access, run, closed).await;
-                    }
-                }
-                Err(code) => {
-                    send(&mut socket, Server::Error { code }).await;
-                }
-            }
+            let result =
+                blocking(move || worker.submit_on_ingress(spec, receipt, available.as_ref())).await;
+            submitted(&mut socket, access, result, closed).await;
+        }
+        Client::FleetPrepareV1 {
+            profile,
+            request_id,
+        } => {
+            let Some((fleet, exact_profile)) = fleet.zip(
+                fleet_profiles.and_then(|rows| rows.into_iter().find(|row| row.id == profile)),
+            ) else {
+                send(
+                    &mut socket,
+                    Server::Error {
+                        code: Refusal::Denied,
+                    },
+                )
+                .await;
+                return;
+            };
+            let result = fleet_submit(
+                &mut socket,
+                &mut closed,
+                worker,
+                available,
+                fleet,
+                exact_profile,
+                request_id,
+            )
+            .await;
+            submitted(&mut socket, access, result, closed).await;
         }
         Client::Status { receipt } => {
             let event = blocking(move || {
@@ -243,7 +284,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             )
             .await;
         }
-        Client::Hello => {
+        Client::Hello | Client::FleetCommitV1 { .. } => {
             send(
                 &mut socket,
                 Server::Error {
@@ -255,9 +296,152 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+async fn submitted<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    access: OperatorCommandAccess,
+    result: Result<OperatorCommandSubmission, Refusal>,
+    closed: watch::Receiver<bool>,
+) {
+    match result {
+        Ok(submission) => {
+            let streaming = submission.run.is_some();
+            if send(
+                socket,
+                Server::Submitted {
+                    status: submission.status,
+                    streaming,
+                },
+            )
+            .await
+                && let Some(run) = submission.run
+            {
+                stream(socket, access, run, closed).await;
+            }
+        }
+        Err(code) => {
+            send(socket, Server::Error { code }).await;
+        }
+    }
+}
+
+struct FleetIngress {
+    authorizer: Arc<dyn ProcessAuthorizer>,
+    origin: C1Origin,
+    current: ProcessCurrent,
+    target: harw_types::NodeId,
+}
+
+struct ConnectionOffer(Arc<AtomicBool>);
+
+impl Drop for ConnectionOffer {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+async fn fleet_submit<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    closed: &mut watch::Receiver<bool>,
+    access: OperatorCommandAccess,
+    available: ProcessCurrent,
+    ingress: FleetIngress,
+    profile: ProfileInfo,
+    request_id: String,
+) -> Result<OperatorCommandSubmission, Refusal> {
+    let FleetIngress {
+        authorizer,
+        origin,
+        current: authenticated,
+        target,
+    } = ingress;
+    let spec = CommandSpec {
+        node: target,
+        profile: profile.id.clone(),
+        cwd: profile.cwd.clone(),
+        argv: profile.argv.clone(),
+    };
+    let receipt = Receipt {
+        digest: spec.digest()?,
+        request_id,
+    };
+    if !receipt.is_valid() {
+        return Err(Refusal::Invalid);
+    }
+    let scope = ConnectionOffer(Arc::new(AtomicBool::new(true)));
+    let open = scope.0.clone();
+    let current: ProcessCurrent =
+        Arc::new(move || open.load(Ordering::Acquire) && available() && authenticated());
+    let fingerprint = profile.fingerprint()?;
+    let expected = profile.clone();
+    let readiness = access.clone();
+    let ready: ProcessCurrent =
+        Arc::new(move || readiness.ready().is_ok_and(|rows| rows.contains(&expected)));
+    let ticket = authorizer
+        .offer(origin, profile, receipt.clone(), current.clone(), ready)
+        .await?;
+    let offer = ticket.offer();
+    if !current()
+        || offer.placement.receipt != receipt
+        || offer.placement.profile != spec.profile
+        || offer.placement.profile_fingerprint != fingerprint
+        || offer.placement.worker.node != spec.node.as_str()
+        || !send(
+            socket,
+            Server::FleetOfferV1 {
+                offer: offer.clone(),
+            },
+        )
+        .await
+    {
+        return Err(Refusal::Unavailable);
+    }
+    match receive_with_timeout(socket, closed, FLEET_OFFER_WAIT).await? {
+        Client::FleetCommitV1 { nonce } if nonce == offer.nonce => {}
+        _ => return Err(Refusal::Invalid),
+    }
+    // Keep observing the original socket while waiting for the remote lookup
+    // and during pre-effect submission. Dropping this scope retires the
+    // closure even when spawn_blocking has already begun.
+    let effect = async move {
+        match ticket.admit().await? {
+            ProcessAdmission::Existing => {
+                blocking(move || {
+                    if !current() {
+                        return Err(Refusal::Unavailable);
+                    }
+                    access
+                        .status(&receipt)
+                        .map(|status| OperatorCommandSubmission { status, run: None })
+                })
+                .await
+            }
+            ProcessAdmission::Fresh(permit) => {
+                blocking(move || {
+                    access.submit_on_ingress(spec, receipt, &|| current() && permit.current())
+                })
+                .await
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = closed.changed() => Err(Refusal::Denied),
+        _ = socket.next() => Err(Refusal::Unavailable),
+        result = effect => result,
+    }
+}
+
 async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     closed: &mut watch::Receiver<bool>,
+) -> Result<Client, Refusal> {
+    receive_with_timeout(socket, closed, READ_TIMEOUT).await
+}
+
+async fn receive_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    closed: &mut watch::Receiver<bool>,
+    deadline: Duration,
 ) -> Result<Client, Refusal> {
     if *closed.borrow() {
         return Err(Refusal::Denied);
@@ -265,7 +449,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     tokio::select! {
         biased;
         _ = closed.changed() => Err(Refusal::Denied),
-        input = timeout(READ_TIMEOUT, socket.next()) => match input {
+        input = timeout(deadline, socket.next()) => match input {
             Ok(Some(Ok(Message::Text(text)))) => decode(text.as_bytes()),
             _ => Err(Refusal::Invalid),
         }
@@ -327,3 +511,6 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(Ok(()))
         )
 }
+
+#[cfg(test)]
+mod tests;

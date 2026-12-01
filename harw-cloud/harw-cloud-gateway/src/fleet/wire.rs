@@ -15,6 +15,11 @@ pub const ADVANCE_PATH: &str = "/v1/fleet/handover/advance";
 pub const OUTCOME_PATH: &str = "/v1/fleet/handover/outcome";
 pub const HOSTED_TURN_PLACEMENT_PATH: &str = "/v1/fleet/placement/hosted-turn";
 pub const HOSTED_TURN_RESERVE_PATH: &str = "/v1/fleet/workload/hosted-turn/reserve";
+pub const PROCESS_RESERVE_PATH: &str = "/v1/fleet/workload/fixed-process/reserve";
+#[cfg(feature = "hub-fleet-hosted-turns")]
+pub(super) const PROCESS_OFFER_PATH: &str = "/v1/fleet/service/fixed-process/offer";
+#[cfg(feature = "hub-fleet-hosted-turns")]
+pub(super) const PROCESS_LOOKUP_PATH: &str = "/v1/fleet/service/fixed-process/lookup";
 
 pub(super) const PROBE_PATH: &str = "/v1/fleet/service/probe";
 pub(super) const PREPARE_PATH: &str = "/v1/fleet/service/prepare";

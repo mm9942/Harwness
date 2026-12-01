@@ -32,6 +32,33 @@ fn saved_receipt_matches_only_the_original_server_and_credential() {
     ));
 }
 
+#[cfg(feature = "operator-command-shared-carrier")]
+#[test]
+fn platform_wire_receipt_keeps_both_original_keys() {
+    let wire = remote::Receipt {
+        request_id: "abcdefabcdefabcdefabcdefabcdefab".into(),
+        digest: [3; 32],
+    }
+    .token();
+    let bound =
+        OperatorCommandReceipt::bind_wire_token(&wire, "node-a", [1; 32], "device-a", [2; 32])
+            .expect("bound carrier reply");
+    let restored =
+        OperatorCommandReceipt::parse(&bound.token()).expect("receipt saved before commit");
+    assert_eq!(
+        restored.wire_token_for_source("node-a", [1; 32], "device-a", [2; 32]),
+        Ok(wire)
+    );
+    assert_eq!(
+        restored.wire_token_for_source("node-a", [9; 32], "device-a", [2; 32]),
+        Err(OperatorCommandError::ForeignSource)
+    );
+    assert_eq!(
+        restored.wire_token_for_source("node-a", [1; 32], "device-a", [9; 32]),
+        Err(OperatorCommandError::ForeignSource)
+    );
+}
+
 #[test]
 fn saved_receipt_rejects_bad_version_or_unbounded_envelope() {
     let bound = OperatorCommandReceipt::new(

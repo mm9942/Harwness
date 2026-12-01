@@ -374,6 +374,41 @@ fn exact_manager_binding_and_receipt_scope_precede_revision_check() {
 }
 
 #[test]
+fn fixed_process_reservation_preserves_input_receipt_and_expiry_through_handover() {
+    use harw_protocol::fleet_process::ProcessPlacement;
+    use harw_protocol::operator_command::Receipt;
+
+    let mut fleet = fleet();
+    let caller = admin("tenant");
+    let placement = ProcessPlacement {
+        fleet: "fleet".into(), tenant: "tenant".into(),
+        worker: FleetWorkerPeer { node: fleet.worker_peer.node.clone(), fingerprint: fleet.worker_peer.fingerprint, onion: fleet.worker_peer.onion.clone() },
+        worker_epoch: epoch(), owner_epoch: NonZeroU64::MIN, owner_instance: "process-owner".into(),
+        owner_onion: "command.onion:443".into(), profile: "fixed".into(), account: "nonroot".into(),
+        profile_fingerprint: [21; 32],
+        receipt: Receipt { request_id: "00000000000000000000000000000001".into(), digest: [22; 32] },
+    };
+    let original = fleet.old.reserve_process(&caller, &placement, 100).unwrap();
+    let old_hub = original.control.hub.endpoint.clone();
+    assert_eq!(fleet.worker.accept(&old_hub, &original.control, true), Ok(Admission::New));
+    assert_eq!(fleet.worker.accept(&old_hub, &original.control, true), Ok(Admission::Existing));
+    let mut changed = placement.clone();
+    changed.account = "other-nonroot".into();
+    assert_eq!(fleet.old.reserve_process(&caller, &changed, 101), Err(FleetError::Conflict));
+    assert_eq!(fleet.old.reserve_process(&caller, &placement, 120), Ok(original.clone()));
+
+    let committed = commit_prepared(&mut fleet);
+    let ack = fleet.worker.adopt(&fleet.candidate_peer, &committed,
+        &assignment(&fleet.worker_peer), |_| Ok([8; 32])).unwrap();
+    fleet.candidate.record_adoption(&fleet.worker_peer, &ack).unwrap();
+    let current = fleet.candidate.lookup_process(&fleet.worker_peer, &caller, &placement, 121).unwrap();
+    assert_eq!(current.expires_at, original.expires_at);
+    assert_eq!(fleet.worker.accept(&old_hub, &original.control, true), Err(FleetError::Stale));
+    assert_eq!(fleet.worker.accept(&fleet.candidate_peer, &current.control, true), Ok(Admission::Existing));
+    assert_eq!(fleet.candidate.lookup_process(&fleet.worker_peer, &caller, &placement, current.expires_at), Err(FleetError::Stale));
+}
+
+#[test]
 fn reservation_freezes_mutations_and_rejects_competing_candidate() {
     let mut fleet = fleet();
     let intent = fleet

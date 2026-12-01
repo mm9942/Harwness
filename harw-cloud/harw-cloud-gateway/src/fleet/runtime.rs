@@ -32,6 +32,9 @@ mod turn_runtime;
 #[cfg(feature = "hub-fleet-hosted-turns")]
 #[path = "reservation_leases.rs"]
 mod reservation_leases;
+#[cfg(feature = "hub-fleet-hosted-turns")]
+#[path = "process_runtime.rs"]
+mod process_runtime;
 
 pub struct FleetRuntime {
     pub(super) dialer: FleetDialer,
@@ -43,6 +46,8 @@ pub struct FleetRuntime {
     hosted_turn_host: std::sync::OnceLock<turn_runtime::HostedTurnMount>,
     #[cfg(feature = "hub-fleet-hosted-turns")]
     reservation_leases: Arc<reservation_leases::ReservationLeases>,
+    #[cfg(feature = "hub-fleet-hosted-turns")]
+    process_offers: std::sync::OnceLock<Arc<process_runtime::LiveOffers>>,
 }
 
 enum Authority {
@@ -155,6 +160,8 @@ impl FleetRuntime {
             hosted_turn_host: std::sync::OnceLock::new(),
             #[cfg(feature = "hub-fleet-hosted-turns")]
             reservation_leases: Arc::new(reservation_leases::ReservationLeases::default()),
+            #[cfg(feature = "hub-fleet-hosted-turns")]
+            process_offers: std::sync::OnceLock::new(),
         };
         let peer = runtime.local();
         canonical_locator(peer)?;
@@ -196,6 +203,11 @@ impl FleetRuntime {
         };
         let ingress = Ingress { channel, onion };
         let path = request.uri().path().to_owned();
+        #[cfg(feature = "hub-fleet-hosted-turns")]
+        if matches!(path.as_str(), PROCESS_RESERVE_PATH | PROCESS_OFFER_PATH | PROCESS_LOOKUP_PATH) {
+            let response = self.route_process(&path, request.into_body(), ingress.clone()).await;
+            return if ingress.live() { response } else { refusal() };
+        }
         #[cfg(feature = "hub-fleet-hosted-turns")]
         if matches!(path.as_str(), HOSTED_TURN_PLACEMENT_PATH | HOSTED_TURN_RESERVE_PATH
             | HOSTED_TURN_OBSERVE_PATH | HOSTED_TURN_LOOKUP_PATH)

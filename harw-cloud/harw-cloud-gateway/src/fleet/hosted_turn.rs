@@ -115,7 +115,7 @@ impl HubJournal {
             .iter()
             .any(|row| row.actor == *actor && row.id == id))
     }
-    fn require_adopted_worker(&self, worker: &PeerBinding, epoch: NonZeroU64) -> Result<()> {
+    pub(super) fn require_adopted_worker(&self, worker: &PeerBinding, epoch: NonZeroU64) -> Result<()> {
         self.active()?;
         if !self
             .current_role(Role::Worker, worker)

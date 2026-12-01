@@ -45,6 +45,8 @@ struct Config {
     preparation_owner_device: Option<String>,
     tenant: Option<String>,
     hosted_session_instance: Option<String>,
+    #[serde(default)]
+    enable_fixed_processes: bool,
     predecessor: Option<ExpectedHub>,
     service_peers: Vec<Service>,
     auth_socket: PathBuf,
@@ -176,6 +178,14 @@ impl FleetTrust for Trust {
             == Some(member)
     }
 
+    fn command_owner(&self, origin: &harw_protocol::fleet_process::C1Origin) -> Option<Member> {
+        self.registry
+            .fleet_owner(&origin.node, origin.fingerprint)
+            .filter(|member| {
+                member.tenant == origin.tenant.as_str() && member.device == origin.device.as_str()
+            })
+    }
+
     fn member_is_current(&self, member: &Member) -> bool {
         let Ok(device) = DeviceId::try_from_str(&member.device) else {
             return false;
@@ -257,6 +267,9 @@ enum Mode {
 
 #[path = "fleet_cmd/hosted_turn.rs"]
 mod hosted_turn;
+#[cfg(feature = "onion-fleet-process")]
+#[path = "fleet_cmd/process.rs"]
+mod process;
 
 pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(), String> {
     let (path, mode) = match action {
@@ -287,8 +300,43 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
                 },
             );
         }
-        CloudFleetAction::HostedTurnStatus { worker_profile, receipt } => {
+        CloudFleetAction::HostedTurnStatus {
+            worker_profile,
+            receipt,
+        } => {
             return hosted_turn::status(home, &worker_profile, &receipt);
+        }
+        #[cfg(feature = "onion-fleet-process")]
+        CloudFleetAction::Process {
+            hub_profile,
+            worker_profile,
+            worker_control,
+            profile,
+            id,
+        } => {
+            return process::run(
+                home,
+                process::Action::Submit {
+                    hub_profile,
+                    worker_profile,
+                    worker_control,
+                    profile,
+                    id,
+                },
+            );
+        }
+        #[cfg(feature = "onion-fleet-process")]
+        CloudFleetAction::ProcessStatus {
+            worker_profile,
+            receipt,
+        } => {
+            return process::run(
+                home,
+                process::Action::Status {
+                    worker_profile,
+                    receipt,
+                },
+            );
         }
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -399,6 +447,8 @@ async fn prepare(home: &std::path::Path, path: &std::path::Path) -> Result<Prepa
     let config: Config = toml::from_str(&source).map_err(|_| "invalid fleet configuration")?;
     if config.version != 1
         || (config.hosted_session_instance.is_some() && config.local.role != Role::Worker)
+        || (config.enable_fixed_processes
+            && (!cfg!(feature = "onion-fleet-process") || config.hosted_session_instance.is_none()))
         || config.service_peers.len() > MAX_PEERS
         || [&config.journal, &config.auth_socket, &config.netsec_socket]
             .into_iter()
@@ -617,6 +667,7 @@ pub(crate) async fn mount_hosted_worker(
     onion: OnionLocator,
     live: harw_session_host::FleetTurnCurrent,
     host: harw_session_host::SessionHost,
+    intake: &harw_node_listener::StreamIntake,
 ) -> Result<MountedFleetWorker, String> {
     let prepared = prepare(home, config).await?;
     let instance = prepared
@@ -632,10 +683,23 @@ pub(crate) async fn mount_hosted_worker(
     {
         return Err("the fleet worker must bind this exact gateway profile and node key with a distinct Onion route".into());
     }
+    #[cfg(feature = "onion-fleet-process")]
+    let processes_enabled = prepared.config.enable_fixed_processes;
+    #[cfg(not(feature = "onion-fleet-process"))]
+    let _ = intake;
     let (control, service_config, verifier) = prepared.open_runtime()?;
     control
         .mount_hosted_turns(host, instance, onion.to_string(), live.clone())
         .map_err(|err| err.to_string())?;
+    #[cfg(feature = "onion-fleet-process")]
+    if processes_enabled {
+        let gate = control
+            .enable_fixed_processes()
+            .map_err(|error| error.to_string())?;
+        intake
+            .install_fleet_processes(gate)
+            .map_err(|error| error.to_string())?;
+    }
     let (stop, mut shutdown) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
         let retire = async move {

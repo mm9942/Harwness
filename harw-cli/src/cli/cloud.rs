@@ -91,4 +91,27 @@ pub enum CloudFleetAction {
         #[arg(long, value_hint = ValueHint::FilePath)]
         receipt: PathBuf,
     },
+    /// Ask an already granted fixed C1 profile to run through the selected fleet.
+    #[cfg(feature = "onion-fleet-process")]
+    Process {
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        hub_profile: PathBuf,
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        worker_profile: PathBuf,
+        #[arg(long)]
+        worker_control: String,
+        #[arg(long)]
+        profile: String,
+        /// Preserve this original 32-digit lowercase hexadecimal request ID.
+        #[arg(long)]
+        id: String,
+    },
+    /// Read the original C1 receipt directly on its pinned Worker.
+    #[cfg(feature = "onion-fleet-process")]
+    ProcessStatus {
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        worker_profile: PathBuf,
+        #[arg(long)]
+        receipt: String,
+    },
 }

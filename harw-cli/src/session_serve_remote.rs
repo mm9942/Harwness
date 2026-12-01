@@ -767,7 +767,7 @@ impl RemoteIngress {
                 && matches!(&*status.borrow(), OnionPublisherStatus::Published(current)
                     if current.plane() == OnionPlane::Client && current.is_live() && current.locator() == &expected));
             self.fleet = Some(crate::fleet_cmd::mount_hosted_worker(
-                home, remote_dir, config, identity, locator, live, self.host.clone(),
+                home, remote_dir, config, identity, locator, live, self.host.clone(), &self.intake,
             ).await?);
             return Ok(());
         }

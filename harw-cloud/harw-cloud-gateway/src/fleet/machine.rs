@@ -10,8 +10,12 @@ pub type Result<T> = std::result::Result<T, FleetError>;
 
 #[path = "hosted_turn.rs"]
 mod hosted_turn;
+#[path = "process_reservation.rs"]
+mod process_reservation;
 pub use hosted_turn::{HostedTurnReservation, PlacementObservation};
 use hosted_turn::{HostedTurnRecord, HostedTurnResult};
+pub use process_reservation::ProcessReservation;
+use process_reservation::ProcessRecord;
 
 const MAX_MEMBERSHIPS: usize = 256;
 pub(super) const MAX_OUTCOMES: usize = 1024;
@@ -474,6 +478,8 @@ pub struct FleetSnapshot {
     controls: Vec<Control>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hosted_turns: Vec<HostedTurnRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    processes: Vec<ProcessRecord>,
     handovers: Vec<TransferRecord>,
 }
 
@@ -533,6 +539,7 @@ impl FleetSnapshot {
             && self.membership_operations.len() <= MAX_OUTCOMES
             && self.controls.len() <= MAX_OUTCOMES
             && self.hosted_turns_valid()
+            && self.processes_valid()
             && self.handovers.len() <= MAX_OUTCOMES
             && self.placements.len() <= MAX_PLACEMENTS
             && self.grants.iter().all(|row| {
@@ -663,6 +670,7 @@ impl HubJournal {
             membership_operations: Vec::new(),
             controls: Vec::new(),
             hosted_turns: Vec::new(),
+            processes: Vec::new(),
             handovers: Vec::new(),
         });
         journal.phase = HubPhase::Active {

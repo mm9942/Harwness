@@ -788,7 +788,7 @@ impl NodeListener {
                 "operator command config names a different node".into(),
             ));
         }
-        self.operator_command = Some(operator_command::CommandRoute(service));
+        self.operator_command = Some(operator_command::CommandRoute::new(service));
         Ok(self)
     }
 
@@ -1029,6 +1029,14 @@ pub struct StreamIntake {
 }
 
 impl StreamIntake {
+    /// Attach explicit fleet coordination to an already mounted C1 service.
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    pub fn install_fleet_processes(
+        &self, gate: Arc<dyn harw_protocol::fleet_process::ProcessAuthorizer>,
+    ) -> Result<(), ListenerError> {
+        self.service.operator_command.as_ref().ok_or_else(|| ListenerError::Host("fleet process dispatch needs the dedicated command service".into()))?
+            .install_fleet(gate).map_err(|_| ListenerError::Host("fleet process dispatch already mounted".into()))
+    }
     /// Only the embedded v3 Onion service can supply this stream. Neither
     /// direct TCP nor the generic established-stream intake carries this proof.
     #[cfg(any(

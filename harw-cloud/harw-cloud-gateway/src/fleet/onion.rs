@@ -39,6 +39,10 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 pub trait FleetTrust: Send + Sync + 'static {
     fn current_owner(&self, witness: &OwnerProcessChannelBinding) -> Option<Member>;
     fn owner_is_current(&self, member: &Member) -> bool;
+    /// Origin was independently authenticated on the actual C1 channel.
+    fn command_owner(&self, _origin: &harw_protocol::fleet_process::C1Origin) -> Option<Member> {
+        None
+    }
     fn member_is_current(&self, member: &Member) -> bool;
     fn service(&self, node: &str, fingerprint: [u8; 32], role: Role) -> Option<PeerBinding>;
     fn service_identity(&self, binding: &PeerBinding, role: Role) -> Option<NodeIdentity>;

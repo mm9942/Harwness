@@ -99,6 +99,41 @@ impl OperatorCommandReceipt {
     pub(super) fn wire(&self) -> &remote::Receipt {
         &self.wire
     }
+
+    /// Internal platform composition for a known C1 carrier. The caller must
+    /// supply the independently verified connection source, not wire claims.
+    #[cfg(feature = "operator-command-shared-carrier")]
+    #[doc(hidden)]
+    pub fn bind_wire_token(
+        token: &str,
+        target_node: &str,
+        target_key: [u8; 32],
+        caller_node: &str,
+        caller_key: [u8; 32],
+    ) -> Result<Self, OperatorCommandError> {
+        let wire = remote::Receipt::parse(token).map_err(|_| OperatorCommandError::Invalid)?;
+        let source = ReceiptSource::new(target_node, target_key, caller_node, caller_key)?;
+        Ok(Self::new(wire, Arc::new(source)))
+    }
+
+    /// Recover the existing C1 token only on its original confirmed source.
+    #[cfg(feature = "operator-command-shared-carrier")]
+    #[doc(hidden)]
+    pub fn wire_token_for_source(
+        &self,
+        target_node: &str,
+        target_key: [u8; 32],
+        caller_node: &str,
+        caller_key: [u8; 32],
+    ) -> Result<String, OperatorCommandError> {
+        self.require_source(&ReceiptSource::new(
+            target_node,
+            target_key,
+            caller_node,
+            caller_key,
+        )?)?;
+        Ok(self.wire.token())
+    }
 }
 
 fn parse_node(value: &str, max_bytes: usize) -> Result<NodeId, OperatorCommandError> {

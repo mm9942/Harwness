@@ -44,11 +44,12 @@ struct LookupReply {
 
 #[derive(Clone)]
 pub(super) struct HostedTurnMount {
-    host: SessionHost,
-    live: FleetTurnCurrent,
+    pub(super) host: SessionHost,
+    pub(super) live: FleetTurnCurrent,
+    pub(super) owner: FleetTurnOwner,
 }
 
-fn epoch_seconds() -> Result<u64> {
+pub(super) fn epoch_seconds() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|age| age.as_secs())
@@ -109,10 +110,10 @@ impl FleetRuntime {
             instance,
             onion,
         };
-        host.install_fleet_turns(owner, Arc::new(WorkerAuthority(Arc::downgrade(self))))
+        host.install_fleet_turns(owner.clone(), Arc::new(WorkerAuthority(Arc::downgrade(self))))
             .map_err(|_| FleetError::Unavailable)?;
         self.hosted_turn_host
-            .set(HostedTurnMount { host, live })
+            .set(HostedTurnMount { host, live, owner })
             .map_err(|_| FleetError::Conflict)
     }
 

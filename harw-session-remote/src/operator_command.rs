@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use harw_node_transport::UpgradedIo;
+use harw_protocol::fleet_process::ProcessOffer;
 use harw_protocol::operator_command::{Client, MAX_CONTROL_BYTES, MAX_PROFILES, Server, decode};
 use harw_session_ws::{Message, WebSocketStream};
 use harw_types::NodeId;
@@ -97,6 +98,7 @@ pub struct Connection<S = UpgradedIo> {
     node: NodeId,
     profiles: Vec<ProfileInfo>,
     used: bool,
+    process: Option<ProcessOffer>,
     tracking: Option<Tracking>,
 }
 
@@ -110,6 +112,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             node,
             profiles: Vec::new(),
             used: false,
+            process: None,
             tracking: None,
         };
         conn.send(Client::Hello).await?;
@@ -160,16 +163,122 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         })
         .await
         .map_err(|_| CommandError::OutcomeUnknown)?;
+        self.read_submitted(
+            &intent.receipt,
+            &intent.spec.profile,
+            &intent.spec.cwd,
+            CONTROL_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Ask this exact authenticated channel for a fixed-profile fleet offer.
+    /// The caller reserves it at the hub before committing on this channel.
+    pub async fn prepare_fleet_process(
+        &mut self,
+        profile: &str,
+        request_id: String,
+    ) -> Result<ProcessOffer, CommandError> {
+        if self.used {
+            return Err(CommandError::Invalid);
+        }
+        let selected = self
+            .profiles
+            .iter()
+            .find(|row| row.id == profile)
+            .ok_or(CommandError::Invalid)?
+            .clone();
+        let spec = CommandSpec {
+            node: self.node.clone(),
+            profile: selected.id.clone(),
+            cwd: selected.cwd.clone(),
+            argv: selected.argv.clone(),
+        };
+        let receipt = Receipt {
+            request_id,
+            digest: spec.digest().map_err(CommandError::Refused)?,
+        };
+        if !receipt.is_valid() {
+            return Err(CommandError::Invalid);
+        }
+        self.used = true;
+        self.send(Client::FleetPrepareV1 {
+            profile: selected.id.clone(),
+            request_id: receipt.request_id.clone(),
+        })
+        .await?;
+        match self.control().await? {
+            Server::FleetOfferV1 { offer }
+                if offer.placement.worker.node == self.node.as_str()
+                    && offer.placement.profile == selected.id
+                    && offer.placement.account == selected.account
+                    && offer.placement.profile_fingerprint
+                        == selected.fingerprint().map_err(CommandError::Refused)?
+                    && offer.placement.receipt == receipt
+                    && offer.placement.digest().is_ok()
+                    && offer.nonce != [0; 32] =>
+            {
+                self.process = Some(offer.clone());
+                Ok(offer)
+            }
+            Server::Error { code } => Err(CommandError::Refused(code)),
+            _ => Err(CommandError::Protocol),
+        }
+    }
+
+    /// Commit only the retained offer. A lost reply leaves the original
+    /// C1 receipt as the sole lookup and forbids a second local commit.
+    pub async fn commit_fleet_process(
+        &mut self,
+        offer: &ProcessOffer,
+    ) -> Result<CommandStatus, CommandError> {
+        let retained = self.process.take().ok_or(CommandError::Invalid)?;
+        if retained != *offer {
+            return Err(CommandError::Invalid);
+        }
+        let selected = self
+            .profiles
+            .iter()
+            .find(|row| row.id == retained.placement.profile)
+            .ok_or(CommandError::Invalid)?
+            .clone();
+        self.send(Client::FleetCommitV1 {
+            nonce: retained.nonce,
+        })
+        .await
+        .map_err(|_| CommandError::OutcomeUnknown)?;
+        self.read_submitted(
+            &retained.placement.receipt,
+            &selected.id,
+            &selected.cwd,
+            Duration::from_secs(60),
+        )
+        .await
+        .map_err(|error| match error {
+            CommandError::Refused(Refusal::NotFound | Refusal::Unavailable) => {
+                CommandError::OutcomeUnknown
+            }
+            error => error,
+        })
+    }
+
+    async fn read_submitted(
+        &mut self,
+        receipt: &Receipt,
+        profile: &str,
+        cwd: &str,
+        deadline: Duration,
+    ) -> Result<CommandStatus, CommandError> {
         match self
-            .control()
+            .control_until(deadline)
             .await
             .map_err(|_| CommandError::OutcomeUnknown)?
         {
             Server::Submitted { status, streaming }
                 if status.is_valid()
-                    && status.receipt == intent.receipt
-                    && status.profile == intent.spec.profile
-                    && status.cwd == intent.spec.cwd
+                    && &status.receipt == receipt
+                    && status.profile == profile
+                    && status.cwd == cwd
                     && (!streaming
                         || (status.state == CommandState::Pending
                             && status.stdout_bytes == 0
@@ -302,7 +411,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     async fn control(&mut self) -> Result<Server, CommandError> {
-        match self.receive(CONTROL_TIMEOUT).await? {
+        self.control_until(CONTROL_TIMEOUT).await
+    }
+
+    async fn control_until(&mut self, deadline: Duration) -> Result<Server, CommandError> {
+        match self.receive(deadline).await? {
             Message::Text(text) => decode(text.as_bytes()).map_err(|_| CommandError::Protocol),
             _ => Err(CommandError::Protocol),
         }
