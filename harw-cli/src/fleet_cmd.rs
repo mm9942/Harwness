@@ -287,6 +287,9 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
                 },
             );
         }
+        CloudFleetAction::HostedTurnStatus { worker_profile, receipt } => {
+            return hosted_turn::status(home, &worker_profile, &receipt);
+        }
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

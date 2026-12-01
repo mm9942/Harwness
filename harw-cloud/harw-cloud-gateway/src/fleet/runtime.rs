@@ -29,6 +29,9 @@ const MAX_INFLIGHT: usize = 16;
 #[cfg(feature = "hub-fleet-hosted-turns")]
 #[path = "turn_runtime.rs"]
 mod turn_runtime;
+#[cfg(feature = "hub-fleet-hosted-turns")]
+#[path = "reservation_leases.rs"]
+mod reservation_leases;
 
 pub struct FleetRuntime {
     pub(super) dialer: FleetDialer,
@@ -38,6 +41,8 @@ pub struct FleetRuntime {
     capacity: Semaphore,
     #[cfg(feature = "hub-fleet-hosted-turns")]
     hosted_turn_host: std::sync::OnceLock<turn_runtime::HostedTurnMount>,
+    #[cfg(feature = "hub-fleet-hosted-turns")]
+    reservation_leases: Arc<reservation_leases::ReservationLeases>,
 }
 
 enum Authority {
@@ -148,6 +153,8 @@ impl FleetRuntime {
             capacity: Semaphore::new(MAX_INFLIGHT),
             #[cfg(feature = "hub-fleet-hosted-turns")]
             hosted_turn_host: std::sync::OnceLock::new(),
+            #[cfg(feature = "hub-fleet-hosted-turns")]
+            reservation_leases: Arc::new(reservation_leases::ReservationLeases::default()),
         };
         let peer = runtime.local();
         canonical_locator(peer)?;

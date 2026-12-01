@@ -456,6 +456,19 @@ impl SessionPort for RemotePort {
         })
     }
 
+    fn fleet_turn_receipt(
+        &self, prior: harw_protocol::fleet_turn::FleetTurnReceiptRef,
+    ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
+        Box::pin(async move {
+            if self.connection.authenticated_node().map(|node| node.as_str()) != Some(prior.worker.node.as_str())
+                || !self.connection.hello_ack().features.iter().any(|name| name == harw_protocol::fleet_turn::FEATURE)
+            {
+                return Err(harw_protocol::PortError::Denied("fleet receipt unavailable on this route".into()));
+            }
+            self.connection.call(harw_protocol::fleet_turn::RECEIPT_METHOD, &prior, Effect::None).await
+        })
+    }
+
     fn resume(&self, session: SessionId) -> PortFuture<'_, ()> {
         Box::pin(async move {
             self.connection

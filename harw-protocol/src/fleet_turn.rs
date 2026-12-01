@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::session_wire::{Cursor, SubmitResult};
 
 pub const METHOD: &str = "turn.submit_fleet_v1";
+pub const RECEIPT_METHOD: &str = "turn.fleet_receipt_v1";
 pub const FEATURE: &str = "fleet_hosted_turn_v1";
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 
@@ -45,6 +46,18 @@ pub struct FleetTurnRequest {
 }
 
 impl FleetTurnRequest {
+    /// Keep this immutable reference before sending. It addresses the
+    /// recorded outcome even when the owner process's boot epoch changes.
+    pub fn receipt_ref(&self) -> Option<FleetTurnReceiptRef> {
+        Some(FleetTurnReceiptRef {
+            fleet: self.route.fleet.clone(),
+            tenant: self.route.tenant.clone(),
+            worker: self.route.worker.clone(),
+            worker_epoch: self.route.worker_epoch,
+            id: self.id.clone(),
+            digest: self.payload_digest()?,
+        })
+    }
     /// Commits exact source, operation, CAS cursor and text. The hub receives
     /// only this digest and routing coordinates. Neither is authorization.
     pub fn payload_digest(&self) -> Option<[u8; 32]> {
@@ -83,6 +96,19 @@ impl FleetTurnRequest {
         digest.update(&payload);
         Some(*digest.finalize().as_bytes())
     }
+}
+
+/// A separate read-only selector. It supplies no placement or execution
+/// authority, and can never be passed to the owner-side submit method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetTurnReceiptRef {
+    pub fleet: String,
+    pub tenant: String,
+    pub worker: FleetWorkerPeer,
+    pub worker_epoch: NonZeroU64,
+    pub id: String,
+    pub digest: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

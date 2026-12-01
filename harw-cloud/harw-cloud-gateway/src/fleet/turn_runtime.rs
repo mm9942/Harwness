@@ -4,7 +4,7 @@ use std::sync::Weak;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harw_protocol::fleet_turn::{
-    FleetTurnReceipt, FleetTurnRequest, FleetTurnRoute, FleetWorkerPeer,
+    FleetTurnReceipt, FleetTurnReceiptRef, FleetTurnRequest, FleetTurnRoute, FleetWorkerPeer,
 };
 use harw_protocol::session_wire::SubmitResult;
 use harw_protocol::{PortError, PortFuture};
@@ -60,6 +60,17 @@ fn as_worker(peer: &PeerBinding) -> FleetWorkerPeer {
         node: peer.node.clone(),
         fingerprint: peer.fingerprint,
         onion: peer.onion.clone(),
+    }
+}
+
+fn member_binding(member: VerifiedUserMembership) -> Member {
+    Member {
+        tenant: member.tenant.as_str().into(),
+        user: member.user_id,
+        device: member.device.as_str().into(),
+        node: member.node.as_str().into(),
+        fingerprint: member.key_fingerprint,
+        issued_revision: member.issued_revision,
     }
 }
 
@@ -238,8 +249,10 @@ impl FleetRuntime {
         actor: Member,
         request: HostedTurnReserveRequest,
     ) -> Result<HostedTurnReservation> {
+        let leases = self.reservation_leases.clone();
         self.with_hub(move |store, trust| {
-            store.update(|state| {
+            let started = Instant::now();
+            let durable = store.update(|state| {
                 ingress.owner(trust, &actor)?;
                 let worker = PeerBinding::from(&request.route.worker);
                 if trust.worker_epoch(&worker) != Some(request.route.worker_epoch)
@@ -247,14 +260,21 @@ impl FleetRuntime {
                 {
                     return Err(FleetError::Denied);
                 }
-                state.reserve_hosted_turn(
+                let admission = if state.has_hosted_turn(&actor, &request.id)? {
+                    Admission::Existing
+                } else {
+                    Admission::New
+                };
+                let reservation = state.reserve_hosted_turn(
                     &actor,
                     &request.route,
                     &request.id,
                     request.digest,
                     epoch_seconds()?,
-                )
-            })
+                )?;
+                Ok((reservation.clone(), reservation.control, admission))
+            });
+            leases.after_persist(started, Duration::from_secs(120), durable)
         })
         .await
     }
@@ -317,6 +337,7 @@ impl FleetRuntime {
         worker: PeerBinding,
         request: Lookup,
     ) -> Result<LookupReply> {
+        let leases = self.reservation_leases.clone();
         self.with_hub(move |store, trust| {
             store.read(|state| {
                 ingress.require_peer(trust, Role::Worker, &worker)?;
@@ -334,10 +355,10 @@ impl FleetRuntime {
                 if trust.worker_epoch(&worker) != Some(reservation.control.worker_epoch) {
                     return Err(FleetError::Stale);
                 }
-                // Conservatively truncate the fractional second. The recipient
-                // measures from before sending the lookup, including transit.
+                // This deadline exists only in the issuing hub process. The
+                // recipient measures from before its lookup, including transit.
                 let valid_for_seconds =
-                    reservation.expires_at.saturating_sub(now).saturating_sub(1);
+                    leases.remaining_seconds(&reservation.control, Instant::now())?;
                 Ok(LookupReply {
                     reservation,
                     valid_for_seconds,
@@ -353,14 +374,7 @@ impl FleetRuntime {
         request: &FleetTurnRequest,
         current: FleetTurnCurrent,
     ) -> Result<FleetTurnAdmission> {
-        let actor = Member {
-            tenant: member.tenant.as_str().into(),
-            user: member.user_id,
-            device: member.device.as_str().into(),
-            node: member.node.as_str().into(),
-            fingerprint: member.key_fingerprint,
-            issued_revision: member.issued_revision,
-        };
+        let actor = member_binding(member);
         let digest = request.payload_digest().ok_or(FleetError::Invalid)?;
         let live = self
             .hosted_turn_host
@@ -449,6 +463,38 @@ impl FleetRuntime {
             Err(receipt) => FleetTurnAdmission::Existing(receipt),
         })
     }
+
+    async fn read_turn_receipt(
+        &self,
+        member: VerifiedUserMembership,
+        prior: FleetTurnReceiptRef,
+        current: FleetTurnCurrent,
+    ) -> Result<Option<FleetTurnReceipt>> {
+        let actor = member_binding(member);
+        let live = self
+            .hosted_turn_host
+            .get()
+            .ok_or(FleetError::Unavailable)?
+            .live
+            .clone();
+        self.with_worker(move |store, trust| {
+            store.read(|state| {
+                if !current()
+                    || !live()
+                    || !trust.owner_is_current(&actor)
+                    || trust.worker_epoch(state.local()) != Some(state.epoch())
+                    || prior.fleet != state.fleet()
+                    || prior.tenant != actor.tenant
+                    || prior.worker_epoch != state.epoch()
+                    || &PeerBinding::from(&prior.worker) != state.local()
+                {
+                    return Err(FleetError::Denied);
+                }
+                state.read_hosted_turn_result(&actor, &prior.id, prior.digest)
+            })
+        })
+        .await
+    }
 }
 
 struct WorkerAuthority(Weak<FleetRuntime>);
@@ -467,6 +513,24 @@ impl FleetTurnAuthority for WorkerAuthority {
                 .ok_or_else(|| port_error(FleetError::Unavailable))?;
             runtime
                 .accept_turn(member, request, current)
+                .await
+                .map_err(port_error)
+        })
+    }
+
+    fn read_receipt<'a>(
+        &'a self,
+        member: VerifiedUserMembership,
+        prior: &'a FleetTurnReceiptRef,
+        current: FleetTurnCurrent,
+    ) -> PortFuture<'a, Option<FleetTurnReceipt>> {
+        Box::pin(async move {
+            let runtime = self
+                .0
+                .upgrade()
+                .ok_or_else(|| port_error(FleetError::Unavailable))?;
+            runtime
+                .read_turn_receipt(member, prior.clone(), current)
                 .await
                 .map_err(port_error)
         })

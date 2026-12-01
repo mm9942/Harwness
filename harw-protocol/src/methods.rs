@@ -107,6 +107,7 @@ pub const SESSION_METHODS: &[&str] = &[
     METHOD_SESSION_SET_EFFORT,
     METHOD_TURN_SUBMIT,
     crate::fleet_turn::METHOD,
+    crate::fleet_turn::RECEIPT_METHOD,
     METHOD_TURN_INTERRUPT,
     METHOD_APPROVAL_RESP,
 ];

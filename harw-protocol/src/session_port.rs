@@ -82,6 +82,12 @@ pub trait SessionPort: Send + Sync {
     ) -> PortFuture<'_, crate::fleet_turn::FleetTurnReceipt> {
         unsupported(crate::fleet_turn::METHOD)
     }
+    /// Recover the original owner receipt without a new submission.
+    fn fleet_turn_receipt(
+        &self, _prior: crate::fleet_turn::FleetTurnReceiptRef,
+    ) -> PortFuture<'_, crate::fleet_turn::FleetTurnReceipt> {
+        unsupported(crate::fleet_turn::RECEIPT_METHOD)
+    }
     fn interrupt(&self, params: InterruptParams) -> PortFuture<'_, ()>;
     fn resume(&self, session: SessionId) -> PortFuture<'_, ()>;
     fn close(&self, session: SessionId) -> PortFuture<'_, ()>;

@@ -322,9 +322,9 @@ async fn wait_idle(connection: &HostConnection, session: &SessionId) -> TestResu
 #[tokio::test]
 async fn fleet_hosted_turn_uses_the_actual_owner_pump_once() -> TestResult {
     use std::num::NonZeroU64;
-    use std::sync::Mutex;
+    use std::path::PathBuf;
 
-    use harw_protocol::fleet_turn::{FEATURE, FleetTurnReceipt, FleetTurnRequest, FleetTurnRoute, FleetWorkerPeer};
+    use harw_protocol::fleet_turn::{FEATURE, FleetTurnReceipt, FleetTurnReceiptRef, FleetTurnRequest, FleetTurnRoute, FleetWorkerPeer};
     use harw_protocol::PortFuture;
     use harw_types::{AuthStrength, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
 
@@ -338,24 +338,41 @@ async fn fleet_hosted_turn_uses_the_actual_owner_pump_once() -> TestResult {
         }
     }
 
-    type Retained = Arc<Mutex<Option<([u8; 32], FleetTurnReceipt)>>>;
-    struct Authority(Retained);
-    struct Completion(Retained, [u8; 32]);
+    type Retained = (FleetTurnReceiptRef, FleetTurnReceipt);
+    struct Authority(PathBuf);
+    struct Completion(PathBuf, FleetTurnReceiptRef);
+    fn read(path: &std::path::Path) -> Result<Option<Retained>, PortError> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| PortError::Transport(error.to_string())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(PortError::Transport(error.to_string())),
+        }
+    }
+    fn save(path: &std::path::Path, value: &Retained) -> Result<(), PortError> {
+        let bytes = serde_json::to_vec(value).map_err(|error| PortError::Transport(error.to_string()))?;
+        std::fs::write(path, bytes).map_err(|error| PortError::Transport(error.to_string()))
+    }
     impl FleetTurnAuthority for Authority {
         fn accept<'a>(&'a self, _: VerifiedUserMembership, request: &'a FleetTurnRequest, current: FleetTurnCurrent)
             -> PortFuture<'a, FleetTurnAdmission>
         {
             Box::pin(async move {
-                let digest = request.payload_digest().ok_or_else(|| PortError::Denied("input".into()))?;
-                let mut retained = self.0.lock().map_err(|_| PortError::Transport("fixture store".into()))?;
+                let original = request.receipt_ref().ok_or_else(|| PortError::Denied("input".into()))?;
                 if !current() { return Err(PortError::Revoked); }
-                if let Some((accepted, receipt)) = &*retained {
-                    return if accepted == &digest {
-                        Ok(FleetTurnAdmission::Existing(receipt.clone()))
+                if let Some((accepted, receipt)) = read(&self.0)? {
+                    return if accepted == original {
+                        Ok(FleetTurnAdmission::Existing(receipt))
                     } else { Err(PortError::Denied("operation input changed".into())) };
                 }
-                *retained = Some((digest, FleetTurnReceipt::OutcomeUnknown));
-                Ok(FleetTurnAdmission::Fresh(Box::new(Completion(self.0.clone(), digest))))
+                save(&self.0, &(original.clone(), FleetTurnReceipt::OutcomeUnknown))?;
+                Ok(FleetTurnAdmission::Fresh(Box::new(Completion(self.0.clone(), original))))
+            })
+        }
+        fn read_receipt<'a>(&'a self, _: VerifiedUserMembership, prior: &'a FleetTurnReceiptRef,
+            current: FleetTurnCurrent) -> PortFuture<'a, Option<FleetTurnReceipt>> {
+            Box::pin(async move {
+                if !current() { return Err(PortError::Revoked); }
+                Ok(read(&self.0)?.filter(|(stored, _)| stored == prior).map(|(_, receipt)| receipt))
             })
         }
     }
@@ -364,7 +381,7 @@ async fn fleet_hosted_turn_uses_the_actual_owner_pump_once() -> TestResult {
         fn record(self: Box<Self>, result: SubmitResult) -> PortFuture<'static, FleetTurnReceipt> {
             Box::pin(async move {
                 let receipt = FleetTurnReceipt::Recorded(result);
-                *self.0.lock().map_err(|_| PortError::Transport("fixture store".into()))? = Some((self.1, receipt.clone()));
+                save(&self.0, &(self.1, receipt.clone()))?;
                 Ok(receipt)
             })
         }
@@ -386,7 +403,8 @@ async fn fleet_hosted_turn_uses_the_actual_owner_pump_once() -> TestResult {
         worker: FleetWorkerPeer { node: "owner".into(), fingerprint: [41; 32], onion: "control.onion:443".into() },
         worker_epoch: one, instance: "owner-fixture".into(), onion: "session.onion:443".into(),
     };
-    fx.host.install_fleet_turns(owner.clone(), Arc::new(Authority(Arc::new(Mutex::new(None)))))?;
+    let receipt_file = fx._dir.path().join("fleet-turn-receipt.json");
+    fx.host.install_fleet_turns(owner.clone(), Arc::new(Authority(receipt_file.clone())))?;
     assert_eq!(fx.host.fleet_turn_owner(tenant.as_str(), &session)?.0, owner);
     let hello = || HelloParams {
         client_label: "fleet client".into(), wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
@@ -397,12 +415,12 @@ async fn fleet_hosted_turn_uses_the_actual_owner_pump_once() -> TestResult {
     identity.zone = TrustZone::Remote;
     identity.strength = AuthStrength::MutualTls;
     identity.device = Some(member.device.clone());
-    identity.authenticated_node = Some(member.node);
+    identity.authenticated_node = Some(member.node.clone());
     identity.authenticated_key_fingerprint = Some(member.key_fingerprint);
     let plain = fx.host.connect(identity.clone())?;
     assert!(!plain.hello(hello()).await?.features.iter().any(|name| name == FEATURE));
     drop(plain);
-    let mut client = fx.host.connect(identity)?;
+    let mut client = fx.host.connect(identity.clone())?;
     // Test only: inject the inlet decision normally derived from a sealed
     // Onion stream and TLS witness in harw-node-listener.
     client.fleet_turn_onion = Some(owner.onion.clone());
@@ -411,9 +429,9 @@ async fn fleet_hosted_turn_uses_the_actual_owner_pump_once() -> TestResult {
     let (_, mut frames) = client.attach(attach(&session, None)).await?;
     let request = FleetTurnRequest {
         route: FleetTurnRoute {
-            fleet: owner.fleet, tenant: owner.tenant, worker: owner.worker, worker_epoch: one,
-            session: session.clone(), instance: owner.instance, owner_epoch: NonZeroU64::new(fx.host.epoch()).ok_or("host epoch")?,
-            generation: one, onion: owner.onion,
+            fleet: owner.fleet.clone(), tenant: owner.tenant.clone(), worker: owner.worker.clone(), worker_epoch: one,
+            session: session.clone(), instance: owner.instance.clone(), owner_epoch: NonZeroU64::new(fx.host.epoch()).ok_or("host epoch")?,
+            generation: one, onion: owner.onion.clone(),
         },
         id: "preserved-id".into(), text: "actual fleet workload".into(), expect_head: Cursor::start(0),
     };
@@ -428,8 +446,31 @@ async fn fleet_hosted_turn_uses_the_actual_owner_pump_once() -> TestResult {
     )).await?;
     wait_idle(&client, &session).await?;
     assert_eq!(fx.driver.turns.load(Ordering::SeqCst), 1);
-    fx.host.revoke_device(&member.device);
-    assert!(matches!(client.submit_fleet_turn(request).await, Err(PortError::Revoked)));
+    let prior = request.receipt_ref().ok_or("preserved receipt reference")?;
+    drop(frames);
+    drop(client);
+    drop(origin);
+    drop(fx.host);
+    let restarted = SessionHost::open(
+        HostConfig::new(fx._dir.path().to_path_buf()), fx.driver.clone(),
+        fx.driver.transcripts.clone(), fx.driver.approvals.clone(),
+    )?;
+    assert_ne!(restarted.epoch(), request.route.owner_epoch.get());
+    restarted.install_user_memberships(Arc::new(Membership(member.clone())))?;
+    restarted.install_fleet_turns(owner.clone(), Arc::new(Authority(receipt_file)))?;
+    identity.connection = crate::ConnectionId::next();
+    let mut reconnected = restarted.connect(identity)?;
+    reconnected.fleet_turn_onion = Some(owner.onion);
+    reconnected.bind_transport_admission(Arc::new(|| true));
+    assert!(reconnected.hello(hello()).await?.features.iter().any(|name| name == FEATURE));
+    assert!(matches!(reconnected.submit_fleet_turn(request).await, Err(PortError::Denied(_))));
+    assert_eq!(reconnected.fleet_turn_receipt(prior.clone()).await?, accepted);
+    let mut changed = prior.clone();
+    changed.digest[0] ^= 1;
+    assert!(matches!(reconnected.fleet_turn_receipt(changed).await, Err(PortError::NotFound)));
+    assert_eq!(fx.driver.turns.load(Ordering::SeqCst), 1);
+    restarted.revoke_device(&member.device);
+    assert!(matches!(reconnected.fleet_turn_receipt(prior).await, Err(PortError::Revoked)));
     Ok(())
 }
 

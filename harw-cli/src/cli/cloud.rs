@@ -83,4 +83,12 @@ pub enum CloudFleetAction {
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: PathBuf,
     },
+    /// Recover the original turn receipt on its authenticated Worker.
+    HostedTurnStatus {
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        worker_profile: PathBuf,
+        /// Original receipt JSON emitted before turning execution over to the Worker.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        receipt: PathBuf,
+    },
 }

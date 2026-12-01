@@ -2,7 +2,9 @@
 
 use std::num::NonZeroU64;
 
-use harw_protocol::fleet_turn::{FleetTurnReceipt, FleetTurnRequest, FleetWorkerPeer};
+use harw_protocol::fleet_turn::{
+    FleetTurnReceipt, FleetTurnReceiptRef, FleetTurnRequest, FleetWorkerPeer,
+};
 use harw_types::{AuthStrength, IngressSurface, PrincipalKind, TrustZone};
 
 use crate::membership::VerifiedUserMembership;
@@ -44,6 +46,13 @@ pub trait FleetTurnAuthority: Send + Sync {
         request: &'a FleetTurnRequest,
         current: FleetTurnCurrent,
     ) -> PortFuture<'a, FleetTurnAdmission>;
+
+    fn read_receipt<'a>(
+        &'a self,
+        member: VerifiedUserMembership,
+        prior: &'a FleetTurnReceiptRef,
+        current: FleetTurnCurrent,
+    ) -> PortFuture<'a, Option<FleetTurnReceipt>>;
 }
 
 pub(super) struct HostedFleetTurns {
@@ -157,15 +166,7 @@ impl HostConnection {
             .authenticated_membership()
             .await?
             .ok_or_else(unavailable)?;
-        let host = Arc::downgrade(&self.host);
-        let identity = self.identity.clone();
-        let transport = self.transport_admission.clone().ok_or_else(unavailable)?;
-        let current: FleetTurnCurrent = Arc::new(move || {
-            transport()
-                && host
-                    .upgrade()
-                    .is_some_and(|host| !host.is_draining() && !host.is_revoked(&identity))
-        });
+        let current = self.fleet_current()?;
         let completion = match mount
             .authority
             .accept(member.clone(), &request, current.clone())
@@ -208,5 +209,51 @@ impl HostConnection {
             return Err(HostError::Revoked);
         }
         Ok(receipt)
+    }
+
+    pub(super) async fn read_fleet_turn_receipt(
+        &self,
+        prior: FleetTurnReceiptRef,
+    ) -> Result<FleetTurnReceipt, HostError> {
+        if !self.fleet_turn_negotiated.load(Ordering::Acquire) || !self.supports_fleet_turn() {
+            return Err(unavailable());
+        }
+        let mount = self.host.fleet_turns.get().ok_or_else(unavailable)?;
+        if prior.fleet != mount.owner.fleet
+            || prior.tenant != mount.owner.tenant
+            || prior.worker != mount.owner.worker
+            || prior.worker_epoch != mount.owner.worker_epoch
+            || prior.id.is_empty()
+            || prior.id.len() > 64
+            || prior.digest == [0; 32]
+        {
+            return Err(unavailable());
+        }
+        let member = self
+            .authenticated_membership()
+            .await?
+            .ok_or_else(unavailable)?;
+        let current = self.fleet_current()?;
+        let result = mount
+            .authority
+            .read_receipt(member, &prior, current.clone())
+            .await
+            .map_err(|error| HostError::Denied(error.to_string()))?;
+        if !current() {
+            return Err(HostError::Revoked);
+        }
+        result.ok_or(HostError::NotFound)
+    }
+
+    fn fleet_current(&self) -> Result<FleetTurnCurrent, HostError> {
+        let host = Arc::downgrade(&self.host);
+        let identity = self.identity.clone();
+        let transport = self.transport_admission.clone().ok_or_else(unavailable)?;
+        Ok(Arc::new(move || {
+            transport()
+                && host
+                    .upgrade()
+                    .is_some_and(|host| !host.is_draining() && !host.is_revoked(&identity))
+        }))
     }
 }

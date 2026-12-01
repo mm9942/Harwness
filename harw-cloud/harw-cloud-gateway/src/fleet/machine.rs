@@ -14,7 +14,7 @@ pub use hosted_turn::{HostedTurnReservation, PlacementObservation};
 use hosted_turn::{HostedTurnRecord, HostedTurnResult};
 
 const MAX_MEMBERSHIPS: usize = 256;
-const MAX_OUTCOMES: usize = 1024;
+pub(super) const MAX_OUTCOMES: usize = 1024;
 const MAX_PLACEMENTS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

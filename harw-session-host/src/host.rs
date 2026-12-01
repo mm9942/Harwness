@@ -5139,6 +5139,12 @@ impl SessionPort for HostConnection {
         Box::pin(async move { self.submit_fleet_turn_for(params).await.map_err(PortError::from) })
     }
 
+    fn fleet_turn_receipt(
+        &self, prior: harw_protocol::fleet_turn::FleetTurnReceiptRef,
+    ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
+        Box::pin(async move { self.read_fleet_turn_receipt(prior).await.map_err(PortError::from) })
+    }
+
     fn interrupt(&self, params: InterruptParams) -> PortFuture<'_, ()> {
         port(self.interrupt_sync(&params))
     }

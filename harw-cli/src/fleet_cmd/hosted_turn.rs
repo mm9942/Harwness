@@ -14,7 +14,7 @@ use harw_node_transport::{
     ClientOptions, NodeIdentity, PinnedPeers, TranscriptWrappedVerifier, node_key_fingerprint,
 };
 use harw_onion::{OnionClient, OnionClientConfig, OnionLocator};
-use harw_protocol::fleet_turn::{FleetTurnRequest, FleetTurnRoute};
+use harw_protocol::fleet_turn::{FleetTurnReceiptRef, FleetTurnRequest, FleetTurnRoute};
 use harw_protocol::{Cursor, SessionPort};
 use harw_session_remote::{ConnectOptions, ConnectionProfile, RemotePort, connect_node_onion_over};
 
@@ -222,6 +222,13 @@ async fn submit(home: Option<PathBuf>, request: Request) -> Result<(), String> {
         );
     }
     check_pins()?;
+    let prior = submission
+        .receipt_ref()
+        .ok_or("invalid receipt reference")?;
+    eprintln!(
+        "Fleet receipt {}",
+        serde_json::to_string(&prior).map_err(|error| error.to_string())?
+    );
     let receipt = RemotePort::new(connection)
         .submit_fleet_turn(submission)
         .await
@@ -231,4 +238,84 @@ async fn submit(home: Option<PathBuf>, request: Request) -> Result<(), String> {
         serde_json::to_string(&receipt).map_err(|error| error.to_string())?
     );
     Ok(())
+}
+
+pub(super) fn status(home: Option<PathBuf>, worker: &Path, receipt: &Path) -> Result<(), String> {
+    let worker = ConnectionProfile::from_json(&read_text(worker, 16 * 1024)?)
+        .map_err(|error| error.to_string())?;
+    let prior: FleetTurnReceiptRef =
+        serde_json::from_slice(read_text(receipt, 8 * 1024)?.as_bytes())
+            .map_err(|error| error.to_string())?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "fleet receipt runtime unavailable")?
+        .block_on(async {
+            let onion = worker
+                .onion()
+                .ok_or("the Worker profile does not have an Onion route")?;
+            if prior.worker.node != worker.node_id().as_str()
+                || node_key_fingerprint(worker.public_key()) != Some(prior.worker.fingerprint)
+            {
+                return Err("the receipt belongs to a different Worker key".into());
+            }
+            let home = crate::home::resolve_home(home)?;
+            let name = harw_home::active_profile_name(&home);
+            let remote = crate::session_serve_remote::remote_state_dir_for_profile(&home, &name)?;
+            let local = crate::attach_cmd::load_node_identity(&home, &name).await?;
+            let local_pin = node_key_fingerprint(&local.identity.public_key)
+                .ok_or("invalid caller node pin")?;
+            let pins = remote.join(crate::session_listener::PEERS_FILE);
+            let current = || -> Result<(), String> {
+                let (_, keys) = super::read_exact_peers(&pins, local.node_id(), local_pin)?;
+                if crate::session_serve_remote::remote_state_dir(&home)? != remote
+                    || keys.get(worker.node_id().as_str()).map(Vec::as_slice)
+                        != Some(worker.public_key())
+                {
+                    return Err("the caller profile no longer pins the selected Worker".into());
+                }
+                Ok(())
+            };
+            current()?;
+            let root = remote.join("attach-tor-client");
+            let state = root.join("state");
+            let cache = root.join("cache");
+            for path in [&root, &state, &cache] {
+                crate::session_serve::private_dir(path)?;
+            }
+            let tor = OnionClient::launch(&OnionClientConfig::new(state, cache))
+                .map_err(|_| "fleet Onion client unavailable")?;
+            let io = tor
+                .dial(onion, Duration::from_secs(60))
+                .await
+                .map_err(|_| "the pinned Worker Onion route is unavailable")?;
+            let mut peers = PinnedPeers::new();
+            peers
+                .pin(worker.node_id().clone(), worker.public_key().to_vec())
+                .map_err(|_| "invalid Worker key pin")?;
+            let mut options = ConnectOptions::new("fleet turn receipt");
+            options
+                .features
+                .push(harw_protocol::fleet_turn::FEATURE.into());
+            let connection = connect_node_onion_over(
+                io,
+                worker.node_id(),
+                &local,
+                &TranscriptWrappedVerifier::new(peers),
+                options,
+                &ClientOptions::default(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            current()?;
+            let status = RemotePort::new(connection)
+                .fleet_turn_receipt(prior)
+                .await
+                .map_err(|error| error.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string(&status).map_err(|error| error.to_string())?
+            );
+            Ok(())
+        })
 }

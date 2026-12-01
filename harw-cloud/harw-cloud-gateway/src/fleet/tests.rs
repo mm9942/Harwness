@@ -192,6 +192,12 @@ fn hosted_turn_placement_and_acceptance_survive_replay_without_new_execution() {
     );
 
     let receipt = commit_prepared(&mut fleet);
+    assert_eq!(fleet.worker.hosted_turn_result(&owner, &original.id, digest), Err(FleetError::Frozen));
+    assert_eq!(fleet.worker.read_hosted_turn_result(&owner, &original.id, digest),
+        Ok(Some(FleetTurnReceipt::Recorded(result.clone()))));
+    let mut other_key = owner.clone();
+    other_key.fingerprint[0] ^= 1;
+    assert_eq!(fleet.worker.read_hosted_turn_result(&other_key, &original.id, digest), Ok(None));
     assert_eq!(
         fleet
             .old

@@ -108,6 +108,13 @@ impl FleetSnapshot {
 }
 
 impl HubJournal {
+    pub(super) fn has_hosted_turn(&self, actor: &Member, id: &str) -> Result<bool> {
+        Ok(self
+            .snapshot(actor)?
+            .hosted_turns
+            .iter()
+            .any(|row| row.actor == *actor && row.id == id))
+    }
     fn require_adopted_worker(&self, worker: &PeerBinding, epoch: NonZeroU64) -> Result<()> {
         self.active()?;
         if !self
@@ -321,6 +328,18 @@ impl WorkerJournal {
         digest: Digest,
     ) -> Result<Option<FleetTurnReceipt>> {
         self.active_hub()?;
+        self.read_hosted_turn_result(actor, id, digest)
+    }
+
+    pub(super) fn read_hosted_turn_result(
+        &self,
+        actor: &Member,
+        id: &str,
+        digest: Digest,
+    ) -> Result<Option<FleetTurnReceipt>> {
+        if self.retired {
+            return Err(FleetError::Withdrawn);
+        }
         let Some(control) = self.accepted(actor, id) else {
             return Ok(None);
         };
