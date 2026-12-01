@@ -169,7 +169,7 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    fn new(code: i32, text: impl Into<String>, json: Value) -> Self {
+    pub(crate) fn new(code: i32, text: impl Into<String>, json: Value) -> Self {
         Self {
             code,
             text: text.into(),
@@ -271,14 +271,15 @@ pub(crate) type ChainCollector = Box<dyn Fn(Result<ChainRoot, String>) -> ChainI
 /// Only when the output cannot be written; every other failure is reported
 /// on stdout with its exit code (1 failure, 2 usage, 3 refused).
 pub fn run(global: &GlobalArgs, action: DodAction) -> Result<(), String> {
-    let action = match action {
-        DodAction::Inbox(args) => return crate::dod_operator_cmd::inbox(global, args),
-        DodAction::Answer(args) => return crate::dod_operator_cmd::answer(global, args),
-        other => other,
-    };
     let printer = Printer::new(global.output());
-    let env = host_env(global.home.clone());
-    let outcome = execute(action, &env, &mut HostSystem);
+    let outcome = match action {
+        DodAction::Inbox(args) => crate::dod_operator_cmd::inbox(global, args),
+        DodAction::Answer(args) => crate::dod_operator_cmd::answer(global, args),
+        other => {
+            let env = host_env(global.home.clone());
+            execute(other, &env, &mut HostSystem)
+        }
+    };
     printer.value(&outcome.text, outcome.json)?;
     if outcome.code != EXIT_OK {
         std::process::exit(outcome.code);
