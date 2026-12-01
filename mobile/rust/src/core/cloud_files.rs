@@ -179,6 +179,27 @@ async fn scoped<T: Send + 'static>(
         .map_err(|_| CloudBrowseError::Offline)?
 }
 
+/// If an optional call leaves before its reply, retire its exact carrier.
+async fn file_request<T>(
+    port: &RemotePort,
+    request: impl Future<Output = std::result::Result<T, PortError>>,
+) -> Result<T> {
+    struct Pending<'a>(Option<&'a RemotePort>);
+
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(port) = self.0 {
+                port.connection().abort_transport();
+            }
+        }
+    }
+
+    let mut pending = Pending(Some(port));
+    let result = request.await;
+    pending.0 = None;
+    result.map_err(port_error)
+}
+
 fn file_options() -> ConnectOptions {
     let mut options = ConnectOptions::new("Harw Cloud Files");
     options.requested_caps = Some(ClientCaps::NONE);
@@ -224,13 +245,9 @@ impl MobileFileSource {
             Duration::from_secs(340),
             async move {
                 let port = source.connected().await?;
-                let reply = match tokio::time::timeout(DEADLINE, port.cloud_files(cmd)).await {
-                    Ok(reply) => reply.map_err(port_error)?,
-                    Err(_) => {
-                        port.connection().abort_transport();
-                        return Err(CloudBrowseError::Offline);
-                    }
-                };
+                let reply = tokio::time::timeout(DEADLINE, file_request(&port, port.cloud_files(cmd)))
+                    .await
+                    .map_err(|_| CloudBrowseError::Offline)??;
                 match reply {
                     FilesReply::Failed { error } => Err(error.into()),
                     reply => Ok((reply, port)),
@@ -426,9 +443,10 @@ impl MobileFileDownload {
         let port = self.port.clone();
         let ticket = self.ticket.clone();
         self.source.runtime.spawn(async move {
-            let _ =
-                tokio::time::timeout(DEADLINE, port.cloud_files(FilesCommand::Cancel { ticket }))
-                    .await;
+            let _ = tokio::time::timeout(
+                DEADLINE,
+                file_request(&port, port.cloud_files(FilesCommand::Cancel { ticket })),
+            ).await;
         });
     }
     pub async fn next_block(self: Arc<Self>) -> Result<MobileFileBlock> {
@@ -445,14 +463,13 @@ impl MobileFileDownload {
                 if state.digest.is_none() {
                     return Err(CloudBrowseError::Transfer);
                 }
-                let block = this
-                    .port
-                    .cloud_file_chunk(ChunkRequest {
+                let block = file_request(
+                    &this.port,
+                    this.port.cloud_file_chunk(ChunkRequest {
                         ticket: this.ticket.clone(),
                         offset: state.offset,
-                    })
-                    .await
-                    .map_err(port_error)?;
+                    }),
+                ).await?;
                 state.accept(block)
             },
         )
