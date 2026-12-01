@@ -3,7 +3,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -75,6 +75,13 @@ impl Named {
         })
     }
 
+    fn full_peer(&self) -> journal::FullPeer {
+        journal::FullPeer {
+            peer: self.peer.clone(),
+            public_key: self.pinned.pin.clone(),
+        }
+    }
+
     fn view(&self) -> FleetPeerView {
         FleetPeerView {
             alias: self.peer.alias.clone(),
@@ -100,6 +107,7 @@ struct Coordinator {
 struct SelectionFence {
     path: PathBuf,
     text: String,
+    digest: String,
 }
 
 impl SelectionFence {
@@ -117,7 +125,7 @@ struct Inner {
     context: NodeContext,
     approved: Arc<Vec<Named>>,
     active: Arc<AtomicBool>,
-    coordinator: Mutex<Coordinator>,
+    configured_hub: Result<Named, String>,
 }
 
 #[derive(Clone)]
@@ -132,8 +140,8 @@ impl Source {
         let enrollment = &origin.enrollment;
         let (settings_path, settings_text, settings) =
             config::load(&enrollment.home, &enrollment.profile)?;
-        let hub = Named::resolve(&origin, &settings.hub_alias)?;
-        let mut approved = vec![hub.clone()];
+        let configured_hub = Named::resolve(&origin, &settings.hub_alias);
+        let mut approved: Vec<_> = configured_hub.iter().cloned().collect();
         let mut configured = Vec::new();
         for row in &settings.workers {
             let item = Named::resolve(&origin, &row.alias).and_then(|peer| {
@@ -160,16 +168,9 @@ impl Source {
         let context = context(&origin, &approved).await?;
         let selection = Arc::new(SelectionFence {
             path: settings_path,
+            digest: blake3::hash(settings_text.as_bytes()).to_hex().to_string(),
             text: settings_text,
         });
-        let fleet = coordinator(
-            &context,
-            &hub,
-            &settings.fleet,
-            &approved,
-            &active,
-            &selection,
-        )?;
         let source = Self(Arc::new(Inner {
             origin,
             selection,
@@ -179,7 +180,7 @@ impl Source {
             context,
             approved,
             active,
-            coordinator: Mutex::new(Coordinator { peer: hub, fleet }),
+            configured_hub,
         }));
         source.verify().await?;
         Ok(Arc::new(source))
@@ -197,20 +198,64 @@ impl Source {
         Ok(())
     }
 
-    fn current(&self) -> Result<Coordinator, String> {
-        self.0
-            .coordinator
-            .lock()
-            .map(|value| value.clone())
-            .map_err(|_| "Fleet view state is unavailable.".into())
+    fn selection(&self) -> Result<(Named, Option<(String, u64)>), String> {
+        self.selection_from(&self.records()?)
+    }
+
+    fn selection_from(
+        &self,
+        records: &journal::Records,
+    ) -> Result<(Named, Option<(String, u64)>), String> {
+        let hub = self.configured_hub()?;
+        hub.pinned.verify().map_err(display)?;
+        match retained_successor(
+            records,
+            &self.0.origin.enrollment.caller,
+            &self.0.settings.fleet,
+            &hub.full_peer(),
+            &self.0.selection.digest,
+            self.0.candidate.as_ref().map(Named::full_peer).as_ref(),
+        )? {
+            None => Ok((hub.clone(), None)),
+            Some(binding) => {
+                let named = self
+                    .0
+                    .candidate
+                    .as_ref()
+                    .ok_or("The committed successor is unavailable.")?;
+                named.pinned.verify().map_err(display)?;
+                Ok((named.clone(), Some(binding)))
+            }
+        }
+    }
+
+    fn configured_hub(&self) -> Result<&Named, String> {
+        self.0.configured_hub.as_ref().map_err(Clone::clone)
     }
 
     async fn observe(&self) -> Result<(Coordinator, FleetSnapshot), String> {
         self.verify().await?;
-        let current = self.current()?;
-        let snapshot = current.fleet.snapshot().await.map_err(display)?;
+        let (peer, selected) = self.selection()?;
+        let fleet = coordinator(
+            &self.0.context,
+            &peer,
+            &self.0.settings.fleet,
+            &self.0.approved,
+            &self.0.active,
+            &self.0.selection,
+        )?;
+        let snapshot = fleet.snapshot().await.map_err(display)?;
         self.verify().await?;
-        Ok((current, snapshot))
+        let (current_peer, current_selection) = self.selection()?;
+        if current_peer.full_peer() != peer.full_peer() || current_selection != selected {
+            return Err(
+                "The Fleet coordinator selection changed during readback. Refresh Status.".into(),
+            );
+        }
+        if let Some((_, generation)) = selected {
+            verify_successor_role(snapshot.coordinator(), generation)?;
+        }
+        Ok((Coordinator { peer, fleet }, snapshot))
     }
 
     fn local_candidate(
@@ -278,8 +323,37 @@ impl Source {
         Ok(selected)
     }
 
+    fn legacy_route(
+        &self,
+        original: &Named,
+        receipt: &FleetHandoverReceipt,
+    ) -> Option<journal::HandoverRoute> {
+        let hub = self.configured_hub().ok()?;
+        let baseline = hub.full_peer();
+        let predecessor = original.full_peer();
+        let candidate = self.0.candidate.as_ref()?;
+        if baseline != predecessor
+            || !receipt_peer_matches(receipt.candidate(), &candidate.peer)
+            || hub.pinned.verify().is_err()
+            || candidate.pinned.verify().is_err()
+        {
+            return None;
+        }
+        Some(journal::HandoverRoute {
+            config_digest: self.0.selection.digest.clone(),
+            baseline,
+            predecessor,
+            candidate: candidate.full_peer(),
+            predecessor_generation: receipt.predecessor_generation(),
+        })
+    }
+
     fn journal(&self) -> Result<journal::Journal, String> {
         journal::Journal::open(&self.0.origin.enrollment.profile_dir).map_err(display)
+    }
+
+    fn records(&self) -> Result<journal::Records, String> {
+        journal::Journal::read(&self.0.origin.enrollment.profile_dir).map_err(display)
     }
 
     fn record(
@@ -297,6 +371,8 @@ impl Source {
             kind,
             token,
             settled: false,
+            handover_route: None,
+            committed_generation: None,
         }
     }
 }
@@ -369,12 +445,20 @@ impl HostedFleetSource for Source {
                 .prepare_handover(candidate, operation_id()?)
                 .map_err(display)?;
             let receipt = operation.receipt();
-            let record = self.record(
+            let mut record = self.record(
                 &current.peer,
                 receipt.operation_id(),
                 journal::Kind::Handover,
                 receipt.token().map_err(display)?,
             );
+            record.handover_route = Some(journal::HandoverRoute {
+                config_digest: self.0.selection.digest.clone(),
+                baseline: self.configured_hub()?.full_peer(),
+                predecessor: current.peer.full_peer(),
+                candidate: destination.full_peer(),
+                predecessor_generation: receipt.predecessor_generation(),
+            });
+            valid_handover_receipt(&record)?;
             let confirmation = transfer_confirmation(receipt, &snapshot);
             let source = self.clone();
             Ok(FleetPrepared {
@@ -470,7 +554,7 @@ impl HostedFleetSource for Source {
             self.verify().await?;
             let caller = &self.0.origin.enrollment.caller;
             Ok(self
-                .journal()?
+                .records()?
                 .entries(caller, &self.0.settings.fleet)
                 .map(|row| FleetReceiptRow {
                     id: row.id.clone(),
@@ -498,7 +582,7 @@ impl HostedFleetSource for Source {
             self.verify().await?;
             let caller = &self.0.origin.enrollment.caller;
             let record = self
-                .journal()?
+                .records()?
                 .entries(caller, &self.0.settings.fleet)
                 .find(|row| row.id == selector)
                 .cloned()
@@ -512,12 +596,16 @@ impl HostedFleetSource for Source {
             }
             let approved = Arc::new(vec![original.clone()]);
             let context = context(&self.0.origin, &approved).await?;
-            let (text, settle) = match &record.kind {
+            let (text, settle, committed_generation, recovered_route) = match &record.kind {
                 journal::Kind::Handover => {
-                    let receipt = FleetHandoverReceipt::parse(&record.token).map_err(display)?;
-                    if receipt.operation_id() != record.id || receipt.fleet_id() != record.fleet {
+                    let receipt = valid_handover_receipt(&record)?;
+                    if record
+                        .handover_route
+                        .as_ref()
+                        .is_some_and(|route| route.predecessor != original.full_peer())
+                    {
                         return Err(
-                            "Saved handover metadata does not match its original receipt.".into(),
+                            "The original full pin changed. Outcome remains unconfirmed.".into(),
                         );
                     }
                     let fleet = coordinator(
@@ -529,9 +617,21 @@ impl HostedFleetSource for Source {
                         &self.0.selection,
                     )?;
                     let outcome = fleet.handover_outcome(&receipt).await.map_err(display)?;
+                    let generation = match outcome {
+                        FleetHandoverOutcome::Committed { generation } => Some(generation),
+                        _ => None,
+                    };
+                    let recovered_route = if generation.is_some() && record.handover_route.is_none()
+                    {
+                        self.legacy_route(&original, &receipt)
+                    } else {
+                        None
+                    };
                     (
                         handover_text(outcome),
-                        matches!(outcome, FleetHandoverOutcome::Committed { .. }),
+                        generation.is_some(),
+                        generation,
+                        recovered_route,
                     )
                 }
                 journal::Kind::Process { .. } => {
@@ -543,15 +643,28 @@ impl HostedFleetSource for Source {
                         .await
                         .map_err(display)?;
                     verify_process_reply(&record, &status)?;
-                    (process_text(&status), process_done(&status))
+                    (process_text(&status), process_done(&status), None, None)
                 }
             };
             self.verify().await?;
-            if settle {
+            let mut routing_note = "";
+            if let Some(generation) = committed_generation {
+                if record.handover_route.is_some() {
+                    self.journal()?.record_commit(&record, generation)?;
+                    routing_note = "\nRefresh Status to verify the current successor authority.";
+                } else if let Some(route) = recovered_route {
+                    self.journal()?.recover_commit(&record, generation, route)?;
+                    routing_note = "\nSaved the exact successor route. Refresh Status to verify current authority.";
+                } else {
+                    self.journal()?.settle(&record)?;
+                    routing_note =
+                        "\nThe successor route is unconfirmed. Verify the current hub selection.";
+                }
+            } else if settle {
                 self.journal()?.settle(&record)?;
             }
             Ok(format!(
-                "Original {} ({}) · request {}\n{text}",
+                "Original {} ({}) · request {}\n{text}{routing_note}",
                 original.peer.alias, original.peer.node, record.id
             ))
         })
@@ -593,6 +706,16 @@ impl PreparedFleetAction for Transfer {
             let mut this = *self;
             this.source.verify().await?;
             this.verify_preparation()?;
+            let (current, snapshot) = this.source.observe().await?;
+            if current.peer.full_peer() != this.current.peer.full_peer()
+                || snapshot.coordinator()
+                    != FleetCoordinator::Active(this.operation.receipt().predecessor_generation())
+            {
+                return Err(
+                    "The reviewed Fleet predecessor changed. Prepare another handover.".into(),
+                );
+            }
+            this.verify_preparation()?;
             this.source.journal()?.reserve(this.record.clone())?;
             let first = this.current.fleet.begin_handover(&mut this.operation).await;
             let mut outcome = first.map_err(|error| uncertain(&this.record, error))?;
@@ -617,7 +740,10 @@ impl PreparedFleetAction for Transfer {
             }
             if let FleetHandoverOutcome::Committed { generation } = outcome {
                 this.source.verify().await?;
-                this.source.journal()?.settle(&this.record)?;
+                this.source
+                    .journal()?
+                    .record_commit(&this.record, generation)
+                    .map_err(|error| uncertain(&this.record, error))?;
                 let successor = coordinator(
                     &this.source.0.context,
                     &this.destination,
@@ -629,22 +755,10 @@ impl PreparedFleetAction for Transfer {
                 // Readiness and convergence are separate from commit evidence.
                 let adopted = successor.adopt_handover(&this.operation).await;
                 this.source.verify().await?;
-                let ready = successor
-                    .snapshot()
-                    .await
-                    .is_ok_and(|view| view.coordinator() == FleetCoordinator::Active(generation));
+                let ready = successor.snapshot().await.is_ok_and(|view| {
+                    verify_successor_role(view.coordinator(), generation).is_ok()
+                });
                 this.source.verify().await?;
-                if ready {
-                    *this
-                        .source
-                        .0
-                        .coordinator
-                        .lock()
-                        .map_err(|_| "Fleet view state is unavailable.")? = Coordinator {
-                        peer: this.destination,
-                        fleet: successor,
-                    };
-                }
                 return Ok(format!(
                     "{} · {} · {}",
                     handover_text(outcome),
@@ -681,7 +795,15 @@ impl PreparedFleetAction for Process {
         Box::pin(async move {
             let mut this = *self;
             this.source.verify().await?;
-            this.source.journal()?.reserve(this.record.clone())?;
+            let journal = this.source.journal()?;
+            let (current, _) = this.source.selection_from(journal.records())?;
+            if current.full_peer() != this.current.peer.full_peer() {
+                return Err(
+                    "The reviewed Fleet coordinator changed. Prepare the fixed process again."
+                        .into(),
+                );
+            }
+            journal.reserve(this.record.clone())?;
             let mut status = this
                 .current
                 .fleet
@@ -762,6 +884,72 @@ fn coordinator(
         .fleet(&hub.profile, Some(fleet))
         .map(|client| client.with_current_trust(trust(approved, active, selection)))
         .map_err(display)
+}
+
+fn retained_successor(
+    records: &journal::Records,
+    caller: &super::receipts::Caller,
+    fleet: &str,
+    baseline: &journal::FullPeer,
+    config_digest: &str,
+    candidate: Option<&journal::FullPeer>,
+) -> Result<Option<(String, u64)>, String> {
+    match records.routing(caller, fleet, baseline, config_digest) {
+        journal::Routing::Configured => Ok(None),
+        journal::Routing::Unconfirmed(reason) => Err(reason.into()),
+        journal::Routing::Committed { record, generation } => {
+            let receipt = valid_handover_receipt(record)?;
+            let saved = record
+                .handover_route
+                .as_ref()
+                .ok_or("The saved successor route is missing.")?;
+            if candidate != Some(&saved.candidate) {
+                return Err("The committed successor pin, address or configured role changed. Current authority is unconfirmed.".into());
+            }
+            if receipt.predecessor_generation().checked_add(1) != Some(generation) {
+                return Err(
+                    "The saved successor generation does not match the original receipt.".into(),
+                );
+            }
+            Ok(Some((record.id.clone(), generation)))
+        }
+    }
+}
+
+fn valid_handover_receipt(record: &journal::Record) -> Result<FleetHandoverReceipt, String> {
+    let receipt = FleetHandoverReceipt::parse(&record.token).map_err(display)?;
+    let caller_pin = crate::owner_hub::fixed_pin(&record.caller.key_fingerprint)
+        .ok_or("The retained Fleet receipt has an invalid caller pin.")?;
+    if receipt.operation_id() != record.id
+        || receipt.fleet_id() != record.fleet
+        || !receipt.belongs_to_caller(&record.caller.node, caller_pin)
+        || !receipt_peer_matches(receipt.predecessor(), &record.source)
+        || record.handover_route.as_ref().is_some_and(|route| {
+            route.predecessor.peer != record.source
+                || receipt.predecessor_generation() != route.predecessor_generation
+                || !receipt_peer_matches(receipt.candidate(), &route.candidate.peer)
+        })
+    {
+        return Err("Saved handover metadata does not match its original receipt.".into());
+    }
+    Ok(receipt)
+}
+
+fn receipt_peer_matches(expected: FleetPeer<'_>, peer: &journal::Peer) -> bool {
+    expected.node_id() == peer.node
+        && hex(expected.fingerprint()) == peer.pin
+        && expected.onion_address() == peer.onion
+}
+
+fn verify_successor_role(
+    current: FleetCoordinator,
+    expected_generation: u64,
+) -> Result<(), String> {
+    if current == FleetCoordinator::Active(expected_generation) {
+        Ok(())
+    } else {
+        Err("The pinned successor has not confirmed the committed active generation.".into())
+    }
 }
 
 fn transfer_confirmation(receipt: &FleetHandoverReceipt, snapshot: &FleetSnapshot) -> Vec<String> {
@@ -882,6 +1070,316 @@ fn process_text(status: &OperatorCommandStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct FixturePeer {
+        binding: journal::FullPeer,
+        fingerprint: [u8; 32],
+    }
+
+    fn peer(node: &str, fingerprint: u8, onion: &str) -> FixturePeer {
+        FixturePeer {
+            binding: journal::FullPeer {
+                peer: journal::Peer {
+                    alias: format!("alias-{node}"),
+                    node: node.to_owned(),
+                    pin: hex([fingerprint; 32]),
+                    onion: onion.to_owned(),
+                },
+                public_key: format!("full-public-pin-{node}"),
+            },
+            fingerprint: [fingerprint; 32],
+        }
+    }
+
+    fn handover(
+        id: &str,
+        config: &str,
+        source: &FixturePeer,
+        candidate: &FixturePeer,
+        generation: u64,
+    ) -> journal::Record {
+        fn endpoint(peer: &FixturePeer) -> serde_json::Value {
+            serde_json::json!({
+                "node": peer.binding.peer.node,
+                "fingerprint": peer.fingerprint,
+                "onion": peer.binding.peer.onion,
+            })
+        }
+        let predecessor = endpoint(source);
+        let token = serde_json::json!({
+            "version": 1,
+            "scope": {
+                "fleet": "fleet-fixture",
+                "hub": &predecessor,
+                "actor": { "node": "origin-caller", "fingerprint": vec![7_u8; 32] },
+            },
+            "id": id,
+            "digest": vec![8_u8; 32],
+            "predecessor": { "endpoint": &predecessor, "generation": generation, "revision": 3 },
+            "candidate": endpoint(candidate),
+        })
+        .to_string();
+        journal::Record {
+            id: id.into(),
+            fleet: "fleet-fixture".into(),
+            caller: super::super::receipts::Caller {
+                node: "origin-caller".into(),
+                key_fingerprint: hex([7; 32]),
+            },
+            source: source.binding.peer.clone(),
+            kind: journal::Kind::Handover,
+            token,
+            settled: false,
+            handover_route: Some(journal::HandoverRoute {
+                config_digest: config.into(),
+                baseline: source.binding.clone(),
+                predecessor: source.binding.clone(),
+                candidate: candidate.binding.clone(),
+                predecessor_generation: generation,
+            }),
+            committed_generation: None,
+        }
+    }
+
+    const HUB_A: &str = "bmfqwcylbmfqwcylbmfqwcylbmfqwcylbmfqwcylbmfqwcylbmfqatid.onion:443";
+    const HUB_B: &str = "bqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqgctzyd.onion:443";
+    const HUB_C: &str = "bugq2dinbugq2dinbugq2dinbugq2dinbugq2dinbugq2dinbug2atid.onion:443";
+
+    #[test]
+    fn fleet_reopen_selects_the_exact_committed_route_and_rechecks_live_role() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let source = peer("hub-a", 3, HUB_A);
+        let successor = peer("hub-b", 4, HUB_B);
+        let record = handover("handover-one", "configuration-one", &source, &successor, 4);
+        valid_handover_receipt(&record)?;
+        journal::Journal::open(home.path())?.reserve(record.clone())?;
+        let review = |claimed: &super::super::receipts::Caller,
+                      scope: &str,
+                      baseline: &journal::FullPeer,
+                      config: &str,
+                      candidate: Option<&journal::FullPeer>| {
+            retained_successor(
+                &journal::Journal::read(home.path()).map_err(display)?,
+                claimed,
+                scope,
+                baseline,
+                config,
+                candidate,
+            )
+        };
+        assert!(
+            review(
+                &record.caller,
+                &record.fleet,
+                &source.binding,
+                "configuration-one",
+                Some(&successor.binding)
+            )
+            .is_err()
+        );
+        assert!(
+            journal::Journal::open(home.path())?
+                .settle(&record)
+                .is_err()
+        );
+        assert!(
+            journal::Journal::open(home.path())?
+                .record_commit(&record, 6)
+                .is_err()
+        );
+        journal::Journal::open(home.path())?.record_commit(&record, 5)?;
+        assert_eq!(
+            review(
+                &record.caller,
+                &record.fleet,
+                &source.binding,
+                "configuration-one",
+                Some(&successor.binding)
+            )?,
+            Some((record.id.clone(), 5)),
+        );
+
+        let mut rotated = successor.binding.clone();
+        rotated.public_key.push_str("-rotated");
+        let mut new_caller = record.caller.clone();
+        new_caller.key_fingerprint = hex([9; 32]);
+        let mut old_pin_changed = source.binding.clone();
+        old_pin_changed.peer.pin = hex([10; 32]);
+        let mut original_reenrolled = source.binding.clone();
+        original_reenrolled.peer.alias = "new-alias".into();
+        original_reenrolled.peer.node = "new-node".into();
+        for (caller, baseline, config, candidate) in [
+            (
+                &record.caller,
+                &source.binding,
+                "configuration-one",
+                Some(&rotated),
+            ),
+            (
+                &new_caller,
+                &source.binding,
+                "configuration-one",
+                Some(&successor.binding),
+            ),
+            (
+                &record.caller,
+                &source.binding,
+                "edited-config",
+                Some(&successor.binding),
+            ),
+            (
+                &record.caller,
+                &old_pin_changed,
+                "configuration-one",
+                Some(&successor.binding),
+            ),
+            (
+                &record.caller,
+                &original_reenrolled,
+                "configuration-one",
+                Some(&successor.binding),
+            ),
+            (&record.caller, &source.binding, "configuration-one", None),
+        ] {
+            assert!(review(caller, &record.fleet, baseline, config, candidate).is_err());
+        }
+        assert_eq!(
+            review(
+                &record.caller,
+                "foreign-fleet",
+                &source.binding,
+                "configuration-one",
+                Some(&successor.binding)
+            )?,
+            None
+        );
+        for state in [
+            FleetCoordinator::Fencing,
+            FleetCoordinator::Standby,
+            FleetCoordinator::Withdrawn,
+            FleetCoordinator::Active(4),
+            FleetCoordinator::Active(6),
+        ] {
+            assert!(verify_successor_role(state, 5).is_err());
+        }
+        verify_successor_role(FleetCoordinator::Active(5), 5)?;
+        let mut wrong_caller = record.clone();
+        wrong_caller.caller = new_caller;
+        assert!(valid_handover_receipt(&wrong_caller).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fleet_retains_second_handover_and_never_uses_an_old_baseline_implicitly() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let a = peer("hub-a", 3, HUB_A);
+        let b = peer("hub-b", 4, HUB_B);
+        let c = peer("hub-c", 5, HUB_C);
+        let first = handover("handover-one", "configuration-one", &a, &b, 4);
+        let second = handover("handover-two", "configuration-two", &b, &c, 5);
+        journal::Journal::open(home.path())?.reserve(first.clone())?;
+        assert!(
+            journal::Journal::open(home.path())?
+                .reserve(second.clone())
+                .is_err()
+        );
+        journal::Journal::open(home.path())?.record_commit(&first, 5)?;
+        assert_eq!(
+            retained_successor(
+                &journal::Journal::read(home.path())?,
+                &first.caller,
+                &first.fleet,
+                &a.binding,
+                "configuration-one",
+                Some(&b.binding),
+            )?,
+            Some((first.id.clone(), 5))
+        );
+        journal::Journal::open(home.path())?.reserve(second.clone())?;
+        let former = || {
+            retained_successor(
+                &journal::Journal::read(home.path()).map_err(display)?,
+                &first.caller,
+                &first.fleet,
+                &a.binding,
+                "configuration-one",
+                Some(&b.binding),
+            )
+        };
+        assert!(former().is_err());
+        journal::Journal::open(home.path())?.record_commit(&second, 6)?;
+
+        assert!(former().is_err());
+        assert_eq!(
+            retained_successor(
+                &journal::Journal::read(home.path())?,
+                &second.caller,
+                &second.fleet,
+                &b.binding,
+                "configuration-two",
+                Some(&c.binding),
+            )?,
+            Some((second.id.clone(), 6))
+        );
+        assert!(
+            retained_successor(
+                &journal::Journal::read(home.path())?,
+                &first.caller,
+                &first.fleet,
+                &a.binding,
+                "configuration-two",
+                Some(&c.binding),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_settled_receipt_requires_verified_readback_to_restore_a_route() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let source = peer("hub-a", 3, HUB_A);
+        let successor = peer("hub-b", 4, HUB_B);
+        let mut legacy = handover(
+            "legacy-handover",
+            "configuration-one",
+            &source,
+            &successor,
+            4,
+        );
+        let proposed = legacy
+            .handover_route
+            .take()
+            .ok_or("proposed legacy binding")?;
+        legacy.settled = true;
+        journal::Journal::open(home.path())?.reserve(legacy.clone())?;
+        let restored = || {
+            retained_successor(
+                &journal::Journal::read(home.path()).map_err(display)?,
+                &legacy.caller,
+                &legacy.fleet,
+                &source.binding,
+                "configuration-one",
+                Some(&successor.binding),
+            )
+        };
+        assert!(restored().is_err());
+        assert!(
+            journal::Journal::open(home.path())?
+                .record_commit(&legacy, 5)
+                .is_err()
+        );
+        assert!(
+            journal::Journal::open(home.path())?
+                .recover_commit(&legacy, 7, proposed.clone())
+                .is_err()
+        );
+        journal::Journal::open(home.path())?.recover_commit(&legacy, 5, proposed)?;
+        assert_eq!(restored()?, Some((legacy.id.clone(), 5)));
+        Ok(())
+    }
 
     #[test]
     fn fleet_does_not_mutate_after_an_unknown_handover() {

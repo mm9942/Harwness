@@ -31,6 +31,32 @@ pub(super) struct Peer {
     pub(super) onion: String,
 }
 
+impl Peer {
+    fn overlaps(&self, other: &Self) -> bool {
+        self.alias == other.alias
+            || self.node == other.node
+            || self.pin == other.pin
+            || self.onion == other.onion
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FullPeer {
+    pub(super) peer: Peer,
+    pub(super) public_key: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HandoverRoute {
+    pub(super) config_digest: String,
+    pub(super) baseline: FullPeer,
+    pub(super) predecessor: FullPeer,
+    pub(super) candidate: FullPeer,
+    pub(super) predecessor_generation: u64,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Kind {
@@ -48,9 +74,19 @@ pub(super) struct Record {
     pub(super) kind: Kind,
     pub(super) token: String,
     pub(super) settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) handover_route: Option<HandoverRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) committed_generation: Option<u64>,
 }
 
 impl Record {
+    fn baseline(&self) -> &Peer {
+        self.handover_route
+            .as_ref()
+            .map_or(&self.source, |route| &route.baseline.peer)
+    }
+
     fn same_operation(&self, other: &Self) -> bool {
         self.id == other.id
             && self.fleet == other.fleet
@@ -58,6 +94,7 @@ impl Record {
             && self.source == other.source
             && self.kind == other.kind
             && self.token == other.token
+            && self.handover_route == other.handover_route
     }
 
     fn blocks(&self, next: &Self) -> bool {
@@ -76,62 +113,51 @@ impl Record {
     }
 }
 
+pub(super) enum Routing<'a> {
+    Configured,
+    Committed { record: &'a Record, generation: u64 },
+    Unconfirmed(&'static str),
+}
+
 pub(super) struct Journal {
     dir: File,
     _lock: File,
-    records: Vec<Record>,
+    records: Records,
 }
 
 impl Journal {
-    pub(super) fn open(profile: &Path) -> io::Result<Self> {
-        let parent = File::from(open_dir_nofollow(profile)?);
-        ensure_owned_directory(&parent)?;
-        mkdir_at(parent.as_fd(), Path::new(DIR), 0o700)?;
-        let dir = open_dir_at(parent.as_fd(), Path::new(DIR))?;
-        ensure_owned_directory(&dir)?;
-        if dir.metadata()?.mode() & 0o077 != 0 {
-            return Err(io::Error::other("Fleet receipt directory is not private"));
-        }
-        let lock = open_beneath(
-            dir.as_fd(),
-            Path::new("lock"),
-            OpenMode {
-                create: true,
-                ..OpenMode::read_write()
-            },
-        )?;
-        ensure_private_regular(&lock)?;
-        lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
-                io::Error::new(io::ErrorKind::WouldBlock, "Fleet receipt journal busy")
-            }
-            std::fs::TryLockError::Error(error) => error,
-        })?;
-        if lock.metadata()?.nlink() != 1 || !same_file_at(dir.as_fd(), Path::new("lock"), &lock)? {
-            return Err(io::Error::other("Fleet receipt lock changed"));
-        }
-        parent.sync_all()?;
-        let records = match open_beneath(dir.as_fd(), Path::new(FILE), OpenMode::read_only()) {
-            Ok(file) => {
-                ensure_private_regular(&file)?;
-                let mut bytes = Vec::new();
-                file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > MAX_BYTES {
-                    return Err(io::Error::other(
-                        "Fleet receipt journal exceeds its byte limit",
-                    ));
-                }
-                let records: Vec<Record> = serde_json::from_slice(&bytes)?;
-                if records.len() > MAX_ENTRIES {
-                    return Err(io::Error::other(
-                        "Fleet receipt journal exceeds its entry limit",
-                    ));
-                }
-                records
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+    pub(super) fn read(profile: &Path) -> io::Result<Records> {
+        let parent = open_parent(profile)?;
+        let dir = match open_directory(&parent) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Records::default()),
             Err(error) => return Err(error),
         };
+        let _lock = match open_lock(&dir, false) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A first writer can create the directory just before the lock.
+                // A missing lock with data already present is inconsistent.
+                return match open_beneath(dir.as_fd(), Path::new(FILE), OpenMode::read_only()) {
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+                        Ok(Records::default())
+                    }
+                    Err(other) => Err(other),
+                    Ok(_) => Err(error),
+                };
+            }
+            Err(error) => return Err(error),
+        };
+        read_records(&dir)
+    }
+
+    pub(super) fn open(profile: &Path) -> io::Result<Self> {
+        let parent = open_parent(profile)?;
+        mkdir_at(parent.as_fd(), Path::new(DIR), 0o700)?;
+        let dir = open_directory(&parent)?;
+        let lock = open_lock(&dir, true)?;
+        parent.sync_all()?;
+        let records = read_records(&dir)?;
         Ok(Self {
             dir,
             _lock: lock,
@@ -139,49 +165,288 @@ impl Journal {
         })
     }
 
+    pub(super) fn records(&self) -> &Records {
+        &self.records
+    }
+}
+
+fn open_parent(profile: &Path) -> io::Result<File> {
+    let parent = File::from(open_dir_nofollow(profile)?);
+    ensure_owned_directory(&parent)?;
+    Ok(parent)
+}
+
+fn open_directory(parent: &File) -> io::Result<File> {
+    let dir = open_dir_at(parent.as_fd(), Path::new(DIR))?;
+    ensure_owned_directory(&dir)?;
+    if dir.metadata()?.mode() & 0o077 != 0 {
+        return Err(io::Error::other("Fleet receipt directory is not private"));
+    }
+    Ok(dir)
+}
+
+fn open_lock(dir: &File, write: bool) -> io::Result<File> {
+    let mode = if write {
+        OpenMode {
+            create: true,
+            ..OpenMode::read_write()
+        }
+    } else {
+        OpenMode::read_only()
+    };
+    let lock = open_beneath(dir.as_fd(), Path::new("lock"), mode)?;
+    ensure_private_regular(&lock)?;
+    let locked = if write {
+        lock.try_lock()
+    } else {
+        lock.try_lock_shared()
+    };
+    locked.map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => {
+            io::Error::new(io::ErrorKind::WouldBlock, "Fleet receipt journal busy")
+        }
+        std::fs::TryLockError::Error(error) => error,
+    })?;
+    if lock.metadata()?.nlink() != 1 || !same_file_at(dir.as_fd(), Path::new("lock"), &lock)? {
+        return Err(io::Error::other("Fleet receipt lock changed"));
+    }
+    Ok(lock)
+}
+
+fn read_records(dir: &File) -> io::Result<Records> {
+    let file = match open_beneath(dir.as_fd(), Path::new(FILE), OpenMode::read_only()) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Records::default()),
+        Err(error) => return Err(error),
+    };
+    ensure_private_regular(&file)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::other(
+            "Fleet receipt journal exceeds its byte limit",
+        ));
+    }
+    let records: Vec<Record> = serde_json::from_slice(&bytes)?;
+    if records.len() > MAX_ENTRIES {
+        return Err(io::Error::other(
+            "Fleet receipt journal exceeds its entry limit",
+        ));
+    }
+    Ok(Records(records))
+}
+
+#[derive(Default)]
+pub(super) struct Records(Vec<Record>);
+
+impl Records {
     pub(super) fn entries<'a>(
         &'a self,
         caller: &'a Caller,
         fleet: &'a str,
     ) -> impl Iterator<Item = &'a Record> {
-        self.records
+        self.0
             .iter()
             .rev()
             .filter(move |record| record.caller == *caller && record.fleet == fleet)
     }
 
+    pub(super) fn routing(
+        &self,
+        caller: &Caller,
+        fleet: &str,
+        baseline: &FullPeer,
+        config_digest: &str,
+    ) -> Routing<'_> {
+        let Some((index, last)) = self.0.iter().enumerate().rev().find(|(_, record)| {
+            record.kind == Kind::Handover
+                && record.fleet == fleet
+                && (record.baseline().overlaps(&baseline.peer)
+                    || record.source.overlaps(&baseline.peer))
+        }) else {
+            return Routing::Configured;
+        };
+        if &last.caller != caller {
+            return Routing::Unconfirmed(
+                "The enrolled Fleet caller changed. Explicitly configure the currently authorized hub.",
+            );
+        }
+        let Some(route) = &last.handover_route else {
+            return Routing::Unconfirmed(
+                "A retained handover lacks an exact successor selection. Look up the original receipt.",
+            );
+        };
+        if route.config_digest != config_digest || &route.baseline != baseline {
+            return Routing::Unconfirmed(
+                "The Fleet configuration or original hub pin changed after a handover. Review the saved receipt and explicitly configure the current hub.",
+            );
+        }
+        let Some(generation) = last.committed_generation else {
+            return Routing::Unconfirmed(
+                "Handover outcome remains unconfirmed. Look up the original receipt before using a coordinator.",
+            );
+        };
+        if !last.settled
+            || route.predecessor_generation.checked_add(1) != Some(generation)
+            || route.predecessor.peer != last.source
+        {
+            return Routing::Unconfirmed("The saved handover route is inconsistent.");
+        }
+        if self.0[index + 1..].iter().any(|next| {
+            next.kind == Kind::Handover
+                && next.fleet == fleet
+                && (next.baseline().overlaps(&route.candidate.peer)
+                    || next.source.overlaps(&route.candidate.peer))
+        }) {
+            return Routing::Unconfirmed(
+                "The saved successor has a newer handover. Explicitly configure the current hub.",
+            );
+        }
+        Routing::Committed {
+            record: last,
+            generation,
+        }
+    }
+
+    fn routing_head(&self, index: usize) -> bool {
+        let row = &self.0[index];
+        if row.kind != Kind::Handover {
+            return false;
+        }
+        !self.0[index + 1..].iter().any(|next| {
+            next.kind == Kind::Handover
+                && next.caller == row.caller
+                && next.fleet == row.fleet
+                && next.baseline() == row.baseline()
+                && next.source == row.source
+        })
+    }
+}
+
+impl Journal {
     pub(super) fn reserve(mut self, next: Record) -> Result<(), String> {
         if self
             .records
+            .0
             .iter()
             .any(|record| record.id == next.id || record.blocks(&next))
         {
             return Err("A matching Fleet operation has an unresolved receipt. Look it up before another submission.".into());
         }
-        if self.records.len() >= MAX_ENTRIES {
+        if let Some(route) = &next.handover_route {
+            let current = self.records.routing(
+                &next.caller,
+                &next.fleet,
+                &route.baseline,
+                &route.config_digest,
+            );
+            let aligned = match current {
+                Routing::Configured => route.predecessor == route.baseline,
+                Routing::Committed { record, generation } => {
+                    record
+                        .handover_route
+                        .as_ref()
+                        .is_some_and(|prior| prior.candidate == route.predecessor)
+                        && generation == route.predecessor_generation
+                }
+                Routing::Unconfirmed(_) => false,
+            };
+            if !aligned
+                || next.kind != Kind::Handover
+                || next.source != route.predecessor.peer
+                || next.committed_generation.is_some()
+            {
+                return Err("The Fleet coordinator selection changed before submission.".into());
+            }
+        }
+        if self.records.0.len() >= MAX_ENTRIES {
             let oldest = self
                 .records
+                .0
                 .iter()
-                .position(|record| record.settled)
-                .ok_or("Fleet receipt storage is full of unresolved operations.")?;
-            self.records.remove(oldest);
+                .enumerate()
+                .find(|(index, record)| record.settled && !self.records.routing_head(*index))
+                .map(|(index, _)| index)
+                .ok_or("Fleet receipt storage is full of unresolved operations or retained coordinator selections.")?;
+            self.records.0.remove(oldest);
         }
-        self.records.push(next);
+        self.records.0.push(next);
         self.save()
     }
 
     pub(super) fn settle(mut self, exact: &Record) -> Result<(), String> {
         let record = self
             .records
+            .0
             .iter_mut()
             .find(|row| row.same_operation(exact))
             .ok_or("The original Fleet receipt record changed.")?;
+        if record.handover_route.is_some() && record.committed_generation.is_none() {
+            return Err(
+                "A retained handover can only settle with an exact committed generation.".into(),
+            );
+        }
         record.settled = true;
         self.save()
     }
 
+    pub(super) fn record_commit(self, exact: &Record, generation: u64) -> Result<(), String> {
+        self.save_commit(exact, generation, None)
+    }
+
+    /// Updates a pre-routing-format record after explicit authenticated readback.
+    pub(super) fn recover_commit(
+        self,
+        exact: &Record,
+        generation: u64,
+        recovered: HandoverRoute,
+    ) -> Result<(), String> {
+        if exact.handover_route.is_some() || recovered.predecessor != recovered.baseline {
+            return Err("The original legacy handover binding changed.".into());
+        }
+        self.save_commit(exact, generation, Some(recovered))
+    }
+
+    fn save_commit(
+        mut self,
+        exact: &Record,
+        generation: u64,
+        recovered: Option<HandoverRoute>,
+    ) -> Result<(), String> {
+        let record = self
+            .records
+            .0
+            .iter_mut()
+            .find(|row| row.same_operation(exact))
+            .ok_or("The original Fleet receipt record changed.")?;
+        let route = record
+            .handover_route
+            .as_ref()
+            .or(recovered.as_ref())
+            .ok_or("No original successor binding was retained.")?;
+        if record.kind != Kind::Handover
+            || route.predecessor.peer != record.source
+            || route.predecessor_generation.checked_add(1) != Some(generation)
+            || record
+                .committed_generation
+                .is_some_and(|old| old != generation)
+        {
+            return Err("Committed generation does not match the retained handover.".into());
+        }
+        if record.committed_generation == Some(generation) && record.settled && recovered.is_none()
+        {
+            return Ok(());
+        }
+        if let Some(recovered) = recovered {
+            record.handover_route = Some(recovered);
+        }
+        record.settled = true;
+        record.committed_generation = Some(generation);
+        self.save()
+    }
+
     fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec(&self.records).map_err(|error| error.to_string())?;
+        let bytes = serde_json::to_vec(&self.records.0).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err("Fleet receipt journal is too large.".into());
         }
@@ -226,6 +491,8 @@ mod tests {
             kind,
             token: format!("opaque-{id}"),
             settled: false,
+            handover_route: None,
+            committed_generation: None,
         }
     }
 
@@ -234,7 +501,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let original = record("first", Kind::Handover);
         Journal::open(home.path())?.reserve(original.clone())?;
-        let reopened = Journal::open(home.path())?;
+        let reopened = Journal::read(home.path())?;
         let owner = caller();
         let recovered = reopened
             .entries(&owner, "test-fleet")
@@ -247,7 +514,6 @@ mod tests {
         };
         assert_eq!(reopened.entries(&other_owner, "test-fleet").count(), 0);
         assert_eq!(reopened.entries(&owner, "other-fleet").count(), 0);
-        drop(reopened);
         let another = record("second", Kind::Handover);
         assert!(
             Journal::open(home.path())?
@@ -259,6 +525,67 @@ mod tests {
         assert!(Journal::open(home.path())?.settle(&wrong).is_err());
         Journal::open(home.path())?.settle(&original)?;
         Journal::open(home.path())?.reserve(another)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reading_fleet_status_does_not_create_receipt_storage() -> TestResult {
+        let home = tempfile::tempdir()?;
+        assert!(
+            Journal::read(home.path())?
+                .entries(&caller(), "test-fleet")
+                .next()
+                .is_none()
+        );
+        assert!(!home.path().join(DIR).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_eviction_keeps_the_current_coordinator_selection() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let mut transfer = record("routing-head", Kind::Handover);
+        let baseline = FullPeer {
+            peer: transfer.source.clone(),
+            public_key: "full-a".into(),
+        };
+        let mut candidate = baseline.clone();
+        candidate.peer.alias = "successor".into();
+        candidate.peer.node = "hub-b".into();
+        candidate.public_key = "full-b".into();
+        transfer.handover_route = Some(HandoverRoute {
+            config_digest: "config-a".into(),
+            baseline: baseline.clone(),
+            predecessor: baseline.clone(),
+            candidate,
+            predecessor_generation: 8,
+        });
+        Journal::open(home.path())?.reserve(transfer.clone())?;
+        Journal::open(home.path())?.record_commit(&transfer, 9)?;
+        for index in 0..MAX_ENTRIES + 2 {
+            let process = record(
+                &format!("process-{index}"),
+                Kind::Process {
+                    profile: "fixed".into(),
+                },
+            );
+            Journal::open(home.path())?.reserve(process.clone())?;
+            Journal::open(home.path())?.settle(&process)?;
+        }
+        let journal = Journal::read(home.path())?;
+        assert_eq!(
+            journal.entries(&transfer.caller, &transfer.fleet).count(),
+            MAX_ENTRIES
+        );
+        assert!(matches!(
+            journal.routing(&transfer.caller, &transfer.fleet, &baseline, "config-a"),
+            Routing::Committed { record, generation: 9 } if record.same_operation(&transfer)
+        ));
+        assert!(
+            !journal
+                .entries(&transfer.caller, &transfer.fleet)
+                .any(|record| record.id == "process-0")
+        );
         Ok(())
     }
 

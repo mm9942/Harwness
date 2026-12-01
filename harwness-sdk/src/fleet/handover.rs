@@ -58,6 +58,14 @@ impl FleetHandoverReceipt {
         &self.0.scope.fleet
     }
 
+    /// Checks the original device binding before using a retained receipt
+    /// as local routing metadata. A live Fleet operation still authenticates
+    /// the device and applies the current role.
+    #[must_use]
+    pub fn belongs_to_caller(&self, node: &str, fingerprint: [u8; 32]) -> bool {
+        self.0.scope.actor.node == node && self.0.scope.actor.fingerprint == fingerprint
+    }
+
     /// The original predecessor which recorded the operation.
     #[must_use]
     pub fn predecessor(&self) -> FleetPeer<'_> {
