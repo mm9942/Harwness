@@ -12,7 +12,7 @@ const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_FILES: usize = 4096;
 const MAX_PATH_BYTES: usize = 240;
 const MAX_COMPONENT_BYTES: usize = 96;
-const MAX_DEPTH: usize = 16;
+pub(super) const MAX_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]

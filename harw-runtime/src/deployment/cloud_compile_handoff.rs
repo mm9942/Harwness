@@ -11,7 +11,9 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use harw_fsutil::{OpenMode, ensure_private_regular, open_beneath, open_dir_nofollow};
+use harw_fsutil::{
+    OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_nofollow,
+};
 use harw_job_core::{
     IdempotencyKey, JobKind, JobScope, JobScopeId, JobSpec, JobSpecEnvelope, JobState,
     ResourceRequest, SandboxProfileName, SandboxRequirement, StoredJob, spec::CpuBandwidth,
@@ -31,6 +33,8 @@ use super::cloud_placement::{
 };
 
 mod bundle_plan;
+#[cfg(test)]
+mod materialize;
 
 pub use bundle_plan::{CompileBundlePlan, CompileFileMode, CompilePlannedFile};
 use bundle_plan::BundleRole;
@@ -77,6 +81,7 @@ impl PinnedCompileInputs {
             open_dir_nofollow(Path::new("/")).map_err(|_| CompilePreflightError::InputPin)?;
         let store = open_beneath(system_root.as_fd(), relative_root, OpenMode::read_only())
             .map_err(|_| CompilePreflightError::InputPin)?;
+        ensure_owned_directory(&store).map_err(|_| CompilePreflightError::InputPin)?;
         let meta = store.metadata().map_err(|_| CompilePreflightError::InputPin)?;
         if !meta.is_dir() || meta.mode() & 0o077 != 0 {
             return Err(CompilePreflightError::InputPin);
@@ -130,17 +135,22 @@ fn read_pinned_asset(
     ensure_private_regular(&file).map_err(|_| CompilePreflightError::InputPin)?;
     let meta = file.metadata().map_err(|_| CompilePreflightError::InputPin)?;
     let len = meta.len();
-    if meta.uid() != owner_uid || len == 0 || len > max_bytes {
+    if meta.uid() != owner_uid || meta.nlink() != 1 || len == 0 || len > max_bytes {
         return Err(CompilePreflightError::InputPin);
     }
     let limit = len + 1;
     let capacity = usize::try_from(limit).map_err(|_| CompilePreflightError::InputPin)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(capacity).map_err(|_| CompilePreflightError::InputPin)?;
-    file.take(limit)
+    (&file).take(limit)
         .read_to_end(&mut bytes)
         .map_err(|_| CompilePreflightError::InputPin)?;
     if u64::try_from(bytes.len()).ok() != Some(len) || ContentDigest::of(&bytes) != expected {
+        return Err(CompilePreflightError::InputPin);
+    }
+    let after = file.metadata().map_err(|_| CompilePreflightError::InputPin)?;
+    ensure_private_regular(&file).map_err(|_| CompilePreflightError::InputPin)?;
+    if after.uid() != owner_uid || after.nlink() != 1 || after.len() != len {
         return Err(CompilePreflightError::InputPin);
     }
     Ok(bytes.into_boxed_slice())
