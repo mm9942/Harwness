@@ -247,6 +247,24 @@ impl ProtectedOnionRoleClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
+        self.dial_control(target, timeout, b"fleet/role-control/v1").await
+    }
+
+    /// Dedicated circuit purpose for the independent Owner identity retained
+    /// by the typed Fleet client. The Arti owner and network fence are shared.
+    #[doc(hidden)]
+    pub async fn dial_owner(
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_control(target, timeout, b"fleet/owner-control/v1").await
+    }
+
+    async fn dial_control(
+        &self, target: &OnionLocator, timeout: Duration, purpose: &[u8],
+    ) -> Result<OnionStream, OnionError> {
+        let scope = crate::IsolationScope::from_label(purpose)?;
         let mounted = self.mounted()?;
         let client = mounted
             .client
@@ -255,7 +273,7 @@ impl ProtectedOnionRoleClient {
         let stream = tokio::select! {
             biased;
             () = self.retired() => return Err(OnionError::RelayNetworkRetired),
-            result = dial_protected_role_peer(&client, target, timeout) => result?,
+            result = dial_protected_role_peer(&client, target, timeout, scope) => result?,
         };
         self.mounted()?;
         Ok(Box::pin(RoleStream::new(stream, self.lifetime())))

@@ -962,6 +962,9 @@ internal open class MainActivity : HarwLocaleActivity() {
             settingsRoute == SettingsRoute.Vpn -> {
                 VpnSettingsScreen(cloudState, window.vpnAuthorization, onBack = { openSettings(SettingsRoute.Hub) })
             }
+            settingsRoute == SettingsRoute.Fleet -> {
+                FleetHubScreen(this, application as HarwApplication, onBack = { openSettings(SettingsRoute.Hub) })
+            }
             settingsRoute == SettingsRoute.PinBiometrics -> {
                 PinBiometricsSettings(app, this, devProfile,
                     onBack = { openSettings(SettingsRoute.Hub) },

@@ -32,6 +32,8 @@ enum FleetCarrier {
     Ordinary(Arc<OnionClient>),
     #[cfg(feature = "hub-fleet-protected-service")]
     Protected(ProtectedOnionRoleClient),
+    #[cfg(feature = "hub-fleet-protected-service")]
+    ProtectedOwner(ProtectedOnionRoleClient),
 }
 
 impl FleetCarrier {
@@ -39,7 +41,7 @@ impl FleetCarrier {
         match self {
             Self::Ordinary(_) => true,
             #[cfg(feature = "hub-fleet-protected-service")]
-            Self::Protected(role) => role.is_live(),
+            Self::Protected(role) | Self::ProtectedOwner(role) => role.is_live(),
         }
     }
 
@@ -47,7 +49,7 @@ impl FleetCarrier {
         match self {
             Self::Ordinary(_) => std::future::pending().await,
             #[cfg(feature = "hub-fleet-protected-service")]
-            Self::Protected(role) => role.retired().await,
+            Self::Protected(role) | Self::ProtectedOwner(role) => role.retired().await,
         }
     }
 
@@ -56,6 +58,8 @@ impl FleetCarrier {
             Self::Ordinary(tor) => tor.dial(target, DIAL_TIMEOUT).await,
             #[cfg(feature = "hub-fleet-protected-service")]
             Self::Protected(role) => role.dial_peer(target, DIAL_TIMEOUT).await,
+            #[cfg(feature = "hub-fleet-protected-service")]
+            Self::ProtectedOwner(role) => role.dial_owner(target, DIAL_TIMEOUT).await,
         }
         .map_err(|_| FleetError::Unavailable)
     }
@@ -75,6 +79,11 @@ impl FleetDialer {
             local,
             carrier: FleetCarrier::Protected(role),
         }
+    }
+
+    #[cfg(feature = "hub-fleet-protected-service")]
+    pub(super) fn for_protected_owner(local: LocalNode, role: ProtectedOnionRoleClient) -> Self {
+        Self { local, carrier: FleetCarrier::ProtectedOwner(role) }
     }
 
     /// Calls one fixed Fleet route over the independently selected and pinned

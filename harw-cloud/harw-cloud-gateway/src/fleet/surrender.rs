@@ -48,7 +48,7 @@ impl SurrenderVerifier {
     }
 
     #[cfg(any(test, feature = "hub-fleet-onion"))]
-    pub(super) fn verify(&self, artifact: &SurrenderArtifact) -> Result<()> {
+    pub fn verify(&self, artifact: &SurrenderArtifact) -> Result<()> {
         if artifact.proof.key_version != self.version
             || artifact.proof.signature.len() != SURRENDER_SIGNATURE_BYTES
         {

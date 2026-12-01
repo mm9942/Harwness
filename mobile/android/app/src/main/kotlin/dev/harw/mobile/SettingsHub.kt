@@ -52,7 +52,7 @@ import uniffi.harw_mobile_ffi.ManageConfigEntry
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.setLocalImageConcurrency
 
-internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics, Vpn }
+internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics, Vpn, Fleet }
 
 /** Eltern-Route fuer Zurueck; `null` = Einstellungen schliessen. */
 internal fun settingsParent(route: SettingsRoute): SettingsRoute? = when (route) {
@@ -242,6 +242,7 @@ internal fun SettingsHub(
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
             HubSection(stringResource(R.string.settings_hub_profile_section), first = true) {
                 HubRow(stringResource(R.string.settings_hub_connection), connectionSubtitle(state), null) { onOpen(SettingsRoute.Connection) }
+                HubRow("Fleet", "Hub role, execution workers and handover receipts", null) { onOpen(SettingsRoute.Fleet) }
                 if (android.os.Build.VERSION.SDK_INT >= 29) {
                     val vpnPhase by HarwVpnService.phase.collectAsState()
                     HubRow(stringResource(R.string.vpn_title), stringResource(vpnPhase.text), null) {

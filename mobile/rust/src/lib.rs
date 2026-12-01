@@ -129,7 +129,12 @@ pub use fleet_hub_custody::{
     MobileFleetHubKeyRetirement, MobileFleetHubKeyState, MobileFleetHubKeyStore,
 };
 #[cfg(all(unix, feature = "fleet-hub-publisher"))]
-pub use fleet_hub_publisher::{AndroidFleetPublisherError, BoundAndroidFleetPublisher};
+pub use fleet_hub_publisher::{
+    AndroidFleetPublisherError, BoundAndroidFleetPublisher, MobileFleetHubCandidate,
+    MobileFleetHubOrigin, MobileFleetHubOwner, MobileFleetHubOwnerError, MobileFleetHubPhase,
+    MobileFleetHubReview, MobileFleetHubReviewKind, MobileFleetHubSavedReceipts, MobileFleetHubStatus,
+    MobileFleetHubWorker, MobileFleetLocalIdentityError, validate_fleet_hub_origin,
+};
 pub use hybrid::{
     ApiVisionChoice, ApiVisionObservation, ApiVisionStatus, HybridVisionChoice,
     HybridVisionProgress,

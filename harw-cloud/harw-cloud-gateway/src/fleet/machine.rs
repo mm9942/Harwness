@@ -715,6 +715,18 @@ impl HubJournal {
         }
     }
 
+    #[cfg(feature = "hub-fleet-onion")]
+    pub(super) fn candidate_authority_origin(&self, candidate: &PeerBinding) -> Result<&HubBinding> {
+        match &self.phase {
+            HubPhase::Active { binding, .. } => Ok(binding),
+            HubPhase::Fencing { intent, .. } if &intent.preparation.endpoint == candidate =>
+                Ok(&intent.previous),
+            HubPhase::Surrendered { decision } if &decision.candidate == candidate =>
+                Ok(&decision.previous),
+            _ => Err(FleetError::Denied),
+        }
+    }
+
     pub fn snapshot(&self, actor: &Member) -> Result<&FleetSnapshot> {
         let state = self.state.as_ref().ok_or(FleetError::Denied)?;
         if &state.manager != actor {
@@ -1389,6 +1401,12 @@ impl HubJournal {
     pub fn worker_adopted(&self, worker: &PeerBinding) -> bool {
         matches!(&self.phase, HubPhase::Active { adopted, .. } if adopted.contains(worker))
             && self.current_role(Role::Worker, worker).is_some()
+    }
+
+    /// Durable global readiness for the adopted generation. Revoked workers
+    /// already fenced at surrender are represented by retirement, not adoption.
+    pub fn all_worker_adoptions_recorded(&self) -> bool {
+        matches!(&self.phase, HubPhase::Active { awaiting, .. } if awaiting.is_empty())
     }
 
     pub fn record_enrollment(

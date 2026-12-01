@@ -111,6 +111,21 @@ fn fleet() -> Fleet {
     }
 }
 
+#[cfg(feature = "hub-fleet-onion")]
+#[test]
+fn candidate_authority_view_keeps_the_exact_original_binding_during_fencing() {
+    let mut setup = fleet();
+    let arbitrary = peer("different-candidate", 9);
+    assert_eq!(setup.old.candidate_authority_origin(&arbitrary), Ok(&setup.request.expected));
+    assert_eq!(setup.candidate.candidate_authority_origin(&setup.candidate_peer), Err(FleetError::Denied));
+    assert!(!setup.candidate.all_worker_adoptions_recorded());
+    assert!(setup.old.all_worker_adoptions_recorded());
+    setup.old.reserve(&admin("tenant"), setup.request.clone()).unwrap();
+    assert_eq!(setup.old.candidate_authority_origin(&setup.candidate_peer), Ok(&setup.request.expected));
+    assert_eq!(setup.old.candidate_authority_origin(&arbitrary), Err(FleetError::Denied));
+    assert!(!setup.old.all_worker_adoptions_recorded());
+}
+
 #[test]
 fn hosted_turn_placement_and_acceptance_survive_replay_without_new_execution() {
     let mut fleet = fleet();

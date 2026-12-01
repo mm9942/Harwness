@@ -22,6 +22,7 @@ import javax.crypto.spec.GCMParameterSpec
 internal class DeviceStore(private val context: Context) {
     private val identityFile = AtomicFile(File(context.noBackupFilesDir, "identity.aes"))
     private val profileFile = AtomicFile(File(context.noBackupFilesDir, "server-profile.json"))
+    private val fleetOriginFile = AtomicFile(File(context.noBackupFilesDir, "fleet-origin-v1.json"))
     private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
     private val resetMarker = AtomicFile(File(context.noBackupFilesDir, "setup-reset.pending"))
     private val siwcHostFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-host-id"))
@@ -74,6 +75,15 @@ internal class DeviceStore(private val context: Context) {
         profileFile.writeAtomically(json.toByteArray(Charsets.UTF_8))
     }
 
+    fun readFleetOrigin(): String? = fleetOriginFile.readIfPresent(::readProfileDocument)
+
+    fun installFleetOrigin(json: String) = synchronized(FleetOriginStorageLock) {
+        check(readFleetOrigin() == null) { "A Fleet origin is already pinned for this role." }
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        check(bytes.size <= 32 * 1024)
+        fleetOriginFile.writeAtomically(bytes, durableDirectory = true)
+    }
+
     fun readDodAnswer(): ByteArray? = dodAnswerFile.readIfPresent { input ->
         val wrapped = ByteArray(MaxDodAnswerBytes + 1 + IvBytes + TagBytes + 1)
         var size = 0
@@ -110,6 +120,8 @@ internal class DeviceStore(private val context: Context) {
     }
 
     fun hasSavedSetup(): Boolean = atomicFileExists(identityFile.baseFile) || atomicFileExists(profileFile.baseFile)
+
+    fun hasSavedIdentity(): Boolean = atomicFileExists(identityFile.baseFile)
 
     fun hasPendingReset(): Boolean = atomicFileExists(resetMarker.baseFile)
 
@@ -279,6 +291,7 @@ internal class DeviceStore(private val context: Context) {
     }
 
     private companion object {
+        val FleetOriginStorageLock = Any()
         const val KeyStoreName = "AndroidKeyStore"
         const val KeyAlias = "dev.harw.mobile.identity.v1"
         const val Transformation = "AES/GCM/NoPadding"

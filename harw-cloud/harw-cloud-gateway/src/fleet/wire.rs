@@ -4,16 +4,18 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Digest, HubBinding, Membership, MembershipChange, PeerBinding, PreparedCandidate, Result,
+    Digest, HubBinding, Member, Membership, MembershipChange, PeerBinding, PreparedCandidate,
+    Result, Role, RoleGrant,
 };
 #[cfg(feature = "hub-fleet-onion")]
-use super::{Role, RoleGrant, WorkerEnrollment, WorkerObligation};
+use super::{WorkerEnrollment, WorkerObligation};
 
 pub const STATUS_PATH: &str = "/v1/fleet/status";
 pub const MEMBERSHIP_PATH: &str = "/v1/fleet/membership";
 pub const BEGIN_PATH: &str = "/v1/fleet/handover/begin";
 pub const ADVANCE_PATH: &str = "/v1/fleet/handover/advance";
 pub const OUTCOME_PATH: &str = "/v1/fleet/handover/outcome";
+pub(super) const CANDIDATE_AUTHORITY_PATH: &str = "/v1/fleet/candidate-authority";
 pub const HOSTED_TURN_PLACEMENT_PATH: &str = "/v1/fleet/placement/hosted-turn";
 pub const HOSTED_TURN_RESERVE_PATH: &str = "/v1/fleet/workload/hosted-turn/reserve";
 pub const PROCESS_RESERVE_PATH: &str = "/v1/fleet/workload/fixed-process/reserve";
@@ -56,12 +58,18 @@ pub struct HostedTurnReserveRequest {
     pub digest: [u8; 32],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MembershipRequest {
     pub id: String,
     pub expected_revision: u64,
     pub change: MembershipChange,
+}
+
+impl MembershipRequest {
+    pub fn digest(&self) -> Result<Digest> {
+        super::transport::hash(b"membership", self)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +125,60 @@ pub struct FleetStatus {
     pub membership_revision: u64,
     pub candidates: Vec<Membership>,
     pub workers: Vec<WorkerStatus>,
+}
+
+/// A lookup on the original independently pinned coordinator. The receiving
+/// service derives the Owner from the current authenticated transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateAuthorityRequest {
+    pub fleet: String,
+    pub predecessor: PeerBinding,
+    pub generation: u64,
+    pub candidate: PeerBinding,
+    pub nonce: Digest,
+    pub enrollment_receipt: Option<MembershipRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateGrant {
+    AwaitingExternalGrant,
+    Current(RoleGrant),
+    Revoked,
+}
+
+/// Current public verification material, obtained from the predecessor's
+/// configured service trust. No caller-supplied key is elevated to a proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateServiceProof {
+    pub endpoint: PeerBinding,
+    pub role: Role,
+    pub public_key: Vec<u8>,
+    pub worker_epoch: Option<std::num::NonZeroU64>,
+    pub surrender: Option<CandidateSurrenderPin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateSurrenderPin {
+    pub version: std::num::NonZeroU32,
+    pub public_key: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateAuthorityView {
+    pub request: CandidateAuthorityRequest,
+    pub owner: Member,
+    pub original: HubBinding,
+    pub status: FleetStatus,
+    pub grant: CandidateGrant,
+    pub can_request_candidate_grant: bool,
+    pub enrollment_recorded_revision: Option<u64>,
+    pub current_members: Vec<Member>,
+    pub services: Vec<CandidateServiceProof>,
 }
 
 #[cfg(feature = "hub-fleet-onion")]

@@ -263,8 +263,8 @@ pub(crate) async fn dial_protected_role_peer(
     client: &ArtiProtectedClient,
     target: &OnionLocator,
     timeout: Duration,
+    scope: IsolationScope,
 ) -> Result<OnionStream, OnionError> {
-    let scope = IsolationScope::from_label(b"fleet/role-control/v1")?;
     let deadline = tokio::time::Instant::now() + timeout;
     dial_before_deadline(
         deadline,

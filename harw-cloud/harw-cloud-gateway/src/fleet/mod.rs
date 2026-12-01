@@ -24,7 +24,10 @@ pub mod wire;
 #[cfg(feature = "hub-fleet-onion")]
 pub use onion::{FleetTrust, serve_fleet_onion};
 #[cfg(feature = "hub-fleet-protected-service")]
-pub use onion::{ProtectedFleetHub, launch_fleet_onion_protected};
+pub use onion::{
+    ProtectedFleetHub, ProtectedFleetIngressPins, ProtectedFleetOwnerClient, ProtectedFleetOwnerConfig,
+    launch_fleet_onion_protected, launch_fleet_onion_protected_owned,
+};
 #[cfg(feature = "hub-fleet-onion")]
 pub use runtime::FleetRuntime;
 

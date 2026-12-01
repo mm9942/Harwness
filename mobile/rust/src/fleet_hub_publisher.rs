@@ -7,8 +7,9 @@ use std::{
 };
 
 use harw_cloud_gateway::fleet::{
-    FleetTrust, HubBinding, HubStore, PeerBinding, ProtectedFleetHub, SurrenderVerifier,
-    launch_fleet_onion_protected,
+    FleetTrust, HubBinding, HubStore, PeerBinding, ProtectedFleetHub, ProtectedFleetOwnerClient,
+    ProtectedFleetOwnerConfig, SurrenderVerifier, launch_fleet_onion_protected,
+    launch_fleet_onion_protected_owned,
 };
 use harw_node_transport::NodeVerifier;
 use harw_onion::{
@@ -21,7 +22,16 @@ use crate::{
     MobileFleetHubKeyState,
 };
 
+mod local_identity;
 pub(crate) mod network;
+pub(crate) mod owner;
+
+pub use local_identity::{MobileFleetHubCandidate, MobileFleetLocalIdentityError};
+pub use owner::{
+    MobileFleetHubOrigin, MobileFleetHubOwner, MobileFleetHubOwnerError, MobileFleetHubPhase,
+    MobileFleetHubReview, MobileFleetHubReviewKind, MobileFleetHubSavedReceipts,
+    MobileFleetHubStatus, MobileFleetHubWorker, validate_fleet_hub_origin,
+};
 
 /// The app's fixed role identity and its saved Onion service. This does not
 /// create a grant, prepare the fleet journal, publish keys or start Arti.
@@ -57,8 +67,7 @@ impl BoundAndroidFleetPublisher {
         let pin = stored_pin(&custody)?;
         let locator: OnionLocator = binding.onion.parse()?;
         let root = role_service_root(no_backup_root)?;
-        let mut config = OnionServerConfig::new(root.join("state"), root.join("cache"));
-        config.nickname = "harw-fleet-hub".into();
+        let mut config = local_identity::service_config(&root);
         config.virtual_port = locator.port();
         config.expected_locator = Some(locator);
         Ok(Self {
@@ -118,6 +127,48 @@ impl BoundAndroidFleetPublisher {
             return Err(MobileFleetHubCustodyError::PinMismatch);
         }
         Ok(())
+    }
+
+    async fn launch_owned(
+        self,
+        store: HubStore,
+        trust: Arc<owner::authority::Trust>,
+        predecessor: HubBinding,
+        phone: harw_node_transport::LocalNode,
+        predecessor_identity: harw_node_transport::NodeIdentity,
+    ) -> Result<(ProtectedOnionPublisher, ProtectedFleetOwnerClient), AndroidFleetPublisherError>
+    {
+        self.check_pin()?;
+        if store.local() != &self.binding {
+            return Err(MobileFleetHubCustodyError::PinMismatch.into());
+        }
+        let network = trust.original_network();
+        let select = trust.clone();
+        let phone_identity = phone.identity.clone();
+        let verifier = Arc::new(move || select.pinned_verifier(&phone_identity));
+        let mounted = launch_fleet_onion_protected_owned(
+            ProtectedFleetHub {
+                store,
+                role: self.role.local.clone(),
+                trust,
+                predecessor: Some(predecessor),
+                surrender: self.role.surrender.clone(),
+            },
+            self.config.clone(),
+            self.locator_generation,
+            verifier,
+            network,
+            ProtectedFleetOwnerConfig {
+                phone,
+                predecessor: predecessor_identity,
+            },
+        )
+        .await?;
+        if let Err(error) = self.check_pin() {
+            mounted.0.stop_and_join().await?;
+            return Err(error.into());
+        }
+        Ok(mounted)
     }
 }
 

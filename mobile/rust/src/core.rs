@@ -81,6 +81,13 @@ pub struct MobileCore {
     enrollment: DeviceEnrollment,
 }
 
+#[cfg(all(unix, feature = "fleet-hub-publisher"))]
+impl MobileCore {
+    pub(crate) fn fleet_phone_node(&self) -> LocalNode {
+        self.local.clone()
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     state: Mutex<CoreState>,

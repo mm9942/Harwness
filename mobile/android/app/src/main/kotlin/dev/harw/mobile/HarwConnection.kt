@@ -3093,7 +3093,10 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun beginForgetSetup() {
         unwatchNetwork()
         if (state.value.forgetting) return
-        if (!localBackend) CloudFileHandoff.withdrawAll(context)
+        if (!localBackend) {
+            CloudFileHandoff.withdrawAll(context)
+            FleetRoleSession.stop()
+        }
         clearSessionActions()
         clearArchiveAccess()
         setupJob?.cancel()
@@ -3179,9 +3182,24 @@ internal class HarwConnection(private val context: Context, private val localBac
         change { it.copy(generation = null, pendingActions = emptySet(), chatgpt = ChatgptAccountState()) }
     }
 
-    private suspend fun loadCore(): MobileCore = coreLock.withLock {
+    internal suspend fun fleetCore(): MobileCore {
+        check(!localBackend && !state.value.forgetting && !state.value.forgetRequired) {
+            "The phone's Fleet Owner identity is unavailable."
+        }
+        return loadCore(requireSavedIdentity = true)
+    }
+
+    private suspend fun loadCore(requireSavedIdentity: Boolean = false): MobileCore = coreLock.withLock {
+        if (requireSavedIdentity) withContext(Dispatchers.IO) {
+            storageLock.withLock {
+                check(store.hasSavedIdentity() && !store.hasPendingReset()) {
+                    "Enroll this phone through Connection settings before using Fleet."
+                }
+            }
+        }
         val nativeCore = core ?: withContext(Dispatchers.IO) {
             val privateKey = storageLock.withLock {
+                if (requireSavedIdentity) check(store.hasSavedIdentity() && !store.hasPendingReset())
                 store.loadOrGenerateIdentity { generateIdentity(DeviceLabel).privateKey }
             }
             try {

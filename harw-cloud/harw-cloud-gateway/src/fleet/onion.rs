@@ -34,7 +34,11 @@ use super::runtime::FleetRuntime;
 use super::transport::{canonical_locator, encode};
 #[cfg(feature = "hub-fleet-protected-service")]
 use super::{FleetDialer, HubBinding, HubStore, SurrenderSigner};
+#[cfg(feature = "hub-fleet-protected-service")]
+mod owner_client;
 use super::{FleetError, Member, PeerBinding, Result, Role};
+#[cfg(feature = "hub-fleet-protected-service")]
+pub use owner_client::{ProtectedFleetOwnerClient, ProtectedFleetOwnerConfig};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
@@ -43,6 +47,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 /// policy. Implementations must consult the existing registries and NetSec
 /// rather than infer a role from a peer's name or from its TLS key alone.
 pub trait FleetTrust: Send + Sync + 'static {
+    /// A supervised delegated role may lose its local admission before the
+    /// current network or individually pinned peer disconnects.
+    fn role_is_current(&self) -> bool {
+        true
+    }
     fn current_owner(&self, witness: &OwnerProcessChannelBinding) -> Option<Member>;
     fn owner_is_current(&self, member: &Member) -> bool;
     /// Origin was independently authenticated on the actual C1 channel.
@@ -51,6 +60,10 @@ pub trait FleetTrust: Send + Sync + 'static {
     }
     fn member_is_current(&self, member: &Member) -> bool;
     fn service(&self, node: &str, fingerprint: [u8; 32], role: Role) -> Option<PeerBinding>;
+    /// Dedicated reachability verification can precede a candidate grant.
+    fn probe_service(&self, node: &str, fingerprint: [u8; 32]) -> Option<PeerBinding> {
+        self.service(node, fingerprint, Role::HubCandidate)
+    }
     fn service_identity(&self, binding: &PeerBinding, role: Role) -> Option<NodeIdentity>;
     fn worker_epoch(&self, binding: &PeerBinding) -> Option<NonZeroU64>;
     fn surrender_verifier(&self, binding: &PeerBinding) -> Option<super::SurrenderVerifier>;
@@ -89,35 +102,92 @@ pub struct ProtectedFleetHub {
     pub surrender: Arc<dyn SurrenderSigner>,
 }
 
+/// A freshly selected sealed node verifier for one protected ingress. Returning
+/// no verifier denies the connection before node authentication.
+#[cfg(feature = "hub-fleet-protected-service")]
+pub type ProtectedFleetIngressPins = Arc<dyn Fn() -> Option<Arc<dyn NodeVerifier>> + Send + Sync>;
+
 /// Compose the existing Fleet machine with one protected role-owned carrier
 /// for both the publisher and its authenticated outbound control messages.
 #[cfg(feature = "hub-fleet-protected-service")]
 pub async fn launch_fleet_onion_protected(
     hub: ProtectedFleetHub,
-    mut config: OnionServerConfig,
+    config: OnionServerConfig,
     locator_generation: LocatorGeneration,
     verifier: Arc<dyn NodeVerifier>,
     network: ProtectedOnionNetwork,
 ) -> std::result::Result<ProtectedOnionPublisher, OnionError> {
     let role = ProtectedOnionRole::new(config.clone(), network)?;
+    let transport = fixed_transport(hub.role.clone(), verifier)?;
+    mount_protected_fleet(hub, config, locator_generation, transport, role).await
+}
+
+/// Adds a typed Owner control client to the same protected Arti owner. Its
+/// phone signer remains independent of the candidate's inbound/peer signer.
+#[cfg(feature = "hub-fleet-protected-service")]
+pub async fn launch_fleet_onion_protected_owned(
+    hub: ProtectedFleetHub,
+    config: OnionServerConfig,
+    locator_generation: LocatorGeneration,
+    verifier: ProtectedFleetIngressPins,
+    network: ProtectedOnionNetwork,
+    owner: ProtectedFleetOwnerConfig,
+) -> std::result::Result<(ProtectedOnionPublisher, ProtectedFleetOwnerClient), OnionError> {
+    let role = ProtectedOnionRole::new(config.clone(), network)?;
+    let client = ProtectedFleetOwnerClient::bind(&hub, owner, role.outbound()).map_err(|_| {
+        OnionError::Identity("Fleet Owner route and candidate do not match current pins")
+    })?;
+    let transport = IngressTransport::Fresh(verifier);
+    let publisher = mount_protected_fleet(hub, config, locator_generation, transport, role).await?;
+    Ok((publisher, client))
+}
+
+#[cfg(feature = "hub-fleet-protected-service")]
+async fn mount_protected_fleet(
+    hub: ProtectedFleetHub,
+    mut config: OnionServerConfig,
+    locator_generation: LocatorGeneration,
+    transport: IngressTransport,
+    role: ProtectedOnionRole,
+) -> std::result::Result<ProtectedOnionPublisher, OnionError> {
     let dialer = FleetDialer::for_protected_role(hub.role, role.outbound());
     let runtime = Arc::new(
-        FleetRuntime::hub(hub.store, dialer, hub.trust, hub.predecessor, hub.surrender)
-            .map_err(|_| OnionError::Identity("Fleet role and journal do not match current pins"))?,
+        FleetRuntime::hub(hub.store, dialer, hub.trust, hub.predecessor, hub.surrender).map_err(
+            |_| OnionError::Identity("Fleet role and journal do not match current pins"),
+        )?,
     );
     let id = OnionServiceId::new(runtime.local().node.clone())?;
-    let ingress = FleetOnionTransport::new(runtime, &mut config, verifier)?;
-    role.launch(id, locator_generation, |_| {}, move |stream| {
-        ingress.clone().accept(stream)
-    })
+    let ingress = FleetOnionTransport::with_transport(runtime, &mut config, transport)?;
+    role.launch(
+        id,
+        locator_generation,
+        |_| {},
+        move |stream| ingress.clone().accept(stream),
+    )
     .await
 }
 
 #[derive(Clone)]
 struct FleetOnionTransport {
     runtime: Arc<FleetRuntime>,
-    transport: NodeTransportServer,
+    transport: IngressTransport,
     target: OnionLocator,
+}
+
+#[derive(Clone)]
+enum IngressTransport {
+    Fixed(NodeTransportServer),
+    #[cfg(feature = "hub-fleet-protected-service")]
+    Fresh(ProtectedFleetIngressPins),
+}
+
+fn fixed_transport(
+    local: harw_node_transport::LocalNode,
+    verifier: Arc<dyn NodeVerifier>,
+) -> std::result::Result<IngressTransport, OnionError> {
+    NodeTransportServer::new(local, verifier, ServerOptions::default())
+        .map(IngressTransport::Fixed)
+        .map_err(|_| OnionError::Service("fleet node transport unavailable".into()))
 }
 
 impl FleetOnionTransport {
@@ -126,25 +196,42 @@ impl FleetOnionTransport {
         config: &mut OnionServerConfig,
         verifier: Arc<dyn NodeVerifier>,
     ) -> std::result::Result<Self, OnionError> {
+        let transport = fixed_transport(runtime.dialer.local.clone(), verifier)?;
+        Self::with_transport(runtime, config, transport)
+    }
+
+    fn with_transport(
+        runtime: Arc<FleetRuntime>,
+        config: &mut OnionServerConfig,
+        transport: IngressTransport,
+    ) -> std::result::Result<Self, OnionError> {
         let target = canonical_locator(runtime.local())
             .map_err(|_| OnionError::Service("invalid Fleet service locator".into()))?;
         if config.virtual_port != target.port() {
-            return Err(OnionError::Service("fleet Onion service port mismatch".into()));
+            return Err(OnionError::Service(
+                "fleet Onion service port mismatch".into(),
+            ));
         }
-        if config.expected_locator.as_ref().is_some_and(|expected| expected != &target) {
-            return Err(OnionError::Identity("fleet Onion locator pin does not match the role"));
+        if config
+            .expected_locator
+            .as_ref()
+            .is_some_and(|expected| expected != &target)
+        {
+            return Err(OnionError::Identity(
+                "fleet Onion locator pin does not match the role",
+            ));
         }
         if !matches!(OnionServer::stored_identity(config)?, Some(ref stored) if stored == &target) {
-            return Err(OnionError::Service("fleet Onion identity must already be provisioned".into()));
+            return Err(OnionError::Service(
+                "fleet Onion identity must already be provisioned".into(),
+            ));
         }
         config.expected_locator = Some(target.clone());
-        let transport = NodeTransportServer::new(
-            runtime.dialer.local.clone(),
-            verifier,
-            ServerOptions::default(),
-        )
-        .map_err(|_| OnionError::Service("fleet node transport unavailable".into()))?;
-        Ok(Self { runtime, transport, target })
+        Ok(Self {
+            runtime,
+            transport,
+            target,
+        })
     }
 
     async fn accept(self, stream: AcceptedOnionStream) {
@@ -152,6 +239,21 @@ impl FleetOnionTransport {
         if !ingress.is_client() || ingress.publication().locator() != &self.target {
             return;
         }
+        let transport = match &self.transport {
+            IngressTransport::Fixed(transport) => transport.clone(),
+            #[cfg(feature = "hub-fleet-protected-service")]
+            IngressTransport::Fresh(pins) => {
+                let Some(verifier) = pins() else { return };
+                let Ok(transport) = NodeTransportServer::new(
+                    self.runtime.dialer.local.clone(),
+                    verifier,
+                    ServerOptions::default(),
+                ) else {
+                    return;
+                };
+                transport
+            }
+        };
         let service = FleetService {
             runtime: self.runtime,
             ingress: Arc::new(ingress),
@@ -159,7 +261,7 @@ impl FleetOnionTransport {
         };
         let _ = tokio::time::timeout(
             REQUEST_TIMEOUT,
-            self.transport.serve_io(io, service, HANDSHAKE_TIMEOUT),
+            transport.serve_io(io, service, HANDSHAKE_TIMEOUT),
         )
         .await;
     }
