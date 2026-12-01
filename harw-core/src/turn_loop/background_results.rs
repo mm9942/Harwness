@@ -79,11 +79,115 @@ pub(super) async fn persist_background_results(
 
 #[cfg(test)]
 mod tests {
-    use harw_extension_api::ExtensionRegistryBuilder;
-    use harw_types::{AgentRole, SessionId, background_result::BackgroundSource};
+    use harw_extension_api::{
+        AgentSpawner, AgentSuggestions, ExtensionRegistryBuilder, SandboxSpec, SpawnFuture,
+        SpawnInput,
+    };
+    use harw_types::{AgentRole, ItemId, SessionId, background_result::BackgroundSource};
 
     use super::*;
     use crate::{TranscriptStateStore, model::EchoModelProvider};
+
+    #[derive(Default)]
+    struct PendingResults(Mutex<Vec<BackgroundResult>>);
+
+    impl AgentSpawner for PendingResults {
+        fn spawn_child<'a>(
+            &'a self,
+            _: &'a str,
+            _: SpawnInput,
+            _: SandboxSpec,
+            _: Option<AgentSuggestions>,
+        ) -> SpawnFuture<'a> {
+            Box::pin(async { Err(harw_extension_api::AgentSpawnError::new("unused")) })
+        }
+
+        fn pending_background_notices(&self, parent: &SessionId) -> Vec<BackgroundResult> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| record.recipient() == parent)
+                .cloned()
+                .collect()
+        }
+
+        fn acknowledge_background_notices(&self, parent: &SessionId, ids: &[ItemId]) {
+            self.0
+                .lock()
+                .unwrap()
+                .retain(|record| record.recipient() != parent || !ids.contains(record.id()));
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_results_cannot_displace_explicit_results_from_durable_history() {
+        for supplied_count in [1, 17] {
+            let spawner = Arc::new(PendingResults::default());
+            let (send, _events) = tokio::sync::mpsc::unbounded_channel();
+            let registry = ExtensionRegistryBuilder::default()
+                .spawner(spawner.clone())
+                .build();
+            let mut session = AgentSession::new(AgentRole::Assistant, None, registry, send);
+            let session_id = session.id().clone();
+
+            let make_pending = |parent, body| {
+                BackgroundResult::capture(
+                    parent,
+                    BackgroundSource::ChildCompletion {
+                        child: SessionId::new(),
+                        handoff: None,
+                    },
+                    body,
+                )
+                .unwrap()
+            };
+            let pending: Vec<_> = (0..16)
+                .map(|index| make_pending(session_id.clone(), format!("pending {index}")))
+                .collect();
+            let foreign = make_pending(SessionId::new(), "other recipient".into());
+            spawner.0.lock().unwrap().extend(pending.iter().cloned());
+            spawner.0.lock().unwrap().push(foreign.clone());
+            let supplied: Vec<_> = (0..supplied_count)
+                .map(|index| {
+                    let request = ItemId::new();
+                    BackgroundResult::capture_with_id(
+                        request.clone(),
+                        session_id.clone(),
+                        BackgroundSource::OperatorShell { request },
+                        format!("explicit result {index}"),
+                    )
+                    .unwrap()
+                })
+                .collect();
+
+            let temporary = tempfile::tempdir().unwrap();
+            let open = || {
+                TranscriptStateStore::new(
+                    harw_session_store::TranscriptStore::new(temporary.path()),
+                    |id| harw_types::ThreadRef::from_str(id.as_str()),
+                )
+            };
+            let mut input = TurnInput::user("real prompt");
+            input.background_results.clone_from(&supplied);
+            let outcome = run_turn(&mut session, &EchoModelProvider::new("ok"), &open(), input)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, TurnOutcome::Completed));
+            let durable = open().load_history(&session_id).await.unwrap();
+            let actual: Vec<_> = durable
+                .items()
+                .iter()
+                .filter_map(|row| match row {
+                    TurnItem::BackgroundResult(item) => Some(item.result.clone()),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<_> = pending.into_iter().chain(supplied).collect();
+            assert_eq!(actual, expected, "explicit result count {supplied_count}");
+            assert_eq!(*spawner.0.lock().unwrap(), vec![foreign]);
+        }
+    }
 
     #[tokio::test]
     async fn canonical_turn_persists_only_the_original_recipient_and_one_result_id() {

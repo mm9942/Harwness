@@ -160,21 +160,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn captured_digest_binds_producer_recipient_and_utf8_bounded_content() {
+    fn captured_digest_binds_producer_recipient_and_complete_utf8_content() {
         let session = SessionId::new();
+        let body = format!("{}\noriginal tail", "ä".repeat(16 * 1024));
         let record = BackgroundResult::capture(
             session.clone(),
             BackgroundSource::ChildCompletion {
                 child: SessionId::new(),
                 handoff: None,
             },
-            "ä".repeat(MAX_BACKGROUND_RESULT_BYTES),
+            body.clone(),
         )
         .unwrap();
         assert!(record.valid_for(&session));
         assert!(!record.valid_for(&SessionId::new()));
-        assert!(record.body().len() <= MAX_BACKGROUND_RESULT_BYTES);
-        assert!(record.body().ends_with('…'));
+        assert_eq!(record.body(), body);
+        let changed_tail = BackgroundResult::capture_with_id(
+            record.id().clone(),
+            session,
+            record.source().clone(),
+            body.replace("original tail", "different tail"),
+        )
+        .unwrap();
+        assert_ne!(record.digest(), changed_tail.digest());
 
         let mut encoded = serde_json::to_value(&record).unwrap();
         encoded["source"]["child"] = serde_json::json!(SessionId::new());
