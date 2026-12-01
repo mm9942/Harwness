@@ -2407,6 +2407,7 @@ mod tests {
     #[test]
     fn test_pending_freeze_stays_unknown_across_backward_clock_step() -> TestResult {
         use std::cell::Cell;
+        use harw_dod_warden_proto::{FreezeReceipt, FreezeReceiptQuery};
 
         let fixture = Fixture::new()?;
         let policy = all_actions_policy(&["harw.slice"], DenyList::builtin())?;
