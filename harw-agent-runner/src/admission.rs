@@ -488,6 +488,16 @@ pub fn run_requirements(
             message: error.to_string(),
         });
     }
+    if let Err(error) = crate::context::configured_child_broker(ir.binary.child_execution) {
+        verdict.admitted = false;
+        verdict.missing.push(AdmissionFinding {
+            item: "embedded_child_transport".to_owned(),
+            required: "operator-configured child transport".to_owned(),
+            available: "unavailable".to_owned(),
+            overridable: false,
+            message: error.to_string(),
+        });
+    }
     if json {
         let agent = ir.id.to_string();
         println!(

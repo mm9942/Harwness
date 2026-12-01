@@ -316,6 +316,12 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
             Err(error) => return report_error(&RunnerError::Transport(error)),
         };
 
+    let brokered_children =
+        match context::configured_child_broker(agent.root_ir().binary.child_execution) {
+            Ok(enabled) => enabled,
+            Err(error) => return report_error(&error),
+        };
+
     // No banner in `--child` mode (see `banner_wanted`): the interface is
     // not chosen there, so the check is `args.child` alone.
     if let Some(child_id) = args.child.clone() {
@@ -324,6 +330,7 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
             agent,
             args,
             configured_transport,
+            brokered_children,
         };
         return child::run_child(ctx, &child_id);
     }
@@ -344,6 +351,7 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         agent,
         args,
         configured_transport,
+        brokered_children,
     };
     dispatch(interface, ctx)
 }

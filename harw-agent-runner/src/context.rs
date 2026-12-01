@@ -54,6 +54,35 @@ pub fn offline_echo_enabled(env_set: bool, flag: bool, debug: bool) -> bool {
     flag || (env_set && debug)
 }
 
+/// Resolves deployment policy before any job-backed child can start.
+pub(crate) fn configured_child_broker(
+    child_execution: ChildExecution,
+) -> Result<bool, RunnerError> {
+    match std::env::var("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE").as_deref() {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok("local-broker") if child_execution != ChildExecution::Job => Err(RunnerError::Usage(
+            "local-broker child transport requires job execution".to_owned(),
+        )),
+        Ok("local-broker") => {
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            return if rustix::process::geteuid().as_raw() == 0 {
+                Err(RunnerError::Usage(
+                    "rootful worker launch is refused".to_owned(),
+                ))
+            } else {
+                Ok(true)
+            };
+            #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+            Err(RunnerError::Usage(
+                "local-broker child transport is unavailable".to_owned(),
+            ))
+        }
+        _ => Err(RunnerError::Usage(
+            "unknown embedded child transport configuration".to_owned(),
+        )),
+    }
+}
+
 /// One runner invocation: the verified bundle, the embedded agent built
 /// from it (with rights already narrowed by the command line), and the
 /// parsed arguments.
@@ -69,6 +98,11 @@ pub struct RunnerContext {
     pub args: RunnerArgs,
     /// Operator-configured transport, checked before dispatch.
     pub configured_transport: Option<harw_runtime::deployment::TransportProfile>,
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "eop-local-broker")),
+        allow(dead_code)
+    )]
+    pub(crate) brokered_children: bool,
 }
 
 fn sdk_transport_profile(
@@ -215,23 +249,13 @@ impl RunnerContext {
             Some(root) => backend.with_workspace_root(root),
             None => backend,
         };
-        let selection = std::env::var("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE");
-        match selection.as_deref() {
-            Err(std::env::VarError::NotPresent) => Ok(Arc::new(backend)),
-            Ok("local-broker") => {
-                #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-                return Ok(Arc::new(
-                    backend.with_brokered_worker(self.args.offline_echo),
-                ));
-                #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
-                Err(RunnerError::Usage(
-                    "local-broker child transport is unavailable".to_owned(),
-                ))
-            }
-            _ => Err(RunnerError::Usage(
-                "unknown embedded child transport configuration".to_owned(),
-            )),
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        if self.brokered_children {
+            return Ok(Arc::new(
+                backend.with_brokered_worker(self.args.offline_echo),
+            ));
         }
+        Ok(Arc::new(backend))
     }
 }
 

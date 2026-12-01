@@ -207,9 +207,16 @@ fn run_with_timeout(
     home: &Path,
     timeout: Duration,
 ) -> Result<Finished, Box<dyn std::error::Error>> {
+    run_command_with_timeout(Command::new(exe).args(args), home, timeout)
+}
+
+fn run_command_with_timeout(
+    command: &mut Command,
+    home: &Path,
+    timeout: Duration,
+) -> Result<Finished, Box<dyn std::error::Error>> {
     let mut guard = ChildGuard(
-        Command::new(exe)
-            .args(args)
+        command
             .env("HARW_HOME", home)
             .env("HARW_OFFLINE_ECHO", "echo: hello there")
             .stdin(Stdio::null())
@@ -529,6 +536,36 @@ fn test_requirements_json_reports_requirements_host_and_verdict() -> TestResult 
             text.stdout
         );
     }
+    Ok(())
+}
+
+#[test]
+fn requirements_and_startup_refuse_unknown_child_transport() -> TestResult {
+    let (_root, artifact) = compile_worker("child-transport")?;
+    let out = tempfile::tempdir()?;
+    let exe = build_agent_binary(out.path(), "child-transport", &artifact)?;
+    let home = tempfile::tempdir()?;
+    let mut command = Command::new(exe);
+    command.env("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE", "unknown");
+    let startup = run_command_with_timeout(&mut command, home.path(), SHORT_TIMEOUT)?;
+    assert_ne!(startup.code, Some(0));
+    assert!(
+        startup
+            .stderr
+            .contains("unknown embedded child transport configuration")
+    );
+    let diagnostic = run_command_with_timeout(
+        command.args(["--requirements", "--json"]),
+        home.path(),
+        SHORT_TIMEOUT,
+    )?;
+    assert_ne!(diagnostic.code, Some(0));
+    let verdict: Value = serde_json::from_str(&diagnostic.stdout)?;
+    assert_eq!(verdict["verdict"]["admitted"], false);
+    assert_eq!(
+        verdict["verdict"]["missing"][0]["item"],
+        "embedded_child_transport"
+    );
     Ok(())
 }
 
