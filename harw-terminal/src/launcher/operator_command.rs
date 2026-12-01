@@ -2,37 +2,39 @@
 
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use harw_job_core::{EnforcementState, ExitOutcome};
-use harw_job_exec::{OperatorCommandSetup, TerminalDirectoryIdentity, TerminalTrace};
-use harw_protocol::operator_command::ProfileInfo;
+use harw_job_core::ExitOutcome;
+use harw_job_exec::{OwnerHostStdio, TerminalDirectoryIdentity, TerminalTrace};
+use harw_protocol::operator_command::{ProfileInfo, is_owner_host_profile};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde::Deserialize;
 
 use super::{
-    CLEANUP_RETRY, Cgroups, Leases, Process, Slot, contained_plan, other,
-    socket_cancelled_before_release, spawn_contained,
+    CLEANUP_RETRY, Cgroups, Leases, Process, Slot, bind_listener, launch_plan, other,
+    prepare_launcher_account, socket_cancelled_before_release, spawn_traced, workspace_config_valid,
 };
 use crate::operator_command::local as command;
-use crate::{local, state};
+use crate::{ExecutionScope, local, state};
 
 const MAX_WORKERS: usize = 6;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    execution_scope: ExecutionScope,
     uid: u32,
     gateway_uid: u32,
     profile: ProfileInfo,
-    workspace: PathBuf,
+    workspace: Option<PathBuf>,
     cgroup_root: PathBuf,
     state_dir: PathBuf,
     state_dir_identity: TerminalDirectoryIdentity,
@@ -50,25 +52,28 @@ impl Config {
             ));
         }
         let config: Self = serde_json::from_slice(&bytes)?;
-        if config.uid == 0
-            || config.gateway_uid == 0
-            || config.uid == config.gateway_uid
+        if !config.execution_scope.permits_uid_pair(config.gateway_uid, config.uid)
             || config.uid != rustix::process::getuid().as_raw()
             || config.uid != rustix::process::geteuid().as_raw()
             || !config.profile.is_valid()
-            || !config.workspace.is_absolute()
+            || is_owner_host_profile(&config.profile.id) != (config.execution_scope == ExecutionScope::OwnerHost)
+            || config.workspace.as_ref().is_some_and(|work| !work.is_absolute())
             || !config.state_dir.is_absolute()
             || !config.socket.is_absolute()
-            || config.state_dir.starts_with(&config.workspace)
-            || config.socket.starts_with(&config.workspace)
-            || config.workspace.starts_with(&config.state_dir)
-            || ["/usr", "/bin", "/lib", "/lib64", "/root"]
+            || !workspace_config_valid(config.execution_scope, config.workspace.as_deref(), &config.state_dir, &config.socket)
+            || ["/usr", "/bin", "/lib", "/lib64"]
                 .iter()
                 .any(|root| config.state_dir.starts_with(root) || config.socket.starts_with(root))
+            || config.execution_scope == ExecutionScope::Isolated
+                && (config.state_dir.starts_with("/root") || config.socket.starts_with("/root"))
         {
             return Err(io::Error::other(
                 "invalid operator command launcher identity or paths",
             ));
+        }
+        if config.execution_scope == ExecutionScope::OwnerHost {
+            state::root_private_dir(&config.state_dir)?;
+            local::check_owner_socket_path(&config.socket)?;
         }
         let program = Path::new(&config.profile.argv[0]);
         for path in [program, &config.trampoline, Path::new("/usr/bin/true")] {
@@ -99,20 +104,14 @@ struct Launcher {
     workers: AtomicUsize,
 }
 
-/// Start the dedicated listener under the separately configured nonroot account.
+/// Start the listener under the account selected by its protected profile.
 pub fn serve(config: &Path) -> io::Result<()> {
     let config = Config::load(config)?;
-    rustix::thread::set_no_new_privs(true)?;
-    if harw_job_linux::capabilities::drop_capabilities(&[], true).map_err(other)?
-        != EnforcementState::Enforced
-    {
-        return Err(io::Error::other(
-            "operator command launcher could not drop capabilities",
-        ));
-    }
+    prepare_launcher_account(config.execution_scope)?;
     let cgroups = Cgroups::open(
         &config.cgroup_root,
-        &config.workspace,
+        config.execution_scope,
+        config.workspace.as_deref(),
         config.state_dir.clone(),
         config.state_dir_identity,
     )?;
@@ -128,15 +127,7 @@ pub fn serve(config: &Path) -> io::Result<()> {
         workers: AtomicUsize::new(0),
     });
     launcher.probe()?;
-    let socket = &launcher.config.socket;
-    if socket
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == launcher.config.uid)
-    {
-        std::fs::remove_file(socket)?;
-    }
-    let listener = UnixListener::bind(socket)?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))?;
+    let listener = bind_listener(&launcher.config.socket, launcher.config.uid, launcher.config.execution_scope)?;
     let weak = Arc::downgrade(&launcher);
     std::thread::Builder::new()
         .name("harw-command-cleanup".into())
@@ -200,7 +191,7 @@ impl Launcher {
             .map_err(other)?;
         if outcome != Some(ExitOutcome::Exited(0)) {
             return Err(io::Error::other(
-                "operator command sandbox startup probe failed",
+                "operator command startup probe failed",
             ));
         }
         process.group.terminate()?;
@@ -279,16 +270,17 @@ impl Launcher {
         for read in [&stdout, &stderr] {
             fcntl_setfl(read, fcntl_getfl(read)? | OFlags::NONBLOCK)?;
         }
-        let (mut plan, setup) =
-            contained_plan(&self.cgroups, &group, self.config.uid, program, args)?;
-        plan.operator_command = Some(OperatorCommandSetup(setup.clone()));
-        let (process, trace) = spawn_contained(
+        let (plan, cwd) = launch_plan(
+            self.config.execution_scope, OwnerHostStdio::Pipes,
+            &self.cgroups, &group, self.config.uid, program, args,
+        )?;
+        let (process, trace) = spawn_traced(
             group,
             &self.cgroups,
             &self.config.trampoline,
             &self.config.profile.account,
             &plan,
-            &setup.workspace,
+            &cwd,
             |cmd| {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::from(out_write))

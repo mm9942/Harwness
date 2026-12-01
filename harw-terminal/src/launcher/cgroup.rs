@@ -9,20 +9,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use harw_job_exec::{
-    TERMINAL_CGROUP_LIMITS, TerminalCgroup, TerminalDirectoryIdentity as Identity,
-};
+use harw_job_exec::{OWNER_HOST_CWD, TERMINAL_CGROUP_LIMITS, TerminalCgroup, TerminalDirectoryIdentity as Identity};
 use harw_job_linux::{LinuxProcess, SignalKind, cgroup::CgroupV2Root};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use serde::{Deserialize, Serialize};
 
 use super::workspace;
-use crate::local::LauncherIdentity;
+use crate::{ExecutionScope, local::LauncherIdentity};
 use crate::state::{self, State};
 
 pub(super) struct Cgroups {
+    scope: ExecutionScope,
     root: OwnedFd,
     workspace_root: Option<OwnedFd>,
+    owner_cwd: Option<OwnedFd>,
     workspace_path: PathBuf,
     root_path: PathBuf,
     root_proc_path: String,
@@ -36,13 +36,16 @@ pub(super) struct Cgroups {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnedRecord {
+    #[serde(default, skip_serializing_if = "ExecutionScope::is_isolated")]
+    scope: ExecutionScope,
     boot: String,
     root: Identity,
     leaf: Option<Identity>,
     leaf_empty: bool,
     #[serde(default = "unproven_reap")]
     reap_pending: bool,
-    workspace_root: Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_root: Option<Identity>,
     workspace: Option<Identity>,
     #[serde(default, rename = "workspace_cleanup", skip_serializing)]
     _legacy_workspace_cleanup: bool,
@@ -57,7 +60,8 @@ fn unproven_reap() -> bool {
 impl Cgroups {
     pub(super) fn open(
         root: &Path,
-        work: &Path,
+        scope: ExecutionScope,
+        work: Option<&Path>,
         state_dir: PathBuf,
         state_identity: Identity,
     ) -> io::Result<Self> {
@@ -73,15 +77,23 @@ impl Cgroups {
         let state = State::open(state_dir, state_identity)?;
         let boot = state::boot_id()?;
         let cgroup_root = CgroupV2Root::open(root).map_err(other)?;
-        let workspace = open_workspace(work);
-        let (workspace_root, workspace_error) = match workspace {
-            Ok(dir) => (Some(dir), None),
-            Err(error) => (None, Some(error)),
+        let (workspace_root, owner_cwd, workspace_error) = match (scope, work) {
+            (ExecutionScope::Isolated, Some(path)) => match open_workspace(path) {
+                Ok(dir) => (Some(dir), None, None),
+                Err(error) => (None, None, Some(error)),
+            },
+            (ExecutionScope::OwnerHost, None) => match state::root_private_dir(Path::new(OWNER_HOST_CWD)) {
+                Ok(dir) => (None, Some(dir), None),
+                Err(error) => (None, None, Some(error)),
+            },
+            _ => return Err(io::Error::other("workspace does not match execution scope")),
         };
         let this = Self {
+            scope,
             root: cgroup_root.duplicate_fd()?,
             workspace_root,
-            workspace_path: work.into(),
+            owner_cwd,
+            workspace_path: work.unwrap_or(Path::new(OWNER_HOST_CWD)).into(),
             root_path: root.into(),
             root_proc_path: String::new(),
             boot,
@@ -120,9 +132,13 @@ impl Cgroups {
 
     pub(super) fn authority(&self) -> io::Result<LauncherIdentity> {
         let root = Identity::from_fd(&self.root)?;
-        let work = Identity::from_fd(self.workspace_root()?)?;
+        let (work, domain) = if self.scope == ExecutionScope::OwnerHost {
+            (self.owner_cwd_identity()?, "harw owner host launcher custody v1")
+        } else {
+            (Identity::from_fd(self.workspace_root()?)?, "harw terminal launcher custody v2")
+        };
         let (state_device, state_inode) = self.state.directory_ids();
-        let mut identity = blake3::Hasher::new_derive_key("harw terminal launcher custody v2");
+        let mut identity = blake3::Hasher::new_derive_key(domain);
         for number in [
             root.device,
             root.inode,
@@ -136,6 +152,16 @@ impl Cgroups {
         Ok(*identity.finalize().as_bytes())
     }
 
+    pub(super) fn owner_cwd_identity(&self) -> io::Result<Identity> {
+        let cwd = self.owner_cwd.as_ref().ok_or_else(|| io::Error::other("owner host cwd unavailable"))?;
+        let expected = Identity::from_fd(cwd)?;
+        let named = state::root_private_dir(Path::new(OWNER_HOST_CWD))?;
+        if expected != Identity::from_fd(&named)? {
+            return Err(io::Error::other("owner host cwd identity changed"));
+        }
+        Ok(expected)
+    }
+
     pub(super) fn state_dir(&self) -> PathBuf {
         self.state.trampoline_dir()
     }
@@ -146,6 +172,9 @@ impl Cgroups {
 
     pub(super) fn check_available(&self) -> io::Result<()> {
         self.check_state_path()?;
+        if self.scope == ExecutionScope::OwnerHost {
+            self.owner_cwd_identity()?;
+        }
         if !self.pending.lock().map_err(other)?.is_empty() {
             return Err(io::Error::other("terminal launcher cleanup pending"));
         }
@@ -222,19 +251,39 @@ impl Cgroups {
 
     fn cleanup_record(&self, id: &str, record: &mut OwnedRecord) -> io::Result<()> {
         let group = self.terminate_record(id, record)?;
+        if self.scope == ExecutionScope::OwnerHost {
+            // Startup owns the exclusive journal lock. The old supervisor
+            // cannot reap its orphaned children, but the verified cgroup is
+            // now empty. Gateway receipts still report uncertain outcomes.
+            record.reap_pending = false;
+        }
         self.finish_record(id, record, group.as_ref(), None)
     }
 
     fn terminate_record(&self, id: &str, record: &mut OwnedRecord) -> io::Result<Option<OwnedFd>> {
         let same_boot = record.boot == self.boot;
         let name = group_name(id);
+        if record.scope != self.scope || self.scope == ExecutionScope::OwnerHost
+            && (record.workspace_root.is_some() || record.workspace.is_some())
+        {
+            return Err(io::Error::other("terminal recovery execution scope changed"));
+        }
+        if self.scope == ExecutionScope::OwnerHost && record.complete
+            && record.root != Identity::from_fd(&self.root)?
+        {
+            // A completed, already-empty leaf belongs to the old root.
+            // It is safe to retire its metadata if no object uses that name.
+            return open_owned(&self.root, &name, None);
+        }
         // Terminate independently proven cgroup ownership even if workspace
         // validation or the original process reap will fail later.
         let group = verify_cgroup(&self.root, &name, record, same_boot)?;
         if let Some(group) = &group {
             if record.complete {
                 if populated(group)? {
-                    kill(group)?;
+                    if self.scope == ExecutionScope::Isolated {
+                        kill(group)?;
+                    }
                     return Err(io::Error::other(
                         "completed terminal cgroup was repopulated",
                     ));
@@ -256,26 +305,32 @@ impl Cgroups {
     ) -> io::Result<()> {
         require_reap_proof(record.boot == self.boot, record.reap_pending)?;
         let name = group_name(id);
-        if record.workspace_root != Identity::from_fd(self.workspace_root()?)? {
-            return Err(io::Error::other("terminal recovery workspace root changed"));
-        }
-        let reopened = if live_workspace.is_none() {
-            required_owned(self.workspace_root()?, &name, record.workspace)?
-        } else {
-            None
-        };
-        let work = live_workspace.or(reopened.as_ref());
-        if let Some(work) = work {
-            if !record.complete {
-                workspace::empty(work)?;
+        let workspace_present = if self.scope == ExecutionScope::Isolated {
+            let root = self.workspace_root()?;
+            if record.workspace_root != Some(Identity::from_fd(root)?) {
+                return Err(io::Error::other("terminal recovery workspace root changed"));
             }
-            check_named(self.workspace_root()?, &name, work)?;
-            workspace::verify_empty(work)?;
-        }
+            let reopened = if live_workspace.is_none() {
+                required_owned(root, &name, record.workspace)?
+            } else {
+                None
+            };
+            let work = live_workspace.or(reopened.as_ref());
+            if let Some(work) = work {
+                if !record.complete {
+                    workspace::empty(work)?;
+                }
+                check_named(root, &name, work)?;
+                workspace::verify_empty(work)?;
+            }
+            work.is_some()
+        } else {
+            false
+        };
         if let Some(group) = group {
             check_named(&self.root, &name, group)?;
         }
-        if group.is_none() && work.is_none() {
+        if group.is_none() && !workspace_present {
             return self.state.remove(id);
         }
         // Keep verified directories named and journaled. Linux directory unlink
@@ -295,12 +350,13 @@ impl Cgroups {
         }
         let name = group_name(id);
         let mut record = OwnedRecord {
+            scope: self.scope,
             boot: self.boot.clone(),
             root: Identity::from_fd(&self.root)?,
             leaf: None,
             leaf_empty: false,
             reap_pending: false,
-            workspace_root: Identity::from_fd(self.workspace_root()?)?,
+            workspace_root: self.workspace_root.as_ref().map(Identity::from_fd).transpose()?,
             workspace: None,
             _legacy_workspace_cleanup: false,
             complete: false,
@@ -316,15 +372,16 @@ impl Cgroups {
         let leaf = Identity::from_fd(&group)?;
         record.leaf = Some(leaf);
         self.state.put(id, &record)?;
-        mkdirat(self.workspace_root()?, name.as_str(), mode)?;
-        let work = openat(
-            self.workspace_root()?,
-            name.as_str(),
-            directory_flags(),
-            Mode::empty(),
-        )?;
-        record.workspace = Some(Identity::from_fd(&work)?);
-        self.state.put(id, &record)?;
+        let work = if self.scope == ExecutionScope::Isolated {
+            let work_root = self.workspace_root()?;
+            mkdirat(work_root, name.as_str(), mode)?;
+            let work = openat(work_root, name.as_str(), directory_flags(), Mode::empty())?;
+            record.workspace = Some(Identity::from_fd(&work)?);
+            self.state.put(id, &record)?;
+            Some(work)
+        } else {
+            None
+        };
         let placement = TerminalCgroup {
             root: record.root,
             leaf,
@@ -341,9 +398,11 @@ impl Cgroups {
             cleaned: false,
         };
         open_control(&owned.group, "cgroup.kill", OFlags::WRONLY)?;
-        for (name, value) in TERMINAL_CGROUP_LIMITS {
-            File::from(open_control(&owned.group, name, OFlags::WRONLY)?)
-                .write_all(value.as_bytes())?;
+        if self.scope == ExecutionScope::Isolated {
+            for (name, value) in TERMINAL_CGROUP_LIMITS {
+                File::from(open_control(&owned.group, name, OFlags::WRONLY)?)
+                    .write_all(value.as_bytes())?;
+            }
         }
         Ok(owned)
     }
@@ -359,12 +418,17 @@ impl Cgroups {
     fn names_absent(&self, id: &str) -> bool {
         let name = group_name(id);
         named_absent(&self.root, &name)
-            && self
+            && (self.scope == ExecutionScope::OwnerHost || self
                 .workspace_root()
-                .is_ok_and(|root| named_absent(root, &name))
+                .is_ok_and(|root| named_absent(root, &name)))
     }
 
     fn verify_tombstone(&self, id: &str, record: &OwnedRecord) -> io::Result<()> {
+        if record.scope != self.scope || self.scope == ExecutionScope::OwnerHost
+            && (record.workspace_root.is_some() || record.workspace.is_some())
+        {
+            return Err(io::Error::other("terminal tombstone execution scope changed"));
+        }
         let name = group_name(id);
         let same_boot = record.boot == self.boot;
         require_reap_proof(same_boot, record.reap_pending)?;
@@ -375,11 +439,14 @@ impl Cgroups {
                 "completed terminal cgroup was repopulated",
             ));
         }
-        if record.workspace_root != Identity::from_fd(self.workspace_root()?)? {
-            return Err(io::Error::other("terminal recovery workspace root changed"));
-        }
-        if let Some(work) = required_owned(self.workspace_root()?, &name, record.workspace)? {
-            workspace::verify_empty(&work)?;
+        if self.scope == ExecutionScope::Isolated {
+            let root = self.workspace_root()?;
+            if record.workspace_root != Some(Identity::from_fd(root)?) {
+                return Err(io::Error::other("terminal recovery workspace root changed"));
+            }
+            if let Some(work) = required_owned(root, &name, record.workspace)? {
+                workspace::verify_empty(&work)?;
+            }
         }
         Ok(())
     }
@@ -390,26 +457,33 @@ pub(super) struct OwnedCgroup<'a> {
     id: String,
     pub(super) name: String,
     group: OwnedFd,
-    work: OwnedFd,
+    work: Option<OwnedFd>,
     record: OwnedRecord,
     pub(super) placement: TerminalCgroup,
     cleaned: bool,
 }
 
 impl OwnedCgroup<'_> {
+    fn work(&self) -> io::Result<&OwnedFd> {
+        self.work.as_ref().ok_or_else(|| io::Error::other("isolated workspace unavailable"))
+    }
+
     pub(super) fn workspace(&self) -> io::Result<PathBuf> {
-        check_named(self.parent.workspace_root()?, &self.name, &self.work)?;
+        check_named(self.parent.workspace_root()?, &self.name, self.work()?)?;
         Ok(self.parent.workspace_path.join(&self.name))
     }
 
     pub(super) fn workspace_identity(&self) -> io::Result<Identity> {
-        Identity::from_fd(&self.work)
+        Identity::from_fd(self.work()?)
     }
 
     pub(super) fn seed_cleanup_probe(&self) -> io::Result<()> {
         // Prove the deployed launcher can drain the most restrictive directory
         // a lease can create, without receiving capabilities or broader access.
-        Ok(mkdirat(&self.work, ".cleanup-probe", Mode::empty())?)
+        if let Some(work) = &self.work {
+            mkdirat(work, ".cleanup-probe", Mode::empty())?;
+        }
+        Ok(())
     }
 
     pub(super) fn arm_child(&mut self) -> io::Result<()> {
@@ -454,7 +528,7 @@ impl OwnedCgroup<'_> {
                 &self.id,
                 &mut self.record,
                 Some(&self.group),
-                Some(&self.work),
+                self.work.as_ref(),
             )?;
             self.cleaned = true;
         }
@@ -691,8 +765,10 @@ fn recovery_fixture(base: &Path) -> io::Result<Cgroups> {
         rustix::fs::mkdir(path, Mode::RWXU)?;
     }
     Ok(Cgroups {
+        scope: ExecutionScope::Isolated,
         root: open(&group_dir, directory_flags(), Mode::empty())?,
         workspace_root: Some(open_workspace(&workspace_path)?),
+        owner_cwd: None,
         workspace_path,
         root_path: group_dir,
         root_proc_path: "/fixture".into(),
@@ -716,16 +792,38 @@ fn recovery_record(groups: &Cgroups, id: &str, reap_pending: bool) -> io::Result
     std::fs::write(group.join("cgroup.kill"), b"0")?;
     std::fs::write(group.join("cgroup.events"), b"populated 0\n")?;
     Ok(OwnedRecord {
+        scope: ExecutionScope::Isolated,
         boot: groups.boot.clone(),
         root: Identity::from_fd(&groups.root)?,
         leaf: Some(Identity::from_fd(File::open(group)?)?),
         leaf_empty: false,
         reap_pending,
-        workspace_root: Identity::from_fd(groups.workspace_root()?)?,
+        workspace_root: Some(Identity::from_fd(groups.workspace_root()?)?),
         workspace: Some(Identity::from_fd(File::open(work)?)?),
         _legacy_workspace_cleanup: false,
         complete: false,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn owner_host_recovery_refuses_to_kill_a_repopulated_completed_group() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut groups = recovery_fixture(directory.path())?;
+    let id = "abcdefabcdefabcdefabcdefabcdefab";
+    let mut record = recovery_record(&groups, id, false)?;
+    let group = groups.root_path.join(group_name(id));
+    record.scope = ExecutionScope::OwnerHost;
+    record.workspace_root = None;
+    record.workspace = None;
+    record.complete = true;
+    groups.scope = ExecutionScope::OwnerHost;
+    groups.workspace_root = None;
+    groups.state.put(id, &record)?;
+    std::fs::write(group.join("cgroup.events"), b"populated 1\n")?;
+    assert!(groups.retry_cleanup(id).is_err());
+    assert_eq!(std::fs::read(group.join("cgroup.kill"))?, b"0");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -737,7 +835,7 @@ fn restart_attempts_all_verified_kills_before_reporting_unresolved_custody() -> 
     let second = "22222222222222222222222222222222";
     let first_row = recovery_record(&groups, first, true)?;
     let mut second_row = recovery_record(&groups, second, false)?;
-    second_row.workspace_root = first_row.root;
+    second_row.workspace_root = Some(first_row.root);
     groups.state.put(first, &first_row)?;
     groups.state.put(second, &second_row)?;
     std::fs::write(directory.path().join("state/malformed.json"), b"{}")?;

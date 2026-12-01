@@ -190,6 +190,7 @@ async fn fleet_commit_executes_the_actual_fixed_c1_owner() -> TestResult {
             closed,
             Arc::new(|| true),
             Some(scope),
+            false,
         ));
         let offer = prepare(&mut client, &exact).await?;
         let receipt = offer.placement.receipt;

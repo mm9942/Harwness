@@ -75,6 +75,7 @@ impl Gateway {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let journal = state::fixture(dir.path().into())?;
         let profile = Profile {
+            execution_scope: ExecutionScope::Isolated,
             info: ProfileInfo {
                 id: "maintenance".into(),
                 account: "harw_command".into(),
@@ -86,6 +87,8 @@ impl Gateway {
         };
         let grants = TerminalGrantTable::new(1, vec![Self::grant(&owner)])?;
         let service = Arc::new(OperatorCommandService {
+            execution_scope: ExecutionScope::Isolated,
+            boot: None,
             node: owner.node.clone(),
             profiles: BTreeMap::from([(profile.info.id.clone(), profile)]),
             grants,
@@ -380,6 +383,7 @@ fn seed_owned_recovery(gateway: &Gateway) -> io::Result<String> {
         .lock()
         .map_err(|_| io::Error::other("fixture lock"))?;
     data.record.recovery = Some(Recovery {
+        boot: None,
         profile: gateway.service.profiles["maintenance"]
             .fingerprint()
             .map_err(|_| io::Error::other("fixture profile"))?,
@@ -454,6 +458,7 @@ fn recovery_visits_every_owned_lease_and_preserves_only_unconfirmed_custody() ->
             .lock()
             .map_err(|_| io::Error::other("fixture lock"))?;
         data.record.recovery = Some(Recovery {
+            boot: None,
             profile: profile
                 .fingerprint()
                 .map_err(|_| io::Error::other("fixture profile"))?,
@@ -716,9 +721,9 @@ fn command_profiles_require_distinct_launcher_accounts_even_with_distinct_socket
     other.info.id = "another".into();
     other.info.account = "some_other_account_label".into();
     other.socket = other.socket.with_file_name("another-launcher.sock");
-    assert!(indexed_profiles(vec![original.clone(), other.clone()], 5555).is_err());
+    assert!(indexed_profiles(vec![original.clone(), other.clone()], 5555, ExecutionScope::Isolated).is_err());
     other.launcher_uid += 1;
-    assert_eq!(indexed_profiles(vec![original, other], 5555)?.len(), 2);
+    assert_eq!(indexed_profiles(vec![original, other], 5555, ExecutionScope::Isolated)?.len(), 2);
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! Fixed-profile launcher. Run under the provisioned, unprivileged shell UID.
+//! Fixed-profile launcher running under its provisioned account.
 
 mod cgroup;
 pub mod operator_command;
@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use harw_job_core::{EnforcementState, ExitOutcome};
 use harw_job_exec::{
-    CgroupJoin, ExecPlanV1, TerminalDirectoryIdentity, TerminalSetup, TerminalTrace,
-    TrampolineCommand,
+    CgroupJoin, ExecPlanV1, OWNER_HOST_CWD, OwnerHostSetup, OwnerHostStdio,
+    TerminalDirectoryIdentity, TerminalSetup, TerminalTrace, TrampolineCommand, unsandboxed_report,
 };
 use harw_job_linux::{
     LinuxProcess, ProcessError, RlimitResource, RlimitSet, RlimitValue, SignalKind,
@@ -31,7 +31,7 @@ use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 use serde::Deserialize;
 
-use crate::{local, state};
+use crate::{ExecutionScope, local, state};
 use cgroup::{Cgroups, OwnedCgroup};
 use leases::Leases;
 
@@ -43,13 +43,15 @@ const MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    execution_scope: ExecutionScope,
     uid: u32,
     gateway_uid: u32,
     account: String,
     program: PathBuf,
     args: Vec<String>,
     probe_args: Vec<String>,
-    workspace: PathBuf,
+    workspace: Option<PathBuf>,
     cgroup_root: PathBuf,
     state_dir: PathBuf,
     state_dir_identity: TerminalDirectoryIdentity,
@@ -66,24 +68,27 @@ impl Config {
         }
         let config: Self = serde_json::from_slice(&bytes)?;
         let caller = rustix::process::geteuid().as_raw();
-        if config.uid == 0
+        if !config.execution_scope.permits_uid_pair(config.gateway_uid, caller)
             || config.uid != caller
             || rustix::process::getuid().as_raw() != caller
-            || config.gateway_uid == 0
-            || config.gateway_uid == caller
             || !state::valid_profile(&config.account)
             || !valid_args(&config.args)
             || config.probe_args.is_empty()
             || !valid_args(&config.probe_args)
             || !config.socket.is_absolute()
-            || config.state_dir.starts_with(&config.workspace)
-            || config.socket.starts_with(&config.workspace)
-            || config.workspace.starts_with(&config.state_dir)
+            || !workspace_config_valid(config.execution_scope, config.workspace.as_deref(), &config.state_dir, &config.socket)
             || ["/usr", "/bin", "/lib", "/lib64"]
                 .iter()
                 .any(|root| config.state_dir.starts_with(root) || config.socket.starts_with(root))
         {
             return Err(io::Error::other("invalid terminal launcher profile"));
+        }
+        if config.execution_scope == ExecutionScope::OwnerHost {
+            if config.account != "root" {
+                return Err(io::Error::other("owner host terminal must use the root account"));
+            }
+            state::root_private_dir(&config.state_dir)?;
+            local::check_owner_socket_path(&config.socket)?;
         }
         Ok(config)
     }
@@ -111,20 +116,14 @@ struct Launcher {
 }
 
 /// Serve the one fixed profile defined in the root-owned configuration file.
-/// The OS service manager must run this binary under that profile's account.
+/// The service manager runs this binary under the configured profile account.
 pub fn serve(config: &Path) -> io::Result<()> {
     let config = Config::read(config)?;
-    rustix::thread::set_no_new_privs(true)?;
-    if harw_job_linux::capabilities::drop_capabilities(&[], true).map_err(other)?
-        != EnforcementState::Enforced
-    {
-        return Err(io::Error::other(
-            "terminal launcher capabilities were not dropped",
-        ));
-    }
+    prepare_launcher_account(config.execution_scope)?;
     let cgroups = Cgroups::open(
         &config.cgroup_root,
-        &config.workspace,
+        config.execution_scope,
+        config.workspace.as_deref(),
         config.state_dir.clone(),
         config.state_dir_identity,
     )?;
@@ -136,15 +135,7 @@ pub fn serve(config: &Path) -> io::Result<()> {
         sessions: AtomicUsize::new(0),
         leases: std::sync::Mutex::new(Leases::new()),
     });
-    let socket = &launcher.config.socket;
-    if socket
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == launcher.config.uid)
-    {
-        std::fs::remove_file(socket)?;
-    }
-    let listener = UnixListener::bind(socket)?;
-    std::fs::set_permissions(socket, Permissions::from_mode(0o660))?;
+    let listener = bind_listener(&launcher.config.socket, launcher.config.uid, launcher.config.execution_scope)?;
     let weak = Arc::downgrade(&launcher);
     std::thread::Builder::new()
         .name("harw-terminal-cleanup".into())
@@ -233,7 +224,7 @@ impl Launcher {
         process.finish()?;
         if !passed {
             return Err(io::Error::other(
-                "configured terminal program failed its sandbox startup probe",
+                "configured terminal program failed its startup probe",
             ));
         }
         Ok(())
@@ -263,7 +254,7 @@ impl Launcher {
         socket.set_write_timeout(Some(local::OPEN_TIMEOUT))?;
         let mut opcode = [0];
         socket.read_exact(&mut opcode)?;
-        if opcode == [local::PROBE] {
+        if opcode == [local::probe_opcode(self.config.execution_scope)] {
             self.check_ready()?;
             socket.write_all(&[local::READY])?;
             return socket.write_all(&self.authority);
@@ -326,6 +317,12 @@ impl Launcher {
         }
         self.cgroups.check_state_path()?;
         local::send_pty(socket, &master)?;
+        if self.config.execution_scope == ExecutionScope::OwnerHost {
+            socket.read_exact(&mut decision)?;
+            if decision != [local::RELEASE] {
+                return Err(io::Error::other("owner host terminal release was not authorized"));
+            }
+        }
         self.leases.lock().map_err(other)?.release(id, || {
             self.cgroups.check_state_path()?;
             if socket_cancelled_before_release(socket)? {
@@ -364,14 +361,14 @@ impl Launcher {
     ) -> io::Result<(Process<'_>, TerminalTrace, OwnedFd)> {
         let group = self.cgroups.create(id)?;
         let (master, slave) = open_pty(size)?;
-        let (mut plan, setup) = contained_plan(
+        let (plan, cwd) = launch_plan(
+            self.config.execution_scope, OwnerHostStdio::Pty,
             &self.cgroups, &group, self.config.uid, &self.config.program,
             shell_arguments(&self.config.program, args),
         )?;
-        plan.terminal = Some(setup.clone());
-        let (process, trace) = spawn_contained(
+        let (process, trace) = spawn_traced(
             group, &self.cgroups, &self.config.trampoline, &self.config.account,
-            &plan, &setup.workspace,
+            &plan, &cwd,
             |command| {
                 command.env("TERM", "xterm-256color")
                     .stdin(Stdio::from(slave.try_clone()?))
@@ -382,6 +379,79 @@ impl Launcher {
         )?;
         Ok((process, trace, master))
     }
+}
+
+fn workspace_config_valid(scope: ExecutionScope, workspace: Option<&Path>, state: &Path, socket: &Path) -> bool {
+    match (scope, workspace) {
+        (ExecutionScope::Isolated, Some(work)) => {
+            !state.starts_with(work) && !socket.starts_with(work) && !work.starts_with(state)
+        }
+        (ExecutionScope::OwnerHost, None) => state != Path::new(OWNER_HOST_CWD),
+        _ => false,
+    }
+}
+
+fn prepare_launcher_account(scope: ExecutionScope) -> io::Result<()> {
+    if scope == ExecutionScope::Isolated {
+        rustix::thread::set_no_new_privs(true)?;
+        if harw_job_linux::capabilities::drop_capabilities(&[], true).map_err(other)?
+            != EnforcementState::Enforced
+        {
+            return Err(io::Error::other("launcher capabilities were not dropped"));
+        }
+    }
+    Ok(())
+}
+
+fn bind_listener(socket: &Path, uid: u32, scope: ExecutionScope) -> io::Result<UnixListener> {
+    if scope == ExecutionScope::OwnerHost {
+        local::check_owner_socket_path(socket)?;
+    }
+    if socket.symlink_metadata().is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == uid) {
+        if scope == ExecutionScope::OwnerHost {
+            match UnixStream::connect(socket) {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+                _ => return Err(io::Error::other("owner host launcher socket is already in use")),
+            }
+        }
+        std::fs::remove_file(socket)?;
+    }
+    let listener = UnixListener::bind(socket)?;
+    let mode = if scope == ExecutionScope::OwnerHost { 0o600 } else { 0o660 };
+    std::fs::set_permissions(socket, Permissions::from_mode(mode))?;
+    Ok(listener)
+}
+
+fn launch_plan(
+    scope: ExecutionScope,
+    stdio: OwnerHostStdio,
+    cgroups: &Cgroups,
+    group: &OwnedCgroup<'_>,
+    uid: u32,
+    program: &Path,
+    args: Vec<String>,
+) -> io::Result<(ExecPlanV1, PathBuf)> {
+    if scope == ExecutionScope::OwnerHost {
+        let mut plan = ExecPlanV1::new(program).with_args(args).with_cgroup(CgroupJoin {
+            root: cgroups.root().into(),
+            relative: group.name.clone(),
+            limits: None,
+        });
+        plan.owner_host = Some(OwnerHostSetup {
+            supervisor_pid: std::process::id(),
+            cgroup: group.placement.clone(),
+            cwd_identity: cgroups.owner_cwd_identity()?,
+            stdio,
+        });
+        return Ok((plan, PathBuf::from(OWNER_HOST_CWD)));
+    }
+    let (mut plan, setup) = contained_plan(cgroups, group, uid, program, args)?;
+    let cwd = setup.workspace.clone();
+    match stdio {
+        OwnerHostStdio::Pty => plan.terminal = Some(setup),
+        OwnerHostStdio::Pipes => plan.operator_command = Some(harw_job_exec::OperatorCommandSetup(setup)),
+    }
+    Ok((plan, cwd))
 }
 
 fn contained_plan(
@@ -413,7 +483,7 @@ fn contained_plan(
     Ok((plan, setup))
 }
 
-fn spawn_contained<'a>(
+fn spawn_traced<'a>(
     mut group: OwnedCgroup<'a>,
     cgroups: &Cgroups,
     trampoline: &Path,
@@ -430,7 +500,7 @@ fn spawn_contained<'a>(
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8")
             .env("HOME", workspace)
-            .env("TMPDIR", workspace)
+            .env("TMPDIR", if plan.owner_host.is_some() { Path::new("/tmp") } else { workspace })
             .env("HISTFILE", "/dev/null")
             .env("HISTSIZE", "0")
             .env("HISTFILESIZE", "0")
@@ -454,11 +524,16 @@ fn spawn_contained<'a>(
             finished: false,
         };
         let trace = TerminalTrace::wait_prepared(process.child()?, Duration::from_secs(1))?;
-        let fully_enforced = launch.read_report().map_err(other)?.is_some_and(|report| {
+        let setup_proven = launch.read_report().map_err(other)?.is_some_and(|report| {
+            if plan.owner_host.is_some() {
+                // The traced stop witnesses successful root/cwd/stdio/placement checks.
+                // The sandbox report records the deliberately unrestricted policy.
+                return report == unsandboxed_report();
+            }
             [report.filesystem, report.resource_limits, report.no_new_privs, report.capabilities, report.network]
                 .iter().all(|state| *state == EnforcementState::Enforced)
         });
-        if !fully_enforced {
+        if !setup_proven {
             return Err(io::Error::other("launch trampoline did not prove setup"));
         }
         Ok((process, trace))

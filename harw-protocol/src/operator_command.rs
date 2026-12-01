@@ -11,6 +11,8 @@ pub const MAX_CONTROL_BYTES: usize = 32 * 1024;
 pub const MAX_PROFILES: usize = 8;
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_BLOCK_BYTES: usize = 4096;
+pub const OWNER_HOST_PROFILE: &str = "owner-root";
+pub const OWNER_HOST_CWD: &str = "/root";
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -35,13 +37,30 @@ impl fmt::Debug for CommandSpec {
 
 impl CommandSpec {
     pub fn digest(&self) -> Result<[u8; 32], Refusal> {
-        if !valid_selector(&self.profile) || !valid_selector(&self.cwd) || !valid_argv(&self.argv) {
+        if !valid_profile_cwd(&self.profile, &self.cwd) || !valid_argv(&self.argv) {
             return Err(Refusal::Invalid);
         }
         let data = serde_json::to_vec(self).map_err(|_| Refusal::Invalid)?;
         let digest = blake3::derive_key("harw human operator command spec v1", &data);
         Ok(digest)
     }
+}
+
+/// Whether an identifier is reserved for an explicitly reviewed host profile.
+#[must_use]
+pub fn is_owner_host_profile(id: &str) -> bool {
+    id == OWNER_HOST_PROFILE || id.starts_with("owner-root-")
+}
+
+/// Validate the profile/cwd pair carried by command specs, receipts and status.
+#[must_use]
+pub fn valid_profile_cwd(profile: &str, cwd: &str) -> bool {
+    valid_selector(profile)
+        && if is_owner_host_profile(profile) {
+            profile != "owner-root-" && cwd == OWNER_HOST_CWD
+        } else {
+            valid_selector(cwd)
+        }
 }
 
 pub fn valid_selector(value: &str) -> bool {
@@ -140,9 +159,9 @@ impl fmt::Debug for ProfileInfo {
 
 impl ProfileInfo {
     pub fn is_valid(&self) -> bool {
-        valid_selector(&self.id)
-            && valid_selector(&self.account)
-            && valid_selector(&self.cwd)
+        valid_selector(&self.account)
+            && (self.account == "root") == is_owner_host_profile(&self.id)
+            && valid_profile_cwd(&self.id, &self.cwd)
             && valid_argv(&self.argv)
     }
 
@@ -155,10 +174,12 @@ impl ProfileInfo {
             return Err(Refusal::Invalid);
         }
         let data = serde_json::to_vec(self).map_err(|_| Refusal::Invalid)?;
-        Ok(blake3::derive_key(
-            "harw fixed operator command launcher profile v1",
-            &data,
-        ))
+        let domain = if is_owner_host_profile(&self.id) {
+            "harw owner host fixed operator command launcher profile v1"
+        } else {
+            "harw fixed operator command launcher profile v1"
+        };
+        Ok(blake3::derive_key(domain, &data))
     }
 }
 
@@ -200,8 +221,7 @@ pub struct CommandStatus {
 impl CommandStatus {
     pub fn is_valid(&self) -> bool {
         self.receipt.is_valid()
-            && valid_selector(&self.profile)
-            && valid_selector(&self.cwd)
+            && valid_profile_cwd(&self.profile, &self.cwd)
             && self.stdout_bytes <= MAX_OUTPUT_BYTES as u64
             && self.stderr_bytes <= MAX_OUTPUT_BYTES as u64
             && match (self.state, self.exit_code, self.signal) {
