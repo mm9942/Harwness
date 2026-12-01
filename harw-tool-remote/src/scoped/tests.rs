@@ -25,9 +25,16 @@ struct Gateway {
     calls_seen: Mutex<HashSet<ToolCallId>>,
     cancels: Mutex<Vec<ToolCallId>>,
     cancel_observed: tokio::sync::Notify,
+    cancel_gate: Option<CancelGate>,
     closed: AtomicBool,
     newer_grant: AtomicBool,
     stalled: AtomicBool,
+}
+
+#[derive(Default)]
+struct CancelGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 impl Gateway {
@@ -39,6 +46,7 @@ impl Gateway {
             calls_seen: Mutex::default(),
             cancels: Mutex::default(),
             cancel_observed: tokio::sync::Notify::new(),
+            cancel_gate: None,
             closed: AtomicBool::new(false),
             newer_grant: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
@@ -100,6 +108,10 @@ impl AgentToolPort for Gateway {
 
     fn cancel_bound_tool(&self, params: ToolCancelParams) -> PortFuture<'_, ()> {
         Box::pin(async move {
+            if let Some(gate) = &self.cancel_gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
             self.cancels
                 .lock()
                 .map_err(|_| PortError::Protocol("fixture cancels poisoned".into()))?
@@ -438,6 +450,67 @@ fn dropping_a_model_call_off_runtime_cancels_the_scoped_wire_id() -> TestResult 
     assert_eq!(wire.calls.load(Ordering::Acquire), 1);
     drop(caller);
     drop(execute);
+    owner.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), wire.cancel_observed.notified()).await
+    })?;
+    let seen = wire
+        .calls_seen
+        .lock()
+        .map_err(|_| "fixture calls poisoned")?;
+    let cancelled = wire
+        .cancels
+        .lock()
+        .map_err(|_| "fixture cancels poisoned")?;
+    assert_eq!(cancelled.len(), 1);
+    assert!(seen.contains(&cancelled[0]));
+    assert_ne!(cancelled[0], call.id);
+    Ok(())
+}
+
+#[test]
+fn dropping_after_the_cancel_token_wins_keeps_the_scoped_cancel() -> TestResult {
+    let owner = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let caller = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (target, catalog) = catalog()?;
+    let mut gateway = Gateway::new(catalog, ResultTrust::Untrusted);
+    gateway.cancel_gate = Some(CancelGate::default());
+    gateway.stalled.store(true, Ordering::Release);
+    let wire = Arc::new(gateway);
+    let gate = wire.cancel_gate.as_ref().ok_or("missing cancel gate")?;
+    let client = owner.block_on(ScopedToolClient::connect(wire.clone(), &target))?;
+    let provider = RemoteToolProvider::from_scoped_client(Arc::new(client), "private")?;
+    let name = ToolName::new(*provider.tool_names().first().ok_or("no scoped tool")?);
+    let executor = provider.executor(&name).ok_or("no scoped executor")?;
+    let cancel = harw_types::cancel::CancelToken::new();
+    let context = crate::tests::make_ctx("scoped-token-cancel")?.with_cancel(cancel.clone());
+    let call = ToolCall {
+        id: "call_text_0".try_into()?,
+        name,
+        arguments: json!({"path":"readme"}),
+    };
+    let mut execute = executor.execute(&context, &call);
+    caller.block_on(std::future::poll_fn(|cx| {
+        assert!(execute.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    }));
+    assert_eq!(wire.calls.load(Ordering::Acquire), 1);
+    cancel.cancel(harw_types::cancel::CancelReason::User);
+    caller.block_on(std::future::poll_fn(|cx| {
+        let _ = execute.as_mut().poll(cx);
+        std::task::Poll::Ready(())
+    }));
+    owner.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), gate.started.notified()).await
+    })?;
+    // The port reached the same blocking point as a full wire queue. Core
+    // can now abort its own task before the cancel has been submitted.
+    drop(execute);
+    gate.release.notify_one();
     owner.block_on(async {
         tokio::time::timeout(Duration::from_secs(3), wire.cancel_observed.notified()).await
     })?;
