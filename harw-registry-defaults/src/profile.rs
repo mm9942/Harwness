@@ -2999,6 +2999,18 @@ impl ToolProvider for RestrictedToolProvider {
         self.inner.executor(name)
     }
 
+    fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+        self.allows(name.as_str()).then(|| self.inner.model_tool_spec(name)).flatten()
+    }
+
+    fn activation_name(&self, name: &ToolName) -> Option<&str> {
+        self.allows(name.as_str()).then(|| self.inner.activation_name(name)).flatten()
+    }
+
+    fn tool_source_is_current(&self) -> bool {
+        self.inner.tool_source_is_current()
+    }
+
     /// Gibt die Parallelitätszusage des inneren Providers weiter.
     ///
     /// # Rückgabe

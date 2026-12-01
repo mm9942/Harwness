@@ -10,8 +10,9 @@ rust-version.workspace = true
 
 [features]
 # Tungstenite 0.30 traces raw binary frame payloads. An executable handling
-# terminal I/O must compile the dependency's payload logging out.
-terminal-wire = ["dep:log", "log/max_level_info", "log/release_max_level_info"]
+# private frames must compile the dependency's payload logging out.
+private-payload-logs = ["dep:log", "log/max_level_info", "log/release_max_level_info"]
+terminal-wire = ["private-payload-logs"]
 
 [dependencies]
 log = { version = "0.4", default-features = false, optional = true }
@@ -25,6 +26,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util"] 
 # 0.30 line the lockfile already carries through thirtyfour. No TLS/connect
 # features: TLS and identity come from the underlying transport.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+zeroize = "1.9.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

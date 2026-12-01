@@ -60,6 +60,8 @@ mod media;
 mod session;
 mod tool;
 
+#[cfg(feature = "agent-tools")]
+mod agent_tools;
 #[cfg(feature = "remote")]
 mod node_credentials;
 #[cfg(feature = "remote")]
@@ -72,6 +74,14 @@ mod remote_node;
 mod remote_profile;
 #[cfg(feature = "remote")]
 mod remote_source;
+#[cfg(feature = "operator-command")]
+mod operator_command;
+#[cfg(feature = "operator-command")]
+pub use operator_command::{
+    OperatorCommandChannel, OperatorCommandClient, OperatorCommandConnection, OperatorCommandError,
+    OperatorCommandEvent, OperatorCommandIntent, OperatorCommandOutput, OperatorCommandProfile,
+    OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, operator_command_text,
+};
 #[cfg(feature = "terminal")]
 mod terminal;
 
@@ -98,6 +108,11 @@ pub use session::{
 };
 pub use tool::{ContextItem, ContextSource, FnTool, Tool, ToolContext, ToolError};
 
+#[cfg(feature = "agent-tools")]
+pub use agent_tools::{
+    AgentRuntimeProof, AgentTool, AgentToolCall, AgentToolContext, AgentToolDescriptor,
+    AgentToolProfile, AgentToolResult, AgentToolSession, AgentToolTarget, AgentToolTrust, InternalServiceSigner,
+};
 #[cfg(feature = "remote")]
 pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
 #[cfg(feature = "remote")]

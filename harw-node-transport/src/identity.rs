@@ -17,8 +17,9 @@ use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use harw_types::{ContentDigest, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::authhub_signer::wrap_transcript;
+use crate::authhub_signer::wrap;
 use crate::error::{PinError, SignerError, VerifyError};
+use harw_dod_encrypt::SignPurpose;
 
 /// Length of a raw (FIPS 204) ML-DSA-65 public key.
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1952;
@@ -78,7 +79,14 @@ pub fn enrollment_proof_message(
     public_key: &[u8],
     label: &str,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ENROLLMENT_PROOF_DOMAIN.len() + 16 + nonce.len() + public_key.len() + node_id.len() + label.len());
+    let mut out = Vec::with_capacity(
+        ENROLLMENT_PROOF_DOMAIN.len()
+            + 16
+            + nonce.len()
+            + public_key.len()
+            + node_id.len()
+            + label.len(),
+    );
     out.extend_from_slice(ENROLLMENT_PROOF_DOMAIN);
     for field in [nonce, node_id.as_bytes(), public_key, label.as_bytes()] {
         out.extend_from_slice(&(u32::try_from(field.len()).unwrap_or(u32::MAX)).to_be_bytes());
@@ -125,7 +133,7 @@ pub trait NodeVerifier: Send + Sync {
 #[doc(hidden)]
 pub struct SealedPeerVerifier<'a> {
     pins: &'a PinnedPeers,
-    wrapped: bool,
+    purpose: Option<SignPurpose>,
 }
 
 impl SealedPeerVerifier<'_> {
@@ -136,13 +144,13 @@ impl SealedPeerVerifier<'_> {
         self.pins.keys.get(node).is_some_and(|key| key == expected)
     }
 
-    pub(crate) fn with_transcript_wrapper(mut self) -> Option<Self> {
+    pub(crate) fn with_transcript_wrapper(mut self, purpose: SignPurpose) -> Option<Self> {
         // A wrapper recognises the raw handshake domain. Do not collapse
         // arbitrarily nested wrappers to a different verification policy.
-        if self.wrapped {
+        if self.purpose.is_some() {
             return None;
         }
-        self.wrapped = true;
+        self.purpose = Some(purpose);
         Some(self)
     }
 
@@ -153,9 +161,10 @@ impl SealedPeerVerifier<'_> {
         signature: &[u8],
     ) -> Result<[u8; 32], VerifyError> {
         let wrapped;
-        let input = if self.wrapped {
-            wrapped =
-                wrap_transcript(transcript).map_err(|_| VerifyError::BadSignature(node.clone()))?;
+        let input = if let Some(purpose) = self.purpose {
+            wrapped = wrap(transcript, purpose)
+                .map_err(|_| VerifyError::BadSignature(node.clone()))?
+                .into_bytes();
             wrapped.as_slice()
         } else {
             transcript
@@ -176,7 +185,9 @@ pub(crate) fn verify_peer_signature(
 ) -> Result<Option<[u8; 32]>, VerifyError> {
     if let Some(sealed) = verifier.sealed_peer_verifier() {
         // A refusal here is definitive; never try an alternate verifier.
-        sealed.verify_and_fingerprint(node, transcript, signature).map(Some)
+        sealed
+            .verify_and_fingerprint(node, transcript, signature)
+            .map(Some)
     } else {
         // Preserve ordinary handshake use with a custom verifier, but such
         // a verification result cannot mint an owner-process witness.
@@ -320,7 +331,7 @@ impl NodeVerifier for PinnedPeers {
     fn sealed_peer_verifier(&self) -> Option<SealedPeerVerifier<'_>> {
         Some(SealedPeerVerifier {
             pins: self,
-            wrapped: false,
+            purpose: None,
         })
     }
 }

@@ -10,16 +10,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::frame_requester::FrameRequester;
 
-use super::super::Action;
+use super::capture::{Capture, QueuedAction};
+use super::opening::Opening;
 use super::{Operation, Start, TerminalConnectionFactory, TerminalSource};
-
-pub(super) struct Opening {
-    pub(super) request: String,
-    pub(super) node: String,
-    pub(super) profile: String,
-    pub(super) account: String,
-    pub(super) displayed: Option<oneshot::Sender<()>>,
-}
 
 pub(super) enum Update {
     Opening(Opening),
@@ -35,11 +28,13 @@ pub(super) enum Update {
     },
     Receipt(TerminalSnapshot),
     Event(TerminalEvent),
+    InputDiscarded,
     End(String),
 }
 
 pub(super) struct Worker {
-    pub(super) actions: mpsc::Receiver<Action>,
+    pub(super) actions: mpsc::Receiver<QueuedAction>,
+    pub(super) capture: Capture,
     pub(super) updates: mpsc::Sender<Update>,
     pub(super) wake: FrameRequester,
 }
@@ -99,6 +94,7 @@ impl Worker {
                     node: connection.authenticated_node().to_string(),
                     profile,
                     account,
+                    size,
                     displayed: Some(displayed),
                 }))
                 .await?;
@@ -160,7 +156,11 @@ impl Worker {
             tokio::select! {
                 action = self.actions.recv(), if !connection.has_pending() => {
                     let Some(action) = action else { return Ok(()) };
-                    action.send(&mut connection).await?;
+                    if let Some(action) = action.take_current(&self.capture) {
+                        action.send(&mut connection).await?;
+                    } else {
+                        self.emit(Update::InputDiscarded).await?;
+                    }
                 }
                 event = connection.next_event() => {
                     let event = event.map_err(|error| error.to_string())?;

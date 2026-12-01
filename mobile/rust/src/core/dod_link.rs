@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use harw_protocol::session_wire::HelloAck;
-use harw_session_remote::RemotePort;
+use harw_session_remote::{ConnectFailureKind, RemotePort};
+
+use super::route::DodChannelLease;
 use tokio::sync::Mutex;
 
 use super::{
@@ -20,7 +22,13 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub(super) struct DodLink {
     generation: u64,
     profile: ValidatedProfile,
-    port: Mutex<Option<RemotePort>>,
+    connection: Mutex<DodConnection>,
+}
+
+#[derive(Default)]
+struct DodConnection {
+    port: Option<RemotePort>,
+    lease: DodChannelLease,
 }
 
 impl DodLink {
@@ -36,9 +44,11 @@ impl DodLink {
             return None;
         }
         Some(Self {
-            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            generation: NEXT_GENERATION
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+                .ok()?,
             profile: profile.clone(),
-            port: Mutex::new(None),
+            connection: Mutex::new(DodConnection::default()),
         })
     }
 
@@ -49,7 +59,7 @@ impl DodLink {
 
 impl Drop for DodLink {
     fn drop(&mut self) {
-        retire(self.port.get_mut());
+        retire(&mut self.connection.get_mut().port);
     }
 }
 
@@ -124,24 +134,38 @@ impl MobileCore {
         options.features = DOD_FEATURES.iter().map(|name| (*name).to_owned()).collect();
         self.run(async move {
             let dod = link.dod.as_ref().ok_or(MobileError::Disconnected)?;
-            let mut slot = dod.port.try_lock().map_err(|_| MobileError::Busy {
+            let mut connection = dod.connection.try_lock().map_err(|_| MobileError::Busy {
                 detail: "DoD request already in progress".into(),
             })?;
-            if let Some(port) = slot.as_ref() {
+            if let Some(port) = connection.port.as_ref() {
                 report_bearer_revocation(&link, port)?;
+                if port.connection().route_retired() {
+                    retire(&mut connection.port);
+                }
             }
-            if slot.is_none() {
+            if connection.port.is_none() {
                 // This is a separate WS stream over the same protected/shared
                 // Arti client, with the original node pin and device key.
                 let connected = tokio::select! {
                     biased;
                     () = link.stop.cancelled() => return Err(MobileError::Disconnected),
                     result = tokio::time::timeout(DIAL_DEADLINE, shared.dialer.connect_dod_session(
-                        &dod.profile, &local, options,
+                        &dod.profile, &local, options, dod.generation(), &link.stop, &mut connection.lease,
                     )) => result,
                 }
-                .map_err(|_| unavailable())?
                 .map_err(|_| unavailable())?;
+                let connected = match connected {
+                    Ok(connected) => connected,
+                    Err(error) => match error.kind() {
+                        ConnectFailureKind::AuthorityRevoked if shared.state().same_link(&link) => {
+                            link.fail(LinkIssue::revoked());
+                            return Err(MobileError::Revoked);
+                        }
+                        ConnectFailureKind::AuthorityDenied | ConnectFailureKind::UnsupportedRoute => return Err(denied()),
+                        ConnectFailureKind::Cancelled => return Err(MobileError::Disconnected),
+                        _ => return Err(unavailable()),
+                    },
+                };
                 let hello = connected.hello_ack();
                 if hello.host_epoch != link.backend.host_epoch()
                     || !has_feature(hello, features::DOD_READ_V1)
@@ -149,10 +173,10 @@ impl MobileCore {
                     connected.abort_transport();
                     return Err(denied());
                 }
-                *slot = Some(RemotePort::new(connected));
+                connection.port = Some(RemotePort::from_shared(connected));
             }
 
-            let port = slot.as_ref().ok_or_else(unavailable)?;
+            let port = connection.port.as_ref().ok_or_else(unavailable)?;
             let hello = port.connection().hello_ack();
             if !has_feature(hello, feature) {
                 return Err(denied());
@@ -168,19 +192,19 @@ impl MobileCore {
                 // This RPC error can describe just the optional feature.
                 Ok(Err(PortError::Revoked)) => Err(denied()),
                 Ok(Err(error @ (PortError::Transport(_) | PortError::Protocol(_)))) => {
-                    retire(&mut slot);
+                    retire(&mut connection.port);
                     Err(error.into())
                 }
                 Ok(Err(error)) => Err(error.into()),
                 Err(_) => {
                     // Dropping the optional stream bounds pending allocations
                     // without deleting live request IDs from the main session.
-                    retire(&mut slot);
+                    retire(&mut connection.port);
                     Err(unavailable())
                 }
             };
             if !shared.state().same_link(&link) {
-                retire(&mut slot);
+                retire(&mut connection.port);
                 return Err(MobileError::Disconnected);
             }
             result

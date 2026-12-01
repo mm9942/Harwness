@@ -882,6 +882,7 @@ mod authenticated_connector {
         assert_eq!(one.authenticated_node(), Some(a.node_id()));
         assert_eq!(two.authenticated_node(), Some(b.node_id()));
         let witness = server_a.witnesses.recv().await.ok_or("missing HTTP witness")?;
+        tokio::time::timeout(WAIT, witness.retired()).await?;
         assert!(!witness.is_live(), "old HTTP proof witness survived upgrade");
         let one = RemotePort::new(one);
         let two = RemotePort::new(two);

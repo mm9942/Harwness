@@ -26,11 +26,14 @@ path = "src/main.rs"
 default = []
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
-onion = ["harw-session-remote/onion", "harw-node-listener/onion-files", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
+onion = ["dep:harw-tool-remote", "harw-session-remote/onion", "harw-node-listener/onion-files", "harw-node-listener/onion-internal", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
 # The authenticated Onion terminal additionally needs an explicit fixed launcher policy.
 onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
 # Terminal client over a separate pinned Tor circuit, without gateway ingress.
 onion-terminal-client = ["harw-session-remote/onion", "harw-session-remote/terminal", "harw-tui/onion-terminal"]
+# Fixed human commands over the pinned client-plane service.
+onion-operator-command = ["onion", "onion-operator-command-client", "dep:harw-terminal", "harw-node-listener/onion-operator-command"]
+onion-operator-command-client = ["dep:harwness-sdk", "harwness-sdk/operator-command"]
 # Optional exact Root-Hub placement and owner process proof. Default-off at startup.
 direct-owner-placement = [
     "dep:harw-cloud-gateway",
@@ -105,6 +108,7 @@ harw-ops = { path = "../harw-ops" }
 harw-sandbox = { path = "../harw-sandbox" }
 harw-tui = { path = "../harw-tui" }
 harw-memory = { path = "../harw-memory" }
+harw-tool-remote = { path = "../harw-tool-remote", optional = true }
 harw-types = { path = "../harw-types" }
 harw-extension-api = { path = "../harw-extension-api" }
 # Exact-source WorkDriver collection tool and retained execution context.
@@ -196,6 +200,7 @@ harw-observe-prom = { path = "../harw-observe-prom" }
 harw-observe-otlp = { path = "../harw-observe-otlp" }
 harw-runtime = { path = "../harw-runtime", features = ["cloud-workload-placement"] }
 harw-protocol = { path = "../harw-protocol" }
+harwness-sdk = { path = "../harwness-sdk", default-features = false, optional = true }
 # W00 S09: `harw attach` connects through the session client (SessionPort).
 harw-session-remote = { path = "../harw-session-remote" }
 # Composition root of the opt-in session ingress (`src/session_serve.rs`,

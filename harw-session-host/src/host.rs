@@ -549,6 +549,18 @@ impl SessionHost {
     /// A port bound to one authenticated client. The identity is fixed for
     /// the lifetime of the connection.
     pub fn connect(&self, identity: ClientIdentity) -> Result<HostConnection, HostError> {
+        self.connect_with_presence(identity, true)
+    }
+
+    pub(crate) fn connect_tool_agent(&self, identity: ClientIdentity) -> Result<HostConnection, HostError> {
+        self.connect_with_presence(identity, false)
+    }
+
+    fn connect_with_presence(
+        &self,
+        identity: ClientIdentity,
+        ordinary_presence: bool,
+    ) -> Result<HostConnection, HostError> {
         identity.validate()?;
         if self.inner.is_revoked(&identity) {
             return Err(HostError::Revoked);
@@ -560,24 +572,28 @@ impl SessionHost {
             self.inner
                 .check_agent_registration(agent, identity.tenant.as_ref())?;
         }
-        let entry = ConnEntry {
-            identity: identity.clone(),
-            label: identity.label.clone(),
-            principal: identity.principal_summary(),
-            tenant: identity.tenant.clone(),
-            device: identity.device.clone(),
-            agent: identity.agent.as_ref().map(|agent| agent.id.clone()),
-            granted: None,
-            since: jiff::Timestamp::now(),
-        };
-        self.inner
-            .connections
-            .lock()
-            .map_err(|_| HostError::Storage("connection table poisoned".into()))?
-            .insert(identity.connection, entry);
+        if ordinary_presence {
+            let entry = ConnEntry {
+                identity: identity.clone(),
+                label: identity.label.clone(),
+                principal: identity.principal_summary(),
+                tenant: identity.tenant.clone(),
+                device: identity.device.clone(),
+                agent: identity.agent.as_ref().map(|agent| agent.id.clone()),
+                granted: None,
+                since: jiff::Timestamp::now(),
+            };
+            self.inner
+                .connections
+                .lock()
+                .map_err(|_| HostError::Storage("connection table poisoned".into()))?
+                .insert(identity.connection, entry);
+        }
         Ok(HostConnection {
             host: Arc::clone(&self.inner),
             identity,
+            ordinary_presence,
+            transport_admission: None,
             granted: Mutex::new(None),
             wire_minor: AtomicU32::new(0),
             projects: AtomicBool::new(false),
@@ -794,6 +810,23 @@ impl SessionHost {
         {
             slot_state.record.tool_agents.push(agent.to_owned());
             self.inner.save(&mut slot_state);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_agent_tool_workspace(
+        &self,
+        session: &SessionId,
+        tenant: &TenantId,
+        workspace: &harw_types::WorkspaceId,
+    ) -> Result<(), HostError> {
+        let slot = self.inner.slot(session)?;
+        let state = slot.lock()?;
+        if state.record.tenant.as_ref() != Some(tenant)
+            || state.record.workspace.as_deref() != Some(workspace.as_str())
+            || state.record.state.is_terminal()
+        {
+            return Err(HostError::NotFound);
         }
         Ok(())
     }
@@ -1866,7 +1899,9 @@ impl Drop for UnpublishedCreation<'_> {
 /// [`ToolPort`] and [`GatewayPort`]) bound to an identity.
 pub struct HostConnection {
     host: Arc<HostInner>,
+    ordinary_presence: bool,
     identity: ClientIdentity,
+    transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     granted: Mutex<Option<ClientCaps>>,
     /// Negotiated wire minor (0 before hello).
     wire_minor: AtomicU32,
@@ -1921,6 +1956,9 @@ struct FilesSession {
 
 impl Drop for HostConnection {
     fn drop(&mut self) {
+        if !self.ordinary_presence {
+            return;
+        }
         if let Ok(mut connections) = self.host.connections.lock() {
             connections.remove(&self.identity.connection);
         }
@@ -1964,11 +2002,26 @@ impl HostConnection {
         !self.host.is_revoked(&self.identity)
     }
 
+    /// Tie new request effects to the exact trusted listener connection.
+    /// Existing accepted work continues under its domain owner's authority.
+    #[doc(hidden)]
+    pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.transport_admission = Some(current);
+    }
+
+    fn require_transport_admission(&self) -> Result<(), HostError> {
+        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
+            return Err(HostError::Busy("listener is draining".into()));
+        }
+        Ok(())
+    }
+
     /// Caps granted at hello; hello is required before anything else.
     fn granted(&self) -> Result<ClientCaps, HostError> {
         if self.host.is_revoked(&self.identity) {
             return Err(HostError::Revoked);
         }
+        self.require_transport_admission()?;
         self.granted
             .lock()
             .map_err(|_| HostError::Storage("connection state poisoned".into()))?
@@ -2227,7 +2280,8 @@ impl HostConnection {
             .map_or(ceiling, |requested| requested.intersect(ceiling))
             .for_wire_minor(wire_minor);
         *granted = Some(caps);
-        if let Ok(mut connections) = self.host.connections.lock()
+        if self.ordinary_presence
+            && let Ok(mut connections) = self.host.connections.lock()
             && let Some(entry) = connections.get_mut(&self.identity.connection)
         {
             entry.granted = Some(caps);
@@ -3726,6 +3780,7 @@ impl HostConnection {
         let creation_guarded = creation_authority.is_some();
         #[cfg(not(feature = "owner-creation-receipts"))]
         let creation_guarded = false;
+        self.granted()?;
         let mut publication = UnpublishedCreation {
             host: &self.host,
             session_id: record.session_id.clone(),
@@ -3738,6 +3793,7 @@ impl HostConnection {
                 .prepare_execution(&record.session_id, admission)
                 .await?;
         }
+        self.granted()?;
         if let Some((_, project, root)) = &displayed {
             let target = self.host.driver.archive_journal_binding(&record.session_id)?;
             if std::fs::canonicalize(&target.root)? != *root {
@@ -3752,6 +3808,7 @@ impl HostConnection {
                 })?;
             }
         }
+        self.granted()?;
         self.host
             .driver
             .create_session(&record.session_id, record.title.as_deref())
@@ -3767,6 +3824,7 @@ impl HostConnection {
             (None, None) => 0,
             (Some(_), None) => return Err(HostError::Protocol("missing fork source".into())),
         };
+        self.granted()?;
         self.initialize_title_source(&record);
         if creation_guarded {
             #[cfg(feature = "owner-creation-receipts")]
@@ -4021,7 +4079,11 @@ impl HostConnection {
         }
         let mut effective = self.identity.clone();
         effective.agent = live.as_ref().map(|state| state.principal.clone());
-        let known = tool.map(|name| (name, self.host.tools.serves(name)));
+        let standalone = !self.ordinary_presence;
+        if live.as_ref().is_some_and(|state| state.standalone_lease != standalone) {
+            return Err(HostError::NotFound);
+        }
+        let known = tool.map(|name| (name, self.host.tools.serves_on_route(name, standalone)));
         let principal = admit_tool_call(&effective, granted, tenant.as_ref(), known)?.clone();
         // Step 6: revocation of the connection, device or agent principal.
         if live.as_ref().is_some_and(|state| state.revoked) || self.host.is_revoked(&self.identity)
@@ -4039,13 +4101,24 @@ impl HostConnection {
     fn list_tools_sync(&self, params: &ToolListParams) -> Result<ToolListResult, HostError> {
         let admission = self.tool_admission(&params.session_id, None)?;
         Ok(ToolListResult {
-            tools: self.host.tools.descriptors_for(&admission.principal.tools),
+            tools: self.host.tools.descriptors_on_route(
+                &admission.principal.tools,
+                !self.ordinary_presence,
+            ),
         })
     }
 
     async fn call_tool_inner(
         &self,
         params: ToolCallParams,
+    ) -> Result<ToolCallResultFrame, HostError> {
+        self.call_tool_with_authority(params, None).await
+    }
+
+    pub(crate) async fn call_tool_with_authority(
+        &self,
+        params: ToolCallParams,
+        authority: Option<crate::tool_host::StandaloneToolAuthority>,
     ) -> Result<ToolCallResultFrame, HostError> {
         let admission = self.tool_admission(&params.session_id, Some(&params.tool_name))?;
         // Step 7.
@@ -4077,10 +4150,22 @@ impl HostConnection {
         if self.host.is_revoked(&self.identity) {
             return Err(HostError::Revoked);
         }
+        if let Some(authority) = authority {
+            if !authority.is_current() {
+                return Err(HostError::Revoked);
+            }
+            return Ok(self.host.tools.run(call, None, Some(authority)).await);
+        }
         let events = SlotEvents {
             slot: admission.slot,
         };
-        Ok(self.host.tools.run(call, &events).await)
+        Ok(self.host.tools.run(call, Some(&events), None).await)
+    }
+
+    pub(crate) fn cancel_scoped_tool(&self, params: &ToolCancelParams) -> Result<(), HostError> {
+        self.tool_admission(&params.session_id, None)?;
+        self.host.tools.cancel_scoped_call(&params.session_id, &params.call_id, self.identity.connection);
+        Ok(())
     }
 
     fn cancel_tool_sync(&self, params: &ToolCancelParams) -> Result<(), HostError> {
@@ -4260,8 +4345,8 @@ impl HostConnection {
     /// the caller's tenant (a foreign agent reads as `NotFound`).
     fn tool_rights_target(&self, params: &GatewayToolRightsParams) -> Result<ToolGrant, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
-        let tenant = self.host.tools.agents().tenant_of(&params.agent)?;
-        if !tenant_admits(self.caller_tenant(), tenant.as_ref()) {
+        let agent = self.host.tools.agents().state(&params.agent)?;
+        if agent.standalone_lease || !tenant_admits(self.caller_tenant(), agent.tenant.as_ref()) {
             return Err(HostError::NotFound);
         }
         Ok(ToolGrant::from_names(params.tools.iter()))

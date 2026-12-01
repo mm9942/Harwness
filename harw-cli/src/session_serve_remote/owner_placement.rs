@@ -202,7 +202,7 @@ impl ConfiguredPlacementAuthority {
         local: LocalNode,
         peer_policy: Arc<PeerPolicyGate>,
         instance: &str,
-        node_bind: SocketAddr,
+        node_bind: Option<SocketAddr>,
         onion_ingress: bool,
     ) -> Result<(Self, OwnerProcessCustody), String> {
         let error = || format!("direct owner placement requires a valid private {PIN_FILE}");
@@ -250,10 +250,10 @@ impl ConfiguredPlacementAuthority {
         let (client, ingress) = match (pin.onion_locator, pin.loopback_address) {
             (Some(locator), None) if onion_ingress => (
                 prepare_onion_lookup(directory, &locator, local, hub)?,
-                OwnerProofIngress::EstablishedStreamOnly,
+                OwnerProofIngress::OnionOnly,
             ),
             (Some(_), None) => return Err("Onion owner placement needs [session_listener] onion = true".into()),
-            (None, Some(address)) if node_bind.ip().is_loopback() => (
+            (None, Some(address)) if node_bind.is_some_and(|addr| addr.ip().is_loopback()) => (
                 OwnerPlacementLookupClient::new_loopback(address, local, hub).map_err(|_| error())?,
                 OwnerProofIngress::LoopbackLabOnly,
             ),

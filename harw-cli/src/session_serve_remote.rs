@@ -201,6 +201,8 @@ const NO_APPROVER: &str = "remote:no-approver";
 /// Where the remote ingress keeps its state and what it may do.
 #[derive(Debug, Clone)]
 pub struct RemoteServeConfig {
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) agent_tools: Option<crate::agent_tool_policy::mounted::MountedLeases>,
     /// `<profile>/session-host` (the remote ingress uses `<state_dir>/remote`).
     pub state_dir: PathBuf,
     /// The harw home hosted sessions assemble from.
@@ -240,6 +242,9 @@ pub struct RemoteServeConfig {
     /// Root-owned terminal policy selected by trusted startup on the Onion inlet.
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     pub(crate) terminal_config: Option<PathBuf>,
+    /// Root-owned human command policy selected explicitly on the client Onion ingress.
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    pub(crate) operator_command_config: Option<PathBuf>,
     /// The launcher must have selected the actual Onion inlet for owner proof.
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pub(crate) owner_onion_ingress: bool,
@@ -401,6 +406,8 @@ impl RemoteServeConfig {
     #[must_use]
     pub fn new(state_dir: &Path, home: &Path, cwd: &Path) -> Self {
         Self {
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            agent_tools: None,
             state_dir: state_dir.to_path_buf(),
             home: home.to_path_buf(),
             cwd: cwd.to_path_buf(),
@@ -420,6 +427,8 @@ impl RemoteServeConfig {
             dod_watch: None,
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
             terminal_config: None,
+            #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+            operator_command_config: None,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_onion_ingress: false,
             #[cfg(test)]
@@ -517,9 +526,9 @@ pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
     validate_peer_pin_text(text)
 }
 
-/// Stronger, path-bound trust source for the optional two-peer status command.
+/// Path-bound trust source for fenced owner status, terminal and operator commands.
 /// Ordinary attach retains its existing policy-file compatibility.
-#[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client")))]
+#[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client", feature = "onion-operator-command-client")))]
 pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String> {
     use std::fs::File;
     use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
@@ -639,6 +648,15 @@ impl IdentityMapper for PolicyIdentityMapper {
             && self.mapper.enrolled_terminal_identity(identity)
     }
 
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    fn operator_command_identity_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        let Some(node) = identity.authenticated_node.as_ref() else { return false };
+        let Some(key) = identity.authenticated_key_fingerprint else { return false };
+        self.proof_only_hub.as_ref() != Some(node) && self.pins.current()
+            && self.pins.fingerprints.get(node.as_str()) == Some(&key)
+            && self.mapper.enrolled_human_identity(identity)
+    }
+
     fn files_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
         let Some(node) = identity.authenticated_node.as_ref() else { return false };
         let Some(key) = identity.authenticated_key_fingerprint else { return false };
@@ -687,9 +705,11 @@ pub struct RemoteIngress {
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
     watcher: JoinHandle<()>,
-    addr: SocketAddr,
+    addr: Option<SocketAddr>,
     intake: harw_node_listener::StreamIntake,
     guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    #[cfg(feature = "onion")]
+    onion: Vec<harw_onion::OnionSupervisor>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pending_owner_reporter: Option<owner_placement::ConfiguredOwnerReporter>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -707,7 +727,7 @@ impl std::fmt::Debug for RemoteIngress {
 impl RemoteIngress {
     /// The bound address.
     #[must_use]
-    pub fn addr(&self) -> SocketAddr {
+    pub fn addr(&self) -> Option<SocketAddr> {
         self.addr
     }
 
@@ -718,10 +738,9 @@ impl RemoteIngress {
         self.intake.clone()
     }
 
-    /// Keeps `guard` alive until shutdown; dropping it stops that extra
-    /// ingress, for example the onion service.
-    pub(crate) fn attach(&mut self, guard: Box<dyn std::any::Any + Send + Sync>) {
-        self.guards.push(guard);
+    #[cfg(feature = "onion")]
+    pub(crate) fn attach_onion(&mut self, publisher: harw_onion::OnionSupervisor) {
+        self.onion.push(publisher);
     }
 
     /// Start reporting only after the configured owner inlet is installed.
@@ -740,12 +759,18 @@ impl RemoteIngress {
             watcher,
             addr,
             guards,
+            #[cfg(feature = "onion")]
+            onion,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_reporter,
             ..
         } = self;
         let _ = shutdown.send(true);
         drop(guards);
+        #[cfg(feature = "onion")]
+        for service in onion {
+            service.stop_and_join().await;
+        }
         #[cfg(all(unix, feature = "direct-owner-placement"))]
         if let Some(reporter) = owner_reporter {
             let _ = reporter.await;
@@ -756,7 +781,7 @@ impl RemoteIngress {
         if let Err(error) = task.await {
             tracing::error!(%error, "remote session ingress task failed");
         } else {
-            tracing::info!(addr = %addr, "remote session ingress stopped");
+            tracing::info!(?addr, "remote session ingress stopped");
         }
     }
 }
@@ -773,6 +798,17 @@ pub async fn start_remote(
     local: LocalNode,
     verifier: Arc<dyn NodeVerifier>,
     listener: TcpListener,
+) -> Result<RemoteIngress, String> {
+    start_remote_ingress(config, model, local, verifier, Some(listener)).await
+}
+
+/// Start TCP+accepted ingress, or a logical accepted-only listener.
+pub(crate) async fn start_remote_ingress(
+    config: &RemoteServeConfig,
+    model: Arc<dyn ModelProvider>,
+    local: LocalNode,
+    verifier: Arc<dyn NodeVerifier>,
+    listener: Option<TcpListener>,
 ) -> Result<RemoteIngress, String> {
     if config.private_writer_readiness && (!config.private_writer_creation_receipts || !config.private_remote_writer) {
         return Err("private writer readiness requires the isolated writer and its creation receipts".into());
@@ -926,7 +962,7 @@ pub async fn start_remote_with_driver(
         return Err("private remote writer requires the production factory".into());
     }
     let share = open_share(config)?;
-    start_remote_composed(config, share, driver, None, local, verifier, listener).await
+    start_remote_composed(config, share, driver, None, local, verifier, Some(listener)).await
 }
 
 /// Transcript and approval root: the profile store when sharing, otherwise
@@ -1022,7 +1058,7 @@ async fn start_remote_composed(
     assistant_model: Option<Arc<dyn ModelProvider>>,
     local: LocalNode,
     verifier: Arc<dyn NodeVerifier>,
-    listener: TcpListener,
+    listener: Option<TcpListener>,
 ) -> Result<RemoteIngress, String> {
     let remote_dir = config.remote_dir();
     if config.direct_owner_placement && (config.direct_owner_status_instance.is_none()
@@ -1030,8 +1066,7 @@ async fn start_remote_composed(
     {
         return Err("fenced direct status requires an explicit owner instance and the direct-owner-placement feature".into());
     }
-    let addr = listener
-        .local_addr()
+    let addr = listener.as_ref().map(TcpListener::local_addr).transpose()
         .map_err(|error| format!("remote listener address: {error}"))?;
     let pins = Arc::new(PeerPolicyGate::open(config)?);
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -1073,19 +1108,25 @@ async fn start_remote_composed(
         .map_err(|error| format!("remote approvals: {error}"))?;
     let services = DaemonServices::new(driver, Arc::new(transcripts), Arc::new(approvals));
     let manage = share.is_some();
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let tool_host = config.agent_tools.as_ref().map(|leases| leases.tool_host())
+        .transpose()?.unwrap_or_else(ToolHost::disabled);
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let tool_host = ToolHost::disabled();
     let host = match share {
-        None => SessionHost::open(
+        None => SessionHost::open_with_tools(
             HostConfig::new(host_dir),
             services.driver,
             services.transcripts,
             services.approvals,
+            tool_host,
         ),
         Some(shared) => SessionHost::open_with_profile(
             HostConfig::new(host_dir),
             services.driver,
             services.transcripts,
             services.approvals,
-            ToolHost::disabled(),
+            tool_host,
             ProfileShare {
                 settings: shared.settings,
                 index: shared.index,
@@ -1194,6 +1235,16 @@ async fn start_remote_composed(
     } else {
         node_listener
     };
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    let node_listener = if let Some(path) = &config.operator_command_config {
+        let path = path.clone();
+        let service = tokio::task::spawn_blocking(move || harw_terminal::operator_command::OperatorCommandService::from_file(&path))
+            .await.map_err(|_| "operator command startup task failed".to_owned())?
+            .map_err(|error| format!("operator command startup: {error}"))?;
+        node_listener.with_operator_commands(service).map_err(|error| error.to_string())?
+    } else {
+        node_listener
+    };
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     let mut pending_owner_reporter = None;
     let node_listener = if let Some(instance) = &config.direct_owner_status_instance {
@@ -1226,6 +1277,10 @@ async fn start_remote_composed(
         })),
         None => node_listener,
     };
+    let activation = match &listener {
+        Some(listener) => node_listener.activate_tcp(listener),
+        None => node_listener.activate_accepted(),
+    }.map_err(|error| format!("remote session listener activation: {error}"))?;
     let intake = node_listener.intake();
     let revoker = node_listener.revoker().with_registry(&remote_dir);
     let (shutdown, mut rx) = watch::channel(false);
@@ -1240,7 +1295,7 @@ async fn start_remote_composed(
         let stop = async move {
             let _ = rx.wait_for(|stop| *stop).await;
         };
-        if let Err(error) = node_listener.serve(listener, stop).await {
+        if let Err(error) = node_listener.serve_activated(listener, activation, stop).await {
             tracing::warn!(%error, "remote session ingress ended with an error");
         }
     });
@@ -1257,6 +1312,8 @@ async fn start_remote_composed(
         addr,
         intake,
         guards,
+        #[cfg(feature = "onion")]
+        onion: Vec::new(),
         #[cfg(all(unix, feature = "direct-owner-placement"))]
         pending_owner_reporter,
         #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -1590,11 +1647,11 @@ mod tests {
             start_remote_composed(
                 &config, None, Arc::new(NoopDriver), Some(Arc::new(model.clone())),
                 gateway.local.clone(), Arc::new(pinned(&phone.identity)?),
-                TcpListener::bind("127.0.0.1:0").await?,
+                Some(TcpListener::bind("127.0.0.1:0").await?),
             ).await.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })
         };
         let ingress = start().await?;
-        let peer = dial_cloud_fixture(ingress.addr(), &gateway, &phone).await?;
+        let peer = dial_cloud_fixture(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let flags = &peer.connection().hello_ack().features;
         assert!(flags.iter().any(|flag| flag == features::CLOUD_LIBRARY_V1));
         assert!(flags.iter().any(|flag| flag == features::CLOUD_ASSISTANT_V1));
@@ -1630,7 +1687,7 @@ mod tests {
         ingress.shutdown().await;
 
         let ingress = start().await?;
-        let peer = dial_cloud_fixture(ingress.addr(), &gateway, &phone).await?;
+        let peer = dial_cloud_fixture(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let count = peer.cloud_library(CloudLibraryCommandV1::List).await?;
         assert!(matches!(count, CloudLibraryReplyV1::Snapshot { revision: 1, assets } if assets.len() == 1 && assets[0].name == "fixture inset"));
         assert_eq!(peer.cloud_assistant_submit(submit()).await?.turns[0].answer, "fixture answer");
@@ -1652,9 +1709,9 @@ mod tests {
         let ingress = start_remote_composed(
             &config, None, Arc::new(NoopDriver), Some(Arc::new(harw_core::RecordingModelProvider::new())),
             gateway.local.clone(), Arc::new(pinned(&phone.identity)?),
-            TcpListener::bind("127.0.0.1:0").await?,
+            Some(TcpListener::bind("127.0.0.1:0").await?),
         ).await?;
-        let peer = dial_cloud_fixture(ingress.addr(), &gateway, &phone).await?;
+        let peer = dial_cloud_fixture(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let flags = &peer.connection().hello_ack().features;
         assert!(flags.iter().any(|flag| flag == features::CLOUD_ASSISTANT_V1));
         assert!(!flags.iter().any(|flag| flag == features::CLOUD_LIBRARY_V1));
@@ -1766,7 +1823,7 @@ mod tests {
         let desktop = RemotePort::new(
             connect_unix(unix.socket().to_owned(), ConnectOptions::new("desktop")).await?,
         );
-        let mobile = dial(ingress.addr(), &gateway, &phone).await?;
+        let mobile = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let session = desktop
             .create(CreateParams {
                 title: Some("desktop".into()),
@@ -1804,10 +1861,10 @@ mod tests {
             .register_listener(harw_protocol::session_wire::GatewayListenerInfo {
                 name: "node".into(),
                 kind: harw_protocol::session_wire::ListenerKind::Node,
-                address: ingress.addr().to_string(),
+                address: ingress.addr().ok_or("test ingress has no TCP address")?.to_string(),
                 enabled: false,
             });
-        assert!(dial(ingress.addr(), &gateway, &phone).await.is_err());
+        assert!(dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await.is_err());
         let local_reconnect =
             connect_unix(unix.socket().to_owned(), ConnectOptions::new("desktop")).await?;
         drop(local_reconnect);
@@ -1854,7 +1911,7 @@ mod tests {
             (&owner, http::StatusCode::BAD_REQUEST),
         ] {
             let mut client = NodeTransportClient::connect(
-                ingress.addr(),
+                ingress.addr().ok_or("test ingress has no TCP address")?,
                 &phone.local,
                 &gateway.id,
                 &pinned(&gateway.identity)?,
@@ -1900,7 +1957,7 @@ mod tests {
         )
         .await?;
 
-        let port = dial(ingress.addr(), &gateway, &phone).await?;
+        let port = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         assert!(port.list().await?.is_empty());
 
         // Live revocation by the operator's file edit: the open connection is
@@ -1917,7 +1974,7 @@ mod tests {
         assert!(cut, "the open connection of a revoked device is closed");
         drop(port);
         assert!(
-            dial(ingress.addr(), &gateway, &phone).await.is_err(),
+            dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await.is_err(),
             "a revoked device must not connect again"
         );
         ingress.shutdown().await;
@@ -1965,7 +2022,7 @@ mod tests {
                 listener,
             )
             .await?;
-            let port = dial(ingress.addr(), &gateway, &phone).await?;
+            let port = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
             assert!(port.list().await?.is_empty());
             let path = remote_dir.join("node-devices.conf");
             let mut changed = original.clone();
@@ -2014,7 +2071,7 @@ mod tests {
             recovered.tier = PermissionTier::Observer;
             recovered.approve_optin = false;
             std::fs::write(&path, format!("{}\n", recovered.render()))?;
-            let fresh = dial(ingress.addr(), &gateway, &phone).await?;
+            let fresh = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
             assert!(
                 fresh.list().await?.is_empty(),
                 "fresh recovery failed after {change}"
@@ -2061,7 +2118,7 @@ mod tests {
             listener,
         )
         .await?;
-        let port = dial(ingress.addr(), &gateway, &phone).await?;
+        let port = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         assert!(port.list().await?.is_empty());
         std::fs::remove_file(&path)?;
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -2074,7 +2131,7 @@ mod tests {
         })
         .await?;
         std::fs::write(&path, &text)?;
-        assert!(dial(ingress.addr(), &gateway, &phone).await.is_err());
+        assert!(dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await.is_err());
         ingress.shutdown().await;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let restarted = start_remote_with_driver(
@@ -2086,7 +2143,7 @@ mod tests {
         )
         .await?;
         assert!(
-            dial(restarted.addr(), &gateway, &phone)
+            dial(restarted.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone)
                 .await?
                 .list()
                 .await?
@@ -2265,9 +2322,10 @@ mod tests {
         )
         .await?;
         let client_verifier = TranscriptWrappedVerifier::new(pinned(&gateway.identity)?);
+        let addr = ingress.addr().ok_or("test ingress has no TCP address")?;
         let connect = |peer: &TestNode| {
             let endpoint = NodeEndpoint {
-                addr: ingress.addr(),
+                addr,
                 expected_node: gateway.id.clone(),
             };
             let local = peer.local.clone();
@@ -2280,7 +2338,7 @@ mod tests {
         };
         assert!(connect(&phone).await?.list().await?.is_empty());
         // Exercise the attach connector with the pinned identity and a wrong alias pin.
-        let endpoint = ingress.addr().to_string();
+        let endpoint = ingress.addr().ok_or("test ingress has no TCP address")?.to_string();
         let attached = crate::attach_cmd::connect_authenticated_node(
             "lab",
             &endpoint,
@@ -2326,7 +2384,7 @@ mod tests {
         )
         .await?;
         // Pinned by the transport but not enrolled in the device registry.
-        assert!(dial(ingress.addr(), &gateway, &stranger).await.is_err());
+        assert!(dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &stranger).await.is_err());
         ingress.shutdown().await;
         Ok(())
     }
@@ -2541,7 +2599,7 @@ mod tests {
             TcpListener::bind("127.0.0.1:0").await?,
         )
         .await?;
-        let mobile = dial_projects(ingress.addr(), &gateway, &phone).await?;
+        let mobile = dial_projects(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let (ack, frames) = mobile
             .attach(AttachParams {
                 session_id: id.clone(),
@@ -2626,7 +2684,7 @@ mod tests {
             TcpListener::bind("127.0.0.1:0").await?,
         )
         .await?;
-        let mobile = dial_projects(ingress.addr(), &gateway, &phone).await?;
+        let mobile = dial_projects(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let created = mobile
             .create_in(CreateInParams {
                 project_key: key.clone(),

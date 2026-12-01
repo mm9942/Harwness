@@ -1472,6 +1472,7 @@ pub struct RuntimeAssemblyBuilder {
     /// R18 D-A: der entfernte Werkzeugsatz eines an ein Gateway angebundenen
     /// Laufs ([`Self::remote_tools`]); `None` ist der lokale Lauf.
     remote_tools: Option<Arc<harw_tool_remote::RemoteToolProvider>>,
+    mixed_remote_tools: Vec<harw_tool_remote::RemoteToolProvider>,
     /// R18 D-B: der Gateway-Port eines mit dem Gateway verbundenen Laufs
     /// ([`Self::gateway_port`]); `None` heißt „nicht verbunden".
     gateway_port: Option<Arc<dyn harw_protocol::GatewayPort>>,
@@ -1758,6 +1759,15 @@ impl RuntimeAssemblyBuilder {
         self
     }
 
+    /// Selects one scope-bound remote readonly source alongside the local
+    /// tools, subject to the existing registry, model and session ceilings.
+    /// Mixed tool names are stable for each selected source and alias.
+    #[must_use]
+    pub fn mixed_remote_tools(mut self, provider: harw_tool_remote::RemoteToolProvider) -> Self {
+        self.mixed_remote_tools.push(provider);
+        self
+    }
+
     /// R18 D-B: bindet den Gateway-Port eines mit dem Gateway verbundenen
     /// Laufs.
     ///
@@ -1834,6 +1844,7 @@ impl RuntimeAssemblyBuilder {
             extra_lifecycle_hooks,
             agent_events,
             remote_tools,
+            mixed_remote_tools,
             gateway_port,
         } = self;
         if let Some(deployment_profile) = deployment_profile {
@@ -1843,6 +1854,12 @@ impl RuntimeAssemblyBuilder {
             spec.embedded.as_ref().and_then(|agent| agent.transport()),
             embedded_transport,
         )?;
+        if !mixed_remote_tools.is_empty() && (remote_tools.is_some()
+            || !matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
+            || mixed_remote_tools.len() > 8)
+        {
+            return Err(RuntimeError::Config { detail: "mixed tools require an interactive or one-shot local tool runtime with at most eight sources".into() });
+        }
         let agent_events = agent_events.unwrap_or_default();
 
         let model_source = model.ok_or_else(|| RuntimeError::Provider {
@@ -3693,6 +3710,19 @@ impl RuntimeAssemblyBuilder {
                 .tool_provider(Arc::clone(remote) as Arc<dyn harw_extension_api::ToolProvider>),
             None => registry_builder,
         };
+        let (registry_builder, scoped_tool_model) = if mixed_remote_tools.is_empty() {
+            (registry_builder, None)
+        } else {
+            let configured_route = source_is_configured.then(|| {
+                (root_model_id.as_deref(), effective_root_provider_id(&config, uia_ir.is_some()))
+            });
+            let selection = mixed_tool_model(&config, model.as_ref(), configured_route)?;
+            let builder = mount_mixed_remote_tools(
+                registry_builder, mixed_remote_tools, &registry_profile.tool_names_for(sandbox.permissions()),
+                &activation, selection.max_schema_bytes,
+            )?;
+            (builder, Some(selection))
+        };
         let registry = registry_builder.build();
         let tools = registered_tool_names(&registry);
 
@@ -3720,6 +3750,7 @@ impl RuntimeAssemblyBuilder {
             root_context_program,
             skill_injection,
             activation,
+            scoped_tool_model,
             operations,
             services,
             model,
@@ -5197,6 +5228,99 @@ fn install_operation_model_tools(
         builder = builder.tool_provider(Arc::new(provider));
     }
     builder
+}
+
+struct MixedToolModel {
+    provider: String,
+    models: std::collections::BTreeSet<String>,
+    max_schema_bytes: usize,
+}
+
+fn mixed_tool_model(
+    config: &ResolvedConfig,
+    model: &dyn ModelProvider,
+    configured_route: Option<(Option<&str>, Option<String>)>,
+) -> RuntimeResult<MixedToolModel> {
+    let (configured_model, configured_provider) = configured_route.unwrap_or_default();
+    let selected_id = model.pinned_model_id();
+    let id = selected_id.as_deref().or(configured_model);
+    let provider = model.pinned_provider_id().or(configured_provider);
+    let selected = id.zip(provider.as_deref()).and_then(|(id, provider)| {
+        let mut matches = config.models.iter().filter(|(alias, candidate)| {
+            (*alias == id || candidate.id == id || candidate.aliases.iter().any(|alias| alias == id))
+                && candidate.provider == provider
+        });
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
+    }).filter(|(_, model)| model.capabilities.tool_calling == Some(true));
+    let Some((alias, model)) = selected else {
+        return Err(RuntimeError::Provider { detail: "mixed tools require a selected provider and model with verified tool calling".into() });
+    };
+    let context = model.context_window.filter(|window| *window > 0)
+        .ok_or_else(|| RuntimeError::Provider { detail: "mixed tools require a configured model context window".into() })?;
+    let mut models: std::collections::BTreeSet<_> = model.aliases.iter().cloned().collect();
+    models.insert(alias.clone());
+    models.insert(model.id.clone());
+    Ok(MixedToolModel {
+        provider: model.provider.clone(), models,
+        max_schema_bytes: usize::try_from(context / 16).unwrap_or(usize::MAX).min(4096),
+    })
+}
+
+fn mount_mixed_remote_tools(
+    mut builder: ExtensionRegistryBuilder,
+    providers: Vec<harw_tool_remote::RemoteToolProvider>,
+    allowed: &[&str],
+    activation: &SessionActivation,
+    max_schema_bytes: usize,
+) -> RuntimeResult<ExtensionRegistryBuilder> {
+    use harw_extension_api::ToolProvider as _;
+
+    let mut scoped_names = std::collections::BTreeSet::new();
+    let mut schema_bytes = 0usize;
+    for provider in providers {
+        let names = provider.scoped_names().ok_or_else(|| RuntimeError::Config {
+            detail: "mixed tools require an authenticated scope-bound provider".into(),
+        })?;
+        let mut admitted = Vec::new();
+        for (original, alias) in names {
+            if !allowed.contains(&original) || !activation.is_tool_enabled(&ToolName::new(original)) {
+                continue;
+            }
+            if !scoped_names.insert(alias.to_owned()) {
+                return Err(RuntimeError::Config { detail: format!("ambiguous remote tool alias `{alias}`") });
+            }
+            admitted.push(alias.to_owned());
+        }
+        if admitted.is_empty() { continue; }
+        let mut collision = None;
+        builder = builder.map_tool_providers(|existing| {
+            for alias in &admitted {
+                if existing.tools().iter().any(|spec| spec.name() == alias)
+                    || existing.executor(&ToolName::new(alias)).is_some()
+                {
+                    collision = Some(alias.clone());
+                    break;
+                }
+            }
+            existing
+        });
+        if let Some(alias) = collision {
+            return Err(RuntimeError::Config { detail: format!("remote tool alias `{alias}` is already registered") });
+        }
+        for spec in provider.tools().into_iter().filter(|spec| admitted.iter().any(|name| name == spec.name())) {
+            let bytes = serde_json::to_vec(&spec).map_err(|error| RuntimeError::Config { detail: format!("remote tool schema: {error}") })?;
+            schema_bytes = schema_bytes.saturating_add(bytes.len());
+        }
+        if schema_bytes > max_schema_bytes {
+            return Err(RuntimeError::Config { detail: "scope-bound remote tool schemas exceed the selected model's budget".into() });
+        }
+        let admitted: Vec<&str> = admitted.iter().map(String::as_str).collect();
+        builder = builder.tool_provider(Arc::new(harw_registry_defaults::RestrictedToolProvider::new(
+            Arc::new(provider), &admitted,
+        )));
+    }
+    Ok(builder)
 }
 
 /// Die Namen aller in `registry` sichtbaren Werkzeuge, sortiert und
@@ -6951,6 +7075,7 @@ pub struct RuntimeAssembly {
     /// `[skills] triggered_injection = false`.
     skill_injection: Option<SkillInjectionSeed>,
     activation: SessionActivation,
+    scoped_tool_model: Option<MixedToolModel>,
     operations: Arc<OperationRegistry>,
     /// Hinter einem `Arc`, weil die Modell-Tool-Fläche der Operationen
     /// dieselbe Fabrik in ihrer Kontext-Closure hält
@@ -7103,6 +7228,7 @@ impl RuntimeAssembly {
             extra_lifecycle_hooks: Vec::new(),
             agent_events: None,
             remote_tools: None,
+            mixed_remote_tools: Vec::new(),
             gateway_port: None,
         }
     }
@@ -7911,6 +8037,10 @@ impl RuntimeAssembly {
             &self.config,
             harw_config::InternalModelPoint::CompactionSummary,
         );
+        if let Some(model) = &self.scoped_tool_model {
+            session = session.with_scoped_tool_model(model.provider.clone(), model.models.clone());
+        }
+
         if !summary.is_main_model() {
             session = session.with_compaction_summary_model(
                 summary.provider.map(ProviderId::from),

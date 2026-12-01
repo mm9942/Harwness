@@ -23,6 +23,7 @@
 
 use std::sync::Arc;
 
+use harw_protocol::agent_tools::{self, AgentToolPort, BoundToolCall};
 use harw_protocol::methods::{
     GATEWAY_ADMIN_METHODS, GATEWAY_READ_METHODS, METHOD_APPROVAL_RESP,
     METHOD_GATEWAY_CONNECTIONS_LIST, METHOD_GATEWAY_CONNECTIONS_REVOKE, METHOD_GATEWAY_DRAIN,
@@ -110,6 +111,7 @@ pub struct Ports {
     pub session: Arc<dyn SessionPort>,
     pub tools: Option<Arc<dyn ToolPort>>,
     pub gateway: Option<Arc<dyn GatewayPort>>,
+    pub agent_tools: Option<Arc<dyn AgentToolPort>>,
 }
 
 impl std::fmt::Debug for Ports {
@@ -130,7 +132,15 @@ impl Ports {
             session,
             tools: None,
             gateway: None,
+            agent_tools: None,
         }
+    }
+
+    /// The closed agent route. Only the versioned hello and bound R18
+    /// methods are dispatched. Session and gateway management stay closed.
+    #[must_use]
+    pub fn agent_only(session: Arc<dyn SessionPort>, agent_tools: Arc<dyn AgentToolPort>) -> Self {
+        Self { session, tools: None, gateway: None, agent_tools: Some(agent_tools) }
     }
 
     /// One port object serving all three tables (the host's connection).
@@ -143,6 +153,7 @@ impl Ports {
             session: Arc::clone(&port) as Arc<dyn SessionPort>,
             tools: Some(Arc::clone(&port) as Arc<dyn ToolPort>),
             gateway: Some(port as Arc<dyn GatewayPort>),
+            agent_tools: None,
         }
     }
 }
@@ -194,6 +205,9 @@ pub async fn dispatch_ports(
     granted: ClientCaps,
     request: RequestEnvelope,
 ) -> Dispatched {
+    if let Some(agent_tools) = &ports.agent_tools {
+        return Dispatched::Response(dispatch_agent_tools(agent_tools.as_ref(), granted, request).await);
+    }
     let Some(cap) = required_cap(&request.method) else {
         return dispatch(ports.session.as_ref(), request).await;
     };
@@ -232,6 +246,38 @@ pub async fn dispatch_ports(
         ),
     };
     Dispatched::Response(response)
+}
+
+async fn dispatch_agent_tools(
+    port: &dyn AgentToolPort,
+    granted: ClientCaps,
+    request: RequestEnvelope,
+) -> ResponseEnvelope {
+    let RequestEnvelope { id, method, params, .. } = request;
+    if method == METHOD_SESSION_HELLO {
+        return match decode::<HelloParams>(&id, params) {
+            Ok(params) => encode(id, port.hello_agent_tools(params).await),
+            Err(response) => *response,
+        };
+    }
+    if !matches!(method.as_str(), agent_tools::LIST | agent_tools::CALL | agent_tools::CANCEL) {
+        return error_response(id, error_codes::METHOD_NOT_FOUND, "unknown agent tool method");
+    }
+    if !granted.tool_call {
+        return error_response(id, error_codes::DENIED, "agent tool capability not granted");
+    }
+    match method.as_str() {
+        agent_tools::LIST if params.is_null() => encode(id, port.list_scoped_tools().await),
+        agent_tools::CALL => match decode::<BoundToolCall>(&id, params) {
+            Ok(params) => encode(id, port.call_bound_tool(params).await),
+            Err(response) => *response,
+        },
+        agent_tools::CANCEL => match decode::<ToolCancelParams>(&id, params) {
+            Ok(params) => encode(id, port.cancel_bound_tool(params).await),
+            Err(response) => *response,
+        },
+        _ => error_response(id, error_codes::INVALID_PARAMS, "agent tool list takes no parameters"),
+    }
 }
 
 /// `tool.*` (R18 D-A).

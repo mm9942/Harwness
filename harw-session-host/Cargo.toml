@@ -42,6 +42,7 @@ tokio ={ version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
 harw-cloud-files = { path = "../harw-cloud-files", optional = true }
 harw-onion = { path = "../harw-onion", optional = true }
 

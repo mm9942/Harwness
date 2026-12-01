@@ -148,6 +148,8 @@ pub(crate) struct Inner {
     pub(crate) approval_policy: Option<ApprovalPolicy>,
     pub(crate) approvals: Arc<dyn ApprovalHandler>,
     pub(crate) tools: Option<Arc<SdkToolProvider>>,
+    #[cfg(feature = "agent-tools")]
+    pub(crate) remote_tools: Vec<(String, crate::AgentToolSession)>,
     pub(crate) tool_names: Vec<String>,
     pub(crate) contexts: Vec<Arc<dyn harw_extension_api::ContextProvider>>,
     pub(crate) state_store: Arc<dyn StateStore>,
@@ -278,6 +280,12 @@ impl Harwness {
         #[cfg(feature = "unstable-internals")]
         if let Some(resolver) = inner.secret_resolver.as_ref() {
             builder = builder.secret_resolver(Arc::clone(resolver));
+        }
+        #[cfg(feature = "agent-tools")]
+        for (alias, source) in &inner.remote_tools {
+            let provider = harw_tool_remote::RemoteToolProvider::from_scoped_client(source.0.clone(), alias)
+                .map_err(|error| SdkError::invalid("remote_tools", error.to_string()))?;
+            builder = builder.mixed_remote_tools(provider);
         }
         if let Some(id) = id {
             builder = builder.root_session_id(id);

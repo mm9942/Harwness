@@ -6,7 +6,7 @@ use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use jni::objects::{Global, JByteArray, JObject, JString};
 use jni::{EnvUnowned, JValue, JavaVM, Outcome, errors, jni_sig, jni_str};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
+use harw_session_remote::ConnectCancellation;
 
 const STARTING: i32 = 1;
 const READY: i32 = 2;
@@ -30,7 +31,56 @@ const TOR_FAILED: i32 = 6;
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
-static HUB: Mutex<Option<HubOwner>> = Mutex::new(None);
+static HUB: LazyLock<Mutex<HubState>> = LazyLock::new(|| Mutex::new(HubState::default()));
+
+#[derive(Default)]
+struct HubState {
+    owner: Option<HubOwner>,
+    lifetime: ConnectCancellation,
+}
+
+impl HubState {
+    fn retire_route(&mut self) {
+        self.lifetime.cancel();
+        self.lifetime = ConnectCancellation::new();
+    }
+
+    fn claim(&mut self, token: i64, dns: DnsLeases) {
+        self.retire_route();
+        self.owner = Some(HubOwner {
+            token,
+            locator: None,
+            client: Weak::new(),
+            dns: Arc::new(Mutex::new(dns)),
+        });
+    }
+
+    fn release(&mut self, token: i64) {
+        if self.owner.as_ref().is_some_and(|owner| owner.token == token) {
+            self.retire_route();
+            self.owner = None;
+        }
+    }
+
+    fn client(&self, locator: &OnionLocator) -> Result<Option<Arc<ProtectedOnionClient>>, &'static str> {
+        let Some(owner) = self.owner.as_ref() else { return Ok(None) };
+        if owner.locator.as_ref() != Some(locator) {
+            return Err("VPN does not own this hub route");
+        }
+        owner.client.upgrade().map(Some).ok_or("VPN Tor is not ready")
+    }
+}
+
+pub(crate) struct HubRoute {
+    pub(crate) lifetime: ConnectCancellation,
+    pub(crate) client: Option<Arc<ProtectedOnionClient>>,
+}
+
+/// Take exact ownership lifetime and route selection from one gate snapshot.
+pub(crate) fn hub_route(locator: &OnionLocator) -> Result<HubRoute, &'static str> {
+    let hub = HUB.lock().map_err(|_| "VPN route is unavailable")?;
+    Ok(HubRoute { lifetime: hub.lifetime.clone(), client: hub.client(locator)? })
+}
 
 struct HubOwner {
     token: i64,
@@ -40,30 +90,20 @@ struct HubOwner {
 }
 
 pub(crate) fn hub_is_held() -> bool {
-    HUB.lock().map_or(true, |hub| hub.is_some())
+    HUB.lock().map_or(true, |hub| hub.owner.is_some())
 }
 
 /// None means ordinary networking. A held gate without a matching client fails closed.
 pub(crate) fn hub_client(
     locator: &OnionLocator,
 ) -> Result<Option<Arc<ProtectedOnionClient>>, &'static str> {
-    let hub = HUB.lock().map_err(|_| "VPN route is unavailable")?;
-    let Some(owner) = hub.as_ref() else {
-        return Ok(None);
-    };
-    if owner.locator.as_ref() != Some(locator) {
-        return Err("VPN does not own this hub route");
-    }
-    owner
-        .client
-        .upgrade()
-        .map(Some)
-        .ok_or("VPN Tor is not ready")
+    HUB.lock().map_err(|_| "VPN route is unavailable")?.client(locator)
 }
 
 pub(crate) fn hub_progress() -> Option<harw_onion::BootstrapProgress> {
     HUB.lock()
         .ok()?
+        .owner
         .as_ref()?
         .client
         .upgrade()
@@ -88,14 +128,9 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeSetHubGate(
         else {
             return false;
         };
-        *hub = Some(HubOwner {
-            token,
-            locator: None,
-            client: Weak::new(),
-            dns: Arc::new(Mutex::new(dns)),
-        });
-    } else if hub.as_ref().is_some_and(|owner| owner.token == token) {
-        *hub = None;
+        hub.claim(token, dns);
+    } else {
+        hub.release(token);
     }
     true
 }
@@ -114,20 +149,26 @@ fn attach_hub(token: i64, locator: OnionLocator, client: &Arc<ProtectedOnionClie
     let Ok(mut hub) = HUB.lock() else {
         return false;
     };
-    let Some(owner) = hub.as_mut().filter(|owner| owner.token == token) else {
+    if !hub.owner.as_ref().is_some_and(|owner| owner.token == token) {
         return false;
-    };
-    owner.locator = Some(locator);
-    owner.client = Arc::downgrade(client);
+    }
+    hub.retire_route();
+    if let Some(owner) = hub.owner.as_mut() {
+        owner.locator = Some(locator);
+        owner.client = Arc::downgrade(client);
+    }
     true
 }
 
 fn detach_hub(token: i64) {
     if let Ok(mut hub) = HUB.lock()
-        && let Some(owner) = hub.as_mut().filter(|owner| owner.token == token)
+        && hub.owner.as_ref().is_some_and(|owner| owner.token == token && owner.locator.is_some())
     {
-        owner.locator = None;
-        owner.client = Weak::new();
+        hub.retire_route();
+        if let Some(owner) = hub.owner.as_mut() {
+            owner.locator = None;
+            owner.client = Weak::new();
+        }
     }
 }
 
@@ -414,7 +455,7 @@ async fn run(
         }
     };
     let dns = HUB.lock().ok().and_then(|hub| {
-        hub.as_ref()
+        hub.owner.as_ref()
             .filter(|owner| owner.token == hub_token)
             .map(|owner| owner.dns.clone())
     });
@@ -442,5 +483,39 @@ async fn run(
             Ok(()) => STOPPED,
             Err(_) => TUN_FAILED,
         },
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_session_remote::ChannelLiveness;
+
+    #[test]
+    fn exact_gate_changes_retire_old_optional_routes_without_main_link() -> Result<(), &'static str> {
+        let mut hub = HubState::default();
+        let locator: OnionLocator =
+            "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443"
+                .parse()
+                .map_err(|_| "fixture locator")?;
+        assert!(hub.client(&locator)?.is_none());
+        let ordinary = ChannelLiveness::new(ConnectCancellation::new(), Some(hub.lifetime.clone()));
+        hub.claim(1, DnsLeases::in_namespace(1).ok_or("fixture DNS ownership")?);
+        assert!(ordinary.is_retired());
+        assert!(hub.client(&locator).is_err());
+        let first = hub.lifetime.clone();
+
+        hub.claim(2, DnsLeases::in_namespace(2).ok_or("fixture DNS ownership")?);
+        assert!(first.is_cancelled());
+        let replacement = hub.lifetime.clone();
+        hub.release(1);
+        assert!(!replacement.is_cancelled());
+        assert!(hub.client(&locator).is_err());
+        hub.release(2);
+        assert!(replacement.is_cancelled());
+        assert!(hub.client(&locator)?.is_none());
+        assert!(ordinary.is_retired());
+        Ok(())
     }
 }

@@ -3247,9 +3247,11 @@ dependencies = [
  "harw-tool-lens",
  "harw-tools",
  "harw-tui",
+ "harw-tool-remote",
  "harw-types",
  "harw-web",
  "hmac 0.12.1",
+ "harwness-sdk",
  "http",
  "http-body-util",
  "hyper",
@@ -5123,6 +5125,7 @@ dependencies = [
 name = "harw-protocol"
 version = "0.10.0"
 dependencies = [
+ "blake3",
  "harw-test-support",
  "harw-types",
  "jiff 0.2.37",
@@ -5518,6 +5521,7 @@ dependencies = [
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -5601,6 +5605,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -6192,6 +6197,7 @@ dependencies = [
  "harw-home",
  "harw-media",
  "harw-node-transport",
+ "harw-onion",
  "harw-protocol",
  "harw-provider-http",
  "harw-runtime",
@@ -6201,6 +6207,7 @@ dependencies = [
  "harw-session-remote",
  "harw-session-store",
  "harw-session-ws",
+ "harw-tool-remote",
  "harw-tools",
  "harw-types",
  "hex",
@@ -6214,6 +6221,7 @@ dependencies = [
  "tokio-stream",
  "tower-service",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

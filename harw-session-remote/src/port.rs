@@ -5,6 +5,7 @@
 //! as typed [`PortError`]s through the stable wire codes; a dead connection
 //! is [`PortError::Transport`].
 
+use std::sync::Arc;
 use harw_protocol::methods::{
     METHOD_APPROVAL_RESP, METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST,
     METHOD_CONFIG_GET, METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_DIRECT_OWNER_STATUS,
@@ -50,15 +51,21 @@ use harw_protocol::session_wire::{
 use crate::conn::{Effect, RemoteConnection, RemoteFrames, Subscription};
 
 /// A [`SessionPort`] that talks to a remote host over one connection.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RemotePort {
-    connection: RemoteConnection,
+    connection: Arc<RemoteConnection>,
 }
 
 impl RemotePort {
     /// Wrap an established connection.
     #[must_use]
     pub fn new(connection: RemoteConnection) -> Self {
+        Self { connection: Arc::new(connection) }
+    }
+
+    /// Wrap an exact acquired connection, retaining its current bearer.
+    #[must_use]
+    pub fn from_shared(connection: Arc<RemoteConnection>) -> Self {
         Self { connection }
     }
 
