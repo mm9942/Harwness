@@ -4,7 +4,7 @@
   <vendor>Harw</vendor>
   <action id="org.harw.dod.freeze">
     <description>Approve a bounded Harw DoD freeze</description>
-    <message>Allow a $(hold_secs)-second freeze of $(cgroup) (kernel ID $(kernel_id)), finding $(finding), rule $(rule), severity $(severity), proposal $(proposal_digest)?</message>
+    <message>Allow a $(hold_secs)-second freeze of $(cgroup) (kernel ID $(kernel_id)), finding $(finding), rule $(rule), severity $(severity), proposal $(proposal_digest), expires at Unix time $(expires_at)?</message>
     <annotate key="org.freedesktop.policykit.owner">unix-user:harw-escalator</annotate>
     <defaults>
       <allow_any>auth_admin</allow_any>

@@ -34,6 +34,7 @@ pub(super) struct Peer {
 pub(super) struct PendingApproval {
     pub peer: Peer,
     pub proposal_digest: [u8; 32],
+    pub record_digest: [u8; 32],
     pub policy_digest: [u8; 32],
     pub kernel_id: u64,
     pub expires_at: i64,
@@ -44,24 +45,47 @@ pub(super) struct PendingApproval {
 pub(super) struct CurrentApproval {
     pub peer: Peer,
     pub proposal_digest: [u8; 32],
+    pub record_digest: [u8; 32],
     pub policy_digest: [u8; 32],
     pub kernel_id: u64,
     pub now: i64,
     pub connected: bool,
-    pub polkit_authorized: bool,
 }
 
 impl PendingApproval {
-    /// Consume the one confirmation opportunity at the final dispatch fence.
-    pub(super) fn confirm(self, current: CurrentApproval) -> bool {
+    /// Consume one exact confirmation after independent administrator authorization.
+    pub(super) fn confirm(
+        self,
+        current: CurrentApproval,
+        authorized: bool,
+    ) -> Option<ConsumedApproval> {
+        (authorized && self.matches(current)).then_some(ConsumedApproval(self))
+    }
+
+    fn matches(&self, current: CurrentApproval) -> bool {
         current.connected
-            && current.polkit_authorized
             && self.peer == current.peer
             && self.proposal_digest == current.proposal_digest
+            && self.record_digest == current.record_digest
             && self.policy_digest == current.policy_digest
             && self.kernel_id == current.kernel_id
             && current.now < self.expires_at
     }
+}
+
+/// Polkit approved this exact requester and scope. pkcheck returns a decision,
+/// without the identity of the administrator who authenticated.
+pub(super) struct ConsumedApproval(PendingApproval);
+
+impl ConsumedApproval {
+    pub(super) fn check(&self, current: CurrentApproval) -> bool {
+        self.0.matches(current)
+    }
+}
+
+pub(super) fn proof_expiry(issued_sec: i64, displayed_expiry: i64) -> Option<i64> {
+    let expiry = displayed_expiry.min(issued_sec.saturating_add(15));
+    (expiry > issued_sec).then_some(expiry)
 }
 
 /// Parse the kernel's cgroup.events freezer state without accepting an

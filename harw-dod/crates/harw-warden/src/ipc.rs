@@ -64,7 +64,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_dod_warden::Warden;
-use harw_dod_warden_proto::{Denial, WardenReply};
+use harw_dod_warden_proto::{Denial, FreezeReceiptQuery, WardenReply};
 use harw_macros::HarwError;
 
 use crate::peer::PeerGate;
@@ -240,7 +240,17 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
             tracing::debug!("ipc peer closed the connection without sending a request");
             return;
         }
-        Ok(Some(request_bytes)) => respond(request_bytes, warden, jiff::Timestamp::now()),
+        Ok(Some(request_bytes)) => {
+            // This branch is reached only after the existing kernel peer UID gate.
+            if let Ok(query) = serde_json::from_slice::<FreezeReceiptQuery>(request_bytes) {
+                let receipt = warden.freeze_receipt(&query);
+                if let Err(error) = send_payload(connection, serde_json::to_vec(&receipt), false) {
+                    tracing::debug!(error = %error, "could not deliver the exact freeze receipt");
+                }
+                return;
+            }
+            respond(request_bytes, warden, jiff::Timestamp::now())
+        }
         Err(error) => {
             tracing::warn!(error = %error, "failed to receive a well-formed request from the escalator");
             reply_for_denial(Denial::Malformed)
@@ -311,9 +321,17 @@ fn send_reply(
     reply: &WardenReply,
     non_blocking: bool,
 ) -> Result<(), IpcError> {
+    send_payload(connection, encode_reply(reply), non_blocking)
+}
+
+fn send_payload(
+    connection: &OwnedFd,
+    encoded: Result<Vec<u8>, serde_json::Error>,
+    non_blocking: bool,
+) -> Result<(), IpcError> {
     use rustix::net::SendFlags;
 
-    let bytes = encode_reply(reply).map_err(IpcError::ReplyEncode)?;
+    let bytes = encoded.map_err(IpcError::ReplyEncode)?;
     let flags = if non_blocking {
         SendFlags::NOSIGNAL | SendFlags::DONTWAIT
     } else {

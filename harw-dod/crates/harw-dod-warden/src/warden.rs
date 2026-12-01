@@ -185,8 +185,9 @@
 use std::sync::Mutex;
 
 use harw_dod_warden_proto::{
-    CgroupKernelId, CgroupTarget, Denial, KeyRing, VerifiedAuthorization, WardenAction,
-    WardenActionAudit, WardenReply, WardenRequest, WardenResponse,
+    CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery, KeyRing,
+    VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply, WardenRequest,
+    WardenResponse,
 };
 use jiff::{SignedDuration, Timestamp};
 
@@ -566,6 +567,15 @@ impl Warden {
             Ok(TargetPresence::StaleContainment) => self.clear_stale_containment(&verified, now),
             Err(denial) => self.deny(verified.action(), denial),
         }
+    }
+
+    /// Queries one durable timed-Freeze outcome without entering the enforcement path.
+    #[must_use]
+    pub fn freeze_receipt(&self, query: &FreezeReceiptQuery) -> FreezeReceipt {
+        self.state
+            .actions()
+            .freeze_receipt(query)
+            .unwrap_or(FreezeReceipt::Unknown)
     }
 
     /// Thaws every hold due at `now` (and nothing else), then sweeps stale containments.

@@ -18,7 +18,7 @@ harw-dod-warden-proto = { path = "../harw-dod-warden-proto" }
 harw-fsutil = { path = "../../../harw-fsutil" }
 harw-types = { path = "../../../harw-types" }
 jiff = { workspace = true }
-rustix = { workspace = true, features = ["event", "net", "rand", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "rand", "process"] }
 sd-listen-fds = "0.2.0"
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1,0 +1,53 @@
+//! Exact read-only query on the existing authenticated Escalator connection.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{AuthorizationBody, WardenAction};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum QueryKind {
+    FreezeReceiptV1,
+}
+
+/// Query the recorded disposition of one already submitted Freeze approval.
+/// The unsigned body here is lookup material only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreezeReceiptQuery {
+    query: QueryKind,
+    expected: AuthorizationBody,
+}
+
+impl FreezeReceiptQuery {
+    /// Builds a lookup with every signed field of the original request.
+    #[must_use]
+    pub fn new(expected: AuthorizationBody) -> Self {
+        Self {
+            query: QueryKind::FreezeReceiptV1,
+            expected,
+        }
+    }
+
+    /// Returns the lookup scope only for a bounded, timed Freeze.
+    #[must_use]
+    pub fn expected(&self) -> Option<&AuthorizationBody> {
+        let body = &self.expected;
+        (matches!(&body.action, WardenAction::FreezeCgroup { cgroup } if *cgroup == body.target.path)
+            && body.hold_secs.is_some_and(|duration| duration != 0)
+            && !body.irreversible_ack)
+            .then_some(body)
+    }
+}
+
+/// Durable terminal execution record, or insufficient evidence to determine it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreezeReceipt {
+    /// The Warden recorded successful execution. The target may have thawed since.
+    Executed,
+    /// The Warden recorded a failure. The action may have had a partial effect.
+    Failed,
+    /// No exact, durable terminal record was available.
+    Unknown,
+}

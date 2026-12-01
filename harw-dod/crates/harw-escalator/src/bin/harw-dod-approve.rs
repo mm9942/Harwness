@@ -6,9 +6,12 @@ mod wire;
 
 #[cfg(target_os = "linux")]
 fn run() -> std::io::Result<()> {
-    use std::io::{self, BufReader, IsTerminal as _, Write as _};
+    use std::io::{self, IsTerminal as _, Write as _};
     use std::os::unix::net::UnixStream;
-    use wire::{Confirmation, Outcome, Proposal, Review, bind_timeouts, read_frame, write_frame};
+    use std::time::Instant;
+    use wire::{
+        Confirmation, Outcome, Review, ReviewResponse, bind_timeouts, read_frame, write_frame,
+    };
 
     let mut args = std::env::args().skip(1);
     let Some(spool_id) = args.next().filter(|_| args.next().is_none()) else {
@@ -24,8 +27,11 @@ fn run() -> std::io::Result<()> {
     }
     bind_timeouts(&stream)?;
     write_frame(&mut &stream, &Review { spool_id })?;
-    let mut input = BufReader::new(&stream);
-    let proposal: Proposal = read_frame(&mut input)?;
+    let mut input = wire::read_before(&stream, Instant::now() + wire::TIMEOUT);
+    let proposal = match read_frame::<ReviewResponse>(&mut input)? {
+        ReviewResponse::Proposal { proposal } => proposal,
+        ReviewResponse::Receipt { outcome } => return show_outcome(outcome),
+    };
     let valid_digest = |digest: &str| {
         digest.len() == 64
             && digest
@@ -45,6 +51,7 @@ fn run() -> std::io::Result<()> {
     );
     println!("Record digest {}", proposal.record_digest);
     println!("Proposal digest {}", proposal.digest);
+    println!("Confirmation expires at Unix time {}.", proposal.expires_at);
     let short = &proposal.digest[..12];
     print!("Enter {short} to request independent authorization: ");
     io::stdout().flush()?;
@@ -60,9 +67,24 @@ fn run() -> std::io::Result<()> {
             digest: proposal.digest,
         },
     )?;
-    match read_frame::<Outcome>(&mut input)? {
+    show_outcome(read_frame::<Outcome>(&mut input)?)
+}
+
+#[cfg(target_os = "linux")]
+fn show_outcome(outcome: wire::Outcome) -> std::io::Result<()> {
+    use std::io;
+    use wire::Outcome;
+    match outcome {
         Outcome::ObservedFrozen => {
             println!("Warden acknowledged the action and the target was observed frozen.")
+        }
+        Outcome::RecordedExecution => {
+            println!("The Warden recorded successful execution. The hold may have expired.");
+        }
+        Outcome::RecordedFailure => {
+            return Err(io::Error::other(
+                "the Warden recorded a failure; the effect is uncertain",
+            ));
         }
         Outcome::Denied => return Err(io::Error::other("approval denied")),
         Outcome::Unresolved => {

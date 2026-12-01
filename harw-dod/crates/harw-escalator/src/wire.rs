@@ -1,12 +1,12 @@
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const APPROVER_SOCKET: &str = "/run/harw-escalator/approver.sock";
 const MAX_FRAME: u64 = 4096;
-const TIMEOUT: Duration = Duration::from_secs(90);
+pub const TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,7 +14,7 @@ pub struct Review {
     pub spool_id: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proposal {
     pub digest: String,
@@ -36,11 +36,43 @@ pub struct Confirmation {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReviewResponse {
+    Proposal { proposal: Proposal },
+    Receipt { outcome: Outcome },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Denied,
     ObservedFrozen,
+    RecordedExecution,
+    RecordedFailure,
     Unresolved,
+}
+
+pub fn read_before(stream: &UnixStream, deadline: Instant) -> impl BufRead + '_ {
+    BufReader::new(DeadlineRead { stream, deadline })
+}
+
+struct DeadlineRead<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "approval deadline expired",
+            ));
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buf)
+    }
 }
 
 pub fn read_frame<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<T> {

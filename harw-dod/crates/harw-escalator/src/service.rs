@@ -1,7 +1,7 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
-use std::os::fd::AsFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,25 +14,30 @@ use harw_dod_sentinel::spool::{SpoolId, VerifiedSpoolReader};
 use harw_dod_signals::{Hardness, Severity};
 use harw_dod_warden::trust::{FileSecrecy, TrustRules, read_trusted_file};
 use harw_dod_warden_proto::{
-    AuthorizationBody, CgroupKernelId, CgroupTarget, KeyId, ProofKey, SignedAuthorization,
-    WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply, WardenRequest, WardenResponse,
+    AuthorizationBody, CgroupKernelId, CgroupTarget, FreezeReceipt, FreezeReceiptQuery, KeyId,
+    ProofKey, SignedAuthorization, WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply,
+    WardenRequest, WardenResponse,
 };
 use harw_fsutil::{OpenMode, open_beneath, open_dir_nofollow};
 use harw_types::{ApprovalActor, CgroupId, ContentDigest};
-use jiff::{SignedDuration, Timestamp};
-use serde::{Deserialize, Serialize};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::authority::{CurrentApproval, Identities, Peer, PendingApproval, parse_frozen};
-use crate::wire::{self, Confirmation, Outcome, Proposal, Review};
+use crate::authority::{
+    ConsumedApproval, CurrentApproval, Identities, Peer, PendingApproval, parse_frozen,
+    proof_expiry,
+};
+use crate::journal::{Authentication, Entry, Journal};
+use crate::wire::{self, Confirmation, Outcome, Proposal, Review, ReviewResponse};
 
 const POLICY: &str = "/etc/harw-dod/escalator.toml";
+const ENABLED: &str = "/etc/harw-dod/escalator.enable";
 const SPOOL: &str = "/var/lib/harw-dod/escalator-spool";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const STATE: &str = "/var/lib/harw-escalator";
 const WARDEN_SOCKET: &str = "/run/harw/warden.sock";
 const KEY: &str = "/run/credentials/harw-escalator.service/warden-proof";
 const HOLD_SECS: u32 = 30;
-const MAX_APPROVALS: usize = 256;
 const POLICY_MAX_WAIT: Duration = Duration::from_secs(60);
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -109,6 +114,20 @@ fn denied() -> io::Error {
     )
 }
 
+fn require_enabled() -> Result<()> {
+    let marker = read_trusted_file(
+        Path::new(ENABLED),
+        TrustRules::root(),
+        FileSecrecy::Public,
+        1,
+        "Escalator enable marker",
+    )?;
+    if marker.is_empty() || marker == b"\n" {
+        return Ok(());
+    }
+    Err(denied().into())
+}
+
 pub fn run() -> Result<()> {
     let effective = rustix::process::geteuid().as_raw();
     let policy = Policy::load()?;
@@ -120,21 +139,30 @@ pub fn run() -> Result<()> {
     if meta.uid() != effective || meta.mode() & 0o7777 != 0o700 {
         return Err(denied().into());
     }
-    let lease = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(Path::new(STATE).join("owner.lock"))?;
+    use rustix::fs::{Mode, OFlags, openat};
+    let lease = openat(
+        &base,
+        "owner.lock",
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
     rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
     let socket = active_listener()?;
     let key = proof_key(effective)?;
+    let journal = Journal::new(base);
+    let recover_until = Instant::now() + Duration::from_secs(3);
+    for (digest, entry) in journal.entries()? {
+        if Instant::now() >= recover_until {
+            break;
+        }
+        reconcile(&journal, digest, &entry, &policy);
+    }
     for incoming in socket.incoming() {
         let stream = incoming?;
-        wire::bind_timeouts(&stream)?;
-        if let Ok(Outcome::Unresolved) = serve(&stream, effective, &key) {
+        if wire::bind_timeouts(&stream).is_err() {
+            continue;
+        }
+        if let Ok(Outcome::Unresolved) = serve(&stream, effective, &key, &journal) {
             eprintln!("harw-escalator: outcome unresolved in its private ledger");
         }
     }
@@ -182,29 +210,71 @@ fn proof_key(effective: u32) -> Result<ProofKey> {
     Ok(ProofKey::from_bytes(*parsed.ok_or_else(denied)?.as_bytes()))
 }
 
-fn serve(stream: &UnixStream, effective: u32, key: &ProofKey) -> Result<Outcome> {
+fn serve(
+    stream: &UnixStream,
+    effective: u32,
+    key: &ProofKey,
+    journal: &Journal,
+) -> Result<Outcome> {
+    let deadline = Instant::now() + wire::TIMEOUT;
     let policy = Policy::load()?;
-    let peer = admit_peer(stream, effective, &policy)?;
-    let mut reader = BufReader::new(stream);
+    let admitted = admit_peer(stream, effective, &policy)?;
+    let peer = admitted.initial;
+    let mut reader = wire::read_before(stream, deadline);
     let review: Review = wire::read_frame(&mut reader)?;
     let spool_id = SpoolId::parse(&review.spool_id)
         .filter(|id| id.seq() != 0)
         .ok_or_else(denied)?;
+    if let Some(entry) = journal.get(spool_id.digest())? {
+        let outcome = if entry.requester_uid == peer.uid && entry.spool_id == review.spool_id {
+            reconcile(journal, spool_id.digest(), &entry, &policy)
+        } else {
+            Outcome::Denied
+        };
+        wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
+        return Ok(outcome);
+    }
+    require_enabled()?;
     let spool =
         VerifiedSpoolReader::open(Path::new(SPOOL), policy.ids.sentinel, policy.file.spool_gid)?;
     let record = spool.get(&spool_id)?.ok_or_else(denied)?;
-    let target = record_target(&record, &policy, Timestamp::now())?;
-    let proposal = proposal(&record, &target, &policy, peer)?;
+    let now = Timestamp::now();
+    let target = record_target(&record, &policy, now)?;
+    if !journal.prepare(now.as_second(), record.observed_at().as_second())? {
+        wire::write_frame(
+            &mut &*stream,
+            &ReviewResponse::Receipt {
+                outcome: Outcome::Denied,
+            },
+        )?;
+        return Ok(Outcome::Denied);
+    }
+    let proposal = proposal(&record, &target, &policy, peer, deadline)?;
     let digest: ContentDigest = proposal.digest.parse()?;
     let pending = PendingApproval {
         peer,
         proposal_digest: *digest.as_bytes(),
+        record_digest: *record.digest().as_bytes(),
         policy_digest: *policy.digest.as_bytes(),
         kernel_id: target.kernel_id.get(),
         expires_at: proposal.expires_at,
     };
+    let request = LiveReview {
+        stream,
+        spool: &spool,
+        spool_id: &spool_id,
+        admitted: &admitted,
+        effective,
+        deadline,
+        digest,
+    };
 
-    wire::write_frame(&mut &*stream, &proposal)?;
+    wire::write_frame(
+        &mut &*stream,
+        &ReviewResponse::Proposal {
+            proposal: proposal.clone(),
+        },
+    )?;
     let confirm: Confirmation = wire::read_frame(&mut reader)?;
     if confirm.digest != proposal.digest
         || confirm.typed_short_digest != proposal.digest[..12]
@@ -213,47 +283,110 @@ fn serve(stream: &UnixStream, effective: u32, key: &ProofKey) -> Result<Outcome>
         wire::write_frame(&mut &*stream, &Outcome::Denied)?;
         return Ok(Outcome::Denied);
     }
-    let authorized = polkit(peer, &proposal, stream)?;
-    let current_policy = Policy::load()?;
-    let current_peer = admit_peer(stream, effective, &current_policy)?;
-    let now = Timestamp::now();
-    let fresh = spool.get(&spool_id)?.ok_or_else(denied)?;
-    let current_target = record_target(&fresh, &current_policy, now)?;
-    if !pending.confirm(CurrentApproval {
-        peer: current_peer,
-        proposal_digest: *digest.as_bytes(),
-        policy_digest: *current_policy.digest.as_bytes(),
-        kernel_id: current_target.kernel_id.get(),
-        now: now.as_second(),
-        connected: connected(stream)?,
-        polkit_authorized: authorized,
-    }) {
-        wire::write_frame(&mut &*stream, &Outcome::Denied)?;
-        return Ok(Outcome::Denied);
-    }
-    let outcome = dispatch(
-        key,
-        &current_policy,
-        current_peer,
-        &spool_id,
-        &fresh,
-        current_target,
-        &proposal,
-        now,
-        stream,
-    )?;
+    let authorized = polkit(&admitted, &proposal, stream, deadline)?;
+    let outcome = match request.current() {
+        Ok((current, record, target, policy)) => {
+            if let Some(grant) = pending.confirm(current, authorized) {
+                dispatch(
+                    key, journal, &request, &grant, &record, target, &policy, proposal, peer,
+                )?
+            } else {
+                Outcome::Denied
+            }
+        }
+        Err(_) => Outcome::Denied,
+    };
     wire::write_frame(&mut &*stream, &outcome)?;
     Ok(outcome)
 }
 
-fn admit_peer(stream: &UnixStream, effective: u32, policy: &Policy) -> Result<Peer> {
+struct LiveReview<'a> {
+    stream: &'a UnixStream,
+    spool: &'a VerifiedSpoolReader,
+    spool_id: &'a SpoolId,
+    admitted: &'a AdmittedPeer,
+    effective: u32,
+    deadline: Instant,
+    digest: ContentDigest,
+}
+
+impl LiveReview<'_> {
+    fn current(&self) -> Result<(CurrentApproval, FindingRecord, CgroupTarget, Policy)> {
+        let policy = Policy::load()?;
+        let peer = self.admitted.current(self.effective, &policy)?;
+        let record = self.spool.get(self.spool_id)?.ok_or_else(denied)?;
+        let target = record_target(&record, &policy, Timestamp::now())?;
+        require_enabled()?;
+        // Sample both deadlines after filesystem and peer validation.
+        let connected = connected(self.stream)? && Instant::now() < self.deadline;
+        let current = CurrentApproval {
+            peer,
+            proposal_digest: *self.digest.as_bytes(),
+            record_digest: *record.digest().as_bytes(),
+            policy_digest: *policy.digest.as_bytes(),
+            kernel_id: target.kernel_id.get(),
+            now: Timestamp::now().as_second(),
+            connected,
+        };
+        Ok((current, record, target, policy))
+    }
+}
+
+struct AdmittedPeer {
+    initial: Peer,
+    pidfd: OwnedFd,
+    proc_dir: OwnedFd,
+}
+
+impl AdmittedPeer {
+    fn current(&self, effective: u32, policy: &Policy) -> Result<Peer> {
+        if !policy.ids.admits(effective, self.initial.uid) || !process_alive(&self.pidfd)? {
+            return Err(denied().into());
+        }
+        let peer = inspect_process(&self.proc_dir, self.initial.uid, self.initial.pid)?;
+        if peer != self.initial || !process_alive(&self.pidfd)? {
+            return Err(denied().into());
+        }
+        Ok(peer)
+    }
+}
+
+fn process_alive(pidfd: &OwnedFd) -> io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut descriptors = [PollFd::new(pidfd, PollFlags::IN)];
+    poll(
+        &mut descriptors,
+        Some(&Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+    )?;
+    Ok(descriptors[0].revents().is_empty())
+}
+
+fn admit_peer(stream: &UnixStream, effective: u32, policy: &Policy) -> Result<AdmittedPeer> {
     let creds = rustix::net::sockopt::socket_peercred(stream)?;
     let uid = creds.uid.as_raw();
     let pid = u32::try_from(creds.pid.as_raw_pid())?;
     if !policy.ids.admits(effective, uid) || pid == 0 {
         return Err(denied().into());
     }
-    let process = open_dir_nofollow(&Path::new("/proc").join(pid.to_string()))?;
+    let pidfd = rustix::process::pidfd_open(creds.pid, rustix::process::PidfdFlags::empty())?;
+    if !process_alive(&pidfd)? {
+        return Err(denied().into());
+    }
+    let proc_dir = open_dir_nofollow(&Path::new("/proc").join(pid.to_string()))?;
+    let initial = inspect_process(&proc_dir, uid, pid)?;
+    let admitted = AdmittedPeer {
+        initial,
+        pidfd,
+        proc_dir,
+    };
+    admitted.current(effective, policy)?;
+    Ok(admitted)
+}
+
+fn inspect_process(process: &OwnedFd, uid: u32, pid: u32) -> Result<Peer> {
     let status = read_proc(process.as_fd(), "status")?;
     let status_uid = status
         .lines()
@@ -376,8 +509,16 @@ fn proposal(
     target: &CgroupTarget,
     policy: &Policy,
     peer: Peer,
+    deadline: Instant,
 ) -> Result<Proposal> {
-    let expires_at = Timestamp::now().as_second().saturating_add(90);
+    let now = Timestamp::now().as_second();
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+    let expires_at = now
+        .saturating_add(i64::try_from(remaining)?)
+        .min(record.observed_at().as_second().saturating_add(300));
+    if expires_at <= now {
+        return Err(denied().into());
+    }
     let severity = match record.severity() {
         Severity::High => "high",
         Severity::Critical => "critical",
@@ -394,22 +535,42 @@ fn proposal(
         hold_secs: HOLD_SECS,
         expires_at,
     };
+    view.digest = proposal_digest(&view, policy.digest, peer)?.to_string();
+    Ok(view)
+}
+
+fn proposal_digest(
+    proposal: &Proposal,
+    policy: ContentDigest,
+    peer: Peer,
+) -> Result<ContentDigest> {
+    let mut view = proposal.clone();
+    view.digest.clear();
     let material = serde_json::to_vec(&(
         "harw:dod:freeze-proposal:v1",
         &view,
-        policy.digest,
+        policy,
         peer.uid,
         peer.pid,
         peer.start_ticks,
     ))?;
-    view.digest = ContentDigest::of(&material).to_string();
-    Ok(view)
+    Ok(ContentDigest::of(&material))
 }
 
-fn polkit(peer: Peer, proposal: &Proposal, stream: &UnixStream) -> Result<bool> {
+fn polkit(
+    admitted: &AdmittedPeer,
+    proposal: &Proposal,
+    stream: &UnixStream,
+    deadline: Instant,
+) -> Result<bool> {
+    let peer = admitted.initial;
+    if !connected(stream)? || !process_alive(&admitted.pidfd)? || Instant::now() >= deadline {
+        return Ok(false);
+    }
     let subject = format!("{},{},{}", peer.pid, peer.start_ticks, peer.uid);
     let kernel_id = proposal.kernel_id.to_string();
     let hold = proposal.hold_secs.to_string();
+    let expires_at = proposal.expires_at.to_string();
     let mut process = Command::new("/usr/bin/pkcheck");
     process
         .env_clear()
@@ -431,6 +592,7 @@ fn polkit(peer: Peer, proposal: &Proposal, stream: &UnixStream) -> Result<bool> 
         ("rule", proposal.rule.as_str()),
         ("severity", proposal.severity.as_str()),
         ("hold_secs", hold.as_str()),
+        ("expires_at", expires_at.as_str()),
         ("proposal_digest", proposal.digest.as_str()),
         ("short_digest", &proposal.digest[..12]),
     ] {
@@ -444,8 +606,13 @@ fn polkit(peer: Peer, proposal: &Proposal, stream: &UnixStream) -> Result<bool> 
             Ok(None) => {}
             Err(error) => break Err(error),
         }
-        match connected(stream) {
-            Ok(true) if start.elapsed() < POLICY_MAX_WAIT => {}
+        match connected(stream)
+            .and_then(|connected| Ok(connected && process_alive(&admitted.pidfd)?))
+        {
+            Ok(true)
+                if start.elapsed() < POLICY_MAX_WAIT
+                    && Instant::now() < deadline
+                    && Timestamp::now().as_second() < proposal.expires_at => {}
             Ok(_) => break Ok(false),
             Err(error) => break Err(error),
         }
@@ -456,77 +623,41 @@ fn polkit(peer: Peer, proposal: &Proposal, stream: &UnixStream) -> Result<bool> 
     Ok(wait?)
 }
 
-#[derive(Serialize)]
-struct Intent<'a> {
-    proposal: &'a Proposal,
-    record: String,
-    approver_uid: u32,
-    nonce: [u8; 16],
-    authorized_at: Timestamp,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     key: &ProofKey,
-    policy: &Policy,
-    peer: Peer,
-    spool_id: &SpoolId,
+    journal: &Journal,
+    request: &LiveReview<'_>,
+    grant: &ConsumedApproval,
     record: &FindingRecord,
     target: CgroupTarget,
-    proposal: &Proposal,
-    now: Timestamp,
-    stream: &UnixStream,
+    policy: &Policy,
+    proposal: Proposal,
+    peer: Peer,
 ) -> Result<Outcome> {
-    let actor = format!("uid:{}", peer.uid);
-    let decision = OperatorDecision::new(Verdict::Confirmed, &actor, now, record.digest());
+    // The operator label binds the full proposal digest and identifies the
+    // kernel-authenticated requester. pkcheck does not identify the admin.
+    let actor = format!(
+        "polkit-requester:uid:{}:proposal:{}",
+        peer.uid, proposal.digest
+    );
+    let issued_at = Timestamp::now();
+    let Some(expires_sec) = proof_expiry(issued_at.as_second(), proposal.expires_at) else {
+        return Ok(Outcome::Denied);
+    };
+    let decision = OperatorDecision::new(Verdict::Confirmed, &actor, issued_at, record.digest());
     let checked = triage_record_operator(record, decision)?;
     let stage = Ladder::stage_for_or_reject(&checked)?;
     let action = WardenAction::FreezeCgroup {
         cgroup: target.path.clone(),
     };
     if !Ladder::admissible(&action, stage) {
-        return Err(denied().into());
+        return Ok(Outcome::Denied);
     }
     let mut nonce = [0; 16];
     if rustix::rand::getrandom(&mut nonce[..], rustix::rand::GetRandomFlags::empty())?
         != nonce.len()
     {
-        return Err(denied().into());
-    }
-    if fs::read_dir(STATE)?.take(MAX_APPROVALS + 2).count() >= MAX_APPROVALS {
-        return Err(denied().into());
-    }
-    let state = Path::new(STATE);
-    let id = record.digest().to_string();
-    durable_new(
-        &state.join(format!("{id}.intent")),
-        &Intent {
-            proposal,
-            record: spool_id.to_string(),
-            approver_uid: peer.uid,
-            nonce,
-            authorized_at: now,
-        },
-    )?;
-
-    let warden = match connect_warden(policy.file.warden_uid) {
-        Ok(fd) => fd,
-        Err(_) => {
-            durable_new(&state.join(format!("{id}.outcome")), &Outcome::Denied)?;
-            return Ok(Outcome::Denied);
-        }
-    };
-    // A policy or peer change during intent fsync or socket setup still
-    // prevents signing. No endpoint setup follows this admission.
-    let latest = Policy::load()?;
-    let issued_at = Timestamp::now();
-    if latest.digest != policy.digest
-        || issued_at.as_second() >= proposal.expires_at
-        || admit_peer(stream, policy.ids.escalator, &latest)? != peer
-        || !connected(stream)?
-        || cgroup_dir(&target.path)?.metadata()?.ino() != target.kernel_id.get()
-    {
-        durable_new(&state.join(format!("{id}.outcome")), &Outcome::Denied)?;
         return Ok(Outcome::Denied);
     }
     let ticket = AuthorizationBody {
@@ -539,39 +670,116 @@ fn dispatch(
         irreversible_ack: false,
         nonce,
         issued_at,
-        expires_at: issued_at.checked_add(SignedDuration::from_secs(15))?,
+        expires_at: Timestamp::new(expires_sec, 0)?,
     };
-    let proof = SignedAuthorization::sign(key, &KeyId::new("escalator")?, ticket);
-    let reply = warden_request(&warden, &WardenRequest::new(action.clone(), proof));
-    let outcome = match reply {
-        Ok(WardenResponse::Executed { audit })
-            if audit.action == action
-                && audit.audit_name == action.audit_name()
-                && frozen(&target).unwrap_or(false) =>
-        {
-            Outcome::ObservedFrozen
-        }
-        // A refusal may follow an execution/verification failure. Preserve
-        // uncertainty at this boundary until a separate audit reconciliation.
-        _ => Outcome::Unresolved,
+    let entry = Entry {
+        spool_id: request.spool_id.to_string(),
+        proposal,
+        policy_digest: policy.digest,
+        requester_uid: peer.uid,
+        requester_pid: peer.pid,
+        requester_start_ticks: peer.start_ticks,
+        authentication: Authentication::PolkitAuthAdmin,
+        administrator_uid: None,
+        authorization: ticket,
+        submission_started: false,
+        outcome: Outcome::Unresolved,
     };
-    if durable_new(&state.join(format!("{id}.outcome")), &outcome).is_err() {
+    let digest = record.digest();
+    journal.begin(digest, &entry)?;
+
+    let outcome = if let Ok(warden) = connect_warden(policy.file.warden_uid) {
+        journal.mark_submission(digest)?;
+        send_approved(key, request, grant, &entry, &warden)?
+    } else {
+        Outcome::Denied
+    };
+    if journal.finish(digest, outcome).is_err() {
         return Ok(Outcome::Unresolved);
     }
     Ok(outcome)
 }
 
-fn durable_new(path: &Path, value: &impl Serialize) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    File::open(Path::new(STATE))?.sync_all()?;
-    Ok(())
+fn send_approved(
+    key: &ProofKey,
+    request: &LiveReview<'_>,
+    grant: &ConsumedApproval,
+    entry: &Entry,
+    warden: &OwnedFd,
+) -> Result<Outcome> {
+    let bound_proposal = proposal_digest(
+        &entry.proposal,
+        entry.policy_digest,
+        request.admitted.initial,
+    )?;
+    if bound_proposal != request.digest
+        || entry.proposal.digest != bound_proposal.to_string()
+        || entry.authorization.hold_secs != Some(entry.proposal.hold_secs)
+        || entry.authorization.expires_at.as_second() > entry.proposal.expires_at
+    {
+        return Ok(Outcome::Denied);
+    }
+    let exact = || {
+        request.current().is_ok_and(|(current, _, target, _)| {
+            grant.check(current)
+                && target == entry.authorization.target
+                && Timestamp::now() < entry.authorization.expires_at
+        })
+    };
+    // A revocation after intent fsync or socket setup must be seen before
+    // signing. Revalidate again directly before nonblocking submission.
+    if !exact() {
+        return Ok(Outcome::Denied);
+    }
+    let proof =
+        SignedAuthorization::sign(key, &KeyId::new("escalator")?, entry.authorization.clone());
+    let action = &entry.authorization.action;
+    let packet = serde_json::to_vec(&WardenRequest::new(action.clone(), proof))?;
+    if !exact() {
+        return Ok(Outcome::Denied);
+    }
+    let reply: Result<WardenReply> = warden_exchange(warden, &packet);
+    let outcome = match reply {
+        Ok(reply) if reply.version == WARDEN_PROTOCOL_VERSION => match reply.outcome {
+            WardenResponse::Executed { audit }
+                if audit.action == *action
+                    && audit.audit_name == action.audit_name()
+                    && frozen(&entry.authorization.target).unwrap_or(false) =>
+            {
+                Outcome::ObservedFrozen
+            }
+            _ => Outcome::Unresolved,
+        },
+        // A refusal or a lost response may follow a partial effect. Do not retry.
+        _ => Outcome::Unresolved,
+    };
+    Ok(outcome)
+}
+
+fn reconcile(journal: &Journal, digest: ContentDigest, entry: &Entry, policy: &Policy) -> Outcome {
+    if entry.outcome != Outcome::Unresolved {
+        return entry.outcome;
+    }
+    let lookup = || -> Result<FreezeReceipt> {
+        let peer = connect_warden(policy.file.warden_uid)?;
+        let lookup = FreezeReceiptQuery::new(entry.authorization.clone());
+        warden_exchange(&peer, &serde_json::to_vec(&lookup)?)
+    };
+    let outcome = if entry.submission_started {
+        match lookup() {
+            Ok(FreezeReceipt::Executed) => Outcome::RecordedExecution,
+            Ok(FreezeReceipt::Failed) => Outcome::RecordedFailure,
+            _ => return Outcome::Unresolved,
+        }
+    } else {
+        // The atomic submission marker did not reach disk. This request
+        // could not have been signed or sent.
+        Outcome::Denied
+    };
+    if journal.finish(digest, outcome).is_err() {
+        return Outcome::Unresolved;
+    }
+    outcome
 }
 
 fn connect_warden(warden_uid: u32) -> Result<std::os::fd::OwnedFd> {
@@ -611,10 +819,9 @@ fn connect_warden(warden_uid: u32) -> Result<std::os::fd::OwnedFd> {
     Ok(fd)
 }
 
-fn warden_request(fd: &std::os::fd::OwnedFd, request: &WardenRequest) -> Result<WardenResponse> {
+fn warden_exchange<T: DeserializeOwned>(fd: &std::os::fd::OwnedFd, packet: &[u8]) -> Result<T> {
     use rustix::net::{RecvFlags, SendFlags, recv, send};
-    let bytes = serde_json::to_vec(request)?;
-    if send(fd, &bytes, SendFlags::NOSIGNAL)? != bytes.len() {
+    if send(fd, packet, SendFlags::NOSIGNAL | SendFlags::DONTWAIT)? != packet.len() {
         return Err(denied().into());
     }
     let mut frame = [0u8; 4096];
@@ -622,11 +829,7 @@ fn warden_request(fd: &std::os::fd::OwnedFd, request: &WardenRequest) -> Result<
     if copied == 0 || copied != len {
         return Err(denied().into());
     }
-    let reply: WardenReply = serde_json::from_slice(&frame[..copied])?;
-    if reply.version != WARDEN_PROTOCOL_VERSION {
-        return Err(denied().into());
-    }
-    Ok(reply.outcome)
+    Ok(serde_json::from_slice(&frame[..copied])?)
 }
 
 fn frozen(target: &CgroupTarget) -> Result<bool> {

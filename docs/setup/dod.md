@@ -376,22 +376,45 @@ fail**. Do not add them until the matching phase has shipped.
   refused in this mode. The doctor and Mission Control label it as a
   weaker binding.
 
-### Approval of interventions (planned, PL-100 Phase 3)
+### Independent approval of a timed freeze
 
-No approval path exists today. Once built, a freeze, thaw, kill or
-isolation takes effect only after a human approval that a compromised harw
-cannot forge, bound to the escalator's proposal digest (action, target
-cgroup, kernel ID, finding ID, rule, severity, hold). Two paths:
+The Linux Escalator package includes an opt-in independent approval path
+for one 30-second freeze of a configured cgroup. The dedicated approver
+runs `harw-dod-approve <spool-id>` from their own terminal session outside
+harw control. The helper displays the finding, exact cgroup, kernel ID,
+duration, deadline and proposal digest. It asks for the first 12 hex
+digits of the digest, then the Escalator requests polkit `auth_admin` for
+the exact proposal. The audit identifies the requesting UID. Polkit's
+`pkcheck` response does not include the administrator's UID.
 
-1. **Independent (path A, full guarantee).** The operator starts
-   `harw-dod-approve` themselves in a session harw does not control: their
-   own terminal window, another login, or SSH. It fetches proposals from
-   the escalator, shows typed and escaped fields (action, cgroup kid,
-   path, rule, severity, short hash, digest), asks the operator to type the
-   short hash and optionally a hold duration, and then polkit
-   `auth_admin` (no keep) follows. It refuses peers inside a harw agent
-   session or a `harw-job-*` scope. **Planned (PL-100 Phase 3.3).**
-2. **Started from the TUI (path B).** The TUI only sends
+The package installs both socket-activated units and the polkit action in
+the system polkit action directory. These units require a root-owned
+`/etc/harw-dod/escalator.enable` file. Removal prevents new approvals and
+revokes pending confirmations, including while the service is running.
+Root provisions `/etc/harw-dod/escalator.toml` with `schema_version = 1`,
+distinct nonzero `escalator_uid`, `sentinel_uid`, `gateway_uid`,
+`approver_uid` and `warden_uid`, `spool_gid` for `harw-findings`, and the
+exact `cgroup` path relative to the cgroup v2 mount. Enroll the dedicated
+human account in `harw-dod-approvers` and the Escalator UID in Warden policy.
+The installed systemd service takes the `escalator` proof credential from
+the root-controlled Warden key directory. Warden policy separately limits
+the allowed action and target.
+
+Sentinel retains its private `spool` by default. An explicit
+`HARW_DOD_ESCALATOR_SPOOL_GID` setting in the Sentinel unit selects
+`/var/lib/harw-dod/escalator-spool`. Use the numeric GID of `harw-findings`.
+The package's tmpfiles rule provisions this distinct setgid reader spool
+and preserves its mode across boots and upgrades. Sentinel produces
+enforcement records only for complete unique trigger origins. Historic
+and incomplete records remain available for review.
+
+Run the same command with the same spool ID to read its existing receipt,
+including after a service restart. An unresolved intent is retained and
+reconciled against the Warden's durable action ledger by exact nonce and
+authorization. A recovered execution receipt records historical execution.
+The 30-second hold may already have expired.
+
+The TUI approval path remains planned. The TUI would send
    `RequestApproval{proposal_id}` to the escalator; harw starts no
    `pkexec` and no dialog. The escalator calls polkit
    `CheckAuthorization` with details taken from its own proposal (action,
@@ -418,9 +441,10 @@ freezes and isolations; **planned, PL-100 Phase 3.3**), `harw dod verdicts`
 | `[dod.triage]`, `/dod model` | planned (PL-100 Phase 1.9) |
 | `DodWatch`, dispatch, `[dod.watch]`, `harw-dod-watch` user unit | planned (PL-100 Phase 2.1-2.2) |
 | Verdict store, `harw dod verdicts` | planned (PL-100 Phase 2.3-2.4) |
-| `harw-escalator` (today's crate: `harw-dod-escalate`), proposals | planned (PL-100 Phase 3.2) |
+| `harw-escalator`, exact timed Freeze proposals | packaged opt-in Linux path |
 | `warden.toml`, Warden deny list, kill/isolation with `irreversible_ack` | planned (PL-100 Phase 3.1) |
-| `harw-dod-approve`, `RequestApproval`, polkit actions, `[dod.approve]` | planned (PL-100 Phase 3.3) |
+| Independent `harw-dod-approve` and Freeze polkit action | packaged opt-in Linux path |
+| TUI `RequestApproval` and `[dod.approve]` | planned (PL-100 Phase 3.3) |
 | `harw dod proposals`, `harw dod frozen` | planned (PL-100 Phase 3.3) |
 | `security-hunter`, `/dod tune` | planned (PL-100 Phase 4) |
 | `harw dod warden enable/disable/status`, `/dod status`, `/dod view` | implemented |

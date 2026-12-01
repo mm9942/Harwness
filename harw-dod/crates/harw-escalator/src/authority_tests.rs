@@ -18,6 +18,7 @@ fn pending() -> PendingApproval {
     PendingApproval {
         peer: APPROVER,
         proposal_digest: DIGEST,
+        record_digest: DIGEST,
         policy_digest: POLICY,
         kernel_id: 184,
         expires_at: 20,
@@ -28,11 +29,11 @@ fn current() -> CurrentApproval {
     CurrentApproval {
         peer: APPROVER,
         proposal_digest: DIGEST,
+        record_digest: DIGEST,
         policy_digest: POLICY,
         kernel_id: 184,
         now: 19,
         connected: true,
-        polkit_authorized: true,
     }
 }
 
@@ -58,7 +59,9 @@ fn independent_uids_exclude_root_gateway_sentinel_and_wrong_service() {
 #[test]
 fn only_live_exact_approved_subject_and_target_can_commit() {
     let before = current();
-    assert!(pending().confirm(before));
+    let authorized = pending().confirm(before, true);
+    assert!(authorized.is_some());
+    assert!(pending().confirm(before, false).is_none());
     for stale in [
         CurrentApproval {
             peer: Peer {
@@ -79,6 +82,10 @@ fn only_live_exact_approved_subject_and_target_can_commit() {
             ..before
         },
         CurrentApproval {
+            record_digest: [9; 32],
+            ..before
+        },
+        CurrentApproval {
             policy_digest: [9; 32],
             ..before
         },
@@ -91,13 +98,10 @@ fn only_live_exact_approved_subject_and_target_can_commit() {
             connected: false,
             ..before
         },
-        CurrentApproval {
-            polkit_authorized: false,
-            ..before
-        },
     ] {
         assert!(
-            !pending().confirm(stale),
+            pending().confirm(stale, true).is_none()
+                && authorized.as_ref().is_some_and(|grant| !grant.check(stale)),
             "changed approval input: {stale:?}"
         );
     }
@@ -116,4 +120,12 @@ fn freeze_readback_needs_one_exact_kernel_state() {
     ] {
         assert_eq!(parse_frozen(malformed), None, "{malformed:?}");
     }
+}
+
+#[test]
+fn proof_expires_no_later_than_displayed_human_deadline() {
+    assert_eq!(proof_expiry(100, 190), Some(115));
+    assert_eq!(proof_expiry(185, 190), Some(190));
+    assert_eq!(proof_expiry(190, 190), None);
+    assert_eq!(proof_expiry(195, 190), None);
 }

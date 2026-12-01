@@ -3,6 +3,8 @@
 #[cfg(any(test, target_os = "linux"))]
 mod authority;
 #[cfg(target_os = "linux")]
+mod journal;
+#[cfg(target_os = "linux")]
 mod service;
 #[cfg(target_os = "linux")]
 mod wire;

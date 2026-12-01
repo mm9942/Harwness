@@ -583,7 +583,8 @@ impl NonceLedger for MemoryNonceLedger {
 ///
 /// # Examples
 /// Siehe Moduldoku von [`crate::signed`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorizationBody {
     /// Der auslösende Befund.
     pub finding_id: FindingId,
