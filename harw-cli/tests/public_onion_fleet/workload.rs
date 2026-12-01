@@ -148,6 +148,7 @@ impl Workload {
         site: &Site,
         runtime: &Arc<FleetRuntime>,
         trust: Arc<ProvisionedTrust>,
+        outsider: &NodeId,
         verifier: Arc<dyn NodeVerifier>,
         sites: &RunningSites,
     ) -> TestResult<Self> {
@@ -180,13 +181,23 @@ impl Workload {
             key_fingerprint: owner.fingerprint,
             issued_revision: owner.issued_revision,
         };
-        DeviceRegistry::new(&state).enroll(&DeviceRecord {
+        let registry = DeviceRegistry::new(&state);
+        registry.enroll(&DeviceRecord {
             node_id: binding.node.clone(),
             device: binding.device.clone(),
             tenant: binding.tenant.clone(),
             tier: PermissionTier::Owner,
             revoked: false,
             label: binding.user_id.clone(),
+            approve_optin: false,
+        })?;
+        registry.enroll(&DeviceRecord {
+            node_id: outsider.clone(),
+            device: DeviceId::try_from_str("other-tenant-fixture")?,
+            tenant: TenantId::try_from_str("other-fixture-tenant")?,
+            tier: PermissionTier::Observer,
+            revoked: false,
+            label: "different fixture tenant".into(),
             approve_optin: false,
         })?;
         host.install_user_memberships(Arc::new(MemberBinding { binding, trust }))?;

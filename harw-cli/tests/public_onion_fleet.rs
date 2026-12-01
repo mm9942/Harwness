@@ -47,6 +47,7 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
 
 struct TestNode {
     local: LocalNode,
+    key: Arc<PqdsaKeyPair>,
 }
 
 impl TestNode {
@@ -60,18 +61,28 @@ impl TestNode {
             public_key: key.public_key().as_ref().to_vec(),
             key_ref: format!("fixture/{name}"),
         };
-        let signer = Arc::new(TranscriptWrappedSigner::new(TransportSigner(key)));
+        let signer = Arc::new(TranscriptWrappedSigner::new(TransportSigner(key.clone())));
         Ok(Self {
             local: LocalNode::new(identity, signer),
+            key,
         })
     }
 
     fn fingerprint(&self) -> TestResult<[u8; 32]> {
         node_key_fingerprint(&self.local.identity.public_key).ok_or("invalid test node key".into())
     }
+
+    fn credentials(&self) -> TestResult<NodeCredentials> {
+        Ok(NodeCredentials::new(
+            self.local.node_id().as_str(),
+            self.local.identity.public_key.clone(),
+            SdkSigner(self.key.clone()),
+        )?)
+    }
 }
 
 struct TransportSigner(Arc<PqdsaKeyPair>);
+struct SdkSigner(Arc<PqdsaKeyPair>);
 
 fn sign(key: &PqdsaKeyPair, message: &[u8]) -> Result<Vec<u8>, SignerError> {
     let mut signature = vec![0; ML_DSA_65_SIGNATURE_LEN];
@@ -85,6 +96,16 @@ fn sign(key: &PqdsaKeyPair, message: &[u8]) -> Result<Vec<u8>, SignerError> {
 impl NodeSigner for TransportSigner {
     fn sign<'a>(&'a self, message: &'a [u8]) -> SignFuture<'a> {
         Box::pin(async move { sign(&self.0, message) })
+    }
+}
+
+impl harwness_sdk::NodeSigner for SdkSigner {
+    fn sign<'a>(
+        &'a self,
+        _: &'a str,
+        message: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, SigningError>> {
+        Box::pin(async move { sign(&self.0, message).map_err(|_| SigningError) })
     }
 }
 
@@ -523,6 +544,7 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
 
 async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
     let owner = client::PackagedClient::provision(&root, &running).await?;
+    let outsider = TestNode::new("other-tenant-device")?;
     let member = Member {
         tenant: "fleet-tenant".into(),
         user: "fixture-owner".into(),
@@ -552,6 +574,7 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
     let mut pins = PinnedPeers::new();
     for identity in [
         &owner.local.identity,
+        &outsider.local.identity,
         &a.node.local.identity,
         &b.node.local.identity,
         &one.node.local.identity,
@@ -598,6 +621,7 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
         &one,
         &one_runtime,
         trust.clone(),
+        outsider.local.node_id(),
         verifier.clone(),
         &running,
     )
@@ -607,6 +631,7 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
         &two,
         &two_runtime,
         trust.clone(),
+        outsider.local.node_id(),
         verifier.clone(),
         &running,
     )
@@ -689,6 +714,21 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
     let second_ref = second_session.session_ref();
     assert_eq!(first_ref.source().node_id(), Some("worker-one"));
     assert_eq!(second_ref.source().node_id(), Some("worker-two"));
+    let other_context = NodeContext::new(outsider.credentials()?, &profiles)?
+        .with_existing_onion_client(tor.clone());
+    assert!(matches!(
+        other_context
+            .fleet(&a_profile, Some(FLEET))?
+            .snapshot()
+            .await,
+        Err(FleetError::Denied)
+    ));
+    let other_tenant = RemoteHarwness::builder()
+        .onion(&other_context, &first_workload.session)
+        .connect()
+        .await?;
+    assert!(other_tenant.sessions().await?.is_empty());
+    assert!(other_tenant.attach_ref(&first_ref).await.is_err());
     let baseline_work = second_session.send("before hub transfer").await?;
     assert_eq!(
         baseline_work.text.as_deref(),
@@ -849,11 +889,28 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
         [Some(4), Some(4)],
     );
 
+    let changed = TestNode::new(owner.local.node_id().as_str())?;
+    assert_ne!(changed.fingerprint()?, member.fingerprint);
+    let changed_context =
+        NodeContext::new(changed.credentials()?, &profiles)?.with_existing_onion_client(tor);
+    assert_eq!(
+        changed_context
+            .fleet(&a_profile, Some(FLEET))?
+            .handover_outcome(&receipt)
+            .await,
+        Err(FleetError::Unavailable)
+    );
     trust.enabled.store(false, Ordering::Release);
     assert!(matches!(reopened.snapshot().await, Err(FleetError::Denied)));
     assert_eq!(
         reopened.handover_outcome(&receipt).await,
         Err(FleetError::Denied)
+    );
+    assert!(
+        original_receipts
+            .hosted_turn(&first_workload.session, &turn_receipt)
+            .await
+            .is_err()
     );
     Ok(())
 }
