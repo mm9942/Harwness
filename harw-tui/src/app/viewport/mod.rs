@@ -28,13 +28,13 @@ pub(super) fn draw_viewport(
     if app.full_redraw.take() {
         guard.terminal().clear().map_err(TuiError::from)?;
     }
-    guard
+    let _frame = guard
         .terminal()
         .draw(|frame| render_viewport(frame, app, spinner, quit_hint))
         .map_err(TuiError::from)?;
     #[cfg(all(unix, feature = "onion-terminal"))]
     if let Some(workspace) = app.terminal_workspace.as_ref() {
-        workspace.borrow_mut().did_render();
+        workspace.borrow_mut().did_render(_frame.area);
     }
     Ok(())
 }
