@@ -733,7 +733,8 @@ fn completion_after_nominal_runtime(
     let (lease, mut launcher) = local::Lease::completion_fixture()?;
     // The launcher has an exit to report. Its pipe writers are gone, but
     // exact cleanup proof has not reached the broker yet.
-    let expires = Instant::now();
+    let nominal_end = Instant::now();
+    let confirmation_deadline = nominal_end + CLEANUP_GRACE;
     let (reached, entered) = std::sync::mpsc::channel();
     let armed = Arc::new(AtomicBool::new(false));
     let access = gateway
@@ -761,7 +762,7 @@ fn completion_after_nominal_runtime(
             let profile = &gateway.service.profiles["maintenance"];
             let (state, exit) = access
                 .authority
-                .await_completion(&run, profile, 1, lease, expires)
+                .await_completion(&run, profile, 1, lease, confirmation_deadline)
                 .expect("launcher confirmed cleanup");
             access.authority.finish(&key, &run, state, Some(exit), true);
             access.status(&receipt).expect("durable command outcome")
@@ -769,7 +770,7 @@ fn completion_after_nominal_runtime(
         entered
             .recv_timeout(Duration::from_secs(2))
             .map_err(io::Error::other)?;
-        assert!(Instant::now() >= expires);
+        assert!(Instant::now() >= nominal_end);
         local::send_completion(&launcher, cause, outcome)?;
         let status = task.join().expect("completion fixture finished");
         let mut input = [0];
@@ -821,5 +822,26 @@ fn removing_gateway_runtime_stop_preserves_an_explicit_operator_cancel() -> io::
     )?;
     assert_eq!(status.state, CommandState::Cancelled);
     assert!(stopped);
+    Ok(())
+}
+
+#[test]
+fn lost_cleanup_proof_still_bounds_the_gateway_wait() -> io::Result<()> {
+    let gateway = Gateway::new()?;
+    let access = gateway.access().expect("valid gateway access");
+    let (_, run) = gateway.seed_pending(command_receipt(&gateway.specification()))?;
+    let profile = &gateway.service.profiles["maintenance"];
+    let (lease, mut launcher) = local::Lease::completion_fixture()?;
+    assert!(
+        access
+            .authority
+            .await_completion(&run, profile, 1, lease, Instant::now())
+            .is_none()
+    );
+    assert_eq!(
+        launcher.read(&mut [0])?,
+        0,
+        "gateway closed the lease without a runtime STOP"
+    );
     Ok(())
 }

@@ -28,6 +28,7 @@ const MAX_JOBS: usize = 8;
 const MAX_DEVICE_JOBS: usize = 2;
 const MAX_RECEIPTS: usize = 4096;
 const TURN: Duration = Duration::from_millis(25);
+const CLEANUP_GRACE: Duration = Duration::from_secs(4);
 
 /// Human identity proved by the accepted Onion stream and enrollment mapper.
 pub struct OperatorCommandIdentity {
@@ -690,8 +691,10 @@ impl CommandAuthority {
         {
             data.record.status.state = CommandState::Running;
         }
-        let expires = Instant::now() + local::MAX_RUNTIME;
-        match self.await_completion(run, profile, revision, lease, expires) {
+        // The launcher alone measures execution from release. The broker bounds
+        // how long it waits for an outcome with confirmed cleanup.
+        let confirmation_deadline = Instant::now() + local::MAX_RUNTIME + CLEANUP_GRACE;
+        match self.await_completion(run, profile, revision, lease, confirmation_deadline) {
             Some((state, outcome)) => (state, Some(outcome), true),
             None => finish(
                 CommandState::OutcomeUnknown,
@@ -706,7 +709,7 @@ impl CommandAuthority {
         profile: &Profile,
         revision: u64,
         mut lease: local::Lease,
-        expires: Instant,
+        confirmation_deadline: Instant,
     ) -> Option<(CommandState, ExitOutcome)> {
         let mut stopping = None;
         let mut stdout_eof = false;
@@ -715,9 +718,7 @@ impl CommandAuthority {
         loop {
             let now = Instant::now();
             if stopping.is_none()
-                && let Some(reason) = self
-                    .stop_state(run, profile, revision)
-                    .or_else(|| (now >= expires).then_some(CommandState::TimedOut))
+                && let Some(reason) = self.stop_state(run, profile, revision)
             {
                 let _ = lease.stop();
                 stopping = Some((reason, now + Duration::from_secs(3)));
@@ -753,7 +754,7 @@ impl CommandAuthority {
             }
             if polled.is_err()
                 || stopping.is_some_and(|(_, deadline)| now >= deadline)
-                || now >= expires + Duration::from_secs(4)
+                || now >= confirmation_deadline
             {
                 return None;
             }
