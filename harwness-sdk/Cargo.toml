@@ -24,6 +24,8 @@ browser = ["harw-runtime/browser"]
 remote = ["dep:harw-node-transport", "dep:harw-session-remote"]
 # Authenticated remote sessions over the embedded Tor client.
 onion = ["remote", "harw-session-remote/onion"]
+# Independent authenticated Onion terminal v1 capability and I/O.
+terminal = ["onion", "harw-session-remote/terminal"]
 # Rohe Erweiterungspunkte (eigene `ToolProvider`/`ContextProvider`/
 # `ModelProvider`, `secrets:`-Resolver). KEINE semver-Zusage.
 unstable-internals = ["dep:harw-provider-http"]

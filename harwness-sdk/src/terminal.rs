@@ -1,0 +1,759 @@
+//! Public terminal I/O and application-owned references.
+
+use std::fmt;
+use std::sync::Arc;
+
+use harw_session_remote::{ConnectCancellation, terminal as remote};
+
+use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
+
+/// One pinned node and enrolled identity for opening independent terminal sockets.
+#[derive(Clone)]
+pub struct TerminalClient {
+    context: NodeContext,
+    profile: ConnectionProfile,
+    scope: Arc<()>,
+}
+
+impl TerminalClient {
+    pub(crate) fn new(context: NodeContext, profile: ConnectionProfile) -> Self {
+        Self {
+            context,
+            profile,
+            scope: Arc::new(()),
+        }
+    }
+
+    /// The selected profile's display label.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        self.profile.label()
+    }
+
+    /// The node ID this client requires on every handshake.
+    #[must_use]
+    pub fn node_id(&self) -> &str {
+        self.profile.node_id()
+    }
+
+    /// Dial a fresh terminal socket using the selected client's retained Tor
+    /// context and the exact pin. Successful negotiation requires a terminal
+    /// grant and a ready execution profile. This does not start a shell.
+    ///
+    /// # Errors
+    /// Configuration, pinned authentication, transport, or terminal admission failed.
+    pub async fn connect(&self) -> crate::Result<TerminalConnection> {
+        let connector = self.context.onion_connector().await?;
+        let cancel = ConnectCancellation::new();
+        let connection = Box::pin(connector.connect_terminal(&self.profile.0, &cancel))
+            .await
+            .map_err(RemoteConnectError::from_remote)?;
+        let profiles = connection
+            .profiles()
+            .iter()
+            .map(|profile| TerminalProfile {
+                id: profile.id.clone(),
+                account: profile.account.clone(),
+            })
+            .collect();
+        Ok(TerminalConnection {
+            connection,
+            scope: Arc::clone(&self.scope),
+            profiles,
+        })
+    }
+
+    /// Creates a fresh, single-attempt Open intent for this client.
+    /// Keep it to reconcile a lost reply using a subsequent List operation.
+    ///
+    /// # Errors
+    /// The profile ID or dimensions are invalid, or random ID generation failed.
+    pub fn prepare_open(
+        &self,
+        profile: &str,
+        size: TerminalSize,
+    ) -> Result<TerminalOpenIntent, TerminalError> {
+        let intent = remote::OpenIntent::new(profile, size.to_remote())
+            .map_err(TerminalError::from_remote)?;
+        Ok(TerminalOpenIntent {
+            intent,
+            scope: Arc::clone(&self.scope),
+        })
+    }
+}
+
+/// Dimensions from 1 through 512 in each direction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TerminalSize {
+    /// Number of terminal rows.
+    pub rows: u16,
+    /// Number of terminal columns.
+    pub cols: u16,
+}
+
+impl TerminalSize {
+    fn to_remote(self) -> remote::TerminalSize {
+        remote::TerminalSize {
+            rows: self.rows,
+            cols: self.cols,
+        }
+    }
+    fn from_remote(size: remote::TerminalSize) -> Self {
+        Self {
+            rows: size.rows,
+            cols: size.cols,
+        }
+    }
+}
+
+/// A server-advertised execution profile and its configured account label.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct TerminalProfile {
+    /// ID accepted by an Open operation.
+    pub id: String,
+    /// Display label of the configured execution account.
+    pub account: String,
+}
+
+/// Bounds reported by the authenticated terminal service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct TerminalLimits {
+    /// Maximum payload size of an input or output block.
+    pub max_block_bytes: u32,
+    /// Maximum output bytes retained for a terminal.
+    pub output_buffer_bytes: u32,
+    /// Grace period for reattaching a detached terminal.
+    pub detached_grace_secs: u32,
+    /// Idle time limit in seconds.
+    pub idle_secs: u32,
+    /// Absolute terminal lifetime in seconds.
+    pub lifetime_secs: u32,
+    /// Maximum live terminals for one enrolled device.
+    pub sessions_per_device: u32,
+    /// Maximum live terminals on the selected node.
+    pub sessions_per_node: u32,
+}
+
+/// An opaque terminal identity and one exact attachment generation.
+#[derive(Clone, Debug)]
+pub struct TerminalRef {
+    handle: remote::TerminalHandle,
+    scope: Arc<()>,
+}
+
+impl TerminalRef {
+    /// The server-assigned terminal ID, for presentation and correlation.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.handle.id
+    }
+
+    /// The observed attachment generation. A fresh attachment changes it.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.handle.epoch
+    }
+}
+
+impl PartialEq for TerminalRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.handle == other.handle && Arc::ptr_eq(&self.scope, &other.scope)
+    }
+}
+
+impl Eq for TerminalRef {}
+
+/// The broker's last observed terminal lifecycle state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TerminalState {
+    /// A connection owns the current writer generation.
+    Attached,
+    /// The server retains the terminal for a limited reattachment period.
+    Detached,
+    /// Shutdown has started. The final state is pending.
+    Closing,
+    /// The remote process ended and cleanup was confirmed.
+    Exited,
+    /// The terminal grant was revoked.
+    Revoked,
+    /// The broker could no longer keep the terminal live.
+    Lost,
+}
+
+/// Lifecycle and cursor metadata for one terminal. The snapshot contains no transcript.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct TerminalSnapshot {
+    terminal: TerminalRef,
+    profile: String,
+    open_request_id: String,
+    state: TerminalState,
+    size: TerminalSize,
+    input_offset: u64,
+    output_start: u64,
+    output_end: u64,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+}
+
+impl TerminalSnapshot {
+    /// Terminal identity and observed attachment generation.
+    #[must_use]
+    pub const fn terminal(&self) -> &TerminalRef {
+        &self.terminal
+    }
+
+    /// The server-selected execution profile ID.
+    #[must_use]
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    /// Opaque receipt identifier assigned by the requesting client.
+    #[must_use]
+    pub fn open_request_id(&self) -> &str {
+        &self.open_request_id
+    }
+
+    /// State observed by the server at the time of this snapshot.
+    #[must_use]
+    pub const fn state(&self) -> TerminalState {
+        self.state
+    }
+
+    /// PTY dimensions at the time of the snapshot.
+    #[must_use]
+    pub const fn size(&self) -> TerminalSize {
+        self.size
+    }
+
+    /// Input bytes confirmed consumed by the PTY.
+    #[must_use]
+    pub const fn input_offset(&self) -> u64 {
+        self.input_offset
+    }
+
+    /// The first byte offset still retained by the server.
+    #[must_use]
+    pub const fn output_start(&self) -> u64 {
+        self.output_start
+    }
+
+    /// The next byte offset after the output observed by the server.
+    #[must_use]
+    pub const fn output_end(&self) -> u64 {
+        self.output_end
+    }
+
+    /// The process's exit status, when applicable.
+    #[must_use]
+    pub const fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+
+    /// The signal that ended the process, when applicable.
+    #[must_use]
+    pub const fn signal(&self) -> Option<i32> {
+        self.signal
+    }
+}
+
+/// Intent containing a single Open attempt and its reconciliation identity.
+#[derive(Debug)]
+pub struct TerminalOpenIntent {
+    intent: remote::OpenIntent,
+    scope: Arc<()>,
+}
+
+impl TerminalOpenIntent {
+    /// The receipt ID to look for in a List reply after an ambiguous attempt.
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        self.intent.request_id()
+    }
+
+    /// Finds a matching receipt from a List operation by the same client.
+    /// An absent receipt leaves the attempt unresolved.
+    #[must_use]
+    pub fn reconcile<'a>(&self, listed: &'a [TerminalSnapshot]) -> Option<&'a TerminalSnapshot> {
+        listed.iter().find(|snapshot| {
+            Arc::ptr_eq(&self.scope, &snapshot.terminal.scope)
+                && self
+                    .intent
+                    .matches_receipt(&snapshot.open_request_id, &snapshot.profile)
+        })
+    }
+}
+
+/// Output for a terminal renderer. Debug formatting omits terminal bytes.
+#[non_exhaustive]
+pub struct TerminalOutput {
+    /// Starting byte offset in the attachment output stream.
+    pub offset: u64,
+    /// Terminal bytes for the consumer’s renderer.
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for TerminalOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TerminalOutput")
+            .field("offset", &self.offset)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Replies and asynchronous events on one terminal socket.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum TerminalEvent {
+    /// Recent receipts visible to this enrolled device.
+    Listed(Vec<TerminalSnapshot>),
+    /// A new terminal is attached to this socket.
+    Opened(TerminalSnapshot),
+    /// A prior open receipt was returned. This socket did not attach.
+    OpenReceipt(TerminalSnapshot),
+    /// This socket owns the fresh attachment generation.
+    Attached(TerminalSnapshot),
+    /// The PTY accepted the requested dimensions.
+    Resized(TerminalSize),
+    /// This socket released its writer.
+    Detached(TerminalSnapshot),
+    /// A reply to a Status or Close operation on an administrative socket.
+    Status(TerminalSnapshot),
+    /// An unsolicited final state for the socket’s current attachment.
+    State(TerminalSnapshot),
+    /// Bytes emitted by the remote terminal.
+    Output(TerminalOutput),
+    /// Some earlier output is no longer retained.
+    OutputGap {
+        /// First missing byte.
+        from: u64,
+        /// First offset after the gap.
+        to: u64,
+    },
+    /// The kernel accepted some or all of the outstanding input block.
+    InputConsumed {
+        /// Next input offset confirmed by the server.
+        offset: u64,
+        /// Confirmed prefix length from the outstanding block.
+        bytes: usize,
+    },
+    /// The peer refused the outstanding operation.
+    Refused(TerminalRefusal),
+}
+
+/// Refusal from the selected terminal capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TerminalRefusal {
+    /// The terminal grant does not allow the operation.
+    Denied,
+    /// The needed terminal service was unavailable.
+    Unavailable,
+    /// The server rejected the request or its arguments.
+    Invalid,
+    /// A terminal or server resource is already occupied.
+    Busy,
+    /// The exact attachment generation is no longer current.
+    Stale,
+    /// The terminal reference could not be resolved.
+    NotFound,
+    /// The PTY accepted no bytes from the submitted input block.
+    Backpressure,
+}
+
+impl TerminalRefusal {
+    fn from_remote(code: remote::Refusal) -> Self {
+        match code {
+            remote::Refusal::Denied => Self::Denied,
+            remote::Refusal::Unavailable => Self::Unavailable,
+            remote::Refusal::Invalid => Self::Invalid,
+            remote::Refusal::Busy => Self::Busy,
+            remote::Refusal::Stale => Self::Stale,
+            remote::Refusal::NotFound => Self::NotFound,
+            remote::Refusal::Backpressure => Self::Backpressure,
+        }
+    }
+}
+
+/// Why a terminal socket stopped. This alone does not confirm a pending outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TerminalDisconnect {
+    /// The transport disconnected.
+    Transport,
+    /// An operation exceeded its reply deadline.
+    Timeout,
+    /// The peer returned an invalid or unexpected frame.
+    Protocol,
+    /// The terminal grant was refused or revoked.
+    Denied,
+    /// The service could not confirm the result.
+    Unavailable,
+}
+
+impl TerminalDisconnect {
+    fn from_remote(reason: remote::Disconnect) -> Self {
+        match reason {
+            remote::Disconnect::Transport => Self::Transport,
+            remote::Disconnect::Timeout => Self::Timeout,
+            remote::Disconnect::Denied => Self::Denied,
+            remote::Disconnect::Unavailable => Self::Unavailable,
+            _ => Self::Protocol,
+        }
+    }
+}
+
+/// A terminal argument, scope, submission or transport error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TerminalError {
+    /// An argument is invalid, or the Open intent was already attempted.
+    Invalid,
+    /// An earlier operation is still awaiting a reply.
+    Pending,
+    /// The operation requires a different attachment state.
+    Attachment,
+    /// The reference or intent belongs to a different originating client.
+    ForeignSource,
+    /// The platform could not generate a fresh Open request identifier.
+    Random,
+    /// The requested operation was refused.
+    Refused(TerminalRefusal),
+    /// The terminal socket ended.
+    Disconnected(TerminalDisconnect),
+    /// The pending operation might have taken effect. Never replay input.
+    OutcomeUnknown(TerminalDisconnect),
+}
+
+impl fmt::Display for TerminalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("invalid terminal arguments"),
+            Self::Pending => f.write_str("terminal operation already pending"),
+            Self::Attachment => {
+                f.write_str("terminal operation is not valid in the current attachment state")
+            }
+            Self::ForeignSource => f.write_str("terminal reference belongs to a different client"),
+            Self::Random => f.write_str("could not generate a terminal open request ID"),
+            Self::Refused(reason) => write!(f, "terminal request refused ({reason:?})"),
+            Self::Disconnected(reason) => write!(f, "terminal connection ended ({reason:?})"),
+            Self::OutcomeUnknown(reason) => {
+                write!(f, "terminal operation outcome is unknown ({reason:?})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TerminalError {}
+
+impl TerminalError {
+    fn from_remote(error: remote::TerminalError) -> Self {
+        match error {
+            remote::TerminalError::Invalid => Self::Invalid,
+            remote::TerminalError::Pending => Self::Pending,
+            remote::TerminalError::Attachment => Self::Attachment,
+            remote::TerminalError::Random => Self::Random,
+            remote::TerminalError::Refused(code) => {
+                Self::Refused(TerminalRefusal::from_remote(code))
+            }
+            remote::TerminalError::Disconnected(reason) => {
+                Self::Disconnected(TerminalDisconnect::from_remote(reason))
+            }
+            remote::TerminalError::OutcomeUnknown(reason) => {
+                Self::OutcomeUnknown(TerminalDisconnect::from_remote(reason))
+            }
+            _ => Self::Disconnected(TerminalDisconnect::Protocol),
+        }
+    }
+}
+
+/// One authenticated socket for a terminal client. Keep calling `next_event`
+/// to receive control replies, output and lifecycle events. One operation,
+/// including an input block, may await a reply at a time.
+pub struct TerminalConnection {
+    connection: remote::TerminalConnection,
+    scope: Arc<()>,
+    profiles: Vec<TerminalProfile>,
+}
+
+impl TerminalConnection {
+    /// Node authenticated by the pinned handshake.
+    #[must_use]
+    pub fn node_id(&self) -> &str {
+        self.connection.authenticated_node().as_str()
+    }
+
+    /// Profiles observed during grant-aware readiness negotiation.
+    #[must_use]
+    pub fn profiles(&self) -> &[TerminalProfile] {
+        &self.profiles
+    }
+
+    /// Service limits observed during readiness negotiation.
+    #[must_use]
+    pub fn limits(&self) -> TerminalLimits {
+        let limits = self.connection.limits();
+        TerminalLimits {
+            max_block_bytes: limits.max_block_bytes,
+            output_buffer_bytes: limits.output_buffer_bytes,
+            detached_grace_secs: limits.detached_grace_secs,
+            idle_secs: limits.idle_secs,
+            lifetime_secs: limits.lifetime_secs,
+            sessions_per_device: limits.sessions_per_device,
+            sessions_per_node: limits.sessions_per_node,
+        }
+    }
+
+    /// Lists bounded receipts visible to the enrolled identity.
+    pub async fn begin_list(&mut self) -> Result<(), TerminalError> {
+        Ok(self
+            .connection
+            .begin_list()
+            .await
+            .map_err(TerminalError::from_remote)?)
+    }
+
+    /// Attempts the single Open operation described by the intent.
+    pub async fn begin_open(
+        &mut self,
+        intent: &mut TerminalOpenIntent,
+    ) -> Result<(), TerminalError> {
+        self.require_scope(&intent.scope)?;
+        Ok(self
+            .connection
+            .begin_open(&mut intent.intent)
+            .await
+            .map_err(TerminalError::from_remote)?)
+    }
+
+    /// Attaches using the exact observed generation. Pass the next rendered
+    /// output offset to resume. Older output can produce an explicit gap event.
+    pub async fn begin_attach(
+        &mut self,
+        terminal: &TerminalRef,
+        output_offset: u64,
+    ) -> Result<(), TerminalError> {
+        self.require_scope(&terminal.scope)?;
+        Ok(self
+            .connection
+            .begin_attach(&terminal.handle, output_offset)
+            .await
+            .map_err(TerminalError::from_remote)?)
+    }
+
+    /// Resizes the current writer's terminal.
+    pub async fn begin_resize(&mut self, size: TerminalSize) -> Result<(), TerminalError> {
+        Ok(self
+            .connection
+            .begin_resize(size.to_remote())
+            .await
+            .map_err(TerminalError::from_remote)?)
+    }
+
+    /// Detaches the current writer and leaves the server-owned job to its grace period.
+    pub async fn begin_detach(&mut self) -> Result<(), TerminalError> {
+        Ok(self
+            .connection
+            .begin_detach()
+            .await
+            .map_err(TerminalError::from_remote)?)
+    }
+
+    /// Requests closure of an exact generation from an unattached socket.
+    /// The reply may report `Closing` until the server confirms cleanup.
+    pub async fn begin_close(&mut self, terminal: &TerminalRef) -> Result<(), TerminalError> {
+        self.require_scope(&terminal.scope)?;
+        Ok(self
+            .connection
+            .begin_close(&terminal.handle)
+            .await
+            .map_err(TerminalError::from_remote)?)
+    }
+
+    /// Checks the current state from an unattached socket. An older generation
+    /// can be used to discover the current generation.
+    pub async fn begin_status(&mut self, terminal: &TerminalRef) -> Result<(), TerminalError> {
+        self.require_scope(&terminal.scope)?;
+        Ok(self
+            .connection
+            .begin_status(&terminal.handle)
+            .await
+            .map_err(TerminalError::from_remote)?)
+    }
+
+    /// Sends fresh terminal input. `InputConsumed` establishes only its
+    /// reported prefix. Discard all unacknowledged bytes after transport loss.
+    pub async fn send_input(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
+        Ok(self
+            .connection
+            .send_input(bytes)
+            .await
+            .map_err(TerminalError::from_remote)?)
+    }
+
+    /// Reads the next reply or terminal event. A pending read can be cancelled.
+    pub async fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {
+        let event = self
+            .connection
+            .next_event()
+            .await
+            .map_err(TerminalError::from_remote)?;
+        let snapshot = |snapshot| snapshot_from_remote(snapshot, &self.scope);
+        Ok(match event {
+            remote::TerminalEvent::Listed(sessions) => {
+                TerminalEvent::Listed(sessions.into_iter().map(snapshot).collect())
+            }
+            remote::TerminalEvent::Opened(session) => TerminalEvent::Opened(snapshot(session)),
+            remote::TerminalEvent::OpenReceipt(session) => {
+                TerminalEvent::OpenReceipt(snapshot(session))
+            }
+            remote::TerminalEvent::Attached(session) => TerminalEvent::Attached(snapshot(session)),
+            remote::TerminalEvent::Resized(size) => {
+                TerminalEvent::Resized(TerminalSize::from_remote(size))
+            }
+            remote::TerminalEvent::Detached(session) => TerminalEvent::Detached(snapshot(session)),
+            remote::TerminalEvent::Status(session) => TerminalEvent::Status(snapshot(session)),
+            remote::TerminalEvent::State(session) => TerminalEvent::State(snapshot(session)),
+            remote::TerminalEvent::Output(block) => TerminalEvent::Output(TerminalOutput {
+                offset: block.offset,
+                bytes: block.bytes,
+            }),
+            remote::TerminalEvent::OutputGap { from, to } => TerminalEvent::OutputGap { from, to },
+            remote::TerminalEvent::InputConsumed { offset, bytes } => {
+                TerminalEvent::InputConsumed { offset, bytes }
+            }
+            remote::TerminalEvent::Refused(code) => {
+                TerminalEvent::Refused(TerminalRefusal::from_remote(code))
+            }
+            _ => return Err(TerminalError::Disconnected(TerminalDisconnect::Protocol)),
+        })
+    }
+
+    fn require_scope(&self, scope: &Arc<()>) -> Result<(), TerminalError> {
+        if !Arc::ptr_eq(&self.scope, scope) {
+            return Err(TerminalError::ForeignSource);
+        }
+        Ok(())
+    }
+}
+
+fn snapshot_from_remote(snapshot: remote::TerminalSnapshot, scope: &Arc<()>) -> TerminalSnapshot {
+    TerminalSnapshot {
+        terminal: TerminalRef {
+            handle: snapshot.handle,
+            scope: Arc::clone(scope),
+        },
+        profile: snapshot.profile,
+        open_request_id: snapshot.open_request_id,
+        state: match snapshot.state {
+            remote::TerminalState::Attached => TerminalState::Attached,
+            remote::TerminalState::Detached => TerminalState::Detached,
+            remote::TerminalState::Closing => TerminalState::Closing,
+            remote::TerminalState::Exited => TerminalState::Exited,
+            remote::TerminalState::Revoked => TerminalState::Revoked,
+            remote::TerminalState::Lost => TerminalState::Lost,
+        },
+        size: TerminalSize::from_remote(snapshot.size),
+        input_offset: snapshot.input_offset,
+        output_start: snapshot.output_start,
+        output_end: snapshot.output_end,
+        exit_code: snapshot.exit_code,
+        signal: snapshot.signal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BoxFuture, NodeCredentials, NodeSigner, RemoteConnectErrorKind, SdkError, SigningError,
+    };
+
+    const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443";
+
+    struct OfflineSigner;
+
+    impl NodeSigner for OfflineSigner {
+        fn sign<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [u8],
+        ) -> BoxFuture<'a, Result<Vec<u8>, SigningError>> {
+            Box::pin(async { Err(SigningError) })
+        }
+    }
+
+    fn profile(
+        key_byte: &str,
+        onion: Option<&str>,
+    ) -> Result<ConnectionProfile, crate::ProfileError> {
+        ConnectionProfile::from_json(
+            &serde_json::json!({
+                "version": 1,
+                "label": "lab",
+                "server_node_id": "lab-node",
+                "server_public_key_hex": key_byte.repeat(1952),
+                "endpoint": "127.0.0.1:1000",
+                "onion": onion,
+            })
+            .to_string(),
+        )
+    }
+
+    #[test]
+    fn direct_only_profiles_and_mismatched_onion_pins_are_refused_before_dial()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pinned = profile("11", Some(ONION))?;
+        let direct = profile("11", None)?;
+        let mismatch = profile("22", Some(ONION))?;
+        let context = NodeContext::new(
+            NodeCredentials::new("device", vec![3; 1952], OfflineSigner)?,
+            &[pinned],
+        )?;
+        assert!(
+            matches!(context.terminal(&direct), Err(SdkError::RemoteConnect(error)) if error.kind() == RemoteConnectErrorKind::MissingRoute)
+        );
+        assert!(
+            matches!(context.terminal(&mismatch), Err(SdkError::RemoteConnect(error)) if error.kind() == RemoteConnectErrorKind::PinMismatch)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn identical_terminal_ids_from_separate_clients_have_distinct_reference_scopes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pinned = profile("11", Some(ONION))?;
+        let context = NodeContext::new(
+            NodeCredentials::new("device", vec![3; 1952], OfflineSigner)?,
+            std::slice::from_ref(&pinned),
+        )?;
+        let client = context.terminal(&pinned)?;
+        let new_client = context.terminal(&pinned)?;
+        let reference = |owner: &TerminalClient| TerminalRef {
+            handle: remote::TerminalHandle {
+                id: "11111111111111111111111111111111".into(),
+                epoch: 2,
+            },
+            scope: Arc::clone(&owner.scope),
+        };
+        assert_eq!(reference(&client), reference(&client.clone()));
+        assert_ne!(reference(&client), reference(&new_client));
+        Ok(())
+    }
+
+    #[test]
+    fn output_debug_omits_the_bytes() {
+        let block = TerminalOutput {
+            offset: 8,
+            bytes: b"session-data".to_vec(),
+        };
+        let debug = format!("{:?}", TerminalEvent::Output(block));
+        assert!(debug.contains("len: 12"));
+        assert!(!debug.contains("session-data") && !debug.contains("115, 101"));
+    }
+}

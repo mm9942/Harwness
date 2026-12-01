@@ -519,7 +519,7 @@ pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
 
 /// Stronger, path-bound trust source for the optional two-peer status command.
 /// Ordinary attach retains its existing policy-file compatibility.
-#[cfg(feature = "onion")]
+#[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client")))]
 pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String> {
     use std::fs::File;
     use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};

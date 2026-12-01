@@ -71,6 +71,8 @@ mod remote_node;
 mod remote_profile;
 #[cfg(feature = "remote")]
 mod remote_source;
+#[cfg(feature = "terminal")]
+mod terminal;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -108,6 +110,12 @@ pub use remote_node::NodeContext;
 pub use remote_profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError};
 #[cfg(feature = "remote")]
 pub use remote_source::{RemoteSessionRef, RemoteSource};
+#[cfg(feature = "terminal")]
+pub use terminal::{
+    TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError, TerminalEvent,
+    TerminalLimits, TerminalOpenIntent, TerminalOutput, TerminalProfile, TerminalRef,
+    TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
+};
 
 /// `serde_json`, in der Fassung, die die SDK-Signaturen verwenden.
 pub use serde_json;

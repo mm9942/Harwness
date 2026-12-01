@@ -277,7 +277,7 @@ async fn connect_node_target(
 }
 
 /// Use the AuthHub credential of the profile selected for this connection.
-async fn load_node_identity(home: &Path, profile: &str) -> Result<LocalNode, String> {
+pub(crate) async fn load_node_identity(home: &Path, profile: &str) -> Result<LocalNode, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("Arbeitsverzeichnis: {e}"))?;
     let config = load_node_config(home, profile, &cwd)?;
     let node = config

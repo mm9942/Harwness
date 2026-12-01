@@ -137,6 +137,26 @@ impl NodeContext {
         Ok((connection, source))
     }
 
+    /// Selects one pinned Onion node and this context's enrolled identity for
+    /// independently authorized terminal connections. Clones of the returned
+    /// client can use terminal references observed by that client.
+    ///
+    /// # Errors
+    /// The profile must publish an Onion locator and match the trusted pin.
+    #[cfg(feature = "terminal")]
+    pub fn terminal(&self, profile: &ConnectionProfile) -> Result<crate::TerminalClient> {
+        if profile.0.onion().is_none() {
+            return Err(SdkError::RemoteConnect(RemoteConnectError::new(
+                RemoteConnectStage::Configuration,
+                RemoteConnectErrorKind::MissingRoute,
+            )));
+        }
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0)
+            .map_err(RemoteConnectError::from_remote)?;
+        Ok(crate::terminal::TerminalClient::new(self.clone(), profile.clone()))
+    }
+
     #[cfg(feature = "onion")]
     pub(crate) async fn onion_connector(&self) -> Result<&OnionConnector> {
         let runtime = self.onion.as_ref().ok_or_else(|| {

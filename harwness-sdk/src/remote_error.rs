@@ -23,6 +23,8 @@ pub enum RemoteConnectStage {
     Upgrade,
     /// Session hello and admission.
     SessionHello,
+    /// Terminal hello and independent grant admission.
+    TerminalHello,
     /// An implementation stage outside this SDK's vocabulary.
     Unknown,
 }
@@ -113,6 +115,7 @@ impl RemoteConnectError {
             remote::ConnectStage::NodeHandshake => RemoteConnectStage::NodeHandshake,
             remote::ConnectStage::Upgrade => RemoteConnectStage::Upgrade,
             remote::ConnectStage::SessionHello => RemoteConnectStage::SessionHello,
+            remote::ConnectStage::TerminalHello => RemoteConnectStage::TerminalHello,
             _ => RemoteConnectStage::Unknown,
         };
         let kind = match error.kind() {

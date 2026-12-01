@@ -28,7 +28,9 @@ default = []
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
 onion = ["harw-session-remote/onion", "harw-node-listener/onion-files", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
 # The authenticated Onion terminal additionally needs an explicit fixed launcher policy.
-onion-terminal = ["onion", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
+onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
+# Terminal client over a separate pinned Tor circuit, without gateway ingress.
+onion-terminal-client = ["harw-session-remote/onion", "harw-session-remote/terminal", "harw-tui/onion-terminal"]
 # Optional exact Root-Hub placement and owner process proof. Default-off at startup.
 direct-owner-placement = [
     "dep:harw-cloud-gateway",
