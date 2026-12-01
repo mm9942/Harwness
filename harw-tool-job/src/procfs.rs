@@ -621,6 +621,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn worker_uid_map_is_checked_in_the_deployment_owners_namespace() {
+        let owner = 400000123;
+        assert!(worker_map_covers_owner("0 400000123 1", owner).is_some());
+        assert!(worker_map_covers_owner("0 400000121 3", owner).is_some());
+        assert!(worker_map_covers_owner("0 400000123 1", owner + 1).is_none());
+        assert!(worker_map_covers_owner("0 0 1", owner).is_none());
+        assert!(worker_map_covers_owner("0 0 1", 0).is_none());
+        assert!(worker_map_covers_owner("0 0 4294967295", owner).is_none());
+        assert!(worker_map_covers_owner("0 0 1\n1 400000123 1", owner).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_own_leader_signals_group_and_detects_exit() -> TestResult {
         use std::os::unix::process::CommandExt as _;
         let mut child = std::process::Command::new("sleep")
@@ -652,27 +665,47 @@ pub(crate) struct IsolatedWorkerPeer {
     start_ticks: u64,
     cgroup: String,
     network: (u64, u64),
+    user_namespace: std::fs::File,
+    owner_uid: u32,
 }
 
 #[cfg(target_os = "linux")]
 impl IsolatedWorkerPeer {
-    pub(crate) fn bind(pid: std::num::NonZeroU32, cgroup: &str) -> Option<Self> {
+    pub(crate) fn bind(pid: std::num::NonZeroU32, cgroup: &str, owner_uid: u32) -> Option<Self> {
+        if owner_uid == 0 {
+            return None;
+        }
         let process = LinuxProcess::open(pid.get()).ok()?;
         let observed = snapshot(pid.get()).ok()?;
         let _runtime = tokio::runtime::Handle::try_current().ok()?;
         let readiness = tokio::io::unix::AsyncFd::new(process.readiness_fd().ok()?).ok()?;
-        let network = network_namespace(pid.get())?;
-        if network == network_namespace(std::process::id())? {
+        let network = namespace_identity(pid.get(), "net")?;
+        let owner = std::process::id();
+        if network == namespace_identity(owner, "net")? {
             return None;
         }
+        let user_namespace = std::fs::File::open(format!("/proc/{pid}/ns/user")).ok()?;
+        if namespace_inode(&user_namespace.metadata().ok()?) == namespace_identity(owner, "user")? {
+            return None;
+        }
+        // The job owner reads this worker's kernel map from outside its user
+        // namespace. The outer column is relative to the reader here.
+        let uid_map = std::fs::read_to_string(format!("/proc/{pid}/uid_map")).ok()?;
+        worker_map_covers_owner(&uid_map, owner_uid)?;
         let peer = Self {
             process,
             readiness,
             start_ticks: observed.start_time_ticks,
             cgroup: cgroup.to_owned(),
             network,
+            user_namespace,
+            owner_uid,
         };
         peer.is_live().then_some(peer)
+    }
+
+    pub(crate) fn owner_uid(&self) -> u32 {
+        self.owner_uid
     }
 
     pub(crate) async fn exited(&self) {
@@ -683,19 +716,59 @@ impl IsolatedWorkerPeer {
         if self.process.has_exited().ok() != Some(false) {
             return false;
         }
-        snapshot(self.process.pid()).is_ok_and(|observed| {
+        let pid = self.process.pid();
+        snapshot(pid).is_ok_and(|observed| {
             !observed.state.has_terminated()
                 && observed.start_time_ticks == self.start_ticks
                 && observed.cgroup_v2_path.as_deref() == Some(self.cgroup.as_str())
-                && network_namespace(self.process.pid()) == Some(self.network)
+                && namespace_identity(pid, "net") == Some(self.network)
+                && self
+                    .user_namespace
+                    .metadata()
+                    .ok()
+                    .is_some_and(|namespace| {
+                        namespace_identity(pid, "user") == Some(namespace_inode(&namespace))
+                    })
                 && self.process.has_exited().ok() == Some(false)
         })
     }
 }
 
 #[cfg(target_os = "linux")]
-fn network_namespace(pid: u32) -> Option<(u64, u64)> {
+fn namespace_identity(pid: u32, kind: &str) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(format!("/proc/{pid}/ns/{kind}")).ok()?;
+    Some(namespace_inode(&metadata))
+}
+
+#[cfg(target_os = "linux")]
+fn namespace_inode(metadata: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt as _;
-    let metadata = std::fs::metadata(format!("/proc/{pid}/ns/net")).ok()?;
-    Some((metadata.dev(), metadata.ino()))
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(target_os = "linux")]
+fn worker_map_covers_owner(uid_map: &str, owner_uid: u32) -> Option<()> {
+    if owner_uid == 0 || owner_uid == u32::MAX {
+        return None;
+    }
+    let mut matched = false;
+    for line in uid_map.lines() {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        let inside = fields.next()?.ok()?;
+        let outside = fields.next()?.ok()?;
+        let count = fields.next()?.ok()?;
+        let offset = count.checked_sub(1)?;
+        if outside == 0
+            || count == u32::MAX
+            || fields.next().is_some()
+            || inside.checked_add(offset)? == u32::MAX
+            || outside.checked_add(offset)? == u32::MAX
+        {
+            return None;
+        }
+        matched |= owner_uid
+            .checked_sub(outside)
+            .is_some_and(|delta| delta < count);
+    }
+    matched.then_some(())
 }

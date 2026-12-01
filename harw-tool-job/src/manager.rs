@@ -1238,6 +1238,15 @@ impl WorkerProcessBinding {
         self.pid
     }
 
+    /// UID proved by the isolated worker's kernel map as seen in the
+    /// trusted job owner's user namespace.
+    #[must_use]
+    pub fn isolated_worker_uid(&self) -> Option<u32> {
+        self.sandbox_peer
+            .as_ref()
+            .map(crate::procfs::IsolatedWorkerPeer::owner_uid)
+    }
+
     /// Checks the current job state and the original retained pidfd.
     #[must_use]
     pub fn is_live(&self) -> bool {
@@ -1550,7 +1559,8 @@ impl JobManager {
 
     /// Binds the actual kernel-reported peer behind a native sandbox to its
     /// job. A strict launcher must enforce denied network egress. This
-    /// additionally proves the distinct network namespace and exact cgroup.
+    /// additionally proves distinct network and user namespaces, the exact
+    /// cgroup, and a nonroot UID mapping in the owner's namespace.
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn bind_isolated_worker_ipc(
@@ -1595,7 +1605,11 @@ impl JobManager {
         let sandbox_peer = match peer_pid {
             Some(pid) if pid != leader && !state.meta.executed_on_host => {
                 let cgroup = state.meta.job_cgroup_path()?;
-                Some(crate::procfs::IsolatedWorkerPeer::bind(pid, cgroup)?)
+                Some(crate::procfs::IsolatedWorkerPeer::bind(
+                    pid,
+                    cgroup,
+                    rustix::process::geteuid().as_raw(),
+                )?)
             }
             Some(_) => return None,
             None => None,

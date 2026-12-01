@@ -948,6 +948,19 @@ mod tests {
         ))
     }
 
+    #[test]
+    #[ignore = "requires an actual root owner to exercise launch refusal"]
+    fn root_owner_is_refused_before_worker_provisioning() -> Result<(), SetupError> {
+        if rustix::process::geteuid().as_raw() != 0 {
+            return Err(error("fixture requires an actual root owner"));
+        }
+        let refused = WorkerMode::from_deployment("fixture");
+        assert!(
+            matches!(refused, Err(error) if error.to_string() == "rootful worker launch is refused")
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires a disposable nonroot delegated cgroup and the built runner binary"]
     async fn required_native_worker_runs_through_the_real_mounted_job_owner()
@@ -1082,11 +1095,40 @@ admitted = ["fs.read"]
         let jobs = manager.list(Caller::Agent(parent.as_str()));
         assert_eq!(jobs.len(), 1, "{outcome:?}");
         let record = &jobs[0];
-        assert_eq!(outcome.status, ChildRunStatus::Completed, "{outcome:?}");
+        let ready = record.log_dir.join("broker-ready").is_file();
+        let handoff = record.log_dir.join("broker-handoff").is_file();
+        if outcome.status != ChildRunStatus::Completed {
+            // The disposable fixture directory is about to be removed.
+            // Read only this worker's bounded stderr, never its setup pipe.
+            let stderr = harw_tool_job::logs::read_log(
+                &record.log_dir.join(harw_tool_job::model::STDERR_LOG),
+                &harw_tool_job::LogQuery {
+                    tail: Some(12),
+                    max_lines: 12,
+                    max_bytes: 4096,
+                    ..harw_tool_job::LogQuery::default()
+                },
+            )
+            .map(|log| log.lines)
+            .map_err(|error| error.to_string());
+            return Err(io::Error::other(format!(
+                "delegated worker outcome {outcome:?}, job={} state={:?} exit={:?} signal={:?} \
+                 launch_error={:?} stdout_lines={} stderr_lines={} broker_ready={ready} \
+                 broker_handoff={handoff}, worker stderr={stderr:?}",
+                record.meta.job_id,
+                record.meta.state,
+                record.meta.exit_code,
+                record.meta.signal,
+                record.meta.launch_error,
+                record.stdout_lines,
+                record.stderr_lines,
+            ))
+            .into());
+        }
         assert_eq!(outcome.text.as_deref(), Some("offline echo"));
         assert!(record.meta.state.is_terminal());
-        assert!(record.log_dir.join("broker-ready").is_file());
-        assert!(record.log_dir.join("broker-handoff").is_file());
+        assert!(ready);
+        assert!(handoff);
         Ok(())
     }
 

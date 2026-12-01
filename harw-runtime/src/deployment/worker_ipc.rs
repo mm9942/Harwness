@@ -214,9 +214,9 @@ fn retired() -> io::Error {
     )
 }
 
-impl WorkerIpcChannel {
-    /// Confirms startup on this broker's exact live attempt. The caller has
-    /// already bound the artifact and child to the operator's launch input.
+impl<I: AsyncRead + AsyncWrite + Unpin> WorkerIpcChannel<I> {
+    /// Confirms startup on this broker's exact live isolated native attempt.
+    /// The caller has bound the artifact and child to the operator's launch input.
     ///
     /// # Errors
     /// The owner retired or cannot deliver the authenticated admission.
@@ -225,6 +225,15 @@ impl WorkerIpcChannel {
         bundle: harw_agent_artifact::ArtifactDigest,
         child: &str,
     ) -> io::Result<()> {
+        if !matches!(
+            &self.operation.process,
+            OwnedWorker::Native(process) if process.isolated_worker_uid().is_some()
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "worker mount requires an isolated native job binding",
+            ));
+        }
         super::worker_mount::read_mount_request(self).await?;
         self.admit_operation()?;
         let (broker, worker) = self
@@ -339,6 +348,14 @@ impl AdmittedWorkerIpc {
     ) -> RuntimeResult<Self> {
         if worker_uid == 0 {
             return Err(refused("rootful workload IPC is refused"));
+        }
+        if matches!(
+            &process,
+            OwnedWorker::Native(process) if process.isolated_worker_uid().is_some_and(|uid| uid != worker_uid)
+        ) {
+            return Err(refused(
+                "workload IPC peer UID differs from the isolated job mapping",
+            ));
         }
         let (expected_broker, expected_worker) = process.identities()?;
         if identity.pin().node_id != expected_broker || worker_pin.node_id != expected_worker {
@@ -484,6 +501,15 @@ mod tests {
                 cancel: CancelToken::new(),
             },
         };
+        // A live ordinary child can carry scoped I/O, but cannot confer
+        // the authority to open a LocalBroker-required artifact.
+        let refusal = tokio::time::timeout(
+            Duration::from_secs(1),
+            channel
+                .admit_mounted_worker(harw_agent_artifact::ArtifactDigest::of(b"worker"), "worker"),
+        )
+        .await?;
+        assert!(matches!(refusal, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
         let mut stop = pin!(manager.stop(&job.job_id, Caller::Agent("parent"), JobSignal::Term));
         let mut cx = Context::from_waker(Waker::noop());
         let mut byte = [0];
