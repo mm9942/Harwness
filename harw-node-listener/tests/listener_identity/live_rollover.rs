@@ -140,7 +140,9 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         move |stream| {
             let intake = intake.clone();
             async move {
-                let _ = intake.serve_onion(stream, HANDSHAKE).await;
+                if let Err(error) = intake.serve_onion(stream, HANDSHAKE).await {
+                    eprintln!("primary serve_onion failed: {error:?}");
+                }
             }
         },
     )?;
@@ -224,9 +226,12 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         move |stream| {
             let (intake, route, gate) = (intake.clone(), route.clone(), gate.clone());
             async move {
-                let _ = intake
+                if let Err(error) = intake
                     .serve_managed_rollover(stream, gate, Some(route), HANDSHAKE)
-                    .await;
+                    .await
+                {
+                    eprintln!("candidate serve_managed_rollover failed: {error:?}");
+                }
             }
         },
     )?;
@@ -249,13 +254,17 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         challenge: [8; 32],
     };
     let connect = |node: &TestNode| {
+        let node_id = node.id.clone();
         let identity = node.local.clone();
         let client = client.clone();
         let publication = candidate_pub.clone();
         let expected_gateway = rig.gateway.id.clone();
         let verifier = &rig.client_verifier;
         async move {
-            let io = client.dial(publication.locator(), NETWORK).await?;
+            let io = client
+                .dial(publication.locator(), NETWORK)
+                .await
+                .map_err(|error| format!("candidate Onion dial for {node_id}: {error:?}"))?;
             let transport = NodeTransportClient::connect_over(
                 io,
                 &identity,
@@ -263,7 +272,8 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
                 verifier,
                 &ClientOptions::default(),
             )
-            .await?;
+            .await
+            .map_err(|error| format!("candidate node authentication for {node_id}: {error:?}"))?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(transport)
         }
     };
@@ -290,16 +300,32 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     };
     let mut transport = connect(&rig.enrolled).await?;
     for path in &dedicated_paths {
-        let response = transport.send_request(dedicated_request(*path)?).await?;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response = transport
+            .send_request(dedicated_request(*path)?)
+            .await
+            .map_err(|error| format!("staged candidate dedicated request {path}: {error:?}"))?;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "staged {path}"
+        );
     }
-    let response = transport.send_request(probe(&expected)?).await?;
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = transport
+        .send_request(probe(&expected)?)
+        .await
+        .map_err(|error| format!("enrolled candidate probe request: {error:?}"))?;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "enrolled candidate probe"
+    );
     let body = Limited::new(response.into_body(), MAX_ROLLOVER_MESSAGE)
         .collect()
-        .await?
+        .await
+        .map_err(|error| format!("enrolled candidate probe response body: {error:?}"))?
         .to_bytes();
-    CandidateResponse::verify_wire(&body, &expected)?;
+    CandidateResponse::verify_wire(&body, &expected)
+        .map_err(|error| format!("enrolled candidate probe proof: {error:?}"))?;
     let staging = owner.staged().ok_or("sealed staged observation")?;
     let (observed_challenge, checkpoint, _) = staging
         .receipt(offer.commitment()?, &candidate_pub)
@@ -313,14 +339,24 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     );
     expected.candidate.generation += 1;
     assert_eq!(
-        transport.send_request(probe(&expected)?).await?.status(),
-        StatusCode::FORBIDDEN
+        transport
+            .send_request(probe(&expected)?)
+            .await
+            .map_err(|error| format!("wrong-generation candidate probe: {error:?}"))?
+            .status(),
+        StatusCode::FORBIDDEN,
+        "wrong-generation candidate probe"
     );
     expected.candidate.generation -= 1;
     let mut wrong_peer = connect(&rig.unknown).await?;
     assert_eq!(
-        wrong_peer.send_request(probe(&expected)?).await?.status(),
-        StatusCode::FORBIDDEN
+        wrong_peer
+            .send_request(probe(&expected)?)
+            .await
+            .map_err(|error| format!("unknown-member candidate probe: {error:?}"))?
+            .status(),
+        StatusCode::FORBIDDEN,
+        "unknown-member candidate probe"
     );
 
     let receipt_path = rig._dir.path().join("recorded-commit.json");
@@ -333,6 +369,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
                 match action {
                     CommitReceiptAction::Confirm(evidence) => {
                         let Some(ack) = evidence.verify().await else {
+                            eprintln!("fixture commit receipt evidence verification failed");
                             let _ = outcome.send(Err(()));
                             continue;
                         };
@@ -345,6 +382,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
                             .is_ok()
                         });
                         if !verified {
+                            eprintln!("fixture commit receipt encoding or persistence failed");
                             let _ = outcome.send(Err(()));
                             continue;
                         }
@@ -402,7 +440,8 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     let cancellation = ConnectCancellation::new();
     managed
         .probe_staged(staged.revision(), &cancellation)
-        .await?;
+        .await
+        .map_err(|error| format!("managed staged candidate probe: {error:?}"))?;
     let decided_at_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
     let decision = RouteDecision {
         version: VERSION,
@@ -439,18 +478,22 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     });
     let committed = managed
         .commit(staged.revision(), decision, &cancellation)
-        .await?;
+        .await
+        .map_err(|error| format!("managed candidate commit: {error:?}"))?;
     assert_eq!(committed.active().generation().get(), 2);
     assert!(
         managed
             .acknowledge_committed(committed.revision(), &cancellation)
             .await
-            .is_err()
+            .is_err(),
+        "first commit receipt response should be lost after persistence"
     );
     assert!(
         managed
             .acknowledge_committed(committed.revision(), &cancellation)
-            .await?
+            .await
+            .map_err(|error| format!("managed commit receipt recovery: {error:?}"))?,
+        "managed commit receipt recovery did not confirm the original"
     );
     assert_eq!(submissions.load(std::sync::atomic::Ordering::Relaxed), 1);
     let current = managed
@@ -461,11 +504,15 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
             tokio::time::Instant::now() + NETWORK,
             &cancellation,
         )
-        .await?;
+        .await
+        .map_err(|error| format!("managed committed session acquisition: {error:?}"))?;
     assert_eq!(current.authenticated_node(), Some(&rig.gateway.id));
     for path in &dedicated_paths {
-        let response = transport.send_request(dedicated_request(*path)?).await?;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = transport
+            .send_request(dedicated_request(*path)?)
+            .await
+            .map_err(|error| format!("committed candidate dedicated request {path}: {error:?}"))?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "committed {path}");
         assert!(
             response
                 .headers()
@@ -481,8 +528,13 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
             .is_none()
     );
     assert_eq!(
-        transport.send_request(probe(&expected)?).await?.status(),
-        StatusCode::FORBIDDEN
+        transport
+            .send_request(probe(&expected)?)
+            .await
+            .map_err(|error| format!("revoked-member candidate probe: {error:?}"))?
+            .status(),
+        StatusCode::FORBIDDEN,
+        "revoked-member candidate probe"
     );
     owner.withdraw();
     candidate.stop_and_join().await;
