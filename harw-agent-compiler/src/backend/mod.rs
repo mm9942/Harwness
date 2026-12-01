@@ -222,8 +222,25 @@ pub fn build(
             // Nur die Tool-Provider: `required_features` enthält zusätzlich die
             // Interfaces (Cargo-Features des nativen Builds), die der Runner
             // unter `interfaces` meldet und `problems` getrennt prüft.
-            let feature_list: Vec<String> = compiled.unit.features.iter().cloned().collect();
-            let problems = capabilities.problems(&report.interfaces, &feature_list);
+            let transport_feature = compiled
+                .unit
+                .transport
+                .and_then(|m| m.profile.cargo_feature());
+            let feature_list: Vec<String> = compiled
+                .unit
+                .features
+                .iter()
+                .filter(|feature| Some(feature.as_str()) != transport_feature)
+                .cloned()
+                .collect();
+            let mut problems = capabilities.problems(&report.interfaces, &feature_list);
+            if let Some(problem) = compiled
+                .unit
+                .transport
+                .and_then(|manifest| capabilities.transport_problem(manifest))
+            {
+                problems.push(problem);
+            }
             if !problems.is_empty() {
                 return Err(CompileError::RunnerIncompatible {
                     runner: runner.path.clone(),

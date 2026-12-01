@@ -13,12 +13,12 @@
 //! erzwingen, dass sich beide nie überschneiden und dass der Cloud Hub keinen
 //! Ausführungs-Backend-Dienst besitzt.
 
-//! # Integrationsstatus
-//! Diese reine Kompositionstabelle ist ein Vertragsbaustein. Die aktuelle
-//! Runtime wertet sie noch nicht beim Aufbau eines Prozesses aus; sie ist
-//! daher kein Nachweis einer durchgesetzten Berechtigungsgrenze.
+//! Builders check the service ceiling before mounting local execution.
 
 use std::fmt;
+
+use crate::{RuntimeError, RuntimeResult};
+pub use harw_agent_artifact::{TransportManifest, TransportProfile};
 
 #[cfg(feature = "cloud-workload-placement")]
 pub mod cloud_compile_handoff;
@@ -175,6 +175,20 @@ impl DeploymentProfile {
         self.mounts().contains(&service)
     }
 
+    /// Refuses a factory that would mount a service outside this role.
+    ///
+    /// # Errors
+    /// The profile does not mount the requested service.
+    pub fn require_service(self, service: Service) -> RuntimeResult<()> {
+        if self.mounts_service(service) {
+            Ok(())
+        } else {
+            Err(RuntimeError::Config {
+                detail: format!("deployment profile {self} cannot mount {service:?}"),
+            })
+        }
+    }
+
     /// Ob zwei Profile im selben Prozess kombiniert werden dürfen. Der Cloud Hub
     /// wird nie mit einem Ausführungsprofil kombiniert; ein Profil ist stets mit
     /// sich selbst verträglich. Jede Kombination wird zusätzlich gegen die
@@ -196,6 +210,98 @@ impl fmt::Display for DeploymentProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Checks the services unconditionally mounted by the local session factory.
+///
+/// # Errors
+/// The deployment profile does not mount a prerequisite of the factory.
+pub fn admit_local_assembly(profile: DeploymentProfile) -> RuntimeResult<()> {
+    for service in [Service::DevToolRegistry, Service::ProviderClients] {
+        profile.require_service(service)?;
+    }
+    Ok(())
+}
+
+/// Availability in the executable that calls the runtime. No service is
+/// started when this information is queried.
+#[must_use]
+pub fn compiled_transport_profiles() -> Vec<TransportProfile> {
+    use TransportProfile::*;
+    TransportProfile::ALL
+        .into_iter()
+        .filter(|profile| match profile {
+            Offline => true,
+            Client => cfg!(feature = "eop-client"),
+            AgentOutbound => cfg!(feature = "eop-agent-outbound"),
+            AgentPeer => cfg!(feature = "eop-agent-peer"),
+            ClientGateway => cfg!(feature = "eop-client-gateway"),
+            DualPlane => cfg!(feature = "eop-dual-plane"),
+            LocalBroker => cfg!(feature = "eop-local-broker") && cfg!(unix),
+        })
+        .collect()
+}
+
+/// Parses the operator-owned selection for a deployed executable. Project
+/// config and bundle bytes do not configure a process.
+///
+/// # Errors
+/// A malformed or non-UTF-8 operator setting.
+fn configured_embedded_transport() -> RuntimeResult<Option<TransportProfile>> {
+    match std::env::var("HARW_EMBEDDED_TRANSPORT_PROFILE") {
+        Ok(value) => value.parse().map(Some).map_err(
+            |error: harw_agent_artifact::UnknownTransportProfile| RuntimeError::Config {
+                detail: error.to_string(),
+            },
+        ),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(RuntimeError::Config {
+            detail: "HARW_EMBEDDED_TRANSPORT_PROFILE is not UTF-8".to_owned(),
+        }),
+    }
+}
+
+/// Checks the transport of a local executable against its deployment setting.
+///
+/// # Errors
+/// The configuration is malformed or cannot satisfy the manifest.
+pub fn admit_deployed_local_transport(
+    manifest: Option<TransportManifest>,
+) -> RuntimeResult<Option<TransportProfile>> {
+    if manifest.is_none() {
+        return Ok(None);
+    }
+    let configured = configured_embedded_transport()?;
+    admit_local_embedded_transport(manifest, configured)?;
+    Ok(configured)
+}
+
+/// Checks a local factory that owns no external session/agent transport.
+/// It can run legacy bundles and explicit offline bundles. Configuring a
+/// non-offline name cannot create the corresponding mount.
+///
+/// # Errors
+/// The required transport is uncompiled, unconfigured or unmounted.
+pub fn admit_local_embedded_transport(
+    manifest: Option<TransportManifest>,
+    configured: Option<TransportProfile>,
+) -> RuntimeResult<()> {
+    let Some(TransportManifest { profile, .. }) = manifest else {
+        return Ok(());
+    };
+    let refuse = |reason| RuntimeError::Config {
+        detail: format!("embedded transport profile {profile} {reason}"),
+    };
+    if !compiled_transport_profiles().contains(&profile) {
+        return Err(refuse("is not compiled into this executable"));
+    }
+    if configured.unwrap_or(TransportProfile::Offline) != profile {
+        return Err(refuse("is not enabled by deployment configuration"));
+    }
+    if profile != TransportProfile::Offline {
+        return Err(refuse("has no authenticated mount in this local factory"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

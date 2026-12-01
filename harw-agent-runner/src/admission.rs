@@ -471,7 +471,19 @@ pub fn run_requirements(
     let (_artifact, bundle) = load()?;
     let ir = crate::verify::root_ir(&bundle)?;
     let host = HostReport::probe();
-    let verdict = Verdict::evaluate(&ir.requirements, &host, allow_degraded);
+    let mut verdict = Verdict::evaluate(&ir.requirements, &host, allow_degraded);
+    if let Some(manifest) = bundle.header.transport
+        && let Err(error) = harw_runtime::deployment::admit_deployed_local_transport(Some(manifest))
+    {
+        verdict.admitted = false;
+        verdict.missing.push(AdmissionFinding {
+            item: "embedded_transport".to_owned(),
+            required: manifest.profile.to_string(),
+            available: "unavailable".to_owned(),
+            overridable: false,
+            message: error.to_string(),
+        });
+    }
     if json {
         let agent = ir.id.to_string();
         println!(

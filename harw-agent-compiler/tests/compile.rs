@@ -40,6 +40,8 @@ impl RunnerProbe for FullRunner {
                 .map(|feature| (*feature).to_owned())
                 .collect(),
             child_protocol: None,
+            transport_manifest_versions: Vec::new(),
+            transport_profiles: Vec::new(),
         })
     }
 }
@@ -90,6 +92,48 @@ const WORKER: &str = "schema = \"harwness.agent/v1\"\nversion = \"1.0.0\"\nexten
 
 fn worker(name: &str, body: &str) -> String {
     format!("id = \"acme.agent.{name}@1\"\nspecialization = \"{name}\"\n{WORKER}\n{body}\n")
+}
+
+#[test]
+fn operator_transport_profile_reaches_artifact_and_requires_new_runner() -> TestResult {
+    use harw_agent_artifact::{TransportManifest, TransportProfile};
+    use harw_agent_compiler::backend::{BuildOptions, build};
+
+    let (_root, env) = home_with(&[])?;
+    let legacy = compile(&env, "evidence-critic")?;
+    let mut compiler = Compiler::new(
+        env.clone(),
+        CompilerOptions {
+            transport_profile: Some(TransportProfile::AgentOutbound),
+            ..CompilerOptions::default()
+        },
+    )?;
+    let profiled = compiler.compile_input(&AgentInput::Name("evidence-critic".to_owned()))?;
+    let bundle = Bundle::from_artifact(&profiled.artifact)?;
+    assert_eq!(
+        bundle.header.transport,
+        Some(TransportManifest::new(TransportProfile::AgentOutbound))
+    );
+    assert_ne!(profiled.artifact.digest(), legacy.artifact.digest());
+    assert_eq!(profiled.unit.ir.requirements, legacy.unit.ir.requirements);
+    assert!(profiled.unit.features.contains("eop-agent-outbound"));
+    let runner = env.cwd.join("runner");
+    std::fs::write(&runner, b"legacy runner")?;
+    let result = build(
+        &env,
+        &profiled,
+        &BuildOptions {
+            runner: Some(runner),
+            ..BuildOptions::default()
+        },
+        &FullRunner,
+        &mut |_| {},
+    );
+    assert!(
+        matches!(result, Err(CompileError::RunnerIncompatible { reason, .. })
+        if reason.contains("embedded transport manifest"))
+    );
+    Ok(())
 }
 
 #[test]

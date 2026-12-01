@@ -88,6 +88,7 @@ pub use approval::{
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
 pub use error::{Result, SdkError};
 pub use event::{EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};
+pub use harw_runtime::deployment::{DeploymentProfile, TransportProfile};
 pub use harwness::Harwness;
 pub use ids::SessionId;
 pub use media::{Image, MAX_IMAGES_PER_MESSAGE};

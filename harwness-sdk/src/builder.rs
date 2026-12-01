@@ -112,6 +112,8 @@ pub(crate) struct RawExtensions {
 /// # Ok(()) }
 /// ```
 pub struct HarwnessBuilder {
+    deployment_profile: harw_runtime::deployment::DeploymentProfile,
+    embedded_transport: Option<harw_runtime::deployment::TransportProfile>,
     home: Option<PathBuf>,
     cwd: Option<PathBuf>,
     scaffold_home: bool,
@@ -136,6 +138,8 @@ pub struct HarwnessBuilder {
 impl Default for HarwnessBuilder {
     fn default() -> Self {
         Self {
+            deployment_profile: harw_runtime::deployment::DeploymentProfile::Coding,
+            embedded_transport: None,
             home: None,
             cwd: None,
             scaffold_home: true,
@@ -189,7 +193,49 @@ pub(crate) struct ValidatedInputs {
     pub(crate) tools: Option<Arc<SdkToolProvider>>,
 }
 
+#[cfg(test)]
+mod deployment_tests {
+    use harw_runtime::deployment::DeploymentProfile;
+
+    #[test]
+    fn cloud_hub_refuses_local_sdk_before_scaffolding() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let home = directory.path().join("would-mount-local-sessions");
+        let result = super::HarwnessBuilder::default()
+            .deployment_profile(DeploymentProfile::CloudHub)
+            .home(&home)
+            .cwd(directory.path())
+            .offline_echo("echo")
+            .build();
+        assert!(matches!(result, Err(super::SdkError::Config { detail })
+            if detail.contains("cloud-hub") && detail.contains("DevToolRegistry")));
+        assert!(!home.exists());
+        Ok(())
+    }
+}
+
 impl HarwnessBuilder {
+    /// Selects the operator-owned process composition ceiling.
+    #[must_use]
+    pub fn deployment_profile(
+        mut self,
+        profile: harw_runtime::deployment::DeploymentProfile,
+    ) -> Self {
+        self.deployment_profile = profile;
+        self
+    }
+
+    /// Selects the operator-configured transport. The local factory also
+    /// verifies that the required transport is mounted for this entry.
+    #[must_use]
+    pub fn embedded_transport(
+        mut self,
+        profile: Option<harw_runtime::deployment::TransportProfile>,
+    ) -> Self {
+        self.embedded_transport = profile;
+        self
+    }
+
     /// Root-Space (Vorgabe: `HARW_HOME`, sonst `~/.harw`).
     #[must_use]
     pub fn home(mut self, home: impl Into<PathBuf>) -> Self {
@@ -447,6 +493,14 @@ impl HarwnessBuilder {
     ///   [`Self::provider`] / [`Self::offline_echo`] gesetzt.
     /// - [`SdkError::Session`]: Verlaufsspeicher nicht anlegbar.
     pub fn build(self) -> Result<Harwness, SdkError> {
+        harw_runtime::deployment::admit_local_assembly(self.deployment_profile)
+            .map_err(SdkError::from_runtime)?;
+        harw_runtime::deployment::admit_local_embedded_transport(
+            self.embedded.as_ref().and_then(|agent| agent.transport()),
+            self.embedded_transport,
+        )
+        .map_err(SdkError::from_runtime)?;
+
         let validated = self.validate()?;
         let home = match validated.home {
             Some(home) => home,
@@ -491,6 +545,8 @@ impl HarwnessBuilder {
                 .map(|agent| agent.root_id().to_owned())
         });
         let spec_inputs = SpecInputs {
+            deployment_profile: self.deployment_profile,
+            embedded_transport: self.embedded_transport,
             home,
             cwd: validated.cwd,
             principal_id: self.principal_id,

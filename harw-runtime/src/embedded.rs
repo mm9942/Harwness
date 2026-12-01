@@ -82,7 +82,23 @@ impl EmbeddedAgent {
                 detail: format!("bundle root '{}' has no agent entry", bundle.header.root),
             });
         }
-        let root_permissions = agent_irs[&bundle.header.root].permissions.clone();
+        let root = &agent_irs[&bundle.header.root];
+        let expects_broker = bundle.header.transport.is_some_and(|manifest| {
+            manifest.profile == harw_agent_artifact::TransportProfile::LocalBroker
+        });
+        if root.requirements.local_broker != expects_broker
+            || (expects_broker
+                && root.requirements.network != harw_agent_dsl::ir_v2::NetworkRequirement::None)
+            || agent_irs
+                .iter()
+                .any(|(id, ir)| id != &bundle.header.root && ir.requirements.local_broker)
+        {
+            return Err(RuntimeError::Config {
+                detail: "embedded broker requirement disagrees with the transport manifest"
+                    .to_owned(),
+            });
+        }
+        let root_permissions = root.permissions.clone();
         let rights = EffectiveRights::from_manifest(&root_permissions);
         Ok(Self {
             digest: artifact.digest(),
@@ -91,6 +107,12 @@ impl EmbeddedAgent {
             agent_irs,
             rights,
         })
+    }
+
+    /// The bundle's explicit transport requirement, if present.
+    #[must_use]
+    pub const fn transport(&self) -> Option<harw_agent_artifact::TransportManifest> {
+        self.bundle.header.transport
     }
 
     /// Die typisierte IR des Wurzel-Agenten.
@@ -191,6 +213,9 @@ impl EmbeddedAgent {
             detail: format!("agent '{id}' is not present in the compiled bundle"),
         })?;
         let mut selected = self.clone();
+        if id != self.root_id() {
+            selected.bundle.header.transport = None;
+        }
         selected.bundle.header.root = id.to_owned();
         selected.rights = EffectiveRights::from_manifest(&ir.permissions).intersect(&self.rights);
         Ok(selected)

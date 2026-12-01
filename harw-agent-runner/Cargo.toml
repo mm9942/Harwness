@@ -114,6 +114,14 @@ tool-sudo = []
 tool-sys = []
 tool-web = []
 
+# Explicit embedded transport profiles used by generated native crates.
+eop-client = ["harw-runtime/eop-client"]
+eop-agent-outbound = ["harw-runtime/eop-agent-outbound"]
+eop-agent-peer = ["harw-runtime/eop-agent-peer"]
+eop-client-gateway = ["harw-runtime/eop-client-gateway"]
+eop-dual-plane = ["harw-runtime/eop-dual-plane"]
+eop-local-broker = ["harw-runtime/eop-local-broker"]
+
 [dependencies]
 # The artifact container: `EmbeddedArtifact::from_current_exe`, `Bundle`.
 harw-agent-artifact = { path = "../harw-agent-artifact" }

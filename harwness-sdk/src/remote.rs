@@ -96,6 +96,7 @@ fn session_error(error: PortError) -> SdkError {
 /// Baut eine [`RemoteHarwness`]; siehe [`RemoteHarwness::builder`].
 pub struct RemoteBuilder {
     target: Option<RemoteTarget>,
+    transport: Option<harw_runtime::deployment::TransportManifest>,
     label: String,
     approvals: Arc<dyn ApprovalHandler>,
     compact: bool,
@@ -128,7 +129,36 @@ impl std::fmt::Debug for RemoteBuilder {
     }
 }
 
+#[cfg(test)]
+mod transport_profile_tests {
+    use super::*;
+    use harw_runtime::deployment::{TransportManifest, TransportProfile};
+
+    #[tokio::test]
+    async fn a_bundled_client_profile_refuses_unix_before_dial() {
+        let result = RemoteHarwness::builder()
+            .socket("/unused-harw-socket")
+            .require_transport(TransportManifest::new(TransportProfile::Client))
+            .connect()
+            .await;
+        assert!(matches!(result, Err(SdkError::Config { detail })
+            if detail.contains("requires an explicitly configured Onion client route")));
+    }
+}
+
 impl RemoteBuilder {
+    /// Requires the selected route to satisfy a verified bundle's transport
+    /// requirement. The builder still needs an independently configured
+    /// target and trusted peer pins.
+    #[must_use]
+    pub fn require_transport(
+        mut self,
+        manifest: harw_runtime::deployment::TransportManifest,
+    ) -> Self {
+        self.transport = Some(manifest);
+        self
+    }
+
     /// Wählt den Unix-Socket des Hosts, z. B.
     /// `$XDG_RUNTIME_DIR/harw/session.sock`, als einzige Verbindungsroute.
     #[must_use]
@@ -204,6 +234,28 @@ impl RemoteBuilder {
         let target = self
             .target
             .ok_or_else(|| SdkError::invalid("socket", "a connection route must be set"))?;
+        if let Some(manifest) = self.transport {
+            if manifest.profile != harw_runtime::deployment::TransportProfile::Client {
+                return Err(SdkError::Config {
+                    detail: format!(
+                        "embedded transport profile {} is unsupported by the remote SDK client",
+                        manifest.profile
+                    ),
+                });
+            }
+            if !matches!(
+                &target,
+                RemoteTarget::Node {
+                    route: RoutePolicy::OnionOnly,
+                    ..
+                }
+            ) {
+                return Err(SdkError::Config {
+                    detail: "the embedded client profile requires an explicitly configured Onion client route"
+                        .to_owned(),
+                });
+            }
+        }
         let (connection, origin) = match target {
             RemoteTarget::Unix(socket) => (
                 connect_unix(socket, options)
@@ -255,6 +307,7 @@ impl RemoteHarwness {
     pub fn builder() -> RemoteBuilder {
         RemoteBuilder {
             target: None,
+            transport: None,
             label: "harwness-sdk".to_owned(),
             approvals: default_handler(),
             compact: false,

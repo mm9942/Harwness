@@ -82,6 +82,9 @@ pub fn agent_input(unit: &CompileUnit) -> Result<AgentInput, CompileError> {
 /// [`CompileError::Artifact`] for a limit or path violation.
 pub fn build_artifact(unit: &CompileUnit) -> Result<Artifact, CompileError> {
     let mut builder = BundleBuilder::new(agent_input(unit)?);
+    if let Some(manifest) = unit.transport {
+        builder = builder.transport(manifest);
+    }
     for agent in &unit.agents {
         builder = builder.add_agent(agent.clone());
     }

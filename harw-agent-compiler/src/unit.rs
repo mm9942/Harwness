@@ -99,6 +99,8 @@ pub struct CompileUnit {
     pub providers: BTreeMap<String, ProviderUse>,
     /// Runner features: providers plus interfaces.
     pub features: BTreeSet<String>,
+    /// Profile selected at the trusted build entry, for the root only.
+    pub transport: Option<harw_agent_artifact::TransportManifest>,
     /// The rights flow (`RightsCheck`).
     pub rights: Option<RightsFlow>,
     /// Embedded children (`ChildClosure`), breadth first.
@@ -131,6 +133,7 @@ impl CompileUnit {
             agents: Vec::new(),
             providers: BTreeMap::new(),
             features: BTreeSet::new(),
+            transport: None,
             rights: None,
             children: Vec::new(),
             pruned: Vec::new(),

@@ -75,6 +75,8 @@ impl ModelChoice {
 /// Die Angaben, aus denen die Eingangsbeschreibung der Runtime entsteht.
 #[derive(Debug, Clone)]
 pub(crate) struct SpecInputs {
+    pub(crate) deployment_profile: harw_runtime::deployment::DeploymentProfile,
+    pub(crate) embedded_transport: Option<harw_runtime::deployment::TransportProfile>,
     pub(crate) home: PathBuf,
     pub(crate) cwd: PathBuf,
     pub(crate) principal_id: String,
@@ -256,6 +258,8 @@ impl Harwness {
             contexts: inner.contexts.clone(),
         };
         let mut builder = RuntimeAssembly::builder(inner.spec.spec())
+            .deployment_profile(inner.spec.deployment_profile)
+            .embedded_transport(inner.spec.embedded_transport)
             .model(inner.model.source())
             .stores(RuntimeStores {
                 state_store: Arc::clone(&inner.state_store),

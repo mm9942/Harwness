@@ -38,6 +38,7 @@ use crate::canonical::canonical_json;
 use crate::digest::ArtifactDigest;
 use crate::error::ArtifactError;
 use crate::kind::PayloadKind;
+use crate::transport::TransportManifest;
 
 /// Schema label of the bundle header.
 pub const BUNDLE_SCHEMA: &str = "harwness.agent-bundle/v1";
@@ -133,6 +134,9 @@ pub struct BundleHeader {
     pub ir: Value,
     /// Every agent: ID → entry.
     pub agents: BTreeMap<String, IndexEntry>,
+    /// Deployment-selected transport requirements. Absence preserves legacy behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TransportManifest>,
 }
 
 /// What goes into the bundle for one agent.
@@ -155,6 +159,7 @@ pub struct AgentInput {
 pub struct BundleBuilder {
     root: AgentInput,
     others: BTreeMap<String, AgentInput>,
+    transport: Option<TransportManifest>,
 }
 
 fn snapshot_of(ir: &Value) -> String {
@@ -178,7 +183,15 @@ impl BundleBuilder {
         Self {
             root,
             others: BTreeMap::new(),
+            transport: None,
         }
+    }
+
+    /// Records a transport requirement in the bundle header.
+    #[must_use]
+    pub fn transport(mut self, manifest: TransportManifest) -> Self {
+        self.transport = Some(manifest);
+        self
     }
 
     /// Adds another agent of the closure (the first input per ID wins; the
@@ -236,6 +249,7 @@ impl BundleBuilder {
             root: self.root.id.clone(),
             ir: self.root.ir.clone(),
             agents: index,
+            transport: self.transport,
         };
         let mut builder = ArtifactBuilder::new(&to_value(&header)?);
         for (path, bytes) in entries {
@@ -586,6 +600,39 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn embedded_transport_manifest_is_integrity_bound_and_versioned() -> TestResult {
+        let legacy = family().build().map_err(ctx("legacy artifact"))?;
+        let mut header: Value =
+            serde_json::from_slice(legacy.header_json()).map_err(ctx("legacy header"))?;
+        assert!(header.get("transport").is_none());
+        let build = |header: &Value| {
+            let mut builder = ArtifactBuilder::new(header);
+            for payload in legacy.payloads() {
+                builder = builder.add_payload(
+                    payload.kind().clone(),
+                    payload.path(),
+                    payload.bytes().to_vec(),
+                );
+            }
+            builder.build()
+        };
+        header["transport"] = serde_json::json!({
+            "schema": "harwness.embedded-transport/v1",
+            "profile": "local-broker",
+        });
+        let profiled = build(&header).map_err(ctx("profiled artifact"))?;
+        assert_ne!(legacy.digest(), profiled.digest());
+        let decoded = Artifact::from_bytes(&profiled.to_bytes()).map_err(ctx("profiled bytes"))?;
+        let bundle = Bundle::from_artifact(&decoded).map_err(ctx("profiled bundle"))?;
+        let decoded_header = serde_json::to_value(bundle.header).map_err(ctx("profiled header"))?;
+        assert_eq!(decoded_header["transport"], header["transport"]);
+        header["transport"]["schema"] = "harwness.embedded-transport/v2".into();
+        let future = build(&header).map_err(ctx("future artifact"))?;
+        assert!(Bundle::from_artifact(&future).is_err());
+        Ok(())
+    }
+
     /// Builds an artifact with a hand-made header and payloads.
     fn raw(
         header: &BundleHeader,
@@ -604,6 +651,7 @@ mod tests {
             schema: BUNDLE_SCHEMA.to_owned(),
             root: "r".to_owned(),
             ir: serde_json::json!({}),
+            transport: None,
             agents: [(
                 "r".to_owned(),
                 IndexEntry {

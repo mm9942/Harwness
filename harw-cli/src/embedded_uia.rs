@@ -49,6 +49,8 @@ pub struct EmbeddedUia {
     pub artifact: Artifact,
     /// Its IR.
     pub ir: AgentIr,
+    /// Transport requirement carried by the verified bundle.
+    pub transport: Option<harw_agent_artifact::TransportManifest>,
 }
 
 static EMBEDDED: OnceLock<EmbeddedUia> = OnceLock::new();
@@ -76,7 +78,11 @@ pub fn verify_embedded(bytes: &[u8]) -> Result<EmbeddedUia, String> {
             ir.id
         ));
     }
-    Ok(EmbeddedUia { artifact, ir })
+    Ok(EmbeddedUia {
+        artifact,
+        ir,
+        transport: bundle.header.transport,
+    })
 }
 
 /// Entry of a personalized harw (see module docs).
@@ -89,6 +95,11 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
             return ExitCode::from(2);
         }
     };
+    if let Err(error) = harw_runtime::deployment::admit_deployed_local_transport(embedded.transport)
+    {
+        eprintln!("harw: {error}");
+        return ExitCode::from(2);
+    }
     if let HomeChoice::Named(name) = home {
         let path = match harw_home::set_named_home(name) {
             Ok(path) => path,

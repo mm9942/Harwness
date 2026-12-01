@@ -67,6 +67,8 @@ pub struct RunnerContext {
     pub agent: Arc<EmbeddedAgent>,
     /// The parsed command line.
     pub args: RunnerArgs,
+    /// Operator-configured transport, checked before dispatch.
+    pub configured_transport: Option<harw_runtime::deployment::TransportProfile>,
 }
 
 impl RunnerContext {
@@ -114,7 +116,10 @@ impl RunnerContext {
             context: "read the current working directory",
             source,
         })?;
-        let mut builder = Harwness::builder().embedded(self.agent.clone()).cwd(cwd);
+        let mut builder = Harwness::builder()
+            .embedded(self.agent.clone())
+            .embedded_transport(self.configured_transport)
+            .cwd(cwd);
         if self.root_ir().binary.child_execution == ChildExecution::Job {
             builder = builder.child_backend(self.job_child_backend()?);
         }

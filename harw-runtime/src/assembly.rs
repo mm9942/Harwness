@@ -1432,6 +1432,8 @@ fn root_identity(spec: &RuntimeSpec, narrowing: Option<&RuntimeNarrowing>) -> Id
 /// dann bewusst, statt durch einen erfundenen Vorgabewert ersetzt zu werden.
 pub struct RuntimeAssemblyBuilder {
     spec: RuntimeSpec,
+    deployment_profile: Option<crate::deployment::DeploymentProfile>,
+    embedded_transport: Option<crate::deployment::TransportProfile>,
     model: Option<ModelSource>,
     stores: Option<RuntimeStores>,
     plan_services: Option<PlanServices>,
@@ -1510,6 +1512,23 @@ impl std::fmt::Debug for RuntimeAssemblyBuilder {
 }
 
 impl RuntimeAssemblyBuilder {
+    /// The deployment role of the local assembly factory.
+    #[must_use]
+    pub fn deployment_profile(mut self, profile: crate::deployment::DeploymentProfile) -> Self {
+        self.deployment_profile = Some(profile);
+        self
+    }
+
+    /// The operator-configured embedded transport for this process.
+    #[must_use]
+    pub fn embedded_transport(
+        mut self,
+        profile: Option<crate::deployment::TransportProfile>,
+    ) -> Self {
+        self.embedded_transport = profile;
+        self
+    }
+
     /// Wählt die Quelle des Wurzel-Modells. **Pflicht.**
     #[must_use]
     pub fn model(mut self, model: ModelSource) -> Self {
@@ -1797,6 +1816,8 @@ impl RuntimeAssemblyBuilder {
     pub fn build(self) -> RuntimeResult<RuntimeAssembly> {
         let Self {
             spec,
+            deployment_profile,
+            embedded_transport,
             model,
             stores,
             plan_services,
@@ -1815,6 +1836,13 @@ impl RuntimeAssemblyBuilder {
             remote_tools,
             gateway_port,
         } = self;
+        if let Some(deployment_profile) = deployment_profile {
+            crate::deployment::admit_local_assembly(deployment_profile)?;
+        }
+        crate::deployment::admit_local_embedded_transport(
+            spec.embedded.as_ref().and_then(|agent| agent.transport()),
+            embedded_transport,
+        )?;
         let agent_events = agent_events.unwrap_or_default();
 
         let model_source = model.ok_or_else(|| RuntimeError::Provider {
@@ -7054,6 +7082,8 @@ impl RuntimeAssembly {
     pub fn builder(spec: RuntimeSpec) -> RuntimeAssemblyBuilder {
         RuntimeAssemblyBuilder {
             spec,
+            deployment_profile: None,
+            embedded_transport: None,
             model: None,
             stores: None,
             plan_services: None,

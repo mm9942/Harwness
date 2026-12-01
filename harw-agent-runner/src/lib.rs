@@ -308,6 +308,12 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         tracing::warn!(item = %finding.item, "admitted degraded: {finding}");
     }
 
+    let configured_transport =
+        match harw_runtime::deployment::admit_deployed_local_transport(agent.transport()) {
+            Ok(configured) => configured,
+            Err(error) => return report_error(&RunnerError::Transport(error)),
+        };
+
     // No banner in `--child` mode (see `banner_wanted`): the interface is
     // not chosen there, so the check is `args.child` alone.
     if let Some(child_id) = args.child.clone() {
@@ -315,6 +321,7 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
             bundle,
             agent,
             args,
+            configured_transport,
         };
         return child::run_child(ctx, &child_id);
     }
@@ -334,6 +341,7 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         bundle,
         agent,
         args,
+        configured_transport,
     };
     dispatch(interface, ctx)
 }
