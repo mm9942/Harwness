@@ -142,6 +142,10 @@ impl WorkloadIpcIdentity {
         if pid != Some(expected.pid.get()) || credentials.uid() != expected.uid {
             return Err(WorkloadIpcError::KernelPeerMismatch);
         }
+        self.pinned_peer(pin)
+    }
+
+    fn pinned_peer(&self, pin: &WorkloadIpcPin) -> Result<PinnedPeers, WorkloadIpcError> {
         if self.pin.node_id == pin.node_id || self.pin.public_key == pin.public_key {
             return Err(WorkloadIpcError::Pin);
         }
@@ -176,7 +180,42 @@ impl WorkloadIpcIdentity {
         let (peer, io) = server.accept_workload(io).await?;
         Ok(WorkloadIpc {
             peer,
-            kernel_peer: expected,
+            kernel_peer: Some(expected),
+            io,
+        })
+    }
+
+    /// Connects a sandboxed client to the broker pin delivered through its
+    /// private launch pipe. The broker PID can be invisible across PID
+    /// namespaces. The broker still checks the exact worker PID, UID and
+    /// attempt. This entry has no TCP or plaintext fallback.
+    ///
+    /// # Errors
+    /// The Unix credentials are unavailable, the pin is wrong, or TLS fails.
+    pub async fn connect_from_isolated_worker(
+        self,
+        io: UnixStream,
+        pin: &WorkloadIpcPin,
+        timeout: Duration,
+    ) -> Result<WorkloadIpcClient, WorkloadIpcError> {
+        if timeout.is_zero() || timeout > MAX_HANDSHAKE {
+            return Err(WorkloadIpcError::Deadline);
+        }
+        let credentials = io.peer_cred()?;
+        let pins = self.pinned_peer(pin)?;
+        let (peer, io) =
+            NodeTransportClient::secure_workload(io, &self.local, &pin.node_id, &pins, timeout)
+                .await?;
+        Ok(WorkloadIpc {
+            peer,
+            kernel_peer: credentials
+                .pid()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .and_then(NonZeroU32::new)
+                .map(|pid| KernelPeer {
+                    pid,
+                    uid: credentials.uid(),
+                }),
             io,
         })
     }
@@ -198,7 +237,7 @@ impl WorkloadIpcIdentity {
                 .await?;
         Ok(WorkloadIpc {
             peer,
-            kernel_peer: expected,
+            kernel_peer: Some(expected),
             io,
         })
     }
@@ -208,7 +247,7 @@ impl WorkloadIpcIdentity {
 /// The caller still owns job lifetime, revocation and application framing.
 pub struct WorkloadIpc<I> {
     peer: AuthenticatedPeer,
-    kernel_peer: KernelPeer,
+    kernel_peer: Option<KernelPeer>,
     io: I,
 }
 
@@ -221,7 +260,7 @@ impl<I> WorkloadIpc<I> {
 
     /// The provisioned process that the kernel proved on this stream.
     #[must_use]
-    pub fn kernel_peer(&self) -> KernelPeer {
+    pub fn kernel_peer(&self) -> Option<KernelPeer> {
         self.kernel_peer
     }
 }

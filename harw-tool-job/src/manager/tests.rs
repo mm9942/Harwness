@@ -341,6 +341,17 @@ async fn workload_ipc_binding_is_exact_single_use_and_revoked_with_the_job() -> 
             .bind_worker_ipc(&id, "parent-session", "child-session-8")
             .is_none()
     );
+    let pid = piped
+        .status
+        .meta
+        .pid
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or(TestError::Missing("worker pid"))?;
+    assert!(
+        env.manager
+            .bind_isolated_worker_ipc(&id, "parent-session", "child-session-7", pid)
+            .is_none()
+    );
     let binding = env
         .manager
         .bind_worker_ipc(&id, "parent-session", "child-session-7")

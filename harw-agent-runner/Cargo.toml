@@ -120,9 +120,19 @@ eop-agent-outbound = ["harw-runtime/eop-agent-outbound"]
 eop-agent-peer = ["harw-runtime/eop-agent-peer"]
 eop-client-gateway = ["harw-runtime/eop-client-gateway"]
 eop-dual-plane = ["harw-runtime/eop-dual-plane"]
-eop-local-broker = ["harw-runtime/eop-local-broker"]
+eop-local-broker = [
+    "harw-runtime/eop-local-broker",
+    "dep:harw-node-transport",
+    "harw-node-transport/workload-ipc",
+    "dep:rustix",
+    "dep:tempfile",
+    "tokio/fs",
+]
 
 [dependencies]
+harw-node-transport = { path = "../harw-node-transport", optional = true }
+rustix = { workspace = true, features = ["process"], optional = true }
+tempfile = { workspace = true, optional = true }
 # The artifact container: `EmbeddedArtifact::from_current_exe`, `Bundle`.
 harw-agent-artifact = { path = "../harw-agent-artifact" }
 # `AgentIr`, `Permissions` — typed access to the embedded manifest.

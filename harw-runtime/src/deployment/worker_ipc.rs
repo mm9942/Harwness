@@ -41,11 +41,16 @@ fn refused(reason: impl Into<String>) -> RuntimeError {
 /// # Errors
 /// A generated transport identifier is unavailable.
 pub fn attempt_identities(process: &WorkerProcessBinding) -> RuntimeResult<(NodeId, NodeId)> {
-    let source = format!(
-        "harw.worker-ipc.v1\0{}\0{}",
-        process.source(),
-        process.job_id()
-    );
+    provisioned_identities(process.source(), process.job_id())
+}
+
+/// Derives public role labels from the existing manager incarnation and job
+/// record while the worker is preparing to connect. Labels grant no authority.
+///
+/// # Errors
+/// A generated transport identifier is unavailable.
+pub fn provisioned_identities(source: &str, job: &JobId) -> RuntimeResult<(NodeId, NodeId)> {
+    let source = format!("harw.worker-ipc.v1\0{source}\0{job}");
     let digest = ContentDigest::of(source.as_bytes());
     let identity = |role| {
         NodeId::try_from_str(&format!("{role}-{digest}"))
@@ -54,21 +59,21 @@ pub fn attempt_identities(process: &WorkerProcessBinding) -> RuntimeResult<(Node
     Ok((identity("broker")?, identity("worker")?))
 }
 
-/// A broker-side application stream with a live attempt check on each I/O poll.
-pub struct WorkerIpcChannel<I = WorkloadIpcServer> {
-    transport: I,
+/// Live transport scope for one decoded application operation. A separate
+/// domain grant is still required for the effect.
+#[derive(Clone)]
+pub struct WorkerIpcOperation {
     process: Arc<WorkerProcessBinding>,
     expires_at: Instant,
     cancel: CancelToken,
 }
 
-impl<I> WorkerIpcChannel<I> {
-    /// Checks that a newly decoded operation may reach independent domain
-    /// authorization. The domain owner still checks its grant at effect time.
+impl WorkerIpcOperation {
+    /// Checks the current exact attempt at the operation boundary.
     ///
     /// # Errors
     /// The attempt was stopped, cancelled or expired.
-    pub fn admit_operation(&self) -> io::Result<()> {
+    pub fn admit(&self) -> io::Result<()> {
         self.check_deadline()?;
         self.process.while_live(|| ()).ok_or_else(retired)
     }
@@ -79,6 +84,29 @@ impl<I> WorkerIpcChannel<I> {
         }
         Ok(())
     }
+}
+
+/// A broker-side application stream with a live attempt check on each I/O poll.
+pub struct WorkerIpcChannel<I = WorkloadIpcServer> {
+    transport: I,
+    operation: WorkerIpcOperation,
+}
+
+impl<I> WorkerIpcChannel<I> {
+    /// The scope to check when dispatching decoded frames.
+    #[must_use]
+    pub fn operation(&self) -> WorkerIpcOperation {
+        self.operation.clone()
+    }
+
+    /// Checks that a newly decoded operation may reach independent domain
+    /// authorization.
+    ///
+    /// # Errors
+    /// The attempt was stopped, cancelled or expired.
+    pub fn admit_operation(&self) -> io::Result<()> {
+        self.operation.admit()
+    }
 
     fn poll_io<T>(
         &mut self,
@@ -87,8 +115,9 @@ impl<I> WorkerIpcChannel<I> {
     where
         I: Unpin,
     {
-        self.check_deadline()?;
-        self.process
+        self.operation.check_deadline()?;
+        self.operation
+            .process
             .while_live(|| f(Pin::new(&mut self.transport)))
             .unwrap_or_else(|| Poll::Ready(Err(retired())))
     }
@@ -180,9 +209,11 @@ impl AdmittedWorkerIpc {
         Ok(Self {
             channel: WorkerIpcChannel {
                 transport,
-                process: Arc::new(process),
-                expires_at,
-                cancel,
+                operation: WorkerIpcOperation {
+                    process: Arc::new(process),
+                    expires_at,
+                    cancel,
+                },
             },
         })
     }
@@ -190,7 +221,7 @@ impl AdmittedWorkerIpc {
     /// The actual local job record bound to this encrypted session.
     #[must_use]
     pub fn job_id(&self) -> &JobId {
-        self.channel.process.job_id()
+        self.channel.operation.process.job_id()
     }
 
     /// Drives the owner's typed protocol within the current authorization.
@@ -200,17 +231,19 @@ impl AdmittedWorkerIpc {
     /// # Errors
     /// The session ended before the handler, or the handler reported I/O
     /// failure.
-    pub async fn run<T>(
+    pub async fn run<T, State: Sync>(
         self,
+        state: &State,
         handler: impl for<'a> FnOnce(
             &'a mut WorkerIpcChannel,
+            &'a State,
         )
             -> Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>,
     ) -> RuntimeResult<T> {
         let mut channel = self.channel;
-        let process = Arc::clone(&channel.process);
-        let expires_at = channel.expires_at;
-        let cancel = channel.cancel.clone();
+        let process = Arc::clone(&channel.operation.process);
+        let expires_at = channel.operation.expires_at;
+        let cancel = channel.operation.cancel.clone();
         channel
             .admit_operation()
             .map_err(|error| refused(error.to_string()))?;
@@ -219,7 +252,7 @@ impl AdmittedWorkerIpc {
             () = cancel.cancelled() => Err(refused("workload IPC cancelled")),
             () = process.revoked() => Err(refused("workload IPC job no longer runs")),
             () = tokio::time::sleep_until(expires_at) => Err(refused("workload IPC expired")),
-            result = async { handler(&mut channel).await } => result.map_err(|error| refused(error.to_string())),
+            result = async { handler(&mut channel, state).await } => result.map_err(|error| refused(error.to_string())),
         }
     }
 }
@@ -283,9 +316,11 @@ mod tests {
         let (transport, mut peer) = tokio::io::duplex(16);
         let mut channel = WorkerIpcChannel {
             transport,
-            process: Arc::new(process),
-            expires_at: Instant::now() + Duration::from_secs(10),
-            cancel: CancelToken::new(),
+            operation: WorkerIpcOperation {
+                process: Arc::new(process),
+                expires_at: Instant::now() + Duration::from_secs(10),
+                cancel: CancelToken::new(),
+            },
         };
         let mut stop = pin!(manager.stop(&job.job_id, Caller::Agent("parent"), JobSignal::Term));
         let mut cx = Context::from_waker(Waker::noop());
@@ -302,7 +337,7 @@ mod tests {
         let write_denied = channel.write(b"y").await.is_err();
         let operation_denied = channel.admit_operation().is_err();
         let child_still_running = std::path::Path::new("/proc")
-            .join(channel.process.pid().to_string())
+            .join(channel.operation.process.pid().to_string())
             .exists();
         manager
             .stop(&job.job_id, Caller::Agent("parent"), JobSignal::Kill)

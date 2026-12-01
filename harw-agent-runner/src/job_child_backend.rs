@@ -50,7 +50,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[cfg(test)]
 use crate::child_protocol::FrameReader;
 use harw_core::child_backend::{
     ChildBackend, ChildBackendFuture, ChildIo, ChildRunOutcome, ChildRunSpec, ChildRunStatus,
@@ -64,12 +63,12 @@ use harw_tool_job::{
 use harw_types::cancel::CancelReason;
 #[cfg(test)]
 use tokio::io::AsyncBufReadExt;
-use tokio::io::AsyncWriteExt;
 #[cfg(test)]
 use tokio::io::BufReader;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 #[cfg(test)]
 use tokio::process::Child;
-use tokio::process::{ChildStdin, Command};
+use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::child_protocol::{
@@ -153,6 +152,8 @@ pub struct JobChildBackend<S: ChildProcessSpawner = CurrentExeSpawner> {
     workspace_root: Option<std::path::PathBuf>,
     /// Whether the fallback to the host submission was logged already.
     fallback_logged: AtomicBool,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    brokered_offline_echo: Option<bool>,
 }
 
 impl JobChildBackend<CurrentExeSpawner> {
@@ -167,6 +168,8 @@ impl JobChildBackend<CurrentExeSpawner> {
             execution: SandboxExecution::default(),
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            brokered_offline_echo: None,
         }
     }
 }
@@ -183,6 +186,8 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
             execution: SandboxExecution::default(),
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            brokered_offline_echo: None,
         }
     }
 
@@ -197,7 +202,16 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
             execution: SandboxExecution::default(),
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            brokered_offline_echo: None,
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    #[must_use]
+    pub(crate) fn with_brokered_worker(mut self, offline_echo: bool) -> Self {
+        self.brokered_offline_echo = Some(offline_echo);
+        self
     }
 
     /// Chooses how the job-managed path submits each child (config
@@ -374,6 +388,17 @@ async fn run_job_managed<S: ChildProcessSpawner>(
     spec: ChildRunSpec,
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if let Some(offline_echo) = backend.brokered_offline_echo {
+        return crate::brokered_child::run(
+            job_manager,
+            backend.workspace_root.as_deref(),
+            offline_echo,
+            &spec,
+            io,
+        )
+        .await;
+    }
     let command = backend.spawner.command_for(&spec.agent_id);
     let command_text = describe_command(&command);
     let prepared = PreparedJob {
@@ -639,9 +664,21 @@ fn fill_stderr_tail(
 /// [`run_direct`] or [`run_job_managed`] spawned. Returns once the child
 /// sends `Result`, the process exits without one (a crash), or a protocol
 /// violation makes the stream unusable.
-async fn drive_protocol(
-    stdin: &mut ChildStdin,
-    stdout_lines: &mut StdoutSource,
+pub(crate) trait ProtocolLines {
+    fn next_line(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<String>, FrameReadError>> + Send;
+}
+
+impl ProtocolLines for StdoutSource {
+    async fn next_line(&mut self) -> Result<Option<String>, FrameReadError> {
+        StdoutSource::next_line(self).await
+    }
+}
+
+pub(crate) async fn drive_protocol(
+    stdin: &mut (impl AsyncWrite + Unpin + Send),
+    stdout_lines: &mut impl ProtocolLines,
     spec: &ChildRunSpec,
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
@@ -863,7 +900,10 @@ fn failed_outcome(reason: String) -> ChildRunOutcome {
     }
 }
 
-async fn write_frame(stdin: &mut ChildStdin, frame: &ParentToChild) -> std::io::Result<()> {
+async fn write_frame(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    frame: &ParentToChild,
+) -> std::io::Result<()> {
     let line = encode_line(frame).map_err(|error| std::io::Error::other(error.to_string()))?;
     stdin.write_all(line.as_bytes()).await?;
     stdin.flush().await
@@ -975,6 +1015,29 @@ mod tests {
             r#"printf '{{"type":"hello","agent_id":"fixture-child","protocol":"{version}","digest":"d"}}\n'; read _rights; read _mode; read _task; printf '{{"type":"result","status":"completed","text":"done","usage":{{"input_tokens":1,"output_tokens":2,"cached_input_tokens":0,"tool_calls":0,"wall_time_ms":0}}}}\n'"#,
             version = crate::child_protocol::PROTOCOL_VERSION,
         )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    #[tokio::test]
+    async fn brokered_child_without_confinement_never_uses_legacy_spawner() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let manager = JobManager::new(
+            harw_tool_job::JobManagerConfig::new(dir.path()),
+            Arc::new(harw_tool_job::NoopNotifier),
+        )?;
+        let backend = JobChildBackend::with_spawner_and_job_manager(
+            ShellSpawner {
+                script: hello_then_result_script(),
+            },
+            Arc::clone(&manager),
+        )
+        .with_brokered_worker(true);
+        let spec = spec(harw_types::cancel::CancelToken::new());
+        let parent = spec.parent.clone();
+        let outcome = backend.run(spec, &RecordingIo).await;
+        assert!(matches!(outcome.status, ChildRunStatus::Failed { .. }));
+        assert!(manager.list(Caller::Agent(parent.as_str())).is_empty());
+        Ok(())
     }
 
     #[tokio::test]

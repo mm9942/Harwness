@@ -58,7 +58,7 @@ use harwness_sdk::{
     ApprovalHandler, ApprovalPolicy, ApprovalRequest, BoxFuture, Decision, FinishStatus, SdkEvent,
     TurnReport, TurnStatus,
 };
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::child_protocol::{
@@ -68,7 +68,7 @@ use crate::child_protocol::{
 use crate::context::RunnerContext;
 
 /// The child's stdin as a bounded frame reader.
-type StdinFrames = FrameReader<BufReader<tokio::io::Stdin>>;
+type StdinFrames<R> = FrameReader<BufReader<R>>;
 
 /// Runs this process as the child named `agent_id` in `ctx`'s bundle,
 /// speaking `harwness.agent-child/v1` over stdio.
@@ -91,20 +91,54 @@ pub fn run_child(ctx: RunnerContext, agent_id: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = runtime.block_on(run_child_async(ctx, agent_id));
+    let code = runtime.block_on(run_child_transport(ctx, agent_id));
     // tokio's stdin reads on a blocking thread that cannot be cancelled; a
     // plain drop would wait for it (i.e. for the parent to close stdin).
     runtime.shutdown_background();
     code
 }
 
-async fn run_child_async(mut ctx: RunnerContext, agent_id: String) -> ExitCode {
+async fn run_child_transport(ctx: RunnerContext, agent_id: String) -> ExitCode {
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if ctx.args.child_protocol.as_deref() == Some(crate::brokered_child::BOOTSTRAP_PROTOCOL) {
+        return match crate::brokered_child::child_stream().await {
+            Ok(stream) => {
+                let (read, write) = tokio::io::split(stream);
+                run_child_async(ctx, agent_id, read, write, true).await
+            }
+            Err(error) => {
+                eprintln!("harw-agent-runner: worker broker setup: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if ctx.args.child_protocol.as_deref() != Some("stdio") {
+        eprintln!("harw-agent-runner: unsupported child transport");
+        return ExitCode::FAILURE;
+    }
+    run_child_async(
+        ctx,
+        agent_id,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        false,
+    )
+    .await
+}
+
+async fn run_child_async(
+    mut ctx: RunnerContext,
+    agent_id: String,
+    input: impl AsyncRead + Unpin + Send + 'static,
+    output: impl AsyncWrite + Unpin + Send + 'static,
+    wait_for_handoff: bool,
+) -> ExitCode {
     let Some(child_ir) = ctx.agent.agent_ir(&agent_id).cloned() else {
         eprintln!("harw-agent-runner: unknown child agent id '{agent_id}' in this bundle");
         return ExitCode::FAILURE;
     };
 
-    let stdout = tokio::io::BufWriter::new(tokio::io::stdout());
+    let stdout = tokio::io::BufWriter::new(output);
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<ChildToParent>();
     let writer = tokio::spawn(run_writer(stdout, outbound_rx));
 
@@ -120,7 +154,7 @@ async fn run_child_async(mut ctx: RunnerContext, agent_id: String) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut stdin: StdinFrames = FrameReader::new(BufReader::new(tokio::io::stdin()));
+    let mut stdin = FrameReader::new(BufReader::new(input));
     let mut parent_rights: Option<ChildRights> = None;
     let mut budget: Option<Budget> = None;
     let mut mode = harwness_sdk::Mode::Plan;
@@ -289,20 +323,32 @@ async fn run_child_async(mut ctx: RunnerContext, agent_id: String) -> ExitCode {
     let cancel_handle = session.cancel_handle();
     // Reuses the same `stdin` the handshake loop read from — a second,
     // independent reader over the same fd would race it for bytes.
-    let reader = tokio::spawn(run_reader(
-        stdin,
-        approvals,
-        cancel_handle,
-        outbound_tx.clone(),
-    ));
+    let (turn_done, done) = oneshot::channel();
+    let reader = {
+        let outbound = outbound_tx.clone();
+        tokio::spawn(async move {
+            let broken = tokio::select! {
+                biased;
+                broken = run_reader(&mut stdin, approvals, cancel_handle, outbound) => broken,
+                _ = done => false,
+            };
+            (broken, stdin)
+        })
+    };
 
     let result = session.send(turn_text).await;
     event_forwarder.abort();
-    reader.abort();
+    let _ = turn_done.send(());
     let _ = event_forwarder.await;
-    // `Ok(true)`: the reader already reported a broken stream with an
-    // `Error` frame and cancelled the turn — no `Result` follows it.
-    let protocol_broken = matches!(reader.await, Ok(true));
+    // The reader has relinquished the stream without losing buffered bytes.
+    let Ok((protocol_broken, mut stdin)) = reader.await else {
+        return fail_with(
+            outbound_tx,
+            writer,
+            "child protocol reader failed".to_owned(),
+        )
+        .await;
+    };
     drop(session);
     drop(harwness);
     if protocol_broken {
@@ -323,6 +369,11 @@ async fn run_child_async(mut ctx: RunnerContext, agent_id: String) -> ExitCode {
     let _ = outbound_tx.send(frame);
     drop(outbound_tx);
     let _ = writer.await;
+    if wait_for_handoff {
+        // Closing the parent side acknowledges a locally admitted result.
+        // The peer process stays live until it can be checked at handoff.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), stdin.next_frame()).await;
+    }
     ExitCode::SUCCESS
 }
 
@@ -349,7 +400,7 @@ async fn fail_with(
 /// malformed or unsupported frame), after sending an `Error` frame and
 /// cancelling the turn; `false` on `Cancel` or a closed/failed stdin.
 async fn run_reader(
-    mut stdin: StdinFrames,
+    stdin: &mut StdinFrames<impl AsyncRead + Unpin>,
     approvals: Arc<RelayApprovals>,
     cancel: harwness_sdk::CancelHandle,
     outbound: mpsc::UnboundedSender<ChildToParent>,
@@ -385,7 +436,7 @@ async fn run_reader(
 /// after each — the parent must see a `Question`/`ApprovalRequest` before it
 /// can answer it.
 async fn run_writer(
-    mut stdout: tokio::io::BufWriter<tokio::io::Stdout>,
+    mut stdout: impl AsyncWrite + Unpin,
     mut inbound: mpsc::UnboundedReceiver<ChildToParent>,
 ) {
     while let Some(frame) = inbound.recv().await {

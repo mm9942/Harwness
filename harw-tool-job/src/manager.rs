@@ -1206,6 +1206,8 @@ pub struct WorkerProcessBinding {
     id: JobId,
     source: String,
     pid: std::num::NonZeroU32,
+    leader: std::num::NonZeroU32,
+    sandbox_peer: Option<crate::procfs::IsolatedWorkerPeer>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1248,7 +1250,11 @@ impl WorkerProcessBinding {
                 .leader
                 .as_ref()
                 .and_then(OwnLeader::live_pidfd_pid)
-                == Some(self.pid);
+                == Some(self.leader)
+            && self
+                .sandbox_peer
+                .as_ref()
+                .is_none_or(crate::procfs::IsolatedWorkerPeer::is_live);
         live.then(poll_transport)
     }
 
@@ -1256,8 +1262,18 @@ impl WorkerProcessBinding {
     pub async fn revoked(&self) {
         let mut changes = self.entry.changes.subscribe();
         while self.is_live() {
-            if changes.changed().await.is_err() {
-                return;
+            tokio::select! {
+                result = changes.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                () = async {
+                    match &self.sandbox_peer {
+                        Some(peer) => peer.exited().await,
+                        None => std::future::pending().await,
+                    }
+                } => return,
             }
         }
     }
@@ -1513,6 +1529,32 @@ impl JobManager {
         parent_session: &str,
         child_session: &str,
     ) -> Option<WorkerProcessBinding> {
+        self.bind_ipc_attempt(id, parent_session, child_session, None)
+    }
+
+    /// Binds the actual kernel-reported peer behind a native sandbox to its
+    /// job. A strict launcher must enforce denied network egress. This
+    /// additionally proves the distinct network namespace and exact cgroup.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn bind_isolated_worker_ipc(
+        &self,
+        id: &JobId,
+        parent_session: &str,
+        child_session: &str,
+        peer_pid: std::num::NonZeroU32,
+    ) -> Option<WorkerProcessBinding> {
+        self.bind_ipc_attempt(id, parent_session, child_session, Some(peer_pid))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bind_ipc_attempt(
+        &self,
+        id: &JobId,
+        parent_session: &str,
+        child_session: &str,
+        peer_pid: Option<std::num::NonZeroU32>,
+    ) -> Option<WorkerProcessBinding> {
         let entry = self.entry(id, Caller::Agent(parent_session)).ok()?;
         let mut state = lock(&entry.state);
         let exact_origin = matches!(
@@ -1530,17 +1572,27 @@ impl JobManager {
         {
             return None;
         }
-        let pid = entry.leader.as_ref()?.live_pidfd_pid()?;
-        if state.meta.pid != Some(pid.get()) {
+        let leader = entry.leader.as_ref()?.live_pidfd_pid()?;
+        if state.meta.pid != Some(leader.get()) {
             return None;
         }
+        let sandbox_peer = match peer_pid {
+            Some(pid) if !state.meta.executed_on_host => {
+                let cgroup = state.meta.job_cgroup_path()?;
+                Some(crate::procfs::IsolatedWorkerPeer::bind(pid, cgroup)?)
+            }
+            Some(_) => return None,
+            None => None,
+        };
         state.worker_ipc_bound = true;
         drop(state);
         Some(WorkerProcessBinding {
             entry,
             id: id.clone(),
             source: self.instance.clone(),
-            pid,
+            pid: peer_pid.unwrap_or(leader),
+            leader,
+            sandbox_peer,
         })
     }
 
