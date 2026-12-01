@@ -609,6 +609,7 @@ impl SessionHost {
             dod_answer_negotiated: AtomicBool::new(false),
             dod_pages_negotiated: AtomicBool::new(false),
             dod_read_current: None,
+            local_dod: None,
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
             direct_owner_status: None,
@@ -1901,6 +1902,7 @@ pub struct HostConnection {
     dod_answer_negotiated: AtomicBool,
     dod_pages_negotiated: AtomicBool,
     dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    local_dod: Option<Arc<crate::dod_read::LocalDodService>>,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
     direct_owner_status: Option<owner_relay::DirectOwnerStatus>,
@@ -2054,26 +2056,39 @@ impl HostConnection {
         }
     }
 
-    fn dod_read_admitted(&self) -> bool {
-        self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity))
-            && self.dod_read_current.as_ref().is_some_and(|current| current())
+    /// Bind the independently configured protection of this accepted Unix stream.
+    /// The caller must be the Unix listener that supplied the kernel peer identity.
+    pub fn bind_unix_dod(&mut self, service: Arc<crate::dod_read::LocalDodService>) {
+        if service.admits(&self.identity) {
+            self.local_dod = Some(service);
+        }
+    }
+
+    fn dod_read_service(&self) -> Option<crate::dod_read::AdmittedDodService<'_>> {
+        use crate::dod_read::AdmittedDodService;
+        if let Some(service) = &self.local_dod {
+            return service.admits(&self.identity).then_some(AdmittedDodService::Unix(service));
+        }
+        let service = self.host.dod_read.get()?;
+        (service.grant.admits(&self.identity)
+            && self.dod_read_current.as_ref().is_some_and(|current| current()))
+            .then_some(AdmittedDodService::Onion(service))
     }
 
     fn dod_feature(&self, feature: &str, requested: &[String], wire_minor: u32, observe: bool) -> bool {
-        if wire_minor < harw_protocol::dod::WIRE_MINOR || !observe || !self.dod_read_admitted() {
+        if wire_minor < harw_protocol::dod::WIRE_MINOR || !observe {
             return false;
         }
+        let Some(service) = self.dod_read_service() else { return false; };
         if feature == features::DOD_READ_V1 { return true; }
         if !requested.iter().any(|name| name == features::DOD_READ_V1) { return false; }
         if matches!(feature, features::DOD_FEED_V1 | features::DOD_VERDICTS_V1) { return true; }
-        let Some(service) = self.host.dod_read.get() else { return false; };
         // Hello describes the mounted authority. Source freshness changes
         // during a connection and is evaluated by the owner for each answer.
-        if !service.inbox_mounted { return false; }
+        if !service.inbox_mounted() { return false; }
         if feature == features::DOD_INBOX_V1 { return true; }
         if !requested.iter().any(|name| name == features::DOD_INBOX_V1) { return false; }
-        feature == features::DOD_INBOX_PAGES_V1
-            || service.answer.as_ref().is_some_and(|answer| answer.grant.admits(&self.identity))
+        feature == features::DOD_INBOX_PAGES_V1 || service.answer(&self.identity).is_some()
     }
 
     /// Bind only the session derived from this exact accepted Onion stream.
@@ -4694,9 +4709,10 @@ impl SessionPort for HostConnection {
         Box::pin(async move {
             let caps = self.granted()?;
             if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
-                || !self.dod_read_admitted() || self.host.is_draining() {
+                || self.host.is_draining() {
                 return Err(PortError::Denied("DoD read unavailable".into()));
             }
+            let service = self.dod_read_service().ok_or_else(|| PortError::Denied("DoD read unavailable".into()))?;
             request.validate()?;
             if request.include_inbox && !self.dod_inbox_negotiated.load(Ordering::Acquire) {
                 return Err(PortError::Denied("DoD inbox not negotiated".into()));
@@ -4710,29 +4726,29 @@ impl SessionPort for HostConnection {
             // Fixed global limit; no unbounded blocking workers on slow exports.
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
             let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD read busy".into()))?;
-            let service = self.host.dod_read.get().ok_or(PortError::NotFound)?;
             let question_paging = self.dod_pages_negotiated.load(Ordering::Acquire);
             if !question_paging && (request.question_after.is_some() || request.receipt_request_id.is_some()) {
                 return Err(PortError::Denied("DoD inbox paging not negotiated".into()));
             }
-            let answer_scope = service.answer.as_ref().filter(|answer| {
-                question_paging && self.dod_answer_negotiated.load(Ordering::Acquire)
-                    && answer.grant.admits(&self.identity)
-            }).map(|answer| answer.grant.answer_actor());
+            let answer_scope = if question_paging && self.dod_answer_negotiated.load(Ordering::Acquire) {
+                service.answer(&self.identity).map(|(_, actor)| actor)
+            } else {
+                None
+            };
             if request.receipt_request_id.is_some() && answer_scope.is_none() {
                 return Err(PortError::Denied("DoD receipt read unavailable".into()));
             }
             let options = crate::dod_read::DodReadOptions {
-                question_paging, actor: Some(service.grant.answer_actor()),
+                question_paging, actor: service.read_actor(),
             };
             let expected_receipt = request.receipt_request_id.clone();
-            let read = Arc::clone(&service.read);
+            let read = Arc::clone(service.read());
             let mut snapshot = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 read(request, options)
             }).await.map_err(|_| PortError::Busy("DoD read failed".into()))??;
             self.granted()?;
-            if !self.dod_read_admitted() || self.host.is_draining() {
+            if self.dod_read_service().is_none() || self.host.is_draining() {
                 return Err(PortError::Denied("DoD read no longer admitted".into()));
             }
             if let Some(inbox) = &mut snapshot.inbox { inbox.answer_scope = answer_scope; }
@@ -4750,8 +4766,7 @@ impl SessionPort for HostConnection {
         -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
         Box::pin(async move {
             let caps = self.granted()?;
-            if !caps.observe || !self.dod_read_admitted()
-                || !self.dod_read_negotiated.load(Ordering::Acquire)
+            if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
                 || !self.dod_inbox_negotiated.load(Ordering::Acquire)
                 || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
                 return Err(PortError::Denied("DoD answer unavailable".into()));
@@ -4759,16 +4774,21 @@ impl SessionPort for HostConnection {
             request.validate()?;
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
             let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD answer busy".into()))?;
-            let service = self.host.dod_read.get().and_then(|service| service.answer.as_ref())
+            let (answer, actor) = self.dod_read_service()
+                .and_then(|service| service.answer(&self.identity).map(|(answer, actor)| (Arc::clone(answer), actor)))
                 .ok_or_else(|| PortError::Denied("DoD answer unavailable".into()))?;
-            if !service.grant.admits(&self.identity) { return Err(PortError::Denied("DoD answer unavailable".into())); }
-            let actor = service.grant.answer_actor();
-            let answer = Arc::clone(&service.answer);
-            let mapper = self.dod_read_current.as_ref().cloned().ok_or(PortError::Revoked)?;
+            let unix = self.local_dod.clone();
+            let onion = self.dod_read_current.clone();
             let host = Arc::clone(&self.host);
             let identity = self.identity.clone();
             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                !host.is_draining() && !host.is_revoked(&identity) && mapper()
+                if host.is_draining() || host.is_revoked(&identity) {
+                    return false;
+                }
+                if let Some(service) = &unix {
+                    return service.admits(&identity);
+                }
+                onion.as_ref().is_some_and(|current| current())
                     && host.dod_read.get().and_then(|service| service.answer.as_ref())
                         .is_some_and(|service| service.grant.admits(&identity))
             });

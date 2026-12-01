@@ -666,7 +666,11 @@ fn initialize(
     let (mut header, dispatcher) = if let Some(legacy) = legacy {
         let (mut header, dispatcher) = legacy.load(uid, config)?;
         let now = OffsetDateTime::now_utc();
-        let tail = source.tail(now)?.unwrap_or_default();
+        let capture = source.tail(now)?.unwrap_or_default();
+        if capture.unstable {
+            return Err(invalid());
+        }
+        let tail = capture.tail;
         if let Some(cursor) = &header.ingest {
             if !tail
                 .lines
@@ -731,6 +735,7 @@ struct Live {
     header: Header,
     dispatcher: Dispatcher,
     last_poll: Option<Instant>,
+    egress_ready: bool,
     poisoned: bool,
 }
 
@@ -763,6 +768,15 @@ impl Live {
             },
         );
     }
+}
+
+/// Public status when the installed Sentinel egress policy cannot be established.
+pub const EGRESS_UNAVAILABLE: &str = "notify only: trusted Sentinel triage egress unavailable";
+
+/// Whether the installed, root-trusted Sentinel active profile permits triage egress.
+#[must_use]
+pub fn triage_egress_ready() -> bool {
+    harw_dod_client::read_system_config(None).is_ok_and(|report| report.allows_triage_egress())
 }
 
 /// Production triage availability for one installed owner lease.
@@ -821,6 +835,7 @@ impl DodWatch {
         };
         let (header, dispatcher) = initialize(&ns, created, legacy.as_ref(), &source, config)?;
         ns.seal_initial_checkpoint()?;
+        let egress_ready = matches!(&route, DodRoute::Triage(_)) && triage_egress_ready();
         let owner = Self {
             ns,
             _legacy: legacy,
@@ -833,6 +848,7 @@ impl DodWatch {
                 header,
                 dispatcher,
                 last_poll: None,
+                egress_ready,
                 poisoned: false,
             }),
         };
@@ -841,11 +857,7 @@ impl DodWatch {
             let now = OffsetDateTime::now_utc();
             if let (Ok(tail), Ok(health)) = (source.tail(now), source.health(now)) {
                 let current = tail.is_some() && health.is_some();
-                owner.ingest_with_source(
-                    tail.unwrap_or_default(),
-                    now.unix_timestamp(),
-                    current,
-                )?;
+                owner.ingest_capture(tail.unwrap_or_default(), now.unix_timestamp(), current)?;
             }
         }
         Ok(owner)
@@ -874,9 +886,16 @@ impl DodWatch {
                 header,
                 dispatcher,
                 last_poll: None,
+                egress_ready: true,
                 poisoned: false,
             }),
         })
+    }
+
+    /// The descriptor-pinned export shared by the read-only operator ports.
+    #[must_use]
+    pub fn system_source(&self) -> Option<&DodSystemSource> {
+        self.source.as_ref()
     }
 
     /// Verified verdicts written by this host owner.
@@ -901,14 +920,38 @@ impl DodWatch {
         let source = self.source.as_ref().ok_or_else(invalid)?;
         let now = OffsetDateTime::now_utc();
         let health = source.health(now)?;
-        let tail = source.tail(now)?;
-        let fresh = tail.is_some() && health.is_some();
-        let tail = tail.unwrap_or_default();
-        self.ingest_with_source(tail.clone(), now.unix_timestamp(), fresh)?;
-        if !fresh {
-            return Ok(Vec::new());
+        let capture = source.tail(now)?;
+        let fresh = capture.as_ref().is_some_and(|capture| !capture.unstable) && health.is_some();
+        let capture = capture.unwrap_or_default();
+        let snapshot = fresh.then(|| source.snapshot(capture.tail.clone(), health, now));
+        let egress_ready = matches!(&self.route, DodRoute::Triage(_)) && triage_egress_ready();
+        self.live.lock().map_err(|_| invalid())?.egress_ready = egress_ready;
+        self.ingest_capture(capture, now.unix_timestamp(), fresh)?;
+        match snapshot {
+            Some(snapshot) => self.prepare(snapshot, now.unix_timestamp()),
+            None => Ok(Vec::new()),
         }
-        self.prepare(source.snapshot(tail, health, now), now.unix_timestamp())
+    }
+
+    fn ingest_capture(
+        &self,
+        capture: harw_dod_client::findings::VerifiedExportTail,
+        now: i64,
+        current: bool,
+    ) -> io::Result<()> {
+        if !capture.unstable {
+            return self.ingest_with_source(capture.tail, now, current);
+        }
+        let mut live = self.live.lock().map_err(|_| invalid())?;
+        live.last_poll = None;
+        if live.poisoned {
+            return Err(invalid());
+        }
+        self.ns.confirm()?;
+        if live.header.mark_gap(now, "unstable-export") {
+            self.persist(&mut live)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1006,6 +1049,7 @@ impl DodWatch {
                 .iter()
                 .any(|row| row.disposition.is_none() && row.line.finding_id == line.finding_id);
             let routed = current
+                && live.egress_ready
                 && (matches!(self.route, DodRoute::Triage(_)) || self.source.is_none())
                 && !duplicate_id;
             let id = line.finding_id.clone();
@@ -1026,7 +1070,16 @@ impl DodWatch {
                 .canonical_rule_id(&line.rule_id)
                 .unwrap_or(harw_dod_dispatch::UNKNOWN_RULE);
             let unattributed = line.dispatch.is_none();
-            live.header.progress.enqueue(position.clone(), line);
+            let gap_before = match &live.header.ingest {
+                Some(old) if old.instance == position.instance => {
+                    old.seq.checked_add(1) != Some(position.seq)
+                }
+                _ => position.seq != 1,
+            };
+            if gap_before {
+                live.header.mark_gap(now, "cursor-gap");
+            }
+            live.header.progress.enqueue(position.clone(), line, gap_before);
             if let Some(finding) = finding {
                 let actions = live.dispatcher.offer(finding, now);
                 live.header.record_actions(now, Some(id.as_str()), &actions);
@@ -1057,16 +1110,6 @@ impl DodWatch {
                     } else {
                         Disposition::Notice
                     });
-                }
-            }
-            if let Some(old) = &live.header.ingest {
-                let continuous = if old.instance == position.instance {
-                    old.seq.checked_add(1) == Some(position.seq)
-                } else {
-                    position.seq == 1
-                };
-                if !continuous {
-                    live.header.mark_gap(now, "cursor-gap");
                 }
             }
             live.header.ingest = Some(position);
@@ -1177,7 +1220,7 @@ impl DodWatch {
         snapshot: &harw_ops::dod::DodSnapshot,
         now: i64,
     ) -> Option<Work> {
-        if !matches!(self.route, DodRoute::Triage(_)) {
+        if !live.egress_ready || !matches!(self.route, DodRoute::Triage(_)) {
             return None;
         }
         let line = live.header.progress.representative(&job)?.clone();
@@ -1245,23 +1288,32 @@ impl DodWatch {
     }
 
     async fn execute(&self, work: Work, cancel: CancelToken) -> Finished {
-        let result = if let DodRoute::Triage(spawner) = &self.route {
-            let request = spawner.run(&work.job, work.context.clone(), cancel.clone());
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err("triage cancelled"),
-                answer = tokio::time::timeout_at(work.deadline, request) => match answer {
-                    Ok(reply) => reply,
-                    Err(_) => {
-                        cancel.cancel(CancelReason::Budget);
-                        Err("triage deadline exhausted")
-                    }
-                },
+        let request = async {
+            let DodRoute::Triage(spawner) = &self.route else {
+                return Err("triage route unavailable");
+            };
+            if self.source.is_some()
+                && !tokio::task::spawn_blocking(triage_egress_ready).await.unwrap_or(false)
+            {
+                return Err(EGRESS_UNAVAILABLE);
             }
-        } else {
-            Err("triage route unavailable")
+            spawner.run(&work.job, work.context.clone(), cancel.clone()).await
         };
-        let retry = result.is_err() && !cancel.is_cancelled() && work.attempt.count < 2;
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err("triage cancelled"),
+            answer = tokio::time::timeout_at(work.deadline, request) => match answer {
+                Ok(reply) => reply,
+                Err(_) => {
+                    cancel.cancel(CancelReason::Budget);
+                    Err("triage deadline exhausted")
+                }
+            },
+        };
+        let retry = result.is_err()
+            && result.as_ref().err() != Some(&EGRESS_UNAVAILABLE)
+            && !cancel.is_cancelled()
+            && work.attempt.count < 2;
         Finished {
             work,
             result,
@@ -1287,7 +1339,7 @@ impl DodWatch {
         {
             return Err(invalid());
         }
-        if retry && Self::current(&live) && tokio::time::Instant::now() < work.deadline {
+        if retry && live.egress_ready && Self::current(&live) && tokio::time::Instant::now() < work.deadline {
             let existing = live
                 .header
                 .progress
@@ -1560,12 +1612,12 @@ impl DodWatch {
     /// Operator-readable route and owner status for read-only surfaces.
     #[must_use]
     pub fn route_status(&self) -> &'static str {
-        if !self.ready() {
-            return "observation source or durable owner unavailable";
-        }
-        match &self.route {
-            DodRoute::Notify(reason) => reason,
-            DodRoute::Triage(_) => "explicit triage route available",
+        match (&self.route, self.live.lock()) {
+            (_, Ok(live)) if !Self::current(&live) => "observation source or durable owner unavailable",
+            (DodRoute::Notify(reason), Ok(_)) => reason,
+            (DodRoute::Triage(_), Ok(live)) if live.egress_ready => "explicit triage route available",
+            (DodRoute::Triage(_), Ok(_)) => EGRESS_UNAVAILABLE,
+            (_, Err(_)) => "observation source or durable owner unavailable",
         }
     }
 
@@ -1607,7 +1659,7 @@ impl DodWatch {
         if !Self::current(&live)
             || self.source.as_ref().is_none_or(|source| {
                 source.health(sampled).ok().flatten().is_none()
-                    || source.tail(sampled).ok().flatten().is_none()
+                    || source.tail(sampled).ok().flatten().is_none_or(|capture| capture.unstable)
             })
         {
             return Err(denied());
@@ -1849,6 +1901,42 @@ mod tests {
     }
 
     #[test]
+    fn terminal_prefix_never_crosses_a_missing_sequence_across_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let owner = fixture(temp.path())?;
+        let notice = |number| -> io::Result<FindingLine> {
+            let mut row = line(number, 4)?;
+            row.dispatch = None;
+            Ok(row)
+        };
+        owner.ingest(tail(Vec::new()), 100)?;
+        owner.ingest(tail(vec![notice(1)?, notice(3)?]), 101)?;
+        let query = wire::SnapshotRequest { include_inbox: true, ..Default::default() };
+        let page = owner.inbox_query(101, &query, true, None)?;
+        assert!(page.coverage_gap);
+        assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
+        assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(3));
+        drop(owner);
+
+        let owner = fixture(temp.path())?;
+        owner.ingest(tail(vec![notice(3)?, notice(4)?]), 102)?;
+        let page = owner.inbox_query(102, &query, true, None)?;
+        assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
+        assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(4));
+
+        let mut restarted = notice(1)?;
+        restarted.instance = Some("b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291".into());
+        owner.ingest(tail(vec![notice(4)?, restarted]), 103)?;
+        let page = owner.inbox_query(103, &query, true, None)?;
+        let cursor = page.terminal_committed.ok_or_else(invalid)?;
+        assert_eq!(cursor.instance, "b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291");
+        assert_eq!(cursor.sequence, 1);
+        assert!(page.coverage_gap);
+        Ok(())
+    }
+
+    #[test]
     fn missing_initial_export_does_not_skip_first_new_finding()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
@@ -1859,6 +1947,34 @@ mod tests {
         let inbox = owner.inbox(101)?;
         assert!(inbox.source_current && !inbox.coverage_gap);
         assert_eq!(inbox.questions.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unstable_capture_holds_owner_cursor_until_stable_overlap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let owner = fixture(dir.path())?;
+        owner.ingest(tail(vec![line(4, 4)?]), 100)?;
+        assert!(owner.ready());
+        let before = owner.live.lock().map_err(|_| invalid())?.header.ingest.clone();
+        let recovered = tail(vec![line(4, 4)?, line(5, 4)?]);
+        owner.ingest_capture(
+            harw_dod_client::findings::VerifiedExportTail {
+                tail: recovered.clone(),
+                unstable: true,
+            },
+            101,
+            false,
+        )?;
+        let state = owner.live.lock().map_err(|_| invalid())?;
+        assert_eq!(state.header.ingest, before);
+        assert!(state.header.coverage_gap);
+        drop(state);
+        assert!(!owner.ready());
+        owner.ingest(recovered, 102)?;
+        assert!(owner.ready());
+        assert_eq!(owner.live.lock().map_err(|_| invalid())?.header.ingest.as_ref().map(|cursor| cursor.seq), Some(5));
         Ok(())
     }
 

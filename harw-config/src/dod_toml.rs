@@ -195,6 +195,10 @@ pub struct DodSection {
 pub struct DodDispatchSection {
     /// Whether this gateway should acquire the installed host owner's lease.
     pub owner: bool,
+    /// Admit the gateway service UID's human Unix session to DoD reads.
+    pub local_read: bool,
+    /// Independently admit that Unix session to answer pending triage questions.
+    pub local_answer: bool,
 }
 
 /// Raw TOML shape of `[dod]`: the same keys, defaults and

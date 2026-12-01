@@ -45,6 +45,8 @@ mod connect;
 mod cycle_cmd;
 mod doc_ocr;
 mod dod_cmd;
+#[cfg(target_os = "linux")]
+mod dod_session_view;
 // #22: die personalisierte harw mit eingebetteter UIA (`--native`).
 mod cleanup_cmd;
 pub mod embedded_uia;

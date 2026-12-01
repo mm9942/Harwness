@@ -15,7 +15,7 @@ use harw_session_host::driver::{
     CancelSignal, DriverFuture, EventSink, Setting, TurnDriver, TurnInput, TurnOutcome,
 };
 use harw_session_host::replay::MemoryTranscripts;
-use harw_session_host::{HostConfig, SessionHost};
+use harw_session_host::{HostConfig, SessionHost, dod_read::LocalDodService};
 use harw_session_ws::upgrade;
 use harw_types::SessionId;
 use http_body_util::Empty;
@@ -98,13 +98,20 @@ fn own_uid(dir: &Path) -> TestResult<u32> {
 }
 
 async fn start(tweak: impl FnOnce(&mut UdsConfig, u32)) -> TestResult<Daemon> {
+    start_with_dod(tweak, |_| None).await
+}
+
+async fn start_with_dod(
+    tweak: impl FnOnce(&mut UdsConfig, u32),
+    mount: impl FnOnce(u32) -> Option<Arc<LocalDodService>>,
+) -> TestResult<Daemon> {
     let dir = private_tempdir()?;
     let uid = own_uid(dir.path())?;
     let socket = dir.path().join("session.sock");
     let mut config = UdsConfig::new(&socket, uid);
     tweak(&mut config, uid);
     let host = open_host(dir.path())?;
-    let server = UdsServer::bind(config).await?;
+    let server = UdsServer::bind(config).await?.with_local_dod(mount(uid));
     let (shutdown, rx) = watch::channel(false);
     let task = tokio::spawn(server.run(host.clone(), rx));
     Ok(Daemon {
@@ -189,6 +196,123 @@ async fn owner_can_hello_and_create_a_session() -> TestResult {
     )
     .await?;
     assert!(created.error.is_none(), "{created:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_dod_uses_only_the_explicit_kernel_uid_and_separate_answer_opt_in() -> TestResult {
+    use harw_protocol::dod::{self as wire, AnswerReceipt, AnswerRequest, Snapshot};
+    use harw_protocol::methods::{METHOD_DOD_ASK_ANSWER, METHOD_DOD_SNAPSHOT};
+    use harw_protocol::session_wire::features;
+
+    let launch = |uid: u32, answer: bool| -> Arc<LocalDodService> {
+        Arc::new(LocalDodService::new(
+            uid,
+            None,
+            Arc::new(move |_, options| {
+                assert_eq!(options.actor.is_some(), answer);
+                Ok(Snapshot {
+                    as_of_unix: 1,
+                    source: wire::ExportSource::System,
+                    installed: true,
+                    warden: wire::WardenState::Unknown,
+                    health: wire::ReadState::Missing,
+                    health_written_unix: None,
+                    health_stale: None,
+                    sensors: Vec::new(),
+                    probes: None,
+                    findings_state: wire::ReadState::Missing,
+                    findings_complete: false,
+                    verified_empty: true,
+                    owner_status: None,
+                    findings: Vec::new(),
+                    verdicts: None,
+                    feed_head: None,
+                    feed: None,
+                    inbox: None,
+                })
+            }),
+            answer.then(|| {
+                let handler: harw_session_host::dod_read::DodAnswerProvider =
+                    Arc::new(|actor, request, current| {
+                        assert!(current());
+                        assert_eq!(actor.len(), 64);
+                        Ok(AnswerReceipt {
+                            request,
+                            accepted_unix: 1,
+                            disposition: wire::AnswerDisposition::SkippedCurrentTriage,
+                        })
+                    });
+                handler
+            }),
+        ))
+    };
+    for (matches_uid, answers) in [(false, true), (true, false), (true, true)] {
+        let d = start_with_dod(
+            |_, _| {},
+            |uid| Some(launch(if matches_uid { uid } else { uid ^ 1 }, answers)),
+        )
+        .await?;
+        let mut ws = upgrade_ws(&d.socket).await?;
+        let hello = call(&mut ws, "1", METHOD_SESSION_HELLO, serde_json::json!({
+            "client_label": "untrusted label",
+            "wire_minor": wire::WIRE_MINOR,
+            "features": [features::DOD_READ_V1, features::DOD_INBOX_V1, features::DOD_ANSWER_V1],
+        })).await?;
+        let ack: harw_protocol::session_wire::HelloAck =
+            serde_json::from_value(hello.result.ok_or("no hello result")?)?;
+        assert_eq!(
+            ack.features
+                .iter()
+                .any(|name| name == features::DOD_READ_V1),
+            matches_uid
+        );
+        assert_eq!(
+            ack.features
+                .iter()
+                .any(|name| name == features::DOD_ANSWER_V1),
+            matches_uid && answers
+        );
+        let read = call(
+            &mut ws,
+            "2",
+            METHOD_DOD_SNAPSHOT,
+            serde_json::to_value(wire::SnapshotRequest::default())?,
+        )
+        .await?;
+        assert_eq!(read.result.is_some(), matches_uid, "{read:?}");
+        let request = AnswerRequest {
+            request_id: "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d".into(),
+            ticket: wire::QuestionTicket {
+                owner_epoch: "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(),
+                finding_id: "4f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b".into(),
+                record_digest: "ab".repeat(32),
+                revision: 1,
+            },
+            answer: wire::TriageAnswer::AllowCurrent,
+        };
+        let response = call(
+            &mut ws,
+            "3",
+            METHOD_DOD_ASK_ANSWER,
+            serde_json::to_value(&request)?,
+        )
+        .await?;
+        assert_eq!(
+            response.result.is_some(),
+            matches_uid && answers,
+            "{response:?}"
+        );
+        if let Some(result) = response.result {
+            assert_eq!(
+                serde_json::from_value::<AnswerReceipt>(result)?.request,
+                request
+            );
+        }
+        ws.close(None).await?;
+        d.shutdown.send(true)?;
+        d.task.await??;
+    }
     Ok(())
 }
 

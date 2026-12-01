@@ -17,6 +17,7 @@ const MAX_RECENT_TERMINAL: usize = 128;
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Progress {
     pub committed: Option<FindingsCursor>,
+    fenced_instance: Option<String>,
     seen: VecDeque<FindingsCursor>,
     pub pending: VecDeque<Pending>,
     pub attempts: BTreeMap<TriageJobId, Attempt>,
@@ -28,6 +29,8 @@ pub(super) struct Progress {
 pub(super) struct Pending {
     pub position: FindingsCursor,
     pub line: FindingLine,
+    #[serde(default)]
+    pub gap_before: bool,
     pub job: Option<TriageJobId>,
     pub disposition: Option<Disposition>,
 }
@@ -118,10 +121,17 @@ impl Progress {
                 .recent_terminal
                 .iter()
                 .all(|row| position_valid(&row.position))
-            && self
-                .recent_terminal
-                .back()
-                .is_none_or(|row| self.committed.as_ref() == Some(&row.position))
+            && self.recent_terminal.back().is_none_or(|row| {
+                self.fenced_instance.as_deref() == Some(row.position.instance.as_str())
+                    || self.committed.as_ref() == Some(&row.position)
+            })
+            && self.fenced_instance.as_ref().is_none_or(|instance| {
+                harw_dod_dispatch::is_uuid_v4(instance)
+                    && self
+                        .recent_terminal
+                        .back()
+                        .is_some_and(|row| row.position.instance == *instance)
+            })
             && self.committed.as_ref().is_none_or(position_valid)
             && self
                 .seen
@@ -190,10 +200,11 @@ impl Progress {
         true
     }
 
-    pub fn enqueue(&mut self, position: FindingsCursor, line: FindingLine) {
+    pub fn enqueue(&mut self, position: FindingsCursor, line: FindingLine, gap_before: bool) {
         self.pending.push_back(Pending {
             position,
             line,
+            gap_before,
             job: None,
             disposition: None,
         });
@@ -221,7 +232,19 @@ impl Progress {
             let Some(disposition) = row.disposition else {
                 break;
             };
-            self.committed = Some(row.position.clone());
+            if row.gap_before {
+                self.fenced_instance = Some(row.position.instance.clone());
+            } else if self
+                .fenced_instance
+                .as_ref()
+                .is_some_and(|instance| *instance != row.position.instance)
+            {
+                // A verified sequence-one restart establishes its own prefix.
+                self.fenced_instance = None;
+            }
+            if self.fenced_instance.is_none() {
+                self.committed = Some(row.position.clone());
+            }
             if self.recent_terminal.len() == MAX_RECENT_TERMINAL {
                 self.recent_terminal.pop_front();
             }

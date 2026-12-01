@@ -1,11 +1,13 @@
 //! Explicit host-wide DoD observation grant, independent of file and chat
-//! rights. Only an authenticated Onion ingress can bind this service.
+//! rights. The protected Unix and Onion transports bind separate authorities.
 use crate::ClientIdentity;
 use harw_protocol::{
     PortError,
     dod::{AnswerReceipt, AnswerRequest, Snapshot, SnapshotRequest},
 };
-use harw_types::{AuthStrength, PermissionTier, TrustZone};
+use harw_types::{
+    AuthStrength, IngressSurface, PermissionTier, PrincipalKind, TenantId, TrustZone,
+};
 use std::sync::Arc;
 
 /// Immutable startup grant. Removal requires restarting this host; device
@@ -129,6 +131,103 @@ pub(crate) struct DodReadService {
     pub read: DodReadProvider,
     pub inbox_mounted: bool,
     pub answer: Option<DodAnswerService>,
+}
+
+/// Independent DoD admission installed only on a protected Unix listener.
+pub struct LocalDodService {
+    uid: u32,
+    principal: String,
+    tenant: Option<TenantId>,
+    read: DodReadProvider,
+    answer: Option<DodAnswerProvider>,
+}
+
+impl std::fmt::Debug for LocalDodService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalDodService")
+            .field("uid", &self.uid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalDodService {
+    /// Bound to the listener's explicitly admitted kernel UID and tenant.
+    #[must_use]
+    pub fn new(
+        uid: u32,
+        tenant: Option<TenantId>,
+        read: DodReadProvider,
+        answer: Option<DodAnswerProvider>,
+    ) -> Self {
+        Self {
+            uid,
+            principal: format!("uid:{uid}"),
+            tenant,
+            read,
+            answer,
+        }
+    }
+
+    pub(crate) fn admits(&self, id: &ClientIdentity) -> bool {
+        id.zone == TrustZone::Local
+            && id.strength == AuthStrength::PeerCredential
+            && id.principal.kind() == PrincipalKind::Human
+            && id.principal.surface() == IngressSurface::Tui
+            && id.principal.id() == self.principal
+            && id.tenant == self.tenant
+            && id.agent.is_none()
+            && id.device.is_none()
+            && id.authenticated_node.is_none()
+            && id.authenticated_key_fingerprint.is_none()
+    }
+
+    fn actor(&self) -> String {
+        let tenant = self.tenant.as_ref().map_or("", TenantId::as_str);
+        let scope = format!("harw.dod.unix-answer/v1\n{}\n{tenant}", self.uid);
+        harw_types::ContentDigest::of(scope.as_bytes()).to_string()
+    }
+}
+
+pub(crate) enum AdmittedDodService<'a> {
+    Onion(&'a DodReadService),
+    Unix(&'a LocalDodService),
+}
+
+impl AdmittedDodService<'_> {
+    pub fn read(&self) -> &DodReadProvider {
+        match self {
+            Self::Onion(service) => &service.read,
+            Self::Unix(service) => &service.read,
+        }
+    }
+
+    pub fn inbox_mounted(&self) -> bool {
+        match self {
+            Self::Onion(service) => service.inbox_mounted,
+            Self::Unix(_) => true,
+        }
+    }
+
+    pub fn read_actor(&self) -> Option<String> {
+        match self {
+            Self::Onion(service) => Some(service.grant.answer_actor()),
+            Self::Unix(service) => service.answer.as_ref().map(|_| service.actor()),
+        }
+    }
+
+    pub fn answer(&self, id: &ClientIdentity) -> Option<(&DodAnswerProvider, String)> {
+        match self {
+            Self::Onion(service) => {
+                let answer = service
+                    .answer
+                    .as_ref()
+                    .filter(|answer| answer.grant.admits(id))?;
+                Some((&answer.answer, answer.grant.answer_actor()))
+            }
+            Self::Unix(service) => Some((service.answer.as_ref()?, service.actor())),
+        }
+    }
 }
 
 #[cfg(test)]

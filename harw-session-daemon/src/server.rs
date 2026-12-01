@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use harw_protocol::session_wire::{GatewayListenerInfo, ListenerKind};
 use harw_session_com::local::peer_identity;
-use harw_session_com::{ComConfig, ComServer, HostBinder, PortOffer};
-use harw_session_host::SessionHost;
-use harw_session_ws::WsLimits;
+use harw_session_com::{ComBinder, ComConfig, ComRefusal, ComServer, HostBinder, PortOffer};
+use harw_session_host::{ClientIdentity, SessionHost, dod_read::LocalDodService};
+use harw_session_ws::{Ports, WsLimits};
 use harw_types::PermissionTier;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
@@ -124,6 +124,7 @@ impl UdsConfig {
 pub struct UdsServer {
     listener: UnixListener,
     config: UdsConfig,
+    local_dod: Option<Arc<LocalDodService>>,
     /// Device and inode of the socket this server created, so shutdown only
     /// unlinks that exact socket.
     socket_id: (u64, u64),
@@ -207,9 +208,17 @@ impl UdsServer {
         Ok(Self {
             listener,
             config,
+            local_dod: None,
             socket_id: (meta.dev(), meta.ino()),
             _lock: lock,
         })
+    }
+
+    /// Mount the DoD grant on this listener's authenticated Unix connection only.
+    #[must_use]
+    pub fn with_local_dod(mut self, service: Option<Arc<LocalDodService>>) -> Self {
+        self.local_dod = service;
+        self
     }
 
     /// The uid that owns the bound socket file, which is this process's
@@ -234,6 +243,7 @@ impl UdsServer {
         let Self {
             listener,
             config,
+            local_dod,
             socket_id,
             _lock,
         } = self;
@@ -248,6 +258,22 @@ impl UdsServer {
         // The per-connection path (peer identity, upgrade, bounded
         // connections, drain) is the Com layer's; this crate keeps the socket
         // lifecycle. `PortOffer::All` also serves `tool.*` and `gateway.*`.
+        let binder: Arc<dyn ComBinder> = match local_dod {
+            Some(service) => {
+                let host = host.clone();
+                Arc::new(move |identity: ClientIdentity| {
+                    if host.is_draining() {
+                        return Err(ComRefusal::Draining);
+                    }
+                    let mut connection = host
+                        .connect(identity)
+                        .map_err(|error| ComRefusal::from_host(&error))?;
+                    connection.bind_unix_dod(Arc::clone(&service));
+                    Ok(Ports::all(Arc::new(connection)))
+                })
+            }
+            None => Arc::new(HostBinder::new(host.clone(), PortOffer::All)),
+        };
         let com = ComServer::new(
             &ComConfig {
                 limits: config.limits,
@@ -256,7 +282,7 @@ impl UdsServer {
                 shutdown_grace: config.shutdown_grace,
                 ..ComConfig::default()
             },
-            Arc::new(HostBinder::new(host.clone(), PortOffer::All)),
+            binder,
             shutdown.clone(),
         );
         loop {
