@@ -2,6 +2,28 @@
 
 **Result: incomplete.** Live GitHub metadata was rechecked at `f19d155cb9f2991b67585ec860c14f9bc983bb5d`: 30 commits, open draft. All 30 commits have source review coverage across the initial and refreshed inventories. Source coverage is not implementation or acceptance completion.
 
+## Current integration checkpoint, 2026-12-01
+
+This checkpoint supersedes older implementation-status prose below; the older exact-head test results retain their original scope.
+
+| Area | Integrated source | Evidence and remaining work |
+| --- | --- | --- |
+| Shared desktop/server graph | `1471586e` | Locked test-target compilation passes for thirteen packages with Fleet process, EOP, Files, terminal, DoD and protected-service features together. This does not execute those tests. |
+| Mobile Rust graph | `1471586e` | Locked dependency fetch and test-target compilation pass with `android-vpn,fleet-hub-publisher`. This is a host Rust check, not an Android native library, generated bridge, Gradle build or device test. |
+| CLI responsiveness | Retry/countdown `0e866cd7`; Explorer `aefc6123` plus lock/test corrections | Scanner runs on cancellation-aware blocking workers and project listing avoids unrelated file reads. The provider owns the single retry budget. Native execution and the updated CLI's interactive acceptance remain pending. |
+| C06 tool metadata | Authored help `955346af`; progressive metadata `9d594949` | The shared runtime admits the full canonical tool registry, projects a small discovery surface and reveals exact currently admitted schemas on request. Real MCP-round and source-retirement fixtures are authored; their native run is pending. No new output limit or provider fallback is introduced. |
+| Fleet SDK/CLI/TUI | `9dd925b8`, `9c3cacde` and preceding runtime changes | Real status, worker selection, placement, fixed-process intent, prepared candidate and original receipt paths exist. Durable selection of the verified successor after reopening the TUI still needs its correction and acceptance. The required public multi-node topology has not passed. |
+| Android Fleet lifecycle | `8859ec33` | Actual foreground service, independent role custody, protected publication, current Owner/manager enrollment and reviewed handover are composed in source. Operation requires the original pinned enrollment authority to remain reachable; its short monotonic lease cannot authorize an offline takeover. Latest native/bridge/Gradle and physical acceptance remain pending. |
+| CLI global arguments | `e80096b9`, `1f94b868` | Command-shaped required global values are attached before Clap parsing, preserving optional resume and explicit command/trailing-prompt semantics. Four actual parser regressions await native execution. |
+| C04 background results | Isolated, not integrated | Typed durable records and negotiated legacy-client projection have source candidates. Review found supplied-record batch loss, a second silent output truncation and mutable question liveness changing a record under the same ID. Corrections and composed native verification are required before integration. |
+| PR178 rollover/encryption | In progress | Durable signed rollover/high-water/CAS and the producer/client proof path remain under implementation. Existing pure locator/header structures do not establish rollover, encrypted endpoint delivery or platform acceptance. |
+
+The exact compilation receipt is `/root/harw-verification/joined-fleet-clients-1471586e/proof.json`. The separate native fixture/CLI build uses immutable `9d594949`; no later source inherits that result. The installed `0.10.0` CLI's repository baseline in the authorized `harw2` pane completed `explore.projects` in 340 ms with 231 projects, then encountered Foundry HTTP 429 on the next model round. That baseline is not evidence that the new build works. The configured output override is removed; actual uncapped provider and installed single-turn probes succeeded, while the full tool workflow still needs acceptance.
+
+The original fourteen-task Fleet plan and the complete PR177/178 programme remain in scope. Still required are the unadvertised compile lane, remaining DoD/defense composition, complete UI parity, context/retrieval measurements, durable rollout/encryption contracts, public multi-node and physical-device fault cases, generated native bindings, and release/signing/OTA gates. No new signed APK, production deployment, PR merge or OTA publication is implied by this checkpoint.
+
+At the user's request, old reproducible build/cache archives and the obsolete Android host-debug target were deleted, freeing 10.54 GiB. Historical JSON proof records, manifests and hashes remain, but the deleted archived executable paths are no longer available for replay. Current native and Android release/cross targets, source, APKs and keys were retained. Cleanup is recorded in `/root/harw-verification/cleanup-old-build-cache-20261201.json`.
+
 ## Main programme
 
 | Package | Actual state | Required completion |
