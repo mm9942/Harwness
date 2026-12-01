@@ -2,14 +2,17 @@ use std::os::unix::fs::DirBuilderExt;
 
 use harw_core::{ModelError, ModelFuture, ModelProvider, ModelRequest, ModelResponse};
 use harw_local_host::{LocalCoreFactory, ToolSurface, open_durable_stores, runtime_spec};
-use harw_node_listener::{DeviceRecord, DeviceRegistry, NodeListener, RegistryIdentityMapper};
-use harw_node_transport::{NodeTransportServer, ServerOptions};
+use harw_node_listener::{
+    DeviceRecord, DeviceRegistry, IdentityMapper, ListenerError, MapFuture, NodeListener,
+    RegistryIdentityMapper,
+};
+use harw_node_transport::{AuthenticatedPeer, NodeTransportServer, ServerOptions};
 use harw_protocol::items::{ContentPart, TurnItem};
 use harw_runtime::EntryKind;
 use harw_session_driver::{CoreDriverConfig, CoreTurnDriver};
 use harw_session_host::membership::{UserMembershipResolver, VerifiedUserMembership};
 use harw_session_host::replay::{StoreTranscripts, TranscriptSource};
-use harw_session_host::{ClientIdentity, HostConfig, HostError, SessionHost};
+use harw_session_host::{ClientIdentity, ConnectionId, HostConfig, HostError, SessionHost};
 use harw_session_store::{RecordKind, TranscriptStore};
 use harw_session_ws::WsLimits;
 use harw_types::{
@@ -30,6 +33,15 @@ struct MemberBinding {
     trust: Arc<ProvisionedTrust>,
 }
 
+impl MemberBinding {
+    fn is_current_owner(&self, identity: &ClientIdentity) -> bool {
+        identity.principal.tier() == PermissionTier::Owner
+            && self
+                .resolve_current(identity)
+                .is_ok_and(|member| member.is_some())
+    }
+}
+
 impl UserMembershipResolver for MemberBinding {
     fn resolve_current(
         &self,
@@ -46,6 +58,34 @@ impl UserMembershipResolver for MemberBinding {
 
     fn binding_is_current(&self, binding: &VerifiedUserMembership) -> Result<bool, HostError> {
         Ok(binding == &self.binding && self.trust.owner_is_current(&self.trust.owner))
+    }
+}
+
+struct WorkloadIdentityMapper {
+    registry: RegistryIdentityMapper,
+    member: Arc<MemberBinding>,
+}
+
+impl IdentityMapper for WorkloadIdentityMapper {
+    fn map(&self, peer: &AuthenticatedPeer, connection: ConnectionId) -> MapFuture<'_> {
+        let mapped = self.registry.map(peer, connection);
+        Box::pin(async move {
+            let mut identity = mapped.await?;
+            let binding = &self.member.binding;
+            if identity.authenticated_node.as_ref() == Some(&binding.node) {
+                // This member uses the same pinned identity as the TLS verifier.
+                identity.authenticated_key_fingerprint = Some(binding.key_fingerprint);
+                if !self.member.is_current_owner(&identity) {
+                    return Err(ListenerError::UnknownPeer);
+                }
+            }
+            Ok(identity)
+        })
+    }
+
+    #[cfg(feature = "onion-fleet-process")]
+    fn operator_command_identity_current(&self, identity: &ClientIdentity) -> bool {
+        self.member.is_current_owner(identity) && self.registry.enrolled_human_identity(identity)
     }
 }
 
@@ -213,10 +253,14 @@ impl Workload {
             label: "different fixture tenant".into(),
             approve_optin: false,
         })?;
-        host.install_user_memberships(Arc::new(MemberBinding { binding, trust }))?;
+        let member = Arc::new(MemberBinding { binding, trust });
+        host.install_user_memberships(member.clone())?;
         let server =
             NodeTransportServer::new(site.node.local.clone(), verifier, ServerOptions::default())?;
-        let mapper = Arc::new(RegistryIdentityMapper::new(&state));
+        let mapper = Arc::new(WorkloadIdentityMapper {
+            registry: RegistryIdentityMapper::new(&state),
+            member,
+        });
         let listener = NodeListener::new(server, host.clone(), mapper, WsLimits::default());
         #[cfg(feature = "onion-fleet-process")]
         let has_commands = commands.is_some();
