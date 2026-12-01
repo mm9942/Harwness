@@ -849,7 +849,7 @@ impl LinuxCompileOwner {
                 },
             );
         }
-        if record.job.state == harw_job_core::JobState::Succeeded {
+        if record.job.state == harw_job_core::JobState::Completed {
             let problem = match self.artifact(&original) {
                 Ok(Some(artifact)) => return Ok(CompileReadOutcome::Artifact(artifact)),
                 Ok(None) => self
