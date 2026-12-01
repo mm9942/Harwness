@@ -13,9 +13,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mission::Mission;
 use crate::{
-    ApprovalDecision, ApprovalRisk, MobileAgentState, MobileApproval, MobileError, MobileSession,
-    MobileSessionState, MobileToolState, SessionSnapshot, TranscriptEntry, TranscriptKind,
-    UserTranscriptPresentation,
+    ApprovalDecision, ApprovalRisk, MobileAgentState, MobileApproval, MobileContextCompaction,
+    MobileContextRound, MobileError, MobileSession, MobileSessionState, MobileToolState,
+    MobileTurnContext, SessionSnapshot, TranscriptEntry, TranscriptKind, UserTranscriptPresentation,
 };
 
 const MAX_LIVE_TEXT_BYTES: usize = 1024 * 1024;
@@ -30,6 +30,8 @@ pub(crate) struct SessionState {
     deciding: HashSet<ApprovalId>,
     partial: Option<PartialText>,
     running_turn: Option<TurnId>,
+    context: TurnContext,
+    retain_context_on_refresh: bool,
     last_turn_aborted: bool,
     live_reasoning: Option<(TurnId, String)>,
     head: Option<Cursor>,
@@ -52,6 +54,94 @@ pub(crate) struct SessionState {
 pub(crate) struct SessionWorker {
     pub stop: CancellationToken,
     pub task: JoinHandle<()>,
+}
+
+/// The latest model round and compaction metadata for one root turn.
+#[derive(Default)]
+struct TurnContext {
+    turn: Option<TurnId>,
+    active: bool,
+    round: Option<MobileContextRound>,
+    compaction: Option<MobileContextCompaction>,
+}
+
+impl TurnContext {
+    fn start(&mut self, turn_id: &TurnId) {
+        if self.turn.as_ref() != Some(turn_id) {
+            *self = Self {
+                turn: Some(turn_id.clone()),
+                ..Self::default()
+            };
+        }
+        self.active = true;
+    }
+
+    fn observe(&mut self, frame: &SessionFrame) {
+        match frame {
+            SessionFrame::Snapshot { turn_id, .. }
+            | SessionFrame::Turn(TurnEvent::TurnStarted { turn_id, .. }) => self.start(turn_id),
+            SessionFrame::Turn(
+                TurnEvent::TurnCompleted { turn_id, .. }
+                | TurnEvent::TurnAborted { turn_id }
+                | TurnEvent::TurnFailed { turn_id, .. },
+            ) if self.turn.as_ref() == Some(turn_id) => self.active = false,
+            SessionFrame::Turn(TurnEvent::ContextUpdated {
+                turn_id,
+                used_tokens,
+                window_tokens,
+                history_items_dropped,
+                estimated_next_tokens,
+                threshold_tokens,
+                reserve_tokens,
+                diagnostics,
+            }) if self.active && self.turn.as_ref() == Some(turn_id) => {
+                // Legacy producers used zero when there was no measurement.
+                let used_known = diagnostics.as_ref().map_or(*used_tokens > 0, |diagnostics| {
+                    diagnostics.observed_usage.is_some()
+                });
+                self.round = Some(MobileContextRound {
+                    used_tokens: used_known.then_some(*used_tokens),
+                    window_tokens: (*window_tokens > 0).then_some(*window_tokens),
+                    estimated_next_tokens: *estimated_next_tokens,
+                    threshold_tokens: *threshold_tokens,
+                    reserve_tokens: *reserve_tokens,
+                    history_items_dropped: *history_items_dropped,
+                    diagnostics: diagnostics.as_ref().map(Into::into),
+                });
+            }
+            SessionFrame::Turn(TurnEvent::CompactionApplied {
+                turn_id: Some(turn_id),
+                items_before,
+                items_after,
+                tokens_before,
+                tokens_after,
+                summarized,
+                elided_results,
+                ..
+            }) if self.active && self.turn.as_ref() == Some(turn_id) => {
+                self.compaction = Some(MobileContextCompaction {
+                    items_before: *items_before,
+                    items_after: *items_after,
+                    tokens_before: *tokens_before,
+                    tokens_after: *tokens_after,
+                    summarized: *summarized,
+                    elided_results: *elided_results,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn snapshot(&self) -> Option<MobileTurnContext> {
+        if self.round.is_none() && self.compaction.is_none() {
+            return None;
+        }
+        Some(MobileTurnContext {
+            turn_id: self.turn.as_ref()?.to_string(),
+            round: self.round.clone(),
+            compaction: self.compaction.clone(),
+        })
+    }
 }
 
 struct PartialText {
@@ -204,7 +294,20 @@ impl SessionState {
         self.detail = Some(detail.into());
     }
 
+    pub fn owns_worker(&self, worker: tokio::task::Id) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|assigned| assigned.task.id() == worker && !assigned.stop.is_cancelled())
+    }
+
+    pub fn begin_worker(&mut self) {
+        self.context = TurnContext::default();
+        self.retain_context_on_refresh = false;
+        self.begin_attach("Attaching to session");
+    }
+
     pub fn attached(&mut self, ack: &AttachAck, fresh: bool) {
+        let retain_context = std::mem::take(&mut self.retain_context_on_refresh);
         if fresh {
             // Stored message IDs can differ from their live IDs. Rebuild the
             // authoritative tail as one transcript, including user prompts.
@@ -213,7 +316,18 @@ impl SessionState {
                 .server_error
                 .take()
                 .or_else(|| self.view.last_failure().map(str::to_owned));
+            // Finishing a turn or changing approvals can rebuild the tail
+            // after its live frames have left the server ring. Keep the data
+            // only across this deliberate refresh on the current worker.
+            let context = (retain_context
+                && self
+                    .head
+                    .is_some_and(|head| head.generation == ack.head.generation))
+                .then(|| std::mem::take(&mut self.context));
             self.reset_view();
+            if let Some(context) = context {
+                self.context = context;
+            }
             self.last_turn_aborted = aborted;
             self.server_error = failure;
         }
@@ -239,6 +353,14 @@ impl SessionState {
         ) {
             self.running_turn = None;
             self.live_reasoning = None;
+            self.context.active = false;
+        } else if !fresh
+            && self.context.turn.is_none()
+            && let Some(turn_id) = &self.running_turn
+        {
+            // A replacement worker clears all measurements. The same host
+            // can still resume an active turn whose start the ring already saw.
+            self.context.start(turn_id);
         }
     }
 
@@ -246,6 +368,7 @@ impl SessionState {
         self.begin_attach(detail);
         self.deciding.clear();
         if let Some(worker) = self.worker.take() {
+            worker.stop.cancel();
             worker.task.abort();
         }
     }
@@ -271,6 +394,8 @@ impl SessionState {
         self.deciding.clear();
         self.partial = None;
         self.running_turn = None;
+        self.context = TurnContext::default();
+        self.retain_context_on_refresh = false;
         self.live_reasoning = None;
         self.last_sync_millis = None;
         self.server_error = None;
@@ -428,6 +553,7 @@ impl SessionState {
 
     fn refresh_transcript(&mut self) -> FrameAction {
         self.begin_attach("Synchronizing the session transcript");
+        self.retain_context_on_refresh = true;
         FrameAction::RefreshTranscript
     }
 
@@ -489,6 +615,13 @@ impl SessionState {
 
     fn apply_mission(&mut self, envelope: &FrameEnvelope, step: MissionStep) {
         let frame = &envelope.frame;
+        if !matches!(step, MissionStep::Seen)
+            && self
+                .replay_target
+                .is_some_and(|head| head.generation == envelope.cursor.generation)
+        {
+            self.context.observe(frame);
+        }
         match step {
             MissionStep::Seen => {}
             MissionStep::Side => self.observe_mission(frame),
@@ -815,6 +948,9 @@ impl SessionState {
             can_interrupt: online && self.can_submit() && running_turn_id.is_some() && self.pending.is_empty(),
             running_turn_id,
             last_turn_interrupted: self.last_turn_aborted || self.restart_hint,
+            turn_context: (online && !self.closed)
+                .then(|| self.context.snapshot())
+                .flatten(),
             transcript: self.view.transcript().iter().map(project_entry).collect(),
             live_text: self.partial.as_ref().map(|partial| partial.text.clone()),
             live_reasoning: self.live_reasoning.as_ref()
@@ -1147,6 +1283,215 @@ mod tests {
         assert_eq!(state.mission.jobs().len(), 2);
         assert_eq!(mission_view(&state)?, ("Plan".into(), 2, 2));
         Ok(())
+    }
+
+    fn context(turn: &str, diagnostics: Option<harw_types::RequestDiagnostics>) -> TurnEvent {
+        TurnEvent::ContextUpdated {
+            turn_id: TurnId::from_str(turn),
+            used_tokens: 0,
+            window_tokens: 4096,
+            history_items_dropped: 0,
+            estimated_next_tokens: Some(20),
+            threshold_tokens: None,
+            reserve_tokens: Some(100),
+            diagnostics,
+        }
+    }
+
+    fn snapshot(state: &SessionState) -> crate::SessionSnapshot {
+        state.snapshot(&SessionId::from_str("s1"), true)
+    }
+
+    #[test]
+    fn context_replay_accepts_only_the_root_current_turn_and_new_round() -> TestResult {
+        let mut state = SessionState::default();
+        state.attached(&ack(HostedState::Running, at(0)), true);
+        feed(&mut state, 0, presence());
+        feed(&mut state, 0, started());
+        feed(&mut state, 1, turn(context("t1", None)));
+
+        reattach(&mut state, at(6));
+        feed(&mut state, 0, started());
+        feed(&mut state, 1, turn(context("t1", None)));
+        let observed = harw_types::RequestDiagnostics {
+            size: harw_types::RequestSizeBreakdown {
+                system_bytes: 64,
+                legacy_context_bytes: 8192,
+                ..Default::default()
+            },
+            estimated_prompt_tokens: 29,
+            observed_usage: Some(harw_types::TokenUsage {
+                cached_tokens: Some(0),
+                cache_separate: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        feed(&mut state, 2, turn(context("older", Some(observed.clone()))));
+        feed(&mut state, 3, SessionFrame::Child {
+            agent: SessionId::from_str("child"),
+            parent: Some(SessionId::from_str("s1")),
+            role: "worker".into(),
+            event: context("t1", Some(observed.clone())),
+        });
+        assert!(snapshot(&state).turn_context.is_none(), "catch-up is hidden");
+        let before = state.context.snapshot().and_then(|current| current.round);
+        assert!(before.ok_or("original round missing")?.diagnostics.is_none());
+        feed(&mut state, 4, turn(context("t1", Some(observed))));
+        feed(&mut state, 6, presence());
+        let shown = snapshot(&state).turn_context.ok_or("context missing")?;
+        assert_eq!(shown.turn_id, "t1");
+        let round = shown.round.ok_or("round missing")?;
+        assert_eq!(round.used_tokens, Some(0));
+        let diagnostics = round.diagnostics.ok_or("diagnostics missing")?;
+        assert_eq!(diagnostics.estimated_prompt_tokens, 29);
+        assert_eq!(diagnostics.estimated_payload_bytes, 64);
+        assert_eq!(diagnostics.legacy_context_bytes, 8192);
+        assert_eq!(diagnostics.observed_input_tokens, Some(0));
+        assert_eq!(diagnostics.observed_output_tokens, Some(0));
+        assert_eq!(diagnostics.cache_read_tokens, Some(0));
+        assert_eq!(diagnostics.cache_write_tokens, None);
+        assert_eq!(diagnostics.reasoning_tokens, None);
+        assert!(diagnostics.cache_separate);
+        Ok(())
+    }
+
+    #[test]
+    fn context_legacy_and_missing_measurements_are_unknown() -> TestResult {
+        let mut state = SessionState::default();
+        state.attached(&ack(HostedState::Running, at(0)), true);
+        feed(&mut state, 0, presence());
+        feed(&mut state, 0, started());
+        let legacy = serde_json::from_value(serde_json::to_value(context("t1", None))?)?;
+        feed(&mut state, 1, turn(legacy));
+        let shown = snapshot(&state).turn_context.ok_or("context missing")?;
+        let round = shown.round.ok_or("round missing")?;
+        assert_eq!(round.window_tokens, Some(4096));
+        assert_eq!(round.estimated_next_tokens, Some(20));
+        assert_eq!(round.used_tokens, None);
+        assert!(round.diagnostics.is_none());
+
+        feed(&mut state, 2, turn(context("t1", Some(Default::default()))));
+        let shown = snapshot(&state).turn_context.ok_or("context missing")?;
+        let round = shown.round.ok_or("round missing")?;
+        let diagnostics = round.diagnostics.ok_or("diagnostics missing")?;
+        assert_eq!(round.used_tokens, None);
+        assert_eq!(diagnostics.observed_input_tokens, None);
+        assert_eq!(diagnostics.observed_output_tokens, None);
+        assert_eq!(diagnostics.cache_read_tokens, None);
+        assert_eq!(diagnostics.cache_write_tokens, None);
+        assert_eq!(diagnostics.reasoning_tokens, None);
+        Ok(())
+    }
+
+    #[test]
+    fn context_survives_same_worker_tail_refresh_and_clears_on_scope_changes() -> TestResult {
+        let mut state = SessionState::default();
+        state.resume(1);
+        state.attached(&ack(HostedState::Running, at(0)), true);
+        feed(&mut state, 0, presence());
+        feed(&mut state, 0, started());
+        feed(&mut state, 1, turn(context("t1", None)));
+        feed(&mut state, 2, turn(TurnEvent::TurnAborted { turn_id: TurnId::from_str("t1") }));
+        assert!(snapshot(&state).turn_context.is_none(), "tail refresh is hidden");
+        state.attached(&ack(HostedState::Idle, at(3)), true);
+        feed(&mut state, 3, presence());
+        assert_eq!(snapshot(&state).turn_context.ok_or("last round missing")?.turn_id, "t1");
+
+        feed(&mut state, 4, turn(TurnEvent::TurnStarted {
+            turn_id: TurnId::from_str("t2"),
+            thread_id: ThreadId::from_str("th1"),
+        }));
+        feed(&mut state, 5, turn(context("t1", Some(Default::default()))));
+        assert!(snapshot(&state).turn_context.is_none(), "old turn cannot appear in the new turn");
+        feed(&mut state, 6, turn(context("t2", None)));
+        assert!(snapshot(&state).turn_context.is_some());
+
+        state.begin_worker();
+        assert!(snapshot(&state).turn_context.is_none(), "a replacement worker starts without data");
+        state.attached(&ack(HostedState::Running, at(0)), true);
+        feed(&mut state, 0, presence());
+        feed(&mut state, 1, started());
+        feed(&mut state, 2, turn(context("t1", None)));
+        assert!(snapshot(&state).turn_context.is_some());
+        state.resume(2);
+        assert!(snapshot(&state).turn_context.is_none(), "a new host starts without data");
+        Ok(())
+    }
+
+    #[test]
+    fn context_replacement_worker_can_observe_new_rounds_during_same_turn() -> TestResult {
+        let mut state = SessionState::default();
+        state.resume(1);
+        state.attached(&ack(HostedState::Running, at(0)), true);
+        feed(&mut state, 0, presence());
+        feed(&mut state, 0, started());
+        feed(&mut state, 1, turn(context("t1", Some(Default::default()))));
+        assert!(snapshot(&state).turn_context.is_some());
+
+        state.begin_worker();
+        state.attached(&ack(HostedState::Running, at(2)), false);
+        feed(&mut state, 0, started());
+        feed(&mut state, 1, turn(context("t1", Some(Default::default()))));
+        feed(&mut state, 2, presence());
+        assert!(snapshot(&state).turn_context.is_none(), "prior worker's measurements are cleared");
+
+        feed(&mut state, 3, turn(context("t1", None)));
+        let current = snapshot(&state).turn_context.ok_or("current worker's round missing")?;
+        assert_eq!(current.turn_id, "t1");
+        assert!(current.round.ok_or("round missing")?.diagnostics.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn context_only_projects_numeric_compaction_for_the_active_root_turn() -> TestResult {
+        let mut state = SessionState::default();
+        state.attached(&ack(HostedState::Running, at(0)), true);
+        feed(&mut state, 0, presence());
+        feed(&mut state, 0, started());
+        let compaction = |id: &str| {
+            turn(TurnEvent::CompactionApplied {
+                turn_id: Some(TurnId::from_str(id)),
+                reason: "sentinel private detail".into(),
+                items_before: 5,
+                items_after: 2,
+                tokens_before: None,
+                tokens_after: Some(51),
+                summarized: true,
+                elided_results: 2,
+            })
+        };
+        feed(&mut state, 1, compaction("wrong-turn"));
+        assert!(snapshot(&state).turn_context.is_none());
+        feed(&mut state, 2, compaction("t1"));
+        let shown = snapshot(&state).turn_context.ok_or("context missing")?;
+        assert!(!format!("{shown:?}").contains("sentinel private detail"));
+        assert!(shown.round.is_none());
+        let captured = shown.compaction.ok_or("compaction missing")?;
+        assert_eq!((captured.items_before, captured.items_after), (5, 2));
+        assert_eq!((captured.tokens_before, captured.tokens_after), (None, Some(51)));
+        assert!(captured.summarized);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn context_projection_rejects_replaced_and_cancelled_workers() {
+        let previous = tokio::spawn(std::future::pending::<()>());
+        let current = tokio::spawn(std::future::pending::<()>());
+        let current_id = current.id();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let state = SessionState {
+            worker: Some(super::SessionWorker { stop: stop.clone(), task: current }),
+            ..SessionState::default()
+        };
+        assert!(!state.owns_worker(previous.id()));
+        assert!(state.owns_worker(current_id));
+        stop.cancel();
+        assert!(!state.owns_worker(current_id));
+        previous.abort();
+        if let Some(worker) = state.worker {
+            worker.task.abort();
+        }
     }
 
     #[test]
