@@ -37,6 +37,7 @@ struct Enrollment {
     fingerprints: std::collections::BTreeMap<String, [u8; 32]>,
     custody: NodeCustodyConfig,
     local: LocalNode,
+    caller: receipts::Caller,
     verifier: Arc<dyn NodeVerifier>,
     #[cfg(any(
         feature = "onion",
@@ -118,6 +119,12 @@ impl PinnedSource {
             fingerprints: crate::session_listener::peer_key_fingerprints(&pins),
             pins,
             custody,
+            caller: receipts::Caller {
+                node: local.node_id().as_str().to_owned(),
+                key_fingerprint: blake3::hash(&local.identity.public_key)
+                    .to_hex()
+                    .to_string(),
+            },
             local,
             verifier: Arc::new(TranscriptWrappedVerifier::new(peers)),
             #[cfg(any(
@@ -235,6 +242,22 @@ impl HostedConnector for PinnedSource {
             .collect())
     }
 
+    fn verify_caller(&self) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            let enrollment = &self.enrollment;
+            let _ = enrollment.current_pins()?;
+            let custody = &enrollment.custody;
+            let key = custody
+                .public_key(&custody.authhub().map_err(|_| PortError::Revoked)?)
+                .await
+                .map_err(|_| PortError::Revoked)?;
+            if key != enrollment.local.identity.public_key {
+                return Err(PortError::Revoked);
+            }
+            Ok(())
+        })
+    }
+
     fn begin_mutation(
         &self,
         id: &str,
@@ -248,29 +271,25 @@ impl HostedConnector for PinnedSource {
             alias: self.alias.clone(),
             node: self.node().into(),
             pin: self.fingerprint.clone(),
+            caller: Some(self.enrollment.caller.clone()),
         })
     }
 
     fn receipts(&self) -> Result<Vec<String>, PortError> {
-        self.journal().map(receipts::Journal::labels)
+        self.journal()
+            .map(|journal| journal.labels(&self.enrollment.caller))
     }
 
     fn review(&self, id: &str) -> Result<(), PortError> {
         self.verify()?;
-        self.journal()?.review(id, self.node(), &self.fingerprint)
+        self.journal()?
+            .review(id, self.node(), &self.fingerprint, &self.enrollment.caller)
     }
 
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>> {
         Box::pin(async move {
+            self.verify_caller().await?;
             self.verify()?;
-            let custody = &self.enrollment.custody;
-            let key = custody
-                .public_key(&custody.authhub().map_err(|_| PortError::Revoked)?)
-                .await
-                .map_err(|_| PortError::Revoked)?;
-            if key != self.enrollment.local.identity.public_key {
-                return Err(PortError::Revoked);
-            }
             let mut options = ConnectOptions::new("harw attach (fullscreen)");
             options.requested_caps = Some(ClientCaps::ALL);
             options.features = [

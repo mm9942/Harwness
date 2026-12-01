@@ -130,6 +130,9 @@ impl HostedConnector for ScriptSource {
     fn workers(&self) -> Result<Vec<Arc<dyn HostedConnector>>, PortError> {
         Ok(Vec::new())
     }
+    fn verify_caller(&self) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn begin_mutation(
         &self,
         id: &str,

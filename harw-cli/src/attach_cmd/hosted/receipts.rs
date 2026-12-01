@@ -21,6 +21,13 @@ const FILE: &str = "pending.json";
 const MAX_ENTRIES: usize = 32;
 const MAX_BYTES: u64 = 64 * 1024;
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Caller {
+    pub(super) node: String,
+    pub(super) key_fingerprint: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry {
@@ -30,11 +37,13 @@ pub(super) struct Entry {
     pub(super) alias: String,
     pub(super) node: String,
     pub(super) pin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) caller: Option<Caller>,
 }
 
 impl Entry {
-    fn same_source(&self, node: &str, pin: &str) -> bool {
-        self.node == node && self.pin == pin
+    fn same_source(&self, node: &str, pin: &str, caller: &Caller) -> bool {
+        self.node == node && self.pin == pin && self.caller.as_ref() == Some(caller)
     }
 }
 
@@ -102,10 +111,13 @@ impl Journal {
     }
 
     pub(super) fn begin(mut self, entry: Entry) -> Result<Box<dyn HostedMutation>, PortError> {
+        let caller = entry.caller.as_ref().ok_or_else(|| {
+            PortError::Denied("Hosted receipt requires a verified caller.".into())
+        })?;
         if let Some(pending) = self
             .entries
             .iter()
-            .find(|row| row.same_source(&entry.node, &entry.pin))
+            .find(|row| row.same_source(&entry.node, &entry.pin, caller))
         {
             return Err(PortError::Busy(format!(
                 "Review {} on {} before another change. Use /receipts, then /review {} after inspecting the worker.",
@@ -122,28 +134,54 @@ impl Journal {
         Ok(Box::new(self))
     }
 
-    pub(super) fn labels(self) -> Vec<String> {
-        self.entries
-            .into_iter()
-            .map(|entry| {
-                let session = entry
-                    .session
-                    .map_or_else(String::new, |id| format!(" · session {id}"));
-                format!(
-                    "{} · outcome unknown · {} · {} · node {} · pin {}{}",
-                    entry.id, entry.operation, entry.alias, entry.node, entry.pin, session,
-                )
-            })
-            .collect()
+    pub(super) fn labels(self, caller: &Caller) -> Vec<String> {
+        let mut labels = Vec::new();
+        let mut legacy = 0;
+        let mut other_caller = 0;
+        for entry in self.entries {
+            match &entry.caller {
+                None => legacy += 1,
+                Some(recorded) if recorded != caller => other_caller += 1,
+                Some(_) => {
+                    let session = entry
+                        .session
+                        .map_or_else(String::new, |id| format!(" · session {id}"));
+                    labels.push(format!(
+                        "{} · outcome unknown · {} · {} · node {} · pin {} · caller {} · caller key {}{}",
+                        entry.id, entry.operation, entry.alias, entry.node, entry.pin,
+                        caller.node, caller.key_fingerprint, session,
+                    ));
+                }
+            }
+        }
+        if legacy > 0 {
+            labels.push(format!(
+                "{legacy} legacy hosted receipt(s) retained with unknown caller identity."
+            ));
+        }
+        if other_caller > 0 {
+            labels.push(format!(
+                "{other_caller} hosted receipt(s) retained for a different enrolled caller."
+            ));
+        }
+        labels
     }
 
-    pub(super) fn review(mut self, id: &str, node: &str, pin: &str) -> Result<(), PortError> {
+    pub(super) fn review(
+        mut self,
+        id: &str,
+        node: &str,
+        pin: &str,
+        caller: &Caller,
+    ) -> Result<(), PortError> {
         let position = self
             .entries
             .iter()
-            .position(|row| row.id == id && row.same_source(node, pin));
+            .position(|row| row.id == id && row.same_source(node, pin, caller));
         let position = position.ok_or_else(|| {
-            PortError::Denied("Select the pinned worker associated with that receipt.".into())
+            PortError::Denied(
+                "Review that receipt from its original pinned worker and enrolled caller.".into(),
+            )
         })?;
         self.entries.remove(position);
         self.save()
@@ -188,6 +226,13 @@ fn journal_error(error: io::Error) -> PortError {
 mod tests {
     use super::*;
 
+    fn caller() -> Caller {
+        Caller {
+            node: "first-caller".into(),
+            key_fingerprint: "first-caller-pin".into(),
+        }
+    }
+
     fn entry(id: &str, node: &str, pin: &str) -> Entry {
         Entry {
             id: id.into(),
@@ -196,6 +241,7 @@ mod tests {
             alias: node.into(),
             node: node.into(),
             pin: pin.into(),
+            caller: Some(caller()),
         }
     }
 
@@ -218,23 +264,87 @@ mod tests {
             .settled()?;
         assert!(
             Journal::open(path)?
-                .review("first-request", "node-b", "trusted-key")
+                .review("first-request", "node-b", "trusted-key", &caller())
                 .is_err()
         );
         assert!(
             Journal::open(path)?
-                .review("first-request", "node-a", "other-key")
+                .review("first-request", "node-a", "other-key", &caller())
                 .is_err()
         );
-        let labels = Journal::open(path)?.labels();
+        let labels = Journal::open(path)?.labels(&caller());
         assert_eq!(labels.len(), 1);
         assert!(labels[0].contains("first-request"));
         assert!(labels[0].contains("node-a"));
-        Journal::open(path)?.review("first-request", "node-a", "trusted-key")?;
+        Journal::open(path)?.review("first-request", "node-a", "trusted-key", &caller())?;
         Journal::open(path)?
             .begin(entry("new-intent", "node-a", "trusted-key"))?
             .settled()?;
-        assert!(Journal::open(path)?.labels().is_empty());
+        assert!(Journal::open(path)?.labels(&caller()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn re_enrollment_and_key_rotation_keep_old_receipts_without_transferring_ownership()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = tempfile::tempdir()?;
+        let path = profile.path();
+        let mut journal = Journal::open(path)?;
+        let mut legacy = entry("old-format", "node-a", "trusted-key");
+        legacy.caller = None;
+        journal.entries.push(legacy);
+        journal.save()?;
+        drop(journal);
+
+        drop(Journal::open(path)?.begin(entry("old-caller", "node-a", "trusted-key"))?);
+        for fresh in [
+            Caller {
+                node: caller().node,
+                key_fingerprint: "rotated-key".into(),
+            },
+            Caller {
+                node: "new-caller".into(),
+                key_fingerprint: caller().key_fingerprint,
+            },
+        ] {
+            let labels = Journal::open(path)?.labels(&fresh);
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.contains("legacy") && label.contains("unknown caller"))
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.contains("different enrolled caller"))
+            );
+            assert!(!labels.iter().any(|label| label.contains("old-caller")));
+            assert!(
+                Journal::open(path)?
+                    .review("old-caller", "node-a", "trusted-key", &fresh)
+                    .is_err()
+            );
+            assert!(
+                Journal::open(path)?
+                    .review("old-format", "node-a", "trusted-key", &fresh)
+                    .is_err()
+            );
+
+            let mut independent = entry("independent", "node-a", "trusted-key");
+            independent.caller = Some(fresh);
+            Journal::open(path)?.begin(independent)?.settled()?;
+        }
+        assert!(
+            Journal::open(path)?
+                .labels(&caller())
+                .iter()
+                .any(|label| label.contains("old-caller"))
+        );
+        assert!(
+            Journal::open(path)?
+                .review("old-format", "node-a", "trusted-key", &caller())
+                .is_err()
+        );
         Ok(())
     }
 }

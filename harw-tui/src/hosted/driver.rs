@@ -679,7 +679,12 @@ impl RemoteSessionOps {
                 return;
             }
             Action::Receipts => {
-                match self.source.receipts() {
+                match self
+                    .source
+                    .verify_caller()
+                    .await
+                    .and_then(|()| self.source.receipts())
+                {
                     Ok(records) if records.is_empty() => {
                         self.notice("No pending hosted receipts.").await
                     }
@@ -693,7 +698,7 @@ impl RemoteSessionOps {
                 return;
             }
             Action::Review(id) => {
-                match self.source.review(&id) {
+                match self.source.verify_caller().await.and_then(|()| self.source.review(&id)) {
                     Ok(()) => self.notice("Receipt reviewed locally. Check the original worker for the operation outcome.").await,
                     Err(error) => self.notice(error.to_string()).await,
                 }
@@ -1032,6 +1037,7 @@ impl RemoteSessionOps {
         session: Option<&SessionId>,
         request: impl FnOnce() -> harw_protocol::PortFuture<'a, T>,
     ) -> Result<T, PortError> {
+        self.source.verify_caller().await?;
         self.source.verify()?;
         let guard = self
             .source

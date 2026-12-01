@@ -24,6 +24,9 @@ pub trait HostedConnector: Send + Sync {
     /// This operation performs no host RPC or attachment.
     fn workers(&self) -> Result<Vec<Arc<dyn HostedConnector>>, PortError>;
 
+    /// Confirm the current enrolled caller key before a local recovery or mutation.
+    fn verify_caller(&self) -> PortFuture<'_, ()>;
+
     /// Write a recovery record before issuing a mutation on this source.
     fn begin_mutation(
         &self,
