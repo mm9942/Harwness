@@ -28,6 +28,8 @@ pub mod cloud_placement;
 pub mod worker_ipc;
 #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
 pub mod worker_mount;
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+pub mod worker_provider;
 
 /// Ein montierbarer Dienst, grob nach Autoritätsklasse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
