@@ -2,7 +2,7 @@
 
 mod pins;
 
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,11 +11,13 @@ use harwness_sdk::{
     ConnectionProfile, NodeContext, NodeCredentials, NodeSigner, OperatorCommandChannel,
     OperatorCommandClient, OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent,
     OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, SigningError,
-    operator_command_text,
 };
 
 use crate::attach_cmd::{NodeRoute, Target, load_enrolled_node_custody, resolve_target};
 use crate::cli::{AttachArgs, OperatorCommandAction, OperatorCommandArgs};
+
+mod output;
+use output::OutputText;
 
 struct Custodian(Arc<crate::session_listener::HubSign>);
 
@@ -229,6 +231,8 @@ async fn run_command(
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     let mut cancel_requested = false;
+    let mut stdout = OutputText::default();
+    let mut stderr = OutputText::default();
     loop {
         let event = tokio::select! {
             biased;
@@ -247,23 +251,34 @@ async fn run_command(
         target.require_same_identity()?;
         match event {
             OperatorCommandEvent::Output(output) => {
-                let text = operator_command_text(&output.bytes);
-                let mut stream: Box<dyn io::Write> = match output.channel {
-                    OperatorCommandChannel::Stdout => Box::new(io::stdout().lock()),
-                    OperatorCommandChannel::Stderr => Box::new(io::stderr().lock()),
+                let result = match output.channel {
+                    OperatorCommandChannel::Stdout => {
+                        write_text(io::stdout().lock(), &stdout.push(&output.bytes))
+                    }
+                    OperatorCommandChannel::Stderr => {
+                        write_text(io::stderr().lock(), &stderr.push(&output.bytes))
+                    }
                 };
-                stream
-                    .write_all(text.as_bytes())
-                    .and_then(|()| stream.flush())
-                    .map_err(|error| error.to_string())?;
+                result.map_err(|error| error.to_string())?;
             }
             OperatorCommandEvent::Finished(status) => {
+                write_text(io::stdout().lock(), &stdout.finish())
+                    .and_then(|()| write_text(io::stderr().lock(), &stderr.finish()))
+                    .map_err(|error| error.to_string())?;
                 eprintln!("{}", summary(&status));
                 return exit_code(&status);
             }
             _ => return Err("Unknown operator command event".into()),
         }
     }
+}
+
+fn write_text(mut stream: impl io::Write, text: &str) -> io::Result<()> {
+    if !text.is_empty() {
+        stream.write_all(text.as_bytes())?;
+        stream.flush()?;
+    }
+    Ok(())
 }
 
 async fn request_cancel(
