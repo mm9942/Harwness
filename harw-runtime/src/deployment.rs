@@ -270,9 +270,6 @@ fn configured_embedded_transport() -> RuntimeResult<Option<TransportProfile>> {
 pub fn admit_deployed_local_transport(
     manifest: Option<TransportManifest>,
 ) -> RuntimeResult<Option<TransportProfile>> {
-    if manifest.is_none() {
-        return Ok(None);
-    }
     let configured = configured_embedded_transport()?;
     admit_local_embedded_transport(manifest, configured)?;
     Ok(configured)
@@ -288,7 +285,7 @@ pub fn admit_local_embedded_transport(
     manifest: Option<TransportManifest>,
     configured: Option<TransportProfile>,
 ) -> RuntimeResult<()> {
-    let Some(TransportManifest { profile, .. }) = manifest else {
+    let Some(profile) = manifest.map(|manifest| manifest.profile).or(configured) else {
         return Ok(());
     };
     let refuse = |reason| RuntimeError::Config {
@@ -317,6 +314,22 @@ mod tests {
         } else {
             Err(TestError::Unexpected(msg.to_owned()))
         }
+    }
+
+    #[test]
+    fn explicit_transport_still_needs_a_mount_with_legacy_bundles() -> TestResult {
+        ensure(
+            admit_local_embedded_transport(None, None).is_ok(),
+            "a legacy bundle with no deployment selection still runs",
+        )?;
+        ensure(
+            admit_local_embedded_transport(None, Some(TransportProfile::Offline)).is_ok(),
+            "the offline local mount is sufficient",
+        )?;
+        ensure(
+            admit_local_embedded_transport(None, Some(TransportProfile::AgentOutbound)).is_err(),
+            "explicit outbound selection cannot start a local factory without its mount",
+        )
     }
 
     #[test]

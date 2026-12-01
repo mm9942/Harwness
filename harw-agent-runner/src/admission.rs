@@ -472,13 +472,15 @@ pub fn run_requirements(
     let ir = crate::verify::root_ir(&bundle)?;
     let host = HostReport::probe();
     let mut verdict = Verdict::evaluate(&ir.requirements, &host, allow_degraded);
-    if let Some(manifest) = bundle.header.transport
-        && let Err(error) = harw_runtime::deployment::admit_deployed_local_transport(Some(manifest))
-    {
+    let transport = bundle.header.transport;
+    if let Err(error) = harw_runtime::deployment::admit_deployed_local_transport(transport) {
         verdict.admitted = false;
         verdict.missing.push(AdmissionFinding {
             item: "embedded_transport".to_owned(),
-            required: manifest.profile.to_string(),
+            required: transport.map_or_else(
+                || "operator-configured profile".to_owned(),
+                |manifest| manifest.profile.to_string(),
+            ),
             available: "unavailable".to_owned(),
             overridable: false,
             message: error.to_string(),
