@@ -186,16 +186,19 @@ pub fn prepare_spool_dir(dir: &Path) -> SpoolResult<()> {
 #[cfg(target_os = "linux")]
 fn prepare_configured_spool(dir: &Path) -> SpoolResult<()> {
     use std::os::unix::fs::MetadataExt as _;
-    let Ok(group) = std::env::var("HARW_DOD_ESCALATOR_SPOOL_GID") else {
+    let Some(group) = std::env::var_os("HARW_DOD_ESCALATOR_SPOOL_GID") else {
         return prepare_spool_dir(dir);
     };
-    let expected = group.parse::<u32>().ok().filter(|gid| *gid != 0);
+    let expected = group
+        .to_str()
+        .and_then(|gid| gid.parse::<u32>().ok())
+        .filter(|gid| *gid != 0);
     let meta = fs::symlink_metadata(dir).map_err(|source| SpoolError::Io {
         op: "inspect explicitly shared spool",
         path: dir.to_path_buf(),
         source,
     })?;
-    if dir == Path::new("/var/lib/harw-dod/spool")
+    if dir == Path::new("/var/lib/harw-dod/escalator-spool")
         && meta.is_dir()
         && meta.uid() == rustix::process::geteuid().as_raw()
         && Some(meta.gid()) == expected
@@ -576,7 +579,14 @@ impl SpoolWriter {
     /// Den Schreiber; nie ein Fehler.
     #[must_use]
     pub fn open(home: &Path) -> Self {
-        let dir = home.join(SPOOL_DIR_NAME);
+        let spool_name = if cfg!(target_os = "linux")
+            && std::env::var_os("HARW_DOD_ESCALATOR_SPOOL_GID").is_some()
+        {
+            "escalator-spool"
+        } else {
+            SPOOL_DIR_NAME
+        };
+        let dir = home.join(spool_name);
         let opened = prepare_configured_spool(&dir)
             .and_then(|()| FindingSpool::open_with_limits(&dir, sentinel_limits()))
             .and_then(|spool| {

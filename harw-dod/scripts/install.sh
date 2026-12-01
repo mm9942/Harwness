@@ -17,7 +17,7 @@ logdir=${LOGDIR:-${LOCALSTATEDIR:-/var}/log/harw-dod}
 unitdir=${SYSTEMD_UNITDIR:-$prefix/lib/systemd/system}
 sysusersdir=${SYSUSERSDIR:-$prefix/lib/sysusers.d}
 tmpfilesdir=${TMPFILESDIR:-$prefix/lib/tmpfiles.d}
-polkitdir=$prefix/share/polkit-1/actions
+polkitdir=${POLKIT_ACTIONSDIR:-/usr/share/polkit-1/actions}
 binary_dir=${BINARY_DIR:-$(CDPATH= cd -- "$(dirname "$0")/../target/release" && pwd)}
 bpf_artifact_dir=${BPF_ARTIFACT_DIR:-$(CDPATH= cd -- "$(dirname "$0")/../bpf" && pwd)}
 manifest=$(CDPATH= cd -- "$(dirname "$0")/../packaging" && pwd)/manifest

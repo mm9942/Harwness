@@ -26,7 +26,7 @@ use crate::authority::{CurrentApproval, Identities, Peer, PendingApproval, parse
 use crate::wire::{self, Confirmation, Outcome, Proposal, Review};
 
 const POLICY: &str = "/etc/harw-dod/escalator.toml";
-const SPOOL: &str = "/var/lib/harw-dod/spool";
+const SPOOL: &str = "/var/lib/harw-dod/escalator-spool";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const STATE: &str = "/var/lib/harw-escalator";
 const WARDEN_SOCKET: &str = "/run/harw/warden.sock";

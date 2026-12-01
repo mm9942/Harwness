@@ -51,8 +51,7 @@ use harw_dod_warden_proto::KeyRing;
 
 use crate::audit::TracingAuditSink;
 use crate::isolation::{
-    DisabledNetworkIsolator, NativeNetworkIsolator, NetfilterBackend, NftCommandBackend,
-    SandboxNeeds, network_actions_enabled,
+    DisabledNetworkIsolator, NativeNetworkIsolator, SandboxNeeds, network_actions_enabled,
 };
 
 /// Der produktive Warden und der Sandbox-Bedarf seines Netfilter-Backends.
@@ -107,16 +106,16 @@ pub fn build_production_warden(
 fn network_isolator(
     cgroup_root: &Path,
     policy: &WardenPolicy,
-) -> (Box<dyn NetworkIsolator + Send + Sync>, SandboxNeeds) {
-    if network_actions_enabled(policy.actions()) {
-        let isolator = NftNetworkIsolator::from_cgroup_root(cgroup_root);
-        let sandbox = isolator.sandbox_needs();
-        let boxed: Box<dyn NetworkIsolator + Send + Sync> = Box::new(isolator);
-        (boxed, sandbox)
-    } else {
-        let boxed: Box<dyn NetworkIsolator + Send + Sync> = Box::new(DisabledNetworkIsolator);
-        (boxed, SandboxNeeds::default())
-    }
+) -> WardenResult<(Box<dyn NetworkIsolator + Send + Sync>, SandboxNeeds)> {
+    let backend: Box<dyn NetworkIsolator + Send + Sync> =
+        if network_actions_enabled(policy.actions()) {
+            Box::new(NativeNetworkIsolator::open(cgroup_root)?)
+        } else {
+            Box::new(DisabledNetworkIsolator)
+        };
+    // The native socket opens before sandboxing. The existing IPC allowlist
+    // already admits its sendto/recvfrom/close calls.
+    Ok((backend, SandboxNeeds::default()))
 }
 
 #[cfg(test)]
@@ -310,10 +309,8 @@ mod tests {
         Ok(())
     }
 
-    /// Mit erlaubter Isolation trägt der Bedarf das `nft`-Programm,
-    /// `/dev/null` und die Prozessstart-Aufrufe.
     #[test]
-    fn test_network_policy_carries_the_nft_sandbox_needs() -> TestResult {
+    fn test_native_network_policy_requires_no_exec_or_path_allowance() -> TestResult {
         let state_dir = private_tempdir()?;
         let state =
             WardenState::open(state_dir.path(), at(1_800_000_000)?).map_err(ctx("state"))?;
@@ -336,20 +333,7 @@ mod tests {
             state,
         )
         .map_err(ctx("production warden"))?;
-        assert!(production.sandbox.read_exec_paths.iter().any(
-            |path| path.as_path() == std::path::Path::new(crate::isolation::DEFAULT_NFT_BINARY)
-        ));
-        assert_eq!(
-            production.sandbox.read_write_files,
-            vec![std::path::PathBuf::from("/dev/null")]
-        );
-        assert!(
-            production
-                .sandbox
-                .syscalls
-                .iter()
-                .any(|syscall| syscall.name == "execve")
-        );
+        assert_eq!(production.sandbox, SandboxNeeds::default());
         Ok(())
     }
 
