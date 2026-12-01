@@ -223,6 +223,10 @@ impl MobileCore {
         if target.expected_node == *self.local.node_id() {
             return Err(MobileCommandError::ForeignSource);
         }
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if self.shared.dialer.managed_for(&target, &self.local).is_some() {
+            return Err(MobileCommandError::Unavailable);
+        }
         let link_stop = {
             let state = self.shared.state();
             if state.route != Some(ConnectionRoute::Onion)

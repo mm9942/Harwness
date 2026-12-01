@@ -406,6 +406,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     val state = mutableState.asStateFlow()
 
     private val store by lazy { DeviceStore(context) }
+    private val onionRollover by lazy { AndroidOnionRollover(context) }
     private val cloudFilePins by lazy { CloudFilePins(store) }
 
     fun pinnedOnionAccess(): PinnedOnionAccess? {
@@ -420,7 +421,17 @@ internal class HarwConnection(private val context: Context, private val localBac
         val owner = state.value
         val profile = checkNotNull(owner.profile)
         val device = checkNotNull(owner.deviceNodeId)
-        return AndroidCloudFilesSources(profile, device, cloudFilePins, { loadCore() }) {
+        return AndroidCloudFilesSources(profile, device, cloudFilePins, { target ->
+            val native = loadCore()
+            withContext(Dispatchers.IO) {
+                try {
+                    onionRollover.mount(native, target)
+                } catch (_: Exception) {
+                    throw uniffi.harw_mobile_ffi.CloudBrowseException.IdentityChanged()
+                }
+            }
+            native
+        }) {
             val now = state.value
             !localBackend && !now.forgetting && !now.forgetRequired && !now.setupPending && !now.stopping &&
                 now.profile == profile && now.deviceNodeId == device && now.sessionResetEpoch == owner.sessionResetEpoch &&
@@ -579,6 +590,48 @@ internal class HarwConnection(private val context: Context, private val localBac
         val saved = persistProfileCatalog(catalog, next)
         publishChangedSource(saved, retarget, vpn)
         change { it.copy(setupNotice = notice) }
+    }
+
+    fun reviewOnionRollover(uri: Uri, onReviewed: (ReviewedOnionRollover) -> Unit) {
+        val selected = state.value
+        val visit = selected.profileVisit() ?: return
+        val profile = selected.profile?.takeIf { it.onion != null } ?: return
+        if (localBackend || selected.hasConnection || selected.stopping || !selected.canSetUp) return
+        setup("Onion rollover") {
+            val native = loadCore(requireSavedIdentity = true)
+            val reviewed = withContext(Dispatchers.IO) {
+                val role = requireNotNull(context.contentResolver.openInputStream(uri)).use(::readOnionRolloverRole)
+                ReviewedOnionRollover(visit, role, native.reviewOnionRollover(profile, role))
+            }
+            check(state.value.profileVisit() == visit && state.value.profile == profile) {
+                "The selected server profile changed."
+            }
+            onReviewed(reviewed)
+        }
+    }
+
+    fun installOnionRollover(reviewed: ReviewedOnionRollover) {
+        val selected = state.value
+        val profile = selected.profile ?: return
+        if (localBackend || selected.hasConnection || selected.stopping || !selected.canSetUp ||
+            selected.profileVisit() != reviewed.visit
+        ) return
+        setup("Onion rollover") {
+            val native = loadCore(requireSavedIdentity = true)
+            withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    check(state.value.profileVisit() == reviewed.visit && state.value.profile == profile &&
+                        store.readSessionProfiles().active?.let(::parseRememberedProfile) == profile) {
+                        "The selected server profile changed."
+                    }
+                    onionRollover.install(native, profile, reviewed)
+                }
+            }
+            change {
+                if (it.profileVisit() != reviewed.visit) it
+                else it.copy(routePreference = RoutePreference.ONION, setupNotice = "Onion rollover role enrolled.")
+            }
+        }
     }
 
     fun selectSessionProfile(review: SessionProfileReview, onSelected: (SessionProfileVisit) -> Unit): Boolean {
@@ -859,6 +912,12 @@ internal class HarwConnection(private val context: Context, private val localBac
         ) return
 
         setup(context.getString(R.string.harw_route_settings_title)) {
+            if (preference != RoutePreference.ONION) {
+                val native = loadCore(requireSavedIdentity = true)
+                check(!withContext(Dispatchers.IO) { onionRollover.mount(native, expectedProfile) }) {
+                    "This profile uses managed Onion rollover."
+                }
+            }
             // Remove any retryable native intent carrying the previously consented
             // mode before recording the new one. A network callback may not revive it.
             stopRetainedCloudDial()
@@ -956,7 +1015,8 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
                 val status = try {
                     withContext(Dispatchers.IO) {
-                        native.setProfileRoutePreference(profile, start.routePreference)
+                        val managed = onionRollover.mount(native, profile)
+                        native.setProfileRoutePreference(profile, if (managed) RoutePreference.ONION else start.routePreference)
                         native.connect(profile)
                         native.status()
                     }
@@ -3157,6 +3217,9 @@ internal class HarwConnection(private val context: Context, private val localBac
                     val native = core ?: return@launch
                     val status = try {
                         withContext(Dispatchers.IO) {
+                            if (!localBackend && s.profile != null && onionRollover.mount(native, s.profile)) {
+                                native.setProfileRoutePreference(s.profile, RoutePreference.ONION)
+                            }
                             native.networkAvailable()
                             native.status()
                         }

@@ -53,4 +53,12 @@ An explicitly managed desktop target also supplies dedicated Terminal and operat
 
 Fleet Worker application routes can use that same target for hosted turns and fixed processes. The Worker’s logical placement and original receipt selectors keep their genesis route. Its separately pinned control publisher uses the existing aggregate publication budget alongside the old and candidate client services. The Hub coordinator pin is independent. A saved process receipt continues to use the original Worker after a Hub handover.
 
-Protected Android and independent recovery distribution for offline peers remain rollout gaps. The state GET exposes the exact current reservation or last decision. Longer catch-up chains still need independent distribution. Live acceptance with real Terminal, fixed command and Fleet grants across a cutover remains pending.
+Independent recovery distribution for offline peers remains a rollout gap. The state GET exposes the exact current reservation or last decision. Longer catch-up chains still need independent distribution. Live acceptance with real Terminal, fixed command and Fleet grants across a cutover remains pending.
+
+## Android opt-in client role
+
+The Android connection screen accepts a separate public rollover role for the selected, enrolled profile. The operator document uses version 1 and carries `genesis_locator`, `scope` and `authority_public_key_hex`. The app shows the full locator-authority fingerprint, deployment, tenant and recipient for explicit comparison before saving the role. The imported profile and its enrolled node key remain the logical identity.
+
+Android stores the role and signed journal in its private no-backup directory. An independent Android Keystore opt-in marker and checkpoint watermark bind the exact profile, enrolled phone and locator authority. It retains a new marker before removing the old one. After interruption, the newest of two consecutive markers is checked against the signed journal. A lost or ambiguous floor requires recovery for that profile. A journal directory left behind before the first floor was retained requires operator recovery.
+
+Managed Session, Files and DoD use the phone's currently selected Arti owner and its existing channel manager. When VPN owns the route the probe, receipt and application dials all use the same protected Arti provider. The original source visit and profile pin remain in place. The managed route has no direct fallback. Physical Android acceptance, the managed dedicated Terminal and Command paths, protected producer rotation and independently distributed offline catch-up still require verification or implementation.

@@ -70,6 +70,7 @@ internal fun ConnectionScreen(
     canGoBack: Boolean,
     onBack: () -> Unit,
     onImport: () -> Unit,
+    onOnionRollover: () -> Unit,
     onExport: () -> Unit,
     onShowEnrollmentQr: () -> Unit,
     scanning: Boolean,
@@ -297,6 +298,12 @@ internal fun ConnectionScreen(
                             ) {
                                 Icon(Icons.Outlined.Description, contentDescription = null, Modifier.size(17.dp))
                                 Text(if (saved == null) "Profil importieren" else "Profil ersetzen", Modifier.padding(start = 7.dp))
+                            }
+                            if (saved?.onion != null && state.profileReady) {
+                                OutlinedButton(
+                                    enabled = state.canSetUp && !state.hasConnection && !state.stopping,
+                                    onClick = onOnionRollover,
+                                ) { Text("Onion-Rotationsschlüssel prüfen") }
                             }
                             if (state.hasConnection || state.stopping) {
                                 Button(onClick = onDisconnect, enabled = !state.stopping) { Text("Trennen") }

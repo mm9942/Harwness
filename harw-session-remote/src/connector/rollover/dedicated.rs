@@ -64,6 +64,7 @@ impl ManagedOnionRollover {
         let enrollment = self.store.enrollment();
         require_pins(&self.connector, enrollment)?;
         let (snapshot, fence) = self.active_route()?;
+        let network = self.connector.network_generation();
         let (lease, permit) = self
             .connector
             .channels
@@ -77,16 +78,13 @@ impl ManagedOnionRollover {
         let isolation = IsolationScope::from_label(&label).map_err(|_| RolloverError::Invalid)?;
         let options = transport_options(&self.connector);
         let handshake = async {
-            let stream = self
-                .connector
-                .client
-                .dial_isolated(
-                    snapshot.active().locator(),
-                    isolation,
-                    dial_budget(&self.connector)?,
-                )
-                .await
-                .map_err(super::super::onion_failure)?;
+            let stream = Box::pin(self.connector.dial_isolated(
+                snapshot.active().locator(),
+                isolation,
+                dial_budget(&self.connector)?,
+                network,
+            ))
+            .await?;
             let stream = FencedStream::new(stream, lease);
             let client = NodeTransportClient::connect_over(
                 stream,

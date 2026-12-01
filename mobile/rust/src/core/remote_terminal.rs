@@ -227,6 +227,10 @@ impl MobileCore {
         if target.expected_node == *self.local.node_id() {
             return Err(MobileTerminalError::IdentityChanged);
         }
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if self.shared.dialer.managed_for(&target, &self.local).is_some() {
+            return Err(MobileTerminalError::Unavailable);
+        }
         let link_stop = {
             let state = self.shared.state();
             if state.phase != crate::ConnectionPhase::Connected

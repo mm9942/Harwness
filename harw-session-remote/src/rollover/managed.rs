@@ -13,6 +13,7 @@ use crate::{
 };
 
 use super::*;
+use crate::connector::rollover::RolloverCarrier;
 
 /// Caller-owned trusted durability and rollback floor, retained independently
 /// of the route journal and its backups. A successful compare-and-set means
@@ -89,7 +90,25 @@ impl OnionConnector {
         checkpoints: Arc<dyn CheckpointOwner>,
         mode: PinMount,
     ) -> Result<MountedRollover> {
-        self.validate_rollover_enrollment(&enrollment)?;
+        MountedRollover::mount(
+            RolloverCarrier::desktop(self),
+            path,
+            enrollment,
+            checkpoints,
+            mode,
+        )
+    }
+}
+
+impl MountedRollover {
+    pub(crate) fn mount(
+        carrier: RolloverCarrier,
+        path: &Path,
+        enrollment: RolloverEnrollment,
+        checkpoints: Arc<dyn CheckpointOwner>,
+        mode: PinMount,
+    ) -> Result<Self> {
+        carrier.validate(&enrollment)?;
         let scope = enrollment.scope().clone();
         let prior = checkpoints.current(&scope)?;
         let store = match prior {
@@ -105,7 +124,7 @@ impl OnionConnector {
         } else {
             store.current()?
         };
-        let carrier = self.manage_rollover(store.clone())?;
+        let carrier = carrier.manage(store.clone())?;
         let retained = snapshot.checkpoint();
         retain(&scope, checkpoints.as_ref(), prior, retained)?;
         Ok(MountedRollover {
@@ -337,6 +356,35 @@ impl MountedRollover {
     ) -> Result<crate::operator_command::Connection> {
         let _workflow = self.authorize_acquisition(deadline, cancellation).await?;
         self.carrier.operator_command(deadline, cancellation).await
+    }
+
+    /// One caller-owned visit. Dropping its lease closes precisely its reused
+    /// channel, even while the target and other visits remain active.
+    pub async fn acquire_visit(
+        &self,
+        channel: ClientChannel,
+        purpose: &[u8],
+        options: ConnectOptions,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+        lease: &mut Option<crate::channel_manager::UniqueChannelLease<RemoteConnection>>,
+    ) -> Result<Arc<RemoteConnection>> {
+        let _workflow = self.authorize_acquisition(deadline, cancellation).await?;
+        self.carrier
+            .acquire_visit(
+                channel,
+                purpose,
+                options,
+                deadline,
+                cancellation,
+                Some(lease),
+            )
+            .await
+    }
+
+    /// Retire the exact current cached connection for a closed application visit.
+    pub fn retire_visit(&self, channel: ClientChannel, purpose: &[u8], options: &ConnectOptions) {
+        self.carrier.retire_visit(channel, purpose, options);
     }
 
     async fn authorize_acquisition(

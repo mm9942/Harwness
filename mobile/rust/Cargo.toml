@@ -30,7 +30,7 @@ onion = ["harw-onion/client", "harw-session-remote/onion-files", "dep:harwness-s
 fleet-hub-custody = ["dep:harw-cloud-gateway"]
 # Explicit inbound role composition. Does not launch a service on startup.
 fleet-hub-publisher = ["fleet-hub-custody", "android-vpn", "dep:harw-fsutil", "harw-cloud-gateway/hub-fleet-protected-service"]
-android-vpn = ["dep:harw-vpn", "dep:jni", "dep:rustix", "tokio/net"]
+android-vpn = ["dep:harw-vpn", "harw-session-remote/onion-vpn", "dep:jni", "dep:rustix", "tokio/net"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 # Explicit Android vault opt-in; not in the APK defaults.
 vault-pin-native = ["dep:argon2", "dep:jni"]

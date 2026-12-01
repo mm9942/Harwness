@@ -51,6 +51,28 @@ pub struct PinCheckpoint {
     commitment: Digest,
 }
 
+impl PinCheckpoint {
+    /// Public checkpoint bytes for a platform-owned independent retention store.
+    #[must_use]
+    pub fn retained_bytes(self) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        bytes[..32].copy_from_slice(&self.root);
+        bytes[32..].copy_from_slice(&self.commitment);
+        bytes
+    }
+
+    /// Decode a previously retained commitment. Opening the signed journal
+    /// verifies both this checkpoint and its exact enrolled root.
+    #[must_use]
+    pub fn from_retained_bytes(bytes: [u8; 64]) -> Self {
+        let mut root = [0; 32];
+        let mut commitment = [0; 32];
+        root.copy_from_slice(&bytes[..32]);
+        commitment.copy_from_slice(&bytes[32..]);
+        Self { root, commitment }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {

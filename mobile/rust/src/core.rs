@@ -1849,7 +1849,11 @@ impl MobileCore {
                         detail: "Server and phone must have different node identities".into(),
                     });
                 }
-                let routes = route_plan(state.preference_for(&profile), &profile)?;
+                let routes = shared.dialer.session_routes(
+                    state.preference_for(&profile),
+                    &profile,
+                    &local,
+                )?;
                 let same_profile = state
                     .profile
                     .as_ref()
@@ -2038,7 +2042,7 @@ async fn drive_connection(
         options.features.push(features::CLOUD_ASSISTANT_SHARED_V1.to_owned());
         let plan = {
             let preference = shared.state().preference_for(&profile);
-            route_plan(preference, &profile)
+            shared.dialer.session_routes(preference, &profile, &local)
         };
         let routes = match plan {
             Ok(routes) => routes,
@@ -2083,7 +2087,7 @@ async fn drive_connection(
             let attempt = tokio::select! {
                 biased;
                 () = run.cancelled() => None,
-                result = shared.dialer.connect_session(route, &profile, &local, options.clone()) => Some(result),
+                result = shared.dialer.connect_session(route, &profile, &local, options.clone(), &run) => Some(result),
             };
             match attempt {
                 Some(Ok(connection)) => {
@@ -2144,7 +2148,7 @@ async fn drive_connection(
                 continue;
             }
         };
-        let dod = dod_link::DodLink::new(route, &profile, connection.hello_ack());
+        let dod = dod_link::DodLink::new(route, &profile, connection.connection().hello_ack());
         let (failure, failure_rx) = watch::channel(None);
         let link = Arc::new(Link {
             backend: Backend::remote(connection),

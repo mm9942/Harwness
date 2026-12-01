@@ -89,6 +89,11 @@ pub use core::cloud_assistant::{
 };
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
 pub use core::MobileCore;
+#[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+pub use core::route::managed::{
+    MobileOnionRolloverCheckpointStore, MobileOnionRolloverReview, MobileOnionRolloverStorageError,
+};
+
 pub use dod::{MobileDodDispatchEvent, MobileDodJournal, MobileDodJournalCursor, MobileDodAnswer, MobileDodAnswerRequest, MobileDodAnswerReceipt, MobileDodDisposition, MobileDodInbox, MobileDodQuery, MobileDodQuestion, MobileDodQuestionCursor, MobileDodRead, MobileDodTerminalRow, MobileDodTicket, MobileDodCursor, MobileDodFeedPage, MobileDodFeedRequest, MobileDodFinding, MobileDodHealthCoverage, MobileDodProbeCounters, MobileDodSensor, MobileDodSnapshot, MobileDodVerdict, MobileDodVerdictCursor, MobileDodVerdictPage};
 pub use core::cloud_files::{CloudBrowseError, MobileFileBlock, MobileFileDownload, MobileFileEntry, MobileFileExport, MobileFilePage, MobileFileSource};
 #[cfg(feature = "onion")]

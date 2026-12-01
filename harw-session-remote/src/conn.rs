@@ -507,6 +507,15 @@ impl ChannelLiveness {
         }
     }
 
+    #[cfg(all(feature = "onion-vpn", unix))]
+    pub(crate) fn scope_onion(&self, io: harw_onion::OnionStream) -> harw_onion::OnionStream {
+        let io = harw_onion::scope_onion_stream(io, &self.network);
+        match &self.owner {
+            Some(owner) => harw_onion::scope_onion_stream(io, owner),
+            None => io,
+        }
+    }
+
     fn require(lifetime: Option<&Self>) -> Result<(), PortError> {
         if lifetime.is_some_and(Self::is_retired) {
             return Err(PortError::Transport("channel route retired".into()));

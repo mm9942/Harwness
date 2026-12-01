@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use harw_protocol::SessionPort;
 use harw_protocol::session_wire::{ClientCaps, HelloAck};
-use harw_session_remote::{RemoteConnection, RemotePort};
+use harw_session_remote::RemotePort;
 
 /// Which kind of host a [`Backend`] talks to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,10 +27,10 @@ pub(crate) struct Backend {
 
 impl Backend {
     /// Wraps an established remote connection.
-    pub(crate) fn remote(connection: RemoteConnection) -> Self {
-        let ack = connection.hello_ack().clone();
+    pub(crate) fn remote(port: RemotePort) -> Self {
+        let ack = port.connection().hello_ack().clone();
         Self {
-            port: Arc::new(RemotePort::new(connection)),
+            port: Arc::new(port),
             ack,
             kind: BackendKind::Remote,
             #[cfg(feature = "local-host")]

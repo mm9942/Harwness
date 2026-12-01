@@ -19,6 +19,12 @@ impl MobileCore {
         #[cfg(feature = "onion")]
         {
             let profile = ValidatedProfile::new(expected)?;
+            #[cfg(all(unix, feature = "android-vpn"))]
+            if self.shared.dialer.managed_for(&profile, &self.local).is_some() {
+                return Err(MobileError::Denied {
+                    detail: "Owner status is unavailable on the managed client route".into(),
+                });
+            }
             let session = parse_session_id(session_id)?;
             let hub = profile.owner_status_hub.clone().ok_or_else(not_configured)?;
             let owner = profile.onion.as_ref().ok_or_else(not_configured)?.clone();

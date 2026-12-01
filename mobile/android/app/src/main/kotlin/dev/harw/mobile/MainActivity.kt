@@ -815,6 +815,16 @@ internal open class MainActivity : HarwLocaleActivity() {
         val profilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
             if (it != null) cloud.importProfile(it)
         }
+        var rolloverReview by remember { mutableStateOf<ReviewedOnionRollover?>(null) }
+        val rolloverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) cloud.reviewOnionRollover(uri) { rolloverReview = it }
+        }
+        rolloverReview?.let { reviewed ->
+            OnionRolloverReviewDialog(reviewed.review, onDismiss = { rolloverReview = null }) {
+                rolloverReview = null
+                cloud.installOnionRollover(reviewed)
+            }
+        }
         val enrollmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
             if (it != null) cloud.exportEnrollment(it)
         }
@@ -1178,6 +1188,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onBack = { openSettings(SettingsRoute.Hub) },
                     onImport = {
                         profilePicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                    },
+                    onOnionRollover = {
+                        rolloverPicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
                     },
                     onExport = { enrollmentPicker.launch("harw-device-enrollment.json") },
                     onShowEnrollmentQr = { cloud.showEnrollmentQr { enrollmentQr = it } },

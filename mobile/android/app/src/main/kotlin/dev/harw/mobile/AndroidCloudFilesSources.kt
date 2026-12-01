@@ -126,7 +126,7 @@ private suspend fun <T> fileCall(block: suspend () -> T): T = try {
 
 internal class AndroidCloudFilesSources(
     private val anchor: ServerProfile, device: String, private val pins: CloudFilePins,
-    private val core: suspend () -> MobileCore, private val current: () -> Boolean,
+    private val core: suspend (ServerProfile) -> MobileCore, private val current: () -> Boolean,
 ) : CloudFilesSources {
     private val owner = device + "/" + anchor.chatgptGatewayScope()
     private data class Link(val pin: ServerProfile, val source: MobileFileSource)
@@ -145,7 +145,7 @@ internal class AndroidCloudFilesSources(
     }
     private suspend fun link(id: String): Link {
         val selected = pin(id)
-        val native = core()
+        val native = core(selected)
         return synchronized(links) {
             requireVisit()
             if (pin(id) !== selected) fileFailure(CloudFileIssue.Revoked)

@@ -56,11 +56,6 @@ pub use connector::{
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector};
 #[cfg(feature = "onion")]
-pub use connector::rollover::{HandoverSource, ManagedOnionRollover};
-#[cfg(feature = "onion-files")]
-pub use connector::{IsolatedOnionChannel, PinnedOnionPublication, connect_onion_channel_over};
-pub use conn::ChannelLiveness;
-#[cfg(feature = "onion")]
 pub use harw_onion::OnionClientConfig;
 pub use harw_onion::OnionLocator;
 pub use owner_status::{
