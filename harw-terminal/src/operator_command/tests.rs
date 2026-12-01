@@ -721,3 +721,127 @@ fn command_profiles_require_distinct_launcher_accounts_even_with_distinct_socket
     assert_eq!(indexed_profiles(vec![original, other], 5555)?.len(), 2);
     Ok(())
 }
+
+fn completion_after_nominal_runtime(
+    cause: local::CompletionCause,
+    outcome: ExitOutcome,
+    requested_stop: Option<CommandState>,
+) -> io::Result<(CommandStatus, bool)> {
+    let gateway = Gateway::new()?;
+    let receipt = command_receipt(&gateway.specification());
+    let (key, run) = gateway.seed_pending(receipt.clone())?;
+    let (lease, mut launcher) = local::Lease::completion_fixture()?;
+    // The launcher has an exit to report. Its pipe writers are gone, but
+    // exact cleanup proof has not reached the broker yet.
+    let nominal_end = Instant::now();
+    let confirmation_deadline = nominal_end + CLEANUP_GRACE;
+    let (reached, entered) = std::sync::mpsc::channel();
+    let armed = Arc::new(AtomicBool::new(false));
+    let access = gateway
+        .access_with(Arc::new({
+            let armed = Arc::clone(&armed);
+            move || {
+                if armed.swap(false, Ordering::AcqRel) {
+                    let _ = reached.send(());
+                }
+                true
+            }
+        }))
+        .expect("valid gateway access");
+    {
+        let mut data = run
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("fixture run state"))?;
+        data.record.status.state = CommandState::Running;
+        data.stop = requested_stop;
+    }
+    armed.store(true, Ordering::Release);
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            let profile = &gateway.service.profiles["maintenance"];
+            let (state, exit) = access
+                .authority
+                .await_completion(&run, profile, 1, lease, confirmation_deadline)
+                .expect("launcher confirmed cleanup");
+            access.authority.finish(&key, &run, state, Some(exit), true);
+            access.status(&receipt).expect("durable command outcome")
+        });
+        entered
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        assert!(Instant::now() >= nominal_end);
+        local::send_completion(&launcher, cause, outcome)?;
+        let status = task.join().expect("completion fixture finished");
+        let mut input = [0];
+        let stopped = launcher.read(&mut input)? == 1;
+        if stopped {
+            assert_eq!(input, [local::STOP]);
+        }
+        Ok((status, stopped))
+    })
+}
+
+#[test]
+fn natural_exit_keeps_success_when_cleanup_outlasts_nominal_runtime() -> io::Result<()> {
+    let (status, stopped) = completion_after_nominal_runtime(
+        local::CompletionCause::Observed,
+        ExitOutcome::Exited(0),
+        None,
+    )?;
+    assert_eq!(status.state, CommandState::Exited);
+    assert_eq!(status.exit_code, Some(0));
+    assert!(!stopped, "gateway must not synthesize a runtime STOP");
+    Ok(())
+}
+
+#[test]
+fn confirmed_launcher_deadline_remains_timed_out_in_the_gateway_receipt() -> io::Result<()> {
+    let (status, _) = completion_after_nominal_runtime(
+        local::CompletionCause::TimedOut,
+        ExitOutcome::Signaled {
+            signal: 9,
+            core_dumped: false,
+        },
+        None,
+    )?;
+    assert_eq!(status.state, CommandState::TimedOut);
+    assert_eq!(status.signal, Some(9));
+    Ok(())
+}
+
+#[test]
+fn removing_gateway_runtime_stop_preserves_an_explicit_operator_cancel() -> io::Result<()> {
+    let (status, stopped) = completion_after_nominal_runtime(
+        local::CompletionCause::Observed,
+        ExitOutcome::Signaled {
+            signal: 9,
+            core_dumped: false,
+        },
+        Some(CommandState::Cancelled),
+    )?;
+    assert_eq!(status.state, CommandState::Cancelled);
+    assert!(stopped);
+    Ok(())
+}
+
+#[test]
+fn lost_cleanup_proof_still_bounds_the_gateway_wait() -> io::Result<()> {
+    let gateway = Gateway::new()?;
+    let access = gateway.access().expect("valid gateway access");
+    let (_, run) = gateway.seed_pending(command_receipt(&gateway.specification()))?;
+    let profile = &gateway.service.profiles["maintenance"];
+    let (lease, mut launcher) = local::Lease::completion_fixture()?;
+    assert!(
+        access
+            .authority
+            .await_completion(&run, profile, 1, lease, Instant::now())
+            .is_none()
+    );
+    assert_eq!(
+        launcher.read(&mut [0])?,
+        0,
+        "gateway closed the lease without a runtime STOP"
+    );
+    Ok(())
+}
