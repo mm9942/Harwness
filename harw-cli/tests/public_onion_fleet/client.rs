@@ -489,9 +489,10 @@ impl Tui {
         self.send(b"/detach\r").await?;
         // Drain output while waiting so the last render cannot block exit.
         let (status, _) = tokio::time::timeout(SHUTDOWN_BUDGET, async {
+            let mut sink = tokio::io::sink();
             tokio::try_join!(
                 self.child.wait(),
-                tokio::io::copy(&mut self.output, &mut tokio::io::sink())
+                tokio::io::copy(&mut self.output, &mut sink)
             )
         })
         .await??;
