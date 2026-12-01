@@ -14,7 +14,7 @@ mod protected;
 mod supervisor;
 
 pub use health::OnionServiceStatus;
-pub use manager::{OnionAggregateLimits, OnionServiceManager, OnionServiceSpec};
+pub use manager::{OnionAggregateLimits, OnionCandidatePublisher, OnionServiceManager, OnionServiceSpec};
 #[cfg(all(unix, feature = "protected-service"))]
 pub use protected::{
     ProtectedOnionNetwork, ProtectedOnionNetworkOwner, ProtectedOnionPublisher, ProtectedOnionRole,
@@ -477,6 +477,7 @@ impl OnionServer {
                 plane,
                 locator,
                 locator_generation,
+                reservation.as_deref().map(manager::Reservation::publication_claim),
                 #[cfg(all(unix, feature = "protected-service"))]
                 network.lifetime(),
             )?;

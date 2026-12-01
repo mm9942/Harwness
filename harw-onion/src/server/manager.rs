@@ -8,7 +8,10 @@ use tokio::sync::Semaphore;
 
 use super::{OnionServerConfig, OnionSupervisor, service_config};
 use crate::rotation::LocatorGeneration;
-use crate::{AcceptedOnionStream, BootstrapProgress, OnionError, OnionPlane, OnionServiceId};
+use crate::{
+    AcceptedOnionStream, BootstrapProgress, OnionError, OnionPlane, OnionPublication,
+    OnionServiceId,
+};
 
 /// Aggregate upper bounds reserved by managed publishers in this process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,6 +55,8 @@ struct Storage {
 struct Active {
     inventory: Arc<Inventory>,
     index: usize,
+    claim: Arc<()>,
+    candidate: bool,
 }
 
 static ACTIVE: Mutex<Vec<Active>> = Mutex::new(Vec::new());
@@ -60,9 +65,14 @@ pub(super) struct Reservation {
     inventory: Arc<Inventory>,
     index: usize,
     stream_slots: Arc<Semaphore>,
+    claim: Arc<()>,
 }
 
 impl Reservation {
+    pub(super) fn publication_claim(&self) -> Arc<()> {
+        Arc::clone(&self.claim)
+    }
+
     pub(super) fn stream_slots(&self) -> Arc<Semaphore> {
         self.stream_slots.clone()
     }
@@ -83,6 +93,53 @@ impl Drop for Reservation {
     }
 }
 
+/// An exclusive, temporary publisher for an already reserved generation.
+/// Dropping this owner requests teardown and retains the capacity charge
+/// until the actual supervisor and its accepted streams have stopped.
+pub struct OnionCandidatePublisher {
+    supervisor: OnionSupervisor,
+    claim: Arc<()>,
+}
+
+impl OnionCandidatePublisher {
+    pub async fn wait_published(&self, timeout: Duration) -> Option<OnionPublication> {
+        self.supervisor.wait_published(timeout).await
+    }
+
+    pub async fn stop_and_join(self) {
+        self.supervisor.stop_and_join().await;
+    }
+
+    /// Release the temporary-publisher designation once this candidate is
+    /// live and its exact predecessor has been stopped and joined. Admission
+    /// remains the enclosing controller's responsibility.
+    pub fn promote(&self, publication: &OnionPublication) -> Result<(), OnionError> {
+        if !publication.is_live() || !publication.belongs_to(&self.claim) {
+            return Err(config_error(
+                "candidate publication changed before promotion",
+            ));
+        }
+        let mut active = ACTIVE
+            .lock()
+            .map_err(|_| config_error("Onion service reservations unavailable"))?;
+        if active.iter().any(|entry| {
+            !Arc::ptr_eq(&entry.claim, &self.claim)
+                && entry.inventory.entries[entry.index].spec.id == *publication.service_id()
+        }) {
+            return Err(config_error(
+                "predecessor publication still owns its reservation",
+            ));
+        }
+        let role = active
+            .iter_mut()
+            .find(|entry| Arc::ptr_eq(&entry.claim, &self.claim))
+            .filter(|entry| entry.candidate)
+            .ok_or_else(|| config_error("candidate reservation is unavailable"))?;
+        role.candidate = false;
+        Ok(())
+    }
+}
+
 impl OnionServiceManager {
     /// Validate identities, paths and labels without starting Tor. Paths must
     /// be existing private directories and each service needs a pinned locator.
@@ -94,40 +151,8 @@ impl OnionServiceManager {
             return Err(config_error("Onion aggregate limits must be nonzero"));
         }
         let mut entries = Vec::new();
-        for mut spec in specs {
-            let config = &mut spec.config;
-            let Some(locator) = config.expected_locator.as_ref() else {
-                return Err(OnionError::Identity(
-                    "managed Onion service needs a recorded locator",
-                ));
-            };
-            if config.virtual_port != locator.port() {
-                return Err(OnionError::Identity(
-                    "managed Onion service port differs from recorded locator",
-                ));
-            }
-            let accept = config.limits;
-            if accept.max_circuits == 0
-                || accept.max_streams == 0
-                || accept.max_streams_per_circuit == 0
-                || accept.max_circuits > limits.circuits.min(tokio::sync::Semaphore::MAX_PERMITS)
-                || accept.max_streams > limits.streams.min(tokio::sync::Semaphore::MAX_PERMITS)
-                || accept.circuit_idle.is_zero()
-                || accept.rendezvous_timeout.is_zero()
-                || config.bootstrap_timeout.is_zero()
-                || config.bootstrap_timeout > Duration::from_secs(600)
-            {
-                return Err(config_error("invalid managed Onion service limits"));
-            }
-            service_config(config)?;
-            let state = Storage::open(&config.state_dir)?;
-            let cache = Storage::open(&config.cache_dir)?;
-            if state.overlaps(&cache) {
-                return Err(config_error("Onion service state and cache overlap"));
-            }
-            config.state_dir.clone_from(&state.path);
-            config.cache_dir.clone_from(&cache.path);
-            let entry = ValidatedSpec { spec, state, cache };
+        for spec in specs {
+            let entry = ValidatedSpec::validate(spec, limits)?;
             for previous in &entries {
                 entry.require_distinct(previous)?;
             }
@@ -163,6 +188,41 @@ impl OnionServiceManager {
         ))
     }
 
+    /// Start an already reserved generation beside the actual live managed
+    /// predecessor. This is the only inventory path that permits a duplicate
+    /// logical service ID. The controller supplies its durable counter before
+    /// the reservation, which may exceed the active locator after an abort.
+    pub fn start_candidate<P, H, F>(
+        &self,
+        predecessor: &OnionPublication,
+        high_water_before_reservation: LocatorGeneration,
+        candidate: OnionServiceSpec,
+        progress: P,
+        handler: H,
+    ) -> Result<OnionCandidatePublisher, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Clone + Send + 'static,
+        H: Fn(AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let inventory = Self::new(self.0.limits, [candidate])?;
+        let reservation =
+            inventory.reserve_candidate(predecessor, high_water_before_reservation)?;
+        let claim = reservation.publication_claim();
+        let spec = &inventory.0.entries[0].spec;
+        let supervisor = OnionSupervisor::spawn(
+            None,
+            spec.config.clone(),
+            spec.id.clone(),
+            spec.plane,
+            spec.locator_generation,
+            Some(reservation),
+            progress,
+            handler,
+        );
+        Ok(OnionCandidatePublisher { supervisor, claim })
+    }
+
     fn reserve(&self, id: &OnionServiceId) -> Result<Arc<Reservation>, OnionError> {
         let index = self
             .0
@@ -170,17 +230,61 @@ impl OnionServiceManager {
             .iter()
             .position(|entry| &entry.spec.id == id)
             .ok_or_else(|| config_error("unknown Onion service ID"))?;
+        self.reserve_index(index, None)
+    }
+
+    fn reserve_candidate(
+        &self,
+        predecessor: &OnionPublication,
+        high_water: LocatorGeneration,
+    ) -> Result<Arc<Reservation>, OnionError> {
+        let spec = &self.0.entries[0].spec;
+        if !predecessor.is_live()
+            || &spec.id != predecessor.service_id()
+            || spec.plane != predecessor.plane()
+            || high_water < predecessor.locator_generation()
+            || high_water.next().ok() != Some(spec.locator_generation)
+        {
+            return Err(config_error(
+                "candidate does not match the live service reservation",
+            ));
+        }
+        self.reserve_index(0, Some(predecessor))
+    }
+
+    fn reserve_index(
+        &self,
+        index: usize,
+        predecessor: Option<&OnionPublication>,
+    ) -> Result<Arc<Reservation>, OnionError> {
         let entry = &self.0.entries[index];
         entry.verify_storage()?;
         let mut active = ACTIVE
             .lock()
             .map_err(|_| config_error("Onion service reservations unavailable"))?;
+        if active.len() >= 3 && active.iter().any(|row| row.candidate) {
+            return Err(config_error(
+                "Onion candidate aggregate publisher limit reached",
+            ));
+        }
+        if let Some(predecessor) = predecessor
+            && (active.len() > 2
+                || !predecessor.is_live()
+                || active.iter().any(|row| row.candidate)
+                || !active.iter().any(|row| predecessor.belongs_to(&row.claim)))
+        {
+            return Err(config_error("Onion candidate slot is unavailable"));
+        }
         let mut circuits = entry.spec.config.limits.max_circuits;
         let mut streams = entry.spec.config.limits.max_streams;
         let mut limits = self.0.limits;
         for running in active.iter() {
             let other = &running.inventory.entries[running.index];
-            entry.require_distinct(other)?;
+            if predecessor.is_some_and(|publication| publication.belongs_to(&running.claim)) {
+                entry.require_distinct_transport(other)?;
+            } else {
+                entry.require_distinct(other)?;
+            }
             circuits = circuits.saturating_add(other.spec.config.limits.max_circuits);
             streams = streams.saturating_add(other.spec.config.limits.max_streams);
             limits.circuits = limits.circuits.min(running.inventory.limits.circuits);
@@ -191,19 +295,62 @@ impl OnionServiceManager {
                 "Onion process circuit or stream budget exhausted",
             ));
         }
+        let claim = Arc::new(());
         active.push(Active {
             inventory: self.0.clone(),
             index,
+            claim: Arc::clone(&claim),
+            candidate: predecessor.is_some(),
         });
         Ok(Arc::new(Reservation {
             inventory: self.0.clone(),
             index,
             stream_slots: Arc::new(Semaphore::new(entry.spec.config.limits.max_streams)),
+            claim,
         }))
     }
 }
 
 impl ValidatedSpec {
+    fn validate(
+        mut spec: OnionServiceSpec,
+        limits: OnionAggregateLimits,
+    ) -> Result<Self, OnionError> {
+        let config = &mut spec.config;
+        let Some(locator) = config.expected_locator.as_ref() else {
+            return Err(OnionError::Identity(
+                "managed Onion service needs a recorded locator",
+            ));
+        };
+        if config.virtual_port != locator.port() {
+            return Err(OnionError::Identity(
+                "managed Onion service port differs from recorded locator",
+            ));
+        }
+        let accept = config.limits;
+        if accept.max_circuits == 0
+            || accept.max_streams == 0
+            || accept.max_streams_per_circuit == 0
+            || accept.max_circuits > limits.circuits.min(tokio::sync::Semaphore::MAX_PERMITS)
+            || accept.max_streams > limits.streams.min(tokio::sync::Semaphore::MAX_PERMITS)
+            || accept.circuit_idle.is_zero()
+            || accept.rendezvous_timeout.is_zero()
+            || config.bootstrap_timeout.is_zero()
+            || config.bootstrap_timeout > Duration::from_secs(600)
+        {
+            return Err(config_error("invalid managed Onion service limits"));
+        }
+        service_config(config)?;
+        let state = Storage::open(&config.state_dir)?;
+        let cache = Storage::open(&config.cache_dir)?;
+        if state.overlaps(&cache) {
+            return Err(config_error("Onion service state and cache overlap"));
+        }
+        config.state_dir.clone_from(&state.path);
+        config.cache_dir.clone_from(&cache.path);
+        Ok(Self { spec, state, cache })
+    }
+
     fn verify_storage(&self) -> Result<(), OnionError> {
         if Storage::open(&self.state.path)? != self.state
             || Storage::open(&self.cache.path)? != self.cache
@@ -216,10 +363,17 @@ impl ValidatedSpec {
     }
 
     fn require_distinct(&self, other: &Self) -> Result<(), OnionError> {
+        if self.spec.id == other.spec.id {
+            return Err(config_error("duplicate Onion service ID"));
+        }
+        self.require_distinct_transport(other)
+    }
+
+    fn require_distinct_transport(&self, other: &Self) -> Result<(), OnionError> {
         let config = &self.spec.config;
         let other_config = &other.spec.config;
-        if self.spec.id == other.spec.id || config.nickname == other_config.nickname {
-            return Err(config_error("duplicate Onion service ID or nickname"));
+        if config.nickname == other_config.nickname {
+            return Err(config_error("duplicate Onion service nickname"));
         }
         if config
             .expected_locator
@@ -295,6 +449,7 @@ mod tests {
     use crate::{AcceptLimits, OnionServer};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+    static TEST_RESERVATIONS: Mutex<()> = Mutex::new(());
 
     fn spec(
         path: &Path,
@@ -373,6 +528,7 @@ mod tests {
 
     #[test]
     fn reserve_before_launch_and_keep_claim_until_last_stream_releases() -> TestResult {
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
         let dir = tempfile::tempdir()?;
         let client = spec(dir.path(), "budget-client", OnionPlane::Client)?;
         let internal = spec(dir.path(), "budget-internal", OnionPlane::Internal)?;
@@ -401,6 +557,7 @@ mod tests {
     }
     #[test]
     fn replacement_cannot_admit_streams_still_charged_to_its_old_publication() -> TestResult {
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
         let dir = tempfile::tempdir()?;
         let service = spec(dir.path(), "restart-stream-budget", OnionPlane::Client)?;
         let inventory = OnionServiceManager::new(
@@ -417,6 +574,72 @@ mod tests {
         assert!(replacement.clone().try_acquire_owned().is_err());
         drop(transferred);
         assert!(replacement.try_acquire_many_owned(2).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_slot_needs_the_live_exact_primary_and_only_admits_one_candidate() -> TestResult {
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
+        let dir = tempfile::tempdir()?;
+        let primary = spec(dir.path(), "rotation-primary", OnionPlane::Client)?;
+        let sibling = spec(dir.path(), "rotation-sibling", OnionPlane::Internal)?;
+        let mut candidate = spec(dir.path(), "rotation-candidate", OnionPlane::Client)?;
+        candidate.id = primary.id.clone();
+        candidate.locator_generation = LocatorGeneration::new(2)?;
+        let limits = OnionAggregateLimits {
+            circuits: 6,
+            streams: 6,
+        };
+        assert!(OnionServiceManager::new(limits, [primary.clone(), candidate.clone()]).is_err());
+        let primary_inventory =
+            OnionServiceManager::new(limits, [primary.clone(), sibling.clone()])?;
+        let candidate_inventory = OnionServiceManager::new(limits, [candidate.clone()])?;
+        let reserved = primary_inventory.reserve(&primary.id)?;
+        let _sibling = primary_inventory.reserve(&sibling.id)?;
+        assert!(candidate_inventory.reserve(&candidate.id).is_err());
+
+        let make_publication = |claim| {
+            crate::publication::PublicationOwner::new_scoped(
+                primary.id.clone(),
+                primary.plane,
+                primary
+                    .config
+                    .expected_locator
+                    .clone()
+                    .ok_or("primary pin")?,
+                primary.locator_generation,
+                claim,
+                #[cfg(all(unix, feature = "protected-service"))]
+                None,
+            )
+            .map_err(Box::<dyn std::error::Error>::from)
+        };
+        let (_local_only, unbound) = make_publication(None)?;
+        assert!(
+            candidate_inventory
+                .reserve_candidate(&unbound, LocatorGeneration::FIRST)
+                .is_err()
+        );
+        let (owner, publication) = make_publication(Some(reserved.publication_claim()))?;
+        assert!(
+            candidate_inventory
+                .reserve_candidate(&publication, LocatorGeneration::new(2)?)
+                .is_err()
+        );
+        let claimed =
+            candidate_inventory.reserve_candidate(&publication, LocatorGeneration::FIRST)?;
+        assert!(
+            candidate_inventory
+                .reserve_candidate(&publication, LocatorGeneration::FIRST)
+                .is_err()
+        );
+        drop(claimed);
+        owner.retire();
+        assert!(
+            candidate_inventory
+                .reserve_candidate(&publication, LocatorGeneration::FIRST)
+                .is_err()
+        );
         Ok(())
     }
 }

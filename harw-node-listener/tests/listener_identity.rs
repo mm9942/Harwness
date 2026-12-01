@@ -749,6 +749,29 @@ mod live_files;
 #[path = "listener_identity/live_internal.rs"]
 mod live_internal;
 
+#[cfg(all(unix, feature = "live-onion-rollover"))]
+#[path = "listener_identity/live_rollover.rs"]
+mod live_rollover;
+
+#[tokio::test]
+async fn authenticated_generic_stream_cannot_reach_the_rollover_probe() -> TestResult {
+    let rig = Rig::new()?;
+    let _active = rig.listener.activate_accepted()?;
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let intake = rig.listener.intake();
+    let task = tokio::spawn(async move { intake.serve(server_io, Duration::from_secs(5)).await });
+    let mut transport = NodeTransportClient::connect_over(
+        client_io, &rig.enrolled.local, &rig.gateway.id, &rig.client_verifier, &ClientOptions::default(),
+    ).await?;
+    let request = http::Request::post(harw_protocol::onion_rollover::PROBE_PATH)
+        .header(http::header::HOST, "localhost")
+        .body(harw_node_transport::empty_body())?;
+    assert_eq!(transport.send_request(request).await?.status(), http::StatusCode::NOT_FOUND);
+    drop(transport);
+    tokio::time::timeout(Duration::from_secs(5), task).await???;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[path = "listener_identity/scoped_agents.rs"]
 mod scoped_agents;

@@ -24,6 +24,8 @@ pub mod internal;
 #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
 mod operator_command;
 pub mod revoke;
+#[cfg(feature = "onion-rollover")]
+pub mod rollover;
 #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
 mod terminal;
 
@@ -560,6 +562,9 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
     }
 
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
+        if request.uri().path() == harw_protocol::onion_rollover::PROBE_PATH {
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+        }
         let Some(admission) = self
             .admission
             .get()

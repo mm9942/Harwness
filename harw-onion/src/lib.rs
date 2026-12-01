@@ -52,7 +52,7 @@ pub use relay_stream::scope_onion_stream;
 pub use client::{OnionClient, OnionClientConfig};
 #[cfg(feature = "service")]
 pub use server::{
-    AcceptLimits, DEFAULT_NICKNAME, OnionAggregateLimits, OnionPublisherStatus, OnionServer,
+    AcceptLimits, DEFAULT_NICKNAME, OnionAggregateLimits, OnionCandidatePublisher, OnionPublisherStatus, OnionServer,
     OnionServerConfig, OnionServiceManager, OnionServiceSpec, OnionServiceStatus, OnionSupervisor,
 };
 

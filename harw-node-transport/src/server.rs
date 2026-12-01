@@ -106,6 +106,12 @@ impl NodeTransportServer {
         self.inner.local.node_id()
     }
 
+    /// Full configured public key for the node serving these handshakes.
+    #[must_use]
+    pub fn local_public_key(&self) -> &[u8] {
+        &self.inner.local.identity.public_key
+    }
+
     /// Serves `service` on `listener` until an accept error that is not
     /// per-connection. Every request handed to `service` carries an
     /// [`AuthenticatedPeer`] extension.

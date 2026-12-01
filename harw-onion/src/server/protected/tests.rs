@@ -270,6 +270,7 @@ async fn mounted_role_keeps_only_weak_client_and_never_switches_publications() -
         OnionPlane::Client,
         target.clone(),
         LocatorGeneration::FIRST,
+        None,
         Some(old.lifetime().clone()),
     )?;
     old.attach(&client, &publication)?;

@@ -498,6 +498,39 @@ impl SessionHost {
             .map_err(|_| HostError::Protocol("User membership authority already configured".into()))
     }
 
+    /// Validate the listener's authenticated candidate-probe recipient
+    /// without opening a session or issuing a domain grant.
+    #[doc(hidden)]
+    pub async fn verify_rollover_recipient(
+        &self,
+        identity: &ClientIdentity,
+        revision: u64,
+    ) -> Result<bool, HostError> {
+        let current = || {
+            !self.inner.is_draining()
+                && !self.inner.is_revoked(identity)
+                && identity.zone == harw_types::TrustZone::Remote
+                && identity.strength == harw_types::AuthStrength::MutualTls
+                && identity.device.is_some()
+                && identity.agent.is_none()
+        };
+        if revision == 0 || !current() {
+            return Ok(false);
+        }
+        let Some(resolver) = self.inner.user_memberships.get().cloned() else {
+            return Ok(false);
+        };
+        let member = identity.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            resolver.resolve_current(&member).map(|result| {
+                result.is_some_and(|row| row.issued_revision == revision && row.matches(&member))
+            })
+        })
+        .await
+        .map_err(|_| HostError::Storage("Current user membership lookup stopped".into()))??;
+        Ok(verified && current())
+    }
+
     /// Host epoch (increments on every open).
     #[must_use]
     pub fn epoch(&self) -> u64 {

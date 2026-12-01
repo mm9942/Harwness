@@ -362,6 +362,7 @@ mod tests {
             plane,
             "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?,
             crate::rotation::LocatorGeneration::FIRST,
+            None,
             #[cfg(all(unix, feature = "protected-service"))]
             scope,
         )?;

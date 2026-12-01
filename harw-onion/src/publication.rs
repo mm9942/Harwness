@@ -57,6 +57,8 @@ struct Publication {
     locator_generation: LocatorGeneration,
     generation: u64,
     retired: watch::Receiver<bool>,
+    #[cfg(feature = "service")]
+    managed: Option<Arc<()>>,
     #[cfg(all(unix, feature = "protected-service"))]
     scope: Option<tokio_util::sync::CancellationToken>,
 }
@@ -88,6 +90,11 @@ impl OnionPublication {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.0.generation
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn belongs_to(&self, permit: &Arc<()>) -> bool {
+        self.0.managed.as_ref().is_some_and(|managed| Arc::ptr_eq(managed, permit))
     }
 
     #[must_use]
@@ -133,6 +140,7 @@ impl PublicationOwner {
         plane: OnionPlane,
         locator: OnionLocator,
         locator_generation: LocatorGeneration,
+        managed: Option<Arc<()>>,
         #[cfg(all(unix, feature = "protected-service"))]
         scope: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<(Self, OnionPublication), OnionError> {
@@ -150,6 +158,7 @@ impl PublicationOwner {
             locator_generation,
             generation,
             retired,
+            managed,
             #[cfg(all(unix, feature = "protected-service"))]
             scope,
         }));
