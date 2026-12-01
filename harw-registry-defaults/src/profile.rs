@@ -3007,6 +3007,10 @@ impl ToolProvider for RestrictedToolProvider {
         self.allows(name.as_str()).then(|| self.inner.activation_name(name)).flatten()
     }
 
+    fn tool_source_is_current(&self) -> bool {
+        self.inner.tool_source_is_current()
+    }
+
     /// Gibt die Parallelitätszusage des inneren Providers weiter.
     ///
     /// # Rückgabe

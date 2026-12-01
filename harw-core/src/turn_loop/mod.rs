@@ -1444,6 +1444,7 @@ pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
     let mut specs = Vec::new();
     let mut names = BTreeSet::new();
     for provider in session.registry().tool_providers() {
+        let start = specs.len();
         for spec in provider.tools() {
             let name = match &spec {
                 ToolSpec::Function(function) => function.name.as_str(),
@@ -1473,6 +1474,11 @@ pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
                 specs.push(spec);
             }
         }
+        // Projection may have observed retirement after taking the catalog snapshot.
+        // Discard the whole source's batch, including any earlier entries.
+        if specs.len() != start && !provider.tool_source_is_current() {
+            specs.truncate(start);
+        }
     }
     // Stabil nach Tool-Namen sortieren: Provider-Prompt-Caches brauchen ein
     // byte-identisches Tool-Array über Runden hinweg; die Registrierungs-
@@ -1481,12 +1487,19 @@ pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
     Ok(specs)
 }
 
-fn tool_enabled(session: &AgentSession, provider: &dyn harw_extension_api::ToolProvider, name: &ToolName) -> bool {
+fn tool_enabled(
+    session: &AgentSession,
+    provider: &dyn harw_extension_api::ToolProvider,
+    name: &ToolName,
+) -> bool {
     let activation = session.activation();
-    match provider.activation_name(name) {
-        Some(original) => session.scoped_tool_model_current() && activation.is_tool_enabled_as(name, original),
-        None => activation.is_tool_enabled(name),
-    }
+    provider.tool_source_is_current()
+        && match provider.activation_name(name) {
+            Some(original) => {
+                session.scoped_tool_model_current() && activation.is_tool_enabled_as(name, original)
+            }
+            None => activation.is_tool_enabled(name),
+        }
 }
 
 /// Historical authoring hint for concise tool help; never a truncation boundary.
