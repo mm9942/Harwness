@@ -3637,6 +3637,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-observe-file"
+version = "0.10.0"
+dependencies = [
+ "blake3",
+ "harw-macros",
+ "harw-observe",
+ "jiff 0.2.37",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harw-onion"
 version = "0.10.0"
 dependencies = [
@@ -3929,6 +3941,7 @@ dependencies = [
  "harw-memory",
  "harw-model-catalog",
  "harw-observe",
+ "harw-observe-file",
  "harw-operations",
  "harw-ops",
  "harw-plan",
@@ -3950,6 +3963,7 @@ dependencies = [
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",
+ "rustix",
  "secrecy 0.10.3",
  "serde",
  "serde_json",
