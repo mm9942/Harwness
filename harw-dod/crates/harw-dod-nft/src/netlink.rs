@@ -186,6 +186,17 @@ impl fmt::Debug for NftNetlink {
 }
 
 impl NftNetlink {
+    /// Validates that the old Warden's table is absent or contains no objects.
+    /// The caller must quiesce the old owner for an upgrade handoff.
+    pub fn legacy_table_empty(&self) -> NftResult<bool> {
+        self.session
+            .lock()
+            .map_err(|_| NftError::MalformedReply {
+                reason: "netfilter session state poisoned",
+            })?
+            .legacy_table_empty()
+    }
+
     /// Öffnet und bindet den `NETLINK_NETFILTER`-Socket.
     ///
     /// # Description

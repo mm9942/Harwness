@@ -154,6 +154,7 @@ pub(crate) struct Session<T> {
 struct Readback {
     generation: u32,
     marker: Option<IsolationMarker>,
+    table_use: Option<u32>,
 }
 
 impl<T: Transport> Session<T> {
@@ -284,7 +285,24 @@ impl<T: Transport> Session<T> {
         if self.current_generation()? != generation {
             return Err(readback_error("ruleset changed during nftables readback"));
         }
-        Ok(Readback { generation, marker })
+        Ok(Readback {
+            generation,
+            marker,
+            table_use: None,
+        })
+    }
+
+    pub(crate) fn legacy_table_empty(&mut self) -> NftResult<bool> {
+        let generation = self.current_generation()?;
+        let table = self.readback("", Expected::Table)?;
+        if self.current_generation()? != generation
+            || table.is_some_and(|reply| reply.generation != generation & 0xffff)
+        {
+            return Err(readback_error(
+                "ruleset changed during legacy upgrade check",
+            ));
+        }
+        Ok(table.is_none_or(|reply| reply.table_use == Some(0)))
     }
 
     fn current_generation(&mut self) -> NftResult<u32> {
@@ -331,7 +349,11 @@ impl<T: Transport> Session<T> {
             let found = reply
                 .filter(|reply| reply.generation == generation)
                 .and_then(|reply| reply.marker)
-                .ok_or_else(|| readback_error("missing or unowned isolation rule"))?;
+                .ok_or_else(|| {
+                    readback_error(
+                        "missing native isolation marker; release legacy isolation before upgrade",
+                    )
+                })?;
             if marker.is_some_and(|expected| expected != found) {
                 return Err(readback_error("isolation pair has different owners"));
             }
@@ -368,6 +390,7 @@ impl<T: Transport> Session<T> {
                                 Some(Readback {
                                     generation,
                                     marker: query.marker(),
+                                    table_use: query.table_use(),
                                 })
                             })
                             .ok_or_else(|| readback_error("missing netfilter generation"));

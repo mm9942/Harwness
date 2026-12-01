@@ -77,6 +77,7 @@ fn entry(digest: ContentDigest, nonce: u8) -> Result<Entry, Box<dyn std::error::
             expires_at: Timestamp::from_second(135)?,
         },
         submission_started: false,
+        before: None,
         outcome: Outcome::Unresolved,
     })
 }
@@ -138,5 +139,30 @@ fn test_retention_reclaims_terminal_quota_and_preserves_pending_replay_fence()
     drop(journal);
     // A wall-clock correction must not make a retired source record eligible.
     assert!(!dir.open()?.prepare(120, 100)?);
+    Ok(())
+}
+
+#[test]
+fn test_expired_unknowns_reclaim_full_capacity_behind_durable_recipient_tombstones()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::create()?;
+    let journal = dir.open()?;
+    let mut newest = String::new();
+    for index in 0..MAX_APPROVALS {
+        let digest = ContentDigest::of(&index.to_le_bytes());
+        let mut row = entry(digest, u8::try_from(index)?)?;
+        row.spool_id = format!("{:020}-{digest}", index + 1);
+        newest.clone_from(&row.spool_id);
+        journal.begin(digest, &row)?;
+        journal.mark_submission(digest)?;
+    }
+    assert!(!journal.prepare(2000, 1999)?);
+    assert!(journal.prepare(200_000, 199_999)?);
+    assert!(journal.entries()?.is_empty());
+    drop(journal);
+    let restarted = dir.open()?;
+    assert!(restarted.retired_unresolved(&newest, 1002)?);
+    assert!(!restarted.retired_unresolved(&newest, 1003)?);
+    assert!(!restarted.prepare(200, 100)?);
     Ok(())
 }

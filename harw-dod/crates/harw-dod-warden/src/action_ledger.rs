@@ -54,8 +54,8 @@ use std::sync::Mutex;
 use std::collections::VecDeque;
 
 use harw_dod_warden_proto::{
-    AuthorizationBody, CgroupTarget, EscalationStage, FreezeReceipt, FreezeReceiptQuery, KeyId,
-    VerifiedAuthorization, WardenAction,
+    AuthorizationBody, CgroupTarget, EscalationStage, FreezeLedgerCursor, FreezeReceipt,
+    FreezeReceiptQuery, KeyId, VerifiedAuthorization, WardenAction,
 };
 use harw_types::{ApprovalActor, FindingId};
 use jiff::Timestamp;
@@ -217,9 +217,24 @@ struct LedgerState {
     head: [u8; 32],
     next_seq: u64,
     locked: bool,
-    freeze_receipts: VecDeque<LedgerEntry>,
+    recent: VecDeque<RecentEntry>,
 }
 
+struct RecentEntry {
+    seq: u64,
+    prev: String,
+    freeze: Option<LedgerEntry>,
+}
+
+impl From<&LedgerRecord> for RecentEntry {
+    fn from(record: &LedgerRecord) -> Self {
+        Self {
+            seq: record.seq,
+            prev: record.prev.clone(),
+            freeze: escalator_freeze(&record.entry).then(|| record.entry.clone()),
+        }
+    }
+}
 /// Das Aktions-Ledger im StateDirectory.
 ///
 /// # Description
@@ -254,14 +269,13 @@ impl ActionLedger {
     pub fn open(dir: &Path) -> WardenResult<Self> {
         let contents = fsutil::read_optional(dir, ACTION_LEDGER_FILE)?.unwrap_or_default();
         let verified = verify_contents(&contents)?;
-        let freeze_receipts = verified
+        let recent = verified
             .records
             .iter()
             .rev()
-            .filter(|record| escalator_freeze_terminal(&record.entry))
             .take(FREEZE_RECEIPT_LIMIT)
             .rev()
-            .map(|record| record.entry.clone())
+            .map(RecentEntry::from)
             .collect();
         if verified.torn_tail {
             let path: PathBuf = dir.join(ACTION_LEDGER_FILE);
@@ -277,7 +291,7 @@ impl ActionLedger {
                 head: verified.head,
                 next_seq: verified.next_seq,
                 locked: false,
-                freeze_receipts,
+                recent,
             }),
         })
     }
@@ -318,35 +332,68 @@ impl ActionLedger {
         }
         state.head = hash;
         state.next_seq = next_seq;
-        if escalator_freeze_terminal(entry) {
-            if state.freeze_receipts.len() == FREEZE_RECEIPT_LIMIT {
-                state.freeze_receipts.pop_front();
-            }
-            state.freeze_receipts.push_back(entry.clone());
+        if state.recent.len() == FREEZE_RECEIPT_LIMIT {
+            state.recent.pop_front();
         }
+        state.recent.push_back(RecentEntry::from(&record));
         Ok(seq)
     }
 
-    /// Reads an exact bounded receipt. The index contains only fsynced terminal ledger rows
-    /// and is reconstituted from the verified ledger after restart.
-    pub fn freeze_receipt(&self, query: &FreezeReceiptQuery) -> WardenResult<FreezeReceipt> {
+    /// Captures the exact durable position before a possible submission.
+    pub fn freeze_cursor(&self) -> WardenResult<FreezeLedgerCursor> {
+        let state = self.state.lock().map_err(|_| WardenError::StatePoisoned)?;
+        Ok(FreezeLedgerCursor {
+            next_seq: state.next_seq,
+            head: hex::encode(&state.head),
+        })
+    }
+
+    /// Reads an exact bounded receipt from the fsynced ledger tail.
+    pub fn freeze_receipt(
+        &self,
+        query: &FreezeReceiptQuery,
+        now: Timestamp,
+    ) -> WardenResult<FreezeReceipt> {
         let Some(expected) = query.expected() else {
             return Ok(FreezeReceipt::Unknown);
         };
         let state = self.state.lock().map_err(|_| WardenError::StatePoisoned)?;
         let nonce = hex::encode(&expected.nonce);
-        let mut matched = state
-            .freeze_receipts
+        let matched = state
+            .recent
             .iter()
+            .filter_map(|row| row.freeze.as_ref())
             .filter(|entry| exact_receipt(entry, expected, &nonce));
-        match (matched.next(), matched.next()) {
-            (Some(entry), None) => match entry.event {
-                LedgerEvent::Executed => Ok(FreezeReceipt::Executed),
-                LedgerEvent::Failed => Ok(FreezeReceipt::Failed),
-                _ => Ok(FreezeReceipt::Unknown),
-            },
-            _ => Ok(FreezeReceipt::Unknown),
+        let mut attempted = false;
+        let mut terminal = None;
+        for entry in matched {
+            let outcome = match entry.event {
+                LedgerEvent::Attempt => {
+                    attempted = true;
+                    continue;
+                }
+                LedgerEvent::Executed => FreezeReceipt::Executed,
+                LedgerEvent::Failed => FreezeReceipt::Failed,
+                _ => continue,
+            };
+            if terminal.replace(outcome).is_some() {
+                return Ok(FreezeReceipt::Unknown);
+            }
         }
+        if let Some(outcome) = terminal {
+            return Ok(outcome);
+        }
+        let covered = query.before().is_some_and(|before| {
+            (before.next_seq == state.next_seq && before.head == hex::encode(&state.head))
+                || state
+                    .recent
+                    .iter()
+                    .any(|row| row.seq == before.next_seq && row.prev == before.head)
+        });
+        if covered && !state.locked && !attempted && now >= expected.expires_at {
+            return Ok(FreezeReceipt::NoEffect);
+        }
+        Ok(FreezeReceipt::Unknown)
     }
 
     /// Returns the hash of the newest record (or [`genesis_hash`] when empty).
@@ -374,9 +421,11 @@ impl ActionLedger {
     }
 }
 
-fn escalator_freeze_terminal(entry: &LedgerEntry) -> bool {
-    matches!(entry.event, LedgerEvent::Executed | LedgerEvent::Failed)
-        && matches!(entry.action, WardenAction::FreezeCgroup { .. })
+fn escalator_freeze(entry: &LedgerEntry) -> bool {
+    matches!(
+        entry.event,
+        LedgerEvent::Attempt | LedgerEvent::Executed | LedgerEvent::Failed
+    ) && matches!(entry.action, WardenAction::FreezeCgroup { .. })
         && matches!(&entry.origin, LedgerOrigin::Authorization { key_id, .. } if key_id.as_str() == "escalator")
 }
 
@@ -540,7 +589,31 @@ mod tests {
             issued_at: at(2)?,
             expires_at: at(17)?,
         };
-        let query = FreezeReceiptQuery::new(body.clone());
+        let before = initial.freeze_cursor().map_err(ctx("before packet"))?;
+        let query = FreezeReceiptQuery::new(body.clone()).since(before.clone());
+        assert_eq!(
+            initial
+                .freeze_receipt(&query, at(16)?)
+                .map_err(ctx("unexpired"))?,
+            FreezeReceipt::Unknown
+        );
+        assert_eq!(
+            initial
+                .freeze_receipt(&query, at(17)?)
+                .map_err(ctx("expired before any send"))?,
+            FreezeReceipt::NoEffect
+        );
+        let mut foreign = before;
+        foreign.head = "00".repeat(32);
+        assert_eq!(
+            initial
+                .freeze_receipt(
+                    &FreezeReceiptQuery::new(body.clone()).since(foreign),
+                    at(17)?
+                )
+                .map_err(ctx("foreign anchor"))?,
+            FreezeReceipt::Unknown
+        );
         let mut row = LedgerEntry {
             event: LedgerEvent::Attempt,
             action: body.action.clone(),
@@ -561,7 +634,9 @@ mod tests {
             .append(at(3)?, &row)
             .map_err(ctx("append attempt"))?;
         assert_eq!(
-            initial.freeze_receipt(&query).map_err(ctx("attempt"))?,
+            initial
+                .freeze_receipt(&query, at(17)?)
+                .map_err(ctx("attempt without outcome"))?,
             FreezeReceipt::Unknown
         );
         row.event = LedgerEvent::Executed;
@@ -571,13 +646,15 @@ mod tests {
         drop(initial);
         let reopened = ActionLedger::open(dir.path()).map_err(ctx("reopen"))?;
         assert_eq!(
-            reopened.freeze_receipt(&query).map_err(ctx("execution"))?,
+            reopened
+                .freeze_receipt(&query, at(17)?)
+                .map_err(ctx("execution"))?,
             FreezeReceipt::Executed
         );
         let mut forged = body;
         forged.expires_at = at(16)?;
         let different = reopened
-            .freeze_receipt(&FreezeReceiptQuery::new(forged))
+            .freeze_receipt(&FreezeReceiptQuery::new(forged), at(17)?)
             .map_err(ctx("different exact expiry"))?;
         assert_eq!(different, FreezeReceipt::Unknown);
         assert_eq!(reopened.next_seq().map_err(ctx("read-only sequence"))?, 2);

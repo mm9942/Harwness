@@ -87,8 +87,14 @@ fn show_outcome(outcome: wire::Outcome) -> std::io::Result<()> {
             ));
         }
         Outcome::Denied => return Err(io::Error::other("approval denied")),
+        Outcome::NoEffect => return Err(io::Error::other("Warden confirmed no action was taken")),
         Outcome::Unresolved => {
             return Err(io::Error::other("outcome unresolved in Escalator ledger"));
+        }
+        Outcome::RetiredUnresolved => {
+            return Err(io::Error::other(
+                "unresolved approval retired without an execution claim",
+            ));
         }
     }
     Ok(())

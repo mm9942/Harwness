@@ -4106,6 +4106,7 @@ dependencies = [
  "harw-fsutil",
  "harw-types",
  "jiff",
+ "nix 0.31.3",
  "rustix 1.1.5",
  "sd-listen-fds",
  "serde",

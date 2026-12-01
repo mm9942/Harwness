@@ -445,3 +445,39 @@ fn target_change_after_ack_cannot_roll_back_a_concurrent_replacement() -> NftRes
     assert!(session.transport().guards.is_empty());
     Ok(())
 }
+
+#[test]
+fn legacy_upgrade_guard_accepts_only_an_empty_named_table() -> NftResult<()> {
+    use crate::transport::Session;
+    let generation = 1234;
+    for (objects, allowed) in [(0, true), (2, false)] {
+        let query = nft(NFT_MSG_GETTABLE);
+        let mut writer = NlWriter::with_limit(128);
+        let table = writer.begin_message(MessageHeader {
+            msg_type: nft(NFT_MSG_NEWTABLE),
+            flags: 0,
+            seq: 2,
+            family: NFPROTO_INET,
+            res_id: generation as u16,
+        })?;
+        writer.attr_cstr(NFTA_TABLE_NAME, TABLE_NAME)?;
+        writer.attr_be32(NFTA_TABLE_FLAGS, 0)?;
+        writer.attr_be32(3, objects)?; // NFTA_TABLE_USE
+        writer.end_message(table)?;
+        let script = Script {
+            responses: [
+                generation_response(1, generation)?,
+                (query, vec![writer.into_bytes(), ack(2, query, 0)]),
+                generation_response(3, generation)?,
+            ]
+            .into(),
+            guards: Default::default(),
+            pending: Default::default(),
+        };
+        let mut session = Session::new(script, 1);
+        assert_eq!(session.legacy_table_empty()?, allowed);
+        assert!(session.transport().responses.is_empty());
+        assert!(session.transport().guards.is_empty());
+    }
+    Ok(())
+}

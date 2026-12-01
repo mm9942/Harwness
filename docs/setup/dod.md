@@ -380,7 +380,7 @@ fail**. Do not add them until the matching phase has shipped.
 
 The Linux Escalator package includes an opt-in independent approval path
 for one 30-second freeze of a configured cgroup. The dedicated approver
-runs `harw-dod-approve <spool-id>` from their own terminal session outside
+runs `/usr/local/libexec/harw-dod/harw-dod-approve <spool-id>` from their own terminal session outside
 harw control. The helper displays the finding, exact cgroup, kernel ID,
 duration, deadline and proposal digest. It asks for the first 12 hex
 digits of the digest, then the Escalator requests polkit `auth_admin` for
@@ -413,6 +413,16 @@ including after a service restart. An unresolved intent is retained and
 reconciled against the Warden's durable action ledger by exact nonce and
 authorization. A recovered execution receipt records historical execution.
 The 30-second hold may already have expired.
+
+The independent approver listener requires Linux socket-bound peer pidfds
+(`SO_PEERPIDFD`). This keeps the approval bound to the connecting process
+through confirmation and administrator authentication.
+
+Before upgrading an older Warden to the native nftables backend, use the
+installed Warden to lift its existing network isolations. Stop the old
+Warden socket and service after those releases. The package installer
+checks the prior table without changing it and refuses replacement if
+the table still contains objects or its state cannot be verified.
 
 The TUI approval path remains planned. The TUI would send
    `RequestApproval{proposal_id}` to the escalator; harw starts no

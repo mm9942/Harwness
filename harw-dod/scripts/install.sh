@@ -129,10 +129,28 @@ stop_legacy_filesystem_probe() {
 	[ "$probe_state" = inactive ] || fail "$unit is still $probe_state after stop"
 }
 
+check_legacy_warden_upgrade() {
+	existing_warden=$libexecdir/harw-warden
+	[ -x "$existing_warden" ] || return 0
+	format=$("$existing_warden" native-network-format 2>/dev/null) || format=
+	[ "$format" != harw-nft-native-v1 ] || return 0
+	for warden_unit in harw-warden.socket harw-warden.service; do
+		warden_state=$(systemctl show --property=ActiveState --value "$warden_unit") ||
+			fail "could not confirm $warden_unit is quiescent for the Warden network upgrade"
+		case "$warden_state" in
+			inactive|failed) ;;
+			*) fail "release old Warden isolations through the old backend and stop both Warden units before upgrading" ;;
+		esac
+	done
+	"$binary_dir/harw-warden" check-legacy-network-upgrade ||
+		fail "legacy Warden network state cannot be migrated safely; use the installed Warden to release active isolation before upgrading"
+}
+
 install_package() {
 	require_root_for_host_install
 	check_artifacts
 	if [ -z "$destdir" ]; then
+		check_legacy_warden_upgrade
 		stop_legacy_filesystem_probe
 	fi
 

@@ -382,6 +382,20 @@ fn run(cli: Cli) -> Result<(), WardenBinError> {
         Some(cli::Command::Keygen(args)) => {
             return keygen::run(args, &mut std::io::stdout().lock());
         }
+        Some(cli::Command::NativeNetworkFormat) => {
+            println!("harw-nft-native-v1");
+            return Ok(());
+        }
+        Some(cli::Command::CheckLegacyNetworkUpgrade) => {
+            let empty = harw_dod_nft::NftNetlink::open()
+                .and_then(|nft| nft.legacy_table_empty())
+                .map_err(WardenBinError::NetworkUpgradeCheck)?;
+            return if empty {
+                Ok(())
+            } else {
+                Err(WardenBinError::LegacyIsolationActive)
+            };
+        }
         None => {}
     }
 

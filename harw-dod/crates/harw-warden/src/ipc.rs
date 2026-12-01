@@ -64,7 +64,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_dod_warden::Warden;
-use harw_dod_warden_proto::{Denial, FreezeReceiptQuery, WardenReply};
+use harw_dod_warden_proto::{Denial, FreezeLedgerCursorRequest, FreezeReceiptQuery, WardenReply};
 use harw_macros::HarwError;
 
 use crate::peer::PeerGate;
@@ -242,14 +242,25 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
         }
         Ok(Some(request_bytes)) => {
             // This branch is reached only after the existing kernel peer UID gate.
+            if serde_json::from_slice::<FreezeLedgerCursorRequest>(request_bytes)
+                .is_ok_and(|query| query.requested())
+            {
+                if let Ok(cursor) = warden.freeze_cursor() {
+                    if let Err(error) = send_payload(connection, serde_json::to_vec(&cursor), false)
+                    {
+                        tracing::debug!(error = %error, "could not deliver the freeze ledger cursor");
+                    }
+                }
+                return;
+            }
             if let Ok(query) = serde_json::from_slice::<FreezeReceiptQuery>(request_bytes) {
-                let receipt = warden.freeze_receipt(&query);
+                let receipt = warden.freeze_receipt(&query, jiff::Timestamp::now);
                 if let Err(error) = send_payload(connection, serde_json::to_vec(&receipt), false) {
                     tracing::debug!(error = %error, "could not deliver the exact freeze receipt");
                 }
                 return;
             }
-            respond(request_bytes, warden, jiff::Timestamp::now())
+            respond_with_clock(request_bytes, warden, jiff::Timestamp::now)
         }
         Err(error) => {
             tracing::warn!(error = %error, "failed to receive a well-formed request from the escalator");
@@ -266,9 +277,18 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
 /// # Description
 /// Dekodiert als v2 (v1 wird ausdrücklich abgelehnt) und reicht die Anfrage
 /// unverändert an `Warden::handle`. Jeder Pfad ergibt eine Antwort.
+#[cfg(test)]
 pub fn respond(request_bytes: &[u8], warden: &Warden, now: jiff::Timestamp) -> WardenReply {
+    respond_with_clock(request_bytes, warden, || now)
+}
+
+fn respond_with_clock(
+    request_bytes: &[u8],
+    warden: &Warden,
+    clock: impl FnOnce() -> jiff::Timestamp,
+) -> WardenReply {
     match decode_request(request_bytes) {
-        Ok(request) => warden.handle(&request, now).to_reply(),
+        Ok(request) => warden.handle_with_clock(&request, clock).to_reply(),
         Err(error) => {
             let reason = error.as_denial();
             tracing::warn!(reason = %reason, error = %error, "warden request refused while decoding");

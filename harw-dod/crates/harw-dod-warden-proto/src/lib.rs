@@ -204,7 +204,9 @@ pub use harw_dod_warden_types::{
 #[allow(deprecated)]
 pub use proof::{ActionContentDigest, AuthorizationProof};
 // v1-Altlast: bleibt erreichbar, die Warnung trifft jeden Aufrufer.
-pub use receipt::{FreezeReceipt, FreezeReceiptQuery};
+pub use receipt::{
+    FreezeLedgerCursor, FreezeLedgerCursorRequest, FreezeReceipt, FreezeReceiptQuery,
+};
 #[allow(deprecated)]
 pub use response::WardenActionRequest;
 pub use response::{WardenActionAudit, WardenReply, WardenRequest, WardenResponse};

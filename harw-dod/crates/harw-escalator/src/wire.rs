@@ -49,7 +49,9 @@ pub enum Outcome {
     ObservedFrozen,
     RecordedExecution,
     RecordedFailure,
+    NoEffect,
     Unresolved,
+    RetiredUnresolved,
 }
 
 pub fn read_before(stream: &UnixStream, deadline: Instant) -> impl BufRead + '_ {

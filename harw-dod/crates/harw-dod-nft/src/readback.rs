@@ -54,6 +54,7 @@ pub(crate) struct Query<'a> {
     seen: bool,
     generation: Option<u32>,
     marker: Option<IsolationMarker>,
+    table_use: Option<u32>,
     completed: Option<bool>,
 }
 
@@ -71,6 +72,7 @@ impl<'a> Query<'a> {
             seen: false,
             generation: None,
             marker: None,
+            table_use: None,
             completed: None,
         })
     }
@@ -81,6 +83,10 @@ impl<'a> Query<'a> {
 
     pub(crate) fn marker(&self) -> Option<IsolationMarker> {
         self.marker
+    }
+
+    pub(crate) fn table_use(&self) -> Option<u32> {
+        self.table_use
     }
 
     fn family(&self) -> u8 {
@@ -195,7 +201,7 @@ impl<'a> Query<'a> {
                         attrs.exact()?;
                         self.generation = Some(full);
                     }
-                    Expected::Table => validate_table(data)?,
+                    Expected::Table => self.table_use = validate_table(data)?,
                     Expected::Chain { hook } => validate_chain(data, self.chain, hook)?,
                     Expected::Rule { kernel_id, level } => {
                         self.marker = validate_rule(data, self.chain, kernel_id, level)?;
@@ -328,14 +334,24 @@ impl<'a> Attrs<'a> {
     }
 }
 
-fn validate_table(raw: &[u8]) -> NftResult<()> {
+fn validate_table(raw: &[u8]) -> NftResult<Option<u32>> {
     let mut table = Attrs::new(raw)?;
     table.text(NFTA_TABLE_NAME, TABLE_NAME)?;
     table.be32(NFTA_TABLE_FLAGS, 0)?;
-    table.optional(3, 4)?; // use count
+    let usage = table
+        .0
+        .remove(&3)
+        .map(|count| {
+            count
+                .try_into()
+                .map(u32::from_be_bytes)
+                .map_err(|_| malformed("invalid table use count"))
+        })
+        .transpose()?;
     table.optional(4, 8)?; // handle
     table.optional(5, 0)?; // alignment pad
-    table.exact()
+    table.exact()?;
+    Ok(usage)
 }
 
 fn validate_chain(raw: &[u8], chain: &str, hook: u32) -> NftResult<()> {

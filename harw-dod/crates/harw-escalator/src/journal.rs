@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 
 use harw_dod_sentinel::spool::SpoolId;
-use harw_dod_warden_proto::AuthorizationBody;
+use harw_dod_warden_proto::{AuthorizationBody, FreezeLedgerCursor};
 use harw_types::ContentDigest;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -14,6 +14,8 @@ use crate::wire::{Outcome, Proposal};
 const MAX_APPROVALS: usize = 256;
 const MAX_BYTES: u64 = 8192;
 const RETENTION_SECS: i64 = 900;
+const UNCERTAIN_RETENTION_SECS: i64 = 86400;
+const RETIRED_RECEIPTS: usize = 32;
 const FLOOR: &str = "retired-through";
 
 #[derive(Serialize, Deserialize)]
@@ -37,7 +39,30 @@ pub(super) struct Entry {
     pub administrator_uid: Option<u32>,
     pub authorization: AuthorizationBody,
     pub submission_started: bool,
+    #[serde(default)]
+    pub before: Option<FreezeLedgerCursor>,
     pub outcome: Outcome,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredReceipt {
+    spool_id: String,
+    requester: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retirement {
+    observed_through: i64,
+    uncertain: Vec<RetiredReceipt>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RetirementWire {
+    Current(Retirement),
+    Legacy(i64),
 }
 
 pub(super) struct Journal {
@@ -91,22 +116,47 @@ impl Journal {
 
     pub(super) fn prepare(&self, now: i64, observed_at: i64) -> io::Result<bool> {
         let entries = self.entries()?;
-        let old_floor = self.read::<i64>(FLOOR)?.unwrap_or(i64::MIN);
+        let mut retirement = self.retirement()?;
         let older_than = now.saturating_sub(RETENTION_SECS);
-        let retire: Vec<_> = entries
+        let uncertain_until = now.saturating_sub(UNCERTAIN_RETENTION_SECS);
+        let mut retire: Vec<_> = entries
             .iter()
             .filter(|(_, entry)| {
-                entry.outcome != Outcome::Unresolved
-                    && entry.authorization.target.first_seen.as_second() < older_than
+                if entry.outcome == Outcome::Unresolved {
+                    entry.authorization.expires_at.as_second() < uncertain_until
+                } else {
+                    entry.authorization.target.first_seen.as_second() < older_than
+                }
             })
             .collect();
-        let floor = retire.iter().fold(old_floor, |floor, (_, entry)| {
-            floor.max(entry.authorization.target.first_seen.as_second())
-        });
-        if floor > old_floor {
+        if !retire.is_empty() {
+            retire.sort_unstable_by(|(_, a), (_, b)| {
+                a.authorization
+                    .expires_at
+                    .cmp(&b.authorization.expires_at)
+                    .then_with(|| a.spool_id.cmp(&b.spool_id))
+            });
+            for (_, entry) in &retire {
+                retirement.observed_through = retirement
+                    .observed_through
+                    .max(entry.authorization.target.first_seen.as_second());
+                if entry.outcome == Outcome::Unresolved {
+                    // A previous crash may have left both a tombstone and
+                    // its original entry. Keep one exact recipient receipt.
+                    retirement
+                        .uncertain
+                        .retain(|row| row.spool_id != entry.spool_id);
+                    retirement.uncertain.push(RetiredReceipt {
+                        spool_id: entry.spool_id.clone(),
+                        requester: entry.requester_uid,
+                    });
+                }
+            }
+            let excess = retirement.uncertain.len().saturating_sub(RETIRED_RECEIPTS);
+            retirement.uncertain.drain(..excess);
             // Write the replay fence before pruning. A later clock rollback
             // cannot re-admit a previously retired source observation.
-            self.write(FLOOR, &floor, false)?;
+            self.write(FLOOR, &retirement, false)?;
         }
         for (digest, _) in &retire {
             unlinkat(&self.directory, entry_name(*digest), AtFlags::empty())?;
@@ -114,7 +164,35 @@ impl Journal {
         if !retire.is_empty() {
             self.directory.sync_all()?;
         }
-        Ok(observed_at > floor && entries.len() - retire.len() < MAX_APPROVALS)
+        Ok(observed_at > retirement.observed_through
+            && entries.len() - retire.len() < MAX_APPROVALS)
+    }
+
+    fn retirement(&self) -> io::Result<Retirement> {
+        let stored = self.read::<RetirementWire>(FLOOR)?;
+        let result = match stored {
+            Some(RetirementWire::Current(retirement)) => retirement,
+            Some(RetirementWire::Legacy(observed_through)) => Retirement {
+                observed_through,
+                uncertain: Vec::new(),
+            },
+            None => Retirement {
+                observed_through: i64::MIN,
+                uncertain: Vec::new(),
+            },
+        };
+        if result.uncertain.len() > RETIRED_RECEIPTS {
+            return Err(invalid());
+        }
+        Ok(result)
+    }
+
+    pub(super) fn retired_unresolved(&self, spool_id: &str, requester: u32) -> io::Result<bool> {
+        Ok(self
+            .retirement()?
+            .uncertain
+            .iter()
+            .any(|receipt| receipt.requester == requester && receipt.spool_id == spool_id))
     }
 
     /// Publish once before any signing or submission.

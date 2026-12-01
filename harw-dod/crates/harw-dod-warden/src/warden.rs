@@ -185,8 +185,8 @@
 use std::sync::Mutex;
 
 use harw_dod_warden_proto::{
-    CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery, KeyRing,
-    VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply, WardenRequest,
+    CgroupKernelId, CgroupTarget, Denial, FreezeLedgerCursor, FreezeReceipt, FreezeReceiptQuery,
+    KeyRing, VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply, WardenRequest,
     WardenResponse,
 };
 use jiff::{SignedDuration, Timestamp};
@@ -542,6 +542,15 @@ impl Warden {
     /// # Concurrency
     /// Serialisiert über die Eingriffssperre.
     pub fn handle(&self, request: &WardenRequest, now: Timestamp) -> WardenOutcome {
+        self.handle_with_clock(request, || now)
+    }
+
+    /// Samples the clock after acquiring serialized enforcement admission.
+    pub fn handle_with_clock(
+        &self,
+        request: &WardenRequest,
+        clock: impl FnOnce() -> Timestamp,
+    ) -> WardenOutcome {
         let Ok(_guard) = self.enforcement.lock() else {
             self.audit.record(AuditEvent::Unavailable {
                 action: request.action.clone(),
@@ -549,6 +558,7 @@ impl Warden {
             });
             return WardenOutcome::Unavailable;
         };
+        let now = clock();
         // Abgelaufene Nonces verwerfen; scheitert das, scheitert auch die
         // Nonce-Prüfung (fail closed).
         if self.state.nonces().prune(now).is_err() {
@@ -569,12 +579,24 @@ impl Warden {
         }
     }
 
-    /// Queries one durable timed-Freeze outcome without entering the enforcement path.
+    /// Reads the durable ledger anchor before an independently approved submission.
+    pub fn freeze_cursor(&self) -> WardenResult<FreezeLedgerCursor> {
+        self.state.actions().freeze_cursor()
+    }
+
+    /// Queries one durable timed-Freeze outcome, serialized with effect admission.
     #[must_use]
-    pub fn freeze_receipt(&self, query: &FreezeReceiptQuery) -> FreezeReceipt {
+    pub fn freeze_receipt(
+        &self,
+        query: &FreezeReceiptQuery,
+        clock: impl FnOnce() -> Timestamp,
+    ) -> FreezeReceipt {
+        let Ok(_guard) = self.enforcement.lock() else {
+            return FreezeReceipt::Unknown;
+        };
         self.state
             .actions()
-            .freeze_receipt(query)
+            .freeze_receipt(query, clock())
             .unwrap_or(FreezeReceipt::Unknown)
     }
 
@@ -2120,6 +2142,54 @@ mod tests {
     }
 
     // -- Ausführung und Ledger ---------------------------------------------------
+
+    #[test]
+    fn test_request_waiting_for_enforcement_cannot_use_pre_lock_time() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fixture = Fixture::new()?;
+        let warden = fixture.warden()?;
+        let action = freeze()?;
+        let mut planned = body(&action, EscalationStage::RuleTriggered, Some(30), 17)?;
+        let before = planned.issued_at;
+        let expired = at(1)?;
+        planned.expires_at = expired;
+        let request = signed(KEY_OLD, "k-old", &action, planned)?;
+        let locked = warden.enforcement.lock().map_err(ctx("hold admission"))?;
+        let (queued, called) = std::sync::mpsc::sync_channel(0);
+        let deadline_passed = AtomicBool::new(false);
+        let before_release = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let _ = queued.send(());
+                warden.handle_with_clock(&request, || {
+                    if deadline_passed.load(Ordering::Acquire) {
+                        expired
+                    } else {
+                        before
+                    }
+                })
+            });
+            let queued = called.recv();
+            deadline_passed.store(true, Ordering::Release);
+            drop(locked);
+            queued.map_err(ctx("queued"))?;
+            worker
+                .join()
+                .map_err(|_| TestError::Unexpected("worker panicked".to_owned()))
+        })?;
+        let reply = denied(&before_release);
+        assert_eq!(reply, Some(Denial::ProofMismatch));
+        let under_lock = warden.handle_with_clock(&request, || {
+            assert!(matches!(
+                warden.enforcement.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            expired
+        });
+        assert_eq!(denied(&under_lock), Some(Denial::ProofMismatch));
+        assert!(fixture.calls.calls().is_empty());
+        assert!(ledger_events(&fixture)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn test_ledger_write_failure_refuses_action_and_reports_dedicated_audit_evidence() -> TestResult

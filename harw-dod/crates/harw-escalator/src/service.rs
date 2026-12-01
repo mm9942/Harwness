@@ -14,9 +14,10 @@ use harw_dod_sentinel::spool::{SpoolId, VerifiedSpoolReader};
 use harw_dod_signals::{Hardness, Severity};
 use harw_dod_warden::trust::{FileSecrecy, TrustRules, read_trusted_file};
 use harw_dod_warden_proto::{
-    AuthorizationBody, CgroupKernelId, CgroupTarget, FreezeReceipt, FreezeReceiptQuery, KeyId,
-    ProofKey, SignedAuthorization, WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply,
-    WardenRequest, WardenResponse,
+    AuthorizationBody, CgroupKernelId, CgroupTarget, Denial, FreezeLedgerCursor,
+    FreezeLedgerCursorRequest, FreezeReceipt, FreezeReceiptQuery, KeyId, ProofKey,
+    SignedAuthorization, WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply, WardenRequest,
+    WardenResponse,
 };
 use harw_fsutil::{OpenMode, open_beneath, open_dir_nofollow};
 use harw_types::{ApprovalActor, CgroupId, ContentDigest};
@@ -234,6 +235,11 @@ fn serve(
         wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
         return Ok(outcome);
     }
+    if journal.retired_unresolved(&review.spool_id, peer.uid)? {
+        let outcome = Outcome::RetiredUnresolved;
+        wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
+        return Ok(outcome);
+    }
     require_enabled()?;
     let spool =
         VerifiedSpoolReader::open(Path::new(SPOOL), policy.ids.sentinel, policy.file.spool_gid)?;
@@ -371,7 +377,9 @@ fn admit_peer(stream: &UnixStream, effective: u32, policy: &Policy) -> Result<Ad
     if !policy.ids.admits(effective, uid) || pid == 0 {
         return Err(denied().into());
     }
-    let pidfd = rustix::process::pidfd_open(creds.pid, rustix::process::PidfdFlags::empty())?;
+    // The fd is acquired from the socket's original struct pid. Looking up
+    // the numeric SO_PEERCRED PID could instead pin a recycled process.
+    let pidfd = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerPidfd)?;
     if !process_alive(&pidfd)? {
         return Err(denied().into());
     }
@@ -641,6 +649,10 @@ fn dispatch(
         "polkit-requester:uid:{}:proposal:{}",
         peer.uid, proposal.digest
     );
+    let before = match freeze_cursor(policy.file.warden_uid) {
+        Ok(before) => before,
+        Err(_) => return Ok(Outcome::Denied),
+    };
     let issued_at = Timestamp::now();
     let Some(expires_sec) = proof_expiry(issued_at.as_second(), proposal.expires_at) else {
         return Ok(Outcome::Denied);
@@ -672,7 +684,7 @@ fn dispatch(
         issued_at,
         expires_at: Timestamp::new(expires_sec, 0)?,
     };
-    let entry = Entry {
+    let mut entry = Entry {
         spool_id: request.spool_id.to_string(),
         proposal,
         policy_digest: policy.digest,
@@ -683,6 +695,7 @@ fn dispatch(
         administrator_uid: None,
         authorization: ticket,
         submission_started: false,
+        before: Some(before),
         outcome: Outcome::Unresolved,
     };
     let digest = record.digest();
@@ -690,10 +703,14 @@ fn dispatch(
 
     let outcome = if let Ok(warden) = connect_warden(policy.file.warden_uid) {
         journal.mark_submission(digest)?;
+        entry.submission_started = true;
         send_approved(key, request, grant, &entry, &warden)?
     } else {
         Outcome::Denied
     };
+    if outcome == Outcome::Unresolved && Timestamp::now() >= entry.authorization.expires_at {
+        return Ok(reconcile(journal, digest, &entry, policy));
+    }
     if journal.finish(digest, outcome).is_err() {
         return Ok(Outcome::Unresolved);
     }
@@ -739,21 +756,42 @@ fn send_approved(
         return Ok(Outcome::Denied);
     }
     let reply: Result<WardenReply> = warden_exchange(warden, &packet);
-    let outcome = match reply {
-        Ok(reply) if reply.version == WARDEN_PROTOCOL_VERSION => match reply.outcome {
-            WardenResponse::Executed { audit }
-                if audit.action == *action
-                    && audit.audit_name == action.audit_name()
-                    && frozen(&entry.authorization.target).unwrap_or(false) =>
-            {
-                Outcome::ObservedFrozen
-            }
-            _ => Outcome::Unresolved,
-        },
-        // A refusal or a lost response may follow a partial effect. Do not retry.
+    // Lost replies and denials that may follow an effect leave the durable
+    // intent unresolved until the exact Warden receipt proves its outcome.
+    Ok(reply.map_or(Outcome::Unresolved, |reply| {
+        classify_reply(reply, action, || {
+            frozen(&entry.authorization.target).unwrap_or(false)
+        })
+    }))
+}
+
+fn classify_reply(
+    reply: WardenReply,
+    action: &WardenAction,
+    confirmed_frozen: impl FnOnce() -> bool,
+) -> Outcome {
+    if reply.version != WARDEN_PROTOCOL_VERSION {
+        return Outcome::Unresolved;
+    }
+    match reply.outcome {
+        WardenResponse::Executed { audit }
+            if audit.action == *action
+                && audit.audit_name == action.audit_name()
+                && confirmed_frozen() =>
+        {
+            Outcome::ObservedFrozen
+        }
+        WardenResponse::Denied {
+            reason:
+                Denial::PolicyDenied
+                | Denial::NotAdmissibleAtStage
+                | Denial::IrreversibleAckRequired
+                | Denial::UnsupportedVersion
+                | Denial::Malformed
+                | Denial::PeerRejected,
+        } => Outcome::NoEffect,
         _ => Outcome::Unresolved,
-    };
-    Ok(outcome)
+    }
 }
 
 fn reconcile(journal: &Journal, digest: ContentDigest, entry: &Entry, policy: &Policy) -> Outcome {
@@ -762,13 +800,17 @@ fn reconcile(journal: &Journal, digest: ContentDigest, entry: &Entry, policy: &P
     }
     let lookup = || -> Result<FreezeReceipt> {
         let peer = connect_warden(policy.file.warden_uid)?;
-        let lookup = FreezeReceiptQuery::new(entry.authorization.clone());
+        let mut lookup = FreezeReceiptQuery::new(entry.authorization.clone());
+        if let Some(before) = entry.before.clone() {
+            lookup = lookup.since(before);
+        }
         warden_exchange(&peer, &serde_json::to_vec(&lookup)?)
     };
     let outcome = if entry.submission_started {
         match lookup() {
             Ok(FreezeReceipt::Executed) => Outcome::RecordedExecution,
             Ok(FreezeReceipt::Failed) => Outcome::RecordedFailure,
+            Ok(FreezeReceipt::NoEffect) => Outcome::NoEffect,
             _ => return Outcome::Unresolved,
         }
     } else {
@@ -780,6 +822,18 @@ fn reconcile(journal: &Journal, digest: ContentDigest, entry: &Entry, policy: &P
         return Outcome::Unresolved;
     }
     outcome
+}
+
+fn freeze_cursor(warden_uid: u32) -> Result<FreezeLedgerCursor> {
+    let peer = connect_warden(warden_uid)?;
+    let cursor: FreezeLedgerCursor = warden_exchange(
+        &peer,
+        &serde_json::to_vec(&FreezeLedgerCursorRequest::new())?,
+    )?;
+    if cursor.head.parse::<ContentDigest>().is_err() {
+        return Err(denied().into());
+    }
+    Ok(cursor)
 }
 
 fn connect_warden(warden_uid: u32) -> Result<std::os::fd::OwnedFd> {
@@ -858,5 +912,27 @@ fn frozen(target: &CgroupTarget) -> Result<bool> {
             }
             _ => return Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_policy_refusal_is_terminal_while_possible_partial_effect_stays_unknown() -> Result<()> {
+        let action = WardenAction::FreezeCgroup {
+            cgroup: CgroupId::try_from_str("harw.slice/job")?,
+        };
+        for (reason, outcome) in [
+            (Denial::PolicyDenied, Outcome::NoEffect),
+            (Denial::TargetChanged, Outcome::Unresolved),
+            (Denial::ExecutionFailed, Outcome::Unresolved),
+            (Denial::ProofMismatch, Outcome::Unresolved),
+        ] {
+            let reply = WardenReply::new(WardenResponse::Denied { reason });
+            assert_eq!(classify_reply(reply, &action, || false), outcome);
+        }
+        Ok(())
     }
 }
