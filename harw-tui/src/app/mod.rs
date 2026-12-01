@@ -2790,7 +2790,7 @@ fn route_pinned_command(app: &mut ChatApp, line: &str) -> bool {
     app.command_popup = None;
     app.mention_popup = None;
     if let Some(text) = share {
-        app.input.insert_paste(&text);
+        app.input.insert_str(&text);
     }
     true
 }
@@ -5910,6 +5910,15 @@ fn recall_last_pending_turn(app: &mut ChatApp) -> bool {
 /// [`route_busy_command`] ein (lokal sofort, `Immediate`/`Staged`
 /// nebenläufig, sonst zurückgestellt).
 fn queue_busy_key(app: &mut ChatApp, key: KeyEvent) -> BusyKeyOutcome {
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    if key.code == KeyCode::Enter
+        && !key.modifiers.contains(KeyModifiers::SHIFT)
+        && app.command_workspace.is_some()
+        && chat_modal_active(app)
+        && pinned_command::Workspace::is_command(&app.input.submission_text())
+    {
+        return BusyKeyOutcome::Idle;
+    }
     match app.input.handle_key(key) {
         InputAction::Submit(text) => {
             #[cfg(all(unix, feature = "onion-operator-command"))]

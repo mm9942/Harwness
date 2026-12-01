@@ -2,6 +2,7 @@
 //! Its typed source is independent of the selected chat session.
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use harwness_sdk::{
@@ -10,16 +11,21 @@ use harwness_sdk::{
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr as _;
 
 use crate::frame_requester::FrameRequester;
 use crate::sanitize::{sanitize_reveal, sanitize_reveal_inline};
 
 mod capture;
+mod paging;
 use capture::Capture;
+use paging::page_range;
 
 const USAGE: &str = "/command profiles ALIAS · run ALIAS PROFILE · status/cancel ALIAS [RECEIPT]\n/command show · page NUMBER · receipt · share ALIAS · hide";
 const SHARE_BYTES_PER_STREAM: usize = 2048;
@@ -40,6 +46,12 @@ pub trait CommandSource: Send + Sync {
 
     /// Rejects a selection if the alias, trusted pin or profile changed.
     fn check_current(&self) -> Result<(), String>;
+
+    /// Checks the live enrolled identity and key before dialing or mutating.
+    fn verify_enrollment(&self) -> BoxFuture<'_, Result<(), String>>;
+
+    /// Saves the scoped receipt privately and durably before any submission.
+    fn save_receipt(&self, receipt: &OperatorCommandReceipt) -> Result<PathBuf, String>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,7 +75,7 @@ enum Action<'a> {
     Run(&'a str, &'a str),
     Lookup(Lookup, &'a str, Option<&'a str>),
     Show,
-    Page(u16),
+    Page(usize),
     Receipt,
     Share(&'a str),
     Hide,
@@ -93,7 +105,7 @@ fn parse(line: &str) -> Option<Action<'_>> {
             receipt,
         ),
         (Some("show"), None, None) => Action::Show,
-        (Some("page"), Some(page), None) => match page.parse::<u16>() {
+        (Some("page"), Some(page), None) => match page.parse::<usize>() {
             Ok(page) if page > 0 => Action::Page(page - 1),
             _ => Action::Help,
         },
@@ -113,12 +125,46 @@ struct Run {
     alias: String,
     node: String,
     receipt: OperatorCommandReceipt,
+    saved_receipt: PathBuf,
     report: String,
     stdout: Capture,
     stderr: Capture,
 }
 
 impl Run {
+    fn retain(
+        source: &dyn CommandSource,
+        alias: &str,
+        profile: &str,
+        label: &str,
+        receipt: &OperatorCommandReceipt,
+    ) -> Result<Self, String> {
+        source
+            .client()
+            .validate_receipt(receipt)
+            .map_err(receipt_error)?;
+        let saved_receipt = source.save_receipt(receipt)?;
+        Ok(Self {
+            alias: alias.to_owned(),
+            node: source.client().node_id().to_owned(),
+            receipt: receipt.clone(),
+            saved_receipt,
+            report: format!("{label} · submitting {profile}"),
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+        })
+    }
+
+    fn receipt_report(&self) -> String {
+        format!(
+            "Operator command receipt on {} ({})\n{}\nsaved in {}",
+            sanitize_reveal_inline(&self.alias),
+            self.node,
+            self.receipt.token(),
+            sanitize_reveal_inline(&self.saved_receipt.to_string_lossy()),
+        )
+    }
+
     fn share(&self) -> Option<String> {
         if self.stdout.text.is_empty() && self.stderr.text.is_empty() {
             return None;
@@ -198,7 +244,7 @@ pub(crate) struct Workspace {
     lookup_task: Option<JoinHandle<()>>,
     visible: bool,
     panel: Panel,
-    page: u16,
+    page: usize,
 }
 
 impl Workspace {
@@ -355,20 +401,24 @@ impl Workspace {
     }
 
     pub(crate) fn draw(&self, frame: &mut Frame<'_>, area: Rect) -> Rect {
-        if !self.visible || area.height < 9 {
+        if !self.visible || area.width < 4 || area.height < 9 {
             return area;
         }
         let height = (area.height / 2).min(18);
         let panel = Rect::new(area.x, area.y, area.width, height);
         let text = panel_text(&self.shared.state(), self.panel);
-        let content = Paragraph::new(text)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Operator commands "),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((self.page.saturating_mul(height.saturating_sub(2)), 0));
+        let width = usize::from(panel.width - 2);
+        let rows = usize::from(panel.height - 2);
+        let lines = wrap_lines(&text, width);
+        let (start, end, count) = page_range(lines.len(), rows, self.page);
+        let shown = lines[start..end]
+            .iter()
+            .copied()
+            .map(Line::from)
+            .collect::<Vec<_>>();
+        let content = Paragraph::new(shown).block(Block::default().borders(Borders::ALL).title(
+            format!(" Operator commands · {}/{count} ", start / rows + 1),
+        ));
         frame.render_widget(Clear, panel);
         frame.render_widget(content, panel);
         Rect::new(area.x, area.y + height, area.width, area.height - height)
@@ -383,38 +433,34 @@ impl Workspace {
         cursor: &mut LineCursor,
         out: &mut dyn Write,
     ) -> io::Result<()> {
-        if !self.visible {
-            return Ok(());
-        }
-        // Build one bounded frame under the lock, then release it before
-        // writing to the local terminal, which can block.
+        // A newly saved receipt is announced independently of output visibility.
+        // Build the frame under the lock and release it before terminal writes.
         let mut frame = Vec::new();
         let state = self.shared.state();
-        let changed_run = state.run.as_ref().map(|run| run.receipt.token()) != cursor.receipt;
-        if changed_run {
+        let receipt = state.run.as_ref().map(|run| run.receipt.token());
+        if receipt != cursor.receipt {
             *cursor = LineCursor::default();
-        }
-        write_update(&mut cursor.notice, &state.notice, &mut frame)?;
-        write_update(&mut cursor.catalog, &state.catalog, &mut frame)?;
-        write_update(&mut cursor.lookup, &state.lookup, &mut frame)?;
-        if let Some(run) = &state.run {
-            if changed_run {
-                cursor.receipt = Some(run.receipt.token());
-                writeln!(
-                    &mut frame,
-                    "Operator command receipt on {} ({})\n{}",
-                    sanitize_reveal_inline(&run.alias),
-                    run.node,
-                    run.receipt.token()
-                )?;
+            if let Some(run) = &state.run {
+                writeln!(&mut frame, "{}", run.receipt_report())?;
             }
-            write_update(&mut cursor.report, &run.report, &mut frame)?;
-            write_stream(&mut cursor.stdout, "stdout", &run.stdout, &mut frame)?;
-            write_stream(&mut cursor.stderr, "stderr", &run.stderr, &mut frame)?;
+            cursor.receipt = receipt;
+        }
+        if self.visible {
+            write_update(&mut cursor.notice, &state.notice, &mut frame)?;
+            write_update(&mut cursor.catalog, &state.catalog, &mut frame)?;
+            write_update(&mut cursor.lookup, &state.lookup, &mut frame)?;
+            if let Some(run) = &state.run {
+                write_update(&mut cursor.report, &run.report, &mut frame)?;
+                write_stream(&mut cursor.stdout, "stdout", &run.stdout, &mut frame)?;
+                write_stream(&mut cursor.stderr, "stderr", &run.stderr, &mut frame)?;
+            }
         }
         drop(state);
-        out.write_all(&frame)?;
-        out.flush()
+        if !frame.is_empty() {
+            out.write_all(&frame)?;
+            out.flush()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn write_line_panel(&self, line: &str, out: &mut dyn Write) -> io::Result<()> {
@@ -485,28 +531,44 @@ fn write_stream(
     Ok(())
 }
 
+fn wrap_lines(text: &str, width: usize) -> Vec<&str> {
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let mut start = 0;
+        let mut used = 0;
+        for (index, grapheme) in line.grapheme_indices(true) {
+            let next = grapheme.width();
+            if used + next > width && index > start {
+                lines.push(&line[start..index]);
+                start = index;
+                used = 0;
+            }
+            used += next;
+        }
+        lines.push(&line[start..]);
+    }
+    lines
+}
+
 fn panel_text(state: &State, panel: Panel) -> String {
     match panel {
         Panel::Catalog => format!("{}\n{}", state.notice, state.catalog),
         Panel::Receipt => state.run.as_ref().map_or_else(
-            || "No operator command receipt is retained.".to_owned(),
-            |run| {
-                format!(
-                    "{} ({})\n{}",
-                    sanitize_reveal_inline(&run.alias),
-                    run.node,
-                    run.receipt.token()
-                )
-            },
+            || "Saved receipts are in session-host/remote/operator-command-receipts under the enrolled profile.".to_owned(),
+            Run::receipt_report,
         ),
         Panel::Help => USAGE.to_owned(),
         Panel::Result => {
-            let mut text = format!("{}\n{}", state.notice, state.lookup);
+            let mut text = [state.notice.as_str(), state.lookup.as_str()]
+                .into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
             if let Some(run) = &state.run {
                 use std::fmt::Write as _;
+                if !text.is_empty() {
+                    text.push('\n');
+                }
                 let _ = write!(
                     text,
-                    "\n{}\nstdout · {} bytes{}\n{}\nstderr · {} bytes{}\n{}",
+                    "{}\nstdout · {} bytes{}\n{}\nstderr · {} bytes{}\n{}",
                     run.report,
                     run.stdout.offset,
                     capture_marker(&run.stdout),
@@ -530,7 +592,7 @@ fn capture_marker(output: &Capture) -> &'static str {
 }
 
 async fn connect(source: &dyn CommandSource) -> Result<OperatorCommandConnection, String> {
-    source.check_current()?;
+    source.verify_enrollment().await?;
     let connection = source
         .client()
         .connect()
@@ -591,23 +653,13 @@ async fn work(
         .prepare(&selected.id, &selected.cwd, selected.argv.clone())
         .map_err(|error| error.to_string())?;
     let receipt = intent.receipt();
-    source
-        .client()
-        .validate_receipt(&receipt)
-        .map_err(receipt_error)?;
-    source.check_current()?;
+    let run = Run::retain(&*source, alias, profile, &label, &receipt)?;
+    source.verify_enrollment().await?;
     shared.update(|state| {
         state.notice.clear();
         state.lookup.clear();
         state.preparing_receipt = false;
-        state.run = Some(Run {
-            alias: alias.to_owned(),
-            node: source.client().node_id().to_owned(),
-            receipt: receipt.clone(),
-            report: format!("{label} · submitting {profile}"),
-            stdout: Capture::default(),
-            stderr: Capture::default(),
-        });
+        state.run = Some(run);
     });
 
     // The intent is consumed once. Every subsequent operation uses its receipt.
@@ -683,7 +735,10 @@ async fn lookup(
     let mut connection = connect(&*source).await?;
     let status = match operation {
         Lookup::Status => connection.status(receipt).await,
-        Lookup::Cancel => connection.cancel(receipt).await,
+        Lookup::Cancel => {
+            source.verify_enrollment().await?;
+            connection.cancel(receipt).await
+        }
     }
     .map_err(receipt_error)?;
     check_report(&*source, receipt, &status).map_err(receipt_error)?;
@@ -746,3 +801,5 @@ fn receipt_error(error: OperatorCommandError) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::fixture_with_captured_output;

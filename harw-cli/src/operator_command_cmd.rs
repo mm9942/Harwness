@@ -1,6 +1,7 @@
 //! The CLI consumes the public SDK command port using its enrolled profile.
 
 mod pins;
+mod receipts;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,14 +18,20 @@ use harwness_sdk::{
 };
 
 use crate::attach_cmd::{
-    NodeRoute, Target, alias_store, load_enrolled_node_custody, resolve_target, target_from_record,
+    NodeCustodyConfig, NodeRoute, Target, alias_store, resolve_target, target_from_record,
 };
 use crate::cli::{AttachArgs, OperatorCommandAction, OperatorCommandArgs};
 
 mod output;
 use output::OutputText;
 
-struct Custodian(Arc<crate::session_listener::HubSign>);
+const STALE_CUSTODY: &str = "The enrolled AuthHub identity changed. Reopen this command client to select the current enrollment.";
+
+struct Custodian {
+    home: PathBuf,
+    profile: String,
+    selected: NodeCustodyConfig,
+}
 
 impl NodeSigner for Custodian {
     fn sign<'a>(
@@ -33,8 +40,24 @@ impl NodeSigner for Custodian {
         message: &'a [u8],
     ) -> harwness_sdk::BoxFuture<'a, Result<Vec<u8>, SigningError>> {
         Box::pin(async move {
-            self.0
-                .sign_with_key("harw.node-identity", key_id, message.to_vec())
+            let current =
+                NodeCustodyConfig::load(&self.home, &self.profile).map_err(|_| SigningError)?;
+            if harw_home::active_profile_name(&self.home) != self.profile
+                || !current.same_custody(&self.selected)
+                || key_id != current.node.as_str()
+            {
+                return Err(SigningError);
+            }
+            // Reload the configured bearer credential for this operation. The
+            // SDK checks the signature against the selected public identity.
+            let signer =
+                crate::session_listener::HubSign(current.authhub().map_err(|_| SigningError)?);
+            signer
+                .sign_with_key(
+                    crate::session_listener::NODE_IDENTITY_NAMESPACE,
+                    key_id,
+                    message.to_vec(),
+                )
                 .await
                 .map_err(|_| SigningError)
         })
@@ -46,6 +69,8 @@ struct CommandEnrollment {
     enrolled_profile: String,
     state_dir: PathBuf,
     pins: String,
+    custody: NodeCustodyConfig,
+    public_key: Vec<u8>,
     context: NodeContext,
 }
 
@@ -98,9 +123,14 @@ impl CommandEnrollment {
         pins: EnrollmentPins,
         trusted: &[ConnectionProfile],
     ) -> Result<Self, String> {
-        let (node, public_key, signer) =
-            load_enrolled_node_custody(&home, &enrolled_profile).await?;
-        let credentials = NodeCredentials::new(node.as_str(), public_key, Custodian(signer))
+        let custody = NodeCustodyConfig::load(&home, &enrolled_profile)?;
+        let public_key = custody.public_key(&custody.authhub()?).await?;
+        let signer = Custodian {
+            home: home.clone(),
+            profile: enrolled_profile.clone(),
+            selected: custody.clone(),
+        };
+        let credentials = NodeCredentials::new(custody.node.as_str(), public_key.clone(), signer)
             .map_err(|error| error.to_string())?;
         let tor_root = pins.state_dir.join("operator-command-tor-client");
         let state = tor_root.join("state");
@@ -116,6 +146,8 @@ impl CommandEnrollment {
             enrolled_profile,
             state_dir: pins.state_dir,
             pins: pins.pins,
+            custody,
+            public_key,
             context,
         })
     }
@@ -125,6 +157,23 @@ impl CommandEnrollment {
             || read_pins(&self.state_dir)? != self.pins
         {
             return Err("Enrolled profile or pins changed during the operator command".into());
+        }
+        Ok(())
+    }
+
+    async fn verify_custody(&self) -> Result<(), String> {
+        self.check()?;
+        let current = NodeCustodyConfig::load(&self.home, &self.enrolled_profile)?;
+        if !current.same_custody(&self.custody) {
+            return Err(STALE_CUSTODY.into());
+        }
+        // Query the live latest key. Rotation generates a fresh public key,
+        // which also changes the caller's receipt identity in the SDK.
+        let public_key = current.public_key(&current.authhub()?).await?;
+        self.check()?;
+        let after = NodeCustodyConfig::load(&self.home, &self.enrolled_profile)?;
+        if public_key != self.public_key || !after.same_custody(&current) {
+            return Err(STALE_CUSTODY.into());
         }
         Ok(())
     }
@@ -162,13 +211,13 @@ impl CommandTarget {
     }
 
     async fn connect(&self) -> Result<OperatorCommandConnection, String> {
-        self.require_same_identity()?;
+        self.verify_enrollment().await?;
         let connection = self
             .client
             .connect()
             .await
             .map_err(|error| error.to_string())?;
-        self.require_same_identity()?;
+        self.check_current()?;
         Ok(connection)
     }
 }
@@ -190,6 +239,22 @@ impl CommandSource for CommandTarget {
             return Err("The command alias no longer selects the original node".into());
         }
         Ok(())
+    }
+
+    fn verify_enrollment(&self) -> harwness_sdk::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async {
+            self.check_current()?;
+            self.enrollment.verify_custody().await?;
+            self.check_current()
+        })
+    }
+
+    fn save_receipt(&self, receipt: &OperatorCommandReceipt) -> Result<PathBuf, String> {
+        self.client
+            .validate_receipt(receipt)
+            .map_err(receipt_error)?;
+        self.check_current()?;
+        receipts::save(&self.enrollment.state_dir, self.client.label(), receipt)
     }
 }
 
@@ -324,6 +389,7 @@ pub(crate) fn run(
                 Ok(0)
             }
             OperatorCommandAction::Cancel { receipt, .. } => {
+                target.verify_enrollment().await?;
                 let status = connection.cancel(receipt).await.map_err(receipt_error)?;
                 target.require_same_identity()?;
                 println!("{}", summary(&status));
@@ -345,12 +411,14 @@ async fn run_command(
         .prepare(execution_profile, workspace, argv)
         .map_err(|error| error.to_string())?;
     let receipt = intent.receipt();
-    target.require_same_identity()?;
-    // Publish the status/cancel token before the first possible side effect.
+    let saved = target.save_receipt(&receipt)?;
+    target.verify_enrollment().await?;
+    // A private, durable receipt is already available if stderr closes.
     eprintln!(
-        "Operator command receipt {} on {}",
+        "Operator command receipt {} on {} (saved in {})",
         receipt.token(),
-        target.client.node_id()
+        target.client.node_id(),
+        saved.display()
     );
     let accepted = connection
         .submit(&mut intent)
@@ -418,6 +486,7 @@ async fn request_cancel(
     receipt: &OperatorCommandReceipt,
 ) -> Result<OperatorCommandStatus, String> {
     let mut connection = target.connect().await?;
+    target.verify_enrollment().await?;
     let status = connection.cancel(receipt).await.map_err(receipt_error)?;
     target.require_same_identity()?;
     Ok(status)
@@ -470,6 +539,88 @@ fn exit_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The test fixture uses the same trusted config loader and an isolated
+    // AuthHub public-key responder. It stops before dialing a command target.
+    #[tokio::test]
+    async fn same_profile_reenrollment_and_rotated_hub_key_refuse_before_command_connect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let home = tempfile::tempdir()?;
+        let profile = harw_home::active_profile_name(home.path());
+        let state_dir =
+            crate::session_serve_remote::remote_state_dir_for_profile(home.path(), &profile)?;
+        crate::session_serve::private_dir(&state_dir)?;
+        let pins = "";
+        harw_fsutil::write_atomic(
+            &state_dir.join(crate::session_listener::PEERS_FILE),
+            pins.as_bytes(),
+            harw_fsutil::AtomicWriteOptions::private(),
+        )?;
+        let socket = home.path().join("auth.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let file = home.path().join("config.toml");
+        let configure = |node: &str, auth_socket: &Path| {
+            std::fs::write(
+                &file,
+                format!(
+                    "[session_listener]\nnode_id = \"{node}\"\n[infrastructure]\nauth_socket = \"{}\"\n",
+                    auth_socket.display(),
+                ),
+            )
+        };
+        configure("original", &socket)?;
+        let selected = NodeCustodyConfig::load(home.path(), &profile)?;
+        let signer = Custodian {
+            home: home.path().into(),
+            profile: profile.clone(),
+            selected: selected.clone(),
+        };
+        let key = vec![1; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+        let context =
+            NodeContext::new(NodeCredentials::new("original", key.clone(), signer)?, &[])?;
+        let enrollment = CommandEnrollment {
+            home: home.path().into(),
+            enrolled_profile: profile,
+            state_dir,
+            pins: pins.into(),
+            custody: selected,
+            public_key: key,
+            context,
+        };
+        configure("replacement", &socket)?;
+        assert_eq!(enrollment.verify_custody().await, Err(STALE_CUSTODY.into()));
+        configure("original", &home.path().join("replacement-auth.sock"))?;
+        assert_eq!(enrollment.verify_custody().await, Err(STALE_CUSTODY.into()));
+        configure("original", &socket)?;
+        let reply = async {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await?;
+            assert!(line.starts_with("GET /v1/keys/harw.node-identity/original/public "));
+            while !line.is_empty() && line != "\r\n" {
+                line.clear();
+                socket.read_line(&mut line).await?;
+            }
+            let rotated = [2; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\n\r\n",
+                rotated.len(),
+            );
+            socket.write_all(response.as_bytes()).await?;
+            socket.write_all(&rotated).await
+        };
+        let (result, replied) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(enrollment.verify_custody(), reply)
+        })
+        .await?;
+        replied?;
+        assert_eq!(result, Err(STALE_CUSTODY.into()));
+        Ok(())
+    }
 
     #[test]
     fn command_exit_codes_distinguish_normal_completion_timeout_and_cancel() {

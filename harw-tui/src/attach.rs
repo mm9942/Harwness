@@ -429,12 +429,14 @@ impl View<'_> {
             commands.write_line_panel(line, self.out)?;
             commands.write_line_updates(&mut self.command_cursor, self.out)?;
             if let Some(text) = share {
-                if self.pending.is_empty() {
-                    self.submit(&text).await?;
-                } else {
-                    writeln!(self.out, "! Resolve the pending approval before sharing command output.")?;
-                }
+                writeln!(
+                    self.out,
+                    "Review the draft and submit it as a chat line when ready.
+{}",
+                    text.replace('\n', " "),
+                )?;
             }
+            self.out.flush()?;
             return Ok(false);
         }
         if let Some(command) = line.strip_prefix('/') {
@@ -955,6 +957,29 @@ mod tests {
         let submits = fake.submits.lock().map_err(|error| AttachError::Port(error.to_string()))?;
         assert_eq!(submits.len(), 1);
         assert_eq!(submits[0].text, "ordinary chat");
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    #[tokio::test]
+    async fn hosted_operator_command_share_is_a_reviewable_line_and_no_session_submit()
+    -> Result<(), AttachError> {
+        let fake = Arc::new(Fake::default());
+        let port: Arc<dyn SessionPort> = fake.clone();
+        let workspace = crate::app::pinned_command::fixture_with_captured_output("review me")
+            .map_err(AttachError::Port)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        for line in ["/command share lab", "/detach"] {
+            let _ = tx.send(line.to_owned());
+        }
+        let mut out = Vec::new();
+        attach_loop_inner(port, Some(SessionId::from_str("hosted")), rx, &mut out, Some(workspace))
+            .await?;
+        let output = String::from_utf8_lossy(&out);
+        assert!(output.lines().any(|line| line.starts_with("Untrusted operator command output from lab")
+            && line.contains("review me")));
+        let submits = fake.submits.lock().map_err(|error| AttachError::Port(error.to_string()))?;
+        assert!(submits.is_empty());
         Ok(())
     }
 

@@ -95,3 +95,67 @@ async fn modal_retains_its_keyboard_and_the_command_draft() -> TestResult {
     assert_eq!(app.input.text(), "/command run lab maintenance");
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_share_leaves_the_full_excerpt_visible_in_an_editable_chat_draft() -> TestResult {
+    let mut app = ChatApp::new(Vec::new(), test_sandbox()?, SessionId::new());
+    let payload = "large-but-readable ".repeat(100);
+    app.command_workspace = Some(
+        pinned_command::fixture_with_captured_output(&payload)
+            .map_err(ctx("install the captured output fixture"))?,
+    );
+    app.input.insert_str("/command share lab");
+    let (bus, mut events) = harw_event_channel();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+    assert!(handle_key(&mut app, enter, &bus));
+    assert!(
+        app.input
+            .text()
+            .starts_with("Untrusted operator command output")
+    );
+    assert!(app.input.text().contains(&payload));
+    assert!(events.try_recv().is_err());
+    let before = app.input.text().len();
+    app.input.backspace();
+    assert_eq!(app.input.text().len(), before - 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unarmed_paused_approval_enter_preserves_c1_draft_and_pending_turns() -> TestResult {
+    let mut app = ChatApp::new(Vec::new(), test_sandbox()?, SessionId::new());
+    let mut selection = install(&mut app);
+    let draft = "/command run lab maintenance";
+    app.input.insert_str(draft);
+    app.pending_turns.push_back("keep this queued text".into());
+    app.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
+        call: harw_extension_api::ToolCall {
+            id: harw_types::ToolCallId::new(),
+            name: harw_extension_api::ToolName::new("shell.exec"),
+            arguments: serde_json::json!({ "command": "echo hi" }),
+        },
+        cwd: None,
+        justification: None,
+        risk: None,
+        origin: None,
+        remember_rule: None,
+        deadline: Instant::now() + Duration::from_secs(30),
+        reason_input_enabled: true,
+    }));
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+    let dialog = app
+        .pending_approval_dialog
+        .as_mut()
+        .ok_or(TestError::Missing("paused approval"))?;
+    assert!(matches!(
+        dialog.handle_key(enter, false),
+        DialogAction::Stay
+    ));
+    let _ = queue_busy_key(&mut app, enter);
+    assert!(selection.try_recv().is_err());
+    assert_eq!(app.input.text(), draft);
+    assert_eq!(app.pending_turns.len(), 1);
+    Ok(())
+}

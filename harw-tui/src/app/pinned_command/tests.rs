@@ -26,6 +26,14 @@ impl CommandSource for Source {
         self.preflight.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+
+    fn verify_enrollment(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { self.check_current() })
+    }
+
+    fn save_receipt(&self, _: &OperatorCommandReceipt) -> Result<PathBuf, String> {
+        Err("offline fixture could not save receipt".into())
+    }
 }
 
 struct TestFactory {
@@ -44,6 +52,100 @@ impl CommandSourceFactory for TestFactory {
             }) as Box<dyn CommandSource>)
         })
     }
+}
+
+pub(crate) fn fixture_with_captured_output(text: &str) -> Result<Workspace, String> {
+    let client = client("lab", "node-a", "11")?;
+    let receipt = receipt(&client)?;
+    let factory = Arc::new(TestFactory {
+        client,
+        selects: AtomicUsize::new(0),
+        preflight: Arc::new(AtomicUsize::new(0)),
+    });
+    let workspace = Workspace::new(factory, Handle::current(), None);
+    let mut stdout = Capture::default();
+    stdout
+        .push(0, text.as_bytes())
+        .map_err(|()| "capture output")?;
+    workspace.shared.state().run = Some(Run {
+        alias: "lab".into(),
+        node: "node-a".into(),
+        receipt,
+        saved_receipt: "/fixture/lab.receipt".into(),
+        report: "fixture".into(),
+        stdout,
+        stderr: Capture::default(),
+    });
+    Ok(workspace)
+}
+
+#[tokio::test]
+async fn operator_command_pane_reaches_stderr_after_full_stdout() -> Result<(), String> {
+    let mut workspace = fixture_with_captured_output(&"\n".repeat(64 * 1024))?;
+    {
+        let mut state = workspace.shared.state();
+        state
+            .run
+            .as_mut()
+            .ok_or("missing fixture")?
+            .stderr
+            .push(0, b"stderr-sentinel")
+            .map_err(|()| "capture stderr")?;
+    }
+    assert_eq!(workspace.input("/command show"), None);
+    assert_eq!(
+        workspace.input(&format!("/command page {}", usize::MAX)),
+        None
+    );
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 36))
+        .map_err(|error| error.to_string())?;
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            let _ = workspace.draw(frame, area);
+        })
+        .map_err(|error| error.to_string())?;
+    let buffer = terminal.backend().buffer();
+    assert!((0..18).any(|y| {
+        (0..80)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+            .contains("stderr-sentinel")
+    }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_receipt_persistence_leaves_no_submission_candidate() -> Result<(), String> {
+    let client = client("lab", "node-a", "11")?;
+    let receipt = receipt(&client)?;
+    let source = Source {
+        client,
+        preflight: Arc::new(AtomicUsize::new(0)),
+    };
+    let result = Run::retain(&source, "lab", "ops", "lab (node-a)", &receipt);
+    assert_eq!(
+        result.err().as_deref(),
+        Some("offline fixture could not save receipt")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retained_receipt_is_published_even_when_line_output_is_hidden() -> Result<(), String> {
+    let mut workspace = fixture_with_captured_output("private output")?;
+    workspace.hide();
+    let mut cursor = LineCursor::default();
+    let mut out = Vec::new();
+    workspace
+        .write_line_updates(&mut cursor, &mut out)
+        .map_err(|error| error.to_string())?;
+    let visible = String::from_utf8_lossy(&out);
+    assert!(visible.contains("saved in /fixture/lab.receipt"));
+    assert!(visible.contains("command1:node-a"));
+    assert!(!visible.contains("private output"));
+    Ok(())
 }
 
 fn client(alias: &str, node: &str, pin_value: &str) -> Result<OperatorCommandClient, String> {
@@ -133,6 +235,7 @@ async fn cancel_selects_one_connection_for_the_original_receipt() -> Result<(), 
         alias: "lab".into(),
         node: "node-a".into(),
         receipt: receipt.clone(),
+        saved_receipt: "/fixture/lab.receipt".into(),
         report: receipt_error(OperatorCommandError::OutcomeUnknown),
         stdout: Capture::default(),
         stderr: Capture::default(),
@@ -174,6 +277,7 @@ async fn only_an_explicit_share_returns_bounded_untrusted_text_without_receipt()
         alias: "lab".into(),
         node: "node-a".into(),
         receipt: receipt.clone(),
+        saved_receipt: "/fixture/lab.receipt".into(),
         report: String::new(),
         stdout,
         stderr: Capture::default(),
