@@ -108,7 +108,7 @@ const STATE_EXCLUDED: &[&str] = &["profiles", "workspace"];
 /// - [`UninstallScope::Service`]: bekannte Service-Unit-Pfade (systemd/launchd),
 ///   abgeleitet aus dem OS-Home (`home.parent()`).
 /// - [`UninstallScope::Binary`]: `~/.local/bin/harw`, `harw-agent-runner`
-///   und das Job-Trampolin `harw-job-exec` (aus dem OS-Home), der
+///   und die Linux-Helfer (aus dem OS-Home), der
 ///   Agenten-Build-Cache `cache/agent-builds` und der Installationsvermerk
 ///   `install.toml` (#22).
 ///
@@ -160,6 +160,8 @@ pub fn plan(home: &Path, scopes: &[UninstallScope]) -> CleanupPlan {
                 // `harw` ab (der Job-Runtime sucht es dort).
                 push_unique(&mut removals, bin.join("harw-job-exec"));
                 push_unique(&mut removals, bin.join("harw-cloud-files"));
+                push_unique(&mut removals, bin.join("harw-terminal-launcher"));
+                push_unique(&mut removals, bin.join("harw-operator-command-launcher"));
                 push_unique(&mut removals, home.join("cache").join("agent-builds"));
                 push_unique(&mut removals, home.join("install.toml"));
             }

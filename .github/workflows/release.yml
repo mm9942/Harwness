@@ -119,26 +119,20 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           key: release-${{ matrix.target }}
-      - name: Build native Linux packages
+      - name: Build and package native Linux product
         if: ${{ !matrix.use_cross }}
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          cargo build --release --locked -p harw-cli -p harw-killer -p harw-job-exec -p harw-cloud-files --features harw-cli/onion --target "$TARGET"
-          cargo build --profile release-runner --locked -p harw-agent-runner --target "$TARGET"
-      - name: Build experimental Android packages
+        run: make release RELEASE_TAG="$TAG" RELEASE_TARGET="$TARGET" RELEASE_FEATURES=linux-product
+      - name: Build and package experimental Android
         if: matrix.use_cross
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          cross build --release --locked -p harw-cli --target "$TARGET"
-          cross build --profile release-runner --locked -p harw-agent-runner --target "$TARGET"
-      - name: Package
+        run: make release CARGO=cross RELEASE_TAG="$TAG" RELEASE_TARGET="$TARGET" RELEASE_FEATURES=
+      - name: Record artifact checksum
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          scripts/package-release.sh "$TAG" "$TARGET" dist
-          (cd dist && sha256sum "harw-$TAG-$TARGET.tar.gz" > "harw-$TAG-$TARGET.tar.gz.sha256")
+        run: cd dist && sha256sum "harw-$TAG-$TARGET.tar.gz" > "harw-$TAG-$TARGET.tar.gz.sha256"
       - name: Execute packaged installer and agent runner on native architecture
         if: ${{ !matrix.experimental }}
         env:

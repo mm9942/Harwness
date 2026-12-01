@@ -37,6 +37,7 @@ layout (<url>/download/<tag>/...) instead.
 
 Environment: HARW_BASE_URL, HARW_INSTALL_DIR, HARW_SOURCES_DIR, HARW_HOME,
 HARW_RELEASE_TAG (default: the latest release), HARW_RELEASES_URL.
+Source builds honor HARW_FEATURES (Linux default: linux-product).
 EOF
     exit 0 ;;
   ''|--source|--binary) ;;
@@ -322,7 +323,7 @@ latest_release_tag() {
 # its members safe. Before unpacking, every member must be a regular file or
 # a directory under "$2/", without "..", "." or empty path segments.
 check_release_archive() {
-  local archive="$1" root="$2" listing member path types
+  local archive="$1" root="$2" listing member path types layout_seen=""
   listing="$(tar -tzf "$archive")" || die "$root.tar.gz is not a readable archive; nothing installed"
   [ -n "$listing" ] || die "$root.tar.gz is empty; nothing installed"
   while IFS= read -r member; do
@@ -334,6 +335,10 @@ check_release_archive() {
     case "/$path/" in
       */../*|*/./*|*//*) die "$root.tar.gz: unsafe member '$member'; nothing installed" ;;
     esac
+    if [ "$path" = "$root/release-layout" ]; then
+      [ -z "$layout_seen" ] || die "$root.tar.gz has duplicate release-layout; nothing installed"
+      layout_seen=1
+    fi
   done <<LISTING
 $listing
 LISTING
@@ -368,9 +373,21 @@ setup_path() {
   done
 }
 
+# Match the binary layout cutover used by harw update.
+requires_release_layout() {
+  printf '%s\n' "$1" | awk -F. '
+    {
+      sub(/[-+].*$/, "")
+      if ($0 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/)
+        required = (substr($1, 2) + 0 > 0 || $2 + 0 >= 11)
+    }
+    END { exit !required }
+  '
+}
+
 install_binary_release() {
   # work_dir stays global: the EXIT trap runs after this function returned.
-  local target tag name unpacked binary runner_dir
+  local target tag name unpacked binary runner_dir layout_file layout layout_size platform
   target="$(release_target)"
   tag="$(release_tag)"
   name="harw-$tag-$target"
@@ -395,32 +412,44 @@ install_binary_release() {
   tar -xzf "$work_dir/$name.tar.gz" -C "$work_dir"
   unpacked="$work_dir/$name"
   [ -d "$unpacked" ] || die "$name.tar.gz has no $name/ directory; nothing installed"
-  # killer is Linux-only (procfs, pidfd); Android releases ship without it.
+  case "$target" in *android*) platform=android ;; *) platform=linux ;; esac
   binaries="harw harw-agent-runner"
-  case "$target" in *-android) ;; *) binaries="$binaries killer" ;; esac
+  layout_file="$unpacked/release-layout"
+  if [ -e "$layout_file" ] || requires_release_layout "$tag"; then
+    [ -f "$layout_file" ] || die "$name.tar.gz has no release-layout; nothing installed"
+    layout_size="$(wc -c < "$layout_file")"
+    [ "$layout_size" -le 64 ] && IFS= read -r layout < "$layout_file" \
+      && [ "$layout_size" -eq "$((${#layout} + 1))" ] \
+      || die "$name.tar.gz has an invalid release-layout; nothing installed"
+    [ "$platform" != linux ] || binaries="$binaries killer harw-job-exec harw-cloud-files"
+    case "$platform:$layout" in
+      android:'1 android'|linux:'1 linux-minimal'|linux:'1 linux-custom') ;;
+      linux:'1 linux-product'|linux:'1 linux-custom-terminal-command')
+        binaries="$binaries harw-terminal-launcher harw-operator-command-launcher" ;;
+      linux:'1 linux-custom-terminal') binaries="$binaries harw-terminal-launcher" ;;
+      linux:'1 linux-custom-command') binaries="$binaries harw-operator-command-launcher" ;;
+      *) die "$name.tar.gz has an unsupported release-layout; nothing installed" ;;
+    esac
+  else
+    case "$platform" in
+      linux)
+        binaries="$binaries killer"
+        if [ -f "$unpacked/harw-job-exec" ]; then
+          binaries="$binaries harw-job-exec"
+        else
+          log "$name.tar.gz has no harw-job-exec; sandboxed jobs run without the Landlock trampoline (harw doctor reports it)"
+        fi
+        if [ -f "$unpacked/harw-cloud-files" ]; then
+          binaries="$binaries harw-cloud-files"
+        else
+          log "$name.tar.gz has no harw-cloud-files; local Cloud Files administration helper is unavailable in this archive"
+        fi
+        ;;
+    esac
+  fi
   for binary in $binaries; do
     [ -f "$unpacked/$binary" ] || die "$name.tar.gz has no $binary; nothing installed"
   done
-  # harw-job-exec (job sandbox trampoline, Linux-only) sits next to harw.
-  # Releases before it shipped lack it: install it when present, otherwise
-  # say so (harw doctor reports the missing trampoline as well).
-  case "$target" in
-    *-android) ;;
-    *)
-      if [ -f "$unpacked/harw-job-exec" ]; then
-        binaries="$binaries harw-job-exec"
-      else
-        log "$name.tar.gz has no harw-job-exec; sandboxed jobs run without the Landlock trampoline (harw doctor reports it)"
-      fi
-      # Optional only for older published archives. Current Linux release
-      # verification requires it; installing it grants no export access.
-      if [ -f "$unpacked/harw-cloud-files" ]; then
-        binaries="$binaries harw-cloud-files"
-      else
-        log "$name.tar.gz has no harw-cloud-files; local Cloud Files administration helper is unavailable in this archive"
-      fi
-      ;;
-  esac
   # Run the new harw from the staging directory first: a release that cannot
   # execute here (missing loader, wrong libc) must not replace a working
   # installation.

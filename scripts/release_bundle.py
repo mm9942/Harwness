@@ -10,7 +10,12 @@ import subprocess
 import tarfile
 
 LINUX_TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
-BINARIES = {'harw', 'killer', 'harw-job-exec', 'harw-cloud-files', 'harw-agent-runner'}
+BINARIES = {
+    'harw', 'killer', 'harw-job-exec', 'harw-cloud-files', 'harw-agent-runner',
+    'harw-terminal-launcher', 'harw-operator-command-launcher',
+}
+LAYOUT = 'release-layout'
+PRODUCT_LAYOUT = b'1 linux-product\n'
 DOCUMENTS = {'README.md', 'LICENSE-MIT', 'LICENSE-APACHE'}
 RELEASE_TAG = re.compile(r'v(\d+)\.(\d+)\.(\d+)', re.ASCII)
 
@@ -66,6 +71,10 @@ def validate_archive(path, root, required):
             member = archive.getmember(f'{root}/{name}') if f'{root}/{name}' in names else None
             if member is None or not member.isfile():
                 raise ValueError(f'Archive missing regular file: {root}/{name}')
+        if LAYOUT in required:
+            with archive.extractfile(f'{root}/{LAYOUT}') as layout:
+                if layout.read(len(PRODUCT_LAYOUT) + 1) != PRODUCT_LAYOUT:
+                    raise ValueError(f'Expected the Linux product {LAYOUT}: {root}')
 
 
 def verify_bundle(tag, dist):
@@ -92,7 +101,7 @@ def verify_bundle(tag, dist):
             validate_archive(dist / name, f'harwness-{tag[1:]}',
                              {'Cargo.toml', 'Cargo.lock', 'Makefile', 'scripts/install.sh'})
         else:
-            validate_archive(dist / name, name.removesuffix('.tar.gz'), BINARIES | DOCUMENTS)
+            validate_archive(dist / name, name.removesuffix('.tar.gz'), BINARIES | DOCUMENTS | {LAYOUT})
 
 
 def main():

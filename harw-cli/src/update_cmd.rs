@@ -8,10 +8,8 @@
 //! 2. **Release zuerst.** Gibt es eine neuere Release, lädt `harw update`
 //!    `harw-<tag>-<target>.tar.gz` und `SHA256SUMS`, prüft die Prüfsumme,
 //!    entpackt mit dem System-`tar` in ein Staging-Verzeichnis neben den
-//!    Binaries und ersetzt `harw`, `killer`, `harw-job-exec` und (falls enthalten)
-//!    den Cloud-Files-Verwaltungshelfer `harw-cloud-files` sowie
-//!    `harw-agent-runner` per `rename`. Die vorige Fassung bleibt als
-//!    `<name>.old` liegen.
+//!    Binaries und ersetzt die ausführbaren Dateien des Release-Layouts
+//!    per `rename`. Die vorige Fassung bleibt als `<name>.old` liegen.
 //! 3. **Sonst Quell-Update.** Ohne veröffentlichte Release baut
 //!    `harw update` aus den Quellen, die `make install` in
 //!    `~/.harw/install.toml` vermerkt hat: ein Git-Checkout wird mit
@@ -40,8 +38,8 @@ use std::time::Duration;
 
 use harw_agent_compiler::env::{InstallRecord, host_target};
 use harw_install::release::{
-    CHECKSUMS_FILE, ReleaseInfo, is_newer, parse_latest_release, tarball_name, update_notice,
-    verify_sha256sums,
+    CHECKSUMS_FILE, ReleaseInfo, compare_versions, is_newer, parse_latest_release, tarball_name,
+    update_notice, verify_sha256sums,
 };
 use harw_install::update::DEFAULT_TTL_SECS;
 use harw_install::{UpdateChecker, VersionInfo};
@@ -70,20 +68,10 @@ const FOREGROUND_TIMEOUT: Duration = Duration::from_secs(120);
 /// Obergrenze eines heruntergeladenen Release-Assets.
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 
-/// Die Binaries eines Release-Tarballs; `true` = muss enthalten sein.
-/// `killer` braucht Linux-procfs und pidfd und fehlt in Android-Releases,
-/// ebenso das Job-Trampolin `harw-job-exec` (PL-97 E3), das neben `harw`
-/// liegen muss (`harw doctor` meldet ein fehlendes).
-// Cloud Files is optional when consuming older archives. New Linux bundles
-// require it in release_bundle.py. An included helper shares atomic replacement
-// and the .old rollback copy; an absent one leaves the existing helper untouched.
-const RELEASE_BINARIES: [(&str, bool); 5] = [
-    ("harw", true),
-    ("killer", cfg!(target_os = "linux")),
-    ("harw-job-exec", cfg!(target_os = "linux")),
-    ("harw-cloud-files", false),
-    ("harw-agent-runner", false),
-];
+const RELEASE_LAYOUT: &str = "release-layout";
+const RELEASE_LAYOUT_CUTOVER: &str = "0.11.0";
+const TERMINAL_LAUNCHER: &str = "harw-terminal-launcher";
+const COMMAND_LAUNCHER: &str = "harw-operator-command-launcher";
 
 /// Die Flags von `harw update`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -403,17 +391,7 @@ fn install_release(
         return Err(format!("tar konnte {name} nicht entpacken ({status})"));
     }
     let unpacked = unpacked_root(staging.path(), &name);
-    let mut installed = Vec::new();
-    for (binary, required) in RELEASE_BINARIES {
-        let staged = unpacked.join(binary);
-        if !staged.is_file() {
-            if required {
-                return Err(format!("{name} enthält `{binary}` nicht; nichts ersetzt"));
-            }
-            continue;
-        }
-        installed.push((binary, staged));
-    }
+    let installed = release_binaries(&unpacked, &name, &target, &release.version)?;
     for (binary, staged) in &installed {
         replace_binary(staged, &bindir.join(binary))?;
     }
@@ -436,6 +414,81 @@ fn install_release(
     }
     refresh_install_record(&bindir, home_override, record.as_ref());
     Ok(())
+}
+
+/// Validate the entire executable set before replacing anything. A manifest
+/// opts into layout v1 even on a pre-cutover tag, such as a local build.
+fn release_binaries(
+    unpacked: &Path,
+    archive: &str,
+    target: &str,
+    version: &str,
+) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    use std::io::Read as _;
+
+    let android = target.contains("android");
+    let linux = !android && target.contains("-linux-");
+    let layout_error =
+        || format!("{archive} enthält kein gültiges `{RELEASE_LAYOUT}`; nichts ersetzt");
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
+    let layout_path = unpacked.join(RELEASE_LAYOUT);
+    match std::fs::File::open(&layout_path) {
+        Ok(file) => {
+            let mut layout = Vec::new();
+            file.take(65)
+                .read_to_end(&mut layout)
+                .map_err(|_| layout_error())?;
+            required.push("harw-agent-runner");
+            if linux {
+                required.extend(["killer", "harw-job-exec", "harw-cloud-files"]);
+            }
+            match (linux, android, layout.as_slice()) {
+                (false, true, b"1 android\n")
+                | (true, false, b"1 linux-minimal\n" | b"1 linux-custom\n") => {}
+                (true, false, b"1 linux-product\n" | b"1 linux-custom-terminal-command\n") => {
+                    required.extend([TERMINAL_LAUNCHER, COMMAND_LAUNCHER]);
+                }
+                (true, false, b"1 linux-custom-terminal\n") => required.push(TERMINAL_LAUNCHER),
+                (true, false, b"1 linux-custom-command\n") => required.push(COMMAND_LAUNCHER),
+                _ => return Err(layout_error()),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let core = version.split(['-', '+']).next().unwrap_or(version);
+            if compare_versions(core, RELEASE_LAYOUT_CUTOVER).is_some_and(|order| order.is_ge()) {
+                return Err(layout_error());
+            }
+            if linux {
+                required.extend(["killer", "harw-job-exec"]);
+                optional.push("harw-cloud-files");
+            }
+            optional.push("harw-agent-runner");
+        }
+        Err(_) => return Err(layout_error()),
+    }
+
+    let mut binaries = Vec::new();
+    for binary in required {
+        let staged = unpacked.join(binary);
+        if !staged.is_file() {
+            return Err(format!(
+                "{archive} enthält `{binary}` nicht; nichts ersetzt"
+            ));
+        }
+        binaries.push((binary, staged));
+    }
+    binaries.extend(optional.into_iter().filter_map(|binary| {
+        let staged = unpacked.join(binary);
+        staged.is_file().then_some((binary, staged))
+    }));
+    let harw = unpacked.join("harw");
+    if !harw.is_file() {
+        return Err(format!("{archive} enthält `harw` nicht; nichts ersetzt"));
+    }
+    // Install the CLI after the helpers it references.
+    binaries.push(("harw", harw));
+    Ok(binaries)
 }
 
 /// Wo die Binaries nach dem Entpacken liegen: `release.yml` packt sie in
@@ -625,6 +678,68 @@ mod tests {
 
     fn record(source_dir: Option<PathBuf>, bindir: Option<PathBuf>) -> InstallRecord {
         InstallRecord::new(source_dir, bindir)
+    }
+
+    #[test]
+    fn product_layout_validates_before_replacement_and_backs_up_launchers() -> TestResult {
+        let stage = tempfile::tempdir()?;
+        let dest = tempfile::tempdir()?;
+        let target = "x86_64-unknown-linux-gnu";
+        let name = "test release";
+        for binary in [
+            "harw",
+            "killer",
+            "harw-job-exec",
+            "harw-cloud-files",
+            "harw-agent-runner",
+        ] {
+            std::fs::write(stage.path().join(binary), b"new")?;
+        }
+        assert!(release_binaries(stage.path(), name, target, "0.11.0").is_err());
+        assert!(release_binaries(stage.path(), name, target, "0.10.0").is_ok());
+
+        std::fs::write(stage.path().join(RELEASE_LAYOUT), b"1 linux-minimal\n")?;
+        let minimal = release_binaries(stage.path(), name, target, "0.11.0")?;
+        assert!(
+            minimal
+                .iter()
+                .all(|(binary, _)| !binary.ends_with("-launcher"))
+        );
+
+        std::fs::write(stage.path().join(RELEASE_LAYOUT), b"1 linux-product\n")?;
+        assert!(release_binaries(stage.path(), name, target, "0.10.0").is_err());
+        for launcher in [TERMINAL_LAUNCHER, COMMAND_LAUNCHER] {
+            std::fs::write(stage.path().join(launcher), b"new")?;
+            std::fs::write(dest.path().join(launcher), b"previous")?;
+        }
+        let binaries = release_binaries(stage.path(), name, target, "0.11.0")?;
+        for (binary, staged) in binaries {
+            replace_binary(&staged, &dest.path().join(binary))?;
+        }
+        for launcher in [TERMINAL_LAUNCHER, COMMAND_LAUNCHER] {
+            assert_eq!(std::fs::read(dest.path().join(launcher))?, b"new");
+            let old = dest.path().join(format!("{launcher}.old"));
+            assert_eq!(std::fs::read(&old)?, b"previous");
+            std::fs::rename(old, dest.path().join(launcher))?;
+            assert_eq!(std::fs::read(dest.path().join(launcher))?, b"previous");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn android_layout_consumes_only_android_binaries() -> TestResult {
+        let stage = tempfile::tempdir()?;
+        let target = "aarch64-linux-android";
+        for binary in ["harw", "harw-agent-runner", TERMINAL_LAUNCHER] {
+            std::fs::write(stage.path().join(binary), b"new")?;
+        }
+        std::fs::write(stage.path().join(RELEASE_LAYOUT), b"1 linux-minimal\n")?;
+        assert!(release_binaries(stage.path(), "android test", target, "0.11.0").is_err());
+        std::fs::write(stage.path().join(RELEASE_LAYOUT), b"1 android\n")?;
+        let binaries = release_binaries(stage.path(), "android test", target, "0.11.0")?;
+        let names: Vec<_> = binaries.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["harw-agent-runner", "harw"]);
+        Ok(())
     }
 
     #[test]

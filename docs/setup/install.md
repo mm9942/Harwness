@@ -53,14 +53,14 @@ install -Dm755 "harw-$tag-$target/harw" ~/.local/bin/harw
 install -Dm755 "harw-$tag-$target/killer" ~/.local/bin/killer
 install -Dm755 "harw-$tag-$target/harw-job-exec" ~/.local/bin/harw-job-exec
 install -Dm755 "harw-$tag-$target/harw-cloud-files" ~/.local/bin/harw-cloud-files
+install -Dm755 "harw-$tag-$target/harw-terminal-launcher" ~/.local/bin/harw-terminal-launcher
+install -Dm755 "harw-$tag-$target/harw-operator-command-launcher" ~/.local/bin/harw-operator-command-launcher
 install -Dm755 "harw-$tag-$target/harw-agent-runner" ~/.local/bin/harw-agent-runner
 ```
 
-The tarball holds one directory `harw-<tag>-<target>/` with `harw`,
-`killer`, `harw-job-exec` and `harw-cloud-files` (Linux helpers),
-`harw-agent-runner`, `LICENSE-MIT`,
-`LICENSE-APACHE` and `README.md`. The same steps, checksum included, in one
-line:
+The Linux product tarball holds one directory `harw-<tag>-<target>/` with
+the executables above, the `release-layout` manifest, `LICENSE-MIT`,
+`LICENSE-APACHE` and `README.md`. To verify and install in one step, run
 
 ```sh
 curl -fsSL https://get.harw.dev/harw/install.sh | bash -s -- --binary
@@ -92,13 +92,11 @@ local tarball; `make release-publish` refuses unverified publication.
 See [v0.10.0 release readiness](../releases/0.10.0-readiness.md) for the evidence
 limits and required gates.
 
-Current Linux release recipes enable the `onion` feature and include the
-`harw-cloud-files` administration helper. The binary and source release smokes
-execute its `--help` entry point after installation. Older archives without this
-helper remain installable; the installer identifies the missing helper. During
-`harw update`, an included helper receives the same atomic replacement and
-`.old` backup as the other executables. An older archive without it leaves an
-already installed helper in place.
+Starting with v0.11.0, binary installers require a `release-layout` manifest
+and every executable declared by that layout. The official Linux layout
+(`1 linux-product`) requires both launchers, the Cloud Files helper and
+the job trampoline. Pre-v0.11.0 archives without a manifest continue to
+use their existing installation and update rules.
 
 ### (b) Source installer
 
@@ -170,23 +168,38 @@ checkout:
 ```sh
 make install                 # release-build harw, Linux helpers and runner into ~/.local/bin
 make install BINDIR=/usr/local/bin   # or PREFIX=/usr/local (BINDIR wins if both are set)
-make install HARW_FEATURES=  # explicit build without embedded Arti
+make install HARW_FEATURES=  # explicitly disable optional CLI features
 ```
 
-Linux source builds enable Onion by default. `make release` independently chooses
-features for `RELEASE_TARGET`: Linux enables Onion, while experimental Android
-cross-builds use their existing feature set. `RELEASE_FEATURES=` explicitly
-disables optional CLI features for a custom release build. Run
-`harw-cloud-files --help` to list the local export-administration commands;
-an export still uses the
-configured source, private state directory and recipient grants.
+Linux source installs and native Linux release builds default to the
+`linux-product` CLI feature profile. It includes Onion Fleet and owner placement,
+pinned Onion sessions, terminal and fixed operator commands, Cloud Files and DoD
+client surfaces, and the EOP client. Run `harw features` to see which optional
+capabilities are compiled into the installed executable. The client entry points
+include `harw attach --host <alias>` from an interactive terminal,
+`harw terminal`, `harw command` and `harw cloud fleet`.
+
+The source installer honors `HARW_FEATURES` from its environment. For a
+local binary archive, `make release RELEASE_FEATURES=` selects the minimal
+CLI and omits the launchers. Custom feature selections include the launcher
+for each enabled Linux server capability. Experimental Android builds use a
+minimal default and only package `harw` and `harw-agent-runner`.
+
+Installers put the Linux helpers in the selected binary directory as ordinary
+mode-0755 files. The terminal and operator-command server routes need explicit
+launcher and broker configuration, dedicated non-root accounts, delegated
+cgroup v2 trees, trusted paths and current grants. For the host configuration
+and recovery requirements see [Terminal and operator command setup](../../harw-terminal/README.md).
+Cloud Files export administration uses the configured source, private state
+directory and recipient grants. Run `harw-cloud-files --help` for its local
+commands.
 
 `make help` lists every target:
 
 | Target | What it does |
 |---|---|
 | `help` | Lists targets (default goal) |
-| `build` | Release-build `harw`, Linux helpers (`killer`, `harw-job-exec`, `harw-cloud-files`) and the agent runner |
+| `build` | Release-build `harw`, the selected Linux helpers and the agent runner |
 | `install` | Build, then install the binaries into `BINDIR` |
 | `uninstall` | Remove the installed binaries (never touches `~/.harw`) |
 | `service` | Install and enable the user systemd services (`harw serve`, `harw gateway`) |
@@ -302,11 +315,12 @@ harw update --dismiss  # hide the start notice for the known newest version
 - **Release first.** It asks the GitHub API for the latest release
   (`HARW_UPDATE_API` overrides the endpoint). If that release is newer, it
   downloads `harw-<tag>-<target>.tar.gz` and `SHA256SUMS`, refuses the
-  tarball unless its checksum matches, and replaces `harw`, `killer`,
-  `harw-job-exec` and (if included) `harw-cloud-files` and `harw-agent-runner`
-  in the directory recorded in
-  `~/.harw/install.toml` (else next to the running `harw`). The previous
-  binaries stay as `<name>.old`.
+  tarball unless its checksum and executable set match the release contract,
+  and replaces the included executables in the directory recorded in
+  `~/.harw/install.toml` (else next to the running `harw`). Each replaced
+  executable, including both launchers, keeps its previous version as
+  `<name>.old`. To roll back, quiesce the relevant processes and restore
+  the prior CLI and the matching backups of its replaced helpers.
 - **Otherwise from source.** With no published release it updates the
   source directory `make install` recorded: a Git checkout with
   `git pull --ff-only` and `make install`, a source archive by re-running
@@ -342,7 +356,8 @@ Nothing under `~/.harw` is ever silently overwritten once you've edited it.
 make uninstall        # removes harw, Linux helpers and runner from BINDIR
 # or, if installed via scripts/install.sh:
 rm "$HARW_INSTALL_DIR/harw" "$HARW_INSTALL_DIR/killer" "$HARW_INSTALL_DIR/harw-job-exec" \
-   "$HARW_INSTALL_DIR/harw-cloud-files" "$HARW_INSTALL_DIR/harw-agent-runner"   # default $HOME/.local/bin
+   "$HARW_INSTALL_DIR/harw-cloud-files" "$HARW_INSTALL_DIR/harw-agent-runner" \
+   "$HARW_INSTALL_DIR/harw-terminal-launcher" "$HARW_INSTALL_DIR/harw-operator-command-launcher"
 ```
 
 `~/.harw` (config, agent state, logs, credentials) is **kept** — uninstalling

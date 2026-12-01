@@ -40,7 +40,7 @@ help:
 	@echo "HARW — available targets:"
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@echo ""
-	@echo "Variables: CARGO, PREFIX, BINDIR (default $(HOME)/.local/bin), HARW_FEATURES (default: onion)"
+	@echo "Variables: CARGO, PREFIX, BINDIR (default $(HOME)/.local/bin), HARW_FEATURES (Linux default: linux-product)"
 
 clippy-tests: ## Canonical verification: clippy (incl. tests, -D warnings) + test suite + gates
 	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings
@@ -67,20 +67,31 @@ check: ## Fast type check of the whole workspace
 # harw-job-exec is the job sandbox trampoline (Landlock, cgroup join,
 # rlimits; PL-97 E1). The job runtime looks for it next to the running
 # harw, so it is built and installed next to harw; it only works on Linux.
+HOST_OS := $(shell uname -s)
 HOST_IS_ANDROID := $(filter Android,$(shell uname -o 2>/dev/null))
-HOST_BINS = --bin harw $(if $(HOST_IS_ANDROID),,--bin killer --bin harw-job-exec --bin harw-cloud-files)
-# A literal comma inside $(if ...) arguments.
+HOST_IS_LINUX := $(if $(HOST_IS_ANDROID),,$(filter Linux,$(HOST_OS)))
+LINUX_HELPERS := killer harw-job-exec harw-cloud-files
+LINUX_HELPER_PACKAGES := harw-killer harw-job-exec harw-cloud-files
+
 comma := ,
-
-# Optional harw-cli cargo features of the gateway. `onion` (embedded arti) lets the
-# gateway publish a Tor onion service for the phone's "Tor (.onion)" route; it is on
-# by default off Android. `make install HARW_FEATURES=` builds without it.
-HARW_FEATURES ?= $(if $(HOST_IS_ANDROID),,onion)
-HARW_FEATURE_FLAGS = $(if $(strip $(HARW_FEATURES)),--features $(subst $(space),$(comma),$(foreach f,$(strip $(HARW_FEATURES)),harw-cli/$(f))))
 space := $() $()
+features = $(strip $(subst $(comma),$(space),$(1)))
+feature_flags = $(if $(1),--features $(subst $(space),$(comma),$(addprefix harw-cli/,$(1))))
+has_terminal = $(filter linux-product onion-terminal,$(1))
+has_command = $(filter linux-product onion-operator-command onion-fleet-process,$(1))
+launchers = $(if $(call has_terminal,$(1)),harw-terminal-launcher) $(if $(call has_command,$(1)),harw-operator-command-launcher)
+linux_packages = $(LINUX_HELPER_PACKAGES) $(if $(strip $(call launchers,$(1))),harw-terminal)
+linux_custom_layout = linux-custom$(if $(call has_terminal,$(1)),-terminal)$(if $(call has_command,$(1)),-command)
+linux_release_layout = $(if $(1),$(if $(filter-out linux-product,$(1)),$(call linux_custom_layout,$(1)),linux-product),linux-minimal)
 
-build: ## Release-build harw (HARW_FEATURES, default onion), Linux helpers and the agent runner
-	$(CARGO) build --release $(HOST_BINS) $(HARW_FEATURE_FLAGS)
+# Preserve explicitly empty HARW_FEATURES and RELEASE_FEATURES.
+HARW_FEATURES ?= $(if $(HOST_IS_LINUX),linux-product)
+HOST_FEATURES = $(call features,$(HARW_FEATURES))
+HOST_BINS = harw $(if $(HOST_IS_LINUX),$(LINUX_HELPERS) $(call launchers,$(HOST_FEATURES)))
+HOST_PACKAGES = harw-cli $(if $(HOST_IS_LINUX),$(call linux_packages,$(HOST_FEATURES)))
+
+build: ## Release-build harw (HARW_FEATURES, Linux default linux-product), its helpers and the agent runner
+	$(CARGO) build --release $(addprefix -p ,$(HOST_PACKAGES)) $(addprefix --bin ,$(HOST_BINS)) $(call feature_flags,$(HOST_FEATURES))
 	$(CARGO) build --profile release-runner --bin harw-agent-runner
 
 # HARW_HOME follows the same default the Rust side uses (harw-home::paths,
@@ -105,14 +116,13 @@ release-apk: ## Build the Android app, bump the version (VERSION=x.y.z to pin) a
 	mobile/scripts/release-apk $(if $(VERSION),--version $(VERSION)) $(if $(NOTES),--notes "$(NOTES)") $(RELEASE_ARGS)
 
 install: build ## Install harw, Linux helpers and the agent runner into BINDIR (default ~/.local/bin)
-	install -Dm755 target/release/harw $(BINDIR)/harw
-	$(if $(HOST_IS_ANDROID),,install -Dm755 target/release/killer $(BINDIR)/killer)
-	$(if $(HOST_IS_ANDROID),,install -Dm755 target/release/harw-job-exec $(BINDIR)/harw-job-exec)
-	$(if $(HOST_IS_ANDROID),,install -Dm755 target/release/harw-cloud-files $(BINDIR)/harw-cloud-files)
+	@set -e; for binary in $(HOST_BINS); do \
+		install -Dm755 "target/release/$$binary" "$(BINDIR)/$$binary"; \
+	done
 	install -Dm755 target/release-runner/harw-agent-runner $(BINDIR)/harw-agent-runner
 	install -Dm755 target/release-runner/harw-agent-runner \
 		"$(HARW_HOME)/bin/.runners/$(HARW_HOST_TARGET)/$(HARW_VERSION)/harw-agent-runner"
-	@echo "Installed $(BINDIR)/harw, $(if $(HOST_IS_ANDROID),,$(BINDIR)/killer$(comma) $(BINDIR)/harw-job-exec$(comma) $(BINDIR)/harw-cloud-files and )$(BINDIR)/harw-agent-runner"
+	@echo "Installed into $(BINDIR): $(strip $(HOST_BINS)) harw-agent-runner"
 	@echo "Runner copy: $(HARW_HOME)/bin/.runners/$(HARW_HOST_TARGET)/$(HARW_VERSION)/harw-agent-runner"
 	@case ":$$PATH:" in \
 		*":$(BINDIR):"*) ;; \
@@ -129,28 +139,31 @@ RELEASE_TARGET ?= $(HARW_HOST_TARGET)
 RELEASE_TAG ?= v$(HARW_VERSION)
 DIST ?= dist
 
-# killer needs Linux procfs and pidfd; Android targets build harw only.
-# harw-job-exec (job sandbox trampoline) ships next to harw like killer.
-RELEASE_PACKAGES = -p harw-cli $(if $(findstring android,$(RELEASE_TARGET)),,-p harw-killer -p harw-job-exec -p harw-cloud-files)
-# A cross build follows its target, not the build host's HARW_FEATURES default.
-# Override RELEASE_FEATURES= for an explicitly Arti-free release.
-RELEASE_FEATURES ?= $(if $(findstring android,$(RELEASE_TARGET)),,onion)
-RELEASE_FEATURE_FLAGS = $(if $(strip $(RELEASE_FEATURES)),--features $(subst $(space),$(comma),$(foreach f,$(strip $(RELEASE_FEATURES)),harw-cli/$(f))))
+# A cross build follows its target. The archive layout records which
+# launcher binaries the target's CLI features need.
+RELEASE_IS_ANDROID = $(findstring android,$(RELEASE_TARGET))
+RELEASE_IS_LINUX = $(if $(RELEASE_IS_ANDROID),,$(findstring -linux-,$(RELEASE_TARGET)))
+RELEASE_FEATURES ?= $(if $(RELEASE_IS_LINUX),linux-product)
+TARGET_FEATURES = $(call features,$(RELEASE_FEATURES))
+RELEASE_BINS = harw $(if $(RELEASE_IS_LINUX),$(LINUX_HELPERS) $(call launchers,$(TARGET_FEATURES)))
+RELEASE_PACKAGES = harw-cli $(if $(RELEASE_IS_LINUX),$(call linux_packages,$(TARGET_FEATURES)))
+RELEASE_LAYOUT = $(if $(RELEASE_IS_ANDROID),android,$(call linux_release_layout,$(TARGET_FEATURES)))
 
 release: ## Build and package a release tarball + SHA256SUMS into $(DIST)/ (RELEASE_TARGET, RELEASE_TAG)
-	$(CARGO) build --release --locked $(RELEASE_PACKAGES) $(RELEASE_FEATURE_FLAGS) --target $(RELEASE_TARGET)
+	$(if $(or $(RELEASE_IS_LINUX),$(RELEASE_IS_ANDROID)),,$(error release packaging supports Linux and Android targets))
+	$(CARGO) build --release --locked $(addprefix -p ,$(RELEASE_PACKAGES)) $(addprefix --bin ,$(RELEASE_BINS)) $(call feature_flags,$(TARGET_FEATURES)) --target $(RELEASE_TARGET)
 	$(CARGO) build --profile release-runner --locked -p harw-agent-runner --target $(RELEASE_TARGET)
-	scripts/package-release.sh $(RELEASE_TAG) $(RELEASE_TARGET) $(DIST)
+	scripts/package-release.sh "$(RELEASE_TAG)" "$(RELEASE_TARGET)" "$(DIST)" "$(RELEASE_LAYOUT)"
 
 release-publish: ## Refuse unverified publication; use the guarded Release workflow
 	@echo "Publication disabled here: use Release workflow_dispatch with publish=true and exact-commit CI evidence." >&2
 	@exit 1
 
 uninstall: ## Remove harw and its helpers from BINDIR, plus the regenerable agent-build cache
-	rm -f $(BINDIR)/harw $(BINDIR)/killer $(BINDIR)/harw-job-exec $(BINDIR)/harw-cloud-files $(BINDIR)/harw-agent-runner
+	rm -f $(addprefix $(BINDIR)/,harw $(LINUX_HELPERS) $(call launchers,linux-product) harw-agent-runner)
 	rm -rf "$${HARW_HOME:-$$HOME/.harw}/cache/agent-builds"
 	rm -f "$${HARW_HOME:-$$HOME/.harw}/install.toml"
-	@echo "Removed $(BINDIR)/harw, killer, harw-job-exec, harw-cloud-files, harw-agent-runner and the agent-build cache (the rest of ~/.harw was left untouched)"
+	@echo "Removed Harwness executables from $(BINDIR) and the agent-build cache"
 
 service: install ## Install and enable the user systemd services, incl. the gateway
 	$(BINDIR)/harw service install

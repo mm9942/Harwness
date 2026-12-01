@@ -403,6 +403,8 @@ pub enum Command {
     Init,
     /// Richtet Anbieter, Modell und optional einen Kanal Schritt für Schritt ein.
     Onboard,
+    /// Listet die einkompilierten optionalen Onion-Funktionen, unabhängig von der Host-Konfiguration.
+    Features,
     /// Prüft Konfiguration und Verweise auf Fehler.
     Doctor {
         /// Statt der Home-Konfiguration genau dieses Verzeichnis prüfen.

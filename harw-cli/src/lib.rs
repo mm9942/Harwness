@@ -644,8 +644,8 @@ pub fn main_entry() -> ExitCode {
         return ExitCode::from(2);
     }
     let tui_active = starts_tui(&cli);
-    let logging = if matches!(&cli.command, Some(Command::Cloud { .. })) {
-        // Offline policy inspection reads only its explicit file, not the home.
+    let logging = if matches!(&cli.command, Some(Command::Cloud { .. } | Command::Features)) {
+        // These commands do not need the home logging configuration.
         harw_config::LoggingSection::default()
     } else {
         load_logging_section(cli.global.home.clone(), tui_active).unwrap_or_default()
@@ -773,6 +773,7 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Channel { .. } => "channel",
             Command::Init => "init",
             Command::Onboard => "onboard",
+            Command::Features => "features",
             Command::Doctor { .. } => "doctor",
             Command::Update { .. } => "update",
             Command::Device { .. } => "device",
@@ -959,6 +960,65 @@ fn run_debug_classify(input: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Public compile-time capabilities of this executable. They say nothing
+/// about runtime policy, grants, or the readiness of any listener.
+fn compiled_features() -> impl Iterator<Item = &'static str> {
+    [
+        (
+            "linux-product",
+            cfg!(all(target_os = "linux", feature = "linux-product")),
+        ),
+        ("onion", cfg!(all(target_os = "linux", feature = "onion"))),
+        (
+            "direct-owner-placement",
+            cfg!(all(target_os = "linux", feature = "direct-owner-placement")),
+        ),
+        ("eop-client", cfg!(feature = "eop-client")),
+        ("onion-dod-client", cfg!(feature = "onion-dod-client")),
+        (
+            "onion-files-client",
+            cfg!(all(unix, feature = "onion-files-client")),
+        ),
+        (
+            "onion-fleet",
+            cfg!(all(target_os = "linux", feature = "onion-fleet")),
+        ),
+        (
+            "onion-fleet-process",
+            cfg!(all(target_os = "linux", feature = "onion-fleet-process")),
+        ),
+        (
+            "onion-operator-command",
+            cfg!(all(target_os = "linux", feature = "onion-operator-command")),
+        ),
+        (
+            "onion-operator-command-client",
+            cfg!(all(unix, feature = "onion-operator-command-client")),
+        ),
+        (
+            "onion-terminal",
+            cfg!(all(target_os = "linux", feature = "onion-terminal")),
+        ),
+        (
+            "onion-terminal-client",
+            cfg!(all(unix, feature = "onion-terminal-client")),
+        ),
+        (
+            "owner-placement-hub",
+            cfg!(all(target_os = "linux", feature = "owner-placement-hub")),
+        ),
+        (
+            "owner-placement-hub-onion",
+            cfg!(all(
+                target_os = "linux",
+                feature = "owner-placement-hub-onion"
+            )),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, enabled)| enabled.then_some(name))
+}
+
 /// Routet den geparsten Command; ohne Subcommand startet der Chat.
 fn dispatch(cli: Cli) -> Result<(), String> {
     let Cli {
@@ -973,6 +1033,12 @@ fn dispatch(cli: Cli) -> Result<(), String> {
 
     match command {
         None => run_chat_entry(&global, root_chat),
+        Some(Command::Features) => {
+            for name in compiled_features() {
+                println!("{name}");
+            }
+            Ok(())
+        }
         Some(Command::Chat(args)) => run_chat_entry(&global, args),
         Some(Command::Exec(args)) => run_chat_entry(
             &global,
@@ -1314,6 +1380,7 @@ fn run_startup_migrations(
         }
         Some(
             Command::Init
+            | Command::Features
             | Command::Classify { .. }
             | Command::Run { .. }
             | Command::Debug { .. }

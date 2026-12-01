@@ -325,6 +325,8 @@ pub fn validate_release_archive(gz: &[u8], root: &str) -> Result<(), ReleaseErro
     }
     let mut offset = 0usize;
     let mut entries = 0usize;
+    let mut layout_seen = false;
+    let layout_member = format!("{root}/release-layout");
     while offset + 512 <= tar.len() {
         let header = &tar[offset..offset + 512];
         if header.iter().all(|byte| *byte == 0) {
@@ -367,6 +369,9 @@ pub fn validate_release_archive(gz: &[u8], root: &str) -> Result<(), ReleaseErro
             return Err(unsafe_archive(format!(
                 "`{path}` enthält ein unzulässiges Segment"
             )));
+        }
+        if trimmed == layout_member && std::mem::replace(&mut layout_seen, true) {
+            return Err(unsafe_archive("mehr als ein Release-Layout".to_owned()));
         }
         entries += 1;
         let data_blocks = usize::try_from(size.div_ceil(512))
@@ -483,6 +488,20 @@ mod tests {
         let empty = gz_archive(&[])?;
         assert!(matches!(
             validate_release_archive(&empty, ROOT),
+            Err(ReleaseError::UnsafeArchive(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_release_archive_rejects_duplicate_release_layout() -> TestResult {
+        let member = format!("{ROOT}/release-layout");
+        let archive = gz_archive(&[
+            tar_entry(&member, b'0', b"1 linux-product\n"),
+            tar_entry(&member, b'0', b"1 linux-minimal\n"),
+        ])?;
+        assert!(matches!(
+            validate_release_archive(&archive, ROOT),
             Err(ReleaseError::UnsafeArchive(_))
         ));
         Ok(())

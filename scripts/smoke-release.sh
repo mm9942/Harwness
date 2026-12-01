@@ -9,6 +9,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/mirror/$tag" "$work/home" "$work/bin"
 name="harw-$tag-$target.tar.gz"
 cp "$dist/$name" "$work/mirror/$tag/"
+[ "$(tar -xOzf "$dist/$name" "${name%.tar.gz}/release-layout")" = '1 linux-product' ]
 (cd "$work/mirror/$tag" && sha256sum "$name" > SHA256SUMS)
 printf '%s\n' "$tag" > "$work/mirror/latest"
 # HOME is isolated for installer PATH setup; no operator files are touched.
@@ -18,7 +19,7 @@ env HOME="$work/home" HARW_HOME="$work/home/.harw" \
   bash scripts/install.sh --binary
 "$work/bin/harw" --version | grep -F "${tag#v}"
 "$work/bin/harw" --help >/dev/null
-"$work/bin/harw-cloud-files" --help >/dev/null
+bash scripts/smoke-linux-product.sh "$work/bin"
 "$work/bin/harw-agent-runner" --capabilities > "$work/capabilities.json"
 python3 -m json.tool "$work/capabilities.json" >/dev/null
 export HARW_HOME="$work/home/.harw"
