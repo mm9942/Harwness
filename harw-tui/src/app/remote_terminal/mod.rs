@@ -24,6 +24,10 @@ use super::terminal::TerminalGuard;
 
 mod keyboard;
 mod screen;
+mod workspace;
+
+pub(crate) use workspace::{Capture, Workspace, toggle_key};
+pub use workspace::{TerminalConnectionFactory, TerminalSource};
 
 /// The session status and local input certainty when the surface closes normally.
 pub struct TerminalViewOutcome {
@@ -42,7 +46,7 @@ pub fn local_size() -> io::Result<TerminalSize> {
     Ok(content_size(cols, rows))
 }
 
-fn content_size(cols: u16, rows: u16) -> TerminalSize {
+pub(crate) fn content_size(cols: u16, rows: u16) -> TerminalSize {
     TerminalSize {
         rows: rows.saturating_sub(2).clamp(1, MAX_TERMINAL_DIMENSION),
         cols: cols.clamp(1, MAX_TERMINAL_DIMENSION),
@@ -64,16 +68,13 @@ pub async fn run(
     let mut hangup = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
     let mut guard = TerminalGuard::enter().map_err(|error| error.to_string())?;
     let _flush = FlushInput;
-    let mut surface = Surface {
-        parser: screen::parser(attached.size),
-        caption: crate::sanitize::sanitize_inline(caption),
-        desired_size: size,
-        attempted_size: attached.size,
-        input: Vec::new(),
-        max_input: connection.limits().max_block_bytes as usize,
-        notice: initial_notice(*output_offset),
-        detach: false,
-    };
+    let mut surface = Surface::new(
+        attached,
+        size,
+        caption,
+        connection.limits().max_block_bytes as usize,
+        *output_offset,
+    );
     let outcome = tokio::select! {
         result = surface.drive(&mut guard, connection, output_offset) => result,
         _ = interrupt.recv() => Err("local interrupt ended the attachment".into()),
@@ -103,14 +104,35 @@ impl Drop for FlushInput {
     fn drop(&mut self) {
         // Clear keystrokes or paste queued during teardown before restoring
         // the local tty, where a different program may immediately read stdin.
-        let _ = tcflush(io::stdin(), QueueSelector::IFlush);
+        flush_local_input();
     }
 }
 
+pub(crate) fn flush_local_input() {
+    let _ = tcflush(io::stdin(), QueueSelector::IFlush);
+}
+
 enum Pending {
-    Input(usize),
+    Input { sent: usize, retained: bool },
     Resize,
     Detach,
+}
+
+enum Action {
+    Input(Vec<u8>),
+    Resize(TerminalSize),
+    Detach,
+}
+
+impl Action {
+    async fn send(self, connection: &mut TerminalConnection) -> Result<(), String> {
+        match self {
+            Self::Input(bytes) => connection.send_input(&bytes).await,
+            Self::Resize(size) => connection.begin_resize(size).await,
+            Self::Detach => connection.begin_detach().await,
+        }
+        .map_err(|error| error.to_string())
+    }
 }
 
 struct Surface {
@@ -122,9 +144,30 @@ struct Surface {
     max_input: usize,
     notice: String,
     detach: bool,
+    parsed_offset: u64,
 }
 
 impl Surface {
+    fn new(
+        snapshot: &TerminalSnapshot,
+        desired_size: TerminalSize,
+        caption: &str,
+        max_input: usize,
+        output_offset: u64,
+    ) -> Self {
+        Self {
+            parser: screen::parser(snapshot.size),
+            caption: crate::sanitize::sanitize_inline(caption),
+            desired_size,
+            attempted_size: snapshot.size,
+            input: Vec::new(),
+            max_input,
+            notice: initial_notice(output_offset),
+            detach: false,
+            parsed_offset: output_offset,
+        }
+    }
+
     async fn drive(
         &mut self,
         guard: &mut TerminalGuard,
@@ -133,94 +176,109 @@ impl Surface {
     ) -> Result<TerminalViewOutcome, String> {
         let mut events = EventStream::new();
         let mut pending = None;
-        let mut rendered_offset = *output_offset;
         loop {
             guard
                 .terminal()
                 .draw(|frame| self.draw(frame))
-                .map_err(|err| err.to_string())?;
-            *output_offset = rendered_offset;
-            if pending.is_none() {
-                pending = self.submit(connection).await?;
+                .map_err(|error| error.to_string())?;
+            *output_offset = self.parsed_offset;
+            if pending.is_none()
+                && let Some((kind, action)) = self.next_action()
+            {
+                action.send(connection).await?;
+                pending = Some(kind);
             }
             tokio::select! {
                 event = events.next() => {
-                    let event = event.ok_or("local terminal input ended")?.map_err(|err| err.to_string())?;
+                    let event = event.ok_or("local terminal input ended")?.map_err(|error| error.to_string())?;
                     self.on_local(event);
                 }
-                event = connection.next_event() => match event.map_err(|error| error.to_string())? {
-                    TerminalEvent::Output(block) => {
-                        self.parser.process(&block.bytes);
-                        rendered_offset = block.offset.saturating_add(block.bytes.len() as u64);
+                event = connection.next_event() => {
+                    if let Some(outcome) = self.on_remote(event.map_err(|error| error.to_string())?, &mut pending)? {
+                        return Ok(outcome);
                     }
-                    TerminalEvent::OutputGap { from, to } => {
-                        let (rows, cols) = self.parser.screen().size();
-                        self.parser = screen::parser(TerminalSize { rows, cols });
-                        self.notice = format!("Output gap {from}…{to} · F12 Detach");
-                        rendered_offset = to;
-                    }
-                    TerminalEvent::InputConsumed { bytes, .. } => {
-                        if !matches!(pending.take(), Some(Pending::Input(sent)) if bytes <= sent) {
-                            return Err("unexpected terminal input acknowledgment".into());
-                        }
-                        self.input.drain(..bytes);
-                    }
-                    TerminalEvent::Resized(size) => {
-                        self.parser.set_size(size.rows, size.cols);
-                        pending = None;
-                    }
-                    TerminalEvent::Detached(snapshot) | TerminalEvent::State(snapshot) => {
-                        return Ok(TerminalViewOutcome {
-                            snapshot,
-                            unconfirmed_input: matches!(pending, Some(Pending::Input(_))),
-                        });
-                    }
-                    TerminalEvent::Refused(code) => match pending.take() {
-                        Some(Pending::Input(sent)) => {
-                            self.input.drain(..sent);
-                            self.notice = if code == Refusal::Backpressure {
-                                "Input discarded because the remote PTY was busy · F12 Detach".into()
-                            } else {
-                                format!("Input refused ({code}) · F12 Detach")
-                            };
-                        }
-                        Some(Pending::Resize) => self.notice = format!("Resize refused ({code}) · F12 Detach"),
-                        _ => return Err(code.to_string()),
-                    },
-                    _ => return Err("unexpected remote terminal event".into()),
                 }
             }
         }
     }
 
-    async fn submit(
-        &mut self,
-        connection: &mut TerminalConnection,
-    ) -> Result<Option<Pending>, String> {
-        let pending = if self.detach {
+    fn next_action(&mut self) -> Option<(Pending, Action)> {
+        if self.detach {
             self.input.clear();
-            connection
-                .begin_detach()
-                .await
-                .map_err(|error| error.to_string())?;
-            Some(Pending::Detach)
+            Some((Pending::Detach, Action::Detach))
         } else if self.desired_size != self.attempted_size {
             self.attempted_size = self.desired_size;
-            connection
-                .begin_resize(self.desired_size)
-                .await
-                .map_err(|error| error.to_string())?;
-            Some(Pending::Resize)
+            Some((Pending::Resize, Action::Resize(self.desired_size)))
         } else if self.input.is_empty() {
             None
         } else {
-            connection
-                .send_input(&self.input)
-                .await
-                .map_err(|error| error.to_string())?;
-            Some(Pending::Input(self.input.len()))
-        };
-        Ok(pending)
+            Some((
+                Pending::Input {
+                    sent: self.input.len(),
+                    retained: true,
+                },
+                Action::Input(self.input.clone()),
+            ))
+        }
+    }
+
+    fn clear_input(&mut self, pending: &mut Option<Pending>) {
+        self.input.clear();
+        if let Some(Pending::Input { retained, .. }) = pending {
+            *retained = false;
+        }
+    }
+
+    fn on_remote(
+        &mut self,
+        event: TerminalEvent,
+        pending: &mut Option<Pending>,
+    ) -> Result<Option<TerminalViewOutcome>, String> {
+        match event {
+            TerminalEvent::Output(block) => {
+                self.parser.process(&block.bytes);
+                self.parsed_offset = block.offset.saturating_add(block.bytes.len() as u64);
+            }
+            TerminalEvent::OutputGap { from, to } => {
+                let (rows, cols) = self.parser.screen().size();
+                self.parser = screen::parser(TerminalSize { rows, cols });
+                self.notice = format!("Output gap {from}…{to} · F12 Detach");
+                self.parsed_offset = to;
+            }
+            TerminalEvent::InputConsumed { bytes, .. } => match pending.take() {
+                Some(Pending::Input { sent, retained }) if bytes <= sent => {
+                    if retained {
+                        self.input.drain(..bytes);
+                    }
+                }
+                _ => return Err("unexpected terminal input acknowledgment".into()),
+            },
+            TerminalEvent::Resized(size) => {
+                self.parser.set_size(size.rows, size.cols);
+                *pending = None;
+            }
+            TerminalEvent::Detached(snapshot) | TerminalEvent::State(snapshot) => {
+                return Ok(Some(TerminalViewOutcome {
+                    snapshot,
+                    unconfirmed_input: matches!(pending, Some(Pending::Input { .. })),
+                }));
+            }
+            TerminalEvent::Refused(code) => match pending.take() {
+                Some(Pending::Input { sent, retained }) if code == Refusal::Backpressure => {
+                    if retained {
+                        self.input.drain(..sent);
+                    }
+                    self.notice =
+                        "Input discarded because the remote PTY was busy · F12 Detach".into();
+                }
+                Some(Pending::Resize) => {
+                    self.notice = format!("Resize refused ({code}) · F12 Detach")
+                }
+                _ => return Err(code.to_string()),
+            },
+            _ => return Err("unexpected remote terminal event".into()),
+        }
+        Ok(None)
     }
 
     fn on_local(&mut self, event: Event) {
@@ -291,7 +349,10 @@ impl Surface {
     }
 
     fn draw(&self, frame: &mut Frame<'_>) {
-        let area = frame.area();
+        self.draw_in(frame, frame.area());
+    }
+
+    fn draw_in(&self, frame: &mut Frame<'_>, area: Rect) {
         if area.height == 0 {
             return;
         }
@@ -324,5 +385,53 @@ impl Surface {
             Paragraph::new(self.display_notice()).style(Style::default().fg(Color::Cyan)),
             Rect::new(area.x, area.bottom() - 1, area.width, 1),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_session_remote::terminal::{TerminalHandle, TerminalState};
+
+    #[test]
+    fn switching_away_discards_the_suffix_of_an_outstanding_input_block() -> Result<(), String> {
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let snapshot = TerminalSnapshot {
+            handle: TerminalHandle {
+                id: "11111111111111111111111111111111".into(),
+                epoch: 1,
+            },
+            profile: "test".into(),
+            open_request_id: "22222222222222222222222222222222".into(),
+            state: TerminalState::Attached,
+            size,
+            input_offset: 0,
+            output_start: 0,
+            output_end: 0,
+            exit_code: None,
+            signal: None,
+        };
+        let mut screen = Surface::new(&snapshot, size, "node", 128, 0);
+        screen.queue(b"before switching");
+        let mut pending = screen.next_action().map(|(pending, _)| pending);
+        screen.clear_input(&mut pending);
+        screen.queue(b"after returning");
+        assert!(
+            screen
+                .on_remote(
+                    TerminalEvent::InputConsumed {
+                        offset: 2,
+                        bytes: 2
+                    },
+                    &mut pending
+                )?
+                .is_none()
+        );
+        let Some((Pending::Input { sent, .. }, Action::Input(bytes))) = screen.next_action() else {
+            return Err("expected fresh focused input".into());
+        };
+        assert_eq!(sent, b"after returning".len());
+        assert_eq!(bytes, b"after returning");
+        Ok(())
     }
 }

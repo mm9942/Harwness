@@ -11,7 +11,7 @@ rust-version.workspace = true
 [features]
 onion-terminal = [
     "dep:harw-session-remote", "harw-session-remote/terminal", "dep:vt100",
-    "dep:futures-util", "rustix/termios", "crossterm/event-stream", "tokio/signal",
+    "dep:futures-util", "rustix/termios", "crossterm/event-stream", "tokio/rt-multi-thread", "tokio/signal",
 ]
 
 [dependencies]

@@ -1,7 +1,9 @@
 //! Composition of terminal CLI commands with the selected enrolled profile.
 
-use std::io::{self, Write as _};
+use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use harw_node_transport::{TranscriptWrappedVerifier, node_key_fingerprint};
@@ -11,28 +13,70 @@ use harw_session_remote::terminal::{
 use harw_session_remote::{
     ConnectCancellation, ConnectionProfile, OnionClientConfig, OnionConnector,
 };
-use harw_tui::app::remote_terminal;
+use harw_tui::app::remote_terminal::{self, TerminalConnectionFactory, TerminalSource};
+use tokio::sync::OnceCell;
 
 use crate::attach_cmd::{NodeRoute, Target, load_node_identity, resolve_target};
 use crate::cli::{AttachArgs, TerminalAction, TerminalArgs};
 
-struct TerminalTarget {
+struct TerminalEnrollment {
     home: PathBuf,
     local_profile: String,
     pin_directory: PathBuf,
     pins: String,
-    profile: ConnectionProfile,
     connector: OnionConnector,
 }
 
-impl TerminalTarget {
-    async fn new(target: Target, home: PathBuf) -> Result<Self, String> {
-        let (alias, endpoint, expected_node) = require_onion(target)?;
-        let local_profile = harw_home::active_profile_name(&home);
+impl TerminalEnrollment {
+    async fn load(home: PathBuf, local_profile: String) -> Result<Self, String> {
         let pin_directory =
             crate::session_serve_remote::remote_state_dir_for_profile(&home, &local_profile)?;
         let pins = read_pins(&pin_directory)?;
-        let pin = pins
+        let local = load_node_identity(&home, &local_profile).await?;
+        let (peers, _) = crate::session_listener::parse_peers(&pins);
+        let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
+        let tor_root = pin_directory.join("terminal-tor-client");
+        let state = tor_root.join("state");
+        let cache = tor_root.join("cache");
+        for path in [&tor_root, &state, &cache] {
+            crate::session_serve::private_dir(path)?;
+        }
+        let connector =
+            OnionConnector::launch(local, verifier, &OnionClientConfig::new(state, cache))
+                .map_err(|error| error.to_string())?;
+        Ok(Self {
+            home,
+            local_profile,
+            pin_directory,
+            pins,
+            connector,
+        })
+    }
+
+    fn require_same_identity(&self) -> Result<(), String> {
+        if harw_home::active_profile_name(&self.home) != self.local_profile
+            || read_pins(&self.pin_directory)? != self.pins
+        {
+            return Err(
+                "enrolled profile or peer pins changed during the terminal operation".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+struct TerminalTarget {
+    profile: ConnectionProfile,
+    enrollment: Arc<TerminalEnrollment>,
+}
+
+impl TerminalTarget {
+    fn new(
+        (alias, endpoint, expected_node): (String, String, String),
+        enrollment: Arc<TerminalEnrollment>,
+    ) -> Result<Self, String> {
+        let pin = enrollment
+            .pins
             .lines()
             .map(str::trim)
             .filter_map(|line| line.split_once('|'))
@@ -52,49 +96,82 @@ impl TerminalTarget {
         if node_key_fingerprint(profile.public_key()).is_none() {
             return Err("selected host has an invalid pinned key".into());
         }
-        let local = load_node_identity(&home, &local_profile).await?;
-        let (peers, _) = crate::session_listener::parse_peers(&pins);
-        let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
-        let tor_root = pin_directory.join("terminal-tor-client");
-        let state = tor_root.join("state");
-        let cache = tor_root.join("cache");
-        for path in [&tor_root, &state, &cache] {
-            crate::session_serve::private_dir(path)?;
-        }
-        let connector =
-            OnionConnector::launch(local, verifier, &OnionClientConfig::new(state, cache))
-                .map_err(|error| error.to_string())?;
         Ok(Self {
-            home,
-            local_profile,
-            pin_directory,
-            pins,
             profile,
-            connector,
+            enrollment,
         })
     }
 
-    fn require_same_identity(&self) -> Result<(), String> {
-        if harw_home::active_profile_name(&self.home) != self.local_profile
-            || read_pins(&self.pin_directory)? != self.pins
-        {
-            return Err(
-                "enrolled profile or peer pins changed during the terminal operation".into(),
-            );
-        }
-        Ok(())
-    }
-
     async fn connect(&self) -> Result<TerminalConnection, String> {
-        self.require_same_identity()?;
+        self.enrollment.require_same_identity()?;
         let connection = Box::pin(
-            self.connector
+            self.enrollment
+                .connector
                 .connect_terminal(&self.profile, &ConnectCancellation::new()),
         )
         .await
         .map_err(|error| format!("{}: {error}", self.profile.label()))?;
-        self.require_same_identity()?;
+        self.enrollment.require_same_identity()?;
         Ok(connection)
+    }
+}
+
+impl TerminalSource for TerminalTarget {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<TerminalConnection, String>> + Send + '_>> {
+        Box::pin(TerminalTarget::connect(self))
+    }
+}
+
+/// The TUI's windows share this enrolled profile and its retained Tor runtime.
+pub(crate) struct WorkspaceSources {
+    home: PathBuf,
+    local_profile: String,
+    enrollment: OnceCell<Arc<TerminalEnrollment>>,
+}
+
+impl WorkspaceSources {
+    pub(crate) fn new(home: PathBuf) -> Self {
+        let local_profile = harw_home::active_profile_name(&home);
+        Self {
+            home,
+            local_profile,
+            enrollment: OnceCell::new(),
+        }
+    }
+
+    async fn target(&self, alias: &str) -> Result<TerminalTarget, String> {
+        let target = require_onion(resolve_target(&AttachArgs {
+            host: Some(alias.into()),
+            socket: None,
+            session: None,
+        })?)?;
+        if harw_home::active_profile_name(&self.home) != self.local_profile {
+            return Err("the active enrollment changed after this terminal client started".into());
+        }
+        let enrollment = self
+            .enrollment
+            .get_or_try_init(|| async {
+                TerminalEnrollment::load(self.home.clone(), self.local_profile.clone())
+                    .await
+                    .map(Arc::new)
+            })
+            .await?;
+        TerminalTarget::new(target, enrollment.clone())
+    }
+}
+
+impl TerminalConnectionFactory for WorkspaceSources {
+    fn select<'a>(
+        &'a self,
+        alias: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn TerminalSource>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.target(alias)
+                .await
+                .map(|target| Box::new(target) as Box<dyn TerminalSource>)
+        })
     }
 }
 
@@ -117,11 +194,6 @@ fn require_onion(target: Target) -> Result<(String, String, String), String> {
 }
 
 pub(crate) fn run(args: &TerminalArgs, home_override: Option<PathBuf>) -> Result<(), String> {
-    let target = resolve_target(&AttachArgs {
-        host: Some(args.host.clone()),
-        socket: None,
-        session: None,
-    })?;
     if args.action.is_interactive() {
         remote_terminal::local_size().map_err(|error| error.to_string())?;
     }
@@ -132,7 +204,7 @@ pub(crate) fn run(args: &TerminalArgs, home_override: Option<PathBuf>) -> Result
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let target = TerminalTarget::new(target, home).await?;
+        let target = WorkspaceSources::new(home).target(&args.host).await?;
         let mut connection = target.connect().await?;
         match &args.action {
             TerminalAction::List { request_id } => {
@@ -236,7 +308,7 @@ async fn open(
         &mut io::stderr().lock(),
         target.profile.label(),
         target.profile.node_id().as_str(),
-        &target.local_profile,
+        &target.enrollment.local_profile,
         profile,
         intent.request_id(),
     )
@@ -366,7 +438,9 @@ mod tests {
         publish_open_intent(&mut output, "lab", "lab-node", "local", "ops", request)?;
         let visible = String::from_utf8_lossy(output.get_ref());
         assert!(visible.contains(request));
-        assert!(visible.contains("host lab (lab-node) as local profile local, execution profile ops"));
+        assert!(
+            visible.contains("host lab (lab-node) as local profile local, execution profile ops")
+        );
         assert!(output.buffer().is_empty());
         Ok(())
     }
