@@ -73,23 +73,36 @@ impl OperatorCommandClient {
     /// A connection performs one submit, status, or cancel operation.
     pub async fn connect(&self) -> crate::Result<OperatorCommandConnection> {
         let cancellation = ConnectCancellation::new();
-        if let Some(owner) = &self.managed {
+        if self.managed.is_some() {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-            owner
-                .synchronize_before(deadline, &cancellation)
-                .await
-                .map_err(crate::SdkError::from_rollover)?;
-            let connection = owner
-                .connect_operator_command(deadline, &cancellation)
-                .await
-                .map_err(crate::SdkError::from_rollover)?;
-            return Ok(self.connection(connection));
+            return Box::pin(self.connect_managed_before(deadline, &cancellation)).await;
         }
         let connector = self.context.onion_connector().await?;
         let connection =
             Box::pin(connector.connect_operator_command(&self.profile.0, &cancellation))
                 .await
                 .map_err(RemoteConnectError::from_remote)?;
+        Ok(self.connection(connection))
+    }
+
+    /// Connect through the explicitly mounted owner within the platform's
+    /// existing absolute deadline and visit cancellation.
+    #[doc(hidden)]
+    pub async fn connect_managed_before(
+        &self,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<OperatorCommandConnection> {
+        let owner = self
+            .managed
+            .as_ref()
+            .ok_or_else(|| crate::SdkError::from_rollover(crate::RolloverError::Scope))?;
+        Box::pin(owner.synchronize_before(deadline, cancellation))
+            .await
+            .map_err(crate::SdkError::from_rollover)?;
+        let connection = Box::pin(owner.connect_operator_command(deadline, cancellation))
+            .await
+            .map_err(crate::SdkError::from_rollover)?;
         Ok(self.connection(connection))
     }
 
@@ -588,6 +601,21 @@ mod tests {
             .expect("pinned test context")
             .operator_commands(profile)
             .expect("command client for a pinned source")
+    }
+
+    #[tokio::test]
+    async fn managed_command_entry_cannot_downgrade_to_the_ordinary_profile() {
+        let ordinary = client(&target("server-a", "11", 443), "caller-a", 4);
+        let result = ordinary
+            .connect_managed_before(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                &ConnectCancellation::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::SdkError::Rollover(crate::RolloverFailure::Scope))
+        ));
     }
 
     #[test]

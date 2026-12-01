@@ -75,6 +75,15 @@ impl From<ConnectFailure> for MobileTerminalError {
 
 impl From<SdkError> for MobileTerminalError {
     fn from(error: SdkError) -> Self {
+        #[cfg(all(unix, feature = "android-vpn"))]
+        let error = match error {
+            SdkError::Rollover(harwness_sdk::RolloverFailure::Connect(error)) => SdkError::RemoteConnect(error),
+            SdkError::Rollover(
+                harwness_sdk::RolloverFailure::Scope | harwness_sdk::RolloverFailure::Signature,
+            ) => return Self::IdentityChanged,
+            SdkError::Rollover(harwness_sdk::RolloverFailure::Stale) => return Self::SourceChanged,
+            other => other,
+        };
         if let SdkError::RemoteConnect(error) = error {
             return match error.kind() {
                 RemoteConnectErrorKind::PinMismatch | RemoteConnectErrorKind::UnknownPeer => {
@@ -202,6 +211,8 @@ pub struct MobileTerminalSource {
     dialer: Dialer,
     target: ValidatedProfile,
     route: OptionalOnionRoute,
+    #[cfg(all(unix, feature = "android-vpn"))]
+    managed: bool,
     client: TerminalClient,
     receipts: Receipts,
     link_stop: CancellationToken,
@@ -226,10 +237,6 @@ impl MobileCore {
         }
         if target.expected_node == *self.local.node_id() {
             return Err(MobileTerminalError::IdentityChanged);
-        }
-        #[cfg(all(unix, feature = "android-vpn"))]
-        if self.shared.dialer.managed_for(&target, &self.local).is_some() {
-            return Err(MobileTerminalError::Unavailable);
         }
         let link_stop = {
             let state = self.shared.state();
@@ -270,6 +277,14 @@ impl MobileCore {
         let client =
             NodeContext::from_transport_node(self.local.clone(), std::slice::from_ref(&profile))?
                 .terminal(&profile)?;
+        #[cfg(all(unix, feature = "android-vpn"))]
+        let (client, managed) = match self.shared.dialer.managed_for(&target, &self.local) {
+            Some(mounted) => {
+                self.shared.dialer.bind_managed(&anchor, &mounted)?;
+                (client.with_managed_rollover(mounted.owner.clone())?, true)
+            }
+            None => (client, false),
+        };
         let source = Arc::new(MobileTerminalSource {
             runtime: self
                 .runtime
@@ -280,6 +295,8 @@ impl MobileCore {
             dialer: self.shared.dialer.clone(),
             target,
             route,
+            #[cfg(all(unix, feature = "android-vpn"))]
+            managed,
             client,
             receipts: Receipts::new(PathBuf::from(private_directory), scope)?,
             link_stop,
@@ -329,6 +346,16 @@ impl MobileTerminalSource {
         self.require_live()?;
         let connection = self
             .live(MobileTerminalError::SourceChanged, async {
+                #[cfg(all(unix, feature = "android-vpn"))]
+                if self.managed {
+                    let deadline = tokio::time::Instant::now() + super::route::ONION_DIAL_TIMEOUT;
+                    return Box::pin(
+                        self.client
+                            .connect_managed_before(deadline, &self.visit_stop),
+                    )
+                    .await
+                    .map_err(MobileTerminalError::from);
+                }
                 let stream = self.dialer.dial_terminal(&self.route, &self.target).await?;
                 self.client
                     .connect_over(

@@ -33,9 +33,11 @@ internal class PinnedOnionAccess(
     private val pins: CloudFilePins,
     private val privateDirectory: String,
     private val core: MobileCore,
+    private val mountRole: (MobileCore, ServerProfile) -> Unit,
     private val sameCore: () -> Boolean,
 ) {
     private val owner = anchor.device + "/" + anchor.profile.chatgptGatewayScope()
+    private val checked = java.util.IdentityHashMap<ServerProfile, Boolean>()
     val pinChanges = pins.changes
 
     fun current(): Boolean = sameCore() && PinnedOnionAnchor.of(states.value) == anchor
@@ -44,17 +46,33 @@ internal class PinnedOnionAccess(
         (pin === anchor.profile || pins.hasCurrentPin(owner, pin))
 
     suspend fun sources(): List<ServerProfile> = withContext(Dispatchers.IO) {
-        listOf(anchor.profile) + pins.all(owner).values
+        val candidates = listOf(anchor.profile) + pins.all(owner).values
             .filter { it.onion != null && it.serverNodeId != anchor.profile.serverNodeId }
+        val readiness = candidates.map { pin ->
+            pin to (current(pin) && runCatching { mountRole(core, pin) }.isSuccess && current(pin))
+        }
+        synchronized(checked) {
+            checked.clear()
+            readiness.forEach { (pin, ready) -> checked[pin] = ready }
+        }
+        candidates
+    }
+
+    private fun requirePrepared(pin: ServerProfile) {
+        check(synchronized(checked) { checked[pin] == true }) {
+            "The selected source's Onion rollover enrollment could not be verified."
+        }
     }
 
     fun openCommands(pin: ServerProfile): MobileCommandSource? {
         if (!current(pin)) return null
+        requirePrepared(pin)
         return core.operatorCommandSource(anchor.profile, pin, privateDirectory)
     }
 
     fun openTerminal(pin: ServerProfile): MobileTerminalSource? {
         if (!current(pin)) return null
+        requirePrepared(pin)
         return core.remoteTerminalSource(anchor.profile, pin, privateDirectory)
     }
 

@@ -414,6 +414,9 @@ internal class HarwConnection(private val context: Context, private val localBac
         val native = core ?: return null
         return PinnedOnionAccess(
             anchor, state, cloudFilePins, context.noBackupFilesDir.path, native,
+            { readyCore, profile ->
+                onionRollover.mount(readyCore, profile)
+            },
         ) { core === native }
     }
 

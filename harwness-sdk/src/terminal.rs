@@ -58,22 +58,35 @@ impl TerminalClient {
     /// Configuration, pinned authentication, transport, or terminal admission failed.
     pub async fn connect(&self) -> crate::Result<TerminalConnection> {
         let cancel = ConnectCancellation::new();
-        if let Some(owner) = &self.managed {
+        if self.managed.is_some() {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-            owner
-                .synchronize_before(deadline, &cancel)
-                .await
-                .map_err(crate::SdkError::from_rollover)?;
-            let connection = owner
-                .connect_terminal(deadline, &cancel)
-                .await
-                .map_err(crate::SdkError::from_rollover)?;
-            return Ok(self.connection(connection));
+            return Box::pin(self.connect_managed_before(deadline, &cancel)).await;
         }
         let connector = self.context.onion_connector().await?;
         let connection = Box::pin(connector.connect_terminal(&self.profile.0, &cancel))
             .await
             .map_err(RemoteConnectError::from_remote)?;
+        Ok(self.connection(connection))
+    }
+
+    /// Connect through the explicitly mounted owner within the platform's
+    /// existing absolute deadline and visit cancellation.
+    #[doc(hidden)]
+    pub async fn connect_managed_before(
+        &self,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<TerminalConnection> {
+        let owner = self
+            .managed
+            .as_ref()
+            .ok_or_else(|| crate::SdkError::from_rollover(crate::RolloverError::Scope))?;
+        Box::pin(owner.synchronize_before(deadline, cancellation))
+            .await
+            .map_err(crate::SdkError::from_rollover)?;
+        let connection = Box::pin(owner.connect_terminal(deadline, cancellation))
+            .await
+            .map_err(crate::SdkError::from_rollover)?;
         Ok(self.connection(connection))
     }
 
@@ -757,6 +770,28 @@ mod tests {
             })
             .to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn managed_terminal_entry_requires_an_explicit_owner_before_dial()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pinned = profile("11", Some(ONION))?;
+        let context = NodeContext::new(
+            NodeCredentials::new("device", vec![3; 1952], OfflineSigner)?,
+            std::slice::from_ref(&pinned),
+        )?;
+        let result = context
+            .terminal(&pinned)?
+            .connect_managed_before(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                &ConnectCancellation::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SdkError::Rollover(crate::RolloverFailure::Scope))
+        ));
+        Ok(())
     }
 
     #[test]

@@ -260,7 +260,7 @@ fn review(
 pub(in crate::core) struct ProfileRollover {
     role: String,
     carrier: PlatformRolloverCarrier,
-    pub(super) owner: Arc<MountedRollover>,
+    pub(in crate::core) owner: Arc<MountedRollover>,
 }
 
 impl Dialer {
@@ -330,7 +330,7 @@ impl Dialer {
         lock(&self.inner.managed).get(&key).cloned()
     }
 
-    pub(super) fn bind_managed(
+    pub(in crate::core) fn bind_managed(
         &self,
         anchor: &ValidatedProfile,
         managed: &ProfileRollover,

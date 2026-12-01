@@ -579,7 +579,9 @@ impl MobileCore {
     ) -> Result<(), MobileError> {
         let profile = ValidatedProfile::new(profile)?;
         if preference != RoutePreference::Onion {
-            route_plan(preference, &profile)?;
+            self.shared
+                .dialer
+                .session_routes(preference, &profile, &self.local)?;
         }
         self.replace_route_consent(Some((profile, preference)));
         Ok(())
