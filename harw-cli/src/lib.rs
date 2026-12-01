@@ -549,13 +549,19 @@ fn init_tracing(settings: &TracingSettings, tui_active: bool) {
 /// `info` von einem expliziten `--log info` zu unterscheiden. Geparst wird
 /// gegen [`cli::command`], damit Hilfe und Fehler die deutschen Texte zeigen.
 fn parse_cli() -> (Cli, bool) {
+    try_parse_cli_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+}
+
+fn try_parse_cli_from(
+    args: impl IntoIterator<Item = OsString>,
+) -> Result<(Cli, bool), clap::Error> {
     use clap::FromArgMatches;
-    let mut matches = cli::command().get_matches();
+    let mut command = cli::command();
+    let mut matches = command.try_get_matches_from_mut(args)?;
     let log_explicit = log_flag_explicit(&matches);
-    match Cli::from_arg_matches_mut(&mut matches) {
-        Ok(cli) => (cli, log_explicit),
-        Err(error) => error.format(&mut cli::command()).exit(),
-    }
+    Cli::from_arg_matches_mut(&mut matches)
+        .map(|cli| (cli, log_explicit))
+        .map_err(|error| error.format(&mut command))
 }
 
 /// `true`, wenn `--log` auf der Kommandozeile stand (auch hinter einem
@@ -3754,6 +3760,124 @@ mod tests {
             .try_get_matches_from(["harw", "doctor", "--log", "debug"])
             .map_err(ctx("--log after subcommand parses"))?;
         assert!(log_flag_explicit(&after_subcommand));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_implicit_chat_keeps_required_global_values() -> TestResult {
+        let (cli, log_explicit) = try_parse_cli_from(
+            [
+                "harw",
+                "-C",
+                "/tmp/work tree",
+                "--mode",
+                "chat",
+                "--approval",
+                "ask",
+                "--agent",
+                "uia",
+                "--goal",
+                "help",
+                "--log",
+                "info",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .map_err(ctx("implicit chat with global values that match subcommands"))?;
+        assert!(cli.command.is_none());
+        assert_eq!(cli.chat.prompt, None);
+        assert_eq!(cli.global.cwd.as_deref(), Some(Path::new("/tmp/work tree")));
+        assert_eq!(cli.global.mode.as_deref(), Some("chat"));
+        assert_eq!(cli.global.approval, Some(harw_extension_api::ApprovalMode::AlwaysAsk));
+        assert_eq!(cli.global.agent.as_deref(), Some("uia"));
+        assert_eq!(cli.global.goal.as_deref(), Some("help"));
+        assert!(log_explicit);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_global_values_before_explicit_exec_keep_the_prompt_verbatim() -> TestResult {
+        let (cli, _) = try_parse_cli_from(
+            [
+                "harw",
+                "-vC",
+                "exec",
+                "--profile",
+                "settings",
+                "--mode",
+                "chat",
+                "--model=doctor",
+                "exec",
+                "--",
+                "-prompt",
+                "quoted words",
+                "--mode",
+                "doctor",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .map_err(ctx("exec with global values that match subcommands"))?;
+        assert!(cli.global.verbose);
+        assert_eq!(cli.global.cwd.as_deref(), Some(Path::new("exec")));
+        assert_eq!(cli.global.profile.as_deref(), Some("settings"));
+        assert_eq!(cli.global.mode.as_deref(), Some("chat"));
+        assert_eq!(cli.global.model.as_deref(), Some("doctor"));
+        assert!(matches!(cli.command,
+            Some(Command::Exec(args)) if args.prompt == ["-prompt", "quoted words", "--mode", "doctor"]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_explicit_chat_equals_and_separator_keep_existing_meanings() -> TestResult {
+        let (explicit, _) = try_parse_cli_from(
+            ["harw", "chat", "--cwd=-tree", "--mode", "chat", "--approval=ask"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .map_err(ctx("explicit chat with a dash-prefixed path"))?;
+        assert!(matches!(explicit.command, Some(Command::Chat(_))));
+        assert_eq!(explicit.global.cwd.as_deref(), Some(Path::new("-tree")));
+        assert_eq!(explicit.global.mode.as_deref(), Some("chat"));
+        assert_eq!(explicit.global.approval, Some(harw_extension_api::ApprovalMode::AlwaysAsk));
+
+        let (implicit, _) = try_parse_cli_from(
+            ["harw", "--mode=chat", "--goal=-draft", "--", "exec"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .map_err(ctx("equals-spelling and a literal command-name prompt"))?;
+        assert!(implicit.command.is_none());
+        assert_eq!(implicit.global.mode.as_deref(), Some("chat"));
+        assert_eq!(implicit.global.goal.as_deref(), Some("-draft"));
+        assert_eq!(implicit.chat.prompt.as_deref(), Some("exec"));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_preserve_help_version_errors_and_optional_resume() -> TestResult {
+        use clap::error::ErrorKind;
+
+        for (argv, kind) in [
+            (&["harw", "help", "chat"][..], ErrorKind::DisplayHelp),
+            (&["harw", "--help"][..], ErrorKind::DisplayHelp),
+            (&["harw", "--version"][..], ErrorKind::DisplayVersion),
+            (&["harw", "--unknown-option"][..], ErrorKind::UnknownArgument),
+            (&["harw", "--mode"][..], ErrorKind::InvalidValue),
+        ] {
+            let error = try_parse_cli_from(argv.iter().copied().map(OsString::from))
+                .expect_err("clap handles this invocation");
+            assert_eq!(error.kind(), kind, "{argv:?}: {error}");
+        }
+
+        let (cli, _) = try_parse_cli_from(
+            ["harw", "--resume", "doctor"].into_iter().map(OsString::from),
+        )
+        .map_err(ctx("optional resume still allows a following subcommand"))?;
+        assert_eq!(cli.chat.resume, Some(None));
+        assert!(matches!(cli.command, Some(Command::Doctor { .. })));
         Ok(())
     }
 
