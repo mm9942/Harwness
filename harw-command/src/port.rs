@@ -653,6 +653,7 @@ struct WorkspaceLaunch {
     host_path: Option<HostPathBinding>,
     /// Size of `/tmp`.
     tmpfs_size: Option<NonZeroU64>,
+    read_only_workspace_program: bool,
 }
 
 /// The registrations of workspace requests between submission and attempt
@@ -1171,6 +1172,9 @@ impl HostCommandExecutor {
             if let Some(size) = launch.tmpfs_size {
                 bwrap = bwrap.with_tmpfs_size(size);
             }
+            if launch.read_only_workspace_program {
+                bwrap = bwrap.with_read_only_workspace_program();
+            }
             bwrap
         };
         // Only the Bubblewrap backends mount modules; the others share one
@@ -1197,6 +1201,7 @@ impl HostCommandExecutor {
                     modules: SandboxProfile::Strict,
                     host_path: None,
                     tmpfs_size: None,
+                    read_only_workspace_program: false,
                 },
             ),
         };
@@ -1427,6 +1432,7 @@ impl<S: CoordinatorStore, E: Executor> JobCommandPort<S, E> {
             modules: workspace.modules.clone(),
             host_path: workspace.host_path.clone(),
             tmpfs_size: workspace.tmpfs_size,
+            read_only_workspace_program: workspace.requires_job_cgroup,
         });
         spec.idempotency_key =
             Some(IdempotencyKey::new(guard.key.clone()).map_err(|error| error.to_string())?);

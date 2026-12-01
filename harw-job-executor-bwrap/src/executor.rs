@@ -137,6 +137,7 @@ pub struct BwrapExecutor {
     host_path: Option<HostPathBinding>,
     /// Size of the sandbox's `/tmp` tmpfs (`--size`).
     tmpfs_size: Option<NonZeroU64>,
+    read_only_workspace_program: bool,
 }
 
 impl BwrapExecutor {
@@ -166,6 +167,7 @@ impl BwrapExecutor {
             modules: SandboxProfile::Strict,
             host_path: None,
             tmpfs_size: None,
+            read_only_workspace_program: false,
         }
     }
 
@@ -240,6 +242,21 @@ impl BwrapExecutor {
     pub fn with_tmpfs_size(mut self, bytes: NonZeroU64) -> Self {
         self.tmpfs_size = Some(bytes);
         self
+    }
+
+    /// Requests the strict trampoline launch for one private executable on a
+    /// read-only workspace. The coordinator validates the exact program and
+    /// supplies its file-level Landlock rule.
+    #[must_use]
+    pub const fn with_read_only_workspace_program(mut self) -> Self {
+        self.read_only_workspace_program = true;
+        self
+    }
+
+    /// Whether this executor requires the private read-only program path.
+    #[must_use]
+    pub const fn read_only_workspace_program(&self) -> bool {
+        self.read_only_workspace_program
     }
 
     /// The profile modules bound into every plan
@@ -436,6 +453,12 @@ impl BwrapExecutor {
         if !self.executable.is_absolute() {
             return Err(BwrapExecutorError::RelativeExecutable {
                 path: self.executable.clone(),
+            });
+        }
+        if self.read_only_workspace_program && mount.is_none() {
+            return Err(BwrapExecutorError::Unsupported {
+                dimension: Dimension::Filesystem,
+                reason: "the private worker program requires the trampoline".to_owned(),
             });
         }
         spec.validate()?;
