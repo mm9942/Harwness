@@ -19,6 +19,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.Surface
 import androidx.compose.ui.Alignment
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -1325,6 +1329,7 @@ internal fun PinPad(
     val digits = if (confirming) session.confirmation else session.pin
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val availableHeight = maxHeight
+        val keySize = ((maxWidth - 68.dp) / 3).coerceIn(48.dp, 72.dp)
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).heightIn(min = availableHeight)
                 .padding(horizontal = 24.dp, vertical = 18.dp),
@@ -1334,39 +1339,44 @@ internal fun PinPad(
             Column(
                 Modifier.widthIn(max = 340.dp).fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(if (confirming) "PIN wiederholen" else "Harw-PIN", style = MaterialTheme.typography.headlineSmall)
-                Text(if (digits.count == 0) "8–16 Ziffern" else "•".repeat(digits.count),
-                    style = MaterialTheme.typography.bodyLarge)
+                Text(stringResource(if (confirming) R.string.workspace_pin_repeat else R.string.workspace_pin_title), style = MaterialTheme.typography.headlineMedium)
+                Text(if (digits.count == 0) stringResource(R.string.workspace_pin_length) else "•".repeat(digits.count),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (digits.count == 0) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary)
                 gate.info?.let { Text(it) }
                 for (row in listOf(listOf(1, 2, 3), listOf(4, 5, 6), listOf(7, 8, 9))) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        for (digit in row) OutlinedButton(onClick = { digits.add(digit) }, Modifier.weight(1f)) {
-                            Text(digit.toString())
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        for (digit in row) {
+                            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                                PinDigitButton(digit, Modifier.size(keySize)) { digits.add(digit) }
+                            }
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = {
                         if (confirming) {
                             session.confirmation.clear()
                             confirming = false
                         } else onCancel()
-                    }, Modifier.weight(1f)) { Text("Abbrechen") }
-                    OutlinedButton(onClick = { digits.add(0) }, Modifier.weight(1f)) { Text("0") }
-                    TextButton(onClick = digits::erase, Modifier.weight(1f)) { Text("Löschen") }
+                    }, Modifier.weight(1f)) { Text(stringResource(R.string.workspace_pin_cancel)) }
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        PinDigitButton(0, Modifier.size(keySize)) { digits.add(0) }
+                    }
+                    TextButton(onClick = digits::erase, Modifier.weight(1f)) { Text(stringResource(R.string.workspace_pin_delete)) }
                 }
                 Button(onClick = {
                     if (gate.new && !confirming) confirming = true else session.authenticate(activity)
                 }, modifier = Modifier.fillMaxWidth(), enabled = digits.count >= 8) {
-                    Text(when {
-                        gate.new && !confirming -> "Weiter"
-                        gate.new -> "Einrichten"
-                        gate.disableBiometric -> "Biometrie deaktivieren"
-                        gate.optIn -> "Mit Harw-PIN bestätigen"
-                        else -> "Entsperren"
-                    })
+                    Text(stringResource(when {
+                        gate.new && !confirming -> R.string.workspace_pin_continue
+                        gate.new -> R.string.workspace_pin_set_up
+                        gate.disableBiometric -> R.string.workspace_pin_disable_biometric
+                        gate.optIn -> R.string.workspace_pin_confirm
+                        else -> R.string.workspace_pin_unlock
+                    }))
                 }
                 if (gate.biometric && activity != null) {
                     TextButton(onClick = { session.biometricUnlock(activity) }, Modifier.fillMaxWidth()) {
@@ -1374,6 +1384,21 @@ internal fun PinPad(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PinDigitButton(digit: Int, modifier: Modifier, onClick: () -> Unit) {
+    Surface(
+        modifier = modifier,
+        onClick = onClick,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(digit.toString(), style = MaterialTheme.typography.headlineSmall)
         }
     }
 }

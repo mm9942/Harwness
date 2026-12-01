@@ -37,6 +37,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -431,7 +432,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     @Composable
     private fun DodDestinationOverlay() {
-        val route = window.dodRoute ?: return
+        val route = window.dodRoute?.takeIf { it.scope != null } ?: return
         val state by cloud.state.collectAsState()
         val active = dodAlertScope(state)
         if (!route.current(active)) {
@@ -446,16 +447,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         ) {
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                    HarwHeader(title = "Security Center", onBack = ::close) { ConnectionBadge(state) }
-                    if (route.scope == null) {
-                        HomeDestinationSwitch(HomeDestination.Dod, !state.stopping) { destination ->
-                            if (destination != HomeDestination.Dod) {
-                                viewChosen = true
-                                viewLocal = destination == HomeDestination.Local
-                                close()
-                            }
-                        }
-                    }
+                    HarwHeader(title = stringResource(R.string.workspace_security_center), onBack = ::close) { ConnectionBadge(state) }
                     DodScreen(cloud, state, dodAuthorization, route, Modifier.weight(1f)) {
                         window.dodRoute == route && route.current(dodAlertScope(cloud.state.value)) &&
                             !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED
@@ -1258,8 +1250,13 @@ internal open class MainActivity : HarwLocaleActivity() {
             }
             projectKey == null && sessionId == null -> {
                 LaunchedEffect(state.online, state.generation) { if (state.online) connection.refreshProjects() }
+                val dodTab = window.dodRoute?.takeIf { it.scope == null }
+                val homeState = rememberSaveableStateHolder()
+                BackHandler(enabled = dodTab != null) {
+                    if (window.dodRoute == dodTab) window.dodRoute = null
+                }
                 HomeShortcutLayout(
-                    shortcuts = shortcuts,
+                    shortcuts = if (dodTab != null) emptyList() else shortcuts,
                     onAssistant = { openLocalPrivate(false) },
                     onCloudAssistant = ::openCloudPrivate,
                     onLibrary = { openLocalPrivate(true) },
@@ -1274,61 +1271,87 @@ internal open class MainActivity : HarwLocaleActivity() {
                     Column(modifier) {
                         val backendName = if (state.local) "local" else "cloud"
                         val showInternal = rememberShowSystemSessions(this@MainActivity)
-                        var internalOpen by remember(backendName, state.profile, state.deviceNodeId) { mutableStateOf(false) }
+                        var internalOpen by rememberSaveable(backendName, state.sessionResetEpoch) { mutableStateOf(false) }
                         LaunchedEffect(showInternal) { if (!showInternal) internalOpen = false }
-                        HarwHeader(
-                            title = if (showInternal && internalOpen) "Internal"
-                            else androidx.compose.ui.res.stringResource(R.string.unified_home_overview),
-                        ) { ConnectionBadge(state) }
-                        HomeDestinationSwitch(
-                            selected = if (state.local) HomeDestination.Local else HomeDestination.Cloud,
-                            enabled = !state.stopping,
-                        ) { destination ->
-                            if (destination == HomeDestination.Dod) { window.dodRoute = DodRoute(null, inbox = false) }
-                            else { viewChosen = true; viewLocal = destination == HomeDestination.Local }
+                        HarwWorkspaceHeader(
+                            title = when {
+                                dodTab != null -> stringResource(R.string.workspace_security_center)
+                                showInternal && internalOpen -> "Internal"
+                                else -> stringResource(R.string.unified_home_overview)
+                            },
+                        ) {
+                            val badgeState = if (dodTab != null) cloudState else state
+                            if (!badgeState.local) {
+                                if (badgeState.online) ChatRouteBadge(badgeState)
+                                else ConnectionBadge(badgeState)
+                            }
                         }
-                        if (showInternal && internalOpen) {
-                            SystemSessionsScreen(state, connection, onBack = { internalOpen = false }, modifier = Modifier.weight(1f))
-                        } else {
-                            var projectNames by remember(backendName) { mutableStateOf(readProjectNames(this@MainActivity, backendName)) }
-                            var suggestion by remember(backendName) { mutableStateOf<ProjectSuggestion?>(null) }
-                            LaunchedEffect(connection, state.online, state.generation, state.projects) {
-                                suggestion = if (!state.online) null else suggestProject(
-                                    connection.unassignedRows(), readDismissedSuggestions(this@MainActivity),
+                        HomeDestinationSwitch(
+                            selected = when {
+                                dodTab != null -> HomeDestination.Dod
+                                state.local -> HomeDestination.Local
+                                else -> HomeDestination.Cloud
+                            },
+                            enabled = !state.stopping || dodTab != null,
+                        ) { destination ->
+                            if (destination == HomeDestination.Dod) {
+                                if (dodTab == null) window.dodRoute = DodRoute(null, inbox = false)
+                            } else {
+                                if (window.dodRoute == dodTab) window.dodRoute = null
+                                viewChosen = true
+                                viewLocal = destination == HomeDestination.Local
+                            }
+                        }
+                        if (dodTab != null) {
+                            DisposableEffect(dodTab.visit) { onDispose { dodAuthorization.cancel() } }
+                            DodScreen(cloud, cloudState, dodAuthorization, dodTab, Modifier.weight(1f)) {
+                                window.dodRoute == dodTab && !isFinishing &&
+                                    lifecycle.currentState == Lifecycle.State.RESUMED
+                            }
+                        } else homeState.SaveableStateProvider("$backendName:${state.sessionResetEpoch}") {
+                            if (showInternal && internalOpen) {
+                                SystemSessionsScreen(state, connection, onBack = { internalOpen = false }, modifier = Modifier.weight(1f))
+                            } else {
+                                var projectNames by remember(backendName) { mutableStateOf(readProjectNames(this@MainActivity, backendName)) }
+                                var suggestion by remember(backendName) { mutableStateOf<ProjectSuggestion?>(null) }
+                                LaunchedEffect(connection, state.online, state.generation, state.projects) {
+                                    suggestion = if (!state.online) null else suggestProject(
+                                        connection.unassignedRows(), readDismissedSuggestions(this@MainActivity),
+                                    )
+                                }
+                                SessionHomeScreen(
+                                    state = state,
+                                    connection = connection,
+                                    projectNames = projectNames,
+                                    onOpen = window::select,
+                                    projectLinks = HomeProjectLinks(
+                                        open = window::selectProject,
+                                        create = { newProjectOpen = true },
+                                        newSession = { key ->
+                                            connection.createInProject(key) { id ->
+                                                applyProjectAgent(this@MainActivity, key, id)
+                                                window.openLink(DeepLink(key, id))
+                                            }
+                                        },
+                                        rename = { key, name ->
+                                            projectNames = writeProjectName(this@MainActivity, backendName, key, name)
+                                        },
+                                        openInternal = if (showInternal) ({ internalOpen = true }) else null,
+                                        suggestion = suggestion,
+                                        acceptSuggestion = { selected ->
+                                            val key = slugify(selected.name)
+                                            connection.assignMany(selected.sessionIds, key)
+                                            projectNames = writeProjectName(this@MainActivity, backendName, key, selected.name)
+                                            suggestion = null
+                                        },
+                                        dismissSuggestion = { selected ->
+                                            dismissSuggestion(this@MainActivity, selected.name)
+                                            suggestion = null
+                                        },
+                                    ),
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
-                            SessionHomeScreen(
-                                state = state,
-                                connection = connection,
-                                projectNames = projectNames,
-                                onOpen = window::select,
-                                projectLinks = HomeProjectLinks(
-                                    open = window::selectProject,
-                                    create = { newProjectOpen = true },
-                                    newSession = { key ->
-                                        connection.createInProject(key) { id ->
-                                            applyProjectAgent(this@MainActivity, key, id)
-                                            window.openLink(DeepLink(key, id))
-                                        }
-                                    },
-                                    rename = { key, name ->
-                                        projectNames = writeProjectName(this@MainActivity, backendName, key, name)
-                                    },
-                                    openInternal = if (showInternal) ({ internalOpen = true }) else null,
-                                    suggestion = suggestion,
-                                    acceptSuggestion = { selected ->
-                                        val key = slugify(selected.name)
-                                        connection.assignMany(selected.sessionIds, key)
-                                        projectNames = writeProjectName(this@MainActivity, backendName, key, selected.name)
-                                        suggestion = null
-                                    },
-                                    dismissSuggestion = { selected ->
-                                        dismissSuggestion(this@MainActivity, selected.name)
-                                        suggestion = null
-                                    },
-                                ),
-                                modifier = Modifier.weight(1f),
-                            )
                         }
                     }
                 }

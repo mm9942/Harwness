@@ -1,5 +1,13 @@
 package dev.harw.mobile
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,8 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Card
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,19 +70,49 @@ internal sealed interface DodReadResult {
 
 @Composable
 internal fun HomeDestinationSwitch(selected: HomeDestination, enabled: Boolean, onSelect: (HomeDestination) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        HomeDestination.entries.forEach { destination ->
-            FilterChip(
-                selected = selected == destination,
-                onClick = { onSelect(destination) },
-                enabled = enabled,
-                label = { Text(when (destination) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
+        shape = RoundedCornerShape(15.dp),
+        color = colors.surfaceContainer,
+    ) {
+        Row(
+            Modifier.selectableGroup().padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            HomeDestination.entries.forEach { destination ->
+                val label = when (destination) {
                     HomeDestination.Local -> stringResource(R.string.directory_local)
                     HomeDestination.Cloud -> stringResource(R.string.directory_cloud)
                     HomeDestination.Dod -> "DoD"
-                }) },
-                modifier = Modifier.weight(1f),
-            )
+                }
+                DodSegment(label, selected == destination, Modifier.weight(1f), enabled) { onSelect(destination) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DodSegment(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(11.dp),
+        color = if (selected) colors.primaryContainer else colors.surfaceContainer,
+        contentColor = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+    ) {
+        Box(
+            Modifier.selectable(selected, enabled = enabled, role = Role.Tab, onClick = onClick)
+                .heightIn(min = 48.dp).padding(horizontal = 3.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(label, style = MaterialTheme.typography.labelLarge)
         }
     }
 }
@@ -193,6 +229,9 @@ internal fun DodScreen(
             item { DodUnavailable(state, read, loading) }
         } else {
             item { DodSourceCard(snapshot, state.profile?.serverNodeId) }
+            if (snapshot.healthStale != false || snapshot.inbox?.sourceCurrent == false || snapshot.inbox?.coverageGap == true) {
+                item { DodSourceNotice(snapshot) }
+            }
             when (section) {
                 DodSection.Overview -> overview(snapshot)
                 DodSection.Sensors -> sensors(snapshot)
@@ -240,10 +279,12 @@ private fun DodSectionSwitcher(
                 Text(stringResource(R.string.unified_home_refresh))
             }
         }
-        DodSection.entries.chunked(3).forEach { group ->
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                group.forEach { tab ->
-                    FilterChip(selected = section == tab, onClick = { onSelection(tab) }, label = { Text(tab.name) })
+        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            DodSection.entries.chunked(3).forEach { group ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    group.forEach { tab ->
+                        DodSegment(tab.name, section == tab, Modifier.weight(1f)) { onSelection(tab) }
+                    }
                 }
             }
         }
@@ -266,15 +307,34 @@ private fun DodUnavailable(state: WorkspaceState, read: DodReadResult, loading: 
 @Composable
 private fun DodSourceCard(snapshot: MobileDodSnapshot, node: String?) {
     DodCard {
-        Text("Pinned node · ${node ?: "Unknown"}")
-        Text(if (snapshot.source == "system") "Verified Sentinel export" else "Unverified or unavailable export")
-        Text("Snapshot · ${dodTime(snapshot.asOfUnix)}")
-        snapshot.healthWrittenUnix?.let { Text("Sensor health · ${dodTime(it)}") }
-        snapshot.ownerStatus?.let { Text("Dispatcher · $it") }
-        if (snapshot.healthStale != false) Text("Sensor health stale or unknown", color = MaterialTheme.colorScheme.error)
-        snapshot.inbox?.let { inbox ->
-            if (!inbox.sourceCurrent) Text("Dispatcher source stale or unavailable", color = MaterialTheme.colorScheme.error)
-            if (inbox.coverageGap) Text("Dispatcher source history has a gap", color = MaterialTheme.colorScheme.error)
+        Text("Pinned node · ${node ?: "Unknown"}", style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            if (snapshot.source == "system") "Verified Sentinel export" else "Unverified or unavailable export",
+            style = MaterialTheme.typography.titleLarge,
+        )
+        Text("Snapshot · ${dodTime(snapshot.asOfUnix)}", style = MaterialTheme.typography.bodyMedium)
+        snapshot.healthWrittenUnix?.let { Text("Sensor health · ${dodTime(it)}", style = MaterialTheme.typography.bodyMedium) }
+        snapshot.ownerStatus?.let { Text("Dispatcher · $it", style = MaterialTheme.typography.bodyMedium) }
+        Text("${snapshot.sensors.count { it.state == "bound" }} / ${snapshot.sensors.size} reported sensors bound",
+            style = MaterialTheme.typography.labelLarge)
+        snapshot.inbox?.let { Text("Operator questions · ${it.pendingTotal} · queued ${it.queued}", style = MaterialTheme.typography.labelLarge) }
+    }
+}
+
+@Composable
+private fun DodSourceNotice(snapshot: MobileDodSnapshot) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = colors.errorContainer,
+        contentColor = colors.onErrorContainer,
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (snapshot.healthStale != false) Text("Sensor health stale or unknown")
+            if (snapshot.inbox?.sourceCurrent == false) Text("Dispatcher source stale or unavailable")
+            if (snapshot.inbox?.coverageGap == true) Text("Dispatcher source history has a gap")
         }
     }
 }
@@ -285,12 +345,9 @@ private fun LazyListScope.overview(snapshot: MobileDodSnapshot) {
             Text("Installation · " + if (snapshot.installed) "detected" else "not detected")
             Text("Warden enablement · ${snapshot.warden}")
             Text("Health export · ${snapshot.health}")
-            Text("Reported sensors · ${snapshot.sensors.size}")
-            Text("Bound · ${snapshot.sensors.count { it.state == "bound" }}")
             Text("Retrying, degraded or unknown · ${snapshot.sensors.count { it.state != "bound" }}")
             Text("Findings export · ${snapshot.findingsState}")
             Text("Recent findings · ${snapshot.findings.size}" + if (snapshot.findingsComplete) "" else " (partial page)")
-            snapshot.inbox?.let { Text("Operator questions · ${it.pendingTotal} · queued ${it.queued}") }
         }
     }
     if (snapshot.probes == null) item { DodCard { Text("Probe IPC counters · Unknown") } }
@@ -533,8 +590,12 @@ private fun LazyListScope.operatorInbox(
 
 @Composable
 private fun DodCard(content: @Composable () -> Unit) {
-    Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
+    Surface(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
     }
 }
 

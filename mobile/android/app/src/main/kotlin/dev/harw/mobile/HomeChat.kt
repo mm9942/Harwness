@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Add
@@ -152,7 +153,7 @@ private fun HomeShortcutStack(
     onRemoteTerminal: () -> Unit,
     modifier: Modifier,
 ) {
-    Column(modifier, horizontalAlignment = Alignment.End) {
+    Column(modifier, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         for (shortcut in shortcuts) {
             when (shortcut.action) {
                 HomeAction.Assistant -> HomeAccentShortcut(onClick = onAssistant, enabled = shortcut.enabled) {
@@ -197,6 +198,7 @@ private fun HomeAccentShortcut(
     Button(
         onClick = onClick,
         enabled = enabled,
+        shape = RoundedCornerShape(13.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = colors.harwAccentButtonContainer(true),
             contentColor = colors.harwAccentButtonContent(true),

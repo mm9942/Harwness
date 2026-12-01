@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_security_center">Sicherheitszentrale</string>
+    <string name="workspace_pin_title">Harw-PIN</string>
+    <string name="workspace_pin_repeat">PIN wiederholen</string>
+    <string name="workspace_pin_length">8–16 Ziffern</string>
+    <string name="workspace_pin_cancel">Abbrechen</string>
+    <string name="workspace_pin_delete">Löschen</string>
+    <string name="workspace_pin_continue">Weiter</string>
+    <string name="workspace_pin_set_up">PIN einrichten</string>
+    <string name="workspace_pin_disable_biometric">Biometrie deaktivieren</string>
+    <string name="workspace_pin_confirm">Mit Harw-PIN bestätigen</string>
+    <string name="workspace_pin_unlock">Entsperren</string>
+</resources>
