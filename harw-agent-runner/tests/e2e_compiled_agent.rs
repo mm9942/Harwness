@@ -621,12 +621,12 @@ fn requirements_rejects_the_same_inconsistent_artifacts_as_startup() -> TestResu
         })
         .build()?;
 
-    let out = tempfile::tempdir()?;
     for (name, artifact, error) in [
         ("header", different_header, "bundle root header differs"),
         ("manifest", missing_manifest, "broker requirement disagrees"),
         ("child", child_broker, "broker requirement disagrees"),
     ] {
+        let out = tempfile::tempdir()?;
         let exe = build_agent_binary(out.path(), name, &artifact)?;
         for args in [
             &["--requirements", "--json", "--allow-degraded"][..],
