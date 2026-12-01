@@ -245,7 +245,7 @@ impl FleetRuntime {
             }
             PROCESS_OFFER_PATH => {
                 let Some(hub) = self
-                    .authenticate_service(&ingress, Role::HubCandidate)
+                    .authenticate_service(&ingress, Role::HubCandidate, false)
                     .await
                 else {
                     return refusal();
@@ -256,7 +256,7 @@ impl FleetRuntime {
                 }
             }
             PROCESS_LOOKUP_PATH => {
-                let Some(worker) = self.authenticate_service(&ingress, Role::Worker).await else {
+                let Some(worker) = self.authenticate_service(&ingress, Role::Worker, false).await else {
                     return refusal();
                 };
                 match decode(body, CONTROL_LIMIT).await {

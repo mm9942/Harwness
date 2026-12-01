@@ -210,14 +210,14 @@ impl FleetRuntime {
         #[cfg(feature = "hub-fleet-hosted-turns")]
         if matches!(path.as_str(), PROCESS_RESERVE_PATH | PROCESS_OFFER_PATH | PROCESS_LOOKUP_PATH) {
             let response = self.route_process(&path, request.into_body(), ingress.clone()).await;
-            return if ingress.live() { response } else { refusal() };
+            return if ingress.live() && self.trust.role_is_current() { response } else { refusal() };
         }
         #[cfg(feature = "hub-fleet-hosted-turns")]
         if matches!(path.as_str(), HOSTED_TURN_PLACEMENT_PATH | HOSTED_TURN_RESERVE_PATH
             | HOSTED_TURN_OBSERVE_PATH | HOSTED_TURN_LOOKUP_PATH)
         {
             let response = self.route_hosted_turn(&path, request.into_body(), ingress.clone()).await;
-            return if ingress.live() { response } else { refusal() };
+            return if ingress.live() && self.trust.role_is_current() { response } else { refusal() };
         }
         let response = match path.as_str() {
             STATUS_PATH | MEMBERSHIP_PATH | BEGIN_PATH | ADVANCE_PATH | OUTCOME_PATH

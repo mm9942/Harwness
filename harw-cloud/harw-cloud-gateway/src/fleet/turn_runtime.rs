@@ -153,7 +153,7 @@ impl FleetRuntime {
             }
             HOSTED_TURN_OBSERVE_PATH => {
                 let Some(hub) = self
-                    .authenticate_service(&ingress, Role::HubCandidate)
+                    .authenticate_service(&ingress, Role::HubCandidate, false)
                     .await
                 else {
                     return refusal();
@@ -164,7 +164,7 @@ impl FleetRuntime {
                 }
             }
             HOSTED_TURN_LOOKUP_PATH => {
-                let Some(worker) = self.authenticate_service(&ingress, Role::Worker).await else {
+                let Some(worker) = self.authenticate_service(&ingress, Role::Worker, false).await else {
                     return refusal();
                 };
                 match decode(body, CONTROL_LIMIT).await {
