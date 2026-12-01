@@ -38,21 +38,30 @@ impl Source {
             .to_string(),
         )
         .map_err(display)?;
-        let legacy = async {
-            let connector = pinned.enrollment.onion().await.map_err(display)?;
-            Ok::<_, String>(CloudFilesClient::from_pinned_connector(profile.clone(), connector.clone()))
+        let client = {
+            let legacy = async {
+                let connector = pinned.enrollment.onion().await.map_err(display)?;
+                Ok::<_, String>(CloudFilesClient::from_pinned_connector(
+                    profile.clone(),
+                    connector.clone(),
+                ))
+            };
+            #[cfg(all(unix, feature = "onion"))]
+            {
+                match pinned.rollover().await.map_err(display)? {
+                    Some(owner) => {
+                        CloudFilesClient::from_managed_rollover(profile.clone(), owner.clone())
+                            .map_err(display)?
+                    }
+                    None => legacy.await?,
+                }
+            }
+            #[cfg(not(all(unix, feature = "onion")))]
+            {
+                legacy.await?
+            }
         };
-        #[cfg(all(unix, feature = "onion"))]
-        let client = match pinned.rollover().await.map_err(display)? {
-            Some(owner) => CloudFilesClient::from_managed_rollover(profile.clone(), owner.clone()).map_err(display)?,
-            None => legacy.await?,
-        };
-        #[cfg(not(all(unix, feature = "onion")))]
-        let client = legacy.await?;
-        let visit = client
-            .connect()
-            .await
-            .map_err(display)?;
+        let visit = client.connect().await.map_err(display)?;
         pinned.verify_caller().await.map_err(display)?;
         pinned.verify().map_err(display)?;
         Ok(Arc::new(Self {
