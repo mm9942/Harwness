@@ -37,22 +37,27 @@ pub mod rollover;
 pub mod terminal;
 
 pub use alias::{AliasStore, HostAlias};
+pub use conn::ChannelLiveness;
 pub use conn::{
     ConnectOptions, Endpoint, NodeEndpoint, RemoteConnection, RemoteFrames, connect_io,
     connect_node, connect_unix,
 };
 #[cfg(feature = "onion-files")]
-pub use conn::{
-    connect_node_files_channel_over, connect_node_onion_over,
-};
+pub use conn::{connect_node_files_channel_over, connect_node_onion_over};
 #[cfg(feature = "operator-command")]
 pub use connector::connect_operator_command_over;
 #[cfg(feature = "terminal")]
 pub use connector::connect_terminal_over;
+#[cfg(feature = "onion")]
+pub use connector::rollover::{HandoverSource, ManagedOnionRollover};
+#[cfg(all(feature = "onion-vpn", unix))]
+pub use connector::rollover::{PlatformOnionNetwork, PlatformRolloverCarrier};
 pub use connector::{
     ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectStage, DirectConnector,
     RoutePolicy, connect_pinned_direct,
 };
+#[cfg(feature = "onion-files")]
+pub use connector::{IsolatedOnionChannel, PinnedOnionPublication, connect_onion_channel_over};
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector};
 #[cfg(feature = "onion")]
