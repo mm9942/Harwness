@@ -45,6 +45,23 @@ impl HubState {
         self.lifetime = ConnectCancellation::new();
     }
 
+    fn claim(&mut self, token: i64, dns: DnsLeases) {
+        self.retire_route();
+        self.owner = Some(HubOwner {
+            token,
+            locator: None,
+            client: Weak::new(),
+            dns: Arc::new(Mutex::new(dns)),
+        });
+    }
+
+    fn release(&mut self, token: i64) {
+        if self.owner.as_ref().is_some_and(|owner| owner.token == token) {
+            self.retire_route();
+            self.owner = None;
+        }
+    }
+
     fn client(&self, locator: &OnionLocator) -> Result<Option<Arc<ProtectedOnionClient>>, &'static str> {
         let Some(owner) = self.owner.as_ref() else { return Ok(None) };
         if owner.locator.as_ref() != Some(locator) {
@@ -111,16 +128,9 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeSetHubGate(
         else {
             return false;
         };
-        hub.retire_route();
-        hub.owner = Some(HubOwner {
-            token,
-            locator: None,
-            client: Weak::new(),
-            dns: Arc::new(Mutex::new(dns)),
-        });
-    } else if hub.owner.as_ref().is_some_and(|owner| owner.token == token) {
-        hub.retire_route();
-        hub.owner = None;
+        hub.claim(token, dns);
+    } else {
+        hub.release(token);
     }
     true
 }
@@ -473,5 +483,39 @@ async fn run(
             Ok(()) => STOPPED,
             Err(_) => TUN_FAILED,
         },
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_session_remote::ChannelLiveness;
+
+    #[test]
+    fn exact_gate_changes_retire_old_optional_routes_without_main_link() -> Result<(), &'static str> {
+        let mut hub = HubState::default();
+        let locator: OnionLocator =
+            "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443"
+                .parse()
+                .map_err(|_| "fixture locator")?;
+        assert!(hub.client(&locator)?.is_none());
+        let ordinary = ChannelLiveness::new(ConnectCancellation::new(), Some(hub.lifetime.clone()));
+        hub.claim(1, DnsLeases::in_namespace(1).ok_or("fixture DNS ownership")?);
+        assert!(ordinary.is_retired());
+        assert!(hub.client(&locator).is_err());
+        let first = hub.lifetime.clone();
+
+        hub.claim(2, DnsLeases::in_namespace(2).ok_or("fixture DNS ownership")?);
+        assert!(first.is_cancelled());
+        let replacement = hub.lifetime.clone();
+        hub.release(1);
+        assert!(!replacement.is_cancelled());
+        assert!(hub.client(&locator).is_err());
+        hub.release(2);
+        assert!(replacement.is_cancelled());
+        assert!(hub.client(&locator)?.is_none());
+        assert!(ordinary.is_retired());
+        Ok(())
     }
 }

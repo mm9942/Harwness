@@ -378,14 +378,19 @@ impl Dialer {
         let dialer = self.clone();
         let profile = profile.clone();
         let local = local.clone();
-        let connection = self.inner.channels.acquire(key, tokio::time::Instant::now() + budget, cancellation, move |attempt| {
+        let acquisition = self.inner.channels.acquire(key, tokio::time::Instant::now() + budget, cancellation, move |attempt| {
             let dialer = dialer.clone();
             let route = route.clone();
             let profile = profile.clone();
             let local = local.clone();
             let options = options.clone();
             async move { dialer.dial_optional(route, channel, &profile, &local, options, &attempt).await }
-        }).await?;
+        });
+        let connection = tokio::select! {
+            biased;
+            () = lifetime.retired() => return Err(route_retired()),
+            result = acquisition => result?,
+        };
         if lifetime.is_retired() {
             connection.abort_transport();
             return Err(route_retired());
