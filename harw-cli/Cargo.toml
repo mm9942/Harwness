@@ -259,11 +259,14 @@ harw-job-runtime = { path = "../harw-job-runtime", features = ["bwrap"] }
 [dev-dependencies]
 tempfile = "3"
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "process", "io-util"] }
 # Nur Test: ML-DSA-65-Testschlüssel für die Loopback-Tests des Remote-Ingress.
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # Nur Test: bindet den Hub-Namespace an `HarwKeyPurpose::SecretsKek` (Ring D nur als dev-dependency).
 harw-dod-encrypt = { path = "../harw-dod/crates/harw-dod-encrypt" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+harw-auth-hub = { path = "../harw-auth-hub" }
 
 [lints]
 workspace = true

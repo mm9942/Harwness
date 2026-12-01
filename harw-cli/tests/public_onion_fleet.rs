@@ -22,7 +22,7 @@ use harw_node_transport::{
     OwnerProcessChannelBinding, PinnedPeers, SignFuture, SignerError, TranscriptWrappedSigner,
     TranscriptWrappedVerifier, node_key_fingerprint,
 };
-use harw_onion::{OnionClient, OnionClientConfig, OnionError, OnionServer, OnionServerConfig};
+use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
 use harwness_sdk::fleet::{
     FleetClient, FleetCoordinator, FleetError, FleetHandover, FleetHandoverOutcome,
     FleetHandoverReceipt, FleetOperationId, FleetSnapshot, FleetTranscriptHead, FleetTurnOutcome,
@@ -34,6 +34,8 @@ use tokio::task::JoinHandle;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[path = "public_onion_fleet/client.rs"]
+mod client;
 #[path = "public_onion_fleet/workload.rs"]
 mod workload;
 
@@ -45,7 +47,6 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
 
 struct TestNode {
     local: LocalNode,
-    key: Arc<PqdsaKeyPair>,
 }
 
 impl TestNode {
@@ -59,28 +60,18 @@ impl TestNode {
             public_key: key.public_key().as_ref().to_vec(),
             key_ref: format!("fixture/{name}"),
         };
-        let signer = Arc::new(TranscriptWrappedSigner::new(TransportSigner(key.clone())));
+        let signer = Arc::new(TranscriptWrappedSigner::new(TransportSigner(key)));
         Ok(Self {
             local: LocalNode::new(identity, signer),
-            key,
         })
     }
 
     fn fingerprint(&self) -> TestResult<[u8; 32]> {
         node_key_fingerprint(&self.local.identity.public_key).ok_or("invalid test node key".into())
     }
-
-    fn credentials(&self) -> TestResult<NodeCredentials> {
-        Ok(NodeCredentials::new(
-            self.local.node_id().as_str(),
-            self.local.identity.public_key.clone(),
-            SdkSigner(self.key.clone()),
-        )?)
-    }
 }
 
 struct TransportSigner(Arc<PqdsaKeyPair>);
-struct SdkSigner(Arc<PqdsaKeyPair>);
 
 fn sign(key: &PqdsaKeyPair, message: &[u8]) -> Result<Vec<u8>, SignerError> {
     let mut signature = vec![0; ML_DSA_65_SIGNATURE_LEN];
@@ -94,16 +85,6 @@ fn sign(key: &PqdsaKeyPair, message: &[u8]) -> Result<Vec<u8>, SignerError> {
 impl NodeSigner for TransportSigner {
     fn sign<'a>(&'a self, message: &'a [u8]) -> SignFuture<'a> {
         Box::pin(async move { sign(&self.0, message) })
-    }
-}
-
-impl harwness_sdk::NodeSigner for SdkSigner {
-    fn sign<'a>(
-        &'a self,
-        _: &'a str,
-        message: &'a [u8],
-    ) -> BoxFuture<'a, Result<Vec<u8>, SigningError>> {
-        Box::pin(async move { sign(&self.0, message).map_err(|_| SigningError) })
     }
 }
 
@@ -275,7 +256,7 @@ impl FleetTrust for ProvisionedTrust {
 
 struct RunningSite {
     stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<Result<(), OnionError>>>,
+    task: Option<JoinHandle<TestResult>>,
 }
 
 impl RunningSite {
@@ -287,6 +268,7 @@ impl RunningSite {
                 let _ = retire.await;
             })
             .await
+            .map_err(Into::into)
         });
         Self {
             stop: Some(stop),
@@ -304,9 +286,7 @@ impl RunningSite {
         self.request_stop();
         let result: TestResult = if let Some(task) = self.task.as_mut() {
             match tokio::time::timeout(SHUTDOWN_BUDGET, &mut *task).await {
-                Ok(result) => result
-                    .map_err(Into::into)
-                    .and_then(|result| result.map_err(Into::into)),
+                Ok(result) => result.map_err(Into::into).and_then(|result| result),
                 Err(error) => {
                     task.abort();
                     let _ = task.await;
@@ -444,6 +424,24 @@ fn prepare(
     owner: &Member,
     operation: &str,
 ) -> TestResult<FleetHandover> {
+    let local_id = format!("local-{operation}");
+    prepare_role(snapshot, from, to, owner, &local_id)?;
+    let candidate = predecessor.load_local_candidate(
+        snapshot,
+        &to.profile()?,
+        &to.journal,
+        &FleetOperationId::new(&local_id)?,
+    )?;
+    Ok(predecessor.prepare_handover(candidate, FleetOperationId::new(operation)?)?)
+}
+
+fn prepare_role(
+    snapshot: &FleetSnapshot,
+    from: &Site,
+    to: &Site,
+    owner: &Member,
+    local_id: &str,
+) -> TestResult {
     let FleetCoordinator::Active(generation) = snapshot.coordinator() else {
         return Err("predecessor must be active".into());
     };
@@ -452,20 +450,13 @@ fn prepare(
         generation,
         revision: snapshot.membership_revision(),
     };
-    let local_id = format!("local-{operation}");
     let mut nonce = [0; 32];
     SystemRandom::new()
         .fill(&mut nonce)
         .map_err(|_| "fixture preparation nonce unavailable")?;
     HubStore::open(&to.journal, FLEET, &to.binding)?
-        .update(|journal| journal.prepare_local(&previous, owner, &local_id, nonce))?;
-    let candidate = predecessor.load_local_candidate(
-        snapshot,
-        &to.profile()?,
-        &to.journal,
-        &FleetOperationId::new(&local_id)?,
-    )?;
-    Ok(predecessor.prepare_handover(candidate, FleetOperationId::new(operation)?)?)
+        .update(|journal| journal.prepare_local(&previous, owner, local_id, nonce))?;
+    Ok(())
 }
 
 async fn fence_and_surrender(before: &FleetClient, operation: &mut FleetHandover) -> TestResult {
@@ -531,7 +522,7 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
 }
 
 async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
-    let owner = TestNode::new("fleet-owner")?;
+    let owner = client::PackagedClient::provision(&root, &running).await?;
     let member = Member {
         tenant: "fleet-tenant".into(),
         user: "fixture-owner".into(),
@@ -599,7 +590,7 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
         )?;
     }
     let a_runtime = hub_runtime(&a, trust.clone(), tor.clone(), None, a_key.clone())?;
-    let b_runtime = hub_runtime(&b, trust.clone(), tor.clone(), Some(a_start), b_key)?;
+    let b_runtime = hub_runtime(&b, trust.clone(), tor.clone(), Some(a_start), b_key.clone())?;
     let one_runtime = worker_runtime(&one, trust.clone(), tor.clone())?;
     let two_runtime = worker_runtime(&two, trust.clone(), tor.clone())?;
     let first_workload = workload::Workload::publish(
@@ -663,6 +654,7 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
         first_workload.session.clone(),
         second_workload.session.clone(),
     ];
+    owner.enroll(&profiles)?;
     let new_context = || -> TestResult<NodeContext> {
         Ok(NodeContext::new(owner.credentials()?, &profiles)?
             .with_existing_onion_client(tor.clone()))
@@ -800,7 +792,7 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
     )?;
     running
         .add(&a.binding.node, || {
-            RunningSite::fleet(&a, a_runtime, verifier)
+            RunningSite::fleet(&a, a_runtime, verifier.clone())
         })
         .await;
     wait_for_publication(&tor, &a.binding.node, &a.binding.onion).await?;
@@ -818,11 +810,86 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
         FleetHandoverOutcome::Committed { generation: 3 }
     );
 
+    owner
+        .cli_turn(
+            &a_profile,
+            &first_workload.session,
+            &one.binding.onion,
+            first_session.id(),
+            1,
+        )
+        .await?;
+    let live_a = reopened.snapshot().await?;
+    running.stop(&b.binding.node).await?;
+    let b_runtime = hub_runtime(
+        &b,
+        trust.clone(),
+        tor.clone(),
+        Some(HubBinding {
+            endpoint: a.binding.clone(),
+            generation: 3,
+            revision: live_a.membership_revision(),
+        }),
+        b_key,
+    )?;
+    running
+        .add(&b.binding.node, || {
+            RunningSite::fleet(&b, b_runtime, verifier)
+        })
+        .await;
+    wait_for_publication(&tor, &b.binding.node, &b.binding.onion).await?;
+    let preparation = "packaged-tui-preparation";
+    prepare_role(&live_a, &a, &b, &member, preparation)?;
+    owner.fleet_config(&a, &b, preparation, [&one, &two])?;
+    exercise_packaged_tui(&owner, first_session.id()).await?;
+    let final_snapshot = after.snapshot().await?;
+    assert_eq!(final_snapshot.coordinator(), FleetCoordinator::Active(4));
+    assert_eq!(
+        final_snapshot
+            .workers()
+            .map(|worker| worker.adopted_generation)
+            .collect::<Vec<_>>(),
+        [Some(4), Some(4)],
+    );
+
     trust.enabled.store(false, Ordering::Release);
     assert!(matches!(reopened.snapshot().await, Err(FleetError::Denied)));
     assert_eq!(
         reopened.handover_outcome(&receipt).await,
         Err(FleetError::Denied)
     );
+    Ok(())
+}
+
+async fn exercise_packaged_tui(
+    client: &client::PackagedClient,
+    session: &harwness_sdk::SessionId,
+) -> TestResult {
+    let mut tui = client.tui(session, "worker-one")?;
+    tui.see("worker-one processed public packaged CLI workload")
+        .await?;
+    tui.send(b"/fleet\r").await?;
+    tui.see("Coordinator hub-a (hub-a)").await?;
+    tui.see("active generation 3").await?;
+    tui.send(b"h").await?;
+    tui.see("Use this device as hub").await?;
+    tui.see("Enter Confirm exact operation").await?;
+    tui.send(b"\r").await?;
+    tui.see("Successor committed generation 4").await?;
+    tui.see("all reviewed Workers adopted generation 4").await?;
+    tui.detach().await?;
+
+    let mut reopened = client.tui(session, "worker-one")?;
+    reopened
+        .see("worker-one processed public packaged CLI workload")
+        .await?;
+    reopened.send(b"/fleet\r").await?;
+    reopened.see("Coordinator hub-b (hub-b)").await?;
+    reopened.see("active generation 4").await?;
+    reopened.send(b"\t").await?;
+    reopened.see("Saved receipt 1 of 1").await?;
+    reopened.send(b"\r").await?;
+    reopened.see("Successor committed generation 4").await?;
+    reopened.detach().await?;
     Ok(())
 }
