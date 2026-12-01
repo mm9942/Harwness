@@ -6805,3 +6805,6 @@ fn modal_and_approval_dialogs_render_over_the_dock_not_inside_it_at_80x40() -> T
     );
     Ok(())
 }
+
+#[cfg(all(unix, feature = "onion-terminal"))]
+mod terminal_input;
