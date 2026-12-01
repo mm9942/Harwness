@@ -153,7 +153,7 @@ pub struct JobChildBackend<S: ChildProcessSpawner = CurrentExeSpawner> {
     /// Whether the fallback to the host submission was logged already.
     fallback_logged: AtomicBool,
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-    brokered_offline_echo: Option<bool>,
+    brokered_worker: Option<crate::brokered_child::BrokeredWorker>,
 }
 
 impl JobChildBackend<CurrentExeSpawner> {
@@ -169,7 +169,7 @@ impl JobChildBackend<CurrentExeSpawner> {
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-            brokered_offline_echo: None,
+            brokered_worker: None,
         }
     }
 }
@@ -187,7 +187,7 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-            brokered_offline_echo: None,
+            brokered_worker: None,
         }
     }
 
@@ -203,14 +203,17 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-            brokered_offline_echo: None,
+            brokered_worker: None,
         }
     }
 
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     #[must_use]
-    pub(crate) fn with_brokered_worker(mut self, offline_echo: bool) -> Self {
-        self.brokered_offline_echo = Some(offline_echo);
+    pub(crate) fn with_brokered_worker(
+        mut self,
+        worker: crate::brokered_child::BrokeredWorker,
+    ) -> Self {
+        self.brokered_worker = Some(worker);
         self
     }
 
@@ -389,11 +392,11 @@ async fn run_job_managed<S: ChildProcessSpawner>(
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-    if let Some(offline_echo) = backend.brokered_offline_echo {
+    if let Some(worker) = &backend.brokered_worker {
         return crate::brokered_child::run(
+            worker,
             job_manager,
             backend.workspace_root.as_deref(),
-            offline_echo,
             &spec,
             io,
         )
@@ -1031,7 +1034,11 @@ mod tests {
             },
             Arc::clone(&manager),
         )
-        .with_brokered_worker(true);
+        .with_brokered_worker(crate::brokered_child::BrokeredWorker {
+            mode: crate::brokered_child::WorkerMode::Native,
+            offline_echo: true,
+            bundle_digest: "fixture".to_owned(),
+        });
         let spec = spec(harw_types::cancel::CancelToken::new());
         let parent = spec.parent.clone();
         let outcome = backend.run(spec, &RecordingIo).await;

@@ -488,7 +488,7 @@ pub fn run_requirements(
             message: error.to_string(),
         });
     }
-    if let Err(error) = crate::context::configured_child_broker(ir.binary.child_execution) {
+    if let Err(error) = crate::context::configured_child_broker(&agent) {
         verdict.admitted = false;
         verdict.missing.push(AdmissionFinding {
             item: "embedded_child_transport".to_owned(),

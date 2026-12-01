@@ -8,11 +8,23 @@ use std::time::Duration;
 
 use harw_command::{CommandEnd, CommandOutput, CommandPort, CommandRequest, CommandSandbox};
 use harw_job::Persistence;
-use harw_tool_container::{ContainerId, ContainerPlan, Readback, Stage, StartRefusal};
+use harw_tool_container::{
+    ContainerId, ContainerPlan, Readback, Stage, StartRefusal, VerifiedContainer,
+};
 use harw_types::cancel::{CancelReason, CancelToken};
 
 use crate::inspect::{parse_inspect, recovered_container_id};
 use crate::lifecycle::ContainerReceipt;
+
+#[cfg(all(target_os = "linux", feature = "eop-worker"))]
+mod worker;
+#[cfg(all(target_os = "linux", feature = "eop-worker"))]
+pub use worker::{BootedWorker, ContainerWorkerBinding};
+
+struct CreatedContainer {
+    id: ContainerId,
+    receipt: ContainerReceipt,
+}
 
 /// Maximum captured output budget for one engine command; excess output is
 /// dropped and reported as truncated by the job runtime.
@@ -227,13 +239,13 @@ impl PodmanEngine {
         }
     }
 
-    async fn run_owned(
+    async fn create_owned(
         &self,
         plan: &ContainerPlan,
-        cancel: CancelToken,
-    ) -> Result<EngineRun, EngineError> {
+        cancel: &CancelToken,
+    ) -> Result<Option<CreatedContainer>, EngineError> {
         if cancel.is_cancelled() {
-            return Ok(cancelled_before_start());
+            return Ok(None);
         }
         let rootless = self.short(plan, Stage::Rootless).await?;
         if !rootless.is_success() || rootless.truncated || rootless.stdout.trim_ascii() != b"true" {
@@ -242,7 +254,7 @@ impl PodmanEngine {
             ));
         }
         if cancel.is_cancelled() {
-            return Ok(cancelled_before_start());
+            return Ok(None);
         }
         let directory = self.lifecycle_dir.as_deref().ok_or_else(|| {
             EngineError::Unverified("the container owner has no receipt directory".to_owned())
@@ -251,7 +263,7 @@ impl PodmanEngine {
             .map_err(|error| EngineError::Unverified(format!("record create intent: {error}")))?;
         if cancel.is_cancelled() {
             receipt.complete().map_err(|error| pending(plan, error))?;
-            return Ok(cancelled_before_start());
+            return Ok(None);
         }
 
         // Let the bounded create command settle even if the caller goes away.
@@ -278,7 +290,7 @@ impl PodmanEngine {
                 _ => None,
             };
             if let Some(id) = recovered {
-                self.finish_removal(plan, &id, receipt).await?;
+                self.finish_removal(plan, &id, &receipt).await?;
                 return Err(EngineError::Unverified(reason));
             }
             if let Err(error) = receipt.update(plan, None, "create-uncertain") {
@@ -289,29 +301,43 @@ impl PodmanEngine {
 
         // Preserve the ID before any start. An inability to update the
         // receipt still leaves the create intent and triggers removal.
-        let result = match receipt.known(plan, &id) {
-            Ok(()) => self.run_created(plan, &id, cancel).await,
-            Err(error) => Err(EngineError::Unverified(format!(
+        if let Err(error) = receipt.known(plan, &id) {
+            self.finish_removal(plan, &id, &receipt).await?;
+            return Err(EngineError::Unverified(format!(
                 "record container ID: {error}"
-            ))),
+            )));
+        }
+        Ok(Some(CreatedContainer { id, receipt }))
+    }
+
+    async fn run_owned(
+        &self,
+        plan: &ContainerPlan,
+        cancel: CancelToken,
+    ) -> Result<EngineRun, EngineError> {
+        let Some(CreatedContainer { id, receipt }) = self.create_owned(plan, &cancel).await? else {
+            return Ok(cancelled_before_start());
         };
-        self.finish_removal(plan, &id, receipt).await?;
+        let result = self.run_created(plan, &id, cancel).await;
+        self.finish_removal(plan, &id, &receipt).await?;
         result
     }
 
-    async fn run_created(
+    async fn verify_created(
         &self,
         plan: &ContainerPlan,
         id: &ContainerId,
-        cancel: CancelToken,
-    ) -> Result<EngineRun, EngineError> {
-        if cancel.is_cancelled() {
-            return Ok(cancelled_before_start());
-        }
+    ) -> Result<(VerifiedContainer, Readback), EngineError> {
         let inspected = self.short(plan, Stage::Inspect(id)).await?;
         if !inspected.is_success() || inspected.truncated {
             return Err(EngineError::Unverified(
                 "the container could not be read back".to_owned(),
+            ));
+        }
+        #[cfg(all(target_os = "linux", feature = "eop-worker"))]
+        if plan.has_worker_broker() && !worker::verified_worker_image(&inspected.stdout, plan) {
+            return Err(EngineError::Unverified(
+                "worker image read-back differs from deployment".to_owned(),
             ));
         }
         let facts =
@@ -331,6 +357,19 @@ impl PodmanEngine {
                         .collect(),
                 ),
             })?;
+        Ok((verified, readback))
+    }
+
+    async fn run_created(
+        &self,
+        plan: &ContainerPlan,
+        id: &ContainerId,
+        cancel: CancelToken,
+    ) -> Result<EngineRun, EngineError> {
+        if cancel.is_cancelled() {
+            return Ok(cancelled_before_start());
+        }
+        let (verified, readback) = self.verify_created(plan, id).await?;
         if cancel.is_cancelled() {
             return Ok(cancelled_before_start());
         }
@@ -362,7 +401,7 @@ impl PodmanEngine {
         &self,
         plan: &ContainerPlan,
         id: &ContainerId,
-        receipt: ContainerReceipt,
+        receipt: &ContainerReceipt,
     ) -> Result<(), EngineError> {
         let removal = self.short(plan, Stage::Remove(id)).await;
         match removal {
@@ -426,6 +465,11 @@ impl ContainerEngine for PodmanEngine {
         cancel: Option<&'a CancelToken>,
     ) -> EngineFuture<'a, Result<EngineRun, EngineError>> {
         Box::pin(async move {
+            if plan.has_worker_broker() {
+                return Err(EngineError::Unverified(
+                    "a worker broker plan requires its admitted owner".to_owned(),
+                ));
+            }
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Ok(cancelled_before_start());
             }

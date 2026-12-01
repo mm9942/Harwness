@@ -2985,6 +2985,7 @@ dependencies = [
 name = "harw-agent-runner"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "futures-core",
  "harw-agent-artifact",
@@ -2997,10 +2998,13 @@ dependencies = [
  "harw-node-transport",
  "harw-registry-defaults",
  "harw-runtime",
+ "harw-tool-container",
+ "harw-tool-container-run",
  "harw-tool-job",
  "harw-tui",
  "harw-types",
  "harwness-sdk",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -5690,9 +5694,11 @@ dependencies = [
  "harw-extension-api",
  "harw-fsutil",
  "harw-job",
+ "harw-job-linux",
  "harw-tool-container",
  "harw-tools",
  "harw-types",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "tempfile",

@@ -54,24 +54,27 @@ pub fn offline_echo_enabled(env_set: bool, flag: bool, debug: bool) -> bool {
     flag || (env_set && debug)
 }
 
+pub(crate) enum ChildBrokerDeployment {
+    Disabled,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    Enabled(crate::brokered_child::WorkerMode),
+}
+
 /// Resolves deployment policy before any job-backed child can start.
 pub(crate) fn configured_child_broker(
-    child_execution: ChildExecution,
-) -> Result<bool, RunnerError> {
+    agent: &EmbeddedAgent,
+) -> Result<ChildBrokerDeployment, RunnerError> {
+    let child_execution = agent.root_ir().binary.child_execution;
     match std::env::var("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE").as_deref() {
-        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotPresent) => Ok(ChildBrokerDeployment::Disabled),
         Ok("local-broker") if child_execution != ChildExecution::Job => Err(RunnerError::Usage(
             "local-broker child transport requires job execution".to_owned(),
         )),
         Ok("local-broker") => {
             #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-            return if rustix::process::geteuid().as_raw() == 0 {
-                Err(RunnerError::Usage(
-                    "rootful worker launch is refused".to_owned(),
-                ))
-            } else {
-                Ok(true)
-            };
+            return crate::brokered_child::WorkerMode::from_deployment(&agent.digest().to_string())
+                .map(ChildBrokerDeployment::Enabled)
+                .map_err(|error| RunnerError::Usage(error.to_string()));
             #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
             Err(RunnerError::Usage(
                 "local-broker child transport is unavailable".to_owned(),
@@ -102,7 +105,7 @@ pub struct RunnerContext {
         not(all(target_os = "linux", feature = "eop-local-broker")),
         allow(dead_code)
     )]
-    pub(crate) brokered_children: bool,
+    pub(crate) brokered_children: ChildBrokerDeployment,
 }
 
 fn sdk_transport_profile(
@@ -250,10 +253,14 @@ impl RunnerContext {
             None => backend,
         };
         #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
-        if self.brokered_children {
-            return Ok(Arc::new(
-                backend.with_brokered_worker(self.args.offline_echo),
-            ));
+        if let ChildBrokerDeployment::Enabled(mode) = &self.brokered_children {
+            return Ok(Arc::new(backend.with_brokered_worker(
+                crate::brokered_child::BrokeredWorker {
+                    mode: mode.clone(),
+                    offline_echo: self.args.offline_echo,
+                    bundle_digest: self.agent.digest().to_string(),
+                },
+            )));
         }
         Ok(Arc::new(backend))
     }

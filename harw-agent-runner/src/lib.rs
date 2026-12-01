@@ -316,11 +316,10 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
             Err(error) => return report_error(&RunnerError::Transport(error)),
         };
 
-    let brokered_children =
-        match context::configured_child_broker(agent.root_ir().binary.child_execution) {
-            Ok(enabled) => enabled,
-            Err(error) => return report_error(&error),
-        };
+    let brokered_children = match context::configured_child_broker(&agent) {
+        Ok(enabled) => enabled,
+        Err(error) => return report_error(&error),
+    };
 
     // No banner in `--child` mode (see `banner_wanted`): the interface is
     // not chosen there, so the check is `args.child` alone.

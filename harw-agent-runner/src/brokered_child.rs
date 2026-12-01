@@ -10,14 +10,20 @@ use std::{
     time::Duration,
 };
 
+use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use harw_core::child_backend::{ChildIo, ChildRunOutcome, ChildRunSpec, ChildRunStatus};
 use harw_node_transport::{
-    ML_DSA_65_PUBLIC_KEY_LEN,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
     workload_ipc::{WorkloadIpcClient, WorkloadIpcIdentity, WorkloadIpcPin},
 };
 use harw_runtime::deployment::worker_ipc::{
-    AdmittedWorkerIpc, WorkerIpcOperation, provisioned_identities,
+    AdmittedWorkerIpc, WorkerIpcOperation, container_identities, provisioned_identities,
 };
+use harw_tool_container::{
+    ContainerPlan, HostPath, ImageRef, Profile, RunConfig, RunRequest, WORKER_BROKER_DST,
+    WorkerBrokerSocket,
+};
+use harw_tool_container_run::{PodmanEngine, engine::BootedWorker};
 use harw_tool_job::{
     Caller, JobId, JobManager, JobOrigin, JobSignal, JobState, PipedJob, PreparedJob, StartRequest,
     launcher::isolated_worker_launch,
@@ -32,7 +38,7 @@ use tokio::{
 };
 
 use crate::{
-    child_protocol::{FrameReadError, FrameReader},
+    child_protocol::{ChildToParent, FrameReadError, FrameReader, decode_line},
     job_child_backend::{ProtocolLines, drive_protocol},
 };
 
@@ -40,6 +46,76 @@ pub(crate) const BOOTSTRAP_PROTOCOL: &str = "local-broker-v1";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const BOOTSTRAP_LIMIT: usize = 16 * 1024;
 type SetupError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) enum WorkerMode {
+    Native,
+    RootlessContainer(VerifiedWorkerImage),
+}
+
+pub(crate) struct BrokeredWorker {
+    pub(crate) mode: WorkerMode,
+    pub(crate) offline_echo: bool,
+    pub(crate) bundle_digest: String,
+}
+
+/// The exact image reference has been signed by the publisher pinned in
+/// trusted deployment input. The image is selected outside the model path.
+#[derive(Clone)]
+pub(crate) struct VerifiedWorkerImage(ImageRef);
+
+impl WorkerMode {
+    pub(crate) fn from_deployment(bundle_digest: &str) -> Result<Self, SetupError> {
+        if rustix::process::geteuid().as_raw() == 0 {
+            return Err(error("rootful worker launch is refused"));
+        }
+        let image = std::env::var("HARW_EMBEDDED_CHILD_WORKER_IMAGE");
+        let publisher = std::env::var("HARW_EMBEDDED_CHILD_WORKER_PUBLISHER");
+        let signature = std::env::var("HARW_EMBEDDED_CHILD_WORKER_SIGNATURE");
+        match (image, publisher, signature) {
+            (
+                Err(std::env::VarError::NotPresent),
+                Err(std::env::VarError::NotPresent),
+                Err(std::env::VarError::NotPresent),
+            ) => Ok(Self::Native),
+            (Ok(image), Ok(publisher), Ok(signature)) => Ok(Self::RootlessContainer(
+                VerifiedWorkerImage::verify(&image, bundle_digest, &publisher, &signature)?,
+            )),
+            _ => Err(error("incomplete signed container worker deployment")),
+        }
+    }
+}
+
+impl VerifiedWorkerImage {
+    fn verify(
+        reference: &str,
+        bundle_digest: &str,
+        publisher: &str,
+        signature: &str,
+    ) -> Result<Self, SetupError> {
+        let reference = ImageRef::parse(reference)?;
+        let mut key = [0; ML_DSA_65_PUBLIC_KEY_LEN];
+        let mut proof = [0; ML_DSA_65_SIGNATURE_LEN];
+        hex::decode_to_slice(publisher, &mut key)
+            .map_err(|_| error("invalid worker publisher key"))?;
+        hex::decode_to_slice(signature, &mut proof)
+            .map_err(|_| error("invalid worker image signature"))?;
+        UnparsedPublicKey::new(&ML_DSA_65, key.as_slice())
+            .verify(
+                image_statement(&reference, bundle_digest).as_bytes(),
+                &proof,
+            )
+            .map_err(|_| error("worker image publisher verification failed"))?;
+        Ok(Self(reference))
+    }
+}
+
+fn image_statement(image: &ImageRef, bundle_digest: &str) -> String {
+    format!(
+        "harw.container-worker-image.v1\0{}\0{bundle_digest}",
+        image.to_arg()
+    )
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,13 +180,18 @@ pub(crate) async fn child_stream() -> Result<WorkloadIpcClient, SetupError> {
 }
 
 pub(crate) async fn run(
+    worker: &BrokeredWorker,
     manager: &Arc<JobManager>,
     workspace: Option<&Path>,
-    offline_echo: bool,
     spec: &ChildRunSpec,
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
-    let outcome = run_attempt(manager, workspace, offline_echo, spec, io).await;
+    let outcome = match &worker.mode {
+        WorkerMode::Native => run_attempt(worker, manager, workspace, spec, io).await,
+        WorkerMode::RootlessContainer(image) => {
+            run_container_attempt(image, worker, manager, workspace, spec, io).await
+        }
+    };
     match outcome {
         Ok(mut outcome) => {
             // Its isolated attempt home is retired with the worker.
@@ -135,9 +216,9 @@ pub(crate) async fn run(
 }
 
 async fn run_attempt(
+    worker: &BrokeredWorker,
     manager: &Arc<JobManager>,
     workspace: Option<&Path>,
-    offline_echo: bool,
     spec: &ChildRunSpec,
     io: &dyn ChildIo,
 ) -> Result<ChildRunOutcome, SetupError> {
@@ -172,7 +253,7 @@ async fn run_attempt(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if offline_echo {
+    if worker.offline_echo {
         command.arg("--offline-echo");
     }
     let launch = isolated_worker_launch(
@@ -228,32 +309,157 @@ async fn run_attempt(
             SETUP_TIMEOUT, provision(manager, &mut job, guard.path()?, uid, spec),
         ) => result.map_err(|_| error("worker provisioning timed out"))?,
     };
-    let record = &job.status;
     let result = match broker {
         Ok(broker) => {
-            persist_milestone(record, "broker-ready")?;
-            let outcome = broker
-                .run(&(record, spec, io), |channel, (record, spec, io)| {
-                    Box::pin(async {
-                        let operation = channel.operation();
-                        let (read, mut write) = tokio::io::split(channel);
-                        let mut reader = BrokerFrames {
-                            frames: FrameReader::new(BufReader::new(read)),
-                            operation,
-                        };
-                        let outcome = drive_protocol(&mut write, &mut reader, spec, *io).await;
-                        reader.operation.admit()?;
-                        persist_milestone(record, "broker-handoff")?;
-                        Ok(outcome)
-                    })
-                })
-                .await?;
-            Ok(outcome)
+            persist_milestone(&job.status, "broker-ready")?;
+            drive_attempt(broker, spec, io, &worker.bundle_digest, Some(&job.status)).await
         }
         Err(error) => Err(error),
     };
     guard.stop().await?;
     result
+}
+
+async fn drive_attempt(
+    broker: AdmittedWorkerIpc,
+    spec: &ChildRunSpec,
+    io: &dyn ChildIo,
+    expected_bundle: &str,
+    record: Option<&harw_tool_job::JobStatus>,
+) -> Result<ChildRunOutcome, SetupError> {
+    Ok(broker
+        .run(
+            &(record, spec, io, expected_bundle),
+            |channel, (record, spec, io, expected_bundle)| {
+                Box::pin(async {
+                    let operation = channel.operation();
+                    let (read, mut write) = tokio::io::split(channel);
+                    let mut reader = BrokerFrames {
+                        frames: FrameReader::new(BufReader::new(read)),
+                        operation,
+                        expected_hello: Some((spec.agent_id.as_str(), *expected_bundle)),
+                    };
+                    let outcome = drive_protocol(&mut write, &mut reader, spec, *io).await;
+                    reader.operation.admit()?;
+                    if let Some(record) = record {
+                        persist_milestone(record, "broker-handoff")?;
+                    }
+                    Ok(outcome)
+                })
+            },
+        )
+        .await?)
+}
+
+async fn run_container_attempt(
+    image: &VerifiedWorkerImage,
+    deployment: &BrokeredWorker,
+    manager: &Arc<JobManager>,
+    workspace: Option<&Path>,
+    spec: &ChildRunSpec,
+    io: &dyn ChildIo,
+) -> Result<ChildRunOutcome, SetupError> {
+    if spec.cancel.is_cancelled() || spec.continue_from.is_some() {
+        return Err(error(
+            "container worker attempt is cancelled or cannot resume",
+        ));
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    if uid == 0 {
+        return Err(error("rootful worker launch is refused"));
+    }
+    let root = workspace
+        .and_then(Path::to_str)
+        .ok_or_else(|| error("worker needs a dedicated workspace"))?;
+    let root = HostPath::canonicalize(root)?;
+    let staging = tempfile::Builder::new().prefix("harw-broker-").tempdir()?;
+    let (endpoint, listener) = WorkerBrokerSocket::bind(staging.path())?;
+    listener.set_nonblocking(true)?;
+    let listener = UnixListener::from_std(listener)?;
+    let run_id = format!("r{}", harw_types::WorkId::new().as_str());
+    let config = RunConfig::new("/usr/bin/podman", &root, &run_id, spec.parent.as_str())?
+        .with_env_allow(["HARW_HOME", "HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE"])?;
+    let mut command = vec![
+        "--child".into(),
+        spec.agent_id.clone(),
+        "--child-protocol".into(),
+        BOOTSTRAP_PROTOCOL.into(),
+    ];
+    if deployment.offline_echo {
+        command.push("--offline-echo".into());
+    }
+    let request = RunRequest::new(image.0.clone(), Profile::Hermetic, command)?
+        .with_env("HARW_HOME", "/tmp/harw-worker")?
+        .with_env("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE", "local-broker")?
+        .with_timeout_s(u32::try_from(attempt_limit(spec).as_secs()).unwrap_or(u32::MAX));
+    let plan = ContainerPlan::for_broker_worker(
+        &config,
+        &request,
+        &endpoint,
+        manager.instance(),
+        spec.child.as_str(),
+    )?;
+    let env = harw_tool_container::engine_environment(|key| std::env::var(key).ok());
+    let engine = PodmanEngine::new(env)
+        .with_lifecycle_dir(manager.config().state_dir.join("container-runs"));
+    let mut worker = engine.boot_worker(plan, staging, &spec.cancel).await?;
+    let broker = tokio::select! {
+        biased;
+        () = spec.cancel.cancelled() => Err(error("container worker cancelled during provisioning")),
+        result = tokio::time::timeout(SETUP_TIMEOUT, provision_container(&mut worker, listener, uid, spec)) =>
+            result.unwrap_or_else(|_| Err(error("container worker provisioning timed out"))),
+    };
+    let result = match broker {
+        Ok(broker) => drive_attempt(broker, spec, io, &deployment.bundle_digest, None).await,
+        Err(error) => Err(error),
+    };
+    worker.finish().await?;
+    result
+}
+
+fn attempt_limit(spec: &ChildRunSpec) -> Duration {
+    Duration::from_secs(
+        spec.budget
+            .as_ref()
+            .and_then(|b| b.max_wall_secs)
+            .unwrap_or(30 * 60)
+            .min(30 * 60),
+    )
+}
+
+async fn provision_container(
+    worker: &mut BootedWorker,
+    listener: UnixListener,
+    uid: u32,
+    spec: &ChildRunSpec,
+) -> Result<AdmittedWorkerIpc, SetupError> {
+    let (owner, run, id) = worker.attempt();
+    let (broker_node, worker_node) = container_identities(owner, run, id)?;
+    let broker = WorkloadIpcIdentity::generate(broker_node)?;
+    provision_pin(
+        &mut worker.stdin,
+        PathBuf::from(WORKER_BROKER_DST),
+        &broker,
+        &worker_node,
+    )
+    .await?;
+    let line = FrameReader::with_limit(BufReader::new(&mut worker.stdout), BOOTSTRAP_LIMIT)
+        .next_frame()
+        .await?
+        .ok_or_else(|| error("container worker did not return its public pin"))?;
+    let worker_pin = parse_worker_pin(worker_node, &line)?;
+    let (stream, pid) = accept_peer(listener, uid).await?;
+    let process = worker.bind_peer(pid).await?;
+    Ok(AdmittedWorkerIpc::accept_container(
+        process,
+        stream,
+        uid,
+        broker,
+        &worker_pin,
+        Instant::now() + attempt_limit(spec),
+        spec.cancel.clone(),
+    )
+    .await?)
 }
 
 // These milestones live under the existing job's source-qualified durable
@@ -279,50 +485,19 @@ async fn provision(
     let listener = UnixListener::bind(&endpoint)?;
     std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))?;
     let (broker_node, worker_node) = provisioned_identities(manager.instance(), &job.job_id)?;
-    let broker = WorkloadIpcIdentity::generate(broker_node.clone())?;
-    write_setup(
-        &mut job.stdin,
-        &Bootstrap {
-            protocol: BOOTSTRAP_PROTOCOL.into(),
-            endpoint,
-            broker: broker_node,
-            worker: worker_node.clone(),
-            broker_pin: broker.pin().public_key.to_vec(),
-        },
-    )
-    .await?;
-    job.stdin.shutdown().await?;
+    let broker = WorkloadIpcIdentity::generate(broker_node)?;
+    provision_pin(&mut job.stdin, endpoint, &broker, &worker_node).await?;
     let public_pin = job
         .stdout_lines
         .recv()
         .await
         .ok_or_else(|| error("worker did not return its public pin"))??;
-    let key: Vec<u8> = serde_json::from_str(&public_pin)?;
-    let key: [u8; ML_DSA_65_PUBLIC_KEY_LEN] =
-        key.try_into().map_err(|_| error("invalid worker key"))?;
-    let worker_pin = WorkloadIpcPin {
-        node_id: worker_node,
-        public_key: key,
-    };
-    let (transport, _) = listener.accept().await?;
-    let peer = transport.peer_cred()?;
-    if peer.uid() != uid {
-        return Err(error("worker Unix credentials differ"));
-    }
-    let pid = peer
-        .pid()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .and_then(NonZeroU32::new)
-        .ok_or_else(|| error("worker process could not be observed"))?;
+    let worker_pin = parse_worker_pin(worker_node, &public_pin)?;
+    let (transport, pid) = accept_peer(listener, uid).await?;
     let binding = manager
         .bind_isolated_worker_ipc(&job.job_id, spec.parent.as_str(), spec.child.as_str(), pid)
         .ok_or_else(|| error("worker process is outside its isolated attempt"))?;
-    let budget = spec
-        .budget
-        .as_ref()
-        .and_then(|b| b.max_wall_secs)
-        .unwrap_or(30 * 60);
-    let deadline = Instant::now() + Duration::from_secs(budget.min(30 * 60));
+    let deadline = Instant::now() + attempt_limit(spec);
     Ok(AdmittedWorkerIpc::accept(
         binding,
         transport,
@@ -335,16 +510,76 @@ async fn provision(
     .await?)
 }
 
-struct BrokerFrames<R> {
-    frames: FrameReader<R>,
-    operation: WorkerIpcOperation,
+async fn provision_pin(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    endpoint: PathBuf,
+    broker: &WorkloadIpcIdentity,
+    worker: &NodeId,
+) -> Result<(), SetupError> {
+    let pin = broker.pin();
+    write_setup(
+        stdin,
+        &Bootstrap {
+            protocol: BOOTSTRAP_PROTOCOL.into(),
+            endpoint,
+            broker: pin.node_id.clone(),
+            worker: worker.clone(),
+            broker_pin: pin.public_key.to_vec(),
+        },
+    )
+    .await?;
+    stdin.shutdown().await?;
+    Ok(())
 }
 
-impl<R: AsyncBufRead + Unpin + Send> ProtocolLines for BrokerFrames<R> {
+fn parse_worker_pin(node_id: NodeId, line: &str) -> Result<WorkloadIpcPin, SetupError> {
+    let key: Vec<u8> = serde_json::from_str(line)?;
+    let public_key = key.try_into().map_err(|_| error("invalid worker key"))?;
+    Ok(WorkloadIpcPin {
+        node_id,
+        public_key,
+    })
+}
+
+async fn accept_peer(
+    listener: UnixListener,
+    uid: u32,
+) -> Result<(UnixStream, NonZeroU32), SetupError> {
+    let (transport, _) = listener.accept().await?;
+    let peer = transport.peer_cred()?;
+    if peer.uid() != uid {
+        return Err(error("worker Unix credentials differ"));
+    }
+    let pid = peer
+        .pid()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| error("worker process could not be observed"))?;
+    Ok((transport, pid))
+}
+
+struct BrokerFrames<'a, R> {
+    frames: FrameReader<R>,
+    operation: WorkerIpcOperation,
+    expected_hello: Option<(&'a str, &'a str)>,
+}
+
+fn matches_hello(line: &str, agent: &str, bundle: &str) -> bool {
+    matches!(decode_line::<ChildToParent>(line), Ok(ChildToParent::Hello { agent_id, digest, .. }) if agent_id == agent && digest == bundle)
+}
+
+impl<R: AsyncBufRead + Unpin + Send> ProtocolLines for BrokerFrames<'_, R> {
     async fn next_line(&mut self) -> Result<Option<String>, FrameReadError> {
         let line = self.frames.next_frame().await?;
-        if line.is_some() {
+        if let Some(line) = &line {
             self.operation.admit().map_err(FrameReadError::Io)?;
+            if let Some((agent, bundle)) = self.expected_hello.take()
+                && !matches_hello(line, agent, bundle)
+            {
+                return Err(FrameReadError::Io(io::Error::other(
+                    "worker agent or bundle differs from its admitted attempt",
+                )));
+            }
         }
         Ok(line)
     }
@@ -409,5 +644,49 @@ async fn stop_worker(manager: &JobManager, job: &JobId, parent: &str) -> Result<
     match status.meta.state {
         JobState::Succeeded | JobState::Failed | JobState::Stopped => Ok(()),
         _ => Err(error("worker stop unconfirmed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+    #[test]
+    fn verified_worker_image_binds_publisher_digest_and_bundle() -> Result<(), SetupError> {
+        let reference = format!("registry.example/worker@sha256:{}", "ab".repeat(32));
+        let other_reference = format!("registry.example/worker@sha256:{}", "cd".repeat(32));
+        let image = ImageRef::parse(&reference)?;
+        let publisher = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32])
+            .map_err(|_| error("fixture key"))?;
+        let other_publisher = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[8; 32])
+            .map_err(|_| error("second fixture key"))?;
+        let mut signature = [0; ML_DSA_65_SIGNATURE_LEN];
+        let len = publisher
+            .sign(
+                image_statement(&image, "bundle-a").as_bytes(),
+                &mut signature,
+            )
+            .map_err(|_| error("fixture signature"))?;
+        let signature = hex::encode(&signature[..len]);
+        let key = hex::encode(publisher.public_key().as_ref());
+        assert!(VerifiedWorkerImage::verify(&reference, "bundle-a", &key, &signature).is_ok());
+        assert!(VerifiedWorkerImage::verify(&reference, "bundle-b", &key, &signature).is_err());
+        assert!(
+            VerifiedWorkerImage::verify(&other_reference, "bundle-a", &key, &signature).is_err()
+        );
+        let other_key = hex::encode(other_publisher.public_key().as_ref());
+        assert!(
+            VerifiedWorkerImage::verify(&reference, "bundle-a", &other_key, &signature).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn broker_hello_rejects_another_bundle_and_child() {
+        let hello = r#"{"type":"hello","protocol":"harwness.agent-child/v1","agent_id":"worker","digest":"bundle-a"}"#;
+        assert!(matches_hello(hello, "worker", "bundle-a"));
+        assert!(!matches_hello(hello, "other", "bundle-a"));
+        assert!(!matches_hello(hello, "worker", "bundle-b"));
     }
 }

@@ -124,12 +124,21 @@ eop-local-broker = [
     "harw-runtime/eop-local-broker",
     "dep:harw-node-transport",
     "harw-node-transport/workload-ipc",
+    "dep:harw-tool-container",
+    "dep:harw-tool-container-run",
+    "harw-tool-container-run/eop-worker",
+    "dep:aws-lc-rs",
+    "dep:hex",
     "dep:rustix",
     "dep:tempfile",
     "tokio/fs",
 ]
 
 [dependencies]
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
+hex = { version = "0.4.3", optional = true }
+harw-tool-container = { path = "../harw-tool-container", optional = true }
+harw-tool-container-run = { path = "../harw-tool-container-run", optional = true }
 harw-node-transport = { path = "../harw-node-transport", optional = true }
 rustix = { workspace = true, features = ["process"], optional = true }
 tempfile = { workspace = true, optional = true }

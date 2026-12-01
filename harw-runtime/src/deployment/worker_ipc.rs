@@ -14,6 +14,8 @@ use std::{
 use harw_node_transport::workload_ipc::{
     KernelPeer, WorkloadIpcIdentity, WorkloadIpcPin, WorkloadIpcServer,
 };
+use harw_tool_container::ContainerId;
+use harw_tool_container_run::engine::ContainerWorkerBinding;
 use harw_tool_job::{JobId, WorkerProcessBinding};
 use harw_types::cancel::CancelToken;
 use harw_types::{ContentDigest, NodeId};
@@ -51,6 +53,25 @@ pub fn attempt_identities(process: &WorkerProcessBinding) -> RuntimeResult<(Node
 /// A generated transport identifier is unavailable.
 pub fn provisioned_identities(source: &str, job: &JobId) -> RuntimeResult<(NodeId, NodeId)> {
     let source = format!("harw.worker-ipc.v1\0{source}\0{job}");
+    runtime_identities(&source)
+}
+
+/// Public role labels for an actual container owner's current attempt.
+///
+/// # Errors
+/// A generated transport identifier is unavailable.
+pub fn container_identities(
+    owner: &str,
+    run: &str,
+    id: &ContainerId,
+) -> RuntimeResult<(NodeId, NodeId)> {
+    runtime_identities(&format!(
+        "harw.container-worker-ipc.v1\0{owner}\0{run}\0{}",
+        id.as_str()
+    ))
+}
+
+fn runtime_identities(source: &str) -> RuntimeResult<(NodeId, NodeId)> {
     let digest = ContentDigest::of(source.as_bytes());
     let identity = |role| {
         NodeId::try_from_str(&format!("{role}-{digest}"))
@@ -59,11 +80,50 @@ pub fn provisioned_identities(source: &str, job: &JobId) -> RuntimeResult<(NodeI
     Ok((identity("broker")?, identity("worker")?))
 }
 
+#[derive(Clone)]
+enum OwnedWorker {
+    Native(Arc<WorkerProcessBinding>),
+    Container(Arc<ContainerWorkerBinding>),
+}
+
+impl OwnedWorker {
+    fn pid(&self) -> std::num::NonZeroU32 {
+        match self {
+            Self::Native(process) => process.pid(),
+            Self::Container(process) => process.pid(),
+        }
+    }
+
+    fn identities(&self) -> RuntimeResult<(NodeId, NodeId)> {
+        match self {
+            Self::Native(process) => attempt_identities(process),
+            Self::Container(process) => {
+                let (owner, run, id) = process.attempt();
+                container_identities(owner, run, id)
+            }
+        }
+    }
+
+    fn while_live<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        match self {
+            Self::Native(process) => process.while_live(f),
+            Self::Container(process) => process.while_live(f),
+        }
+    }
+
+    async fn revoked(&self) {
+        match self {
+            Self::Native(process) => process.revoked().await,
+            Self::Container(process) => process.revoked().await,
+        }
+    }
+}
+
 /// Live transport scope for one decoded application operation. A separate
 /// domain grant is still required for the effect.
 #[derive(Clone)]
 pub struct WorkerIpcOperation {
-    process: Arc<WorkerProcessBinding>,
+    process: OwnedWorker,
     expires_at: Instant,
     cancel: CancelToken,
 }
@@ -181,10 +241,56 @@ impl AdmittedWorkerIpc {
         expires_at: Instant,
         cancel: CancelToken,
     ) -> RuntimeResult<Self> {
+        Self::accept_owned(
+            OwnedWorker::Native(Arc::new(process)),
+            io,
+            worker_uid,
+            identity,
+            worker_pin,
+            expires_at,
+            cancel,
+        )
+        .await
+    }
+
+    /// Authenticates the real confined process bound by the rootless owner.
+    ///
+    /// # Errors
+    /// The socket, pins, deadline or live attempt cannot be proved.
+    pub async fn accept_container(
+        process: ContainerWorkerBinding,
+        io: UnixStream,
+        worker_uid: u32,
+        identity: WorkloadIpcIdentity,
+        worker_pin: &WorkloadIpcPin,
+        expires_at: Instant,
+        cancel: CancelToken,
+    ) -> RuntimeResult<Self> {
+        Self::accept_owned(
+            OwnedWorker::Container(Arc::new(process)),
+            io,
+            worker_uid,
+            identity,
+            worker_pin,
+            expires_at,
+            cancel,
+        )
+        .await
+    }
+
+    async fn accept_owned(
+        process: OwnedWorker,
+        io: UnixStream,
+        worker_uid: u32,
+        identity: WorkloadIpcIdentity,
+        worker_pin: &WorkloadIpcPin,
+        expires_at: Instant,
+        cancel: CancelToken,
+    ) -> RuntimeResult<Self> {
         if worker_uid == 0 {
             return Err(refused("rootful workload IPC is refused"));
         }
-        let (expected_broker, expected_worker) = attempt_identities(&process)?;
+        let (expected_broker, expected_worker) = process.identities()?;
         if identity.pin().node_id != expected_broker || worker_pin.node_id != expected_worker {
             return Err(refused("workload IPC identity does not name this attempt"));
         }
@@ -203,14 +309,22 @@ impl AdmittedWorkerIpc {
             () = process.revoked() => return Err(refused("workload IPC job no longer runs")),
             result = handshake => result.map_err(|error| refused(error.to_string()))?,
         };
-        if !process.is_live() || cancel.is_cancelled() || Instant::now() >= expires_at {
+        if process.while_live(|| ()).is_none()
+            || cancel.is_cancelled()
+            || Instant::now() >= expires_at
+        {
             return Err(refused("workload IPC authorization ended during setup"));
+        }
+        if let OwnedWorker::Container(worker) = &process {
+            worker
+                .record_authenticated()
+                .map_err(|error| refused(error.to_string()))?;
         }
         Ok(Self {
             channel: WorkerIpcChannel {
                 transport,
                 operation: WorkerIpcOperation {
-                    process: Arc::new(process),
+                    process,
                     expires_at,
                     cancel,
                 },
@@ -220,8 +334,11 @@ impl AdmittedWorkerIpc {
 
     /// The actual local job record bound to this encrypted session.
     #[must_use]
-    pub fn job_id(&self) -> &JobId {
-        self.channel.operation.process.job_id()
+    pub fn job_id(&self) -> Option<&JobId> {
+        match &self.channel.operation.process {
+            OwnedWorker::Native(process) => Some(process.job_id()),
+            OwnedWorker::Container(_) => None,
+        }
     }
 
     /// Drives the owner's typed protocol within the current authorization.
@@ -241,7 +358,7 @@ impl AdmittedWorkerIpc {
             -> Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>,
     ) -> RuntimeResult<T> {
         let mut channel = self.channel;
-        let process = Arc::clone(&channel.operation.process);
+        let process = channel.operation.process.clone();
         let expires_at = channel.operation.expires_at;
         let cancel = channel.operation.cancel.clone();
         channel
@@ -252,7 +369,14 @@ impl AdmittedWorkerIpc {
             () = cancel.cancelled() => Err(refused("workload IPC cancelled")),
             () = process.revoked() => Err(refused("workload IPC job no longer runs")),
             () = tokio::time::sleep_until(expires_at) => Err(refused("workload IPC expired")),
-            result = async { handler(&mut channel, state).await } => result.map_err(|error| refused(error.to_string())),
+            result = async { handler(&mut channel, state).await } => {
+                let result = result.map_err(|error| refused(error.to_string()))?;
+                if let OwnedWorker::Container(worker) = &process {
+                    channel.admit_operation().map_err(|error| refused(error.to_string()))?;
+                    worker.record_handoff().map_err(|error| refused(error.to_string()))?;
+                }
+                Ok(result)
+            },
         }
     }
 }
@@ -317,7 +441,7 @@ mod tests {
         let mut channel = WorkerIpcChannel {
             transport,
             operation: WorkerIpcOperation {
-                process: Arc::new(process),
+                process: OwnedWorker::Native(Arc::new(process)),
                 expires_at: Instant::now() + Duration::from_secs(10),
                 cancel: CancelToken::new(),
             },

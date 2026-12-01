@@ -8,6 +8,9 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Agent tools container.images and container.run: run a validated, hardened rootless-Podman plan with bounded output, a runtime inspect read-back and kill-on-violation."
 
+[features]
+eop-worker = ["dep:harw-job-linux", "dep:rustix", "dep:tempfile", "tokio/net", "tokio/sync"]
+
 [dependencies]
 harw-command = { path = "../harw-command" }
 harw-job = { path = "../harw-job" }
@@ -21,6 +24,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "process", "time", "io-util", "macros"] }
 tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+harw-job-linux = { path = "../harw-job-linux", features = ["linux-cgroup-v2"], optional = true }
+rustix = { workspace = true, features = ["process"], optional = true }
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

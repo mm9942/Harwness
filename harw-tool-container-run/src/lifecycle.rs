@@ -75,8 +75,8 @@ impl ContainerReceipt {
         )
     }
 
-    pub(crate) fn complete(self) -> io::Result<()> {
-        fs::remove_file(self.path)?;
+    pub(crate) fn complete(&self) -> io::Result<()> {
+        fs::remove_file(&self.path)?;
         self.directory.sync_all()
     }
 }
@@ -93,6 +93,7 @@ fn receipt(plan: &ContainerPlan, id: Option<&ContainerId>, phase: &str) -> Strin
         "connection": plan.connection(),
         "container_id": id.map(ContainerId::as_str),
         "phase": phase,
+        "worker_origin": plan.worker_origin(),
     })
     .to_string()
 }
