@@ -27,11 +27,17 @@ impl ModelProvider for Model {
 struct ScopedGateway {
     tools: ScopedTools,
     calls: Arc<AtomicUsize>,
+    live_checks: AtomicUsize,
 }
 
 impl AgentToolPort for ScopedGateway {
     fn require_current(&self) -> Result<(), PortError> {
-        Ok(())
+        self.live_checks
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .map(|_| ())
+            .map_err(|_| PortError::Revoked)
     }
 
     fn hello_agent_tools(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
@@ -59,7 +65,10 @@ impl AgentToolPort for ScopedGateway {
     }
 }
 
-async fn scoped(calls: Arc<AtomicUsize>, session: SessionId) -> TestResult<RemoteToolProvider> {
+async fn scoped(
+    calls: Arc<AtomicUsize>,
+    session: SessionId,
+) -> TestResult<(RemoteToolProvider, Arc<ScopedGateway>)> {
     let source_key = ContentDigest::of(b"selected gateway key");
     let scope = ScopedToolTarget {
         node: NodeId::from_str("gw-test"),
@@ -82,6 +91,7 @@ async fn scoped(calls: Arc<AtomicUsize>, session: SessionId) -> TestResult<Remot
     let descriptors = digest(&tools).map_err(ctx("catalog digest"))?;
     let gateway = Arc::new(ScopedGateway {
         calls,
+        live_checks: AtomicUsize::new(usize::MAX),
         tools: ScopedTools {
             scope: ToolScope {
                 node: scope.node.clone(),
@@ -103,10 +113,12 @@ async fn scoped(calls: Arc<AtomicUsize>, session: SessionId) -> TestResult<Remot
             tools,
         },
     });
-    let scoped = ScopedToolClient::connect(gateway, &scope)
+    let scoped = ScopedToolClient::connect(gateway.clone(), &scope)
         .await
         .map_err(ctx("authenticated scoped catalog"))?;
-    RemoteToolProvider::from_scoped_client(Arc::new(scoped), "test").map_err(ctx("scoped provider"))
+    let provider = RemoteToolProvider::from_scoped_client(Arc::new(scoped), "test")
+        .map_err(ctx("scoped provider"))?;
+    Ok((provider, gateway))
 }
 
 fn configured_fixture() -> TestResult<Fixture> {
@@ -143,7 +155,7 @@ tool_calling = true
 async fn mixed_registry_keeps_local_read_and_never_falls_back_after_revocation() -> TestResult {
     let fixture = configured_fixture()?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let provider = scoped(calls.clone(), SessionId::new()).await?;
+    let (provider, _) = scoped(calls.clone(), SessionId::new()).await?;
     let remote_name = provider
         .tool_names()
         .first()
@@ -204,13 +216,80 @@ async fn mixed_registry_keeps_local_read_and_never_falls_back_after_revocation()
     Ok(())
 }
 
+async fn assert_retired_catalog_snapshot_is_hidden(live_checks: usize) -> TestResult {
+    let fixture = configured_fixture()?;
+    let (provider, gateway) = scoped(Arc::new(AtomicUsize::new(0)), SessionId::new()).await?;
+    let remote_name = ToolName::new(
+        *provider
+            .tool_names()
+            .first()
+            .ok_or(TestError::Missing("scoped read name"))?,
+    );
+    let (events, _) = tokio::sync::mpsc::unbounded_channel::<SessionEventAlias>();
+    let (turn_events, _) = tokio::sync::mpsc::unbounded_channel::<TurnEventAlias>();
+    let assembly = RuntimeAssembly::builder(spec_for(&fixture))
+        .model(ModelSource::Override(Arc::new(Model)))
+        .stores(RuntimeStores {
+            state_store: Arc::new(InMemoryStateStore::new()),
+            job_store: None,
+            approval_store: None,
+        })
+        .session_events(events.clone())
+        .mixed_remote_tools(provider)
+        .build()
+        .map_err(TestError::Runtime)?;
+    let mut session = assembly
+        .new_root_session(
+            assembly.root_session_id().clone(),
+            events,
+            turn_events,
+            None,
+        )
+        .map_err(ctx("mixed root session"))?
+        .session;
+
+    session.set_compact_tool_schemas(true);
+    let unchanged =
+        harw_core::turn_loop::collect_tools(&session).map_err(ctx("admitted mixed tools"))?;
+    assert!(
+        unchanged
+            .iter()
+            .any(|tool| tool.name() == remote_name.as_str())
+    );
+
+    // The pinned channel changes state between synchronous reads in this
+    // collection. No timer, scheduler, or extra model turn is involved.
+    gateway.live_checks.store(live_checks, Ordering::Release);
+    let collected = harw_core::turn_loop::collect_tools(&session)
+        .map_err(ctx("collect tools racing source retirement"))?;
+    assert!(collected.iter().any(|tool| tool.name() == "fs.read"));
+    assert!(
+        !collected
+            .iter()
+            .any(|tool| tool.name() == remote_name.as_str()),
+        "a descriptor copied from the retired source reached the model"
+    );
+    assert!(harw_core::turn_loop::find_executor(&session, &remote_name).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_retirement_after_catalog_snapshot_hides_the_scoped_tool() -> TestResult {
+    assert_retired_catalog_snapshot_is_hidden(1).await
+}
+
+#[tokio::test]
+async fn source_retirement_during_projection_hides_the_scoped_tool() -> TestResult {
+    assert_retired_catalog_snapshot_is_hidden(2).await
+}
+
 #[tokio::test]
 async fn duplicate_source_scoped_alias_fails_assembly() -> TestResult {
     let fixture = configured_fixture()?;
     let calls = Arc::new(AtomicUsize::new(0));
     let session = SessionId::new();
-    let first = scoped(calls.clone(), session.clone()).await?;
-    let second = scoped(calls, session).await?;
+    let (first, _) = scoped(calls.clone(), session.clone()).await?;
+    let (second, _) = scoped(calls, session).await?;
     let (events, _) = tokio::sync::mpsc::unbounded_channel::<SessionEventAlias>();
     let result = RuntimeAssembly::builder(spec_for(&fixture))
         .model(ModelSource::Override(Arc::new(Model)))
