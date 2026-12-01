@@ -2,6 +2,7 @@
 
 mod cgroup;
 mod leases;
+mod workspace;
 
 use std::fs::Permissions;
 use std::io::{self, Read as _, Write as _};
@@ -224,6 +225,10 @@ impl Launcher {
             .wait_timeout(Duration::from_secs(1))
             .map_err(other)?
             == Some(ExitOutcome::Exited(0));
+        if passed {
+            process.group.terminate()?;
+            process.group.seed_cleanup_probe()?;
+        }
         process.finish()?;
         if !passed {
             return Err(io::Error::other(

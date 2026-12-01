@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use harw_job_exec::{
     TERMINAL_CGROUP_LIMITS, TerminalCgroup, TerminalDirectoryIdentity as Identity,
 };
-use harw_job_linux::{LinuxProcess, SignalKind, cgroup::CgroupV2Fs};
+use harw_job_linux::{LinuxProcess, SignalKind, cgroup::CgroupV2Root};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use serde::{Deserialize, Serialize};
 
+use super::workspace;
 use crate::local::LauncherIdentity;
 use crate::state::{self, State};
 
@@ -71,31 +72,44 @@ impl Cgroups {
         }
         let state = State::open(state_dir, state_identity)?;
         let boot = state::boot_id()?;
-        let backend = CgroupV2Fs::open(root).map_err(other)?;
-        let root = backend.duplicate_root_fd()?;
+        let cgroup_root = CgroupV2Root::open(root).map_err(other)?;
         let workspace = open_workspace(work);
         let (workspace_root, workspace_error) = match workspace {
             Ok(dir) => (Some(dir), None),
             Err(error) => (None, Some(error)),
         };
         let this = Self {
-            root,
+            root: cgroup_root.duplicate_fd()?,
             workspace_root,
             workspace_path: work.into(),
-            root_path: backend.root_path().into(),
-            root_proc_path: backend.root_proc_path().into(),
+            root_path: root.into(),
+            root_proc_path: String::new(),
             boot,
             state,
             unreaped: Mutex::new(BTreeMap::new()),
             allocating: Mutex::new(()),
             pending: Mutex::new(BTreeSet::new()),
         };
-        this.recover()?;
+        this.finish_startup(workspace_error, || {
+            let backend = cgroup_root.into_delegated().map_err(other)?;
+            Ok(backend.root_proc_path().into())
+        })
+    }
+
+    fn finish_startup(
+        mut self,
+        workspace_error: Option<io::Error>,
+        provision: impl FnOnce() -> io::Result<String>,
+    ) -> io::Result<Self> {
+        // Existing exact leaves can still expose cgroup.kill after an
+        // administrator withdraws permission to configure or create groups.
+        self.recover()?;
         if let Some(error) = workspace_error {
             return Err(error);
         }
-        this.state.clear_trampoline_files()?;
-        Ok(this)
+        self.root_proc_path = provision()?;
+        self.state.clear_trampoline_files()?;
+        Ok(self)
     }
 
     fn workspace_root(&self) -> io::Result<&OwnedFd> {
@@ -253,10 +267,10 @@ impl Cgroups {
         let work = live_workspace.or(reopened.as_ref());
         if let Some(work) = work {
             if !record.complete {
-                empty_workspace(work)?;
+                workspace::empty(work)?;
             }
             check_named(self.workspace_root()?, &name, work)?;
-            verify_empty(work)?;
+            workspace::verify_empty(work)?;
         }
         if let Some(group) = group {
             check_named(&self.root, &name, group)?;
@@ -365,7 +379,7 @@ impl Cgroups {
             return Err(io::Error::other("terminal recovery workspace root changed"));
         }
         if let Some(work) = required_owned(self.workspace_root()?, &name, record.workspace)? {
-            verify_empty(&work)?;
+            workspace::verify_empty(&work)?;
         }
         Ok(())
     }
@@ -390,6 +404,12 @@ impl OwnedCgroup<'_> {
 
     pub(super) fn workspace_identity(&self) -> io::Result<Identity> {
         Identity::from_fd(&self.work)
+    }
+
+    pub(super) fn seed_cleanup_probe(&self) -> io::Result<()> {
+        // Prove the deployed launcher can drain the most restrictive directory
+        // a lease can create, without receiving capabilities or broader access.
+        Ok(mkdirat(&self.work, ".cleanup-probe", Mode::empty())?)
     }
 
     pub(super) fn arm_child(&mut self) -> io::Result<()> {
@@ -557,28 +577,6 @@ fn verify_cgroup(
     required_owned(root, name, record.leaf)
 }
 
-fn empty_workspace(opened: &OwnedFd) -> io::Result<()> {
-    let dir = cap_std::fs::Dir::from_std_file(File::from(opened.try_clone()?));
-    for entry in dir.entries()? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            dir.remove_dir_all(entry.file_name())?;
-        } else {
-            dir.remove_file(entry.file_name())?;
-        }
-    }
-    rustix::fs::fsync(opened)?;
-    verify_empty(opened)
-}
-
-fn verify_empty(opened: &OwnedFd) -> io::Result<()> {
-    let dir = cap_std::fs::Dir::from_std_file(File::from(opened.try_clone()?));
-    if dir.entries()?.next().transpose()?.is_some() {
-        return Err(io::Error::other("terminal workspace is not empty"));
-    }
-    Ok(())
-}
-
 fn group_name(id: &str) -> String {
     format!("terminal-{id}")
 }
@@ -597,7 +595,7 @@ fn open_workspace(path: &Path) -> io::Result<OwnedFd> {
     Ok(dir)
 }
 
-fn directory_flags() -> OFlags {
+pub(super) fn directory_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
@@ -675,12 +673,12 @@ fn moved_workspace_is_emptied_by_descriptor_and_never_accepted_as_absent() -> io
     std::fs::rename(&workspace, &moved)?;
     assert!(required_owned(&root, "lease", Some(identity)).is_err());
     std::fs::create_dir(&workspace)?;
-    empty_workspace(&opened)?;
+    workspace::empty(&opened)?;
     assert!(check_named(&root, "lease", &opened).is_err());
     assert!(required_owned(&root, "lease", Some(identity)).is_err());
     assert!(workspace.is_dir());
     assert!(moved.is_dir());
-    verify_empty(&opened)?;
+    workspace::verify_empty(&opened)?;
     Ok(())
 }
 
@@ -889,5 +887,74 @@ fn completed_tombstones_are_empty_and_count_against_capacity() -> io::Result<()>
         error.to_string(),
         "terminal launcher custody capacity exhausted"
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a dedicated unprivileged kernel process"]
+fn mode_zero_workspace_content_does_not_fence_the_profile() -> io::Result<()> {
+    use rustix::fs::fchmod;
+
+    assert_ne!(rustix::process::geteuid().as_raw(), 0);
+    let directory = tempfile::tempdir()?;
+    let groups = recovery_fixture(directory.path())?;
+    let id = "11111111111111111111111111111111";
+    let record = recovery_record(&groups, id, false)?;
+    let work = groups.workspace_path.join(group_name(id));
+    let blocked = work.join("blocked");
+    std::fs::create_dir(&blocked)?;
+    std::fs::write(blocked.join("private"), b"remove")?;
+    let blocked_fd = File::open(&blocked)?;
+    fchmod(&blocked_fd, Mode::empty())?;
+    assert_eq!(
+        std::fs::read_dir(&blocked).err().map(|error| error.kind()),
+        Some(io::ErrorKind::PermissionDenied)
+    );
+    groups.state.put(id, &record)?;
+    let attempt = groups.recover();
+    // Recover fixture access on a failed assertion so the temp tree can be removed.
+    if attempt.is_err() {
+        fchmod(&blocked_fd, Mode::RWXU)?;
+    }
+    attempt?;
+    assert!(groups.cleaned(id));
+    assert!(groups.check_available().is_ok());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a dedicated unprivileged kernel process"]
+fn creation_permission_loss_is_checked_after_killing_verified_groups() -> io::Result<()> {
+    use rustix::fs::fchmod;
+
+    assert_ne!(rustix::process::geteuid().as_raw(), 0);
+    let directory = tempfile::tempdir()?;
+    let groups = recovery_fixture(directory.path())?;
+    let id = "11111111111111111111111111111111";
+    groups
+        .state
+        .put(id, &recovery_record(&groups, id, false)?)?;
+    let root = groups.root.try_clone()?;
+    let creation = groups.root_path.join("new");
+    let control = groups.root_path.join(group_name(id)).join("cgroup.kill");
+    fchmod(&root, Mode::RUSR | Mode::XUSR)?;
+    // The pinned root and child remain traversable. The exact leaf's own
+    // control stays writable while parent mkdir now fails with EACCES.
+    let startup = groups.finish_startup(None, || {
+        assert_eq!(std::fs::read(&control)?, b"1");
+        std::fs::create_dir(&creation)?;
+        Ok("/test".into())
+    });
+    fchmod(&root, Mode::RWXU)?;
+    let Err(refusal) = startup else {
+        return Err(io::Error::other(
+            "startup ignored unavailable creation permission",
+        ));
+    };
+    assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read(control)?, b"1");
+    assert!(!creation.exists());
     Ok(())
 }
