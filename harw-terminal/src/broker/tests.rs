@@ -9,6 +9,56 @@ const SIZE: TerminalSize = TerminalSize { rows: 24, cols: 80 };
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    let journal = dir.path().join("journal");
+    std::fs::create_dir(&journal)?;
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
+    let grants = dir.path().join("grants.json");
+    std::fs::write(&grants, r#"{"execution_scope":"owner_host","revision":1,"grants":[]}"#)?;
+    let config = dir.path().join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "node": "node-a",
+            "execution_scope": "owner_host",
+            "state_dir": journal,
+            "state_dir_identity": TerminalDirectoryIdentity::from_fd(std::fs::File::open(&journal)?)?,
+            "grant_file": grants,
+            "profiles": [{
+                "id": "owner-root",
+                "account": "root",
+                "launcher_uid": 0,
+                "socket": dir.path().join("launcher.sock"),
+            }],
+        }))?,
+    )?;
+    let service = TerminalService::from_file(&config)?;
+    assert_eq!(service.node().as_str(), "node-a");
+    assert!(service.requires_owner());
+    let owner = owner()?;
+    assert!(matches!(service.access(owner.clone(), Arc::new(|| true)), Err(Refusal::Denied)));
+    let next = dir.path().join("grants.next");
+    std::fs::write(&next, serde_json::to_vec(&serde_json::json!({
+        "execution_scope": "owner_host", "revision": 2,
+        "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": u64::MAX}],
+    }))?)?;
+    std::fs::rename(next, &grants)?;
+    assert!(service.access(owner.clone(), Arc::new(|| true)).is_ok());
+    assert!(matches!(service.access(owner.clone(), Arc::new(|| false)), Err(Refusal::Denied)));
+    let changed_key = TerminalIdentity { key_fingerprint: [2; 32], ..owner };
+    assert!(matches!(service.access(changed_key, Arc::new(|| true)), Err(Refusal::Denied)));
+    let mut implicit: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    implicit.as_object_mut().expect("startup object").remove("execution_scope");
+    std::fs::write(config, serde_json::to_vec(&implicit)?)?;
+    assert!(TerminalService::from_file(&dir.path().join("config.json")).is_err());
+    Ok(())
+}
+
 fn owner() -> Result<TerminalIdentity, Box<dyn std::error::Error>> {
     Ok(TerminalIdentity {
         tenant: TenantId::try_from_str("tenant-a")?,
@@ -29,6 +79,7 @@ fn grant(owner: &TerminalIdentity) -> TerminalGrant {
 
 fn record(owner: TerminalIdentity) -> Record {
     Record {
+        execution_scope: ExecutionScope::Isolated,
         owner,
         revision: 1,
         request_digest: open_digest(PROFILE, SIZE),
@@ -66,6 +117,7 @@ fn fixture(
         socket: dir.join("nonexistent.sock"),
     };
     let broker = Arc::new(TerminalService {
+        execution_scope: ExecutionScope::Isolated,
         node: owner.node.clone(),
         boot: String::new(),
         profiles: BTreeMap::from([(PROFILE.into(), profile)]),

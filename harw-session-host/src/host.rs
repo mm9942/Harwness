@@ -291,6 +291,7 @@ struct HostInner {
     cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
     cloud_library: std::sync::OnceLock<Arc<CloudLibrary>>,
     dod_read: std::sync::OnceLock<crate::dod_read::DodReadService>,
+    dod_decision: Mutex<()>,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     revoked_devices: Mutex<HashSet<DeviceId>>,
     revoked_connections: Mutex<HashSet<ConnectionId>>,
@@ -407,6 +408,7 @@ impl SessionHost {
                 cloud_files: std::sync::OnceLock::new(),
                 cloud_library: std::sync::OnceLock::new(),
                 dod_read: std::sync::OnceLock::new(),
+                dod_decision: Mutex::new(()),
                 slots: Mutex::new(HashMap::new()),
                 revoked_devices: Mutex::new(HashSet::new()),
                 revoked_connections: Mutex::new(HashSet::new()),
@@ -663,6 +665,8 @@ impl SessionHost {
             dod_answer_negotiated: AtomicBool::new(false),
             dod_pages_negotiated: AtomicBool::new(false),
             dod_read_current: None,
+            dod_policy_gate: None,
+            dod_carrier_gate: std::sync::OnceLock::new(),
             local_dod: None,
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
@@ -678,8 +682,11 @@ impl SessionHost {
     /// drop its queued inputs and cancel its in-flight tool calls (W00 §7,
     /// REV-01, R18 §7).
     pub fn revoke_device(&self, device: &DeviceId) {
-        if let Ok(mut revoked) = self.inner.revoked_devices.lock() {
-            revoked.insert(device.clone());
+        {
+            let _decision = self.inner.dod_decision.lock();
+            if let Ok(mut revoked) = self.inner.revoked_devices.lock() {
+                revoked.insert(device.clone());
+            }
         }
         for connection in self
             .inner
@@ -1126,8 +1133,11 @@ impl HostInner {
     }
 
     fn revoke_connection(&self, connection: ConnectionId) {
-        if let Ok(mut revoked) = self.revoked_connections.lock() {
-            revoked.insert(connection);
+        {
+            let _decision = self.dod_decision.lock();
+            if let Ok(mut revoked) = self.revoked_connections.lock() {
+                revoked.insert(connection);
+            }
         }
         self.tools
             .cancel_connection(connection, "connection revoked");
@@ -1138,8 +1148,10 @@ impl HostInner {
     }
 
     fn drain(&self, retry_after_ms: u64) {
-        self.draining
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let _decision = self.dod_decision.lock();
+            self.draining.store(true, Ordering::SeqCst);
+        }
         if let Some(assistant) = self.cloud_assistant.get() {
             assistant.cancel_all();
         }
@@ -1979,6 +1991,8 @@ pub struct HostConnection {
     dod_answer_negotiated: AtomicBool,
     dod_pages_negotiated: AtomicBool,
     dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    dod_policy_gate: Option<crate::dod_read::DodDecisionGate>,
+    dod_carrier_gate: std::sync::OnceLock<crate::dod_read::DodDecisionGate>,
     local_dod: Option<Arc<crate::dod_read::LocalDodService>>,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
@@ -2154,10 +2168,17 @@ impl HostConnection {
     /// Bind an explicit DoD read grant only on a verified accepted Onion stream.
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     pub fn bind_dod_read(&mut self, _ingress: &harw_onion::AcceptedOnionIngress,
-        current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        policy_gate: crate::dod_read::DodDecisionGate) {
         if self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity)) && current() {
             self.dod_read_current = Some(current);
+            self.dod_policy_gate = Some(policy_gate);
         }
+    }
+
+    /// Bind the actual upgraded carrier's ordered retirement gate.
+    pub fn bind_dod_carrier(&self, gate: crate::dod_read::DodDecisionGate) {
+        let _ = self.dod_carrier_gate.set(gate);
     }
 
     /// Bind the independently configured protection of this accepted Unix stream.
@@ -4387,6 +4408,8 @@ impl HostConnection {
     ) -> Result<GatewayListenerInfo, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
         self.require_unscoped()?;
+        let _decision = self.host.dod_decision.lock()
+            .map_err(|_| HostError::Storage("DoD authority gate unavailable".into()))?;
         self.host.listeners.set_enabled(&params.name, params.enabled)
     }
 
@@ -4912,16 +4935,35 @@ impl SessionPort for HostConnection {
                     return service.admits(&identity);
                 }
                 onion.as_ref().is_some_and(|current| current())
-                    && host.dod_read.get().and_then(|service| service.answer.as_ref())
-                        .is_some_and(|service| service.grant.admits(&identity))
+                    && host.dod_read.get().is_some_and(|service| {
+                        service.grant.admits(&identity)
+                            && service.answer.as_ref().is_some_and(|answer| answer.grant.admits(&identity))
+                    })
             });
             let check = Arc::clone(&current);
+            let host = Arc::clone(&self.host);
+            let carrier = self.dod_carrier_gate.get().cloned();
+            let policy = self.dod_policy_gate.clone();
+            let authority = crate::dod_read::DodAnswerAuthority::new(Arc::clone(&current), Arc::new(move |write| {
+                // Lock order: in-process authority, carrier retirement,
+                // node policy. Do not prepare or apply over IPC under these guards.
+                let _decision = host.dod_decision.lock().map_err(|_| PortError::Revoked)?;
+                let carrier = carrier.as_ref().ok_or(PortError::Revoked)?;
+                let policy = policy.as_ref().ok_or(PortError::Revoked)?;
+                carrier(&mut || policy(&mut || {
+                    if !check() {
+                        return Err(PortError::Revoked);
+                    }
+                    write()
+                }))
+            }));
+            let worker_authority = authority.clone();
             let expected = request.clone();
             let receipt = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                answer(&actor, request, check)
+                answer(&actor, request, worker_authority)
             }).await.map_err(|_| PortError::Busy("DoD answer outcome unknown".into()))??;
-            if !current() {
+            if !authority.committed() && !current() {
                 self.granted()?;
                 return Err(PortError::Denied("DoD answer admission changed".into()));
             }

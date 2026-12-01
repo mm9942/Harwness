@@ -688,15 +688,20 @@ pub(crate) fn apply_approval(remote_dir: &Path, tenant: &str, pending: &Pending)
     std::fs::create_dir_all(remote_dir)
         .map_err(|error| format!("{} nicht anlegbar: {error}", remote_dir.display()))?;
     let registry = DeviceRegistry::new(remote_dir);
-    require_absent_record(&registry, &record)?;
-    let peers_path = remote_dir.join(PEERS_FILE);
-    let mut text = approval_peers_text(&peers_path)?;
-    if !require_exact_pin(&text, pending)? {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+    {
+        #[cfg(target_os = "linux")]
+        let _policy = registry.lock_policy_for_write()
+            .map_err(|error| format!("Geräte-Policy nicht sperrbar: {error}"))?;
+        require_absent_record(&registry, &record)?;
+        let peers_path = remote_dir.join(PEERS_FILE);
+        let mut text = approval_peers_text(&peers_path)?;
+        if !require_exact_pin(&text, pending)? {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("{}|{}\n", pending.node_id, hex_of(&pending.public_key)));
+            write_private_atomic(&peers_path, text.as_bytes())?;
         }
-        text.push_str(&format!("{}|{}\n", pending.node_id, hex_of(&pending.public_key)));
-        write_private_atomic(&peers_path, text.as_bytes())?;
     }
     registry
         .enroll(&record)

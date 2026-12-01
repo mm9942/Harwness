@@ -443,13 +443,26 @@ impl UpgradeHandler {
                 let dod_identity = port.identity().clone();
                 let dod_mapper = Arc::clone(&self.mapper);
                 let dod_admission = admission.clone();
+                let dod_scope = scope.clone();
+                let decision_mapper = Arc::clone(&self.mapper);
+                let connection_closed = closed.clone();
                 port.bind_dod_read(
                     &ingress,
                     Arc::new(move || {
                         dod_admission
                             .as_ref()
                             .is_some_and(ListenerAdmission::enabled)
+                            && dod_scope.as_ref().is_none_or(|scope| scope.current())
                             && dod_mapper.dod_owner_current(&dod_identity)
+                    }),
+                    Arc::new(move |write| {
+                        let closed = connection_closed.borrow();
+                        if *closed {
+                            return Err(harw_protocol::PortError::Revoked);
+                        }
+                        let result = decision_mapper.dod_policy_decide(write);
+                        drop(closed);
+                        result
                     }),
                 );
             }
@@ -497,6 +510,12 @@ impl UpgradeHandler {
                 let port = Arc::new(port);
                 HostConnection::bind_direct_owner_connection(&port);
                 let ports = Ports::all(port.clone());
+                let ports = if matches!(channel, ClientChannel::Session | ClientChannel::Dod) {
+                    let port = Arc::clone(&port);
+                    ports.with_dod_carrier(move |gate| port.bind_dod_carrier(gate))
+                } else {
+                    ports
+                };
                 let allowed = move |method: &str| channel.session_method_allowed(method);
                 let end = if let Some(scope) = scope {
                     let authority = Arc::new(ClientConnectionAdmission {

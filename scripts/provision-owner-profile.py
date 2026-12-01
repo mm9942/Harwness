@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Prepare and install the exact gateway-mobile Owner profile for one phone."""
+
+import argparse
+import fcntl
+import grp
+import hashlib
+import io
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+
+PHONE = "phone-efce17fa6e840442e9c895ba3a853990"
+TENANT = "mobile"
+NODE = "gateway-mobile"
+PROFILE = "owner-root"
+HOME = Path("/root/.harw")
+REGISTRY = HOME / "profiles/default/session-host/remote/node-devices.conf"
+PEERS = REGISTRY.with_name("node-peers.conf")
+GATEWAY = Path("/root/.local/bin/harw")
+SENTINEL = Path("/usr/local/libexec/harw-dod/harw-sentinel")
+GATEWAY_DROPIN = Path("/root/.config/systemd/user/harw-gateway.service.d/zz-phone-owner-profile.conf")
+SYSTEM_UNITS = Path("/etc/systemd/system")
+CONFIG = Path("/etc/harw-owner-profile")
+EXEC_STATE = Path("/var/lib/harw-owner-execution")
+DOD_STATE = Path("/var/lib/harw-dod-watch")
+SENTINEL_STATE = Path("/var/lib/harw-dod")
+DOD_SOCKET = Path("/run/harw-dod-owner/owner.sock")
+DECISIONS = DOD_STATE / "decisions"
+RELEASES = Path("/usr/local/lib/harw-owner-profile")
+ROLLBACKS = HOME / "admin/owner-profile-rollbacks"
+TEMPLATES = Path(__file__).resolve().parents[1] / "deploy/owner-profile"
+CGROUPS = Path("/sys/fs/cgroup/system.slice/harw-owner-execution-cgroups.service")
+UNITS = (
+    "harw-owner-execution-cgroups.service", "harw-owner-terminal.service",
+    "harw-owner-commands.service", "harw-dod-owner.service",
+)
+BINARIES = (
+    "harw", "harw-sentinel", "harw-terminal-launcher",
+    "harw-operator-command-launcher", "harw-job-exec", "harw-dod-owner",
+)
+ACTIVE_BINARIES = {GATEWAY: "harw", SENTINEL: "harw-sentinel"}
+CONFIG_FILES = (
+    "terminal-gateway.json", "terminal-grant.json", "terminal-launcher.json",
+    "commands-gateway.json", "commands-grant.json", "commands-launcher.json",
+    "dod-owner-client.json", "gateway.env",
+)
+STATE_DIRS = ("terminal-gateway", "terminal-launcher", "commands-gateway", "commands-launcher")
+DESTINATIONS = (*[CONFIG / name for name in CONFIG_FILES],
+                *[SYSTEM_UNITS / name for name in UNITS], GATEWAY, SENTINEL, GATEWAY_DROPIN)
+POLICY_MAX_BYTES = 1024 * 1024
+# `harw device` and the session listener trim Rust's Unicode White_Space set.
+RUST_WHITESPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+class Refused(ValueError):
+    pass
+
+
+def json_bytes(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+
+
+def is_hex(value, size):
+    return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is not None
+
+
+def owner_pin(report):
+    if not isinstance(report, dict):
+        raise Refused("Owner identity refused: expected a device list report")
+    devices = report.get("devices")
+    rejected = report.get("rejected_lines")
+    if not isinstance(devices, list) or not all(isinstance(row, dict) for row in devices):
+        raise Refused("Owner identity refused: missing device list")
+    if rejected != []:
+        raise Refused("Owner identity refused: malformed registry rows or missing diagnostics")
+    matches = [row for row in devices if PHONE in (row.get("device"), row.get("node_id"))]
+    if len(matches) != 1:
+        raise Refused("Owner identity refused: phone device or node is unknown or ambiguous")
+    row = matches[0]
+    if (row.get("device"), row.get("node_id"), row.get("tenant"), row.get("tier"),
+            row.get("status")) != (PHONE, PHONE, TENANT, "owner", "active"):
+        raise Refused("Owner identity refused: expected the exact active mobile Owner")
+    pin = row.get("cloud_files_fingerprint")
+    if not is_hex(pin, 64) or pin == "0" * 64:
+        raise Refused("Owner identity refused: no complete vetted public-key fingerprint")
+    if any(other is not row and other.get("cloud_files_fingerprint") == pin for other in devices):
+        raise Refused("Owner identity refused: phone key is also pinned to another device")
+    return pin
+
+
+def protected_dir(path, uid=0, gid=None, mode=None):
+    metadata = path.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != uid
+            or metadata.st_mode & 0o022 or (gid is not None and metadata.st_gid != gid)
+            or (mode is not None and stat.S_IMODE(metadata.st_mode) != mode)):
+        raise Refused(f"Unsafe directory {path}")
+    return metadata
+
+
+def protected_parents(path):
+    if path.anchor != "/" or ".." in path.parts:
+        raise Refused(f"Expected a canonical absolute path: {path}")
+    for parent in reversed(path.parents):
+        protected_dir(parent)
+
+
+@contextmanager
+def read_protected(path, mode=None, executable=False):
+    protected_parents(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        metadata = os.fstat(file.fileno())
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0
+                or metadata.st_mode & 0o022 or metadata.st_nlink != 1
+                or (mode is not None and stat.S_IMODE(metadata.st_mode) != mode)
+                or (executable and (not metadata.st_mode & 0o111 or metadata.st_mode & 0o6000))):
+            raise Refused(f"Unsafe file {path}")
+        yield file, metadata
+
+
+def read_json(path):
+    with read_protected(path) as (file, _):
+        return json.load(file)
+
+
+def fingerprint_stamp(metadata):
+    return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_ctime_ns
+
+
+def check_peer_pins(raw):
+    """Apply the gateway's bounded UTF-8 pin-table admission before deriving a grant."""
+    if len(raw) > POLICY_MAX_BYTES:
+        raise Refused("Owner identity refused: peer pins exceed the gateway read limit")
+    try:
+        peer_text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise Refused("Owner identity refused: peer pins are not valid UTF-8") from error
+    keys = {}
+    for line in peer_text.split("\n"):
+        line = line.strip(RUST_WHITESPACE)
+        if not line or line.startswith("#"):
+            continue
+        node, _, key = line.partition("|")
+        node = node.strip(RUST_WHITESPACE)
+        key = key.strip(RUST_WHITESPACE)
+        if not node or node in keys or re.fullmatch(r"[0-9a-fA-F]{3904}", key) is None:
+            raise Refused("Owner identity refused: malformed or ambiguous peer pins")
+        keys[node] = key.lower()
+    if PHONE not in keys:
+        raise Refused("Owner identity refused: expected exactly one ML-DSA-65 phone pin")
+    if any(node != PHONE and key == keys[PHONE] for node, key in keys.items()):
+        raise Refused("Owner identity refused: phone key is also pinned to another peer node")
+
+
+def live_pin():
+    with (read_protected(GATEWAY, executable=True),
+          read_protected(REGISTRY) as (_, registry),
+          read_protected(PEERS) as (peers, peer_file)):
+        if registry.st_size > POLICY_MAX_BYTES:
+            raise Refused("Owner identity refused: registry exceeds the gateway read limit")
+        check_peer_pins(peers.read(POLICY_MAX_BYTES + 1))
+        report = subprocess.run(
+            [str(GATEWAY), "--home", str(HOME), "--profile", "default", "device", "list", "--json"],
+            env={"HOME": "/root", "PATH": "/usr/bin:/bin"}, cwd=HOME,
+            capture_output=True, check=True, timeout=30,
+        )
+        if (fingerprint_stamp(REGISTRY.lstat()) != fingerprint_stamp(registry)
+                or fingerprint_stamp(PEERS.lstat()) != fingerprint_stamp(peer_file)):
+            raise Refused("Owner identity refused: registry or pin changed during preflight")
+    document = json.loads(report.stdout)
+    if not isinstance(document, dict) or document.get("registry") != str(REGISTRY):
+        raise Refused("Owner identity refused: trusted CLI reported a different registry")
+    return owner_pin(document)
+
+
+def hash_stream(source, target=None):
+    digest = hashlib.sha256()
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(block)
+        if target is not None:
+            target.write(block)
+    return digest.hexdigest()
+
+
+def file_hash(path, **requirements):
+    with read_protected(path, **requirements) as (file, _):
+        return hash_stream(file)
+
+
+def verified_release(path):
+    manifest = read_json(path)
+    if (not isinstance(manifest, dict) or not {"source_revision", "sha256"} <= manifest.keys()
+            or manifest.keys() - {"source_revision", "sentinel_source_revision", "sha256"}):
+        raise Refused("Expected a provenance manifest with source_revision and sha256")
+    revision = manifest["source_revision"]
+    hashes = manifest["sha256"]
+    if (not is_hex(revision, 40) or not is_hex(manifest.get("sentinel_source_revision", revision), 40)
+            or not isinstance(hashes, dict) or set(hashes) != set(BINARIES)
+            or any(not is_hex(digest, 64) for digest in hashes.values())):
+        raise Refused("Invalid source revision or incomplete binary digest set")
+    for name in BINARIES:
+        if file_hash(path.parent / name, mode=0o555, executable=True) != hashes[name]:
+            raise Refused(f"SHA-256 mismatch for {name}")
+    release_id = revision[:12] + "-" + hashlib.sha256(json_bytes(manifest)).hexdigest()[:16]
+    return manifest, RELEASES / release_id
+
+
+def setup_dir(path, mode, uid=0, gid=0):
+    protected_parents(path)
+    try:
+        path.mkdir(mode=mode)
+    except FileExistsError:
+        pass
+    else:
+        os.chown(path, uid, gid)
+        path.chmod(mode)
+        sync_directory(path.parent)
+    return protected_dir(path, uid=uid, gid=gid, mode=mode)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_copy(source, path, mode, gid=0, expected=None):
+    fd, temporary = tempfile.mkstemp(prefix=".owner-profile-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as target:
+            digest = hash_stream(source, target)
+            if expected is not None and digest != expected:
+                raise Refused(f"Input digest changed for {path.name}")
+            os.fchown(target.fileno(), 0, gid)
+            os.fchmod(target.fileno(), mode)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, path)
+        sync_directory(path.parent)
+        return digest
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def atomic_bytes(data, path, mode=0o600):
+    return atomic_copy(io.BytesIO(data), path, mode)
+
+
+def file_snapshot(path, executable=False):
+    with read_protected(path, executable=executable) as (file, metadata):
+        return {"mode": stat.S_IMODE(metadata.st_mode), "gid": metadata.st_gid,
+                "sha256": hash_stream(file)}
+
+
+def executable_plan(manifest):
+    plan = {}
+    for path, name in ACTIVE_BINARIES.items():
+        previous = file_snapshot(path, executable=True)
+        digest = manifest["sha256"][name]
+        replace = previous["sha256"] != digest
+        after = {"mode": 0o555, "gid": 0, "sha256": digest} if replace else previous
+        plan[path] = (name, after, replace)
+    return plan
+
+
+def copy_binary(source, path, expected):
+    with read_protected(source, mode=0o555, executable=True) as (file, _):
+        atomic_copy(file, path, 0o555, expected=expected)
+
+
+def stage_release(directory, release, manifest):
+    setup_dir(RELEASES, 0o755)
+    setup_dir(release, 0o755)
+    for name, digest in manifest["sha256"].items():
+        try:
+            installed = file_hash(release / name, mode=0o555, executable=True)
+        except FileNotFoundError:
+            copy_binary(directory / name, release / name, digest)
+        else:
+            if installed != digest:
+                raise Refused(f"Release path has unexpected binary contents: {name}")
+    provenance = release / "provenance.json"
+    try:
+        existing = read_json(provenance)
+    except FileNotFoundError:
+        atomic_bytes(json_bytes(manifest), provenance, 0o444)
+    else:
+        if existing != manifest:
+            raise Refused("Release path has different provenance")
+
+
+def dod_account():
+    owner = pwd.getpwnam("harw-dod-owner")
+    owner_group = grp.getgrnam("harw-dod-owner")
+    readers = grp.getgrnam("harw-dod-readers")
+    sentinel = pwd.getpwnam("harw-sentinel")
+    aliases = [account for account in pwd.getpwall() if account.pw_name != owner.pw_name
+               and (account.pw_uid == owner.pw_uid or account.pw_gid == owner_group.gr_gid)]
+    if (owner.pw_uid in (0, sentinel.pw_uid) or owner_group.gr_gid in (0, sentinel.pw_gid, readers.gr_gid)
+            or owner.pw_gid != owner_group.gr_gid or owner.pw_shell != "/usr/sbin/nologin"
+            or aliases or set(owner_group.gr_mem) - {owner.pw_name}
+            or set(os.getgrouplist(owner.pw_name, owner.pw_gid)) != {owner.pw_gid, readers.gr_gid}):
+        raise Refused("The DoD owner must be a dedicated nonroot export-reader account")
+    return owner
+
+
+def check_sentinel_layout():
+    with read_protected(SENTINEL, executable=True):
+        pass
+    sentinel = pwd.getpwnam("harw-sentinel")
+    readers = grp.getgrnam("harw-dod-readers")
+    if sentinel.pw_uid == 0 or readers.gr_gid == 0:
+        raise Refused("Sentinel exports require dedicated nonroot ownership")
+    protected_parents(SENTINEL_STATE)
+    protected_dir(SENTINEL_STATE, sentinel.pw_uid, readers.gr_gid, 0o710)
+    export = SENTINEL_STATE / "export"
+    protected_dir(export, sentinel.pw_uid, readers.gr_gid, 0o2750)
+    for path in (export / "findings.jsonl", export / "health.json"):
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != sentinel.pw_uid
+                or metadata.st_gid != readers.gr_gid or stat.S_IMODE(metadata.st_mode) != 0o640
+                or metadata.st_nlink != 1):
+            raise Refused(f"Unsafe Sentinel export {path}")
+
+
+def setup_state(owner):
+    setup_dir(CONFIG, 0o700)
+    setup_dir(EXEC_STATE, 0o700)
+    directory_ids = {}
+    for name in STATE_DIRS:
+        metadata = setup_dir(EXEC_STATE / name, 0o700)
+        directory_ids[name] = {"device": metadata.st_dev, "inode": metadata.st_ino}
+    setup_dir(DOD_STATE, 0o755)
+    setup_dir(DOD_STATE / "owner", 0o700, owner.pw_uid, owner.pw_gid)
+    setup_dir(DECISIONS, 0o2750, gid=owner.pw_gid)
+    lock = DECISIONS / "lock"
+    try:
+        with lock.open("xb") as file:
+            os.fchown(file.fileno(), 0, owner.pw_gid)
+            os.fchmod(file.fileno(), 0o640)
+            os.fsync(file.fileno())
+        sync_directory(DECISIONS)
+    except FileExistsError:
+        pass
+    with read_protected(lock, mode=0o640) as (_, metadata):
+        if metadata.st_gid != owner.pw_gid:
+            raise Refused("Unexpected DoD decision lock group")
+    return directory_ids
+
+
+def deployment_files(pin, revision, expires, release, directory_ids, owner_uid):
+    scope = {"execution_scope": "owner_host"}
+    identity = {"tenant": TENANT, "device": PHONE, "peer_node": PHONE, "node": NODE,
+                "key_fingerprint": list(bytes.fromhex(pin))}
+    grant = {"identity": identity, "profile": PROFILE, "expires_unix_secs": expires}
+    command = {"id": PROFILE, "account": "root", "cwd": "/root", "argv": ["/usr/bin/id"]}
+    files = {}
+    for name, capability in (("terminal", "terminal"), ("commands", "operator_command")):
+        grant_path = CONFIG / f"{name}-grant.json"
+        socket = f"/run/harw-owner-{name}/launcher.sock"
+        launcher = {"uid": 0, "gateway_uid": 0, "socket": socket,
+                    "cgroup_root": str(CGROUPS / name), "trampoline": str(release / "harw-job-exec")}
+        if name == "terminal":
+            launcher.update(account="root", program="/usr/bin/bash", args=["-i"],
+                            probe_args=["--noprofile", "--norc", "-c", 'test "$UID:$PWD" = 0:/root'])
+            profile = {"id": PROFILE, "account": "root"}
+        else:
+            launcher["profile"] = command
+            profile = {"info": command}
+        gateway = {"node": NODE, "grant_file": str(grant_path),
+                   "profiles": [{**profile, "launcher_uid": 0, "socket": socket}]}
+        for side, config in (("gateway", gateway), ("launcher", launcher)):
+            state = f"{name}-{side}"
+            config.update(scope, state_dir=str(EXEC_STATE / state),
+                          state_dir_identity=directory_ids[state])
+            files[CONFIG / f"{state}.json"] = (json_bytes(config), 0o600)
+        policy = {**scope, "capability": capability, "revision": revision, "grants": [grant]}
+        files[grant_path] = (json_bytes(policy), 0o600)
+
+    client = {"socket": str(DOD_SOCKET), "owner_uid": owner_uid, "decision_dir": str(DECISIONS)}
+    files[CONFIG / "dod-owner-client.json"] = (json_bytes(client), 0o600)
+    dod_grant = f"{TENANT} {PHONE} {PHONE} {pin}"
+    files[CONFIG / "gateway.env"] = (f"""HARW_ONION_TERMINAL_CONFIG={CONFIG}/terminal-gateway.json
+HARW_ONION_OPERATOR_COMMAND_CONFIG={CONFIG}/commands-gateway.json
+HARW_DOD_OWNER_CONFIG={CONFIG}/dod-owner-client.json
+HARW_DOD_MOBILE_READ_GRANT=\"{dod_grant}\"
+HARW_DOD_MOBILE_ANSWER_GRANT=\"{dod_grant}\"
+""".encode(), 0o600)
+    for unit in UNITS:
+        data = (TEMPLATES / unit).read_text().replace("@RELEASE@", str(release))
+        files[SYSTEM_UNITS / unit] = (data.encode(), 0o644)
+    files[GATEWAY_DROPIN] = (f"[Service]\nEnvironmentFile={CONFIG}/gateway.env\n".encode(), 0o600)
+    return files
+
+
+@contextmanager
+def deploy_lock():
+    path = ROLLBACKS.parent / "owner-profile.lock"
+    protected_parents(path)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "rb") as file:
+        metadata = os.fstat(file.fileno())
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_nlink != 1
+                or stat.S_IMODE(metadata.st_mode) != 0o600):
+            raise Refused("Unsafe deployment lock")
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def save_rollback(changes, provenance):
+    setup_dir(ROLLBACKS, 0o700)
+    directory = Path(tempfile.mkdtemp(prefix="deployment-", dir=ROLLBACKS))
+    entries = []
+    for slot, (path, after) in enumerate(changes.items()):
+        before = None
+        try:
+            with read_protected(path) as (file, metadata):
+                digest = atomic_copy(file, directory / str(slot), 0o600)
+                before = {"mode": stat.S_IMODE(metadata.st_mode), "gid": metadata.st_gid,
+                          "sha256": digest}
+        except FileNotFoundError:
+            protected_parents(path)
+        entries.append({"path": str(path), "after": after, "before": before})
+    receipt = directory / "receipt.json"
+    atomic_bytes(json_bytes({"files": entries, "provenance": provenance}), receipt)
+    sync_directory(ROLLBACKS)
+    return receipt
+
+
+def rollback(receipt):
+    if receipt.parent.parent != ROLLBACKS or receipt.name != "receipt.json":
+        raise Refused("Expected a rollback receipt from this installation")
+    rows = read_json(receipt)["files"]
+    paths = [Path(row["path"]) for row in rows]
+    if set(paths) != set(DESTINATIONS) or len(paths) != len(DESTINATIONS):
+        raise Refused("Unexpected rollback destinations")
+    pending = []
+    for slot, (path, row) in enumerate(zip(paths, rows)):
+        try:
+            current = file_snapshot(path)
+        except FileNotFoundError:
+            current = None
+        before = row["before"]
+        if current == before:
+            continue
+        if current != row["after"]:
+            raise Refused(f"Refusing to overwrite an independent change to {path}")
+        backup = receipt.parent / str(slot)
+        if before and file_hash(backup, mode=0o600) != before["sha256"]:
+            raise Refused(f"Rollback backup digest mismatch for {path}")
+        pending.append((path, before, backup))
+    for path, before, backup in reversed(pending):
+        if before:
+            with read_protected(backup, mode=0o600) as (file, _):
+                atomic_copy(file, path, before["mode"], before["gid"], before["sha256"])
+        else:
+            path.unlink()
+            sync_directory(path.parent)
+
+
+def ensure_grant_revision(revision):
+    for name in ("terminal", "commands"):
+        path = CONFIG / f"{name}-grant.json"
+        try:
+            previous = read_json(path)
+        except FileNotFoundError:
+            continue
+        if revision <= previous["revision"]:
+            raise Refused(f"Grant revision must increase for {path}")
+
+
+def install(args, pin, manifest, release):
+    with deploy_lock():
+        if live_pin() != pin or args.expires <= int(time.time()):
+            raise Refused("Owner identity or grant expiry changed during preflight")
+        ensure_grant_revision(args.revision)
+        owner = dod_account()
+        executables = executable_plan(manifest)
+        stage_release(args.manifest.parent, release, manifest)
+        ids = setup_state(owner)
+        files = deployment_files(pin, args.revision, args.expires, release, ids, owner.pw_uid)
+        changes = {path: {"mode": mode, "gid": 0, "sha256": hashlib.sha256(data).hexdigest()}
+                   for path, (data, mode) in files.items()}
+        changes.update({path: after for path, (_, after, _) in executables.items()})
+        receipt = save_rollback(changes, {**manifest, "device_key_fingerprint": pin,
+                                          "grant_revision": args.revision, "grant_expiry": args.expires})
+        print(f"Rollback receipt: {receipt}", flush=True)
+        try:
+            if live_pin() != pin or args.expires <= int(time.time()):
+                raise Refused("Owner identity or grant expiry changed before publication")
+            for path, (data, mode) in files.items():
+                if path != GATEWAY_DROPIN:
+                    atomic_bytes(data, path, mode)
+            for path, (name, after, replace) in executables.items():
+                if replace:
+                    copy_binary(release / name, path, after["sha256"])
+            data, mode = files[GATEWAY_DROPIN]
+            atomic_bytes(data, GATEWAY_DROPIN, mode)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            rollback(receipt)
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--prepare", action="store_true", help="read-only preflight (default)")
+    actions.add_argument("--apply", action="store_true", help="install files without restarting services")
+    actions.add_argument("--rollback", type=Path, metavar="RECEIPT", help="restore files from a deployment receipt")
+    actions.add_argument("--check-identity", action="store_true", help="inspect a device list report from stdin")
+    parser.add_argument("--manifest", type=Path, help="absolute path to the recorded release digest manifest")
+    parser.add_argument("--revision", type=int, help="positive, increasing grant publication revision")
+    parser.add_argument("--expires", type=int, help="grant expiration as UTC Unix seconds")
+    args = parser.parse_args()
+    try:
+        if args.check_identity:
+            print(owner_pin(json.load(sys.stdin)))
+            return 0
+        if os.getuid() != 0 or os.geteuid() != 0:
+            raise Refused("Live provisioning requires root")
+        os.umask(0o077)
+        if args.rollback:
+            with deploy_lock():
+                rollback(args.rollback)
+            print("Deployment files restored. Reload the affected service managers before restart.")
+            return 0
+        if (args.manifest is None or args.revision is None or not 0 < args.revision < 2**64
+                or args.expires is None or not int(time.time()) < args.expires < 2**64):
+            raise Refused("Supply --manifest, a positive --revision and future --expires")
+        pin = live_pin()
+        check_sentinel_layout()
+        manifest, release = verified_release(args.manifest)
+        ensure_grant_revision(args.revision)
+        if args.apply:
+            install(args, pin, manifest, release)
+        else:
+            files = deployment_files(pin, args.revision, args.expires, release,
+                                     dict.fromkeys(STATE_DIRS), None)
+            executables = executable_plan(manifest)
+            preview = {"device": PHONE, "peer_node": PHONE, "tenant": TENANT, "target": NODE,
+                       "key_fingerprint": pin, "revision": args.revision, "expires": args.expires,
+                       "release": str(release), "provenance": manifest,
+                       "replace_executables": [str(path) for path, (_, _, replace) in executables.items()
+                                               if replace],
+                       "files": {str(path): {"mode": oct(mode), "contents": data.decode()}
+                                 for path, (data, mode) in files.items()}}
+            print(json_bytes(preview).decode(), end="")
+        return 0
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"Provisioning refused: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

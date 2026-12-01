@@ -298,6 +298,30 @@ pub(crate) fn root_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Pin a root-private directory through an entirely trusted parent chain.
+pub(crate) fn root_private_dir(path: &Path) -> io::Result<OwnedFd> {
+    if path == Path::new("/") || path.canonicalize()? != path {
+        return Err(io::Error::other("owner host directory must be canonical"));
+    }
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(io::Error::other("owner host directory must be absolute"));
+    }
+    let mut dir = open("/", DIR_FLAGS, Mode::empty())?;
+    for component in parts {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::other("invalid owner host directory path"));
+        };
+        DirectoryStamp::read(&dir)?;
+        dir = openat(&dir, name, DIR_FLAGS, Mode::empty())?;
+    }
+    let meta = rustix::fs::fstat(&dir)?;
+    if meta.st_uid != 0 || meta.st_mode & 0o077 != 0 {
+        return Err(io::Error::other("owner host directory must be private"));
+    }
+    Ok(dir)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DirectoryStamp {
     pub(crate) identity: (u64, u64),

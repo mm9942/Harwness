@@ -15,7 +15,7 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 
-use crate::{local, state};
+use crate::{ExecutionScope, local, state};
 
 pub(crate) const MAGIC: &[u8; 3] = b"HC2";
 pub(crate) const PROBE: u8 = b'P';
@@ -59,16 +59,16 @@ pub(crate) struct Prepared {
     socket: UnixStream,
 }
 
-fn connect(path: &Path, uid: u32, op: u8, profile: &[u8; 32]) -> io::Result<UnixStream> {
-    let mut socket = local::connect(path, uid)?;
+fn connect(path: &Path, uid: u32, scope: ExecutionScope, op: u8, profile: &[u8; 32]) -> io::Result<UnixStream> {
+    let mut socket = local::connect(path, uid, scope)?;
     socket.write_all(MAGIC)?;
     socket.write_all(&[op])?;
     socket.write_all(profile)?;
     Ok(socket)
 }
 
-pub(crate) fn probe(path: &Path, uid: u32, profile: &[u8; 32]) -> io::Result<[u8; 32]> {
-    let mut socket = connect(path, uid, PROBE, profile)?;
+pub(crate) fn probe(path: &Path, uid: u32, scope: ExecutionScope, profile: &[u8; 32]) -> io::Result<[u8; 32]> {
+    let mut socket = connect(path, uid, scope, PROBE, profile)?;
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     local::receive_ready(&mut socket)?;
     let mut custody = [0; 32];
@@ -79,11 +79,12 @@ pub(crate) fn probe(path: &Path, uid: u32, profile: &[u8; 32]) -> io::Result<[u8
 pub(crate) fn recovered(
     path: &Path,
     uid: u32,
+    scope: ExecutionScope,
     profile: &[u8; 32],
     custody: &[u8; 32],
     id: &str,
 ) -> io::Result<()> {
-    let mut socket = connect(path, uid, RECOVER, profile)?;
+    let mut socket = connect(path, uid, scope, RECOVER, profile)?;
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     socket.write_all(custody)?;
     socket.write_all(id.as_bytes())?;
@@ -94,10 +95,11 @@ impl Prepared {
     pub(crate) fn open(
         path: &Path,
         uid: u32,
+        scope: ExecutionScope,
         profile: &[u8; 32],
         custody: &[u8; 32],
     ) -> io::Result<Self> {
-        let mut socket = connect(path, uid, PREPARE, profile)?;
+        let mut socket = connect(path, uid, scope, PREPARE, profile)?;
         socket.write_all(custody)?;
         let (_, id) = local::receive_prepared(&mut socket)?;
         if !state::valid_id(&id) {

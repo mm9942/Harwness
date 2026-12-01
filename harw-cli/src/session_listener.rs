@@ -424,7 +424,7 @@ pub async fn start_from_config(
     home: &Path,
     cwd: &Path,
     model: Arc<dyn ModelProvider>,
-    #[cfg(target_os = "linux")] dod_watch: Option<Arc<harw_runtime::dod_watch::DodWatch>>,
+    #[cfg(target_os = "linux")] dod_watch: Option<harw_runtime::dod_watch::DodOwnerHandle>,
 ) -> Result<RemoteIngress, String> {
     let plan = plan(section)?;
     let direct_owner_status_instance = DirectOwnerStatusInstance::from_gateway_environment()?;

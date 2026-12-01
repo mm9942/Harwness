@@ -513,8 +513,15 @@ pub(crate) fn mount_dod_watch(
     home: &Path,
     profile: &Path,
     metrics: Arc<harw_observe::DispatchMetrics>,
-) -> Result<Option<Arc<harw_runtime::dod_watch::DodWatch>>, String> {
-    use harw_runtime::dod_watch::{DodTriageSpawner, DodWatch, EGRESS_UNAVAILABLE, triage_egress_ready};
+) -> Result<Option<harw_runtime::dod_watch::DodOwnerHandle>, String> {
+    use harw_runtime::dod_watch::{
+        DodOwnerHandle, DodTriageSpawner, DodWatch, EGRESS_UNAVAILABLE, triage_egress_ready,
+    };
+    if let Some(path) = std::env::var_os("HARW_DOD_OWNER_CONFIG") {
+        return DodOwnerHandle::connect(Path::new(&path))
+            .map(Some)
+            .map_err(|error| format!("HARW_DOD_OWNER_CONFIG: {error}"));
+    }
     let mut config = harw_config::discover_config(&[home.to_path_buf(), profile.to_path_buf()])
         .map_err(|error| error.to_string())?;
     let dod = config.dod.clone();
@@ -543,7 +550,7 @@ pub(crate) fn mount_dod_watch(
         return Ok(None);
     };
     DodWatch::open(home, route, dod.triage.max_parallel, metrics)
-        .map(|watch| Some(Arc::new(watch)))
+        .map(|watch| Some(DodOwnerHandle::Local(Arc::new(watch))))
         .map_err(|error| error.to_string())
 }
 
@@ -572,6 +579,44 @@ fn dod_route(
 mod dod_mount_tests {
     use super::*;
     use harw_runtime::dod_watch::DodRoute;
+
+    #[test]
+    fn explicitly_requested_malformed_dod_owner_config_fails_closed() {
+        const CHILD: &str = "HARW_TEST_MALFORMED_DOD_OWNER_CONFIG_CHILD";
+        if let Some(home) = std::env::var_os(CHILD) {
+            let home = Path::new(&home);
+            let (_, metrics) = harw_observe::DispatchMetrics::install(
+                harw_observe::RoutingSink::new(Arc::new(harw_observe::NullSink)),
+            )
+            .unwrap();
+            assert!(
+                mount_dod_watch(home, home, Arc::new(metrics)).is_err(),
+                "an explicitly requested DoD owner must fail closed on invalid configuration"
+            );
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("dod-owner.json");
+        std::fs::write(&config, b"{").unwrap();
+        let name = format!(
+            "{}::explicitly_requested_malformed_dod_owner_config_fails_closed",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(CHILD, home.path())
+            .env("HARW_DOD_OWNER_CONFIG", config)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn no_model_does_not_build_a_dod_provider() {

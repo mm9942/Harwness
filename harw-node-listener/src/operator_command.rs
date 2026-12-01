@@ -18,7 +18,7 @@ use harw_terminal::operator_command::{
     OperatorCommandAccess, OperatorCommandIdentity, OperatorCommandRun, OperatorCommandService,
     OperatorCommandSubmission,
 };
-use harw_types::{AuthStrength, PrincipalKind, TrustZone};
+use harw_types::{AuthStrength, PermissionTier, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -77,6 +77,7 @@ impl CommandRoute {
         let Ok(identity) = handler.mapper.map(&peer, connection).await else {
             return status(StatusCode::FORBIDDEN, "");
         };
+        let requires_owner = self.service.requires_owner();
         let (Some(tenant), Some(device), Some(peer_node), Some(key_fingerprint)) = (
             identity.tenant.clone(),
             identity.device.clone(),
@@ -90,6 +91,7 @@ impl CommandRoute {
             || key_fingerprint == [0; 32]
             || witness.verified_peer_key_fingerprint() != Some(key_fingerprint)
             || identity.principal.kind() != PrincipalKind::Human
+            || requires_owner && identity.principal.tier() != PermissionTier::Owner
             || identity.agent.is_some()
             || identity.zone != TrustZone::Remote
             || identity.strength != AuthStrength::MutualTls
@@ -110,13 +112,18 @@ impl CommandRoute {
         let host = Arc::clone(&handler.host);
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
+        let carrier = scope.clone();
+        let current_host = Arc::clone(&host);
+        // The mapper rereads enrollment and matches the original tier and key.
         let current = Arc::new(move || {
             !*revoked.borrow()
                 && port.identity_is_current()
+                && (!requires_owner || (port.identity().principal.tier() == PermissionTier::Owner
+                    && revoked.has_changed().is_ok() && carrier.current() && !current_host.is_draining()))
                 && mapper.operator_command_identity_current(port.identity())
         });
         let service = self.service;
-        let fleet = self.fleet.get().cloned().map(|authorizer| FleetIngress {
+        let fleet = self.fleet.get().filter(|_| !requires_owner).cloned().map(|authorizer| FleetIngress {
             authorizer,
             origin: C1Origin {
                 tenant: tenant.clone(),
@@ -179,7 +186,7 @@ impl CommandRoute {
                 tokio::select! {
                     biased;
                     () = scope.retired() => {}
-                    () = serve(socket, access, closed, available, fleet) => {}
+                    () = serve(socket, access, closed, available, fleet, requires_owner) => {}
                 }
             },
         ) {
@@ -207,6 +214,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut closed: watch::Receiver<bool>,
     available: Arc<dyn Fn() -> bool + Send + Sync>,
     fleet: Option<FleetIngress>,
+    requires_owner: bool,
 ) {
     if !available() || !matches!(receive(&mut socket, &mut closed).await, Ok(Client::Hello)) {
         return;
@@ -230,8 +238,27 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let worker = access.clone();
     match operation {
         Client::Submit { spec, receipt } => {
-            let result =
-                blocking(move || worker.submit_on_ingress(spec, receipt, available.as_ref())).await;
+            let submit = blocking(move || worker.submit_on_ingress(spec, receipt, available.as_ref()));
+            let result = if requires_owner {
+                tokio::pin!(submit);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = closed.changed() => return,
+                        incoming = socket.next() => match incoming {
+                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                                if !matches!(timeout(WRITE_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
+                                    return;
+                                }
+                            }
+                            _ => return,
+                        },
+                        result = &mut submit => break result,
+                    }
+                }
+            } else {
+                submit.await
+            };
             submitted(&mut socket, access, result, closed).await;
         }
         Client::FleetPrepareV1 {

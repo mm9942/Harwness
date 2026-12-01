@@ -1,9 +1,12 @@
 //! The gateway's durable, unprivileged owner of one host's DoD dispatcher.
 
 mod progress;
+mod owner;
+mod snapshot;
 mod source;
 mod triage;
 
+pub use owner::{DodOwnerHandle, DodOwnerReadOptions, RemoteDodOwner, serve_notify_owner};
 pub use source::DodSystemSource;
 pub use triage::DodTriageSpawner;
 
@@ -11,7 +14,7 @@ use self::progress::{Attempt, Disposition, MAX_PENDING, Progress};
 use self::source::SourceIdentity;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt as _, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,7 +30,7 @@ use harw_dod_dispatch::{
 };
 use harw_fsutil::{
     AtomicWriteOptions, OpenMode, ensure_owned_directory, ensure_private_regular, mkdir_at,
-    open_beneath, open_dir_at, open_dir_nofollow, same_file_at, write_atomic,
+    open_beneath, open_dir_at, open_dir_nofollow, same_file_at,
 };
 use harw_observe::{BreakerPartitionKind, DispatchMetrics};
 use harw_protocol::{PortError, dod as wire};
@@ -549,6 +552,15 @@ impl Namespace {
         if bytes.len() > MAX_STATE {
             return Err(invalid());
         }
+        let state = Self::decode(&bytes, uid, config)?;
+        // A previous atomic rename may have returned an uncertain directory sync.
+        file.sync_all()?;
+        self.root.sync_all()?;
+        self.confirm()?;
+        Ok(state)
+    }
+
+    fn decode(bytes: &[u8], uid: u32, config: DispatchConfig) -> io::Result<(Header, Dispatcher)> {
         let split = bytes
             .iter()
             .position(|byte| *byte == b'\n')
@@ -561,15 +573,10 @@ impl Namespace {
         header.validate(uid, state)?;
         let dispatch = DispatchState::from_json_bounded(state).map_err(|_| invalid())?;
         let dispatch = Dispatcher::restore(config, dispatch).map_err(|_| invalid())?;
-        // A previous atomic rename may have returned an uncertain directory sync.
-        file.sync_all()?;
-        self.root.sync_all()?;
-        self.confirm()?;
         Ok((header, dispatch))
     }
 
-    fn save(&self, header: &Header, dispatcher: &Dispatcher) -> io::Result<()> {
-        self.confirm()?;
+    fn encode(header: &Header, dispatcher: &Dispatcher) -> io::Result<Vec<u8>> {
         let state = dispatcher.snapshot().to_json().map_err(|_| invalid())?;
         if state.len() > MAX_STATE {
             return Err(invalid());
@@ -585,17 +592,25 @@ impl Namespace {
         }
         bytes.push(b'\n');
         bytes.extend_from_slice(&state);
-        // Same descriptor anchoring used by private remote writer. The
-        // directory is private, not writable by the monitored workload.
-        let root = PathBuf::from("/proc/self/fd")
-            .join(self.root.as_raw_fd().to_string())
-            .join(".");
-        let reopened = File::from(open_dir_nofollow(&root)?).metadata()?;
-        let pinned = self.root.metadata()?;
-        if (reopened.dev(), reopened.ino()) != (pinned.dev(), pinned.ino()) {
-            return Err(invalid());
+        Ok(bytes)
+    }
+
+    fn save(&self, header: &Header, dispatcher: &Dispatcher) -> io::Result<()> {
+        self.save_bytes(STATE, &Self::encode(header, dispatcher)?)
+    }
+
+    fn save_bytes(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        use harw_fsutil::{AtomicWriteOutcome, write_atomic_at_with_outcome};
+        self.confirm()?;
+        match write_atomic_at_with_outcome(
+            self.root.as_fd(),
+            std::ffi::OsStr::new(name),
+            bytes,
+            AtomicWriteOptions::private(),
+        )? {
+            AtomicWriteOutcome::Committed => {},
+            AtomicWriteOutcome::DurabilityUncertain(error) => return Err(error),
         }
-        write_atomic(&root.join(STATE), &bytes, AtomicWriteOptions::private())?;
         self.confirm()
     }
 }
@@ -813,13 +828,26 @@ impl DodWatch {
         max_parallel: u8,
         metrics: Arc<DispatchMetrics>,
     ) -> io::Result<Self> {
+        Self::open_inner(Some(home), route, max_parallel, Some(metrics), None)
+    }
+
+    fn open_inner(
+        home: Option<&Path>,
+        route: DodRoute,
+        max_parallel: u8,
+        metrics: Option<Arc<DispatchMetrics>>,
+        decisions: Option<&owner::DecisionLog>,
+    ) -> io::Result<Self> {
         let source = DodSystemSource::open()?;
         let uid = source.identity.uid;
-        let legacy_path = home.join("dod").join(ROOT);
-        let legacy = match fs::symlink_metadata(&legacy_path) {
-            Ok(metadata) if metadata.is_dir() => Some(Namespace::claim(home)?.0),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            _ => return Err(invalid()),
+        let legacy = if let Some(home) = home {
+            match fs::symlink_metadata(home.join("dod").join(ROOT)) {
+                Ok(metadata) if metadata.is_dir() => Some(Namespace::claim(home)?.0),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                _ => return Err(invalid()),
+            }
+        } else {
+            None
         };
         let (ns, created) = Namespace::claim_installed(uid)?;
         let owner_uid = ns.dod.metadata()?.uid();
@@ -833,7 +861,12 @@ impl DodWatch {
             max_parallel: usize::from(max_parallel),
             ..config()
         };
-        let (header, dispatcher) = initialize(&ns, created, legacy.as_ref(), &source, config)?;
+        let (mut header, mut dispatcher) = initialize(&ns, created, legacy.as_ref(), &source, config)?;
+        if let Some(decisions) = decisions {
+            owner::recover_answer(&ns, &mut header, &mut dispatcher, config, decisions)?;
+        } else if owner::has_prepared_answer(&ns)? {
+            return Err(invalid());
+        }
         ns.seal_initial_checkpoint()?;
         let egress_ready = matches!(&route, DodRoute::Triage(_)) && triage_egress_ready();
         let owner = Self {
@@ -843,7 +876,7 @@ impl DodWatch {
             source: Some(source),
             config,
             route,
-            metrics: Some(metrics),
+            metrics,
             live: Mutex::new(Live {
                 header,
                 dispatcher,
@@ -1436,6 +1469,10 @@ impl DodWatch {
     fn reload(&self) -> io::Result<()> {
         {
             let mut live = self.live.lock().map_err(|_| invalid())?;
+            // Only the private owner service can reconcile a staged answer.
+            if owner::has_prepared_answer(&self.ns)? {
+                return Err(invalid());
+            }
             let (header, dispatcher) = self.ns.load(self.uid, self.config)?;
             if header.source.as_ref() != self.source.as_ref().map(|source| &source.identity) {
                 return Err(invalid());
@@ -1633,10 +1670,29 @@ impl DodWatch {
         request: wire::AnswerRequest,
         authorized: impl Fn() -> bool,
     ) -> Result<wire::AnswerReceipt, PortError> {
-        request.validate()?;
         let mut live = self.live.lock().map_err(|_| unavailable())?;
+        if !authorized() {
+            return Err(denied());
+        }
+        if let Some(receipt) = self.answer_receipt(&live, actor, &request)? {
+            return Ok(receipt);
+        }
+        let sampled = OffsetDateTime::now_utc();
+        if !self.answer_source_current(&live, sampled) {
+            return Err(denied());
+        }
+        self.commit_answer(&mut live, actor, request, sampled.unix_timestamp(), &authorized)
+    }
+
+    fn answer_receipt(
+        &self,
+        live: &Live,
+        actor: &str,
+        request: &wire::AnswerRequest,
+    ) -> Result<Option<wire::AnswerReceipt>, PortError> {
+        request.validate()?;
         self.ns.confirm().map_err(|_| unavailable())?;
-        if live.poisoned || !authorized() || request.ticket.owner_epoch != live.header.epoch {
+        if live.poisoned || request.ticket.owner_epoch != live.header.epoch {
             return Err(denied());
         }
         if actor.len() != 64
@@ -1651,23 +1707,20 @@ impl DodWatch {
                 row.actor == actor && row.result.request.request_id == request.request_id
             })
         {
-            return if prior.result.request == request {
-                Ok(prior.result.clone())
+            return if &prior.result.request == request {
+                Ok(Some(prior.result.clone()))
             } else {
                 Err(denied())
             };
         }
-        let sampled = OffsetDateTime::now_utc();
-        if !Self::current(&live)
-            || self.source.as_ref().is_none_or(|source| {
-                source.health(sampled).ok().flatten().is_none()
-                    || source.tail(sampled).ok().flatten().is_none_or(|capture| capture.unstable)
-            })
-        {
-            return Err(denied());
-        }
-        let now = sampled.unix_timestamp();
-        self.commit_answer(&mut live, actor, request, now, &authorized)
+        Ok(None)
+    }
+
+    fn answer_source_current(&self, live: &Live, sampled: OffsetDateTime) -> bool {
+        Self::current(live) && self.source.as_ref().is_some_and(|source| {
+            source.health(sampled).ok().flatten().is_some()
+                && source.tail(sampled).ok().flatten().is_some_and(|capture| !capture.unstable)
+        })
     }
 
     fn commit_answer(
@@ -1678,6 +1731,25 @@ impl DodWatch {
         now: i64,
         authorized: &impl Fn() -> bool,
     ) -> Result<wire::AnswerReceipt, PortError> {
+        let (header, candidate, receipt) = Self::answer_candidate(live, actor, request, now)?;
+        if !authorized() {
+            return Err(denied());
+        }
+        if self.ns.save(&header, &candidate).is_err() {
+            live.poisoned = true;
+            live.last_poll = None;
+            return Err(unavailable());
+        }
+        self.publish_answer(live, header, candidate);
+        Ok(receipt)
+    }
+
+    fn answer_candidate(
+        live: &Live,
+        actor: &str,
+        request: wire::AnswerRequest,
+        now: i64,
+    ) -> Result<(Header, Dispatcher, wire::AnswerReceipt), PortError> {
         // A live clone retains running jobs without applying the restart requeue.
         let mut candidate = live.dispatcher.clone();
         let ticket = AskTicket {
@@ -1741,20 +1813,15 @@ impl DodWatch {
             actor: actor.to_owned(),
             result: receipt.clone(),
         });
-        if !authorized() {
-            return Err(denied());
-        }
-        if self.ns.save(&header, &candidate).is_err() {
-            live.poisoned = true;
-            live.last_poll = None;
-            return Err(unavailable());
-        }
+        Ok((header, candidate, receipt))
+    }
+
+    fn publish_answer(&self, live: &mut Live, header: Header, candidate: Dispatcher) {
         live.header = header;
         live.dispatcher = candidate;
         if let Some(metrics) = &self.metrics {
             metrics.set_untriaged_backlog(live.dispatcher.queue_len());
         }
-        Ok(receipt)
     }
 }
 
@@ -1763,12 +1830,12 @@ mod tests {
     use super::*;
     const INSTANCE: &str = "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d";
     const FINDING: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
-    const ACTOR: &str = "abababababababababababababababababababababababababababababababab";
-    fn fixture(home: &Path) -> io::Result<DodWatch> {
+    pub(super) const ACTOR: &str = "abababababababababababababababababababababababababababababababab";
+    pub(super) fn fixture(home: &Path) -> io::Result<DodWatch> {
         let (ns, created) = Namespace::claim(home)?;
         DodWatch::open_claimed(ns, created, 12345, 12346)
     }
-    fn line(seq: u64, schema: u32) -> io::Result<FindingLine> {
+    pub(super) fn line(seq: u64, schema: u32) -> io::Result<FindingLine> {
         let value = serde_json::json!({
             "schema_version":schema, "finding_id":FINDING, "host":"host-a", "rule_id":"egress-flow",
             "severity":"medium", "summary":"observed loopback", "observed_at":"2026-11-30T00:00:00Z",
@@ -1778,7 +1845,7 @@ mod tests {
         });
         harw_dod_client::parse_finding_line(&value.to_string()).ok_or_else(invalid)
     }
-    fn tail(lines: Vec<FindingLine>) -> FindingsTail {
+    pub(super) fn tail(lines: Vec<FindingLine>) -> FindingsTail {
         FindingsTail {
             lines,
             truncated: false,

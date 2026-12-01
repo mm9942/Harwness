@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, IoSlice, IoSliceMut, Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -15,10 +16,13 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 
+use crate::{ExecutionScope, state};
+
 pub(crate) const PROBE: u8 = b'P';
 pub(crate) const PREPARE: u8 = b'T';
 pub(crate) const PREPARED: u8 = b'W';
 pub(crate) const COMMIT: u8 = b'M';
+pub(crate) const RELEASE: u8 = b'L';
 pub(crate) const CANCEL: u8 = b'X';
 pub(crate) const STARTED: u8 = b'S';
 pub(crate) const RECOVER: u8 = b'R';
@@ -33,10 +37,27 @@ pub(crate) fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
     Ok(rustix::net::sockopt::socket_peercred(socket)?.uid.as_raw())
 }
 
-pub(crate) fn connect(path: &Path, uid: u32) -> io::Result<UnixStream> {
+pub(crate) fn check_owner_socket_path(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| io::Error::other("missing owner launcher socket parent"))?;
+    state::root_private_dir(parent)?;
+    Ok(())
+}
+
+pub(crate) fn connect(path: &Path, uid: u32, scope: ExecutionScope) -> io::Result<UnixStream> {
     use rustix::net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
     };
+    let gateway_uid = rustix::process::geteuid().as_raw();
+    if !scope.permits_uid_pair(gateway_uid, uid) {
+        return Err(io::Error::other("terminal launcher peer account mismatch"));
+    }
+    if scope == ExecutionScope::OwnerHost {
+        check_owner_socket_path(path)?;
+        let metadata = path.symlink_metadata()?;
+        if !metadata.file_type().is_socket() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::other("owner launcher socket must be private"));
+        }
+    }
     let fd = socket_with(
         AddressFamily::UNIX,
         SocketType::STREAM,
@@ -46,7 +67,7 @@ pub(crate) fn connect(path: &Path, uid: u32) -> io::Result<UnixStream> {
     connect(&fd, &SocketAddrUnix::new(path)?)?;
     let socket = UnixStream::from(fd);
     socket.set_nonblocking(false)?;
-    if peer_uid(&socket)? != uid || uid == 0 || uid == rustix::process::geteuid().as_raw() {
+    if peer_uid(&socket)? != uid {
         return Err(io::Error::other("terminal launcher peer account mismatch"));
     }
     socket.set_read_timeout(Some(OPEN_TIMEOUT))?;
@@ -54,10 +75,17 @@ pub(crate) fn connect(path: &Path, uid: u32) -> io::Result<UnixStream> {
     Ok(socket)
 }
 
-pub(crate) fn probe(path: &Path, uid: u32) -> io::Result<LauncherIdentity> {
-    let mut socket = connect(path, uid)?;
+pub(crate) fn probe_opcode(scope: ExecutionScope) -> u8 {
+    match scope {
+        ExecutionScope::Isolated => PROBE,
+        ExecutionScope::OwnerHost => b'O',
+    }
+}
+
+pub(crate) fn probe(path: &Path, uid: u32, scope: ExecutionScope) -> io::Result<LauncherIdentity> {
+    let mut socket = connect(path, uid, scope)?;
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
-    socket.write_all(&[PROBE])?;
+    socket.write_all(&[probe_opcode(scope)])?;
     receive_ready(&mut socket)?;
     let mut authority = [0; 32];
     socket.read_exact(&mut authority)?;
@@ -67,10 +95,11 @@ pub(crate) fn probe(path: &Path, uid: u32) -> io::Result<LauncherIdentity> {
 pub(crate) fn recovery_complete(
     path: &Path,
     uid: u32,
+    scope: ExecutionScope,
     authority: &LauncherIdentity,
     id: &str,
 ) -> io::Result<()> {
-    let mut socket = connect(path, uid)?;
+    let mut socket = connect(path, uid, scope)?;
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     socket.write_all(&[RECOVER])?;
     socket.write_all(authority)?;
@@ -101,14 +130,20 @@ pub(crate) struct PreparedLease {
     socket: UnixStream,
 }
 
+pub(crate) struct StagedLease {
+    master: OwnedFd,
+    socket: UnixStream,
+}
+
 impl PreparedLease {
     pub(crate) fn prepare(
         path: &Path,
         uid: u32,
+        scope: ExecutionScope,
         authority: &LauncherIdentity,
         size: TerminalSize,
     ) -> io::Result<Self> {
-        let mut socket = connect(path, uid)?;
+        let mut socket = connect(path, uid, scope)?;
         let mut request = Vec::with_capacity(37);
         request.push(PREPARE);
         request.extend_from_slice(authority);
@@ -125,25 +160,26 @@ impl PreparedLease {
     }
 
     /// Write only the commit byte, at the caller's live authority decision.
-    pub(crate) fn commit(&mut self) -> io::Result<()> {
-        let count = rustix::net::send(
-            &self.socket,
-            &[COMMIT],
-            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
-        )?;
-        if count == 1 {
-            Ok(())
-        } else {
-            Err(io::Error::other("terminal commit byte was not accepted"))
-        }
+    pub(crate) fn commit(&self) -> io::Result<()> {
+        send_decision(&self.socket, COMMIT)
     }
 
     pub(crate) fn cancel(mut self) {
         let _ = self.socket.write_all(&[CANCEL]);
     }
 
-    pub(crate) fn started(mut self) -> io::Result<Lease> {
+    pub(crate) fn staged(self) -> io::Result<StagedLease> {
         let master = receive_pty(&self.socket)?;
+        Ok(StagedLease { master, socket: self.socket })
+    }
+}
+
+impl StagedLease {
+    pub(crate) fn release(&self) -> io::Result<()> {
+        send_decision(&self.socket, RELEASE)
+    }
+
+    pub(crate) fn started(mut self) -> io::Result<Lease> {
         let mut marker = [0];
         self.socket.read_exact(&mut marker)?;
         if marker != [STARTED] {
@@ -153,12 +189,21 @@ impl PreparedLease {
         }
         self.socket.set_nonblocking(true)?;
         Ok(Lease {
-            master: master.into(),
+            master: self.master.into(),
             socket: self.socket,
             exit: [0; 6],
             exit_read: 0,
             closing: false,
         })
+    }
+}
+
+fn send_decision(socket: &UnixStream, decision: u8) -> io::Result<()> {
+    let count = rustix::net::send(socket, &[decision], SendFlags::DONTWAIT | SendFlags::NOSIGNAL)?;
+    if count == 1 {
+        Ok(())
+    } else {
+        Err(io::Error::other("terminal decision byte was not accepted"))
     }
 }
 

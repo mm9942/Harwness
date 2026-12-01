@@ -92,7 +92,7 @@ pub struct SessionServeConfig {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 struct LocalDodMount {
-    owner: Arc<harw_runtime::dod_watch::DodWatch>,
+    owner: harw_runtime::dod_watch::DodOwnerHandle,
     allow_answer: bool,
 }
 
@@ -129,10 +129,10 @@ impl SessionServeConfig {
     #[cfg(target_os = "linux")]
     pub(crate) fn with_local_dod(
         mut self,
-        owner: Option<Arc<harw_runtime::dod_watch::DodWatch>>,
+        owner: Option<harw_runtime::dod_watch::DodOwnerHandle>,
         dispatch: &harw_config::DodDispatchSection,
     ) -> Self {
-        self.local_dod = owner.filter(|_| dispatch.local_read).map(|owner| LocalDodMount {
+        self.local_dod = owner.filter(|owner| dispatch.local_read && owner.as_local().is_some()).map(|owner| LocalDodMount {
             owner,
             allow_answer: dispatch.local_answer,
         });
@@ -152,14 +152,14 @@ impl SessionServeConfig {
             use harw_session_host::dod_read::{DodAnswerProvider, LocalDodService};
             let mount = self.local_dod.as_ref()?;
             let answer: Option<DodAnswerProvider> = mount.allow_answer.then(|| {
-                let owner = Arc::clone(&mount.owner);
+                let owner = mount.owner.clone();
                 let provider: DodAnswerProvider = Arc::new(move |actor, request, current| {
-                    owner.answer(actor, request, || current())
+                    owner.answer(actor, request, || current(), |decision| current.decide(decision))
                 });
                 provider
             });
             let home = self.home.clone();
-            let owner = Arc::clone(&mount.owner);
+            let owner = mount.owner.clone();
             let read = Arc::new(move |request, options| {
                 crate::dod_session_view::snapshot(&home, request, options, Some(&owner))
             });
