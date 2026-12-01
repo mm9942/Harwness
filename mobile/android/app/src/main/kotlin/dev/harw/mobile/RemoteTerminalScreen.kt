@@ -91,10 +91,15 @@ internal fun RemoteTerminalScreen(visit: RemoteTerminalVisit, onBack: () -> Unit
         AlertDialog(
             onDismissRequest = visit::dismissOpen,
             title = { Text("Open remote terminal?") },
-            text = { Text(
-                "Node: ${receipt.nodeId}\nAccount: ${visibleOperatorCommandArgument(receipt.account)}\n" +
-                    "Profile: ${receipt.profile}\nSize: ${receipt.rows} × ${receipt.cols}\nOpen receipt: ${receipt.requestId}",
-            ) },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (receipt.profile == "owner-root" && receipt.account == "root") {
+                    Text(stringResource(R.string.owner_host_terminal_notice), color = MaterialTheme.colorScheme.error)
+                }
+                Text(
+                    "Node: ${receipt.nodeId}\nAccount: ${visibleOperatorCommandArgument(receipt.account)}\n" +
+                        "Profile: ${receipt.profile}\nSize: ${receipt.rows} × ${receipt.cols}\nOpen receipt: ${receipt.requestId}",
+                )
+            } },
             dismissButton = { TextButton(onClick = visit::dismissOpen) { Text("Back") } },
             confirmButton = { Button(onClick = { visit.open(plan) }) { Text("Open on this source") } },
         )

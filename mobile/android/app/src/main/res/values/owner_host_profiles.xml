@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_host_terminal_notice">Owner root shell: this terminal has administrator access to the entire selected server. Initial directory: /root.</string>
+    <string name="owner_host_command_notice">Owner root command: these exact arguments run with administrator access on the selected server. Working directory: /root.</string>
+</resources>
