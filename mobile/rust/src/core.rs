@@ -508,6 +508,8 @@ impl MobileCore {
     /// Signals that the platform reports a usable network again.
     /// Never resends mutating calls; never lifts a revocation.
     pub fn network_available(&self) -> Result<(), MobileError> {
+        #[cfg(feature = "onion")]
+        self.shared.dialer.retire_network_channels();
         let (action, route_epoch) = {
             let mut state = self.shared.state();
             let revoked = state.apply_pending_revocation();

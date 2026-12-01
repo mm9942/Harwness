@@ -137,7 +137,7 @@ impl MobileCore {
                     biased;
                     () = link.stop.cancelled() => return Err(MobileError::Disconnected),
                     result = tokio::time::timeout(DIAL_DEADLINE, shared.dialer.connect_dod_session(
-                        &dod.profile, &local, options,
+                        &dod.profile, &local, options, dod.generation(), &link.stop,
                     )) => result,
                 }
                 .map_err(|_| unavailable())?
@@ -149,7 +149,7 @@ impl MobileCore {
                     connected.abort_transport();
                     return Err(denied());
                 }
-                *slot = Some(RemotePort::new(connected));
+                *slot = Some(RemotePort::from_shared(connected));
             }
 
             let port = slot.as_ref().ok_or_else(unavailable)?;

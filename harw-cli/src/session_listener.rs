@@ -550,7 +550,7 @@ async fn publish_configured_services(
             crate::onion_identity::backup_now(dir)?;
             config.expected_locator = Some(locator);
         }
-        let id = OnionServiceId::new("harw-session").map_err(|error| error.to_string())?;
+        let id = OnionServiceId::new(harw_protocol::channel::CLIENT_ONION_SERVICE).map_err(|error| error.to_string())?;
         config.limits.max_circuits = crate::onion_internal::MANAGED_CLIENT_LIMIT;
         config.limits.max_streams = crate::onion_internal::MANAGED_CLIENT_LIMIT;
         specs.push(OnionServiceSpec { id: id.clone(), plane: OnionPlane::Client, locator_generation: LocatorGeneration::FIRST, config });

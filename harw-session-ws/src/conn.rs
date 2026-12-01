@@ -112,10 +112,24 @@ where
 
 /// Drive a bound channel until an explicit, typed retirement signal arrives.
 pub async fn serve_connection_until<S>(
+    ws: WebSocketStream<S>,
+    ports: Ports,
+    limits: WsLimits,
+    shutdown: impl Future<Output = CloseReason> + Send,
+) -> ConnectionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_scoped_connection_until(ws, ports, limits, shutdown, |_| true).await
+}
+
+/// Apply the admitted, immutable channel method table before dispatch.
+pub async fn serve_scoped_connection_until<S>(
     mut ws: WebSocketStream<S>,
     ports: Ports,
     limits: WsLimits,
     shutdown: impl Future<Output = CloseReason> + Send,
+    method_allowed: impl Fn(&str) -> bool + Send,
 ) -> ConnectionEnd
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -164,6 +178,11 @@ where
                 last_inbound = Instant::now();
                 match decode(message, &limits) {
                     Ok(Inbound::Request(request)) => {
+                        if !method_allowed(&request.method) {
+                            let error = error_response(request.id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel");
+                            if let Err(end) = send(&mut ws, encode_response(&error)).await { break end; }
+                            continue;
+                        }
                         let is_file_pull = request.method == harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK;
                         if hello_done && !cloud_files &&
                             (is_file_pull || request.method == harw_protocol::methods::METHOD_CLOUD_FILES) {

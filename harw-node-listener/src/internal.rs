@@ -17,8 +17,10 @@ use harw_node_transport::{
 use harw_onion::rotation::LocatorVersion;
 use harw_onion::{AcceptedOnionStream, OnionPlane, OnionPublication, OnionServiceId};
 use harw_protocol::channel::{
-    INTERNAL_PROBE_PATH, InternalProbeReply, MAX_INTERNAL_PROBE_RESPONSE,
+    INTERNAL_PROBE_PATH, INTERNAL_REMOTE_TOOLS_PATH, INTERNAL_REMOTE_TOOLS_SUBPROTOCOL,
+    InternalProbeReply, MAX_INTERNAL_PROBE_RESPONSE,
 };
+use harw_session_ws::{WebSocketStream, WsLimits, upgrade};
 use harw_types::NodeId;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt as _;

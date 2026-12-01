@@ -36,6 +36,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use futures_util::{SinkExt, StreamExt};
 #[cfg(feature = "onion-files")]
 pub use harw_onion::DialedOnionStream;
+use harw_protocol::channel::{
+    CLIENT_ONION_SERVICE, ClientChannel, ONION_LOCATOR_GENERATION_HEADER,
+    ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
+};
 use harw_protocol::cloud_files::{ChunkRequest, FileChunk};
 use harw_node_transport::{
     ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, UpgradedIo, empty_body,
@@ -927,32 +931,121 @@ pub async fn connect_node_onion_over(
     options: ConnectOptions,
     transport: &ClientOptions,
 ) -> Result<RemoteConnection, RemoteError> {
+    connect_node_onion_over_for(
+        io,
+        expected_node,
+        local,
+        verifier,
+        options,
+        transport,
+        ClientChannel::Session,
+    )
+    .await
+}
+
+/// The physical Files channel accepts only file methods. It retains the
+/// dedicated Arti route proof and current per-export server authorization.
+#[cfg(feature = "onion-files")]
+pub async fn connect_node_files_channel_over(
+    io: DialedOnionStream,
+    expected_node: &NodeId,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+) -> Result<RemoteConnection, RemoteError> {
+    connect_node_onion_over_for(
+        io,
+        expected_node,
+        local,
+        verifier,
+        options,
+        transport,
+        ClientChannel::Files,
+    )
+    .await
+}
+
+#[cfg(feature = "onion-files")]
+async fn connect_node_onion_over_for(
+    io: DialedOnionStream,
+    expected_node: &NodeId,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+    channel: ClientChannel,
+) -> Result<RemoteConnection, RemoteError> {
     let attempt = async {
         let client = NodeTransportClient::connect_over(
-            io.into_io(), local, expected_node, verifier, transport,
-        ).await.map_err(|error| match error {
+            io.into_io(),
+            local,
+            expected_node,
+            verifier,
+            transport,
+        )
+        .await
+        .map_err(|error| match error {
             harw_node_transport::TransportError::Handshake(
                 harw_node_transport::HandshakeError::PeerMismatch { .. }
-                | harw_node_transport::HandshakeError::Verify(_)
+                | harw_node_transport::HandshakeError::Verify(_),
             ) => RemoteError::SourceIdentity,
             other => RemoteError::Connect(format!("node transport: {other}")),
         })?;
         if verified_node_key(&client, expected_node).is_none() {
             return Err(RemoteError::SourceIdentity);
         }
-        upgrade_authenticated_node(client, &options, true).await
+        upgrade_authenticated_node(client, &options, true, channel).await
+    };
+    bounded(options.limits.hello_timeout, attempt).await
+}
+
+/// Complete the fixed DoD application-channel handshake over prepared
+/// Onion I/O. The authenticating verifier selects the exact reviewed pin.
+#[cfg(feature = "onion-files")]
+pub async fn connect_node_dod_channel_over<I>(
+    io: I,
+    expected_node: &NodeId,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+) -> Result<RemoteConnection, RemoteError>
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let attempt = async {
+        let client =
+            NodeTransportClient::connect_over(io, local, expected_node, verifier, transport)
+                .await
+                .map_err(|error| match error {
+                    harw_node_transport::TransportError::Handshake(
+                        harw_node_transport::HandshakeError::PeerMismatch { .. }
+                        | harw_node_transport::HandshakeError::Verify(_),
+                    ) => RemoteError::SourceIdentity,
+                    other => RemoteError::Connect(format!("node transport: {other}")),
+                })?;
+        if verified_node_key(&client, expected_node).is_none() {
+            return Err(RemoteError::SourceIdentity);
+        }
+        upgrade_authenticated_node(client, &options, false, ClientChannel::Dod).await
     };
     bounded(options.limits.hello_timeout, attempt).await
 }
 
 /// Read the exact sealed verification result while the authenticated HTTP
 /// channel is live. A successful upgrade intentionally expires that witness.
-pub(crate) fn verified_node_key(client: &NodeTransportClient, expected: &NodeId) -> Option<[u8; 32]> {
+pub(crate) fn verified_node_key(
+    client: &NodeTransportClient,
+    expected: &NodeId,
+) -> Option<[u8; 32]> {
     let binding = client.owner_process_channel_binding()?;
     if !binding.is_live() || !binding.is_dialer() || &binding.peer().node_id != expected {
         return None;
     }
-    binding.verified_peer_key_fingerprint().filter(|key| *key != [0; 32])
+    binding
+        .verified_peer_key_fingerprint()
+        .filter(|key| *key != [0; 32])
 }
 
 /// Shared tail of the node connects: upgrade request, response check,
@@ -961,17 +1054,29 @@ pub(crate) async fn upgrade_node(
     client: NodeTransportClient,
     options: &ConnectOptions,
 ) -> Result<RemoteConnection, RemoteError> {
-    upgrade_authenticated_node(client, options, false).await
+    upgrade_authenticated_node(client, options, false, ClientChannel::Session).await
 }
 
 async fn upgrade_authenticated_node(
-    client: NodeTransportClient, options: &ConnectOptions, pinned_onion: bool,
+    client: NodeTransportClient,
+    options: &ConnectOptions,
+    pinned_onion: bool,
+    channel: ClientChannel,
 ) -> Result<RemoteConnection, RemoteError> {
-    let (ws, node) = open_node_socket(client, options).await.map_err(|error| match error {
+    let (ws, node) = open_node_socket_for(
+        client,
+        options,
+        channel,
+        harw_onion::rotation::LocatorGeneration::FIRST,
+    )
+    .await
+    .map_err(|error| match error {
         NodeUpgradeError::Wire(error) => error,
         NodeUpgradeError::Transport(error) => upgrade_error(error),
     })?;
-    start(ws, options, Some(node), pinned_onion).await.map_err(hello_error)
+    start(ws, options, Some(node), pinned_onion)
+        .await
+        .map_err(hello_error)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -982,15 +1087,45 @@ pub(crate) enum NodeUpgradeError {
     Transport(UpgradeError),
 }
 
-pub(crate) async fn open_node_socket(
+pub(crate) async fn open_node_socket_for(
     client: NodeTransportClient,
     options: &ConnectOptions,
+    channel: ClientChannel,
+    expected_locator_generation: harw_onion::rotation::LocatorGeneration,
 ) -> Result<(WebSocketStream<UpgradedIo>, NodeId), NodeUpgradeError> {
-    let (request, key) = upgrade::client_request("localhost")
-        .map_err(|error| NodeUpgradeError::Wire(RemoteError::Connect(format!("upgrade request: {error}"))))?;
+    let (path, subprotocol) = channel.session_wire_route().ok_or_else(|| {
+        NodeUpgradeError::Wire(RemoteError::Protocol("unsupported client channel".into()))
+    })?;
+    let (request, key) =
+        upgrade::client_request_for("localhost", path, subprotocol).map_err(|error| {
+            NodeUpgradeError::Wire(RemoteError::Connect(format!("upgrade request: {error}")))
+        })?;
     let request = request.map(|_| empty_body());
-    let upgraded = client.upgrade(request).await.map_err(NodeUpgradeError::Transport)?;
-    verify(&upgraded.response, &key).map_err(NodeUpgradeError::Wire)?;
+    let upgraded = client
+        .upgrade(request)
+        .await
+        .map_err(NodeUpgradeError::Transport)?;
+    upgrade::verify_client_response_for(&upgraded.response, &key, subprotocol).map_err(
+        |error| {
+            NodeUpgradeError::Wire(RemoteError::Protocol(format!(
+                "invalid upgrade response: {error}"
+            )))
+        },
+    )?;
+    if channel != ClientChannel::Session {
+        let headers = upgraded.response.headers();
+        let service = exact_header(headers, ONION_SERVICE_HEADER);
+        let locator_generation = exact_header(headers, ONION_LOCATOR_GENERATION_HEADER)
+            .and_then(|value| value.parse::<u64>().ok());
+        let publication_generation = exact_header(headers, ONION_PUBLICATION_GENERATION_HEADER)
+            .and_then(|value| value.parse::<u64>().ok());
+        if service != Some(CLIENT_ONION_SERVICE)
+            || locator_generation != Some(expected_locator_generation.get())
+            || !publication_generation.is_some_and(|generation| generation > 0)
+        {
+            return Err(NodeUpgradeError::Wire(RemoteError::SourceIdentity));
+        }
+    }
     let authenticated_node = upgraded.peer.node_id;
     let ws = WebSocketStream::from_raw_socket(
         upgraded.io,
@@ -999,6 +1134,13 @@ pub(crate) async fn open_node_socket(
     )
     .await;
     Ok((ws, authenticated_node))
+}
+
+fn exact_header<'a>(headers: &'a http::HeaderMap, name: &'static str) -> Option<&'a str> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
 /// Bounds a node connect attempt by the hello timeout.

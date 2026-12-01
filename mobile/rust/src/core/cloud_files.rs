@@ -1,5 +1,6 @@
 //! Read-only sessions to explicitly pinned file publishers. Each publisher gets its own
 //! authenticated Onion connection; no chat session, direct endpoint or route fallback is used.
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 
 use aws_lc_rs::digest::{Context as Digest, SHA256};
@@ -10,11 +11,8 @@ use harw_protocol::{
     },
     session_wire::{ClientCaps, features},
 };
-use harw_session_remote::RemotePort;
-use tokio::{
-    runtime::Handle,
-    sync::{Mutex, OnceCell},
-};
+use harw_session_remote::{ConnectOptions, RemotePort};
+use tokio::{runtime::Handle, sync::Mutex};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{MobileCore, ValidatedProfile};
@@ -22,6 +20,7 @@ use crate::ServerProfile;
 
 const MAX_FILE: u64 = 256 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(90);
+static NEXT_FILE_VISIT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum CloudBrowseError {
@@ -106,7 +105,7 @@ pub struct MobileFileSource {
     local: harw_node_transport::LocalNode,
     anchor: ValidatedProfile,
     target: ValidatedProfile,
-    port: OnceCell<RemotePort>,
+    scope: u64,
     stop: CancellationToken,
 }
 
@@ -133,13 +132,18 @@ impl MobileCore {
             .ok_or(CloudBrowseError::Offline)?
             .handle()
             .clone();
+        let scope = NEXT_FILE_VISIT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| CloudBrowseError::Offline)?;
         Ok(Arc::new(MobileFileSource {
             runtime,
             dialer: self.shared.dialer.clone(),
             local: self.local.clone(),
             anchor,
             target,
-            port: OnceCell::new(),
+            scope,
             stop: CancellationToken::new(),
         }))
     }
@@ -175,48 +179,68 @@ async fn scoped<T: Send + 'static>(
         .map_err(|_| CloudBrowseError::Offline)?
 }
 
+fn file_options() -> ConnectOptions {
+    let mut options = ConnectOptions::new("Harw Cloud Files");
+    options.requested_caps = Some(ClientCaps::NONE);
+    options.features = vec![features::CLOUD_FILES_V1.to_owned()];
+    options
+}
+
 impl MobileFileSource {
-    async fn connected(&self) -> Result<&RemotePort> {
-        self.port
-            .get_or_try_init(|| async {
-                let mut options = harw_session_remote::ConnectOptions::new("Harw Cloud Files");
-                options.requested_caps = Some(ClientCaps::NONE);
-                options.features = vec![features::CLOUD_FILES_V1.to_owned()];
-                let connection = self
-                    .dialer
-                    .connect_file_source(&self.anchor, &self.target, &self.local, options)
-                    .await?;
-                let ack = connection.hello_ack();
-                if ack.wire_minor < harw_protocol::cloud_files::WIRE_MINOR
-                    || !ack.features.iter().any(|f| f == features::CLOUD_FILES_V1)
-                {
-                    return Err(CloudBrowseError::Unsupported);
-                }
-                Ok(RemotePort::new(connection))
-            })
-            .await
+    async fn connected(&self) -> Result<RemotePort> {
+        let connection = self
+            .dialer
+            .connect_file_source(
+                &self.anchor,
+                &self.target,
+                &self.local,
+                file_options(),
+                self.scope,
+                &self.stop,
+            )
+            .await?;
+        let ack = connection.hello_ack();
+        if ack.wire_minor < harw_protocol::cloud_files::WIRE_MINOR
+            || !ack.features.iter().any(|f| f == features::CLOUD_FILES_V1)
+        {
+            return Err(CloudBrowseError::Unsupported);
+        }
+        Ok(RemotePort::from_shared(connection))
     }
+
     async fn command(self: &Arc<Self>, cmd: FilesCommand) -> Result<FilesReply> {
+        self.command_bound(cmd).await.map(|(reply, _)| reply)
+    }
+
+    async fn command_bound(
+        self: &Arc<Self>,
+        cmd: FilesCommand,
+    ) -> Result<(FilesReply, RemotePort)> {
         let source = self.clone();
-        // Cold Arti bootstrap/dial and authenticated upgrade have their own deadlines.
-        let timeout = if self.port.get().is_some() {
-            DEADLINE
-        } else {
-            Duration::from_secs(340)
-        };
-        scoped(&self.runtime, self.stop.clone(), timeout, async move {
-            match source
-                .connected()
-                .await?
-                .cloud_files(cmd)
-                .await
-                .map_err(port_error)?
-            {
-                FilesReply::Failed { error } => Err(error.into()),
-                reply => Ok(reply),
-            }
-        })
+        // Bound both cold acquisition and the exact operation independently.
+        scoped(
+            &self.runtime,
+            self.stop.clone(),
+            Duration::from_secs(340),
+            async move {
+                let port = source.connected().await?;
+                let reply = tokio::time::timeout(DEADLINE, port.cloud_files(cmd))
+                    .await
+                    .map_err(|_| CloudBrowseError::Offline)?
+                    .map_err(port_error)?;
+                match reply {
+                    FilesReply::Failed { error } => Err(error.into()),
+                    reply => Ok((reply, port)),
+                }
+            },
+        )
         .await
+    }
+}
+
+impl Drop for MobileFileSource {
+    fn drop(&mut self) {
+        self.invalidate();
     }
 }
 
@@ -224,6 +248,8 @@ impl MobileFileSource {
 impl MobileFileSource {
     pub fn invalidate(&self) {
         self.stop.cancel();
+        self.dialer
+            .retire_file_source(&self.target, &self.local, self.scope, &file_options());
     }
 
     pub async fn list_exports(self: Arc<Self>) -> Result<Vec<MobileFileExport>> {
@@ -296,8 +322,8 @@ impl MobileFileSource {
         entry: String,
         revision: String,
     ) -> Result<Arc<MobileFileDownload>> {
-        let FilesReply::Opened { ticket, size } = self
-            .command(FilesCommand::OpenFile {
+        let (FilesReply::Opened { ticket, size }, port) = self
+            .command_bound(FilesCommand::OpenFile {
                 export_id,
                 entry,
                 expected_revision: revision,
@@ -312,6 +338,7 @@ impl MobileFileSource {
         let download = Arc::new(MobileFileDownload {
             stop: self.stop.child_token(),
             source: self,
+            port,
             ticket,
             size,
             transfer: Mutex::new(Transfer::new(size)),
@@ -377,6 +404,7 @@ impl Transfer {
 #[derive(uniffi::Object)]
 pub struct MobileFileDownload {
     source: Arc<MobileFileSource>,
+    port: RemotePort,
     stop: CancellationToken,
     ticket: String,
     size: u64,
@@ -392,10 +420,12 @@ impl MobileFileDownload {
             return;
         }
         self.stop.cancel();
-        let source = self.source.clone();
+        let port = self.port.clone();
         let ticket = self.ticket.clone();
         self.source.runtime.spawn(async move {
-            let _ = source.command(FilesCommand::Cancel { ticket }).await;
+            let _ =
+                tokio::time::timeout(DEADLINE, port.cloud_files(FilesCommand::Cancel { ticket }))
+                    .await;
         });
     }
     pub async fn next_block(self: Arc<Self>) -> Result<MobileFileBlock> {
@@ -413,10 +443,7 @@ impl MobileFileDownload {
                     return Err(CloudBrowseError::Transfer);
                 }
                 let block = this
-                    .source
                     .port
-                    .get()
-                    .ok_or(CloudBrowseError::Offline)?
                     .cloud_file_chunk(ChunkRequest {
                         ticket: this.ticket.clone(),
                         offset: state.offset,

@@ -34,7 +34,7 @@ impl OnionServiceId {
 
     #[cfg(feature = "service")]
     pub(crate) fn legacy() -> Self {
-        Self("legacy".into())
+        Self("harw-session".into())
     }
 }
 

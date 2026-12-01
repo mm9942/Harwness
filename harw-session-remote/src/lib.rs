@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alias;
+pub mod channel_manager;
 pub mod conn;
 mod connector;
 #[cfg(feature = "onion")]
@@ -36,15 +37,17 @@ pub use conn::{
     connect_node, connect_unix,
 };
 #[cfg(feature = "onion-files")]
-pub use conn::connect_node_onion_over;
+pub use conn::{
+    connect_node_dod_channel_over, connect_node_files_channel_over, connect_node_onion_over,
+};
+#[cfg(feature = "terminal")]
+pub use connector::connect_terminal_over;
 pub use connector::{
     ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectStage, DirectConnector,
     RoutePolicy, connect_pinned_direct,
 };
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector};
-#[cfg(feature = "terminal")]
-pub use connector::connect_terminal_over;
 #[cfg(feature = "onion")]
 pub use harw_onion::OnionClientConfig;
 pub use harw_onion::OnionLocator;

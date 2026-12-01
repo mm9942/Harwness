@@ -2288,9 +2288,10 @@ mod tests {
         )
         .await?;
         let client_verifier = TranscriptWrappedVerifier::new(pinned(&gateway.identity)?);
+        let addr = ingress.addr().ok_or("test ingress has no TCP address")?;
         let connect = |peer: &TestNode| {
             let endpoint = NodeEndpoint {
-                addr: ingress.addr().ok_or("test ingress has no TCP address")?,
+                addr,
                 expected_node: gateway.id.clone(),
             };
             let local = peer.local.clone();
