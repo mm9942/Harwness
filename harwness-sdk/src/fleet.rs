@@ -19,6 +19,11 @@ use crate::{ConnectionProfile, NodeContext};
 mod handover;
 mod process;
 mod turn;
+mod compile;
+
+pub use compile::{
+    FleetCompile, FleetCompileArtifact, FleetCompileAttempt, FleetCompileOutcome, FleetCompileReceipt,
+};
 pub use handover::{
     FleetHandover, FleetHandoverOutcome, FleetHandoverReceipt, FleetLocalCandidate,
 };
