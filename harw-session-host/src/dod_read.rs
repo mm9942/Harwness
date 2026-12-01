@@ -8,7 +8,7 @@ use harw_protocol::{
 use harw_types::{
     AuthStrength, IngressSurface, PermissionTier, PrincipalKind, TenantId, TrustZone,
 };
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 /// Immutable startup grant. Removal requires restarting this host; device
 /// revocation, pin-policy change and role demotion are checked on each read.
@@ -80,6 +80,7 @@ impl DodReadGrant {
     pub(crate) fn admits(&self, id: &ClientIdentity) -> bool {
         id.zone == TrustZone::Remote
             && id.strength == AuthStrength::MutualTls
+            && id.principal.kind() == PrincipalKind::Human
             && id.agent.is_none()
             && id.principal.tier() == PermissionTier::Owner
             && id
@@ -112,11 +113,51 @@ pub struct DodReadOptions {
     pub actor: Option<String>,
 }
 
+/// Runs only the local durable decision write while its authority is held.
+/// The caller must complete all remote preparation and I/O beforehand.
+pub type DodDecisionGate = Arc<
+    dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + Send + Sync,
+>;
+
+/// Request-scoped authority from the session host. Local owners can still
+/// recheck current admission. A remote owner uses the separate decision gate
+/// so authorization, revocation and carrier loss share a commit order.
+#[derive(Clone)]
+pub struct DodAnswerAuthority {
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+    gate: DodDecisionGate,
+    committed: Arc<AtomicBool>,
+}
+
+impl DodAnswerAuthority {
+    pub(crate) fn new(current: Arc<dyn Fn() -> bool + Send + Sync>, gate: DodDecisionGate) -> Self {
+        Self { current, gate, committed: Arc::new(AtomicBool::new(false)) }
+    }
+
+    pub fn decide(&self, write: &mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> {
+        (self.gate)(write)?;
+        self.committed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn committed(&self) -> bool {
+        self.committed.load(Ordering::Acquire)
+    }
+}
+
+impl std::ops::Deref for DodAnswerAuthority {
+    type Target = dyn Fn() -> bool + Send + Sync;
+
+    fn deref(&self) -> &Self::Target {
+        self.current.as_ref()
+    }
+}
+
 pub type DodAnswerProvider = Arc<
     dyn Fn(
             &str,
             AnswerRequest,
-            Arc<dyn Fn() -> bool + Send + Sync>,
+            DodAnswerAuthority,
         ) -> Result<AnswerReceipt, PortError>
         + Send
         + Sync,

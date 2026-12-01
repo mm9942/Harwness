@@ -112,7 +112,13 @@ pub struct Ports {
     pub tools: Option<Arc<dyn ToolPort>>,
     pub gateway: Option<Arc<dyn GatewayPort>>,
     pub agent_tools: Option<Arc<dyn AgentToolPort>>,
+    pub dod_carrier: Option<Arc<dyn Fn(CarrierDecisionGate) + Send + Sync>>,
 }
+
+/// A short synchronous decision ordered against this WebSocket's retirement.
+pub type CarrierDecisionGate = Arc<dyn Fn(
+    &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+) -> Result<(), harw_protocol::PortError> + Send + Sync>;
 
 impl std::fmt::Debug for Ports {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -133,6 +139,7 @@ impl Ports {
             tools: None,
             gateway: None,
             agent_tools: None,
+            dod_carrier: None,
         }
     }
 
@@ -140,7 +147,7 @@ impl Ports {
     /// methods are dispatched. Session and gateway management stay closed.
     #[must_use]
     pub fn agent_only(session: Arc<dyn SessionPort>, agent_tools: Arc<dyn AgentToolPort>) -> Self {
-        Self { session, tools: None, gateway: None, agent_tools: Some(agent_tools) }
+        Self { session, tools: None, gateway: None, agent_tools: Some(agent_tools), dod_carrier: None }
     }
 
     /// One port object serving all three tables (the host's connection).
@@ -154,7 +161,15 @@ impl Ports {
             tools: Some(Arc::clone(&port) as Arc<dyn ToolPort>),
             gateway: Some(port as Arc<dyn GatewayPort>),
             agent_tools: None,
+            dod_carrier: None,
         }
+    }
+
+    /// Bind DoD's durable decision only after taking custody of the carrier.
+    #[must_use]
+    pub fn with_dod_carrier(mut self, bind: impl Fn(CarrierDecisionGate) + Send + Sync + 'static) -> Self {
+        self.dod_carrier = Some(Arc::new(bind));
+        self
     }
 }
 

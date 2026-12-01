@@ -641,6 +641,7 @@ async fn r18_methods_follow_the_caps_granted_at_hello() -> TestResult {
             tools: None,
             gateway: Some(Arc::clone(&gateway) as Arc<dyn GatewayPort>),
             agent_tools: None,
+            dod_carrier: None,
         };
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let _server = tokio::spawn(serve_connection_with(
@@ -1176,3 +1177,39 @@ async fn driver_drop_fences_queued_effects_without_shutdown_signal() -> TestResu
 }
 
 mod legacy_background;
+
+#[tokio::test]
+async fn dod_decision_gate_closes_when_websocket_peer_disconnects() -> TestResult {
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+    let session = Arc::new(FakePort {
+        sources: Mutex::new(Vec::new()),
+        history: Vec::new(),
+        release: Arc::new(Notify::new()),
+        hello_caps: ClientCaps::NONE,
+        hellos: AtomicUsize::new(0),
+        creates: AtomicUsize::new(0),
+        file_pulls: AtomicUsize::new(0),
+    });
+    let (gate_tx, mut gate_rx) = mpsc::unbounded_channel();
+    let ports = Ports::session_only(session).with_dod_carrier(move |gate| {
+        let _ = gate_tx.send(gate);
+    });
+    let (_shutdown, shutdown) = watch::channel(false);
+    let task = tokio::spawn(serve_connection_with(server, ports, WsLimits::default(), shutdown));
+    let gate = gate_rx.recv().await.ok_or("carrier did not bind DoD gate")?;
+    let mut decisions = 0;
+    let mut decide = || {
+        decisions += 1;
+        Ok(())
+    };
+    gate(&mut decide)?;
+
+    drop(client);
+    let end = tokio::time::timeout(std::time::Duration::from_secs(2), task).await??;
+    assert!(matches!(end, ConnectionEnd::PeerClosed | ConnectionEnd::Transport(_)));
+    assert!(matches!(gate(&mut decide), Err(PortError::Revoked)));
+    assert_eq!(decisions, 1);
+    Ok(())
+}

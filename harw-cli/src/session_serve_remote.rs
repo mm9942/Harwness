@@ -238,7 +238,7 @@ pub struct RemoteServeConfig {
     /// Separate, opted-in co-located Unix proof-only endpoint.
     pub(crate) private_writer_readiness: bool,
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    pub(crate) dod_watch: Option<Arc<harw_runtime::dod_watch::DodWatch>>,
+    pub(crate) dod_watch: Option<harw_runtime::dod_watch::DodOwnerHandle>,
     /// Root-owned terminal policy selected by trusted startup on the Onion inlet.
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     pub(crate) terminal_config: Option<PathBuf>,
@@ -673,6 +673,15 @@ impl IdentityMapper for PolicyIdentityMapper {
         // Identity/pin revalidation only; the independently installed DoD grant
         // is checked in the host, never inherited from Cloud Files.
         self.files_owner_current(identity)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dod_policy_decide(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+    ) -> Result<(), harw_protocol::PortError> {
+        let _policy = self.mapper.try_lock_dod_policy()?;
+        write()
     }
 
     fn map(
@@ -1501,8 +1510,10 @@ fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<()
     let answer = match (owner.as_ref(), std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT")) {
         (Some(owner), Ok(raw)) => {
             let grant = DodReadGrant::parse(&raw).ok_or("invalid HARW_DOD_MOBILE_ANSWER_GRANT")?;
-            let owner = Arc::clone(owner);
-            let answer: DodAnswerProvider = Arc::new(move |actor, request, current| owner.answer(actor, request, || current()));
+            let owner = owner.clone();
+            let answer: DodAnswerProvider = Arc::new(move |actor, request, current| {
+                owner.answer(actor, request, || current(), |decision| current.decide(decision))
+            });
             Some((grant, answer))
         }
         (_, Err(std::env::VarError::NotPresent)) => None,
@@ -1514,7 +1525,7 @@ fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<()
     };
     let home = config.home.clone();
     host.install_dod_owner(grant, Arc::new(move |request, options| {
-        crate::dod_session_view::snapshot(&home, request, options, owner.as_deref())
+        crate::dod_session_view::snapshot(&home, request, options, owner.as_ref())
     }), inbox_mounted, answer).map_err(|error| format!("DoD read service: {error}"))
 }
 

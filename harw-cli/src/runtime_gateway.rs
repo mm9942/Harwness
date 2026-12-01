@@ -513,8 +513,15 @@ pub(crate) fn mount_dod_watch(
     home: &Path,
     profile: &Path,
     metrics: Arc<harw_observe::DispatchMetrics>,
-) -> Result<Option<Arc<harw_runtime::dod_watch::DodWatch>>, String> {
-    use harw_runtime::dod_watch::{DodTriageSpawner, DodWatch, EGRESS_UNAVAILABLE, triage_egress_ready};
+) -> Result<Option<harw_runtime::dod_watch::DodOwnerHandle>, String> {
+    use harw_runtime::dod_watch::{
+        DodOwnerHandle, DodTriageSpawner, DodWatch, EGRESS_UNAVAILABLE, triage_egress_ready,
+    };
+    if let Some(path) = std::env::var_os("HARW_DOD_OWNER_CONFIG") {
+        return DodOwnerHandle::connect(Path::new(&path))
+            .map(Some)
+            .map_err(|error| format!("HARW_DOD_OWNER_CONFIG: {error}"));
+    }
     let mut config = harw_config::discover_config(&[home.to_path_buf(), profile.to_path_buf()])
         .map_err(|error| error.to_string())?;
     let dod = config.dod.clone();
@@ -543,7 +550,7 @@ pub(crate) fn mount_dod_watch(
         return Ok(None);
     };
     DodWatch::open(home, route, dod.triage.max_parallel, metrics)
-        .map(|watch| Some(Arc::new(watch)))
+        .map(|watch| Some(DodOwnerHandle::Local(Arc::new(watch))))
         .map_err(|error| error.to_string())
 }
 

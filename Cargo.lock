@@ -5316,6 +5316,7 @@ dependencies = [
  "harw-model-catalog",
  "harw-node-transport",
  "harw-observe",
+ "harw-observe-file",
  "harw-onion",
  "harw-operations",
  "harw-ops",

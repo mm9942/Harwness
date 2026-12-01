@@ -466,11 +466,16 @@ pub fn run(
     #[cfg(target_os = "linux")]
     let dod_watch = match crate::runtime_gateway::mount_dod_watch(&home, &roots.profile, Arc::clone(&telemetry_sinks.dod_metrics)) {
         Ok(watch) => watch,
+        Err(error) if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some() => return Err(error),
         Err(error) => {
             tracing::warn!(reason = %harw_ops::dod::bounded(&error), "DoD dispatcher owner unavailable");
             None
         }
     };
+    #[cfg(not(target_os = "linux"))]
+    if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some() {
+        return Err("HARW_DOD_OWNER_CONFIG requires Linux".into());
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -568,7 +573,7 @@ pub fn run(
             None => None,
         };
         #[cfg(target_os = "linux")]
-        let dod_task = dod_watch.as_ref().map(|watch| {
+        let dod_task = dod_watch.as_ref().and_then(|owner| owner.as_local()).map(|watch| {
             tracing::info!(status = watch.route_status(), "DoD dispatcher owner mounted");
             let cancel = harw_types::cancel::CancelToken::new();
             let task = tokio::spawn(Arc::clone(watch).run(cancel.clone()));

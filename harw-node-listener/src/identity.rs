@@ -71,6 +71,15 @@ pub trait IdentityMapper: Send + Sync {
 
     /// Revalidate current pinned Owner identity, not a DoD or file grant.
     fn dod_owner_current(&self, _identity: &ClientIdentity) -> bool { false }
+
+    /// Hold current owner policy stable across a local durable decision.
+    #[cfg(target_os = "linux")]
+    fn dod_policy_decide(
+        &self,
+        _write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+    ) -> Result<(), harw_protocol::PortError> {
+        Err(harw_protocol::PortError::Revoked)
+    }
 }
 
 /// One enrolled device of the registry.
@@ -190,11 +199,28 @@ impl DeviceRegistry {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn policy_directory(&self) -> std::io::Result<fs::File> {
+        let path = self.path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        harw_fsutil::open_dir_nofollow(path).map(fs::File::from)
+    }
+
+    /// Serialize canonical writes of enrollment and peer pins with a DoD
+    /// decision. Callers must drop this guard before using registry mutators.
+    #[cfg(target_os = "linux")]
+    pub fn lock_policy_for_write(&self) -> std::io::Result<fs::File> {
+        let directory = self.policy_directory()?;
+        directory.lock()?;
+        Ok(directory)
+    }
+
     /// Append `record` (host-side enrollment; not reachable from the wire).
     ///
     /// # Errors
     /// [`ListenerError::Io`] when the file cannot be written.
     pub fn enroll(&self, record: &DeviceRecord) -> Result<(), ListenerError> {
+        #[cfg(target_os = "linux")]
+        let _policy = self.lock_policy_for_write().map_err(io)?;
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -238,6 +264,12 @@ impl DeviceRegistry {
     /// # Errors
     /// [`ListenerError::Io`] when the registry cannot be read or rewritten.
     pub fn mark_revoked(&self, device: &DeviceId) -> Result<usize, ListenerError> {
+        #[cfg(target_os = "linux")]
+        let _policy = match self.lock_policy_for_write() {
+            Ok(guard) => guard,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(io(error)),
+        };
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -337,6 +369,12 @@ impl DeviceRegistry {
         device: &DeviceId,
         tier: PermissionTier,
     ) -> Result<TierChange, TierChangeError> {
+        #[cfg(target_os = "linux")]
+        let _policy = match self.lock_policy_for_write() {
+            Ok(guard) => guard,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(TierChangeError::UnknownDevice),
+            Err(error) => return Err(TierChangeError::Io(error.to_string())),
+        };
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -519,6 +557,13 @@ impl RegistryIdentityMapper {
             current.device == identity.device && current.tenant == identity.tenant &&
             current.principal.id() == identity.principal.id() &&
             current.principal.tier() == PermissionTier::Owner)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn try_lock_dod_policy(&self) -> Result<fs::File, harw_protocol::PortError> {
+        let directory = self.registry.policy_directory().map_err(|_| harw_protocol::PortError::Revoked)?;
+        directory.try_lock_shared().map_err(|_| harw_protocol::PortError::Revoked)?;
+        Ok(directory)
     }
 
     /// Revalidate the exact enrolled identity, including any tier change.

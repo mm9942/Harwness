@@ -1824,3 +1824,98 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
     assert_eq!(recovered.answer_scope.as_deref(), Some(actor.as_str()));
     Ok(())
 }
+
+#[tokio::test]
+async fn dod_decision_orders_revocation_without_discarding_committed_receipt() -> TestResult {
+    use harw_protocol::{dod, session_wire::features};
+    use harw_types::{AuthStrength, FindingId, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
+    use std::sync::Mutex;
+
+    for decision_first in [false, true] {
+        let fx = fixture()?;
+        let decision_dir = tempfile::tempdir()?;
+        let decision = decision_dir.path().join("decision");
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let entered = Mutex::new(Some(entered));
+        let (resume, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let receipt = dod::AnswerReceipt {
+            request: dod::AnswerRequest {
+                request_id: FindingId::new().to_string(),
+                ticket: dod::QuestionTicket {
+                    owner_epoch: FindingId::new().to_string(),
+                    finding_id: FindingId::new().to_string(),
+                    record_digest: "ab".repeat(32),
+                    revision: 1,
+                },
+                answer: dod::TriageAnswer::AllowCurrent,
+            },
+            accepted_unix: 1,
+            disposition: dod::AnswerDisposition::SkippedCurrentTriage,
+        };
+        let answer: crate::dod_read::DodAnswerProvider = {
+            let path = decision.clone();
+            let receipt = receipt.clone();
+            Arc::new(move |_, _, authority| {
+                let decide = || authority.decide(&mut || {
+                    harw_fsutil::write_atomic(&path, b"authorized", harw_fsutil::AtomicWriteOptions::private())
+                        .map_err(|error| PortError::Busy(error.to_string()))
+                });
+                if decision_first { decide()?; }
+                let sender = entered.lock().unwrap().take().unwrap();
+                let _ = sender.send(());
+                resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(2))
+                    .map_err(|error| PortError::Busy(error.to_string()))?;
+                if !decision_first { decide()?; }
+                Ok(receipt.clone())
+            })
+        };
+        let grant = || crate::dod_read::DodReadGrant::parse(
+            &format!("tenant-a phone-a node-a {}", "12".repeat(32))
+        ).ok_or("answer grant");
+        fx.host.install_dod_owner(
+            grant()?,
+            Arc::new(|_, _| Err(PortError::Denied("unused read fixture".into()))),
+            true,
+            Some((grant()?, answer)),
+        )?;
+        let device = DeviceId::try_from_str("phone-a")?;
+        let mut identity = scoped(912, PermissionTier::Owner, &TenantId::try_from_str("tenant-a")?);
+        identity.principal = Principal::trusted_ingress(PrincipalKind::Human, "device:phone-a", IngressSurface::Gateway, PermissionTier::Owner);
+        identity.device = Some(device.clone());
+        identity.authenticated_node = Some(NodeId::try_from_str("node-a")?);
+        identity.authenticated_key_fingerprint = Some([0x12; 32]);
+        identity.zone = TrustZone::Remote;
+        identity.strength = AuthStrength::MutualTls;
+        let mut connection = fx.host.connect(identity)?;
+        connection.dod_read_current = Some(Arc::new(|| true));
+        connection.dod_policy_gate = Some(Arc::new(|write| write()));
+        connection.bind_dod_carrier(Arc::new(|write| write()));
+        connection.hello(HelloParams {
+            client_label: "dod-decision-revocation".into(),
+            wire_minor: dod::WIRE_MINOR,
+            features: [
+                features::DOD_READ_V1, features::DOD_INBOX_V1,
+                features::DOD_INBOX_PAGES_V1, features::DOD_ANSWER_V1,
+            ].into_iter().map(str::to_owned).collect(),
+            requested_caps: None,
+        }).await?;
+
+        let mut answer = connection.dod_answer(receipt.request.clone());
+        tokio::select! {
+            entered = entered_rx => entered?,
+            result = &mut answer => return Err(format!("answer completed before revocation: {result:?}").into()),
+        }
+        fx.host.revoke_device(&device);
+        resume.send(())?;
+        let result = answer.await;
+        if decision_first {
+            assert_eq!(std::fs::read(&decision)?, b"authorized");
+            assert_eq!(result?, receipt);
+        } else {
+            assert!(matches!(result, Err(PortError::Revoked)));
+            assert!(!decision.exists());
+        }
+    }
+    Ok(())
+}
