@@ -73,7 +73,7 @@ internal class AndroidOnionRollover(context: Context) {
         val roleKey = marker.removePrefix(rolePrefix)
         require(Digest.matches(roleKey))
         val role = readRole(record)
-        core.mountOnionRollover(profile, role, roleKey, File(location, "journal").path, AndroidCheckpoints(roleKey), false)
+        core.mountOnionRollover(profile, role, roleKey, File(location, "journal").path, AndroidCheckpoints(roleKey, rolePrefix, marker, record, role), false)
         true
     }
 
@@ -90,7 +90,6 @@ internal class AndroidOnionRollover(context: Context) {
         val location = File(directory, checked.profileKey)
         val record = File(location, "role.json")
         val journal = File(location, "journal")
-        val checkpoint = AndroidCheckpoints(checked.roleKey)
         ensureDirectory(directory)
         ensureDirectory(location)
         if (previous == null) {
@@ -108,22 +107,30 @@ internal class AndroidOnionRollover(context: Context) {
                 "This profile already has a different enrolled Onion rollover role."
             }
         }
+        val stored = readRole(record)
+        val checkpoint = AndroidCheckpoints(checked.roleKey, rolePrefix, marker, record, stored)
         val fresh = checkpoint.current(checked.roleKey) == null
-        core.mountOnionRollover(profile, readRole(record), checked.roleKey, journal.path, checkpoint, fresh)
+        core.mountOnionRollover(profile, stored, checked.roleKey, journal.path, checkpoint, fresh)
     }
 }
 
 private data class FloorMarker(val alias: String, val order: ULong, val commitment: ByteArray)
 
-private class AndroidCheckpoints(private val scope: String) : MobileOnionRolloverCheckpointStore {
+private class AndroidCheckpoints(
+    private val scope: String,
+    private val rolePrefix: String,
+    private val marker: String,
+    private val record: File,
+    private val exactRole: String,
+) : MobileOnionRolloverCheckpointStore {
     override fun current(roleKey: String): ByteArray? = underKeystore {
         check(scope == roleKey)
-        floors(keyStore()).lastOrNull()?.commitment
+        floors(currentRole()).lastOrNull()?.commitment
     }
 
     override fun compareAndSet(roleKey: String, expected: ByteArray?, next: ByteArray) = underKeystore {
         check(scope == roleKey && next.size == 64 && (expected == null || expected.size == 64))
-        val store = keyStore()
+        val store = currentRole()
         val markers = floors(store)
         val prior = markers.lastOrNull()
         check(if (expected == null) prior == null else prior?.commitment?.contentEquals(expected) == true)
@@ -137,6 +144,14 @@ private class AndroidCheckpoints(private val scope: String) : MobileOnionRollove
         createMarker(store, marker)
         if (prior != null) deleteMarker(store, prior.alias)
         Unit
+    }
+
+    private fun currentRole(): KeyStore {
+        val store = keyStore()
+        check(aliases(store, rolePrefix, limit = 2).singleOrNullOrThrow() == marker)
+        requireMarker(store, marker)
+        check(readRole(record) == exactRole)
+        return store
     }
 
     private fun prefix() = "$FloorPrefix$scope."

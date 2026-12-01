@@ -158,14 +158,34 @@ impl MobileCore {
         if reviewed.review.role_key != expected_role_key {
             return Err(invalid_role());
         }
-        self.shared.dialer.mount_rollover(
+        let selected_profile = reviewed.review.profile_key.clone();
+        let mounted = self.shared.dialer.mount_rollover(
             &profile,
             self.local.clone(),
             reviewed,
             Path::new(&journal),
             checkpoint,
             provision,
-        )
+        )?;
+        if mounted {
+            let mut state = self.shared.state();
+            if state
+                .profile
+                .as_ref()
+                .and_then(|profile| profile_key(profile, &self.local))
+                .as_deref()
+                == Some(selected_profile.as_str())
+                && state.run.is_some()
+            {
+                state.stop("The Onion rollover enrollment changed");
+                state.phase = crate::ConnectionPhase::Disconnected;
+                state.detail = None;
+                state.retryable_failure = false;
+                state.next_retry_at_ms = None;
+                self.shared.notify_link(&state);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -272,11 +292,11 @@ impl Dialer {
         journal: &Path,
         checkpoint: Arc<dyn MobileOnionRolloverCheckpointStore>,
         provision: bool,
-    ) -> Result<(), MobileError> {
+    ) -> Result<bool, MobileError> {
         let mut mounted = lock(&self.inner.managed);
         if let Some(previous) = mounted.get(&reviewed.review.profile_key) {
             return (previous.role == reviewed.review.role_key)
-                .then_some(())
+                .then_some(false)
                 .ok_or_else(invalid_role);
         }
         if mounted.len() >= MAX_MANAGED_PROFILES {
@@ -318,7 +338,7 @@ impl Dialer {
                 owner: Arc::new(owner),
             }),
         );
-        Ok(())
+        Ok(true)
     }
 
     pub(in crate::core) fn managed_for(
