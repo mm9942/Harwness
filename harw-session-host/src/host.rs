@@ -578,6 +578,7 @@ impl SessionHost {
         Ok(HostConnection {
             host: Arc::clone(&self.inner),
             identity,
+            transport_admission: None,
             granted: Mutex::new(None),
             wire_minor: AtomicU32::new(0),
             projects: AtomicBool::new(false),
@@ -1884,6 +1885,7 @@ impl Drop for UnpublishedCreation<'_> {
 pub struct HostConnection {
     host: Arc<HostInner>,
     identity: ClientIdentity,
+    transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     granted: Mutex<Option<ClientCaps>>,
     /// Negotiated wire minor (0 before hello).
     wire_minor: AtomicU32,
@@ -1987,11 +1989,26 @@ impl HostConnection {
         !self.host.is_revoked(&self.identity)
     }
 
+    /// Tie new request effects to the exact trusted listener connection.
+    /// Existing accepted work continues under its domain owner's authority.
+    #[doc(hidden)]
+    pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.transport_admission = Some(current);
+    }
+
+    fn require_transport_admission(&self) -> Result<(), HostError> {
+        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
+            return Err(HostError::Busy("listener is draining".into()));
+        }
+        Ok(())
+    }
+
     /// Caps granted at hello; hello is required before anything else.
     fn granted(&self) -> Result<ClientCaps, HostError> {
         if self.host.is_revoked(&self.identity) {
             return Err(HostError::Revoked);
         }
+        self.require_transport_admission()?;
         self.granted
             .lock()
             .map_err(|_| HostError::Storage("connection state poisoned".into()))?
@@ -3749,6 +3766,7 @@ impl HostConnection {
         let creation_guarded = creation_authority.is_some();
         #[cfg(not(feature = "owner-creation-receipts"))]
         let creation_guarded = false;
+        self.granted()?;
         let mut publication = UnpublishedCreation {
             host: &self.host,
             session_id: record.session_id.clone(),
@@ -3761,6 +3779,7 @@ impl HostConnection {
                 .prepare_execution(&record.session_id, admission)
                 .await?;
         }
+        self.granted()?;
         if let Some((_, project, root)) = &displayed {
             let target = self.host.driver.archive_journal_binding(&record.session_id)?;
             if std::fs::canonicalize(&target.root)? != *root {
@@ -3775,6 +3794,7 @@ impl HostConnection {
                 })?;
             }
         }
+        self.granted()?;
         self.host
             .driver
             .create_session(&record.session_id, record.title.as_deref())
@@ -3790,6 +3810,7 @@ impl HostConnection {
             (None, None) => 0,
             (Some(_), None) => return Err(HostError::Protocol("missing fork source".into())),
         };
+        self.granted()?;
         self.initialize_title_source(&record);
         if creation_guarded {
             #[cfg(feature = "owner-creation-receipts")]

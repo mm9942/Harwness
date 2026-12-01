@@ -17,29 +17,98 @@ use harw_node_transport::{
 use harw_onion::rotation::LocatorVersion;
 use harw_onion::{AcceptedOnionStream, OnionPlane, OnionPublication, OnionServiceId};
 use harw_protocol::channel::{
-    INTERNAL_PROBE_PATH, InternalProbeReply, MAX_INTERNAL_PROBE_RESPONSE,
+    INTERNAL_PROBE_PATH, INTERNAL_REMOTE_TOOLS_PATH, INTERNAL_REMOTE_TOOLS_SUBPROTOCOL,
+    InternalProbeReply, MAX_INTERNAL_PROBE_RESPONSE,
 };
+use harw_session_ws::codec::CloseReason;
+use harw_session_ws::{WebSocketStream, WsLimits, upgrade};
 use harw_types::NodeId;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body as _, Incoming};
+use tokio::sync::Notify;
 
 use crate::{ListenerError, box_response, status};
 
 const MAX_PEERS: usize = 64;
 const PRE_AUTH_CONNECTIONS: usize = 8;
 const MAX_CONNECTION_TIME: Duration = Duration::from_secs(30);
+const PIN_RECHECK: Duration = Duration::from_secs(1);
 
 type PinCurrent = dyn Fn(&NodeId, [u8; 32]) -> bool + Send + Sync;
 
 struct PeerPolicy {
-    fingerprints: HashMap<NodeId, [u8; 32]>,
+    pins: HashMap<NodeId, PeerPin>,
     current: Arc<PinCurrent>,
+}
+
+struct PeerPin {
+    fingerprint: [u8; 32],
+    withdrawn: AtomicBool,
+    changed: Notify,
+}
+
+impl PeerPin {
+    fn new(fingerprint: [u8; 32]) -> Self {
+        Self {
+            fingerprint,
+            withdrawn: AtomicBool::new(false),
+            changed: Notify::new(),
+        }
+    }
 }
 
 impl PeerPolicy {
     fn admits(&self, node: &NodeId, fingerprint: [u8; 32]) -> bool {
-        self.fingerprints.get(node) == Some(&fingerprint) && (self.current)(node, fingerprint)
+        let Some(pin) = self
+            .pins
+            .get(node)
+            .filter(|pin| pin.fingerprint == fingerprint)
+        else {
+            return false;
+        };
+        if pin.withdrawn.load(Ordering::Acquire) {
+            return false;
+        }
+        if !(self.current)(node, fingerprint) && !pin.withdrawn.swap(true, Ordering::AcqRel) {
+            pin.changed.notify_waiters();
+        }
+        !pin.withdrawn.load(Ordering::Acquire)
+    }
+
+    async fn retired(&self, node: &NodeId, fingerprint: [u8; 32]) {
+        let Some(pin) = self
+            .pins
+            .get(node)
+            .filter(|pin| pin.fingerprint == fingerprint)
+        else {
+            return;
+        };
+        loop {
+            let changed = pin.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.admits(node, fingerprint) {
+                return;
+            }
+            tokio::select! {
+                () = changed => {},
+                () = tokio::time::sleep(PIN_RECHECK) => {},
+            }
+        }
+    }
+}
+
+async fn peer_retired(
+    publication: &OnionPublication,
+    peers: &PeerPolicy,
+    node: &NodeId,
+    key: [u8; 32],
+) -> CloseReason {
+    tokio::select! {
+        biased;
+        () = peers.retired(node, key) => CloseReason::Revoked,
+        () = publication.retired() => CloseReason::Draining,
     }
 }
 
@@ -109,6 +178,12 @@ impl InternalPeerAdmission {
         };
         connected && self.publication.is_live() && self.peers.admits(self.node_id(), self.key)
     }
+
+    /// The exact transport/pin lifetime. Temporary denial observed by this
+    /// admission is permanent for the old pin snapshot.
+    pub async fn retired(&self) -> CloseReason {
+        peer_retired(&self.publication, &self.peers, &self.node, self.key).await
+    }
 }
 
 /// Consumes only sealed streams from one specified internal Onion publisher.
@@ -152,7 +227,9 @@ impl AgentInternalIntake {
                 || local == fingerprint
                 || client_key == Some(fingerprint)
                 || !keys.insert(fingerprint)
-                || fingerprints.insert(node.clone(), fingerprint).is_some()
+                || fingerprints
+                    .insert(node.clone(), PeerPin::new(fingerprint))
+                    .is_some()
             {
                 return Err(ListenerError::Host(
                     "duplicate, aliased or excessive internal peers".into(),
@@ -182,7 +259,7 @@ impl AgentInternalIntake {
             service,
             expected,
             peers: Arc::new(PeerPolicy {
-                fingerprints,
+                pins: fingerprints,
                 current: Arc::new(current),
             }),
             transport,
@@ -356,9 +433,12 @@ impl ProbeService {
                     return;
                 }
                 let publication = admission.publication.clone();
+                let peers = admission.peers.clone();
+                let node = admission.node.clone();
+                let key = admission.key;
                 tokio::select! {
                     biased;
-                    () = publication.retired() => {}
+                    _ = peer_retired(&publication, &peers, &node, key) => {}
                     () = handler.serve(admission, socket) => {}
                 }
                 drop(live);
@@ -382,5 +462,34 @@ impl tower_service::Service<Request<Incoming>> for ProbeService {
 
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
         ready(Ok(self.probe(request)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restored_pins_cannot_revive_observed_retirement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let node = NodeId::try_from_str("peer")?;
+        let allowed = Arc::new(AtomicBool::new(true));
+        let current = allowed.clone();
+        let policy = PeerPolicy {
+            pins: HashMap::from([(node.clone(), PeerPin::new([1; 32]))]),
+            current: Arc::new(move |_, _| current.load(Ordering::Acquire)),
+        };
+        assert!(policy.admits(&node, [1; 32]));
+        let retiring = policy.retired(&node, [1; 32]);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(retiring, async {
+                tokio::task::yield_now().await;
+                allowed.store(false, Ordering::Release);
+                assert!(!policy.admits(&node, [1; 32]));
+                allowed.store(true, Ordering::Release);
+            });
+        }).await?;
+        assert!(!policy.admits(&node, [1; 32]));
+        Ok(())
     }
 }

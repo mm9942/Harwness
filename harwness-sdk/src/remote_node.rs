@@ -137,6 +137,20 @@ impl NodeContext {
         Ok((connection, source))
     }
 
+    /// Select a pinned client-plane node for independently admitted human commands.
+    /// The selected connection profile must declare an Onion locator and match the context pin.
+    #[cfg(feature = "operator-command")]
+    pub fn operator_commands(&self, profile: &ConnectionProfile) -> Result<crate::OperatorCommandClient> {
+        if profile.0.onion().is_none() {
+            return Err(SdkError::RemoteConnect(RemoteConnectError::new(
+                RemoteConnectStage::Configuration, RemoteConnectErrorKind::MissingRoute,
+            )));
+        }
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0).map_err(RemoteConnectError::from_remote)?;
+        Ok(crate::operator_command::OperatorCommandClient::new(self.clone(), profile.clone()))
+    }
+
     /// Selects one pinned Onion node and this context's enrolled identity for
     /// independently authorized terminal connections. Clones of the returned
     /// client can use terminal references observed by that client.

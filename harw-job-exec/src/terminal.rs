@@ -150,22 +150,7 @@ impl TerminalSetup {
     }
 
     pub(crate) fn apply(&self) -> Result<(), ExecError> {
-        let identity = nix::unistd::getresuid().map_err(refused)?;
-        let groups = nix::unistd::getresgid().map_err(refused)?;
-        if self.uid == 0
-            || [identity.real, identity.effective, identity.saved]
-                .iter()
-                .any(|uid| uid.as_raw() != self.uid)
-            || [groups.real, groups.effective, groups.saved]
-                .iter()
-                .any(|gid| gid.as_raw() == 0)
-            || nix::unistd::getgroups()
-                .map_err(refused)?
-                .iter()
-                .any(|gid| gid.as_raw() == 0)
-        {
-            return Err(refused("terminal must use its fixed unprivileged account"));
-        }
+        verify_account(self.uid)?;
         verify_stdio_isolation()?;
         let stdin = std::io::stdin();
         let session = rustix::process::setsid().map_err(refused)?;
@@ -268,6 +253,62 @@ impl TerminalSetup {
         }
         apply_syscall_filter()
     }
+}
+
+/// Containment for a fixed noninteractive command. No PTY setup is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OperatorCommandSetup(pub TerminalSetup);
+
+impl OperatorCommandSetup {
+    pub(crate) fn validate(&self, plan: &ExecPlanV1) -> Result<(), ExecError> {
+        if plan.terminal.is_some() {
+            return Err(ExecError::InvalidPlan {
+                reason: "operator command and terminal setup are mutually exclusive".into(),
+            });
+        }
+        self.0.validate(plan)
+    }
+
+    pub(crate) fn apply(&self) -> Result<(), ExecError> {
+        verify_account(self.0.uid)?;
+        verify_stdio_isolation()?;
+        let stdin = fstat(std::io::stdin()).map_err(refused)?;
+        let stdout = fstat(std::io::stdout()).map_err(refused)?;
+        let stderr = fstat(std::io::stderr()).map_err(refused)?;
+        let null = rustix::fs::stat("/dev/null").map_err(refused)?;
+        let kind = rustix::fs::FileType::from_raw_mode;
+        if kind(stdin.st_mode) != rustix::fs::FileType::CharacterDevice
+            || stdin.st_rdev != null.st_rdev
+            || kind(stdout.st_mode) != rustix::fs::FileType::Fifo
+            || kind(stderr.st_mode) != rustix::fs::FileType::Fifo
+            || (stdout.st_dev, stdout.st_ino) == (stderr.st_dev, stderr.st_ino)
+        {
+            return Err(refused("operator command stdio must be null and two distinct pipes"));
+        }
+        rustix::process::setsid().map_err(refused)?;
+        self.0.contain()
+    }
+}
+
+fn verify_account(uid: u32) -> Result<(), ExecError> {
+        let identity = nix::unistd::getresuid().map_err(refused)?;
+        let groups = nix::unistd::getresgid().map_err(refused)?;
+        if uid == 0
+            || [identity.real, identity.effective, identity.saved]
+                .iter()
+                .any(|actual| actual.as_raw() != uid)
+            || [groups.real, groups.effective, groups.saved]
+                .iter()
+                .any(|gid| gid.as_raw() == 0)
+            || nix::unistd::getgroups()
+                .map_err(refused)?
+                .iter()
+                .any(|gid| gid.as_raw() == 0)
+        {
+            return Err(refused("contained process must use its configured unprivileged account"));
+        }
+    Ok(())
 }
 
 // The single-threaded trampoline runs before the untrusted exec. Any

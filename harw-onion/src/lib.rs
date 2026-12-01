@@ -227,12 +227,20 @@ impl<T> OnionIo for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Se
 pub type OnionStream = std::pin::Pin<Box<dyn OnionIo>>;
 
 /// Created exclusively by Arti after dialing a validated v3 Onion service.
-pub struct DialedOnionStream(OnionStream);
+pub struct DialedOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
 
 impl DialedOnionStream {
     #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
     pub fn into_io(self) -> OnionStream {
-        self.0
+        self.io
     }
 }
 
@@ -243,6 +251,24 @@ pub struct DialedTerminalOnionStream {
 }
 
 impl DialedTerminalOnionStream {
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
+}
+
+/// Created exclusively by the dedicated operator command Arti dial.
+pub struct DialedOperatorCommandOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
+
+impl DialedOperatorCommandOnionStream {
     #[must_use]
     pub fn locator(&self) -> &OnionLocator {
         &self.locator

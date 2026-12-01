@@ -6,6 +6,7 @@
 mod broker;
 pub mod launcher;
 mod local;
+pub mod operator_command;
 mod state;
 
 pub use broker::{

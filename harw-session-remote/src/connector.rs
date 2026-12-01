@@ -7,29 +7,39 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "operator-command")]
+use crate::operator_command::{CommandError, Connection as OperatorCommandConnection};
 use harw_node_transport::{
     ClientOptions, HandshakeError, LocalNode, NodeTransportClient, NodeVerifier, TransportError,
     UpgradeError, VerifyError, node_key_fingerprint,
 };
+#[cfg(feature = "operator-command")]
+use harw_onion::DialedOperatorCommandOnionStream;
 #[cfg(feature = "terminal")]
 use harw_onion::DialedTerminalOnionStream;
 #[cfg(feature = "onion")]
-use harw_onion::{
-    DialedOnionStream, OnionClient, OnionClientConfig, OnionError, OnionFailureKind, OnionLocator,
-    OnionStage, OnionStream,
-};
+use harw_onion::{OnionClient, OnionClientConfig, OnionStream};
+#[cfg(feature = "onion-files")]
+use harw_onion::DialedOnionStream;
+use harw_onion::{OnionError, OnionFailureKind, OnionStage};
+use harw_onion::rotation::LocatorGeneration;
+#[cfg(any(feature = "onion", feature = "onion-files"))]
+use harw_onion::OnionLocator;
 use harw_protocol::PortError;
+use harw_protocol::channel::ClientChannel;
+#[cfg(feature = "operator-command")]
+use harw_protocol::operator_command as command_wire;
 #[cfg(feature = "terminal")]
 use harw_protocol::terminal::{
     MAX_TERMINAL_BINARY_BYTES, TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL,
 };
-#[cfg(feature = "terminal")]
+#[cfg(any(feature = "terminal", feature = "operator-command"))]
 use harw_session_ws::{Role, WebSocketStream, WsLimits, upgrade};
 use harw_types::NodeId;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::conn::{NodeUpgradeError, open_node_socket, start, verified_node_key};
+use crate::conn::{NodeUpgradeError, open_node_socket_for, verified_node_key};
 #[cfg(feature = "terminal")]
 use crate::terminal::{Disconnect, Refusal, TerminalConnection, TerminalError};
 use crate::{ConnectOptions, ConnectionProfile, NodeEndpoint, RemoteConnection};
@@ -61,6 +71,7 @@ pub enum ConnectStage {
     SessionHello,
     TerminalHello,
     InternalProbe,
+    OperatorCommandHello,
 }
 
 /// Stable failure classification for callers that need to decide whether to redial.
@@ -92,7 +103,7 @@ pub struct ConnectFailure {
 }
 
 impl ConnectFailure {
-    pub(crate) fn new(stage: ConnectStage, kind: ConnectFailureKind) -> Self {
+    pub fn new(stage: ConnectStage, kind: ConnectFailureKind) -> Self {
         Self {
             stage,
             kind,
@@ -120,6 +131,22 @@ impl ConnectFailure {
     #[must_use]
     pub const fn kind(&self) -> ConnectFailureKind {
         self.kind
+    }
+
+    /// Map an already-selected transport adapter into the shared recovery policy.
+    pub fn from_remote_or_transport(error: crate::RemoteError) -> Self {
+        let kind = match error {
+            crate::RemoteError::SourceIdentity => ConnectFailureKind::PinMismatch,
+            crate::RemoteError::Protocol(_) => ConnectFailureKind::Protocol,
+            crate::RemoteError::Connect(_) => ConnectFailureKind::Unavailable,
+            _ => ConnectFailureKind::Configuration,
+        };
+        Self::caused_by(ConnectStage::Upgrade, kind, error)
+    }
+
+    /// Classify a typed Onion failure for channel acquisition and recovery.
+    pub fn from_onion(error: OnionError) -> Self {
+        onion_failure(error)
     }
 
     /// Whether this failure permits another connection attempt to the same pin.
@@ -266,6 +293,7 @@ pub struct OnionConnector {
     node: DirectConnector,
     client: Arc<OnionClient>,
     budgets: OnionConnectBudgets,
+    channels: crate::channel_manager::ChannelManager<RemoteConnection>,
 }
 
 #[cfg(feature = "onion")]
@@ -295,6 +323,7 @@ impl OnionConnector {
             node: DirectConnector::new(local, verifier),
             client,
             budgets: OnionConnectBudgets::default(),
+            channels: crate::channel_manager::ChannelManager::default(),
         }
     }
 
@@ -323,7 +352,7 @@ impl OnionConnector {
                     .await
             }
             RoutePolicy::OnionOnly => {
-                self.connect_profile_onion(profile, OnionPurpose::Session, options, cancellation)
+                self.connect_profile_onion(profile, OnionPurpose::Session, LocatorGeneration::FIRST, options, cancellation)
                     .await
             }
         }
@@ -341,8 +370,122 @@ impl OnionConnector {
         options: ConnectOptions,
         cancellation: &ConnectCancellation,
     ) -> Result<RemoteConnection, ConnectFailure> {
-        self.connect_profile_onion(profile, OnionPurpose::Files, options, cancellation)
+        self.connect_profile_onion(profile, OnionPurpose::Files, LocatorGeneration::FIRST, options, cancellation)
             .await
+    }
+
+    /// One-shot independent DoD read/triage channel over the exact Onion pin.
+    pub async fn connect_dod(
+        &self,
+        profile: &ConnectionProfile,
+        options: ConnectOptions,
+        cancellation: &ConnectCancellation,
+    ) -> Result<RemoteConnection, ConnectFailure> {
+        self.connect_profile_onion(profile, OnionPurpose::Dod, LocatorGeneration::FIRST, options, cancellation)
+            .await
+    }
+
+    /// Use the same acquisition owner for isolated domain channels. The
+    /// caller parameters must describe the exact trusted scope of its port.
+    pub async fn acquire_channel(
+        &self,
+        profile: &ConnectionProfile,
+        channel: ClientChannel,
+        scope: crate::channel_manager::ClientChannelScope<'_>,
+        options: ConnectOptions,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<Arc<RemoteConnection>, ConnectFailure> {
+        use crate::channel_manager::ChannelKey;
+        let purpose = match channel {
+            ClientChannel::Files => OnionPurpose::Files,
+            ClientChannel::Dod => OnionPurpose::Dod,
+            ClientChannel::Session => OnionPurpose::Session,
+            _ => {
+                return Err(ConnectFailure::new(
+                    ConnectStage::Configuration,
+                    ConnectFailureKind::UnsupportedRoute,
+                ));
+            }
+        };
+        let peer = self.node.profile_peer(profile)?;
+        let local =
+            node_key_fingerprint(&self.node.local.identity.public_key).ok_or_else(|| {
+                ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::Configuration)
+            })?;
+        let key = ChannelKey::client(
+            local,
+            peer.node.clone(),
+            peer.fingerprint.ok_or_else(missing_route)?,
+            profile.onion().ok_or_else(missing_route)?.clone(),
+            channel,
+            scope,
+            &options,
+        )?;
+        let locator_generation = scope.locator_generation;
+        let connector = self.clone();
+        let profile = profile.clone();
+        self.channels
+            .acquire(key, deadline, cancellation, move |cancel| {
+                let connector = connector.clone();
+                let profile = profile.clone();
+                let options = options.clone();
+                async move {
+                    connector
+                        .connect_profile_onion(&profile, purpose, locator_generation, options, &cancel)
+                        .await
+                }
+            })
+            .await
+    }
+
+    #[must_use]
+    pub fn network_generation(&self) -> std::num::NonZeroU64 {
+        self.channels.network_generation()
+    }
+
+    pub fn advance_network(&self, generation: std::num::NonZeroU64) -> Result<(), ConnectFailure> {
+        self.channels.advance_network(generation)
+    }
+
+    /// Connects the pinned client-plane operator command port without opening a session.
+    #[cfg(feature = "operator-command")]
+    pub async fn connect_operator_command(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<OperatorCommandConnection, ConnectFailure> {
+        check_cancelled(cancellation, ConnectStage::Configuration)?;
+        let locator = profile.onion().ok_or_else(missing_route)?;
+        let peer = self.node.profile_peer(profile)?;
+        let OnionConnectBudgets {
+            bootstrap,
+            dial,
+            node_handshake,
+        } = self.budgets;
+        checked_deadline(checked_deadline(Instant::now(), bootstrap)?, dial)?;
+        let attempt = Box::pin(
+            self.client
+                .dial_operator_command_retaining_client(locator, bootstrap, dial),
+        );
+        let stream = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(cancelled(ConnectStage::Dial)),
+            result = attempt => result.map_err(onion_failure)?,
+        };
+        let transport = ClientOptions {
+            handshake_timeout: node_handshake,
+            ..ClientOptions::default()
+        };
+        operator_command_over(
+            stream,
+            &self.node.local,
+            self.node.verifier.as_ref(),
+            peer,
+            &transport,
+            cancellation,
+        )
+        .await
     }
 
     /// Opens a terminal socket on a separate retained Onion circuit.
@@ -403,7 +546,7 @@ impl OnionConnector {
             node,
             fingerprint: None,
         };
-        self.connect_onion(locator, peer, OnionPurpose::Session, options, cancellation)
+        self.connect_onion(locator, peer, OnionPurpose::Session, LocatorGeneration::FIRST, options, cancellation)
             .await
     }
 
@@ -411,13 +554,14 @@ impl OnionConnector {
         &self,
         profile: &ConnectionProfile,
         purpose: OnionPurpose,
+        locator_generation: LocatorGeneration,
         options: ConnectOptions,
         cancellation: &ConnectCancellation,
     ) -> Result<RemoteConnection, ConnectFailure> {
         check_cancelled(cancellation, ConnectStage::Configuration)?;
         let locator = profile.onion().ok_or_else(missing_route)?;
         let peer = self.node.profile_peer(profile)?;
-        self.connect_onion(locator, peer, purpose, options, cancellation)
+        self.connect_onion(locator, peer, purpose, locator_generation, options, cancellation)
             .await
     }
 
@@ -426,9 +570,13 @@ impl OnionConnector {
         locator: &OnionLocator,
         peer: SelectedPeer<'_>,
         purpose: OnionPurpose,
+        locator_generation: LocatorGeneration,
         mut options: ConnectOptions,
         cancellation: &ConnectCancellation,
     ) -> Result<RemoteConnection, ConnectFailure> {
+        if matches!(purpose, OnionPurpose::Session) && locator_generation != LocatorGeneration::FIRST {
+            return Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::UnsupportedRoute));
+        }
         let OnionConnectBudgets {
             bootstrap, dial, ..
         } = self.budgets;
@@ -444,6 +592,15 @@ impl OnionConnector {
                         .dial_retaining_client(locator, bootstrap, dial)
                         .await
                         .map(OnionDial::Session),
+                    OnionPurpose::Dod => self
+                        .client
+                        .dial_isolated(
+                            locator,
+                            harw_onion::IsolationScope::from_label(b"harw.client-dod.v1")?,
+                            bootstrap.saturating_add(dial),
+                        )
+                        .await
+                        .map(OnionDial::Dod),
                     OnionPurpose::Files => self
                         .client
                         .dial_files_retaining_client(locator, bootstrap, dial)
@@ -456,9 +613,10 @@ impl OnionConnector {
             () = cancellation.cancelled() => return Err(cancelled(ConnectStage::Dial)),
             result = dial_stream => result.map_err(onion_failure)?,
         };
-        let (io, files) = match dialed {
-            OnionDial::Session(io) => (io, false),
-            OnionDial::Files(io) => (io.into_io(), true),
+        let (io, channel) = match dialed {
+            OnionDial::Session(io) => (io, ClientChannel::Session),
+            OnionDial::Files(io) => (io.into_io(), ClientChannel::Files),
+            OnionDial::Dod(io) => (io, ClientChannel::Dod),
         };
         options.limits.hello_timeout = options.limits.hello_timeout.max(Duration::from_secs(60));
         let deadline = checked_deadline(Instant::now(), options.limits.hello_timeout)?;
@@ -476,7 +634,7 @@ impl OnionConnector {
         let client = during(ConnectStage::NodeHandshake, deadline, cancellation, attempt)
             .await?
             .map_err(node_failure)?;
-        finish(client, peer, files, &options, deadline, cancellation).await
+        finish(client, peer, channel, locator_generation, &options, deadline, cancellation, None).await
     }
 }
 
@@ -598,17 +756,179 @@ fn terminal_hello_failure(error: TerminalError) -> ConnectFailure {
     ConnectFailure::caused_by(ConnectStage::TerminalHello, kind, error)
 }
 
+/// Bind a protected Tor client's command-only stream to the exact selected locator and pin.
+#[cfg(feature = "operator-command")]
+pub async fn connect_operator_command_over(
+    stream: DialedOperatorCommandOnionStream,
+    profile: &ConnectionProfile,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+) -> Result<OperatorCommandConnection, ConnectFailure> {
+    check_cancelled(cancellation, ConnectStage::Configuration)?;
+    if profile.onion() != Some(stream.locator()) {
+        return Err(ConnectFailure::new(
+            ConnectStage::Configuration,
+            ConnectFailureKind::PinMismatch,
+        ));
+    }
+    let peer = profile_peer(verifier, profile)?;
+    operator_command_over(stream, local, verifier, peer, transport, cancellation).await
+}
+
+#[cfg(feature = "operator-command")]
+async fn operator_command_over(
+    stream: DialedOperatorCommandOnionStream,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    peer: SelectedPeer<'_>,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+) -> Result<OperatorCommandConnection, ConnectFailure> {
+    let handshake_end = checked_deadline(Instant::now(), transport.handshake_timeout)?;
+    let attempt =
+        NodeTransportClient::connect_over(stream.into_io(), local, peer.node, verifier, transport);
+    let client = during(
+        ConnectStage::NodeHandshake,
+        handshake_end,
+        cancellation,
+        attempt,
+    )
+    .await?
+    .map_err(node_failure)?;
+    if !verified_node_key(&client, peer.node).is_some_and(|key| Some(key) == peer.fingerprint) {
+        return Err(ConnectFailure::new(
+            ConnectStage::NodeHandshake,
+            ConnectFailureKind::PinMismatch,
+        ));
+    }
+    let deadline = checked_deadline(Instant::now(), Duration::from_secs(30))?;
+    let upgraded = during(ConnectStage::Upgrade, deadline, cancellation, async {
+        let (request, key) =
+            upgrade::client_request_for("localhost", command_wire::PATH, command_wire::SUBPROTOCOL)
+                .map_err(|_| {
+                    ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
+                })?;
+        let upgraded = client
+            .upgrade(request.map(|_| harw_node_transport::empty_body()))
+            .await
+            .map_err(|error| match error {
+                UpgradeError::NotSwitched(404) => {
+                    ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Unavailable)
+                }
+                error => upgrade_failure(NodeUpgradeError::Transport(error)),
+            })?;
+        upgrade::verify_client_response_for(&upgraded.response, &key, command_wire::SUBPROTOCOL)
+            .map_err(|_| {
+                ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
+            })?;
+        Ok::<_, ConnectFailure>(upgraded)
+    })
+    .await??;
+    let limits = WsLimits {
+        max_message_bytes: command_wire::MAX_CONTROL_BYTES,
+        max_frame_bytes: command_wire::MAX_CONTROL_BYTES,
+        ..WsLimits::default()
+    }
+    .tungstenite_config()
+    .read_buffer_size(command_wire::MAX_CONTROL_BYTES)
+    .write_buffer_size(0)
+    .max_write_buffer_size(command_wire::MAX_CONTROL_BYTES + 1024);
+    let socket = WebSocketStream::from_raw_socket(upgraded.io, Role::Client, Some(limits)).await;
+    let deadline = checked_deadline(Instant::now(), Duration::from_secs(20))?;
+    during(
+        ConnectStage::OperatorCommandHello,
+        deadline,
+        cancellation,
+        OperatorCommandConnection::negotiate(socket, upgraded.peer.node_id),
+    )
+    .await?
+    .map_err(|error| {
+        let kind = match error {
+            CommandError::Refused(command_wire::Refusal::Denied) => {
+                ConnectFailureKind::AuthorityDenied
+            }
+            CommandError::Refused(
+                command_wire::Refusal::Busy | command_wire::Refusal::Unavailable,
+            )
+            | CommandError::Transport => ConnectFailureKind::Unavailable,
+            CommandError::Timeout => ConnectFailureKind::Timeout,
+            _ => ConnectFailureKind::Protocol,
+        };
+        ConnectFailure::caused_by(ConnectStage::OperatorCommandHello, kind, error)
+    })
+}
+
 #[cfg(feature = "onion")]
 #[derive(Clone, Copy)]
 enum OnionPurpose {
     Session,
     Files,
+    Dod,
 }
 
 #[cfg(feature = "onion")]
 enum OnionDial {
     Session(OnionStream),
     Files(DialedOnionStream),
+    Dod(OnionStream),
+}
+
+/// A selected isolated stream from the caller's ordinary or protected Onion runtime.
+#[cfg(feature = "onion-files")]
+pub enum IsolatedOnionChannel {
+    Files(DialedOnionStream),
+    Dod(harw_onion::OnionStream),
+}
+
+/// Exact peer and publication supplied by trusted enrollment.
+#[cfg(feature = "onion-files")]
+pub struct PinnedOnionPublication<'a> {
+    pub locator: &'a OnionLocator,
+    pub locator_generation: LocatorGeneration,
+    pub node: &'a NodeId,
+    pub key_fingerprint: [u8; 32],
+}
+
+/// Authenticate an already selected stream using the same typed classification,
+/// upgrade proof, and hello as the managed Onion connector.
+#[cfg(feature = "onion-files")]
+pub async fn connect_onion_channel_over(
+    stream: IsolatedOnionChannel,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<RemoteConnection, ConnectFailure> {
+    let (stream, channel) = match stream {
+        IsolatedOnionChannel::Files(io) => {
+            if io.locator() != target.locator {
+                return Err(ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch));
+            }
+            (io.into_io(), ClientChannel::Files)
+        }
+        IsolatedOnionChannel::Dod(io) => (io, ClientChannel::Dod),
+    };
+    let deadline = checked_deadline(Instant::now(), options.limits.hello_timeout)?;
+    let peer = SelectedPeer { node: target.node, fingerprint: Some(target.key_fingerprint) };
+    let attempt = async {
+        let client = during(
+            ConnectStage::NodeHandshake, deadline, cancellation,
+            NodeTransportClient::connect_over(stream, local, target.node, verifier, transport),
+        )
+        .await?
+        .map_err(node_failure)?;
+        finish(client, peer, channel, target.locator_generation, &options, deadline, cancellation, Some(lifetime.clone())).await
+    };
+    tokio::select! {
+        biased;
+        () = lifetime.retired() => Err(cancelled(ConnectStage::Dial)),
+        result = attempt => result,
+    }
 }
 
 struct SelectedPeer<'a> {
@@ -649,20 +969,32 @@ async fn connect_direct(
     )
     .await?
     .map_err(node_failure)?;
-    finish(client, peer, false, &options, deadline, cancellation).await
+    finish(
+        client,
+        peer,
+        ClientChannel::Session,
+        LocatorGeneration::FIRST,
+        &options,
+        deadline,
+        cancellation,
+        None,
+    )
+    .await
 }
 
 async fn finish(
     client: NodeTransportClient,
     peer: SelectedPeer<'_>,
-    onion_files: bool,
+    channel: ClientChannel,
+    locator_generation: LocatorGeneration,
     options: &ConnectOptions,
     deadline: Instant,
     cancellation: &ConnectCancellation,
+    lifetime: Option<crate::ChannelLiveness>,
 ) -> Result<RemoteConnection, ConnectFailure> {
     // Bind profile connects to the exact key that verified the handshake.
     // The preflight snapshot alone is insufficient for a dynamic verifier.
-    if (peer.fingerprint.is_some() || onion_files)
+    if (peer.fingerprint.is_some() || channel != ClientChannel::Session)
         && !verified_node_key(&client, peer.node)
             .is_some_and(|key| peer.fingerprint.is_none_or(|expected| key == expected))
     {
@@ -675,7 +1007,12 @@ async fn finish(
         ConnectStage::Upgrade,
         deadline,
         cancellation,
-        open_node_socket(client, options),
+        open_node_socket_for(
+            client,
+            options,
+            channel,
+            locator_generation,
+        ),
     )
     .await?
     .map_err(upgrade_failure)?;
@@ -683,7 +1020,7 @@ async fn finish(
         ConnectStage::SessionHello,
         deadline,
         cancellation,
-        start(ws, options, Some(node), onion_files),
+        crate::conn::start_with_liveness(ws, options, Some(node), channel == ClientChannel::Files, lifetime),
     )
     .await?
     .map_err(hello_failure)
@@ -704,7 +1041,10 @@ async fn during<F: Future>(
     }
 }
 
-pub(crate) fn checked_deadline(start: Instant, timeout: Duration) -> Result<Instant, ConnectFailure> {
+pub(crate) fn checked_deadline(
+    start: Instant,
+    timeout: Duration,
+) -> Result<Instant, ConnectFailure> {
     start.checked_add(timeout).ok_or_else(|| {
         ConnectFailure::new(
             ConnectStage::Configuration,
@@ -796,9 +1136,13 @@ fn http_failure_kind(error: &hyper::Error) -> ConnectFailureKind {
 
 fn upgrade_failure(error: NodeUpgradeError) -> ConnectFailure {
     let kind = match &error {
+        NodeUpgradeError::Wire(crate::RemoteError::SourceIdentity) => {
+            ConnectFailureKind::PinMismatch
+        }
         NodeUpgradeError::Transport(UpgradeError::NotSwitched(401 | 403)) => {
             ConnectFailureKind::AuthorityDenied
         }
+        NodeUpgradeError::Transport(UpgradeError::NotSwitched(404)) => ConnectFailureKind::UnsupportedRoute,
         NodeUpgradeError::Transport(UpgradeError::NotSwitched(429 | 502..=504)) => {
             ConnectFailureKind::Unavailable
         }
@@ -818,7 +1162,6 @@ fn hello_failure(error: PortError) -> ConnectFailure {
     ConnectFailure::caused_by(ConnectStage::SessionHello, kind, error)
 }
 
-#[cfg(feature = "onion")]
 pub(crate) fn onion_failure(error: OnionError) -> ConnectFailure {
     let stage = match error.stage() {
         OnionStage::Bootstrap => ConnectStage::TorBootstrap,
@@ -829,7 +1172,6 @@ pub(crate) fn onion_failure(error: OnionError) -> ConnectFailure {
     ConnectFailure::caused_by(stage, kind, error)
 }
 
-#[cfg(feature = "onion")]
 fn onion_failure_kind(kind: OnionFailureKind) -> ConnectFailureKind {
     match kind {
         OnionFailureKind::AuthorityDenied => ConnectFailureKind::AuthorityDenied,

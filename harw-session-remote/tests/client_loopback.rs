@@ -735,6 +735,8 @@ mod authenticated_connector {
         witnesses:
             tokio::sync::mpsc::UnboundedSender<harw_node_transport::OwnerProcessChannelBinding>,
         deny: bool,
+        #[cfg(feature = "onion-files")]
+        locator_generation: Option<u64>,
         end_hello: Option<SocketEnd>,
         receipts: Option<ReceiptFixture>,
     }
@@ -757,6 +759,53 @@ mod authenticated_connector {
             };
             if self.deny {
                 return std::future::ready(Ok(denied));
+            }
+            #[cfg(feature = "onion-files")]
+            if let Some(generation) = self.locator_generation {
+                use harw_protocol::channel::{
+                    CLIENT_ONION_SERVICE, ClientChannel, ONION_LOCATOR_GENERATION_HEADER,
+                    ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
+                };
+                let Some((path, protocol)) = ClientChannel::Dod.session_wire_route() else {
+                    return std::future::ready(Ok(denied));
+                };
+                let end = self.end_hello;
+                let upgraded = upgrade::upgrade_server_for(
+                    request, WsLimits::default().tungstenite_config(), path, protocol,
+                    move |mut ws| async move {
+                        let Some(Ok(message)) = ws.next().await else { return };
+                        let Ok(Inbound::Request(request)) = decode(message, &WsLimits::default()) else { return };
+                        if let Some(end) = end {
+                            let _ = end.send(&mut ws).await;
+                            return;
+                        }
+                        let ack = harw_protocol::session_wire::HelloAck {
+                            wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+                            features: Vec::new(),
+                            host_epoch: 0,
+                            granted: ClientCaps::OBSERVE,
+                        };
+                        if let Ok(value) = serde_json::to_value(ack)
+                            && let Ok(response) = encode_response(&harw_session_ws::codec::ok_response(request.id, value))
+                        {
+                            let _ = ws.send(response).await;
+                        }
+                        let _ = ws.next().await;
+                    },
+                );
+                let response = match upgraded {
+                    Ok(mut response) => {
+                        let headers = response.headers_mut();
+                        headers.insert(ONION_SERVICE_HEADER, http::HeaderValue::from_static(CLIENT_ONION_SERVICE));
+                        if let Ok(value) = http::HeaderValue::try_from(generation.to_string()) {
+                            headers.insert(ONION_LOCATOR_GENERATION_HEADER, value);
+                        }
+                        headers.insert(ONION_PUBLICATION_GENERATION_HEADER, http::HeaderValue::from_static("1"));
+                        response.map(|_| Full::new(Bytes::new()))
+                    }
+                    Err(rejection) => upgrade::rejection_response(&rejection),
+                };
+                return std::future::ready(Ok(response));
             }
             let fingerprint = owner_process_channel_binding_of(&request).and_then(|witness| {
                 let key = witness.verified_peer_key_fingerprint();
@@ -815,6 +864,8 @@ mod authenticated_connector {
                     calls: Arc::new(AtomicUsize::new(0)),
                     witnesses: tx,
                     deny: false,
+                    #[cfg(feature = "onion-files")]
+                    locator_generation: None,
                     end_hello: None,
                     receipts: None,
                 },
@@ -1017,6 +1068,94 @@ mod authenticated_connector {
             &target, RoutePolicy::DirectOptIn, options, &ConnectCancellation::new(),
         ).await.expect_err("the fixture terminates before hello succeeds");
         Ok(failure)
+    }
+
+    #[cfg(feature = "onion-files")]
+    #[tokio::test]
+    async fn optional_channel_requires_the_exact_publication_and_keeps_authority_verdicts() -> TestResult {
+        use harw_node_transport::{ClientOptions, node_key_fingerprint};
+        use harw_onion::rotation::LocatorGeneration;
+        use harw_protocol::channel::ClientChannel;
+        use harw_session_remote::{
+            ChannelLiveness, ConnectFailure, IsolatedOnionChannel, PinnedOnionPublication,
+            channel_manager::{ChannelKey, ChannelManager, ClientChannelScope},
+            connect_onion_channel_over,
+        };
+
+        let device = node("device", 1)?;
+        let worker = node("worker", 2)?;
+        let node_key = node_key_fingerprint(&worker.identity.public_key).ok_or("missing worker pin")?;
+        let device_key = node_key_fingerprint(&device.identity.public_key).ok_or("missing device pin")?;
+        let pinset = Arc::new(pinned(&[&worker])?);
+        let locator: harw_onion::OnionLocator = ONION.parse()?;
+        let mut server = Fixture::new(&worker, &device)?;
+        server.gate.locator_generation = Some(2);
+        let address = server.listen().await?;
+        let manager = ChannelManager::default();
+        let make_dial = |address, expected| {
+            let device = device.clone();
+            let worker = worker.clone();
+            let pinset = pinset.clone();
+            let locator = locator.clone();
+            move |attempt: ConnectCancellation| {
+                let (device, worker, pinset, locator) = (device.clone(), worker.clone(), pinset.clone(), locator.clone());
+                async move {
+                    // Loopback fixture exercises real NodeTransport and the fixed
+                    // authenticated upgrade/hello. It does not claim live Tor.
+                    let io = tokio::net::TcpStream::connect(address).await
+                        .map_err(|_| ConnectFailure::new(ConnectStage::Dial, ConnectFailureKind::Unavailable))?;
+                    connect_onion_channel_over(
+                        IsolatedOnionChannel::Dod(Box::pin(io)),
+                        PinnedOnionPublication {
+                            node: worker.node_id(), key_fingerprint: node_key,
+                            locator: &locator, locator_generation: expected,
+                        },
+                        &device, pinset.as_ref(), ConnectOptions::new("optional fixture"),
+                        &ClientOptions::default(), &attempt,
+                        ChannelLiveness::new(ConnectCancellation::new(), None),
+                    ).await
+                }
+            }
+        };
+        let key = |expected| ChannelKey::client(
+            device_key, worker.node_id().clone(), node_key, locator.clone(), ClientChannel::Dod,
+            ClientChannelScope {
+                profile_revision: std::num::NonZeroU64::MIN,
+                locator_generation: expected,
+                network_generation: manager.network_generation(),
+                purpose: b"exact optional route",
+            },
+            &ConnectOptions::new("optional fixture"),
+        );
+        let cancellation = ConnectCancellation::new();
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let old = LocatorGeneration::FIRST;
+        let current = LocatorGeneration::new(2)?;
+        let mismatch = manager.acquire(key(old)?, deadline, &cancellation, make_dial(address, old)).await
+            .expect_err("generation 2 must not be accepted under generation 1");
+        assert_eq!(mismatch.kind(), ConnectFailureKind::PinMismatch);
+        let established = manager.acquire(key(current)?, deadline, &cancellation, make_dial(address, current)).await?;
+        let cached = manager.acquire(key(current)?, deadline, &cancellation, |_| async {
+            panic!("a second physical channel must not replace the exact ready key")
+        }).await?;
+        assert!(Arc::ptr_eq(&established, &cached));
+        assert_eq!(server.gate.calls.load(Ordering::SeqCst), 2);
+
+        for (deny, termination, stage, kind) in [
+            (true, None, ConnectStage::Upgrade, ConnectFailureKind::AuthorityDenied),
+            (false, Some(SocketEnd::Close(CloseReason::Revoked)), ConnectStage::SessionHello, ConnectFailureKind::AuthorityRevoked),
+        ] {
+            let mut denied = Fixture::new(&worker, &device)?;
+            denied.gate.locator_generation = Some(2);
+            denied.gate.deny = deny;
+            denied.gate.end_hello = termination;
+            let response = make_dial(denied.listen().await?, current)(cancellation.clone()).await
+                .expect_err("the authority verdict must terminate the negotiation");
+            assert_eq!(response.stage(), stage);
+            assert_eq!(response.kind(), kind);
+            assert!(!response.is_retryable());
+        }
+        Ok(())
     }
 
     #[tokio::test]

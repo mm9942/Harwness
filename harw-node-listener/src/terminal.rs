@@ -95,7 +95,13 @@ impl TerminalRoute {
         let Ok(port) = handler.host.connect(identity) else {
             return status(StatusCode::FORBIDDEN, "");
         };
-        let closed = handler.live.register(connection, device.clone());
+        let Some(closed) = handler.live.register_channel(
+            connection,
+            device.clone(),
+            harw_protocol::channel::ClientChannel::Terminal,
+        ) else {
+            return status(StatusCode::TOO_MANY_REQUESTS, "");
+        };
         let guard = LiveGuard {
             live: handler.live.clone(),
             connection,

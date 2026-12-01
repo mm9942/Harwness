@@ -13,6 +13,7 @@ live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/on
 onion-internal = ["dep:harw-onion", "dep:serde_json"]
 onion-files = ["dep:harw-onion", "harw-session-host/onion-files"]
 onion-terminal = ["harw-session-ws/terminal-wire", "dep:harw-onion", "dep:harw-terminal", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
+onion-operator-command = ["dep:harw-onion", "dep:harw-terminal", "harw-session-ws/terminal-wire", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
 
 [dependencies]
 harw-onion = { path = "../harw-onion", optional = true }

@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     io,
     pin::Pin,
@@ -29,6 +30,7 @@ pub(super) struct AcceptCtx<H> {
     pub(super) limits: AcceptLimits,
     pub(super) virtual_port: u16,
     pub(super) stream_slots: Arc<Semaphore>,
+    pub(super) live_streams: Arc<AtomicUsize>,
 }
 
 /// Why a stream request cannot be admitted.
@@ -81,41 +83,36 @@ pub(super) async fn accept_loop<S, H, F>(
     F: Future<Output = ()> + Send + 'static,
 {
     let mut rend_requests = Box::pin(rend_requests);
-    let circuit_slots = Arc::new(Semaphore::new(
-        ctx.limits.max_circuits.min(Semaphore::MAX_PERMITS),
-    ));
     let mut circuits = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             () = ctx.publication.retired() => break,
+            Some(_) = circuits.join_next(), if !circuits.is_empty() => {}
             next = rend_requests.next() => {
                 let Some(rend) = next else { break };
-                match Arc::clone(&circuit_slots).try_acquire_owned() {
-                    Ok(permit) => {
-                        circuits.spawn(serve_circuit(rend, permit, Arc::clone(&ctx)));
-                    }
-                    Err(_) => {
-                        debug!("onion circuit limit reached; rejecting rendezvous request");
-                        tokio::select! {
-                            () = ctx.publication.retired() => break,
-                            _ = rend.reject() => {}
-                        }
+                // Tokio's circuit future can complete just before its JoinSet
+                // completion becomes ready. Count records until joined.
+                while circuits.try_join_next().is_some() {}
+                if circuits.len() < ctx.limits.max_circuits {
+                    circuits.spawn(serve_circuit(rend, Arc::clone(&ctx)));
+                } else {
+                    debug!("onion circuit limit reached; rejecting rendezvous request");
+                    tokio::select! {
+                        biased;
+                        () = ctx.publication.retired() => break,
+                        _ = rend.reject() => {}
                     }
                 }
             }
-            Some(_) = circuits.join_next(), if !circuits.is_empty() => {}
         }
     }
     report(&health, OnionServiceStatus::AcceptLoopEnded);
     while circuits.join_next().await.is_some() {}
 }
 
-async fn serve_circuit<H, F>(
-    rend: RendRequest,
-    _circuit_permit: OwnedSemaphorePermit,
-    ctx: Arc<AcceptCtx<H>>,
-) where
+async fn serve_circuit<H, F>(rend: RendRequest, ctx: Arc<AcceptCtx<H>>)
+where
     H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
@@ -230,9 +227,25 @@ struct AcceptedIo {
     _closed: oneshot::Sender<()>,
     _slot: Arc<OwnedSemaphorePermit>,
     _reservation: Option<Arc<super::manager::Reservation>>,
+    _live_stream: LiveStream,
     publication: OnionPublication,
     read_retired: Retirement,
     write_retired: Retirement,
+}
+
+struct LiveStream(Arc<AtomicUsize>);
+
+impl LiveStream {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for LiveStream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 type Retirement = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -297,6 +310,7 @@ where
         _closed: closed,
         _slot: Arc::clone(&slot),
         _reservation: ctx.reservation.clone(),
+        _live_stream: LiveStream::new(ctx.live_streams.clone()),
         publication: ctx.publication.clone(),
         read_retired: retirement(ctx.publication.clone()),
         write_retired: retirement(ctx.publication.clone()),
@@ -345,6 +359,7 @@ mod tests {
             limits: AcceptLimits::default(),
             virtual_port: 443,
             stream_slots: slots.clone(),
+            live_streams: Arc::new(AtomicUsize::new(0)),
         });
         let (io, _peer) = tokio::io::duplex(64);
         let handler = tokio::spawn(serve_stream(

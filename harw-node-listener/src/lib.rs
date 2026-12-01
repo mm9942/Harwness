@@ -21,6 +21,8 @@ pub mod agent_tools;
 pub mod identity;
 #[cfg(feature = "onion-internal")]
 pub mod internal;
+#[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+mod operator_command;
 pub mod revoke;
 #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
 mod terminal;
@@ -37,13 +39,21 @@ use harw_node_transport::{
     AuthenticatedPeer, NodeBody, NodeTransportServer, OwnerProcessChannelBinding, UpgradeError,
     owner_process_channel_binding_of, peer_of,
 };
+use harw_protocol::channel::{CLIENT_DOD_PATH, CLIENT_FILES_PATH, ClientChannel};
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+use harw_protocol::channel::{
+    ONION_LOCATOR_GENERATION_HEADER, ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
+};
 use harw_protocol::owner_placement::OWNER_PROOF_PATH;
 use harw_protocol::session_wire::{GatewayListenerInfo, ListenerKind};
 use harw_session_host::listeners::{ListenerAdmission, ListenerLease};
 use harw_session_host::{ConnectionId, HostConnection, HostError, OwnerProcessPin, SessionHost};
 use harw_session_ws::codec::CloseReason;
+use harw_session_ws::conn::{
+    ConnectionAdmission, serve_admitted_connection_until, serve_scoped_connection_until,
+};
 use harw_session_ws::dispatch::Ports;
-use harw_session_ws::{WsLimits, serve_connection_until, upgrade};
+use harw_session_ws::{WsLimits, upgrade};
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::body::Incoming;
@@ -55,9 +65,17 @@ pub use identity::{
 };
 pub use revoke::{HostRevoker, LiveConnections, RevocationReport, RevocationSink};
 
-#[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+#[cfg(any(
+    feature = "onion-files",
+    feature = "onion-terminal",
+    feature = "onion-operator-command"
+))]
 type OnionIngress = harw_onion::AcceptedOnionIngress;
-#[cfg(not(any(feature = "onion-files", feature = "onion-terminal")))]
+#[cfg(not(any(
+    feature = "onion-files",
+    feature = "onion-terminal",
+    feature = "onion-operator-command"
+)))]
 enum OnionIngress {}
 
 const NODE_LISTENER: &str = "node";
@@ -120,6 +138,84 @@ async fn connection_retired(
     }
 }
 
+struct ClientStreamScope {
+    admission: ListenerAdmission,
+    onion: Option<Arc<OnionIngress>>,
+}
+
+impl ClientStreamScope {
+    fn current(&self) -> bool {
+        #[cfg(any(
+            feature = "onion-files",
+            feature = "onion-terminal",
+            feature = "onion-operator-command"
+        ))]
+        if self
+            .onion
+            .as_ref()
+            .is_some_and(|ingress| !ingress.is_client())
+        {
+            return false;
+        }
+        #[cfg(not(any(
+            feature = "onion-files",
+            feature = "onion-terminal",
+            feature = "onion-operator-command"
+        )))]
+        let _ = &self.onion;
+        self.admission.enabled()
+    }
+
+    async fn retired(&self) {
+        #[cfg(any(
+            feature = "onion-files",
+            feature = "onion-terminal",
+            feature = "onion-operator-command"
+        ))]
+        if let Some(onion) = self.onion.as_ref() {
+            tokio::select! {
+                () = self.admission.retired() => {},
+                () = onion.publication().retired() => {},
+            }
+            return;
+        }
+        self.admission.retired().await;
+    }
+}
+
+struct ClientConnectionAdmission {
+    scope: Arc<ClientStreamScope>,
+    revoked: watch::Receiver<bool>,
+    port: Arc<HostConnection>,
+}
+
+impl ConnectionAdmission for ClientConnectionAdmission {
+    fn admit_request(&self) -> Result<(), CloseReason> {
+        if *self.revoked.borrow() || !self.port.identity_is_current() {
+            return Err(CloseReason::Revoked);
+        }
+        if !self.scope.current() {
+            return Err(CloseReason::Draining);
+        }
+        Ok(())
+    }
+
+    fn admit_reply(&self) -> Result<(), CloseReason> {
+        self.admit_request()
+    }
+
+    fn retired(&self) -> Pin<Box<dyn Future<Output = CloseReason> + Send + '_>> {
+        let mut revoked = self.revoked.clone();
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = revoked.wait_for(|requested| *requested) => CloseReason::Revoked,
+                () = self.scope.retired() => CloseReason::Draining,
+            }
+        })
+    }
+}
+
 fn status(code: StatusCode, reason: &'static str) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::from_static(reason.as_bytes())));
     *response.status_mut() = code;
@@ -171,7 +267,7 @@ impl UpgradeHandler {
     where
         B: Send + 'static,
     {
-        self.handle_with_owner_status(request, peer, None, None, None)
+        self.handle_with_owner_status(request, peer, None, None, None, ClientChannel::Session)
             .await
     }
 
@@ -181,7 +277,8 @@ impl UpgradeHandler {
         peer: Result<AuthenticatedPeer, UpgradeError>,
         direct: Option<(Arc<OwnerProcessPin>, OwnerProcessChannelBinding)>,
         onion: Option<(Arc<OnionIngress>, OwnerProcessChannelBinding)>,
-        admission: Option<ListenerAdmission>,
+        scope: Option<Arc<ClientStreamScope>>,
+        channel: ClientChannel,
     ) -> Response<Full<Bytes>>
     where
         B: Send + 'static,
@@ -189,6 +286,7 @@ impl UpgradeHandler {
         let Ok(peer) = peer else {
             return status(StatusCode::UNAUTHORIZED, "unauthenticated");
         };
+        let admission = scope.as_ref().map(|scope| scope.admission.clone());
         let connection = ConnectionId::next();
         let identity = match self.mapper.map(&peer, connection).await {
             Ok(identity) => identity,
@@ -210,16 +308,12 @@ impl UpgradeHandler {
         if admission.as_ref().is_some_and(|scope| !scope.enabled()) {
             return status(StatusCode::SERVICE_UNAVAILABLE, "listener disabled");
         }
-        if let Err(rejection) = upgrade::validate_upgrade(&request) {
+        let Some((path, subprotocol)) = channel.session_wire_route() else {
+            return status(StatusCode::NOT_FOUND, "");
+        };
+        if let Err(rejection) = upgrade::validate_upgrade_for(&request, path, subprotocol) {
             return upgrade::rejection_response(&rejection);
         }
-        // Register before `connect`: a revocation then either sees the entry
-        // or `connect` sees the revoked device.
-        let closed = self.live.register(connection, device);
-        let guard = LiveGuard {
-            live: self.live.clone(),
-            connection,
-        };
         // The private transport witness is present only on this exact
         // accepted request; a public AuthenticatedPeer extension alone does
         // not enable the status port. Approval, grants and owner identity
@@ -235,10 +329,32 @@ impl UpgradeHandler {
         };
         let owner_pin = direct.and_then(|(pin, channel)| same_device(&channel).then_some(pin));
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
-        let files_ingress =
-            onion.and_then(|(ingress, channel)| same_device(&channel).then_some(ingress));
+        let files_ingress = onion.and_then(|(ingress, witness)| {
+            (ingress.is_client() && same_device(&witness)).then_some(ingress)
+        });
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        if channel != ClientChannel::Session && files_ingress.is_none() {
+            return status(StatusCode::FORBIDDEN, "");
+        }
         #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
         let _ = onion;
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        let publication = files_ingress
+            .as_ref()
+            .filter(|_| channel != ClientChannel::Session)
+            .map(|ingress| ingress.publication().clone());
+        // Register before `connect`: a revocation then either sees the entry
+        // or `connect` sees the revoked device.
+        let Some(closed) = self.live.register_channel(connection, device, channel) else {
+            return status(
+                StatusCode::TOO_MANY_REQUESTS,
+                "channel capacity unavailable",
+            );
+        };
+        let guard = LiveGuard {
+            live: self.live.clone(),
+            connection,
+        };
         let mut port = match self.host.connect(identity) {
             Ok(port) => port,
             Err(HostError::Revoked | HostError::Denied(_)) => {
@@ -251,64 +367,119 @@ impl UpgradeHandler {
         };
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         if let Some(ingress) = files_ingress {
-            let dod_identity = port.identity().clone();
-            let dod_mapper = Arc::clone(&self.mapper);
-            let dod_admission = admission.clone();
-            port.bind_dod_read(
-                &ingress,
-                Arc::new(move || {
-                    dod_admission
-                        .as_ref()
-                        .is_some_and(ListenerAdmission::enabled)
-                        && dod_mapper.dod_owner_current(&dod_identity)
-                }),
-            );
-            let identity = port.identity().clone();
-            let mapper = Arc::clone(&self.mapper);
-            let files_admission = admission.clone();
-            port.bind_cloud_files(
-                &ingress,
-                Arc::new(move |owner_only| {
-                    files_admission
-                        .as_ref()
-                        .is_some_and(ListenerAdmission::enabled)
-                        && if owner_only {
-                            mapper.files_owner_current(&identity)
-                        } else {
-                            mapper.files_current(&identity)
-                        }
-                }),
-            );
+            if matches!(channel, ClientChannel::Session | ClientChannel::Dod) {
+                let dod_identity = port.identity().clone();
+                let dod_mapper = Arc::clone(&self.mapper);
+                let dod_admission = admission.clone();
+                port.bind_dod_read(
+                    &ingress,
+                    Arc::new(move || {
+                        dod_admission
+                            .as_ref()
+                            .is_some_and(ListenerAdmission::enabled)
+                            && dod_mapper.dod_owner_current(&dod_identity)
+                    }),
+                );
+            }
+            if matches!(channel, ClientChannel::Session | ClientChannel::Files) {
+                let identity = port.identity().clone();
+                let mapper = Arc::clone(&self.mapper);
+                let files_admission = admission.clone();
+                port.bind_cloud_files(
+                    &ingress,
+                    Arc::new(move |owner_only| {
+                        files_admission
+                            .as_ref()
+                            .is_some_and(ListenerAdmission::enabled)
+                            && if owner_only {
+                                mapper.files_owner_current(&identity)
+                            } else {
+                                mapper.files_current(&identity)
+                            }
+                    }),
+                );
+            }
+        }
+        if let Some(scope) = scope.clone() {
+            port.bind_transport_admission(Arc::new(move || scope.current()));
         }
         let limits = self.limits;
-        match upgrade::upgrade_server(request, limits.tungstenite_config(), move |ws| async move {
-            let _guard = guard;
-            // The HTTP witness does not survive an upgrade. Move only its
-            // accepted same-request decision into the actual upgraded task;
-            // a new per-task sender keeps the derived status authority live
-            // and is dropped on peer close, cancellation or upgrade-task exit.
-            let _status_lifetime = owner_pin.map(|pin| {
-                let (sender, receiver) = watch::channel(false);
-                port.bind_direct_owner_status_scoped(
-                    pin,
-                    receiver,
-                    closed.clone(),
-                    admission.clone(),
-                );
-                sender
-            });
-            let port = Arc::new(port);
-            HostConnection::bind_direct_owner_connection(&port);
-            let ports = Ports::all(port);
-            let end =
-                serve_connection_until(ws, ports, limits, connection_retired(closed, admission))
-                    .await;
-            tracing::debug!(?end, "session connection ended");
-        }) {
-            Ok(response) => response.map(|_: Empty<Bytes>| Full::new(Bytes::new())),
+        match upgrade::upgrade_server_for(
+            request,
+            limits.tungstenite_config(),
+            path,
+            subprotocol,
+            move |ws| async move {
+                let _guard = guard;
+                // The HTTP witness does not survive an upgrade. Move only its
+                // accepted same-request decision into the actual upgraded task;
+                // a new per-task sender keeps the derived status authority live
+                // and is dropped on peer close, cancellation or upgrade-task exit.
+                let _status_lifetime = owner_pin.map(|pin| {
+                    let (sender, receiver) = watch::channel(false);
+                    port.bind_direct_owner_status_scoped(
+                        pin,
+                        receiver,
+                        closed.clone(),
+                        admission.clone(),
+                    );
+                    sender
+                });
+                let port = Arc::new(port);
+                HostConnection::bind_direct_owner_connection(&port);
+                let ports = Ports::all(port.clone());
+                let allowed = move |method: &str| channel.session_method_allowed(method);
+                let end = if let Some(scope) = scope {
+                    let authority = Arc::new(ClientConnectionAdmission {
+                        scope,
+                        port,
+                        revoked: closed,
+                    });
+                    serve_admitted_connection_until(ws, ports, limits, authority, allowed).await
+                } else {
+                    serve_scoped_connection_until(
+                        ws,
+                        ports,
+                        limits,
+                        connection_retired(closed, None),
+                        allowed,
+                    )
+                    .await
+                };
+                tracing::debug!(?end, "session connection ended");
+            },
+        ) {
+            Ok(response) => {
+                #[cfg(all(target_os = "linux", feature = "onion-files"))]
+                let response = match publication {
+                    Some(publication) => channel_publication_headers(response, &publication),
+                    None => response,
+                };
+                response.map(|_: Empty<Bytes>| Full::new(Bytes::new()))
+            }
             Err(rejection) => upgrade::rejection_response(&rejection),
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+fn channel_publication_headers<B>(
+    mut response: Response<B>,
+    publication: &harw_onion::OnionPublication,
+) -> Response<B> {
+    let headers = response.headers_mut();
+    if let Ok(service) = http::HeaderValue::from_str(publication.service_id().as_str()) {
+        headers.insert(ONION_SERVICE_HEADER, service);
+    }
+    headers.insert(
+        ONION_LOCATOR_GENERATION_HEADER,
+        http::HeaderValue::from(publication.locator_generation().get()),
+    );
+    headers.insert(
+        ONION_PUBLICATION_GENERATION_HEADER,
+        http::HeaderValue::from(publication.generation()),
+    );
+    response
 }
 
 /// Owner-authorized account operations on the authenticated node listener.
@@ -343,6 +514,8 @@ fn box_response(response: Response<Full<Bytes>>) -> Response<NodeBody> {
 pub struct ListenerService {
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     terminal: Option<terminal::TerminalRoute>,
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    operator_command: Option<operator_command::CommandRoute>,
     onion: Option<Arc<OnionIngress>>,
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
@@ -356,7 +529,11 @@ impl ListenerService {
     fn owner_proof(&self) -> Option<Arc<dyn OwnerObserveProofHandler>> {
         let (lane, proof) = self.owner_observe_proof.as_ref()?;
         if *lane == OwnerProofIngress::OnionOnly {
-            #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+            #[cfg(any(
+                feature = "onion-files",
+                feature = "onion-terminal",
+                feature = "onion-operator-command"
+            ))]
             if self
                 .onion
                 .as_ref()
@@ -406,9 +583,26 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 ))
             });
         }
+        #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+        if request.uri().path() == harw_protocol::operator_command::PATH {
+            let route = self.operator_command.clone().zip(self.onion.clone());
+            let handler = Arc::clone(&self.handler);
+            return Box::pin(async move {
+                let Some((route, ingress)) = route else {
+                    return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
+                };
+                Ok(box_response(
+                    route.upgrade(&handler, ingress, admission, request).await,
+                ))
+            });
+        }
         if request.uri().path() == OWNER_PROOF_PATH {
             let proof = self.owner_proof();
-            #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+            #[cfg(any(
+                feature = "onion-files",
+                feature = "onion-terminal",
+                feature = "onion-operator-command"
+            ))]
             let onion = self.onion.clone();
             let host = Arc::clone(&self.handler.host);
             return Box::pin(async move {
@@ -416,7 +610,11 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                     return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
                 };
                 let live = || {
-                    #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+                    #[cfg(any(
+                        feature = "onion-files",
+                        feature = "onion-terminal",
+                        feature = "onion-operator-command"
+                    ))]
                     if onion.as_ref().is_some_and(|ingress| !ingress.is_client()) {
                         return false;
                     }
@@ -431,6 +629,23 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 }
                 Ok(answer)
             });
+        }
+        let channel = match request.uri().path() {
+            CLIENT_FILES_PATH => ClientChannel::Files,
+            CLIENT_DOD_PATH => ClientChannel::Dod,
+            _ => ClientChannel::Session,
+        };
+        if channel != ClientChannel::Session {
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            let allowed = self
+                .onion
+                .as_ref()
+                .is_some_and(|ingress| ingress.is_client());
+            #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
+            let allowed = false;
+            if !allowed {
+                return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+            }
         }
         let peer = peer_of(&request);
         let handler = Arc::clone(&self.handler);
@@ -479,8 +694,9 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
             .direct_owner_status
             .clone()
             .filter(|_| {
-                !self.proof_configured
-                    || self.owner_proof().is_some() && !self.handler.host.is_draining()
+                channel == ClientChannel::Session
+                    && (!self.proof_configured
+                        || self.owner_proof().is_some() && !self.handler.host.is_draining())
             })
             .and_then(|pin| {
                 owner_process_channel_binding_of(&request).map(|witness| (pin, witness))
@@ -488,10 +704,21 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
         let onion = self.onion.clone().and_then(|ingress| {
             owner_process_channel_binding_of(&request).map(|binding| (ingress, binding))
         });
+        let scope = Arc::new(ClientStreamScope {
+            admission,
+            onion: self.onion.clone(),
+        });
         Box::pin(async move {
             Ok(box_response(
                 handler
-                    .handle_with_owner_status(request, peer, direct, onion, Some(admission))
+                    .handle_with_owner_status(
+                        request,
+                        peer,
+                        direct,
+                        onion,
+                        Some(admission),
+                        channel,
+                    )
                     .await,
             ))
         })
@@ -513,6 +740,8 @@ pub enum OwnerProofIngress {
 pub struct NodeListener {
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     terminal: Option<terminal::TerminalRoute>,
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    operator_command: Option<operator_command::CommandRoute>,
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
     owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
@@ -535,12 +764,29 @@ impl NodeListener {
             server,
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
             terminal: None,
+            #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+            operator_command: None,
             provider_link: None,
             direct_owner_status: None,
             owner_observe_proof: None,
             admission: Arc::new(OnceLock::new()),
             handler: Arc::new(UpgradeHandler::new(host, mapper, limits)),
         }
+    }
+
+    /// Mount the operator command service for the node identity proved by this listener.
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    pub fn with_operator_commands(
+        mut self,
+        service: Arc<harw_terminal::operator_command::OperatorCommandService>,
+    ) -> Result<Self, ListenerError> {
+        if service.node() != self.server.node_id() {
+            return Err(ListenerError::Host(
+                "operator command config names a different node".into(),
+            ));
+        }
+        self.operator_command = Some(operator_command::CommandRoute(service));
+        Ok(self)
     }
 
     /// Mount the terminal service for the node identity proved by this listener.
@@ -599,6 +845,8 @@ impl NodeListener {
         ListenerService {
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
             terminal: established.then(|| self.terminal.clone()).flatten(),
+            #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+            operator_command: established.then(|| self.operator_command.clone()).flatten(),
             onion: None,
             provider_link: self.provider_link.clone(),
             direct_owner_status: self.direct_owner_status.clone(),
@@ -780,7 +1028,11 @@ pub struct StreamIntake {
 impl StreamIntake {
     /// Only the embedded v3 Onion service can supply this stream. Neither
     /// direct TCP nor the generic established-stream intake carries this proof.
-    #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+    #[cfg(any(
+        feature = "onion-files",
+        feature = "onion-terminal",
+        feature = "onion-operator-command"
+    ))]
     pub async fn serve_onion(
         &self,
         stream: harw_onion::AcceptedOnionStream,

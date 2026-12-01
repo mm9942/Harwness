@@ -3245,6 +3245,7 @@ dependencies = [
  "harw-types",
  "harw-web",
  "hmac 0.12.1",
+ "harwness-sdk",
  "http",
  "http-body-util",
  "hyper",
@@ -5118,6 +5119,7 @@ dependencies = [
 name = "harw-protocol"
 version = "0.10.0"
 dependencies = [
+ "blake3",
  "harw-test-support",
  "harw-types",
  "jiff 0.2.37",

@@ -2903,7 +2903,10 @@ internal class HarwConnection(private val context: Context, private val localBac
         val manager = connectivity ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                scope.launch { networkAvailable() }
+                scope.launch {
+                    core?.networkRouteChanged()
+                    networkAvailable()
+                }
             }
         }
         try {

@@ -73,6 +73,14 @@ mod remote_node;
 mod remote_profile;
 #[cfg(feature = "remote")]
 mod remote_source;
+#[cfg(feature = "operator-command")]
+mod operator_command;
+#[cfg(feature = "operator-command")]
+pub use operator_command::{
+    OperatorCommandChannel, OperatorCommandClient, OperatorCommandConnection, OperatorCommandError,
+    OperatorCommandEvent, OperatorCommandIntent, OperatorCommandOutput, OperatorCommandProfile,
+    OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, operator_command_text,
+};
 #[cfg(feature = "terminal")]
 mod terminal;
 

@@ -4,6 +4,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use super::{OnionServerConfig, OnionSupervisor, service_config};
 use crate::rotation::LocatorGeneration;
@@ -58,9 +59,14 @@ static ACTIVE: Mutex<Vec<Active>> = Mutex::new(Vec::new());
 pub(super) struct Reservation {
     inventory: Arc<Inventory>,
     index: usize,
+    stream_slots: Arc<Semaphore>,
 }
 
 impl Reservation {
+    pub(super) fn stream_slots(&self) -> Arc<Semaphore> {
+        self.stream_slots.clone()
+    }
+
     pub(super) fn verify_storage(&self) -> Result<(), OnionError> {
         self.inventory.entries[self.index].verify_storage()
     }
@@ -192,6 +198,7 @@ impl OnionServiceManager {
         Ok(Arc::new(Reservation {
             inventory: self.0.clone(),
             index,
+            stream_slots: Arc::new(Semaphore::new(entry.spec.config.limits.max_streams)),
         }))
     }
 }
@@ -390,6 +397,26 @@ mod tests {
         assert!(inventory.reserve(&internal_id).is_err());
         drop(upgraded);
         let _restart = inventory.reserve(&internal_id)?;
+        Ok(())
+    }
+    #[test]
+    fn replacement_cannot_admit_streams_still_charged_to_its_old_publication() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let service = spec(dir.path(), "restart-stream-budget", OnionPlane::Client)?;
+        let inventory = OnionServiceManager::new(
+            OnionAggregateLimits {
+                circuits: 2,
+                streams: 2,
+            },
+            [service.clone()],
+        )?;
+        let reserved = inventory.reserve(&service.id)?;
+        let old = super::super::stream_slots(service.config.limits, Some(&reserved));
+        let transferred = old.try_acquire_many_owned(2)?;
+        let replacement = super::super::stream_slots(service.config.limits, Some(&reserved));
+        assert!(replacement.clone().try_acquire_owned().is_err());
+        drop(transferred);
+        assert!(replacement.try_acquire_many_owned(2).is_ok());
         Ok(())
     }
 }

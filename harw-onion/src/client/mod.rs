@@ -159,7 +159,7 @@ impl OnionClient {
             Some(dial_timeout),
         )
         .await
-        .map(crate::DialedOnionStream)
+        .map(|io| crate::DialedOnionStream { io, locator: locator.clone() })
     }
 
     /// Dials a Session-purpose stream which retains this client until the
@@ -185,7 +185,10 @@ impl OnionClient {
     ) -> Result<crate::DialedOnionStream, OnionError> {
         self.dial_files(locator, bootstrap_timeout, dial_timeout)
             .await
-            .map(|stream| crate::DialedOnionStream(self.retain_stream(stream.into_io())))
+            .map(|stream| crate::DialedOnionStream {
+                io: self.retain_stream(stream.into_io()),
+                locator: locator.clone(),
+            })
     }
 
     /// Dial the pinned service on its separate Terminal circuit group.
@@ -236,6 +239,27 @@ impl OnionClient {
         self.dial_inner(locator, scope, timeout, true, None)
             .await
             .map(|io| self.retain_stream(io))
+    }
+
+    /// Dial the pinned client-plane service on its separate operator command circuit group.
+    pub async fn dial_operator_command_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedOperatorCommandOnionStream, OnionError> {
+        self.dial_inner(
+            locator,
+            IsolationScope::OPERATOR_COMMAND,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| crate::DialedOperatorCommandOnionStream {
+            io: self.retain_stream(io),
+            locator: locator.clone(),
+        })
     }
 
     fn retain_stream(self: &Arc<Self>, io: OnionStream) -> OnionStream {

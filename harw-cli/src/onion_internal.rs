@@ -6,6 +6,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use harw_config::infrastructure_toml::InfrastructureSection;
@@ -217,6 +218,7 @@ struct PeerFile {
     identity: (u64, u64),
     digest: blake3::Hash,
     parent: PathBuf,
+    withdrawn: AtomicBool,
 }
 
 impl PeerFile {
@@ -239,16 +241,25 @@ impl PeerFile {
             identity,
             digest: blake3::hash(&data),
             parent,
+            withdrawn: AtomicBool::new(false),
         })
     }
 
     fn current(&self) -> bool {
+        if self.withdrawn.load(Ordering::Acquire) {
+            return false;
+        }
         let same = private_directory(&self.parent)
             .ok()
             .and_then(|directory| directory.metadata().ok())
             .is_some_and(|metadata| file_identity(&metadata) == self.identity);
-        same && read_private(&self.directory, &self.name, MAX_PINS)
-            .is_ok_and(|bytes| blake3::hash(&bytes) == self.digest)
+        if !same
+            || !read_private(&self.directory, &self.name, MAX_PINS)
+                .is_ok_and(|bytes| blake3::hash(&bytes) == self.digest)
+        {
+            self.withdrawn.store(true, Ordering::Release);
+        }
+        !self.withdrawn.load(Ordering::Acquire)
     }
 
     fn pins(&self) -> Result<Vec<(NodeId, Vec<u8>)>, String> {
