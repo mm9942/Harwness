@@ -1,0 +1,834 @@
+use std::collections::HashSet;
+
+use harw_fsutil::{
+    AtomicWriteOptions, AtomicWriteOutcome, unlink_at, write_atomic_at_with_outcome,
+};
+
+use super::*;
+
+const STATE: &str = "controller-v1.json";
+const LOCK: &str = "controller.lock";
+const WAL: &str = "controller-v1.pending";
+const MAX_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_HISTORY: usize = 32;
+
+/// One private writer across processes and restarts. A disk image is usable
+/// only after its whole signed history and independently retained floor verify.
+pub(crate) struct Journal {
+    directory: PrivateDirectory,
+    writer: File,
+    signer: LocatorSigner,
+    genesis: RouteVersion,
+    floor: Digest,
+    uncertain: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    version: u16,
+    anchor: Digest,
+    history: Vec<Completed>,
+    pending: Option<SignedOffer>,
+    staged: Option<StageReceipt>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completed {
+    offer: SignedOffer,
+    decision: SignedDecision,
+    stage: Option<StageReceipt>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StageReceipt {
+    publication: u64,
+    challenge: Digest,
+    checkpoint: Digest,
+    observed_at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteAhead {
+    anchor: Digest,
+    before: Digest,
+    after: Digest,
+}
+
+pub(crate) struct View {
+    pub(crate) revision: Digest,
+    pub(crate) active: RouteVersion,
+    pub(crate) pending: Option<SignedOffer>,
+    pub(crate) last: Option<(SignedOffer, SignedDecision)>,
+    pub(crate) staged: bool,
+    pub(crate) checkpoint: Digest,
+    active_record: Digest,
+    lineage: Digest,
+    high_water: u64,
+    decision_epoch: u64,
+}
+
+impl View {
+    pub(crate) fn next_generation(&self) -> Result<u64> {
+        self.high_water
+            .checked_add(1)
+            .ok_or("rollover generation exhausted")
+    }
+}
+
+impl Journal {
+    pub(crate) fn open(
+        path: &Path,
+        signer: LocatorSigner,
+        genesis: RouteVersion,
+        floor: Digest,
+        provision: bool,
+    ) -> Result<Self> {
+        let directory = PrivateDirectory::open(path)?;
+        let writer = open_beneath(
+            directory.dir.as_fd(),
+            Path::new(LOCK),
+            if provision {
+                OpenMode {
+                    read: true,
+                    ..OpenMode::write_create_new(0o600)
+                }
+            } else {
+                OpenMode::read_write()
+            },
+        )
+        .map_err(|_| "rollover controller lease is unavailable")?;
+        directory.require_file(&writer)?;
+        writer
+            .try_lock()
+            .map_err(|_| "rollover controller already has an owner")?;
+        let mut journal = Self {
+            directory,
+            writer,
+            signer,
+            genesis,
+            floor,
+            uncertain: false,
+        };
+        let anchor = journal.anchor()?;
+        if provision {
+            if journal.directory.file(STATE)?.is_some()
+                || journal.directory.file(WAL)?.is_some()
+                || floor != checkpoint(anchor, anchor, anchor, 1, None)
+            {
+                return Err("rollover controller journal was already provisioned");
+            }
+            journal
+                .writer
+                .sync_all()
+                .map_err(|_| "rollover controller lease could not be persisted")?;
+            let state = State {
+                version: VERSION,
+                anchor,
+                history: Vec::new(),
+                pending: None,
+                staged: None,
+            };
+            journal.write(STATE, &encode(&state)?)?;
+        }
+        let (_, _, view) = journal.load()?;
+        if journal.marker()?.is_none() {
+            journal.floor = view.checkpoint;
+        }
+        Ok(journal)
+    }
+
+    pub(crate) fn current(&self) -> Result<View> {
+        self.require_clean()?;
+        self.load().map(|(_, _, view)| view)
+    }
+
+    pub(crate) fn public_key(&self) -> &[u8] {
+        self.signer.public_key()
+    }
+
+    pub(crate) fn scope(&self) -> &RouteScope {
+        &self.signer.scope
+    }
+
+    /// Recover only the actual durable original image. Recovery neither
+    /// repeats signing/publication nor grants the other candidate.
+    pub(crate) fn reconcile(&mut self) -> Result<View> {
+        let (_, bytes, view) = self.load()?;
+        if let Some(marker) = self.marker()? {
+            let actual = digest(&bytes);
+            if marker.anchor != self.anchor()?
+                || (actual != marker.before && actual != marker.after)
+            {
+                return Err("rollover journal outcome remains uncertain");
+            }
+            self.directory
+                .file(STATE)?
+                .ok_or("rollover controller journal disappeared")?
+                .sync_all()
+                .map_err(|_| "rollover journal outcome remains uncertain")?;
+            self.directory
+                .dir
+                .sync_all()
+                .map_err(|_| "rollover journal outcome remains uncertain")?;
+            self.clear_marker()?;
+        } else {
+            self.directory
+                .dir
+                .sync_all()
+                .map_err(|_| "rollover journal outcome remains uncertain")?;
+        }
+        self.floor = view.checkpoint;
+        self.uncertain = false;
+        Ok(view)
+    }
+
+    /// Signed reservation precedes every publishing effect. The candidate
+    /// key and paths are independently pre-provisioned and never created here.
+    pub(crate) fn reserve(
+        &mut self,
+        expected: Digest,
+        primary: &OnionPublication,
+        target: &OnionLocator,
+        lifetime_ms: u64,
+    ) -> Result<SignedOffer> {
+        let start = now_ms()?;
+        if !(1..=MAX_OFFER_LIFETIME_MS).contains(&lifetime_ms) {
+            return Err("invalid rollover reservation lifetime");
+        }
+        self.reserve_at(expected, target, start, lifetime_ms, |view| {
+            if matches_publication(&view.active, primary) {
+                Ok(())
+            } else {
+                Err("rollover predecessor publication changed")
+            }
+        })
+    }
+
+    fn reserve_at(
+        &mut self,
+        expected: Digest,
+        target: &OnionLocator,
+        start: u64,
+        lifetime_ms: u64,
+        require_primary: impl FnOnce(&View) -> Result<()>,
+    ) -> Result<SignedOffer> {
+        let (mut doc, bytes, view) = self.editable(expected)?;
+        require_primary(&view)?;
+        if doc.pending.is_some() || doc.history.len() >= MAX_HISTORY {
+            return Err("rollover reservation already owned or retained history is full");
+        }
+        let generation = view
+            .high_water
+            .checked_add(1)
+            .ok_or("rollover generation exhausted")?;
+        let mut rotation_id = [0; 16];
+        let mut probe_nonce = [0; 32];
+        aws_lc_rs::rand::fill(&mut rotation_id).map_err(|_| "rollover randomness unavailable")?;
+        aws_lc_rs::rand::fill(&mut probe_nonce).map_err(|_| "rollover randomness unavailable")?;
+        let offer = self.signer.offer(RouteOffer {
+            version: VERSION,
+            scope: self.signer.scope.clone(),
+            prior: view.active,
+            prior_record: view.active_record,
+            prior_lineage: view.lineage,
+            prior_high_water: view.high_water,
+            candidate: RouteVersion {
+                generation,
+                locator: target.to_string(),
+            },
+            rotation_id,
+            probe_nonce,
+            not_before_ms: start,
+            expires_at_ms: start
+                .checked_add(lifetime_ms)
+                .ok_or("rollover lifetime exhausted")?,
+        })?;
+        doc.pending = Some(offer.clone());
+        self.replace(&bytes, &doc, || {})?;
+        Ok(offer)
+    }
+
+    pub(crate) fn abort(&mut self, expected: Digest) -> Result<SignedDecision> {
+        self.finish(expected, now_ms()?, DecisionKind::Abort, None, || {})
+    }
+
+    pub(crate) async fn record_staged(
+        &mut self,
+        expected: Digest,
+        candidate: &OnionPublication,
+        staging: &RolloverStageObservation,
+    ) -> Result<Digest> {
+        let stage = self.stage_receipt(expected, candidate, staging).await?;
+        let (mut doc, bytes, view) = self.editable(expected)?;
+        if let Some(recorded) = &doc.staged {
+            return if *recorded == stage {
+                Ok(view.revision)
+            } else {
+                Err("rollover stage receipt conflicts")
+            };
+        }
+        doc.staged = Some(stage);
+        self.replace(&bytes, &doc, || {})?;
+        Ok(self.current()?.revision)
+    }
+
+    /// Revalidate the actual live staging evidence and enrolled participant
+    /// before writing the immutable signed cutover. No public receipt payload
+    /// can select a peer, publication, challenge or generation.
+    pub(crate) async fn commit(
+        &mut self,
+        expected: Digest,
+        primary: &OnionPublication,
+        candidate: &OnionPublication,
+        staging: &RolloverStageObservation,
+        drain_ms: u64,
+        fence: impl FnOnce(),
+    ) -> Result<SignedDecision> {
+        let view = self.current()?;
+        if !matches_publication(&view.active, primary) {
+            return Err("rollover predecessor publication changed");
+        }
+        let stage = self.stage_receipt(expected, candidate, staging).await?;
+        let now = now_ms()?;
+        if !matches_publication(&view.active, primary) {
+            return Err("rollover predecessor publication changed");
+        }
+        let drain_until_ms = now
+            .checked_add(drain_ms)
+            .ok_or("rollover drain deadline exhausted")?;
+        self.finish(
+            expected,
+            now,
+            DecisionKind::Commit { drain_until_ms },
+            Some(stage),
+            fence,
+        )
+    }
+
+    async fn stage_receipt(
+        &self,
+        expected: Digest,
+        candidate: &OnionPublication,
+        staging: &RolloverStageObservation,
+    ) -> Result<StageReceipt> {
+        let view = self.current()?;
+        let offer = view.pending.ok_or("rollover reservation is absent")?;
+        if view.revision != expected || !matches_publication(&offer.offer.candidate, candidate) {
+            return Err("rollover publication or expected revision changed");
+        }
+        let commitment = offer
+            .offer
+            .commitment()
+            .map_err(|_| "invalid locator offer")?;
+        let (challenge, checkpoint, observed_at_ms) = staging
+            .receipt(commitment, candidate)
+            .await
+            .ok_or("no current authenticated candidate receipt")?;
+        let now = now_ms()?;
+        if !matches_publication(&offer.offer.candidate, candidate)
+            || now
+                .checked_sub(observed_at_ms)
+                .is_none_or(|age| age > STAGE_FRESHNESS_MS)
+            || !offer.offer.is_live(now)
+        {
+            return Err("rollover staging proof is stale");
+        }
+        let stage = StageReceipt {
+            publication: candidate.generation(),
+            challenge,
+            checkpoint,
+            observed_at_ms,
+        };
+        stage.validate(&offer.offer, self.anchor()?)?;
+        Ok(stage)
+    }
+
+    fn finish(
+        &mut self,
+        expected: Digest,
+        now: u64,
+        kind: DecisionKind,
+        stage: Option<StageReceipt>,
+        fence: impl FnOnce(),
+    ) -> Result<SignedDecision> {
+        let (mut doc, bytes, view) = self.editable(expected)?;
+        let offer = doc.pending.take().ok_or("rollover reservation is absent")?;
+        let recorded = doc.staged.take();
+        if matches!(kind, DecisionKind::Commit { .. }) && (stage.is_none() || recorded != stage) {
+            return Err("rollover commit lacks the original durable stage receipt");
+        }
+        let decision = self.signer.decision(
+            &offer,
+            RouteDecision {
+                version: VERSION,
+                offer_digest: offer
+                    .offer
+                    .commitment()
+                    .map_err(|_| "invalid locator offer")?,
+                rotation_id: offer.offer.rotation_id,
+                candidate_generation: offer.offer.candidate.generation,
+                decided_at_ms: now,
+                decision_epoch: view
+                    .decision_epoch
+                    .checked_add(1)
+                    .ok_or("rollover decision epoch exhausted")?,
+                kind,
+            },
+        )?;
+        doc.history.push(Completed {
+            offer,
+            decision: decision.clone(),
+            stage: recorded,
+        });
+        self.replace(&bytes, &doc, fence)?;
+        Ok(decision)
+    }
+
+    fn editable(&self, expected: Digest) -> Result<(State, Vec<u8>, View)> {
+        self.require_clean()?;
+        let current = self.load()?;
+        if current.2.revision != expected {
+            return Err("rollover compare-and-swap is stale");
+        }
+        Ok(current)
+    }
+
+    fn require_clean(&self) -> Result<()> {
+        self.require_owner()?;
+        if self.uncertain || self.marker()?.is_some() {
+            return Err("rollover journal outcome remains uncertain");
+        }
+        Ok(())
+    }
+
+    fn require_owner(&self) -> Result<()> {
+        self.directory.still_owned()?;
+        if !self.directory.same_file(LOCK, &self.writer)? {
+            return Err("rollover controller lease was replaced");
+        }
+        Ok(())
+    }
+
+    fn load(&self) -> Result<(State, Vec<u8>, View)> {
+        self.require_owner()?;
+        let file = self
+            .directory
+            .file(STATE)?
+            .ok_or("rollover journal is absent")?;
+        let bytes = read_bounded(file, MAX_BYTES)?;
+        let doc =
+            serde_json::from_slice::<State>(&bytes).map_err(|_| "rollover journal is invalid")?;
+        if encode(&doc)? != bytes {
+            return Err("rollover journal is noncanonical");
+        }
+        let view = self.verify(&doc, digest(&bytes))?;
+        Ok((doc, bytes, view))
+    }
+
+    fn verify(&self, doc: &State, revision: Digest) -> Result<View> {
+        let anchor = self.anchor()?;
+        if doc.version != VERSION || doc.anchor != anchor || doc.history.len() > MAX_HISTORY {
+            return Err("rollover journal anchor or bounds changed");
+        }
+        let mut replay = Replay {
+            active: self.genesis.clone(),
+            active_record: anchor,
+            lineage: anchor,
+            high_water: 1,
+            decision_epoch: 0,
+            pending: None,
+            reservation_ids: HashSet::new(),
+            host_keys: HashSet::from([locator(&self.genesis)?.host().to_owned()]),
+        };
+        let mut retained = replay.checkpoint(anchor) == self.floor;
+        for transition in &doc.history {
+            replay.reserve(&self.signer, &transition.offer)?;
+            retained |= replay.checkpoint(anchor) == self.floor;
+            replay.finish(&self.signer, transition, anchor)?;
+            retained |= replay.checkpoint(anchor) == self.floor;
+        }
+        if let Some(offer) = &doc.pending {
+            replay.reserve(&self.signer, offer)?;
+            if let Some(stage) = &doc.staged {
+                stage.validate(&offer.offer, anchor)?;
+            }
+            retained |= replay.checkpoint(anchor) == self.floor;
+        } else if doc.staged.is_some() {
+            return Err("rollover journal retained a receipt without its offer");
+        }
+        if !retained {
+            return Err("rollover controller journal predates independent checkpoint");
+        }
+        Ok(View {
+            revision,
+            checkpoint: replay.checkpoint(anchor),
+            active: replay.active,
+            active_record: replay.active_record,
+            lineage: replay.lineage,
+            high_water: replay.high_water,
+            decision_epoch: replay.decision_epoch,
+            pending: doc.pending.clone(),
+            last: doc
+                .history
+                .last()
+                .map(|row| (row.offer.clone(), row.decision.clone())),
+            staged: doc.staged.is_some(),
+        })
+    }
+
+    pub(super) fn anchor(&self) -> Result<Digest> {
+        if self.genesis.generation != LocatorGeneration::FIRST.get() {
+            return Err("rollover genesis must be explicit generation one");
+        }
+        locator(&self.genesis)?;
+        self.genesis
+            .anchor(&self.signer.scope, digest(self.signer.public_key()))
+            .map_err(|_| "invalid rollover genesis")
+    }
+
+    fn replace(&mut self, before: &[u8], doc: &State, fence: impl FnOnce()) -> Result<()> {
+        let after = encode(doc)?;
+        let marker = WriteAhead {
+            anchor: doc.anchor,
+            before: digest(before),
+            after: digest(&after),
+        };
+        let view = self.verify(doc, marker.after)?;
+        fence();
+        self.uncertain = true;
+        self.write(WAL, &encode(&marker)?)?;
+        self.write(STATE, &after)?;
+        self.clear_marker()?;
+        self.floor = view.checkpoint;
+        self.uncertain = false;
+        Ok(())
+    }
+
+    fn marker(&self) -> Result<Option<WriteAhead>> {
+        self.directory
+            .file(WAL)?
+            .map(|file| {
+                let bytes = read_bounded(file, 512)?;
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| "rollover journal outcome remains uncertain")
+            })
+            .transpose()
+    }
+
+    fn write(&self, name: &str, data: &[u8]) -> Result<()> {
+        match write_atomic_at_with_outcome(
+            self.directory.dir.as_fd(),
+            OsStr::new(name),
+            data,
+            AtomicWriteOptions::private(),
+        ) {
+            Ok(AtomicWriteOutcome::Committed) => Ok(()),
+            Ok(AtomicWriteOutcome::DurabilityUncertain(_)) | Err(_) => {
+                Err("rollover journal outcome remains uncertain")
+            }
+        }
+    }
+
+    fn clear_marker(&self) -> Result<()> {
+        unlink_at(self.directory.dir.as_fd(), Path::new(WAL))
+            .map_err(|_| "rollover journal outcome remains uncertain")?;
+        self.directory
+            .dir
+            .sync_all()
+            .map_err(|_| "rollover journal outcome remains uncertain")
+    }
+}
+
+struct Replay {
+    active: RouteVersion,
+    active_record: Digest,
+    lineage: Digest,
+    high_water: u64,
+    decision_epoch: u64,
+    pending: Option<Digest>,
+    reservation_ids: HashSet<[u8; 16]>,
+    host_keys: HashSet<String>,
+}
+
+impl Replay {
+    fn reserve(&mut self, signer: &LocatorSigner, signed: &SignedOffer) -> Result<()> {
+        signer.verify_offer(signed)?;
+        let offer = &signed.offer;
+        let target = locator(&offer.candidate)?;
+        if self.pending.is_some()
+            || offer.prior != self.active
+            || offer.prior_record != self.active_record
+            || offer.prior_lineage != self.lineage
+            || offer.prior_high_water != self.high_water
+            || self.high_water.checked_add(1) != Some(offer.candidate.generation)
+            || !self.reservation_ids.insert(offer.rotation_id)
+            || !self.host_keys.insert(target.host().into())
+        {
+            return Err("rollover reservation is stale, conflicting or reused");
+        }
+        self.high_water = offer.candidate.generation;
+        self.pending = Some(offer.commitment().map_err(|_| "invalid locator offer")?);
+        Ok(())
+    }
+
+    fn finish(&mut self, signer: &LocatorSigner, row: &Completed, anchor: Digest) -> Result<()> {
+        let offer = &row.offer.offer;
+        let decision = &row.decision.decision;
+        signer.verify(
+            &decision
+                .transcript()
+                .map_err(|_| "invalid locator decision")?,
+            &row.decision.signature,
+        )?;
+        if self.pending != Some(decision.offer_digest)
+            || decision.rotation_id != offer.rotation_id
+            || decision.candidate_generation != offer.candidate.generation
+            || self.decision_epoch.checked_add(1) != Some(decision.decision_epoch)
+            || decision.decided_at_ms < offer.not_before_ms
+        {
+            return Err("rollover decision violates signed lineage");
+        }
+        self.lineage = decision
+            .commitment()
+            .map_err(|_| "invalid locator decision")?;
+        if let Some(stage) = &row.stage {
+            stage.validate(offer, anchor)?;
+        }
+        match (&decision.kind, &row.stage) {
+            (DecisionKind::Abort, _) => {}
+            (DecisionKind::Commit { .. }, Some(stage))
+                if offer.is_live(decision.decided_at_ms)
+                    && decision
+                        .decided_at_ms
+                        .checked_sub(stage.observed_at_ms)
+                        .is_some_and(|age| age <= STAGE_FRESHNESS_MS) =>
+            {
+                self.active = offer.candidate.clone();
+                self.active_record = self.lineage;
+            }
+            _ => return Err("rollover decision is missing its exact staging evidence"),
+        }
+        self.pending = None;
+        self.decision_epoch = decision.decision_epoch;
+        Ok(())
+    }
+
+    fn checkpoint(&self, anchor: Digest) -> Digest {
+        checkpoint(
+            anchor,
+            self.active_record,
+            self.lineage,
+            self.high_water,
+            self.pending,
+        )
+    }
+}
+
+impl StageReceipt {
+    fn validate(&self, offer: &RouteOffer, anchor: Digest) -> Result<()> {
+        if self.publication == 0
+            || self.challenge == [0; 32]
+            || !offer.is_live(self.observed_at_ms)
+            || self.checkpoint
+                != offer
+                    .staged_checkpoint(anchor)
+                    .map_err(|_| "invalid staged pin checkpoint")?
+        {
+            return Err("rollover stage receipt does not match the reserved candidate");
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn checkpoint(
+    anchor: Digest,
+    record: Digest,
+    lineage: Digest,
+    high_water: u64,
+    pending: Option<Digest>,
+) -> Digest {
+    let mut bytes = b"harw:onion-rollover:controller-checkpoint:v1\0".to_vec();
+    bytes.extend(anchor);
+    bytes.extend(record);
+    bytes.extend(lineage);
+    bytes.extend(high_water.to_be_bytes());
+    bytes.extend(pending.unwrap_or([0; 32]));
+    digest(&bytes)
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(value).map_err(|_| "could not encode rollover journal")?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("rollover journal reached its retained history limit");
+    }
+    Ok(bytes)
+}
+
+fn read_bounded(file: File, max: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "could not read rollover journal")?;
+    if bytes.len() as u64 > max {
+        return Err("rollover journal is oversized");
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    use super::*;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+    const CURRENT: &str = "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443";
+    const CANDIDATE: &str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
+    const NEXT: &str = "ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqoyyd.onion:443";
+
+    struct Fixture {
+        directory: tempfile::TempDir,
+        scope: RouteScope,
+        public: Vec<u8>,
+        genesis: RouteVersion,
+        anchor: Digest,
+    }
+
+    impl Fixture {
+        fn new() -> TestResult<Self> {
+            let directory = tempfile::tempdir()?;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+            let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)?;
+            let public = key.public_key().as_ref().to_vec();
+            let private = key.to_pkcs8v1()?;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(directory.path().join(KEY_FILE))?
+                .write_all(private.as_ref())?;
+            let scope = RouteScope {
+                deployment: "test-deployment".into(),
+                service: CLIENT_ONION_SERVICE.into(),
+                plane: RolloverPlane::Client,
+                node: "host".into(),
+                transport_fingerprint: [1; 32],
+                tenant: "tenant".into(),
+                recipient_node: "recipient".into(),
+                recipient_fingerprint: [2; 32],
+                enrollment_revision: 10,
+                policy_revision: 11,
+                authority_id: "locator-authority".into(),
+                authority_version: 2,
+            };
+            let genesis = RouteVersion {
+                generation: 1,
+                locator: CURRENT.into(),
+            };
+            let anchor = genesis.anchor(&scope, digest(&public))?;
+            Ok(Self {
+                directory,
+                scope,
+                public,
+                genesis,
+                anchor,
+            })
+        }
+
+        fn open(&self, checkpoint: Digest, provision: bool) -> Result<Journal> {
+            let signer = LocatorSigner::open(
+                self.directory.path(),
+                self.scope.clone(),
+                self.public.clone(),
+            )?;
+            Journal::open(
+                self.directory.path(),
+                signer,
+                self.genesis.clone(),
+                checkpoint,
+                provision,
+            )
+        }
+
+        fn root_checkpoint(&self) -> Digest {
+            checkpoint(self.anchor, self.anchor, self.anchor, 1, None)
+        }
+    }
+
+    #[test]
+    fn controller_lease_abort_lineage_and_independently_retained_floor() -> TestResult {
+        let fixture = Fixture::new()?;
+        let mut writer = fixture.open(fixture.root_checkpoint(), true)?;
+        assert!(fixture.open(fixture.root_checkpoint(), false).is_err());
+        let view = writer.current()?;
+        let before = std::fs::read(fixture.directory.path().join(STATE))?;
+        let target = CANDIDATE.parse()?;
+        let offer = writer.reserve_at(view.revision, &target, 100, 100, |_| Ok(()))?;
+        assert_eq!(offer.offer.candidate.generation, 2);
+        assert!(
+            writer
+                .reserve_at(view.revision, &NEXT.parse()?, 100, 100, |_| Ok(()))
+                .is_err()
+        );
+        let staged = writer.current()?;
+        assert!(
+            writer
+                .finish(
+                    staged.revision,
+                    150,
+                    DecisionKind::Commit {
+                        drain_until_ms: 160
+                    },
+                    None,
+                    || {},
+                )
+                .is_err()
+        );
+        assert!(
+            writer
+                .reserve_at(staged.revision, &NEXT.parse()?, 100, 100, |_| Ok(()))
+                .is_err()
+        );
+        let abort = writer.finish(staged.revision, 250, DecisionKind::Abort, None, || {})?;
+        assert_eq!(abort.decision.offer_digest, offer.offer.commitment()?);
+        let closed = writer.current()?;
+        assert_eq!(closed.active.generation, 1);
+        assert_eq!(closed.next_generation()?, 3);
+        assert!(
+            writer
+                .reserve_at(closed.revision, &target, 300, 100, |_| Ok(()))
+                .is_err()
+        );
+        let next = writer.reserve_at(closed.revision, &NEXT.parse()?, 300, 100, |_| Ok(()))?;
+        assert_eq!(next.offer.prior_lineage, abort.decision.commitment()?);
+        let latest = writer.current()?.checkpoint;
+        drop(writer);
+        fixture.open(latest, false)?;
+        std::fs::write(fixture.directory.path().join(STATE), before)?;
+        assert!(fixture.open(latest, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dedicated_file_requires_the_full_pin_and_refuses_hardlinks() -> TestResult {
+        let fixture = Fixture::new()?;
+        let mut wrong = fixture.public.clone();
+        wrong[0] ^= 1;
+        assert!(
+            LocatorSigner::open(fixture.directory.path(), fixture.scope.clone(), wrong).is_err()
+        );
+        std::fs::hard_link(
+            fixture.directory.path().join(KEY_FILE),
+            fixture.directory.path().join("other-role.pk8"),
+        )?;
+        assert!(
+            LocatorSigner::open(fixture.directory.path(), fixture.scope, fixture.public).is_err()
+        );
+        Ok(())
+    }
+}

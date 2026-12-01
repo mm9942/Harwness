@@ -505,6 +505,7 @@ impl SessionHost {
         &self,
         identity: &ClientIdentity,
         revision: u64,
+        policy_revision: u64,
     ) -> Result<bool, HostError> {
         let current = || {
             !self.inner.is_draining()
@@ -514,7 +515,7 @@ impl SessionHost {
                 && identity.device.is_some()
                 && identity.agent.is_none()
         };
-        if revision == 0 || !current() {
+        if revision == 0 || policy_revision == 0 || !current() {
             return Ok(false);
         }
         let Some(resolver) = self.inner.user_memberships.get().cloned() else {
@@ -522,7 +523,7 @@ impl SessionHost {
         };
         let member = identity.clone();
         let verified = tokio::task::spawn_blocking(move || {
-            resolver.resolve_current(&member).map(|result| {
+            resolver.resolve_rollover(&member, policy_revision).map(|result| {
                 result.is_some_and(|row| row.issued_revision == revision && row.matches(&member))
             })
         })

@@ -143,10 +143,28 @@ async fn connection_retired(
 struct ClientStreamScope {
     admission: ListenerAdmission,
     onion: Option<Arc<OnionIngress>>,
+    #[cfg(feature = "onion-rollover")]
+    rollover: Option<rollover::ScopedPublication>,
 }
 
 impl ClientStreamScope {
     fn current(&self) -> bool {
+        #[cfg(feature = "onion-rollover")]
+        if self.rollover.as_ref().is_some_and(|route| !route.mutating()) {
+            return false;
+        }
+        self.live()
+    }
+
+    fn replying(&self) -> bool {
+        #[cfg(feature = "onion-rollover")]
+        if self.rollover.as_ref().is_some_and(|route| !route.replying()) {
+            return false;
+        }
+        self.live()
+    }
+
+    fn live(&self) -> bool {
         #[cfg(any(
             feature = "onion-files",
             feature = "onion-terminal",
@@ -169,6 +187,14 @@ impl ClientStreamScope {
     }
 
     async fn retired(&self) {
+        #[cfg(feature = "onion-rollover")]
+        if let Some(rollover) = &self.rollover {
+            tokio::select! {
+                () = self.admission.retired() => {},
+                () = rollover.retired() => {},
+            }
+            return;
+        }
         #[cfg(any(
             feature = "onion-files",
             feature = "onion-terminal",
@@ -203,7 +229,13 @@ impl ConnectionAdmission for ClientConnectionAdmission {
     }
 
     fn admit_reply(&self) -> Result<(), CloseReason> {
-        self.admit_request()
+        if *self.revoked.borrow() || !self.port.identity_is_current() {
+            return Err(CloseReason::Revoked);
+        }
+        if !self.scope.replying() {
+            return Err(CloseReason::Draining);
+        }
+        Ok(())
     }
 
     fn retired(&self) -> Pin<Box<dyn Future<Output = CloseReason> + Send + '_>> {
@@ -310,6 +342,9 @@ impl UpgradeHandler {
         if admission.as_ref().is_some_and(|scope| !scope.enabled()) {
             return status(StatusCode::SERVICE_UNAVAILABLE, "listener disabled");
         }
+        if scope.as_ref().is_some_and(|scope| !scope.current()) {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "publication draining");
+        }
         let Some((path, subprotocol)) = channel.session_wire_route() else {
             return status(StatusCode::NOT_FOUND, "");
         };
@@ -343,7 +378,13 @@ impl UpgradeHandler {
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         let publication = files_ingress
             .as_ref()
-            .filter(|_| channel != ClientChannel::Session)
+            .filter(|_| {
+                #[cfg(feature = "onion-rollover")]
+                if scope.as_ref().is_some_and(|scope| scope.rollover.is_some()) {
+                    return true;
+                }
+                channel != ClientChannel::Session
+            })
             .map(|ingress| ingress.publication().clone());
         // Register before `connect`: a revocation then either sees the entry
         // or `connect` sees the revoked device.
@@ -522,6 +563,8 @@ pub struct ListenerService {
     #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
     operator_command: Option<operator_command::CommandRoute>,
     onion: Option<Arc<OnionIngress>>,
+    #[cfg(feature = "onion-rollover")]
+    rollover: Option<rollover::ScopedPublication>,
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
     owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
@@ -562,9 +605,6 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
     }
 
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
-        if request.uri().path() == harw_protocol::onion_rollover::PROBE_PATH {
-            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
-        }
         let Some(admission) = self
             .admission
             .get()
@@ -578,6 +618,27 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 )))
             });
         };
+        if matches!(request.uri().path(), harw_protocol::onion_rollover::PROBE_PATH | harw_protocol::onion_rollover::STATE_PATH) {
+            #[cfg(feature = "onion-rollover")]
+            if let Some(rollover) = self.rollover.clone() {
+                let handler = Arc::clone(&self.handler);
+                return Box::pin(async move { Ok(rollover.control_request(&handler, &admission, request).await) });
+            }
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+        }
+        #[cfg(feature = "onion-rollover")]
+        if let Some(rollover) = self.rollover.as_ref() {
+            if !rollover.mutating() {
+                return Box::pin(async { Ok(box_response(status(StatusCode::SERVICE_UNAVAILABLE, ""))) });
+            }
+            // These dedicated ports have their own connection lifetimes.
+            // Managed rotation enables only the explicitly fenced families.
+            if ![harw_protocol::session_wire::SESSION_WS_PATH, CLIENT_FILES_PATH, CLIENT_DOD_PATH]
+                .contains(&request.uri().path())
+            {
+                return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+            }
+        }
         #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
         if request.uri().path() == harw_protocol::terminal::TERMINAL_WS_PATH {
             let route = self.terminal.clone().zip(self.onion.clone());
@@ -715,6 +776,8 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
         let scope = Arc::new(ClientStreamScope {
             admission,
             onion: self.onion.clone(),
+            #[cfg(feature = "onion-rollover")]
+            rollover: self.rollover.clone(),
         });
         Box::pin(async move {
             Ok(box_response(
@@ -851,6 +914,8 @@ impl NodeListener {
             })
             .cloned();
         ListenerService {
+            #[cfg(feature = "onion-rollover")]
+            rollover: None,
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
             terminal: established.then(|| self.terminal.clone()).flatten(),
             #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
@@ -1055,7 +1120,9 @@ impl StreamIntake {
         timeout: std::time::Duration,
     ) -> Result<(), ListenerError> {
         let (io, ingress) = stream.into_parts();
-        if !ingress.is_client() {
+        if !ingress.is_client()
+            || ingress.publication().locator_generation() != harw_onion::rotation::LocatorGeneration::FIRST
+        {
             return Err(ListenerError::UnknownPeer);
         }
         let mut intake = self.clone();

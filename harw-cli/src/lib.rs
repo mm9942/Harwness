@@ -32,6 +32,8 @@ mod admin;
 mod onion_identity;
 #[cfg(all(unix, feature = "onion"))]
 mod onion_internal;
+#[cfg(all(unix, feature = "onion"))]
+mod onion_rollover;
 mod agent_cmd;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod agent_tool_policy;

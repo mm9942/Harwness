@@ -114,30 +114,34 @@ impl OnionCandidatePublisher {
     /// live and its exact predecessor has been stopped and joined. Admission
     /// remains the enclosing controller's responsibility.
     pub fn promote(&self, publication: &OnionPublication) -> Result<(), OnionError> {
-        if !publication.is_live() || !publication.belongs_to(&self.claim) {
-            return Err(config_error(
-                "candidate publication changed before promotion",
-            ));
-        }
-        let mut active = ACTIVE
-            .lock()
-            .map_err(|_| config_error("Onion service reservations unavailable"))?;
-        if active.iter().any(|entry| {
-            !Arc::ptr_eq(&entry.claim, &self.claim)
-                && entry.inventory.entries[entry.index].spec.id == *publication.service_id()
-        }) {
-            return Err(config_error(
-                "predecessor publication still owns its reservation",
-            ));
-        }
-        let role = active
-            .iter_mut()
-            .find(|entry| Arc::ptr_eq(&entry.claim, &self.claim))
-            .filter(|entry| entry.candidate)
-            .ok_or_else(|| config_error("candidate reservation is unavailable"))?;
-        role.candidate = false;
-        Ok(())
+        promote_claim(&self.claim, publication)
     }
+}
+
+fn promote_claim(claim: &Arc<()>, publication: &OnionPublication) -> Result<(), OnionError> {
+    if !publication.is_live() || !publication.belongs_to(claim) {
+        return Err(config_error(
+            "candidate publication changed before promotion",
+        ));
+    }
+    let mut active = ACTIVE
+        .lock()
+        .map_err(|_| config_error("Onion service reservations unavailable"))?;
+    if active.iter().any(|entry| {
+        !Arc::ptr_eq(&entry.claim, claim)
+            && entry.inventory.entries[entry.index].spec.id == *publication.service_id()
+    }) {
+        return Err(config_error(
+            "predecessor publication still owns its reservation",
+        ));
+    }
+    let role = active
+        .iter_mut()
+        .find(|entry| Arc::ptr_eq(&entry.claim, claim))
+        .filter(|entry| entry.candidate)
+        .ok_or_else(|| config_error("candidate reservation is unavailable"))?;
+    role.candidate = false;
+    Ok(())
 }
 
 impl OnionServiceManager {
@@ -262,10 +266,8 @@ impl OnionServiceManager {
         let mut active = ACTIVE
             .lock()
             .map_err(|_| config_error("Onion service reservations unavailable"))?;
-        if active.len() >= 3 && active.iter().any(|row| row.candidate) {
-            return Err(config_error(
-                "Onion candidate aggregate publisher limit reached",
-            ));
+        if active.len() >= 3 {
+            return Err(config_error("Onion aggregate publisher limit reached"));
         }
         if let Some(predecessor) = predecessor
             && (active.len() > 2
@@ -640,6 +642,75 @@ mod tests {
                 .reserve_candidate(&publication, LocatorGeneration::FIRST)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn normal_fourth_admission_is_refused_even_when_resource_budget_remains() -> TestResult {
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
+        let dir = tempfile::tempdir()?;
+        let names = ["fourth-one", "fourth-two", "fourth-three", "fourth-four"];
+        let specs = names
+            .iter()
+            .map(|name| spec(dir.path(), name, OnionPlane::Client))
+            .collect::<Result<Vec<_>, _>>()?;
+        let manager = OnionServiceManager::new(
+            OnionAggregateLimits {
+                circuits: 100,
+                streams: 100,
+            },
+            specs,
+        )?;
+        let [_one, _two, _three] = [
+            manager.reserve(&OnionServiceId::new(names[0])?)?,
+            manager.reserve(&OnionServiceId::new(names[1])?)?,
+            manager.reserve(&OnionServiceId::new(names[2])?)?,
+        ];
+        assert!(manager.reserve(&OnionServiceId::new(names[3])?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_promotion_waits_for_the_predecessors_retained_allocation() -> TestResult {
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
+        let dir = tempfile::tempdir()?;
+        let old = spec(dir.path(), "promotion-old", OnionPlane::Client)?;
+        let mut new = spec(dir.path(), "promotion-new", OnionPlane::Client)?;
+        new.id = old.id.clone();
+        new.locator_generation = LocatorGeneration::new(2)?;
+        let limits = OnionAggregateLimits {
+            circuits: 4,
+            streams: 4,
+        };
+        let old_manager = OnionServiceManager::new(limits, [old.clone()])?;
+        let new_manager = OnionServiceManager::new(limits, [new.clone()])?;
+        let old_reserved = old_manager.reserve(&old.id)?;
+        let make_publication = |spec: &OnionServiceSpec, reserved: &Reservation| {
+            crate::publication::PublicationOwner::new_scoped(
+                spec.id.clone(),
+                spec.plane,
+                spec.config
+                    .expected_locator
+                    .clone()
+                    .ok_or("publication pin")?,
+                spec.locator_generation,
+                Some(reserved.publication_claim()),
+                #[cfg(all(unix, feature = "protected-service"))]
+                None,
+            )
+            .map_err(Box::<dyn std::error::Error>::from)
+        };
+        let (old_owner, old_pub) = make_publication(&old, &old_reserved)?;
+        let candidate = new_manager.reserve_candidate(&old_pub, LocatorGeneration::FIRST)?;
+        let (_new_owner, new_pub) = make_publication(&new, &candidate)?;
+        let held_stream_owner = old_reserved.clone();
+        old_owner.retire();
+        drop(old_reserved);
+        assert!(promote_claim(&candidate.claim, &new_pub).is_err());
+        drop(held_stream_owner);
+        promote_claim(&candidate.claim, &new_pub)?;
+        assert!(promote_claim(&candidate.claim, &new_pub).is_err());
+        assert!(new_pub.is_live());
         Ok(())
     }
 }

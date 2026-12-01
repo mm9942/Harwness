@@ -710,6 +710,8 @@ pub struct RemoteIngress {
     guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
     #[cfg(feature = "onion")]
     onion: Vec<harw_onion::OnionSupervisor>,
+    #[cfg(all(unix, feature = "onion"))]
+    rollover: Option<crate::onion_rollover::RunningRollover>,
     #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
     fleet: Option<crate::fleet_cmd::MountedFleetWorker>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -743,6 +745,11 @@ impl RemoteIngress {
     #[cfg(feature = "onion")]
     pub(crate) fn attach_onion(&mut self, publisher: harw_onion::OnionSupervisor) {
         self.onion.push(publisher);
+    }
+
+    #[cfg(all(unix, feature = "onion"))]
+    pub(crate) fn attach_rollover(&mut self, controller: crate::onion_rollover::RunningRollover) {
+        self.rollover = Some(controller);
     }
 
     #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
@@ -792,6 +799,8 @@ impl RemoteIngress {
             guards,
             #[cfg(feature = "onion")]
             onion,
+            #[cfg(all(unix, feature = "onion"))]
+            rollover,
             #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
             fleet,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -800,6 +809,10 @@ impl RemoteIngress {
         } = self;
         let _ = shutdown.send(true);
         drop(guards);
+        #[cfg(all(unix, feature = "onion"))]
+        if let Some(rollover) = rollover {
+            rollover.stop_and_join().await;
+        }
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         if let Some(worker) = fleet {
             worker.shutdown().await;
@@ -1351,6 +1364,8 @@ async fn start_remote_composed(
         guards,
         #[cfg(feature = "onion")]
         onion: Vec::new(),
+        #[cfg(all(unix, feature = "onion"))]
+        rollover: None,
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         fleet: None,
         #[cfg(all(unix, feature = "direct-owner-placement"))]

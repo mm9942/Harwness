@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 
 pub const VERSION: u16 = 1;
 pub const MAX_ROLLOVER_MESSAGE: usize = 32 * 1024;
+pub const MAX_ROLLOVER_STATE: usize = 64 * 1024;
 pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4627;
 pub const MAX_OFFER_LIFETIME_MS: u64 = 72 * 60 * 60 * 1000;
 pub const PROBE_PATH: &str = "/v1/onion-rollover/probe";
+pub const STATE_PATH: &str = "/v1/onion-rollover/state";
 
 pub type Digest = [u8; 32];
 pub type RotationId = [u8; 16];
@@ -126,6 +128,7 @@ pub struct CandidateChallenge {
     pub offer_digest: Digest,
     pub rotation_id: RotationId,
     pub probe_nonce: Digest,
+    pub staged_checkpoint: Digest,
     pub challenge: Digest,
 }
 
@@ -134,6 +137,37 @@ pub struct CandidateChallenge {
 pub struct CandidateResponse {
     pub challenge: CandidateChallenge,
     pub publication_generation: u64,
+}
+
+/// Exact handover state for the currently enrolled recipient. Both records
+/// still require the recipient's independently pinned authority verification.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoverState {
+    pub offer: SignedOffer,
+    pub decision: Option<SignedDecision>,
+}
+
+impl HandoverState {
+    pub fn from_wire(bytes: &[u8]) -> Result<Self, ShapeError> {
+        if bytes.len() > MAX_ROLLOVER_STATE {
+            return Err(ShapeError::Field);
+        }
+        let value: Self = serde_json::from_slice(bytes).map_err(|_| ShapeError::Field)?;
+        value.offer.offer.transcript()?;
+        check_signature_length(&value.offer.signature)?;
+        if let Some(decision) = &value.decision {
+            decision.decision.transcript()?;
+            check_signature_length(&decision.signature)?;
+            if decision.decision.offer_digest != value.offer.offer.commitment()?
+                || decision.decision.rotation_id != value.offer.offer.rotation_id
+                || decision.decision.candidate_generation != value.offer.offer.candidate.generation
+            {
+                return Err(ShapeError::Field);
+            }
+        }
+        Ok(value)
+    }
 }
 
 impl RouteScope {
@@ -252,6 +286,17 @@ impl RouteOffer {
     pub fn is_live(&self, now: u64) -> bool {
         live_window(self.not_before_ms, self.expires_at_ms, now)
     }
+
+    /// Commitment of the exact recipient's durable staged state.
+    pub fn staged_checkpoint(&self, anchor: Digest) -> Result<Digest, ShapeError> {
+        Ok(pin_checkpoint(
+            anchor,
+            self.prior_record,
+            self.prior_lineage,
+            self.candidate.generation,
+            Some(self.commitment()?),
+        ))
+    }
 }
 
 impl RouteDecision {
@@ -326,6 +371,7 @@ impl CandidateChallenge {
         if self.offer_digest == [0; 32]
             || self.rotation_id == [0; 16]
             || self.probe_nonce == [0; 32]
+            || self.staged_checkpoint == [0; 32]
             || self.challenge == [0; 32]
         {
             return Err(ShapeError::Field);
@@ -364,6 +410,22 @@ fn check_signature_length(signature: &[u8]) -> Result<(), ShapeError> {
 
 pub fn digest(bytes: &[u8]) -> Digest {
     *blake3::hash(bytes).as_bytes()
+}
+
+pub fn pin_checkpoint(
+    anchor: Digest,
+    record: Digest,
+    lineage: Digest,
+    high_water: u64,
+    pending: Option<Digest>,
+) -> Digest {
+    let mut bytes = b"harw:onion-rollover:checkpoint:v1\0".to_vec();
+    bytes.extend(anchor);
+    bytes.extend(record);
+    bytes.extend(lineage);
+    bytes.extend(high_water.to_be_bytes());
+    bytes.extend(pending.unwrap_or([0; 32]));
+    digest(&bytes)
 }
 
 fn next_reservation(high_water: u64, candidate: u64) -> bool {

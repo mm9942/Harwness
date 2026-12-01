@@ -29,7 +29,7 @@ default = []
 linux-product = ["onion-terminal", "onion-fleet-process", "eop-client"]
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
-onion = ["onion-dod-client", "onion-files-client", "dep:harw-tool-remote", "harw-session-remote/onion", "harw-node-listener/onion-files", "harw-node-listener/onion-internal", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
+onion = ["onion-dod-client", "onion-files-client", "dep:harw-tool-remote", "dep:aws-lc-rs", "harw-session-remote/onion", "harw-node-listener/onion-rollover", "harw-node-listener/onion-internal", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
 # The authenticated Onion terminal additionally needs an explicit fixed launcher policy.
 onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
 # Terminal client over a separate pinned Tor circuit, without gateway ingress.

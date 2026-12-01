@@ -55,6 +55,7 @@ fn probe_requires_exact_scope_generation_reservation_and_nonce()
         offer_digest: [5; 32],
         rotation_id: [6; 16],
         probe_nonce: [7; 32],
+        staged_checkpoint: [9; 32],
         challenge: [8; 32],
     };
     let valid = CandidateResponse {
@@ -62,7 +63,7 @@ fn probe_requires_exact_scope_generation_reservation_and_nonce()
         publication_generation: 9,
     };
     CandidateResponse::verify_wire(&serde_json::to_vec(&valid)?, &expected)?;
-    let changes: [fn(&mut CandidateResponse); 9] = [
+    let changes: [fn(&mut CandidateResponse); 10] = [
         |r| r.challenge.scope.plane = RolloverPlane::Internal,
         |r| r.challenge.scope.service.push('X'),
         |r| r.challenge.scope.recipient_fingerprint = [9; 32],
@@ -70,6 +71,7 @@ fn probe_requires_exact_scope_generation_reservation_and_nonce()
         |r| r.challenge.rotation_id = [9; 16],
         |r| r.challenge.offer_digest = [9; 32],
         |r| r.challenge.probe_nonce = [9; 32],
+        |r| r.challenge.staged_checkpoint = [10; 32],
         |r| r.challenge.challenge = [9; 32],
         |r| r.publication_generation = 0,
     ];

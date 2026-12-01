@@ -76,12 +76,19 @@ pub const ONION_LOCATOR_FILE: &str = "locator";
 /// Virtual `config.get` key that carries the gateway's onion locator (empty without onion).
 pub const ONION_LOCATOR_KEY: &str = "gateway.onion_locator";
 
-static ONION_LOCATOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static ONION_LOCATOR: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 /// The canonical locator of this process's onion service, once it is published.
 #[must_use]
 pub fn onion_locator() -> Option<String> {
-    ONION_LOCATOR.get().cloned()
+    ONION_LOCATOR.read().ok()?.clone()
+}
+
+#[cfg(feature = "onion")]
+pub(crate) fn project_onion_locator(locator: Option<&harw_onion::OnionLocator>) {
+    if let Ok(mut current) = ONION_LOCATOR.write() {
+        *current = locator.map(ToString::to_string);
+    }
 }
 
 /// How long to wait for the onion service to become reachable.
@@ -471,6 +478,18 @@ pub async fn start_from_config(
     if operator_command_config.is_some() && (!plan.onion || !cfg!(all(target_os = "linux", feature = "onion-operator-command"))) {
         return Err("HARW_ONION_OPERATOR_COMMAND_CONFIG requires Linux, the onion-operator-command build, and the client Onion listener".into());
     }
+    if std::env::var_os("HARW_ONION_ROLLOVER_CONFIG").is_some()
+        && (!plan.onion
+            || !cfg!(all(target_os = "linux", feature = "onion"))
+            || terminal_config.is_some()
+            || operator_command_config.is_some()
+            || fleet_worker_config.is_some()
+            || private_remote_writer
+            || direct_owner_status_instance.is_some()
+            || plan.provider_link_device.is_some())
+    {
+        return Err("managed Onion rollover requires the Linux client session listener with generation-fenced routes".into());
+    }
     let mut config = RemoteServeConfig::new(state_dir, home, cwd);
     #[cfg(all(target_os = "linux", feature = "onion"))]
     { config.dod_watch = dod_watch; }
@@ -528,6 +547,8 @@ pub async fn start_from_config(
         )?;
     }
     let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
+    #[cfg(all(unix, feature = "onion"))]
+    let rollover = crate::onion_rollover::ConfiguredRollover::load(&local.identity, verifier.as_ref())?;
     let listener = if let Some(addr) = plan.addr {
         Some(TcpListener::bind(addr).await.map_err(|error| format!("session listener bind {addr}: {error}"))?)
     } else {
@@ -549,7 +570,7 @@ pub async fn start_from_config(
     #[cfg(all(unix, feature = "onion"))]
     {
         let dir = plan.onion_dir.clone().unwrap_or_else(|| state_dir.join(ONION_DIR));
-        let result = publish_configured_services(&mut ingress, plan.onion.then_some(dir.as_path()), internal).await;
+        let result = publish_configured_services(&mut ingress, plan.onion.then_some(dir.as_path()), internal, rollover).await;
         if let Err(error) = result {
             ingress.shutdown().await;
             return Err(error);
@@ -572,10 +593,23 @@ async fn publish_configured_services(
     ingress: &mut RemoteIngress,
     client_dir: Option<&Path>,
     internal: Option<crate::onion_internal::PreparedService>,
+    rollover: Option<crate::onion_rollover::ConfiguredRollover>,
 ) -> Result<(), String> {
     use harw_onion::rotation::LocatorGeneration;
     use harw_onion::{OnionPlane, OnionServiceId, OnionServiceManager, OnionServiceSpec};
 
+    if let Some(rollover) = rollover {
+        let active = rollover.active_spec()?;
+        let specs = std::iter::once(active.clone()).chain(internal.iter().map(|service| service.spec.clone()));
+        let manager = OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, specs)
+            .map_err(|error| error.to_string())?;
+        if let Some(internal) = internal {
+            ingress.attach_onion(internal.start(&manager)?);
+        }
+        let controller = rollover.launch(manager, ingress.intake(), active).await?;
+        ingress.attach_rollover(controller);
+        return Ok(());
+    }
     let Some(internal) = internal else {
         if let Some(dir) = client_dir {
             ingress.attach_onion(start_onion(dir, ingress.intake(), None).await?);
@@ -664,7 +698,7 @@ async fn start_onion(
         Ok(false) => {}
         Err(error) => eprintln!("  session onion  : Sicherung fehlgeschlagen: {error}"),
     }
-    let _ = ONION_LOCATOR.set(locator.to_string());
+    project_onion_locator(Some(&locator));
     tracing::info!(onion = %locator.redacted(), "embedded onion service started");
     Ok(supervisor)
 }

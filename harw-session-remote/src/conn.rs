@@ -1184,7 +1184,9 @@ pub(crate) async fn open_node_socket_for(
             )))
         },
     )?;
-    if channel != ClientChannel::Session {
+    if channel != ClientChannel::Session
+        || expected_locator_generation != harw_onion::rotation::LocatorGeneration::FIRST
+    {
         let headers = upgraded.response.headers();
         let service = exact_header(headers, ONION_SERVICE_HEADER);
         let locator_generation = exact_header(headers, ONION_LOCATOR_GENERATION_HEADER)

@@ -158,6 +158,18 @@ impl RolloverEnrollment {
         &self.scope
     }
 
+    #[cfg(feature = "onion")]
+    pub(crate) fn verify_handover(
+        &self,
+        state: &harw_protocol::onion_rollover::HandoverState,
+    ) -> Result<()> {
+        self.verify_offer(&state.offer)?;
+        if let Some(decision) = &state.decision {
+            self.verify_decision(&state.offer, decision)?;
+        }
+        Ok(())
+    }
+
     fn verify_offer(&self, signed: &SignedOffer) -> Result<()> {
         let offer = &signed.offer;
         if offer.scope != self.scope {

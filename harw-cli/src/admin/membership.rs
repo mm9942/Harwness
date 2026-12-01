@@ -339,8 +339,8 @@ fn member_storage() -> HostError {
     HostError::Storage("User membership authority unavailable".into())
 }
 
-impl UserMembershipResolver for Registry {
-    fn resolve_current(&self, identity: &ClientIdentity)
+impl Registry {
+    fn resolve_member(&self, identity: &ClientIdentity, revision: Option<u64>)
         -> std::result::Result<Option<VerifiedUserMembership>, HostError>
     {
         if identity.zone != TrustZone::Remote || identity.strength != AuthStrength::MutualTls
@@ -365,6 +365,9 @@ impl UserMembershipResolver for Registry {
         let admitted = authorize()?;
         let Some(_reader) = lock else { return Ok(None); };
         let state = self.load().map_err(|_| member_storage())?;
+        if revision.is_some_and(|expected| state.revision != expected) {
+            return Ok(None);
+        }
         let Some(row) = state.bindings.iter()
             .find(|row| row.device == admitted && row.revoked_revision.is_none())
         else { return Ok(None); };
@@ -377,6 +380,20 @@ impl UserMembershipResolver for Registry {
             key_fingerprint: admitted.fingerprint,
             issued_revision: row.issued_revision,
         }))
+    }
+}
+
+impl UserMembershipResolver for Registry {
+    fn resolve_current(&self, identity: &ClientIdentity)
+        -> std::result::Result<Option<VerifiedUserMembership>, HostError>
+    {
+        self.resolve_member(identity, None)
+    }
+
+    fn resolve_rollover(&self, identity: &ClientIdentity, policy_revision: u64)
+        -> std::result::Result<Option<VerifiedUserMembership>, HostError>
+    {
+        self.resolve_member(identity, Some(policy_revision))
     }
 
     fn binding_is_current(&self, binding: &VerifiedUserMembership) -> std::result::Result<bool, HostError> {

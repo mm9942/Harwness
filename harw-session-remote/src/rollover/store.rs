@@ -644,15 +644,15 @@ impl Replay {
     }
 
     fn checkpoint(&self) -> PinCheckpoint {
-        let mut bytes = b"harw:onion-rollover:checkpoint:v1\0".to_vec();
-        bytes.extend(self.root);
-        bytes.extend(self.record);
-        bytes.extend(self.lineage);
-        bytes.extend(self.high_water.get().to_be_bytes());
-        bytes.extend(self.pending.unwrap_or([0; 32]));
         PinCheckpoint {
             root: self.root,
-            commitment: digest(&bytes),
+            commitment: harw_protocol::onion_rollover::pin_checkpoint(
+                self.root,
+                self.record,
+                self.lineage,
+                self.high_water.get(),
+                self.pending,
+            ),
         }
     }
 }

@@ -48,6 +48,17 @@ impl UserMembershipResolver for MemberMapper {
             .enrolled_human_identity(identity)
             .then(|| self.member.clone()))
     }
+
+    fn resolve_rollover(
+        &self,
+        identity: &ClientIdentity,
+        policy_revision: u64,
+    ) -> Result<Option<VerifiedUserMembership>, harw_session_host::HostError> {
+        if policy_revision != 1 {
+            return Ok(None);
+        }
+        self.resolve_current(identity)
+    }
 }
 
 fn spec(base: &std::path::Path, tag: &str, generation: u64) -> TestResult<OnionServiceSpec> {
@@ -180,6 +191,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     let (owner, route) = RolloverProbeOwner::authorize(
         &scope,
         authority.public_key().as_ref(),
+        root,
         SignedOffer {
             offer: offer.clone(),
             signature,
@@ -215,6 +227,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         offer_digest: offer.commitment()?,
         rotation_id: offer.rotation_id,
         probe_nonce: offer.probe_nonce,
+        staged_checkpoint: offer.staged_checkpoint(root)?,
         challenge: [8; 32],
     };
     let connect = |node: &TestNode| {
@@ -253,6 +266,13 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         .await?
         .to_bytes();
     CandidateResponse::verify_wire(&body, &expected)?;
+    let staging = owner.staged().ok_or("sealed staged observation")?;
+    let (observed_challenge, checkpoint, _) = staging
+        .receipt(offer.commitment()?, &candidate_pub)
+        .await
+        .ok_or("current staged observation")?;
+    assert_eq!(observed_challenge, expected.challenge);
+    assert_eq!(checkpoint, expected.staged_checkpoint);
     assert_eq!(
         serde_json::from_slice::<CandidateResponse>(&body)?.publication_generation,
         candidate_pub.generation()
@@ -269,6 +289,12 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         StatusCode::FORBIDDEN
     );
     DeviceRegistry::new(rig._dir.path()).mark_revoked(&member.device)?;
+    assert!(
+        staging
+            .receipt(offer.commitment()?, &candidate_pub)
+            .await
+            .is_none()
+    );
     assert_eq!(
         transport.send_request(probe(&expected)?).await?.status(),
         StatusCode::FORBIDDEN
