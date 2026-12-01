@@ -142,6 +142,14 @@ pub(crate) fn run(
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
         let target = CommandTarget::new(target, home).await?;
+        if let OperatorCommandAction::Status { receipt, .. }
+        | OperatorCommandAction::Cancel { receipt, .. } = action
+        {
+            target
+                .client
+                .validate_receipt(receipt)
+                .map_err(receipt_error)?;
+        }
         let mut connection = target.connect().await?;
         match action {
             OperatorCommandAction::Profiles { .. } => {

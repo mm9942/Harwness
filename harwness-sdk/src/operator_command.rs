@@ -7,20 +7,28 @@ use harw_session_remote::{ConnectCancellation, operator_command as remote};
 
 use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
 
+mod receipt;
+pub use receipt::OperatorCommandReceipt;
+pub(crate) use receipt::ReceiptSource;
+
 /// One pinned node and enrolled human identity for independently granted commands.
 #[derive(Clone)]
 pub struct OperatorCommandClient {
     context: NodeContext,
     profile: ConnectionProfile,
-    scope: Arc<()>,
+    scope: Arc<ReceiptSource>,
 }
 
 impl OperatorCommandClient {
-    pub(crate) fn new(context: NodeContext, profile: ConnectionProfile) -> Self {
+    pub(crate) fn new(
+        context: NodeContext,
+        profile: ConnectionProfile,
+        source: ReceiptSource,
+    ) -> Self {
         Self {
             context,
             profile,
-            scope: Arc::new(()),
+            scope: Arc::new(source),
         }
     }
 
@@ -34,6 +42,15 @@ impl OperatorCommandClient {
     #[must_use]
     pub fn label(&self) -> &str {
         self.profile.label()
+    }
+
+    /// Verify that a saved receipt belongs to this selected node and enrolled caller.
+    /// Applications can check this before opening a connection.
+    pub fn validate_receipt(
+        &self,
+        receipt: &OperatorCommandReceipt,
+    ) -> Result<(), OperatorCommandError> {
+        receipt.require_source(&self.scope)
     }
 
     /// Connect to the independently granted command capability on a dedicated circuit.
@@ -121,40 +138,14 @@ impl OperatorCommandProfile {
 #[derive(Debug)]
 pub struct OperatorCommandIntent {
     intent: remote::Intent,
-    scope: Arc<()>,
+    scope: Arc<ReceiptSource>,
 }
 
 impl OperatorCommandIntent {
     /// The request ID and digest for metadata reconciliation on this source.
     #[must_use]
     pub fn receipt(&self) -> OperatorCommandReceipt {
-        OperatorCommandReceipt {
-            wire: self.intent.receipt().clone(),
-            scope: Some(Arc::clone(&self.scope)),
-        }
-    }
-}
-
-/// Opaque request reference. It does not grant access to results.
-#[derive(Clone, Debug)]
-pub struct OperatorCommandReceipt {
-    wire: remote::Receipt,
-    scope: Option<Arc<()>>,
-}
-
-impl OperatorCommandReceipt {
-    /// Opaque text for an explicit later status or cancel request on the original node.
-    #[must_use]
-    pub fn token(&self) -> String {
-        self.wire.token()
-    }
-
-    /// Restore a saved receipt. The application must select the original pinned node.
-    pub fn parse(token: &str) -> Result<Self, OperatorCommandError> {
-        Ok(Self {
-            wire: remote::Receipt::parse(token).map_err(|_| OperatorCommandError::Invalid)?,
-            scope: None,
-        })
+        OperatorCommandReceipt::new(self.intent.receipt().clone(), Arc::clone(&self.scope))
     }
 }
 
@@ -227,12 +218,9 @@ pub struct OperatorCommandStatus {
 }
 
 impl OperatorCommandStatus {
-    fn from_remote(status: remote::CommandStatus, scope: &Arc<()>) -> Self {
+    fn from_remote(status: remote::CommandStatus, scope: &Arc<ReceiptSource>) -> Self {
         Self {
-            receipt: OperatorCommandReceipt {
-                wire: status.receipt,
-                scope: Some(Arc::clone(scope)),
-            },
+            receipt: OperatorCommandReceipt::new(status.receipt, Arc::clone(scope)),
             profile: status.profile,
             cwd: status.cwd,
             state: OperatorCommandState::from_remote(status.state),
@@ -384,7 +372,7 @@ impl OperatorCommandError {
 pub struct OperatorCommandConnection {
     connection: remote::Connection,
     profiles: Vec<OperatorCommandProfile>,
-    scope: Arc<()>,
+    scope: Arc<ReceiptSource>,
 }
 
 impl OperatorCommandConnection {
@@ -426,12 +414,10 @@ impl OperatorCommandConnection {
         &mut self,
         receipt: &OperatorCommandReceipt,
     ) -> Result<OperatorCommandStatus, OperatorCommandError> {
-        if let Some(scope) = &receipt.scope {
-            self.require_scope(scope)?;
-        }
+        receipt.require_source(&self.scope)?;
         let status = self
             .connection
-            .status(&receipt.wire)
+            .status(receipt.wire())
             .await
             .map_err(OperatorCommandError::from_remote)?;
         Ok(OperatorCommandStatus::from_remote(status, &self.scope))
@@ -442,12 +428,10 @@ impl OperatorCommandConnection {
         &mut self,
         receipt: &OperatorCommandReceipt,
     ) -> Result<OperatorCommandStatus, OperatorCommandError> {
-        if let Some(scope) = &receipt.scope {
-            self.require_scope(scope)?;
-        }
+        receipt.require_source(&self.scope)?;
         let status = self
             .connection
-            .cancel(&receipt.wire)
+            .cancel(receipt.wire())
             .await
             .map_err(OperatorCommandError::from_remote)?;
         Ok(OperatorCommandStatus::from_remote(status, &self.scope))
@@ -478,7 +462,7 @@ impl OperatorCommandConnection {
         }
     }
 
-    fn require_scope(&self, scope: &Arc<()>) -> Result<(), OperatorCommandError> {
+    fn require_scope(&self, scope: &Arc<ReceiptSource>) -> Result<(), OperatorCommandError> {
         Arc::ptr_eq(scope, &self.scope)
             .then_some(())
             .ok_or(OperatorCommandError::ForeignSource)
@@ -488,6 +472,63 @@ impl OperatorCommandConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct OfflineSigner;
+
+    impl crate::NodeSigner for OfflineSigner {
+        fn sign<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [u8],
+        ) -> crate::BoxFuture<'a, Result<Vec<u8>, crate::SigningError>> {
+            Box::pin(async { panic!("receipt checking must never sign or dial") })
+        }
+    }
+
+    fn target(node: &str, key: &str, port: u16) -> ConnectionProfile {
+        ConnectionProfile::from_json(&serde_json::json!({
+            "version": 1,
+            "label": "lab",
+            "server_node_id": node,
+            "server_public_key_hex": key.repeat(1952),
+            "onion": format!("2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:{port}"),
+        }).to_string()).expect("valid test profile")
+    }
+
+    fn client(profile: &ConnectionProfile, node: &str, key: u8) -> OperatorCommandClient {
+        let credentials = crate::NodeCredentials::new(node, vec![key; 1952], OfflineSigner)
+            .expect("valid test credential");
+        NodeContext::new(credentials, std::slice::from_ref(profile))
+            .expect("pinned test context")
+            .operator_commands(profile)
+            .expect("command client for a pinned source")
+    }
+
+    #[test]
+    fn restored_receipt_survives_locator_rotation_but_not_alias_repoint_or_credential_change() {
+        let original = client(&target("server-a", "11", 443), "caller-a", 4);
+        let intent = original
+            .prepare("ops", "scratch", vec!["/usr/bin/true".into()])
+            .expect("valid intent");
+        let receipt =
+            OperatorCommandReceipt::parse(&intent.receipt().token()).expect("valid saved receipt");
+        let same_identity_on_new_locator = client(&target("server-a", "11", 444), "caller-a", 4);
+        assert_eq!(
+            same_identity_on_new_locator.validate_receipt(&receipt),
+            Ok(())
+        );
+        for changed in [
+            client(&target("server-b", "11", 443), "caller-a", 4),
+            client(&target("server-a", "22", 443), "caller-a", 4),
+            client(&target("server-a", "11", 443), "caller-b", 4),
+            client(&target("server-a", "11", 443), "caller-a", 5),
+        ] {
+            assert_eq!(
+                changed.validate_receipt(&receipt),
+                Err(OperatorCommandError::ForeignSource)
+            );
+        }
+    }
 
     #[test]
     fn display_escapes_terminal_and_bidi_commands() {

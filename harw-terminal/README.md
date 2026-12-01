@@ -37,4 +37,4 @@ harw command status --host lab RECEIPT
 harw command cancel --host lab RECEIPT
 ```
 
-The example assumes the installed `diagnostics` profile advertises the exact shown vector. The CLI writes the receipt before submission and sanitizes output before rendering it. The CLI never submits that intent again after a lost reply. Verify the command capability in a disposable Linux VM with the intended delegated cgroup, kernel and service-manager account setup before enabling it on a live gateway.
+The example assumes the installed `diagnostics` profile advertises the exact shown vector. The CLI writes a versioned receipt bound to the original node, server pin, and enrolled device key before submission. Save the whole receipt for status or cancellation. A verified locator change for the same identities preserves that binding. The CLI sanitizes output before rendering it. The CLI never submits that intent again after a lost reply. Verify the command capability in a disposable Linux VM with the intended delegated cgroup, kernel and service-manager account setup before enabling it on a live gateway.

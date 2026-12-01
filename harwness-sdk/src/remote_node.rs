@@ -148,7 +148,13 @@ impl NodeContext {
         }
         DirectConnector::new(self.local.clone(), self.verifier.clone())
             .validate_profile_pin(&profile.0).map_err(RemoteConnectError::from_remote)?;
-        Ok(crate::operator_command::OperatorCommandClient::new(self.clone(), profile.clone()))
+        let source = crate::operator_command::ReceiptSource::new(
+            profile.node_id(),
+            node_key_fingerprint(profile.public_key()).ok_or_else(pin_mismatch)?,
+            self.local.node_id().as_str(),
+            node_key_fingerprint(&self.local.identity.public_key).ok_or_else(pin_mismatch)?,
+        ).map_err(|_| pin_mismatch())?;
+        Ok(crate::operator_command::OperatorCommandClient::new(self.clone(), profile.clone(), source))
     }
 
     /// Selects one pinned Onion node and this context's enrolled identity for
