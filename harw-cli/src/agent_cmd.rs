@@ -295,6 +295,8 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
             AgentCommand::InstallRecord { source_dir, bindir }
         }
         AgentAction::AutoBuildUia { .. } => AgentCommand::AutoBuildUia,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        AgentAction::Tools { .. } => return Err("kein Compiler-Befehl".to_owned()),
         AgentAction::UiaNew
         | AgentAction::List { .. }
         | AgentAction::Skills { .. }
