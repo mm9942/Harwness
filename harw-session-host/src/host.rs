@@ -298,7 +298,7 @@ struct HostInner {
     /// R18 live connections (`gateway.connections.list`).
     connections: Mutex<BTreeMap<ConnectionId, ConnEntry>>,
     /// R18 configured listeners (`gateway.listeners.*`).
-    listeners: Mutex<Vec<GatewayListenerInfo>>,
+    listeners: crate::listeners::ListenerRegistry,
     /// Sharing of profile (TUI) sessions; `None` without sharing.
     profile: Option<ProfileShare>,
     /// Minor-4 operations backend (`manage`/`stepup`); empty until
@@ -410,7 +410,7 @@ impl SessionHost {
                 draining: std::sync::atomic::AtomicBool::new(false),
                 tools,
                 connections: Mutex::new(BTreeMap::new()),
-                listeners: Mutex::new(Vec::new()),
+                listeners: crate::listeners::ListenerRegistry::default(),
                 profile,
                 ops: std::sync::OnceLock::new(),
                 overview: std::sync::OnceLock::new(),
@@ -801,22 +801,24 @@ impl SessionHost {
     /// Announce a configured listener (`gateway.listeners.*`). A listener
     /// with the same name is replaced.
     pub fn register_listener(&self, listener: GatewayListenerInfo) {
-        if let Ok(mut listeners) = self.inner.listeners.lock() {
-            listeners.retain(|known| known.name != listener.name);
-            listeners.push(listener);
-        }
+        self.inner.listeners.announce(listener);
+    }
+
+    /// Register serving custody for a logical or socket listener. The returned
+    /// lease must live for the serving future; every derived inlet retires on
+    /// Drop and cannot gain authority from a replacement with the same name.
+    pub fn register_listener_scoped(
+        &self,
+        listener: GatewayListenerInfo,
+    ) -> Result<crate::listeners::ListenerLease, HostError> {
+        self.inner.listeners.acquire(listener)
     }
 
     /// Whether the listener `name` is enabled (`None`: unknown listener).
     /// Listener tasks poll this after `gateway.listeners.set`.
     #[must_use]
     pub fn listener_enabled(&self, name: &str) -> Option<bool> {
-        self.inner.listeners.lock().ok().and_then(|listeners| {
-            listeners
-                .iter()
-                .find(|listener| listener.name == name)
-                .map(|listener| listener.enabled)
-        })
+        self.inner.listeners.enabled(name)
     }
 
     /// Push a heartbeat frame to every attachment. Call from a timer task
@@ -4120,12 +4122,7 @@ impl HostConnection {
                 })
             })
             .count();
-        let listeners = self
-            .host
-            .listeners
-            .lock()
-            .map(|listeners| listeners.len())
-            .unwrap_or(0);
+        let listeners = self.host.listeners.len();
         Ok(GatewayStatus {
             host_epoch: self.host.epoch,
             node: self.host.tools.node().map(str::to_owned),
@@ -4183,12 +4180,7 @@ impl HostConnection {
 
     fn listeners_sync(&self) -> Result<GatewayListenersResult, HostError> {
         self.gateway_admit(Need::GatewayRead)?;
-        let listeners = self
-            .host
-            .listeners
-            .lock()
-            .map_err(|_| HostError::Storage("listener table poisoned".into()))?
-            .clone();
+        let listeners = self.host.listeners.snapshot()?;
         Ok(GatewayListenersResult { listeners })
     }
 
@@ -4254,17 +4246,7 @@ impl HostConnection {
     ) -> Result<GatewayListenerInfo, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
         self.require_unscoped()?;
-        let mut listeners = self
-            .host
-            .listeners
-            .lock()
-            .map_err(|_| HostError::Storage("listener table poisoned".into()))?;
-        let listener = listeners
-            .iter_mut()
-            .find(|listener| listener.name == params.name)
-            .ok_or(HostError::NotFound)?;
-        listener.enabled = params.enabled;
-        Ok(listener.clone())
+        self.host.listeners.set_enabled(&params.name, params.enabled)
     }
 
     /// Admission of `gateway.tools.*`: admin cap and the agent visible to
