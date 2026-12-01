@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harw_job_core::ExitOutcome;
+use harw_job_exec::TerminalDirectoryIdentity;
 use harw_protocol::terminal::{
     MAX_TERMINAL_BLOCK_BYTES, TerminalBlock, TerminalErrorCode as Refusal, TerminalHandle,
     TerminalLimits, TerminalProfileInfo, TerminalSize, TerminalSnapshot, TerminalState,
@@ -98,21 +99,44 @@ impl GrantPolicy {
     }
 }
 
-#[derive(PartialEq, Eq)]
 struct GrantPublication {
     policy: GrantPolicy,
     file: Option<GrantFileStamp>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct GrantFileStamp {
     identity: (u64, u64, i64, i64),
     digest: blake3::Hash,
+    ancestors: Vec<state::DirectoryStamp>,
+}
+
+impl GrantFileStamp {
+    fn same_ancestry(&self, other: &Self) -> bool {
+        self.ancestors
+            .iter()
+            .map(|dir| dir.identity)
+            .eq(other.ancestors.iter().map(|dir| dir.identity))
+    }
+
+    fn same_leaf(&self, other: &Self) -> bool {
+        self.identity == other.identity && self.digest == other.digest
+    }
 }
 
 impl GrantPublication {
     fn read(path: &Path) -> io::Result<Self> {
-        let file = state::root_file(path)?;
+        let (file, ancestors) = state::root_file_with_chain(path)?;
+        Self::read_selected(file, ancestors)
+    }
+
+    fn observe(path: &Path) -> io::Result<(Self, state::PublicationWatch)> {
+        let (file, ancestors) = state::root_file_with_chain(path)?;
+        let watch = ancestors.watch_publication(&file)?;
+        Ok((Self::read_selected(file, ancestors)?, watch))
+    }
+
+    fn read_selected(file: std::fs::File, ancestors: state::TrustedAncestors) -> io::Result<Self> {
         let identity_of =
             |meta: std::fs::Metadata| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
         let identity = identity_of(file.metadata()?);
@@ -129,6 +153,7 @@ impl GrantPublication {
             file: Some(GrantFileStamp {
                 identity,
                 digest: blake3::hash(&data),
+                ancestors: ancestors.verify()?,
             }),
         })
     }
@@ -151,7 +176,12 @@ impl TerminalGrantTable {
     }
 
     pub fn from_file(path: PathBuf) -> io::Result<Self> {
-        let policy = GrantPublication::read(&path)?;
+        let (policy, watch) = GrantPublication::observe(&path)?;
+        if !watch.unchanged() {
+            return Err(io::Error::other(
+                "terminal grant publication changed during startup",
+            ));
+        }
         Ok(Self {
             file: Some(path),
             policy: Mutex::new(policy),
@@ -190,13 +220,21 @@ impl TerminalGrantTable {
         commit: impl FnOnce() -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let mut policy = self.policy.lock().map_err(|_| Refusal::Denied)?;
-        if self.revision_of(&mut policy, identity, profile) != Some(expected) {
+        let watch = if let Some(path) = &self.file {
+            let (next, watch) = GrantPublication::observe(path).map_err(|_| Refusal::Denied)?;
+            Self::accept_publication(&mut policy, next).ok_or(Refusal::Denied)?;
+            Some(watch)
+        } else {
+            None
+        };
+        if policy.policy.revision_for(identity, profile) != Some(expected) {
             return Err(Refusal::Denied);
         }
-        let observed = policy.file;
+        let observed = policy.file.clone();
         if !current()
             || self.revision_of(&mut policy, identity, profile) != Some(expected)
             || policy.file != observed
+            || watch.is_some_and(|watch| !watch.unchanged())
         {
             return Err(Refusal::Denied);
         }
@@ -208,14 +246,22 @@ impl TerminalGrantTable {
 
     fn refresh(&self, current: &mut GrantPublication) -> Option<()> {
         if let Some(path) = &self.file {
-            let next = GrantPublication::read(path).ok()?;
-            if next.policy.revision < current.policy.revision
-                || next.policy.revision == current.policy.revision && next != *current
-            {
-                return None;
-            }
-            *current = next;
+            Self::accept_publication(current, GrantPublication::read(path).ok()?)?;
         }
+        Some(())
+    }
+
+    fn accept_publication(current: &mut GrantPublication, next: GrantPublication) -> Option<()> {
+        let previous_file = current.file.as_ref()?;
+        let next_file = next.file.as_ref()?;
+        if !previous_file.same_ancestry(next_file)
+            || next.policy.revision < current.policy.revision
+            || next.policy.revision == current.policy.revision
+                && (next.policy != current.policy || !previous_file.same_leaf(next_file))
+        {
+            return None;
+        }
+        *current = next;
         Some(())
     }
 
@@ -243,6 +289,7 @@ pub struct TerminalProfile {
 pub struct TerminalServiceConfig {
     pub node: NodeId,
     pub state_dir: PathBuf,
+    pub state_dir_identity: TerminalDirectoryIdentity,
     pub profiles: Vec<TerminalProfile>,
     pub grants: Arc<TerminalGrantTable>,
 }
@@ -252,6 +299,7 @@ pub struct TerminalServiceConfig {
 struct FileConfig {
     node: NodeId,
     state_dir: PathBuf,
+    state_dir_identity: TerminalDirectoryIdentity,
     profiles: Vec<TerminalProfile>,
     grant_file: PathBuf,
 }
@@ -454,6 +502,7 @@ impl TerminalService {
             node: config.node,
             profiles: config.profiles,
             state_dir: config.state_dir,
+            state_dir_identity: config.state_dir_identity,
             grants: Arc::new(grants),
         })
     }
@@ -480,7 +529,7 @@ impl TerminalService {
             }
             profiles.insert(profile.id.clone(), profile);
         }
-        let state = state::State::open(config.state_dir)?;
+        let state = state::State::open(config.state_dir, config.state_dir_identity)?;
         let boot = state::boot_id()?;
         let mut sessions = BTreeMap::new();
         for (id, mut record) in state.recover::<Record>()? {
@@ -540,7 +589,11 @@ impl TerminalService {
         identity: TerminalIdentity,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<TerminalAccess, Refusal> {
-        if identity.node != self.node || identity.key_fingerprint == [0; 32] || !current() {
+        if identity.node != self.node
+            || identity.key_fingerprint == [0; 32]
+            || !current()
+            || self.state.check_path().is_err()
+        {
             return Err(Refusal::Denied);
         }
         Ok(TerminalAccess {
@@ -555,6 +608,7 @@ impl TerminalService {
             return;
         };
         let now = Instant::now();
+        let state_current = self.state.check_path().is_ok();
         for (id, session) in &mut *sessions {
             if !session.live() || session.opening {
                 continue;
@@ -584,7 +638,8 @@ impl TerminalService {
             }
             if now.duration_since(session.timers.current_check) >= Duration::from_millis(250) {
                 session.timers.current_check = now;
-                if !session.current.as_ref().is_some_and(|current| current())
+                if !state_current
+                    || !session.current.as_ref().is_some_and(|current| current())
                     || self
                         .grants
                         .revision(&session.record.owner, &session.record.snapshot.profile)
@@ -706,7 +761,7 @@ pub struct TerminalAccess {
 
 impl TerminalAccess {
     fn revision(&self, profile: &str) -> Result<u64, Refusal> {
-        if !(self.current)() {
+        if !(self.current)() || self.broker.state.check_path().is_err() {
             return Err(Refusal::Denied);
         }
         self.broker
@@ -716,7 +771,7 @@ impl TerminalAccess {
     }
 
     fn eligible(&self) -> bool {
-        if !(self.current)() {
+        if !(self.current)() || self.broker.state.check_path().is_err() {
             return false;
         }
         let Ok(mut grants) = self.broker.grants.policy.lock() else {
@@ -904,7 +959,7 @@ impl TerminalAccess {
             &self.identity,
             &profile.id,
             revision,
-            || (self.current)(),
+            || (self.current)() && self.broker.state.check_path().is_ok(),
             || prepared.commit().map_err(|_| Refusal::Unavailable),
         );
         let started = match result {
@@ -1015,7 +1070,7 @@ impl TerminalAccess {
     }
 
     pub fn list(&self) -> Result<Vec<TerminalSnapshot>, Refusal> {
-        if !(self.current)() {
+        if !(self.current)() || self.broker.state.check_path().is_err() {
             return Err(Refusal::Denied);
         }
         let sessions = self

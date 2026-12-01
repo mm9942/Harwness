@@ -12,3 +12,5 @@ pub use broker::{
     TerminalAccess, TerminalAttachment, TerminalGrant, TerminalGrantTable, TerminalIdentity,
     TerminalOutput, TerminalProfile, TerminalService, TerminalServiceConfig, TerminalSocketPermit,
 };
+
+pub use harw_job_exec::TerminalDirectoryIdentity;

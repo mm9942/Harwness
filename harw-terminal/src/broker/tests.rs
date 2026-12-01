@@ -58,7 +58,7 @@ fn fixture(
     let owner = owner()?;
     let grants = Arc::new(TerminalGrantTable::new(1, vec![grant(&owner)])?);
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    let state = state::State::open(dir.canonicalize()?)?;
+    let state = state::fixture(dir.canonicalize()?)?;
     let profile = TerminalProfile {
         id: PROFILE.into(),
         account: "test-account".into(),
@@ -378,5 +378,99 @@ fn idle_withdrawal_releases_capacity_and_a_stale_drop_preserves_the_replacement(
             .open
             .contains_key(&replacement.id)
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires root ownership for a real production grant file and its parents"]
+fn grant_ancestor_exchange_fences_commit_and_increasing_leaf_publication_still_works() -> Test {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let live = dir.path().join("live");
+    let other = dir.path().join("other");
+    std::fs::create_dir(&live)?;
+    std::fs::create_dir(&other)?;
+    let path = live.join("grants.json");
+    let owner = owner()?;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({"revision": 1, "grants": [grant(&owner)]}))?,
+    )?;
+    std::fs::write(other.join("grants.json"), br#"{"revision":2,"grants":[]}"#)?;
+    let grants = TerminalGrantTable::from_file(path.clone())?;
+    let exchanged = std::cell::Cell::new(false);
+    let committed = std::cell::Cell::new(false);
+    let result = grants.commit_at_revision(
+        &owner,
+        PROFILE,
+        1,
+        || {
+            let swap = || renameat_with(CWD, &live, CWD, &other, RenameFlags::EXCHANGE);
+            let result = (|| {
+                swap()?;
+                let withdrawn = GrantPublication::read(&path);
+                swap()?;
+                Ok::<_, io::Error>(withdrawn?.policy.grants.is_empty())
+            })();
+            exchanged.set(result.is_ok_and(|withdrawn| withdrawn));
+            exchanged.get()
+        },
+        || {
+            committed.set(true);
+            Ok(())
+        },
+    );
+    assert!(exchanged.get());
+    assert_eq!(result, Err(Refusal::Denied));
+    assert!(!committed.get());
+
+    let next = live.join("next.json");
+    std::fs::write(
+        &next,
+        serde_json::to_vec(&serde_json::json!({"revision": 3, "grants": [grant(&owner)]}))?,
+    )?;
+    std::fs::rename(next, path)?;
+    assert_eq!(
+        grants.commit_at_revision(&owner, PROFILE, 3, || true, || Ok(())),
+        Ok(())
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires root ownership for a real production grant file and its parents"]
+fn grant_leaf_exchange_and_restore_cannot_authorize_commit() -> Test {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let path = dir.path().join("live.json");
+    let other = dir.path().join("other.json");
+    let owner = owner()?;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({"revision": 1, "grants": [grant(&owner)]}))?,
+    )?;
+    std::fs::write(&other, br#"{"revision":2,"grants":[]}"#)?;
+    let grants = TerminalGrantTable::from_file(path.clone())?;
+    let exchanged = std::cell::Cell::new(false);
+    let committed = std::cell::Cell::new(false);
+    let decision = grants.commit_at_revision(
+        &owner,
+        PROFILE,
+        1,
+        || {
+            let swap = || renameat_with(CWD, &path, CWD, &other, RenameFlags::EXCHANGE);
+            exchanged.set(swap().and_then(|_| swap()).is_ok());
+            exchanged.get()
+        },
+        || {
+            committed.set(true);
+            Ok(())
+        },
+    );
+    assert!(exchanged.get());
+    assert_eq!(decision, Err(Refusal::Denied));
+    assert!(!committed.get());
     Ok(())
 }

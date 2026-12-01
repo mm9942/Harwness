@@ -85,13 +85,25 @@ impl Leases {
         let Some(reserved) = self.active.get_mut(id) else {
             return false;
         };
-        reserved.phase = Phase::Cancelled;
-        let _ = reserved.socket.shutdown(Shutdown::Both);
+        reserved.cancel();
         true
+    }
+
+    pub(super) fn cancel_all(&mut self) {
+        for reserved in self.active.values_mut() {
+            reserved.cancel();
+        }
     }
 
     pub(super) fn retire(&mut self, id: &str) {
         self.active.remove(id);
+    }
+}
+
+impl Reservation {
+    fn cancel(&mut self) {
+        self.phase = Phase::Cancelled;
+        let _ = self.socket.shutdown(Shutdown::Both);
     }
 }
 
