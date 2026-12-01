@@ -131,6 +131,12 @@ internal fun LocalBackupSettings(localDisconnected: Boolean, disconnectLocal: ()
                             else context.getString(R.string.local_backup_exported)
                         } catch (error: CancellationException) {
                             throw error
+                        } catch (error: LocalBackupFailure) {
+                            message = context.getString(when (error.issue) {
+                                LocalBackupIssue.SizeLimit -> R.string.local_backup_limit
+                                LocalBackupIssue.MissingOriginal -> R.string.local_backup_missing_original
+                                LocalBackupIssue.OriginalConflict -> R.string.local_backup_original_conflict
+                            })
                         } catch (_: Exception) {
                             message = context.getString(R.string.local_backup_failed)
                         } finally {

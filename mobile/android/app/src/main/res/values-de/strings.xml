@@ -110,7 +110,7 @@
     <string name="vpn_dns_android_settings">Android-Netzwerkeinstellungen öffnen</string>
     <string name="chat_quick_picker_settings">Einstellungen</string>
     <string name="local_backup_title">Lokale Sicherung</string>
-    <string name="local_backup_scope">Anbieter-Einstellungen, lokale Workspace-Chats und UIA-Definitionen sichern. Anmeldedaten, private Tresor-Chats und die private Bibliothek bleiben auf dem Gerät.</string>
+    <string name="local_backup_scope">Sichere Anbieter-Einstellungen, lokale Chats mit ihren Originalanhängen und UIA-Definitionen. Anmeldungen, private Tresor-Chats und die private Bibliothek bleiben auf diesem Gerät.</string>
     <string name="local_backup_disconnect">Trenne den lokalen Workspace vor dem Sichern oder Wiederherstellen.</string>
     <string name="local_backup_export">Lokales Backup erstellen</string>
     <string name="local_backup_restore">Lokales Backup wiederherstellen</string>
@@ -120,6 +120,9 @@
     <string name="local_backup_exported">Verschlüsseltes Backup gespeichert.</string>
     <string name="local_backup_restored">%1$d Dateien wiederhergestellt.</string>
     <string name="local_backup_failed">Backup-Vorgang fehlgeschlagen. Prüfe Datei, Passwort und freien Speicher.</string>
+    <string name="local_backup_limit">Das Backup überschreitet die Archivgrenze von 32 MiB oder ein Dateilimit. Sichere große Anhänge separat und behalte ihre Chats auf dem Ursprungsgerät.</string>
+    <string name="local_backup_missing_original">Ein Anhang fehlt oder ist beschädigt. Erstelle ein neues Backup auf dem Gerät, auf dem die Originaldateien noch vorhanden sind.</string>
+    <string name="local_backup_original_conflict">Eine Originaldatei steht im Konflikt mit dem lokalen Speicher. Stelle das Backup auf einem neuen Gerät wieder her, um beide Kopien zu behalten.</string>
     <string name="local_backup_disconnect_action">Lokalen Workspace trennen</string>
     <string name="harw_app_version">App-Version %1$s (%2$d)</string>
     <string name="chat_context_title">Kontext und Tokens</string>
