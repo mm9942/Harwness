@@ -113,6 +113,10 @@ impl std::error::Error for RemoteConnectError {}
 
 impl RemoteConnectError {
     pub(crate) fn from_remote(error: remote::ConnectFailure) -> SdkError {
+        SdkError::RemoteConnect(Self::from_failure(error))
+    }
+
+    pub(crate) fn from_failure(error: remote::ConnectFailure) -> Self {
         let stage = match error.stage() {
             remote::ConnectStage::Configuration => RemoteConnectStage::Configuration,
             remote::ConnectStage::Trust => RemoteConnectStage::Trust,
@@ -145,11 +149,11 @@ impl RemoteConnectError {
             remote::ConnectFailureKind::Cancelled => RemoteConnectErrorKind::Cancelled,
             _ => RemoteConnectErrorKind::Unknown,
         };
-        SdkError::RemoteConnect(Self {
+        Self {
             stage,
             kind,
             retryable: error.is_retryable(),
-        })
+        }
     }
 }
 

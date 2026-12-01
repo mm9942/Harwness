@@ -57,7 +57,7 @@ impl From<harw_session_remote::rollover::RolloverError> for RolloverFailure {
             Source::Probe => Self::Probe,
             Source::Unsupported => Self::Unsupported,
             Source::Checkpoint => Self::Checkpoint,
-            Source::Connect(error) => Self::Connect(error.into()),
+            Source::Connect(error) => Self::Connect(RemoteConnectError::from_failure(error)),
             _ => Self::Unknown,
         }
     }
