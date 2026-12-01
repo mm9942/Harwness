@@ -79,7 +79,10 @@ use harw_core::{
 };
 use harw_extension_api::allow_rules::{AllowRuleSet, ApprovalRule, RuleDecision, RuleScope};
 use harw_extension_api::approval_mode::{ApprovalMode, ApprovalModeCell};
-use harw_extension_api::contributors::{ApprovalHandlerKind, ContextProvider, ExtFuture};
+use harw_extension_api::contributors::{
+    ApprovalHandlerKind, ContextOutput, ContextProvider, ContextRead, ContextReadRequest,
+    ContextSourceRevision, ExtFuture,
+};
 use harw_extension_api::types::{ContextFragment, TurnInputContext};
 use harw_extension_api::{
     ApprovalHandler, ExtensionRegistry, ExtensionRegistryBuilder, ToolName,
@@ -2104,9 +2107,8 @@ impl RuntimeAssemblyBuilder {
         // UIA-Wurzelregistrierung selbst (Schritt 7, unten). Ein nicht
         // auflösbares Profil (`HomeError::InvalidProfileName`) bleibt `None`
         // (fail-closed).
-        let profile_agents_dir = profile_dir(&spec.home, &profile_name)
-            .ok()
-            .map(|dir| dir.join("agents"));
+        let active_profile_dir = profile_dir(&spec.home, &profile_name).ok();
+        let profile_agents_dir = active_profile_dir.as_ref().map(|dir| dir.join("agents"));
 
         // 3./4. Sandbox und Decke aus dem Einstiegsprofil.
         //      Eine Verengung schneidet die Sandbox, sie ersetzt sie nie; ein
@@ -3763,6 +3765,7 @@ impl RuntimeAssemblyBuilder {
             spec,
             embedded_transport,
             profile,
+            active_profile_dir,
             config,
             config_agents,
             trust_report,
@@ -5543,9 +5546,12 @@ fn latest_user_text_from_metadata(ctx: &TurnInputContext) -> Option<String> {
 /// hinreichend langen Wörter übrig bleiben — die Aufrufer fallen dann auf
 /// ihre bisherigen Recency-Pfade zurück.
 fn derive_memory_search_keywords(ctx: &TurnInputContext) -> Vec<String> {
-    let Some(text) = latest_user_text_from_metadata(ctx) else {
-        return Vec::new();
-    };
+    latest_user_text_from_metadata(ctx)
+        .as_deref()
+        .map_or_else(Vec::new, memory_search_keywords)
+}
+
+fn memory_search_keywords(text: &str) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     text.split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
@@ -5952,6 +5958,40 @@ impl MemoryFactsContextProvider {
 impl ContextProvider for MemoryFactsContextProvider {
     fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
         Some(&["memory.facts.preferences", "memory.files.known"])
+    }
+
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        Some(&[
+            ContextOutput::legacy("memory.facts.preferences"),
+            ContextOutput::legacy("memory.files.known"),
+        ])
+    }
+
+    fn read_context<'a>(
+        &'a self,
+        request: &'a ContextReadRequest<'a>,
+    ) -> ExtFuture<'a, ContextRead> {
+        Box::pin(async move {
+            let keywords = request.user_query.map_or_else(
+                || derive_memory_search_keywords(request.input),
+                memory_search_keywords,
+            );
+            let mut budget = MemoryTokenBudget {
+                remaining: self.token_budget,
+            };
+            let mut fragments = Vec::new();
+            if request.wants("memory.facts.preferences") {
+                fragments.extend(self.preferences_and_pitfalls(
+                    request.input.session_id.as_str(),
+                    &keywords,
+                    &mut budget,
+                ));
+            }
+            if request.wants("memory.files.known") {
+                fragments.extend(self.known_files(&keywords, &mut budget));
+            }
+            ContextRead::from_v1(fragments, ContextSourceRevision::Unversioned)
+        })
     }
 
     /// Eigener Namensraum der Gedächtnis-Fragmente.
@@ -7092,6 +7132,7 @@ pub struct RuntimeAssembly {
     spec: RuntimeSpec,
     embedded_transport: Option<crate::deployment::TransportProfile>,
     profile: EntryProfile,
+    active_profile_dir: Option<PathBuf>,
     config: Arc<ResolvedConfig>,
     /// Die gesenkten Agentendefinitionen des Starts (aus
     /// `config.agent_sources` bzw. dem eingebetteten Bundle).
@@ -8117,6 +8158,14 @@ impl RuntimeAssembly {
                     Arc::new(crate::guard_wiring::DriftTracer) as Arc<dyn DriftObserver>
                 ))
                 .with_pitfall_advisor(self.pitfall_advisor.clone());
+        if let Some(profile) = self.active_profile_dir.clone() {
+            let (provider, model) = self.resolved_root_route(None, None);
+            session = session.with_context_cache_provenance(
+                profile,
+                provider.map(ProviderId::from),
+                model.map(ModelId::from),
+            );
+        }
         session.set_compact_tool_schemas(true);
         session.set_progressive_tool_metadata(true);
         // Addendum C: die Verdichtungs-Zusammenfassung nutzt die interne
@@ -11896,6 +11945,48 @@ tools = ["lookup"]
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "x").map_err(ctx("blocker file"))?;
         assert!(crate::memory_wiring::open_global_fact_store(&blocker.join("home")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn projected_memory_uses_turn_text_and_skips_disabled_fact_reads() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store = Arc::new(
+            harw_memory::FactStore::open(dir.path(), harw_memory::FactScope::Global)
+                .map_err(ctx("open"))?,
+        );
+        store
+            .write(&memory_fact(
+                "quartz-policy",
+                "Quartz is preferred for the test dependency",
+                harw_memory::FactType::Decision,
+                harw_memory::FactScope::Global,
+                0.9,
+            ))
+            .map_err(ctx("write fact"))?;
+        let provider = MemoryFactsContextProvider::new(None, Some(Arc::clone(&store)), None);
+        let input = harw_extension_api::TurnInputContext::default();
+        let files = [ContextOutput::legacy("memory.files.known")];
+        let request = ContextReadRequest {
+            input: &input,
+            outputs: Some(&files),
+            user_query: Some("Explain quartz in the dependency"),
+        };
+        assert!(ready(provider.read_context(&request))?.fragments.is_empty());
+        assert!(store.usage("quartz-policy").is_none());
+
+        let facts = [ContextOutput::legacy("memory.facts.preferences")];
+        let request = ContextReadRequest {
+            outputs: Some(&facts),
+            ..request
+        };
+        assert!(
+            ready(provider.read_context(&request))?
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("Quartz is preferred"))
+        );
+        assert!(store.usage("quartz-policy").is_some());
         Ok(())
     }
 

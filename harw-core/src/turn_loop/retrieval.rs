@@ -1,0 +1,402 @@
+//! Projection and reuse of pure context reads before ordinary admission.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
+
+use harw_agent_dsl::executable::{ContextProgram, SnapshotId};
+use harw_agent_dsl::roles::AgentRoleId;
+use harw_context::{ContextCeiling, Fragment};
+use harw_extension_api::TurnInputContext;
+use harw_extension_api::contributors::{
+    ContextOutput, ContextProvider, ContextRead, ContextReadRequest, ContextSourceRevision,
+};
+use harw_types::{ApprovalActor, ContentDigest, ModelId, ProviderId, SessionId, TurnId};
+
+use crate::activation::SessionActivation;
+use crate::context_budget::{ContextBudget, parsed_selectors};
+use crate::error::{CoreError, CoreResult};
+use crate::mode::InteractionMode;
+use crate::session::AgentSession;
+
+const MAX_CACHE_BYTES: usize = 256 * 1024;
+const MAX_CACHE_SOURCES: usize = 16;
+
+pub(crate) struct CacheProvenance {
+    pub profile: PathBuf,
+    pub provider: Option<ProviderId>,
+    pub model: Option<ModelId>,
+}
+
+#[derive(Clone, PartialEq)]
+struct CacheScope {
+    session: SessionId,
+    profile: PathBuf,
+    actor: ApprovalActor,
+    authority: ContentDigest,
+    mode: InteractionMode,
+    role: AgentRoleId,
+    provider: ProviderId,
+    model: ModelId,
+    executable: Option<SnapshotId>,
+    activation: SessionActivation,
+    ceiling: ContextCeiling,
+    program: Option<ContextProgram>,
+    budget: ContextBudget,
+}
+
+impl CacheScope {
+    fn for_request(session: &AgentSession, input: &TurnInputContext) -> Option<Self> {
+        if session.id() != &input.session_id {
+            return None;
+        }
+        let provenance = session.context_cache_provenance.as_ref()?;
+        let (provider, model) = match (session.active_provider(), session.active_model()) {
+            (None, None) => (provenance.provider.as_ref()?, provenance.model.as_ref()?),
+            (Some(provider), Some(model)) => (provider, model),
+            _ => return None,
+        };
+        let spawn = session.spawn_context()?;
+        let authority = spawn.sandbox.authority();
+        // Runtime grants have their own trusted origin. A policy-backed
+        // grant includes its policy digest. Never reuse an inferred grant.
+        match authority.origin() {
+            harw_authority::AuthorityOrigin::Runtime => {}
+            harw_authority::AuthorityOrigin::Policy { policy_digest, .. }
+                if !policy_digest.is_empty() => {}
+            _ => return None,
+        }
+        let authority = serde_json::to_vec(&(authority.workspace(), authority.snapshot())).ok()?;
+        Some(Self {
+            session: session.id().clone(),
+            profile: provenance.profile.clone(),
+            actor: spawn.approval_actor.clone()?,
+            authority: ContentDigest::of(&authority),
+            mode: session.mode(),
+            role: spawn.organizational_role,
+            provider: provider.clone(),
+            model: model.clone(),
+            executable: session.executable_snapshot_id().cloned(),
+            activation: session.activation().clone(),
+            ceiling: spawn.ceiling.clone()?,
+            program: session.context_program().cloned(),
+            budget: session.context_budget(),
+        })
+    }
+}
+
+struct ReadKey {
+    source: Weak<dyn ContextProvider>,
+    revision: ContentDigest,
+    turn: Option<(TurnId, ContentDigest)>,
+    outputs: Vec<ContextOutput>,
+}
+
+struct CachedRead {
+    key: ReadKey,
+    fragments: Vec<Fragment>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct CacheState {
+    scope: Option<CacheScope>,
+    entries: Vec<CachedRead>,
+}
+
+#[derive(Default)]
+pub(crate) struct ContextCache(Mutex<CacheState>);
+
+impl ContextCache {
+    fn set_scope(&self, scope: Option<CacheScope>) {
+        if let Ok(mut state) = self.0.lock()
+            && state.scope != scope
+        {
+            state.entries.clear();
+            state.scope = scope;
+        }
+    }
+
+    fn lookup(&self, key: &ReadKey) -> Option<Vec<Fragment>> {
+        let mut state = self.0.lock().ok()?;
+        state.scope.as_ref()?;
+        let index = state
+            .entries
+            .iter()
+            .position(|entry| Weak::ptr_eq(&entry.key.source, &key.source))?;
+        let entry = state.entries.remove(index);
+        if entry.key.revision != key.revision
+            || entry.key.turn != key.turn
+            || entry.key.outputs != key.outputs
+        {
+            return None;
+        }
+        let fragments = entry.fragments.clone();
+        state.entries.push(entry);
+        Some(fragments)
+    }
+
+    fn invalidate(&self, source: &Weak<dyn ContextProvider>) {
+        if let Ok(mut state) = self.0.lock() {
+            state
+                .entries
+                .retain(|entry| !Weak::ptr_eq(&entry.key.source, source));
+        }
+    }
+
+    fn insert(&self, key: ReadKey, fragments: &[Fragment]) {
+        // Count complete stored fragments, including provenance and labels.
+        // Over-sized values proceed through normal admission without reuse.
+        let Some(bytes) = fragments.iter().try_fold(0usize, |total, fragment| {
+            let serialized = serde_json::to_vec(fragment).ok()?;
+            total.checked_add(serialized.len())
+        }) else {
+            return;
+        };
+        if bytes > MAX_CACHE_BYTES {
+            return;
+        }
+        if let Ok(mut state) = self.0.lock() {
+            if state.scope.is_none() {
+                return;
+            }
+            state
+                .entries
+                .retain(|entry| !Weak::ptr_eq(&entry.key.source, &key.source));
+            let mut used: usize = state.entries.iter().map(|entry| entry.bytes).sum();
+            while state.entries.len() >= MAX_CACHE_SOURCES || used + bytes > MAX_CACHE_BYTES {
+                used -= state.entries.remove(0).bytes;
+            }
+            state.entries.push(CachedRead {
+                key,
+                fragments: fragments.to_vec(),
+                bytes,
+            });
+        }
+    }
+}
+
+struct RevisionWitness {
+    source: Weak<dyn ContextProvider>,
+    revision: ContentDigest,
+    outputs: Vec<ContextOutput>,
+}
+
+#[derive(Default)]
+pub(super) struct ContextRevisions(Vec<RevisionWitness>);
+
+impl ContextRevisions {
+    pub(super) fn verify(
+        &self,
+        session: &AgentSession,
+        input: &TurnInputContext,
+    ) -> CoreResult<()> {
+        for witness in &self.0 {
+            let source = session
+                .registry()
+                .context_providers()
+                .iter()
+                .find(|source| Weak::ptr_eq(&witness.source, &Arc::downgrade(source)));
+            let expected = ContextSourceRevision::Current(witness.revision);
+            let request = ContextReadRequest {
+                input,
+                outputs: Some(&witness.outputs),
+                user_query: session.history().last_user_text(),
+            };
+            if let Some(source) = source
+                && source.context_revision(&request) == expected
+            {
+                continue;
+            }
+            session.context_cache.invalidate(&witness.source);
+            return Err(CoreError::TurnRejected(
+                "Context source changed before model dispatch. Submit a new turn to read it again."
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Gathered {
+    pub fragments: Vec<Fragment>,
+    pub revisions: ContextRevisions,
+}
+
+pub(super) async fn gather(session: &AgentSession, input: &TurnInputContext) -> Gathered {
+    let scope = CacheScope::for_request(session, input);
+    let can_reuse = scope.is_some();
+    session.context_cache.set_scope(scope);
+    let mut result = Gathered {
+        fragments: Vec::new(),
+        revisions: ContextRevisions::default(),
+    };
+
+    if &input.session_id != session.id() {
+        return result;
+    }
+
+    let activation = session.activation();
+    let ceiling = session
+        .spawn_context()
+        .and_then(|spawn| spawn.ceiling.as_ref());
+    let program = session.context_program().filter(|_| ceiling.is_some());
+    let exclude = program
+        .map(|p| parsed_selectors(p.exclude(), "exclude"))
+        .unwrap_or_default();
+    let required = program
+        .map(|p| parsed_selectors(p.must_include(), "must_include"))
+        .unwrap_or_default();
+    let user_query = session.history().last_user_text();
+
+    for source in session.registry().context_providers() {
+        let outputs = source.context_outputs().map(|outputs| {
+            outputs
+                .iter()
+                .copied()
+                .filter(|output| {
+                    if !activation.is_context_enabled(output.label) {
+                        return false;
+                    }
+                    let matches = |selector: &harw_context::Selector| {
+                        selector.matches(output.label) || selector.matches(output.section)
+                    };
+                    if exclude.iter().any(matches) {
+                        return false;
+                    }
+                    // A mandatory rejected fragment still needs to reach admission,
+                    // where the existing explicit ceiling error is produced.
+                    required.iter().any(matches)
+                        || ceiling.is_none_or(|ceiling| {
+                            ceiling
+                                .sections
+                                .iter()
+                                .any(|section| section.as_str() == output.section)
+                                && output.trust.trust_rank() <= ceiling.max_trust.trust_rank()
+                        })
+                })
+                .collect::<Vec<_>>()
+        });
+        if outputs.as_ref().is_some_and(Vec::is_empty)
+            || (outputs.is_none()
+                && source.declared_fragment_labels().is_some_and(|labels| {
+                    labels
+                        .iter()
+                        .all(|label| !activation.is_context_enabled(label))
+                }))
+        {
+            tracing::debug!(provider = source.namespace(), "context.provider_disabled");
+            continue;
+        }
+        let request = ContextReadRequest {
+            input,
+            outputs: outputs.as_deref(),
+            user_query,
+        };
+        let mut fragments = match source.context_revision(&request) {
+            ContextSourceRevision::Unversioned => {
+                session.context_cache.invalidate(&Arc::downgrade(source));
+                let read = source.read_context(&request).await;
+                if read.revision == ContextSourceRevision::Unversioned {
+                    read.fragments
+                } else {
+                    Vec::new()
+                }
+            }
+            ContextSourceRevision::Unavailable => {
+                session.context_cache.invalidate(&Arc::downgrade(source));
+                continue;
+            }
+            ContextSourceRevision::Current(revision) => {
+                let Some(outputs) = outputs.as_ref() else {
+                    continue;
+                };
+                let Some(fragments) =
+                    read_current(session, source, &request, revision, can_reuse).await
+                else {
+                    continue;
+                };
+                if !fragments.is_empty() {
+                    result.revisions.0.push(RevisionWitness {
+                        source: Arc::downgrade(source),
+                        revision,
+                        outputs: outputs.clone(),
+                    });
+                }
+                fragments
+            }
+        };
+        fragments.retain(|fragment| {
+            let label = fragment.label.as_str();
+            let label = if label.is_empty() { "unlabeled" } else { label };
+            activation.is_context_enabled(label)
+        });
+        result.fragments.extend(fragments);
+    }
+    result
+}
+
+async fn read_current(
+    session: &AgentSession,
+    source: &Arc<dyn ContextProvider>,
+    request: &ContextReadRequest<'_>,
+    revision: ContentDigest,
+    can_reuse: bool,
+) -> Option<Vec<Fragment>> {
+    let outputs = request.outputs?;
+    let weak = Arc::downgrade(source);
+    let key = if !can_reuse {
+        None
+    } else if source.context_reusable_across_turns() {
+        Some(ReadKey {
+            source: weak.clone(),
+            revision,
+            turn: None,
+            outputs: outputs.to_vec(),
+        })
+    } else {
+        serde_json::to_vec(&(&request.input.metadata, request.user_query))
+            .ok()
+            .map(|input| ReadKey {
+                source: weak.clone(),
+                revision,
+                turn: Some((request.input.turn_id.clone(), ContentDigest::of(&input))),
+                outputs: outputs.to_vec(),
+            })
+    };
+    let expected = ContextSourceRevision::Current(revision);
+    let cached = key
+        .as_ref()
+        .and_then(|key| session.context_cache.lookup(key));
+    let hit = cached.is_some();
+    let ContextRead {
+        fragments,
+        revision,
+    } = match cached {
+        Some(fragments) => ContextRead {
+            fragments,
+            revision: expected,
+        },
+        None => source.read_context(request).await,
+    };
+    if revision != expected
+        || !fragments.iter().all(|fragment| {
+            fragment.digest == ContentDigest::of(fragment.body.as_bytes())
+                && outputs.iter().any(|output| {
+                    output.label == fragment.label.as_str()
+                        && output.section == fragment.section.as_str()
+                        && output.trust == fragment.trust
+                })
+        })
+        || source.context_revision(request) != expected
+    {
+        session.context_cache.invalidate(&weak);
+        tracing::debug!(provider = source.namespace(), "context.source_changed");
+        return None;
+    }
+    if hit {
+        tracing::debug!(provider = source.namespace(), "context.source_cache_hit");
+    } else if let Some(key) = key {
+        session.context_cache.insert(key, &fragments);
+    }
+    Some(fragments)
+}

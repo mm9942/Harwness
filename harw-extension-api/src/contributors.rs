@@ -117,6 +117,87 @@ pub trait ToolProvider: Send + Sync {
     }
 }
 
+/// A complete description of one possible output of a context source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextOutput {
+    pub label: &'static str,
+    pub section: &'static str,
+    pub trust: TrustClass,
+}
+
+impl ContextOutput {
+    /// An output emitted through the v1 fragment bridge.
+    #[must_use]
+    pub const fn legacy(label: &'static str) -> Self {
+        Self {
+            label,
+            section: harw_context::ceiling::LEGACY_V1_SECTION,
+            trust: TrustClass::Data,
+        }
+    }
+}
+
+/// The round's allowed projection. None preserves an undeclared source's
+/// normal behavior. The final assembler still applies all context limits.
+pub struct ContextReadRequest<'a> {
+    pub input: &'a TurnInputContext,
+    pub outputs: Option<&'a [ContextOutput]>,
+    pub user_query: Option<&'a str>,
+}
+
+impl ContextReadRequest<'_> {
+    #[must_use]
+    pub fn wants(&self, label: &str) -> bool {
+        self.outputs
+            .is_none_or(|outputs| outputs.iter().any(|output| output.label == label))
+    }
+}
+
+/// Result of a live read-only revision check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextSourceRevision {
+    /// The provider uses the existing per-round read contract.
+    Unversioned,
+    /// The source is unavailable, revoked, or cannot establish its revision.
+    Unavailable,
+    /// Coherent source snapshot, including every dependency used by the projection.
+    Current(harw_types::ContentDigest),
+}
+
+/// A projection together with the revision of the actual snapshot used to build it.
+pub struct ContextRead {
+    pub fragments: Vec<harw_context::Fragment>,
+    pub revision: ContextSourceRevision,
+}
+
+impl ContextRead {
+    /// Convert legacy fragments without changing their trust, cost, or digest.
+    #[must_use]
+    pub fn from_v1(
+        fragments: impl IntoIterator<Item = ContextFragment>,
+        revision: ContextSourceRevision,
+    ) -> Self {
+        let fragments = fragments
+            .into_iter()
+            .filter_map(|fragment| {
+                let normalized = if fragment.label.is_empty() {
+                    ContextFragment {
+                        label: V1_UNLABELED.to_owned(),
+                        ..fragment
+                    }
+                } else {
+                    fragment
+                };
+                fragment_from_v1(&normalized, V1_BRIDGE_TIMESTAMP).ok()
+            })
+            .collect();
+        Self {
+            fragments,
+            revision,
+        }
+    }
+}
+
 /// Reichert Turn-Input mit Kontext an.
 pub trait ContextProvider: Send + Sync {
     fn contribute<'a>(&'a self, ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>>;
@@ -127,6 +208,43 @@ pub trait ContextProvider: Send + Sync {
     /// Providers declaring labels must not emit anything outside this set.
     fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
         None
+    }
+
+    /// Complete, exact labels, sections, and trust classes for a projectable
+    /// source. An incomplete or dynamic source must leave this as None.
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        None
+    }
+
+    /// Probe a versioned source without effects or a cached authorization.
+    /// Opting in requires a complete output declaration, a matching revision
+    /// from `read_context`, and a live read and access check on each call.
+    /// The revision must bind all source and policy dependencies, including
+    /// external edits and revocation where applicable.
+    fn context_revision(&self, _request: &ContextReadRequest<'_>) -> ContextSourceRevision {
+        ContextSourceRevision::Unversioned
+    }
+
+    /// Reuse a versioned pure projection across turns in the same scope.
+    /// By default versioned results are reusable only for the same turn.
+    /// Cross-turn implementations must be independent of turn ID, query,
+    /// metadata, and history, or bind those dependencies in their revision.
+    fn context_reusable_across_turns(&self) -> bool {
+        false
+    }
+
+    /// Read the requested projection. The default retains the existing v2
+    /// behavior. A versioned source returns the revision of these exact bytes.
+    fn read_context<'a>(
+        &'a self,
+        request: &'a ContextReadRequest<'a>,
+    ) -> ExtFuture<'a, ContextRead> {
+        Box::pin(async move {
+            ContextRead {
+                fragments: self.contribute_v2(request.input).await,
+                revision: ContextSourceRevision::Unversioned,
+            }
+        })
     }
 
     /// Der Namensraum, unter dem dieser Provider Kontext liefert.
@@ -276,31 +394,12 @@ pub trait ContextProvider: Send + Sync {
         &'a self,
         ctx: &'a TurnInputContext,
     ) -> ExtFuture<'a, Vec<harw_context::Fragment>> {
-        let legacy = self.contribute(ctx);
         Box::pin(async move {
-            legacy
-                .await
-                .iter()
-                .filter_map(|fragment| {
-                    // Ein leeres Label ist in v1 zulässig; `FragmentLabel::try_new`
-                    // weist es zurück. Ohne diese Normalisierung verschwände ein
-                    // solches Fragment **spurlos** — der alte Sammelpfad in
-                    // `harw_core::turn_loop::gather_context` hat es dagegen seit
-                    // jeher unter `"unlabeled"` durchgereicht und nur gegen die
-                    // Aktivierung geprüft. Eine Brücke darf das Verhalten nicht
-                    // stillschweigend verschärfen: ein verworfenes Fragment ist von
-                    // einem nie beigesteuerten nicht zu unterscheiden.
-                    let normalized = if fragment.label.is_empty() {
-                        ContextFragment {
-                            label: V1_UNLABELED.to_owned(),
-                            content: fragment.content.clone(),
-                        }
-                    } else {
-                        fragment.clone()
-                    };
-                    fragment_from_v1(&normalized, V1_BRIDGE_TIMESTAMP).ok()
-                })
-                .collect()
+            ContextRead::from_v1(
+                self.contribute(ctx).await,
+                ContextSourceRevision::Unversioned,
+            )
+            .fragments
         })
     }
 }

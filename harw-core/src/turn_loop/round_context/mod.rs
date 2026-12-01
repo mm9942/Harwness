@@ -203,6 +203,36 @@ impl RoundBudget {
     }
 }
 
+pub(super) struct RoundContext {
+    revisions: retrieval::ContextRevisions,
+    gathered_facts: Option<Vec<crate::context_ledger_hook::FragmentFacts>>,
+    selected_facts: Option<Vec<crate::context_ledger_hook::FragmentFacts>>,
+}
+
+impl RoundContext {
+    pub(super) fn before_dispatch(
+        self,
+        session: &AgentSession,
+        input: &TurnInputContext,
+        request: &ModelRequest,
+    ) -> CoreResult<()> {
+        self.revisions.verify(session, input)?;
+        if let (Some(ledger), Some(facts)) =
+            (session.context_ledger(), self.gathered_facts.as_deref())
+        {
+            crate::context_ledger_hook::record_turn(
+                ledger.as_ref(),
+                session.id().as_str(),
+                input.turn_id.as_str(),
+                facts,
+                &request.context_assembly,
+                self.selected_facts.as_deref(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Baut den Model-Request einer Runde: Context, Instructions, Tools,
 /// Delegationsziele, Kontextmontage und alle Request-Optionen.
 ///
@@ -232,8 +262,15 @@ pub(super) async fn assemble_round_request(
     total_usage: &harw_types::TokenUsage,
     continuation: Option<&str>,
     max_output_override: Option<u64>,
-) -> CoreResult<ModelRequest> {
-    let mut fragments = gather_context(session, ctx).await;
+) -> CoreResult<Option<(ModelRequest, RoundContext)>> {
+    let retrieval::Gathered {
+        mut fragments,
+        revisions,
+    } = tokio::select! {
+        biased;
+        _ = control.cancel_token().cancelled() => return Ok(None),
+        gathered = retrieval::gather(session, ctx) => gathered,
+    };
     if let Some(instruction) = continuation {
         match continuation_fragment(instruction) {
             Some(fragment) => fragments.push(fragment),
@@ -395,20 +432,16 @@ pub(super) async fn assemble_round_request(
             tracing::debug!(%label, "skills.triggered.omitted");
         }
     }
-    if let (Some(ledger), Some(facts)) = (session.context_ledger(), ledger_facts.as_deref()) {
-        crate::context_ledger_hook::record_turn(
-            ledger.as_ref(),
-            session.id().as_str(),
-            turn_id.as_str(),
-            facts,
-            &request.context_assembly,
-            assembled.selected_facts.as_deref(),
-        );
-    }
-    Ok(match stream_sink_for_round(session, turn_id, total_usage) {
+    let round_context = RoundContext {
+        revisions,
+        gathered_facts: ledger_facts,
+        selected_facts: assembled.selected_facts,
+    };
+    let request = match stream_sink_for_round(session, turn_id, total_usage) {
         Some(sink) => request.with_stream_sink(sink),
         None => request,
-    })
+    };
+    Ok(Some((request, round_context)))
 }
 
 /// Bereitet die getriggerten Skill-Auszüge einer Runde vor (PL-95 S3).

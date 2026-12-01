@@ -1,0 +1,239 @@
+use super::*;
+use harw_context::{ContextBudgetSpec, ContextCeiling, SectionName, TrustClass};
+use harw_context_ledger::{LedgerKind, MemoryLedger};
+use harw_extension_api::contributors::{
+    ContextOutput, ContextProvider, ContextRead, ContextReadRequest, ContextSourceRevision,
+};
+use harw_extension_api::{ContextFragment, ExtFuture};
+use harw_types::{ContentDigest, ModelId, ProviderId};
+
+const LABEL: &str = "test.pure_context";
+const BODY: &str = "PURE_CONTEXT_PROJECTION_MARKER";
+
+#[derive(Default)]
+struct VersionedContext {
+    reads: AtomicUsize,
+    probes: AtomicUsize,
+    revoked: AtomicBool,
+    revoke_at_probe: AtomicUsize,
+    generation: AtomicUsize,
+    across_turns: bool,
+    block_read: AtomicBool,
+    started: tokio::sync::Notify,
+}
+
+impl VersionedContext {
+    fn revision(&self) -> ContextSourceRevision {
+        if self.revoked.load(Ordering::SeqCst) {
+            ContextSourceRevision::Unavailable
+        } else {
+            let generation = self.generation.load(Ordering::SeqCst);
+            ContextSourceRevision::Current(ContentDigest::of(&generation.to_le_bytes()))
+        }
+    }
+}
+
+impl ContextProvider for VersionedContext {
+    fn contribute<'a>(&'a self, _: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        Some(&[ContextOutput::legacy(LABEL)])
+    }
+
+    fn context_revision(&self, _: &ContextReadRequest<'_>) -> ContextSourceRevision {
+        let probes = self.probes.fetch_add(1, Ordering::SeqCst) + 1;
+        if probes == self.revoke_at_probe.load(Ordering::SeqCst) {
+            self.revoked.store(true, Ordering::SeqCst);
+        }
+        self.revision()
+    }
+
+    fn context_reusable_across_turns(&self) -> bool {
+        self.across_turns
+    }
+
+    fn read_context<'a>(
+        &'a self,
+        request: &'a ContextReadRequest<'a>,
+    ) -> ExtFuture<'a, ContextRead> {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let revision = self.revision();
+            if self.block_read.load(Ordering::SeqCst) {
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let fragment = request.wants(LABEL).then(|| ContextFragment {
+                label: LABEL.to_owned(),
+                content: BODY.to_owned(),
+            });
+            ContextRead::from_v1(fragment, revision)
+        })
+    }
+}
+
+fn session_with_source(source: Arc<VersionedContext>, id: SessionId) -> TestResult<AgentSession> {
+    let mut spawn = test_spawn_context()?;
+    spawn.ceiling = Some(ContextCeiling {
+        sections: [SectionName::try_new(
+            harw_context::ceiling::LEGACY_V1_SECTION,
+        )?]
+        .into(),
+        max_trust: TrustClass::Data,
+        budget: ContextBudgetSpec {
+            total: harw_lens_types::BudgetSpec { total: 1024 },
+            per_section: Default::default(),
+        },
+    });
+    let (events, _) = mpsc::unbounded_channel();
+    let registry = ExtensionRegistryBuilder::default()
+        .context_provider(source)
+        .map_err(ctx("register versioned context"))?
+        .build();
+    Ok(
+        AgentSession::new_with_id(id, AgentRole::Assistant, None, registry, events)
+            .with_spawn_context(spawn)
+            .with_context_cache_provenance(
+                std::path::PathBuf::from("trusted-profile"),
+                Some(ProviderId::from("fixture-provider")),
+                Some(ModelId::from("fixture-model")),
+            ),
+    )
+}
+
+#[derive(Default)]
+struct ContextWire(Mutex<Vec<Option<String>>>);
+
+impl ModelProvider for ContextWire {
+    fn respond<'a>(&'a self, request: ModelRequest) -> crate::model::ModelFuture<'a> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.data_block);
+        Box::pin(async { Ok(crate::model::ModelResponse::text("answer")) })
+    }
+}
+
+#[tokio::test]
+async fn versioned_context_cache_hit_and_revision_replacement_at_model_boundary() -> TestResult {
+    let source = Arc::new(VersionedContext {
+        across_turns: true,
+        ..Default::default()
+    });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    let ledger = Arc::new(MemoryLedger::new());
+    session = session.with_context_ledger(Some(ledger.clone()));
+    let wire = ContextWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+
+    for query in ["a first turn", "a changed query", "source revision changed"] {
+        if query == "source revision changed" {
+            source.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        assert!(matches!(
+            run_turn(&mut session, &wire, &store, TurnInput::user(query)).await?,
+            TurnOutcome::Completed
+        ));
+    }
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(source.probes.load(Ordering::SeqCst), 9);
+    let requests = wire.0.lock().map_err(ctx("read provider requests"))?;
+    assert_eq!(requests.len(), 3);
+    for request in requests.iter() {
+        let block = request
+            .as_deref()
+            .ok_or(TestError::Missing("model data block"))?;
+        assert_eq!(block.matches(BODY).count(), 1);
+    }
+    let entries = ledger.entries();
+    assert_eq!(entries.len(), 3);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.label == LABEL && entry.kind == LedgerKind::Offered)
+    );
+    assert_ne!(entries[0].turn_id, entries[1].turn_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_context_revoked_after_assembly_never_reaches_model_or_ledger() -> TestResult {
+    let source = Arc::new(VersionedContext {
+        across_turns: true,
+        ..Default::default()
+    });
+    let mut session = session_with_source(source.clone(), SessionId::new())?;
+    let ledger = Arc::new(MemoryLedger::new());
+    session = session.with_context_ledger(Some(ledger.clone()));
+    let wire = ContextWire::default();
+    let store = crate::state_store::InMemoryStateStore::new();
+    run_turn(&mut session, &wire, &store, TurnInput::user("seed cache")).await?;
+    source.revoke_at_probe.store(6, Ordering::SeqCst);
+
+    let result = run_turn(&mut session, &wire, &store, TurnInput::user("revoked")).await;
+    assert!(
+        matches!(result, Err(CoreError::TurnRejected(message)) if message.contains("Context source changed"))
+    );
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(wire.0.lock().map_err(ctx("read sent requests"))?.len(), 1);
+    assert_eq!(ledger.entries().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn context_reuse_is_scoped_by_turn_identity_mode_model_and_activation() -> TestResult {
+    let source = Arc::new(VersionedContext::default());
+    let id = SessionId::new();
+    let mut session = session_with_source(source.clone(), id.clone())?;
+    let input = |turn_id| TurnInputContext {
+        session_id: id.clone(),
+        turn_id,
+        metadata: serde_json::Value::Null,
+    };
+    let first = input(TurnId::new());
+    let second = input(TurnId::new());
+    assert_eq!(gather_context(&session, &first).await.len(), 1);
+    assert_eq!(gather_context(&session, &first).await.len(), 1);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(gather_context(&session, &second).await.len(), 1);
+    session.set_mode(crate::mode::InteractionMode::Plan);
+    assert_eq!(gather_context(&session, &second).await.len(), 1);
+    session.set_active_provider(Some(ProviderId::from("other-provider")));
+    session.set_active_model(Some(ModelId::from("other-model")));
+    assert_eq!(gather_context(&session, &second).await.len(), 1);
+    session.activation_mut().disable_context(LABEL);
+    assert!(gather_context(&session, &second).await.is_empty());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 4);
+
+    // Rebuilding a session with the same storage ID cannot reuse the old cache.
+    let rebuilt = session_with_source(source.clone(), id)?;
+    assert_eq!(gather_context(&rebuilt, &second).await.len(), 1);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_projection_does_not_publish_partial_cache_entry() -> TestResult {
+    let source = Arc::new(VersionedContext::default());
+    let session = session_with_source(source.clone(), SessionId::new())?;
+    let input = TurnInputContext {
+        session_id: session.id().clone(),
+        turn_id: TurnId::new(),
+        metadata: serde_json::Value::Null,
+    };
+    source.block_read.store(true, Ordering::SeqCst);
+    {
+        let mut gather = std::pin::pin!(gather_context(&session, &input));
+        tokio::select! {
+            _ = source.started.notified() => {}
+            _ = &mut gather => return Err(TestError::Unexpected("blocked read completed".to_owned())),
+        }
+    }
+    source.block_read.store(false, Ordering::SeqCst);
+    assert_eq!(gather_context(&session, &input).await.len(), 1);
+    assert_eq!(gather_context(&session, &input).await.len(), 1);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+    Ok(())
+}

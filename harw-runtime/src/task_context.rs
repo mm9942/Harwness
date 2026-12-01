@@ -44,6 +44,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use harw_explorer::{ExplorerIndex, ExplorerOptions, Project, Relation, RelationKind};
+use harw_extension_api::contributors::{
+    ContextOutput, ContextRead, ContextReadRequest, ContextSourceRevision,
+};
 use harw_extension_api::{ContextFragment, ContextProvider, ExtFuture, TurnInputContext};
 
 /// Label des Repository-Überblick-Fragments.
@@ -195,6 +198,29 @@ impl ContextProvider for RepoTreeContextProvider {
                 }],
                 None => Vec::new(),
             }
+        })
+    }
+
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        Some(&[ContextOutput::legacy(REPO_TREE_LABEL)])
+    }
+
+    fn read_context<'a>(
+        &'a self,
+        request: &'a ContextReadRequest<'a>,
+    ) -> ExtFuture<'a, ContextRead> {
+        Box::pin(async move {
+            let fragment = if request.wants(REPO_TREE_LABEL) {
+                // A top-level mtime/TTL cannot establish nested tree and
+                // ignore-rule freshness for a normal model request.
+                build_overview(&self.root).map(|content| ContextFragment {
+                    label: REPO_TREE_LABEL.to_owned(),
+                    content,
+                })
+            } else {
+                None
+            };
+            ContextRead::from_v1(fragment, ContextSourceRevision::Unversioned)
         })
     }
 
@@ -498,6 +524,33 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(!second.contains("added_later"), "{second}");
+        Ok(())
+    }
+
+    #[test]
+    fn model_projection_reads_nested_changes_even_with_a_legacy_ttl() -> TestResult {
+        let dir = fixture()?;
+        let provider = RepoTreeContextProvider::with_refresh_interval(
+            dir.path().to_path_buf(),
+            Duration::from_secs(3600),
+        );
+        let input = TurnInputContext::default();
+        let legacy = block_on(provider.contribute(&input));
+        assert!(!content_of(&legacy)?.contains("new-child.txt"));
+        std::fs::write(dir.path().join("crates/core/new-child.txt"), "added")?;
+
+        let request = ContextReadRequest {
+            input: &input,
+            outputs: None,
+            user_query: None,
+        };
+        let current = block_on(provider.read_context(&request));
+        assert!(
+            current
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("new-child.txt"))
+        );
         Ok(())
     }
 

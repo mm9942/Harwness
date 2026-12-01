@@ -45,13 +45,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use harw_extension_api::contributors::{ContextProvider, ExtFuture};
+use harw_extension_api::contributors::{
+    ContextOutput, ContextProvider, ContextRead, ContextReadRequest, ContextSourceRevision,
+    ExtFuture,
+};
 use harw_extension_api::types::{ContextFragment, TurnInputContext};
 use harw_extension_api::{
     ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, ToolName, ToolOutput,
     ToolSpec,
 };
-use harw_knowledge::workbench::{self, DigestOptions, WorkbenchScope};
+use harw_knowledge::workbench::{self, DigestOptions, Workbench, WorkbenchScope};
 use harw_knowledge::{AgentId, KnowledgeStore};
 use harw_tools::args::parse_args;
 use harw_tools::schema_helpers::{object_schema_all_required, string_property};
@@ -523,6 +526,53 @@ impl ContextProvider for WorkbenchContextProvider {
         })
     }
 
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        Some(&[ContextOutput::legacy(WORKBENCH_CONTEXT_NAMESPACE)])
+    }
+
+    fn context_revision(&self, request: &ContextReadRequest<'_>) -> ContextSourceRevision {
+        let scope = WorkbenchScope::Session(request.input.session_id.as_str().to_owned());
+        match workbench::read_context_snapshot(&self.store, &scope) {
+            Ok(snapshot) => ContextSourceRevision::Current(snapshot.revision()),
+            Err(error) => {
+                tracing::debug!(%error, "workbench.context.load_failed");
+                ContextSourceRevision::Unavailable
+            }
+        }
+    }
+
+    fn context_reusable_across_turns(&self) -> bool {
+        true
+    }
+
+    fn read_context<'a>(
+        &'a self,
+        request: &'a ContextReadRequest<'a>,
+    ) -> ExtFuture<'a, ContextRead> {
+        Box::pin(async move {
+            let scope = WorkbenchScope::Session(request.input.session_id.as_str().to_owned());
+            let projection =
+                workbench::read_context_snapshot(&self.store, &scope).and_then(|snapshot| {
+                    let revision = ContextSourceRevision::Current(snapshot.revision());
+                    let bench = snapshot.into_workbench(scope)?;
+                    Ok((revision, bench))
+                });
+            match projection {
+                Ok((revision, bench)) => {
+                    let fragment = request
+                        .wants(WORKBENCH_CONTEXT_NAMESPACE)
+                        .then(|| render_workbench_context(&bench))
+                        .flatten();
+                    ContextRead::from_v1(fragment, revision)
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "workbench.context.load_failed");
+                    ContextRead::from_v1(None, ContextSourceRevision::Unavailable)
+                }
+            }
+        })
+    }
+
     fn namespace(&self) -> &'static str {
         WORKBENCH_CONTEXT_NAMESPACE
     }
@@ -538,9 +588,13 @@ fn workbench_context_fragment(store: &KnowledgeStore, session_id: &str) -> Optio
             return None;
         }
     };
+    render_workbench_context(&bench)
+}
+
+fn render_workbench_context(bench: &Workbench) -> Option<ContextFragment> {
     const HEADER: &str = "Werkbank dieser Sitzung (workbench.show für Details):\n";
     let body = workbench::digest(
-        &bench,
+        bench,
         DigestOptions {
             max_bytes: WORKBENCH_CONTEXT_MAX_BYTES.saturating_sub(HEADER.len()),
             notes_lines: 0,
@@ -842,6 +896,78 @@ mod tests {
         assert!(!fragment.content.contains("nicht im Kontext"));
         assert!(fragment.content.len() <= WORKBENCH_CONTEXT_MAX_BYTES);
         assert!(workbench_context_fragment(&store, "s-2").is_none());
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn versioned_context_detects_same_size_same_mtime_edits() -> TestResult {
+        let store = temporary_store("context-revision")?;
+        let input = TurnInputContext::default();
+        let own = WorkbenchScope::Session(input.session_id.as_str().to_owned());
+        let provider = WorkbenchContextProvider::new(Arc::clone(&store));
+        let request = ContextReadRequest {
+            input: &input,
+            outputs: None,
+            user_query: None,
+        };
+        let empty = provider.context_revision(&request);
+        let author = AgentId::new("operator");
+        let time = jiff::Timestamp::now();
+        workbench::pin(&store, &own, &author, "/abs/one.rs", "", time).map_err(ctx("pin"))?;
+        let base = store.workbench_dir(&own.path_component());
+        let path = base.join("pinned/MANIFEST.md");
+
+        let before = provider.read_context(&request).await;
+        assert_ne!(before.revision, empty);
+        assert!(
+            before
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("/abs/one.rs"))
+        );
+        assert_eq!(before.revision, provider.context_revision(&request));
+        let modified = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .map_err(ctx("manifest mtime"))?;
+        let raw = std::fs::read_to_string(&path).map_err(ctx("manifest bytes"))?;
+        let edited = raw.replace("/abs/one.rs", "/abs/two.rs");
+        assert_eq!(raw.len(), edited.len());
+        std::fs::write(&path, &edited).map_err(ctx("edit manifest"))?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(modified)))
+            .map_err(ctx("restore manifest mtime"))?;
+        assert_eq!(
+            std::fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .map_err(ctx("new mtime"))?,
+            modified
+        );
+
+        let after = provider.read_context(&request).await;
+        assert_eq!(after.revision, provider.context_revision(&request));
+        assert_ne!(before.revision, after.revision);
+        assert!(
+            after
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("/abs/two.rs"))
+        );
+        assert!(
+            !after
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("/abs/one.rs"))
+        );
+
+        // Notes are an on-demand dependency and cannot change this projection.
+        workbench::append_note(&store, &own, &author, "private note", time).map_err(ctx("note"))?;
+        assert_eq!(after.revision, provider.context_revision(&request));
+        std::fs::remove_file(&path).map_err(ctx("remove manifest"))?;
+        assert_eq!(empty, provider.context_revision(&request));
+        assert!(provider.read_context(&request).await.fragments.is_empty());
         std::fs::remove_dir_all(store.root()).ok();
         Ok(())
     }

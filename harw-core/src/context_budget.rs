@@ -1105,7 +1105,7 @@ fn sort_key(fragment: &Fragment, is_must_include: bool) -> (u8, &str, u8, &str) 
 // fehlerhaftes Muster ist ein Problem der Definition, kein Montagefehler:
 // es wird verworfen und über `tracing::warn!` gemeldet statt die Montage
 // abzubrechen.
-fn parsed_selectors(raw: &[String], field: &'static str) -> Vec<Selector> {
+pub(crate) fn parsed_selectors(raw: &[String], field: &'static str) -> Vec<Selector> {
     raw.iter()
         .filter_map(|pattern| match Selector::try_new(pattern.clone()) {
             Ok(selector) => Some(selector),

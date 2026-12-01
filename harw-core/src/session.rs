@@ -191,6 +191,8 @@ pub struct AgentSession {
     pending_approval: Option<PendingApproval>,
     pending_handoff: Option<PendingHandoff>,
     spawn_context: Option<SpawnContext>,
+    pub(crate) context_cache: crate::turn_loop::retrieval::ContextCache,
+    pub(crate) context_cache_provenance: Option<crate::turn_loop::retrieval::CacheProvenance>,
     context_budget: ContextBudget,
     /// Reasoning-Effort-Level, das jeder Turn dieser Session an den Provider
     /// durchreicht. `None` lässt den Provider seinen Default wählen.
@@ -611,6 +613,8 @@ impl AgentSession {
             pending_approval: None,
             pending_handoff: None,
             spawn_context: None,
+            context_cache: crate::turn_loop::retrieval::ContextCache::default(),
+            context_cache_provenance: None,
             context_budget: ContextBudget::default(),
             reasoning_effort: None,
             active_model: None,
@@ -907,6 +911,24 @@ impl AgentSession {
     #[must_use]
     pub fn spawn_context(&self) -> Option<&SpawnContext> {
         self.spawn_context.as_ref()
+    }
+
+    /// Bind retrieval reuse to the trusted runtime's profile and effective
+    /// default model route. This is only cache provenance. The session's
+    /// live actor, authority and context ceiling still govern every read.
+    #[must_use]
+    pub fn with_context_cache_provenance(
+        mut self,
+        profile: std::path::PathBuf,
+        provider: Option<ProviderId>,
+        model: Option<ModelId>,
+    ) -> Self {
+        self.context_cache_provenance = Some(crate::turn_loop::retrieval::CacheProvenance {
+            profile,
+            provider,
+            model,
+        });
+        self
     }
 
     /// Overrides the model-visible context budget for this session. Durable

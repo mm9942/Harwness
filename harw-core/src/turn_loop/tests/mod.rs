@@ -1,5 +1,7 @@
 use super::*;
 
+mod retrieval;
+
 /// Test submitter: records every submitted child and answers with a fresh
 /// durable work id (stands in for the runtime's background executor).
 struct RecordingJobSubmitter {
@@ -879,7 +881,7 @@ async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
         turn_id: turn_id.clone(),
         metadata: serde_json::Value::Null,
     };
-    assemble_round_request(
+    let (request, round) = assemble_round_request(
         session,
         &input,
         &TurnControl::new(),
@@ -889,7 +891,10 @@ async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
         None,
     )
     .await
-    .map_err(ctx("assemble workflow request"))
+    .map_err(ctx("assemble workflow request"))?
+    .ok_or(TestError::Missing("uncancelled workflow request"))?;
+    round.before_dispatch(session, &input, &request)?;
+    Ok(request)
 }
 
 #[tokio::test]

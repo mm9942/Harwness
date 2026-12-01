@@ -167,7 +167,7 @@ pub const ALWAYS_AVAILABLE_TOOLS: &[&str] = &["skills.search", "skills.load"];
 /// act.enable_tool(ToolName::new("shell.exec"));
 /// assert!(act.is_tool_enabled(&ToolName::new("shell.exec")));
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionActivation {
     tool_profile: ToolProfile,
     /// Tools explicitly toggled off by this session (overrides profile allowlist).

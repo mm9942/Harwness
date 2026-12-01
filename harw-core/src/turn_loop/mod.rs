@@ -504,6 +504,7 @@ mod delegation;
 pub(crate) mod discovery;
 mod dispatch;
 mod persistence;
+pub(crate) mod retrieval;
 mod round_context;
 
 pub use api::{ApprovalResolution, TurnInput, TurnOutcome};
@@ -622,29 +623,7 @@ pub async fn gather_context(
     session: &AgentSession,
     ctx: &TurnInputContext,
 ) -> Vec<harw_context::Fragment> {
-    let activation = session.activation();
-    let mut fragments = Vec::new();
-    for provider in session.registry().context_providers() {
-        if provider.declared_fragment_labels().is_some_and(|labels| {
-            labels.iter().all(|label| !activation.is_context_enabled(label))
-        }) {
-            tracing::debug!(provider = provider.namespace(), "context.provider_disabled");
-            continue;
-        }
-        let contributed = provider.contribute_v2(ctx).await;
-        for fragment in contributed {
-            let label_str = fragment.label.as_str();
-            let filter_label = if label_str.is_empty() {
-                "unlabeled"
-            } else {
-                label_str
-            };
-            if activation.is_context_enabled(filter_label) {
-                fragments.push(fragment);
-            }
-        }
-    }
-    fragments
+    retrieval::gather(session, ctx).await.fragments
 }
 
 /// Höchstzahl der Wunsch-Tags, die [`wanted_tags`] aus einem Text liest.
@@ -3402,7 +3381,7 @@ async fn drive_turn(
         // gehen in diese Runde (die UIA-Wurzel bekommt ihre über die TUI).
         persist_background_results(session, store, Vec::new()).await?;
         let continuation = continuation_instruction;
-        let mut request = assemble_round_request(
+        let Some((mut request, mut round_context)) = assemble_round_request(
             session,
             ctx,
             &control,
@@ -3411,7 +3390,19 @@ async fn drive_turn(
             continuation,
             max_output_override,
         )
-        .await?;
+        .await?
+        else {
+            return cancel_turn(
+                session,
+                handle,
+                total_usage,
+                control
+                    .cancel_token()
+                    .reason()
+                    .unwrap_or(CancelReason::User),
+            )
+            .await;
+        };
 
         // 4b. Pre-flight-Wächter (Welle 3): geschätzte Request-Größe gegen
         // das Fenster des aktiven Modells. Droht der Request das Fenster zu
@@ -3450,7 +3441,7 @@ async fn drive_turn(
             {
                 last_compaction_tokens_after = Some(outcome.tokens_after);
             }
-            request = assemble_round_request(
+            let Some(reassembled) = assemble_round_request(
                 session,
                 ctx,
                 &control,
@@ -3459,7 +3450,20 @@ async fn drive_turn(
                 continuation,
                 max_output_override,
             )
-            .await?;
+            .await?
+            else {
+                return cancel_turn(
+                    session,
+                    handle,
+                    total_usage,
+                    control
+                        .cancel_token()
+                        .reason()
+                        .unwrap_or(CancelReason::User),
+                )
+                .await;
+            };
+            (request, round_context) = reassembled;
             estimated_tokens = crate::context_budget::estimate_request_tokens(
                 &request,
                 session.token_calibration(),
@@ -3493,19 +3497,6 @@ async fn drive_turn(
             history_items_dropped: u32::try_from(history_items_dropped).unwrap_or(u32::MAX),
             observed_usage: None,
         };
-        tracing::info!(
-            size_bytes = estimated_bytes,
-            estimated_tokens,
-            system_bytes = request_size.system_bytes,
-            instruction_bytes = request_size.instruction_bytes,
-            data_bytes = request_size.data_bytes,
-            history_bytes = request_size.history_bytes,
-            media_bytes = request_size.media_bytes,
-            tool_schema_bytes = request_size.tool_schema_bytes,
-            legacy_context_bytes = request_size.legacy_context_bytes,
-            "model.request"
-        );
-
         // Races the model call itself against `control`'s `CancelToken`
         // (W4a A-LOOP Moduldoku: "Der Modellaufruf selbst läuft gegen
         // `CancelToken::cancelled`"). `biased` ensures an already-cancelled
@@ -3530,8 +3521,23 @@ async fn drive_turn(
             result = crate::model::with_current_session(
                 respond_session,
                 control.retry_progress(),
-                async { model.respond(request).await },
-            ) => result,
+                async {
+                    round_context.before_dispatch(session, ctx, &request)?;
+                    tracing::info!(
+                        size_bytes = estimated_bytes,
+                        estimated_tokens,
+                        system_bytes = request_size.system_bytes,
+                        instruction_bytes = request_size.instruction_bytes,
+                        data_bytes = request_size.data_bytes,
+                        history_bytes = request_size.history_bytes,
+                        media_bytes = request_size.media_bytes,
+                        tool_schema_bytes = request_size.tool_schema_bytes,
+                        legacy_context_bytes = request_size.legacy_context_bytes,
+                        "model.request"
+                    );
+                    Ok::<_, CoreError>(model.respond(request).await)
+                },
+            ) => result?,
         };
         // `ModelError::Cancelled` can also surface from inside `respond()`
         // itself (a cancel-aware provider observed the token before this
