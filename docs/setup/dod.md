@@ -415,6 +415,16 @@ authorization. A missing terminal record leaves the outcome unresolved,
 including after the displayed deadline. A recovered execution receipt records historical execution.
 The 30-second hold may already have expired.
 
+Root can opt in to an independent early Thaw with
+`allow_early_thaw = true` in the Escalator policy and the Warden's own
+`thaw-cgroup` grant. The same dedicated approver runs
+`/usr/local/libexec/harw-dod/harw-dod-approve <spool-id> --thaw`.
+The helper displays the original Freeze approval and scheduled release
+before requesting separate administrator authentication. The Warden
+checks the exact original Freeze, live Cgroup identity and still-active
+timed hold before it thaws the Cgroup. It continues to own the automatic
+timer. Repeating the command retrieves the independently recorded Thaw receipt.
+
 The independent approver listener requires Linux socket-bound peer pidfds
 (`SO_PEERPIDFD`). This keeps the approval bound to the connecting process
 through confirmation and administrator authentication.

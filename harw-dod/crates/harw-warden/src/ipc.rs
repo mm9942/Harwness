@@ -243,8 +243,12 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
         Ok(Some(request_bytes)) => {
             // This branch is reached only after the existing kernel peer UID gate.
             if let Ok(query) = serde_json::from_slice::<FreezeReceiptQuery>(request_bytes) {
-                let receipt = warden.freeze_receipt(&query);
-                if let Err(error) = send_payload(connection, serde_json::to_vec(&receipt), false) {
+                let reply = if query.wants_timed_status() {
+                    serde_json::to_vec(&warden.timed_freeze_status(&query, jiff::Timestamp::now))
+                } else {
+                    serde_json::to_vec(&warden.freeze_receipt(&query))
+                };
+                if let Err(error) = send_payload(connection, reply, false) {
                     tracing::debug!(error = %error, "could not deliver the exact freeze receipt");
                 }
                 return;

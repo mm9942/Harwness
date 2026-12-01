@@ -186,9 +186,10 @@ use std::sync::Mutex;
 
 use harw_dod_warden_proto::{
     CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery, KeyRing,
-    VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply, WardenRequest,
-    WardenResponse,
+    TimedFreezeStatus, VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply,
+    WardenRequest, WardenResponse, thaw_binding,
 };
+use harw_types::{ApprovalActor, FindingId};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::action_ledger::{LedgerEntry, LedgerEvent};
@@ -572,8 +573,16 @@ impl Warden {
         if self.policy.violation(verified.action()).is_some() {
             return self.deny(verified.action(), Denial::PolicyDenied);
         }
+        let early_thaw = matches!(verified.action(), WardenAction::ThawCgroup { .. })
+            && verified.key_id().as_str() == "escalator";
+        if early_thaw && !self.valid_early_thaw(&verified, now) {
+            return self.deny(verified.action(), Denial::TargetChanged);
+        }
         match self.confirm_live_target(&verified) {
             Ok(TargetPresence::Live | TargetPresence::VanishedLift) => self.execute(&verified, now),
+            Ok(TargetPresence::StaleContainment) if early_thaw => {
+                self.deny(verified.action(), Denial::TargetChanged)
+            }
             Ok(TargetPresence::StaleContainment) => self.clear_stale_containment(&verified, now),
             Err(denial) => self.deny(verified.action(), denial),
         }
@@ -586,6 +595,95 @@ impl Warden {
             .actions()
             .freeze_receipt(query)
             .unwrap_or(FreezeReceipt::Unknown)
+    }
+
+    /// Looks up the exact original Freeze and its current state under the execution lock.
+    #[must_use]
+    pub fn timed_freeze_status(
+        &self,
+        query: &FreezeReceiptQuery,
+        clock: impl FnOnce() -> Timestamp,
+    ) -> TimedFreezeStatus {
+        let Ok(_guard) = self.enforcement.lock() else {
+            return TimedFreezeStatus::Unknown;
+        };
+        let Some(original) = query.expected().filter(|_| query.wants_timed_status()) else {
+            return TimedFreezeStatus::Unknown;
+        };
+        if self.freeze_receipt(query) != FreezeReceipt::Executed {
+            return TimedFreezeStatus::Unknown;
+        }
+        let nonce = hex::encode(&original.nonce);
+        match self.state.actions().exact_freeze_released(
+            &original.target,
+            &original.finding_id,
+            &nonce,
+        ) {
+            Ok(true) => return TimedFreezeStatus::Released,
+            Err(_) => return TimedFreezeStatus::Unknown,
+            Ok(false) => {}
+        }
+        self.active_freeze_hold(&original.target, &original.finding_id, &nonce, clock())
+            .map_or(TimedFreezeStatus::Unknown, |thaw_at| {
+                TimedFreezeStatus::Active { thaw_at }
+            })
+    }
+
+    fn valid_early_thaw(&self, verified: &VerifiedAuthorization, now: Timestamp) -> bool {
+        let ApprovalActor::Operator { id } = verified.approver() else {
+            return false;
+        };
+        let Some((requester, original_nonce)) = thaw_binding::scope(id) else {
+            return false;
+        };
+        let target = verified.target();
+        let finding = verified.finding_id();
+        let executed =
+            self.state
+                .actions()
+                .exact_freeze_executed(target, finding, original_nonce, requester);
+        executed.is_ok_and(|found| found)
+            && self
+                .state
+                .actions()
+                .exact_freeze_released(target, finding, original_nonce)
+                .is_ok_and(|released| !released)
+            && self
+                .active_freeze_hold(target, finding, original_nonce, now)
+                .is_some_and(|thaw_at| verified.expires_at() <= thaw_at)
+    }
+
+    fn active_freeze_hold(
+        &self,
+        target: &CgroupTarget,
+        finding: &FindingId,
+        freeze_nonce: &str,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let hold = self
+            .state
+            .holds()
+            .snapshot()
+            .ok()?
+            .into_iter()
+            .find(|hold| {
+                hold.target == *target
+                    && hold.finding_id == *finding
+                    && hold.nonce == freeze_nonce
+                    && hold.attempts == 0
+                    && now < hold.thaw_at
+            })?;
+        let ownership = self.state.containment().get(target.kernel_id).ok()??;
+        if ownership.target != *target
+            || !ownership.is_active()
+            || !ownership.owns_freeze_bit()
+            || self.observer.kernel_id(&target.path).ok() != Some(target.kernel_id)
+            || !self.markers.is_present(target.kernel_id).ok()?
+            || !self.freezer.freeze_requested(target).ok()?
+        {
+            return None;
+        }
+        Some(hold.thaw_at)
     }
 
     /// Thaws every hold due at `now` (and nothing else), then sweeps stale containments.
@@ -1679,8 +1777,9 @@ mod tests {
     use crate::state::WardenState;
     use crate::test_support::{TestError, TestResult, ctx, private_tempdir};
     use harw_dod_warden_proto::{
-        AuthorizationBody, CgroupKernelId, CgroupTarget, Denial, EscalationStage, KeyId, KeyRing,
-        ProofKey, ProofPolicy, SignedAuthorization, WardenAction, WardenRequest, WardenResponse,
+        AuthorizationBody, CgroupKernelId, CgroupTarget, Denial, EscalationStage, FreezeReceipt,
+        FreezeReceiptQuery, KeyId, KeyRing, ProofKey, ProofPolicy, SignedAuthorization,
+        TimedFreezeStatus, WardenAction, WardenRequest, WardenResponse, thaw_binding,
     };
     use harw_types::{ApprovalActor, CgroupId, FindingId};
     use jiff::Timestamp;
@@ -2130,6 +2229,180 @@ mod tests {
     }
 
     // -- Ausführung und Ledger ---------------------------------------------------
+
+    struct ObserveRecordedFreeze(RecordingExecutor);
+
+    impl CgroupFreezer for ObserveRecordedFreeze {
+        fn freeze(&self, target: &CgroupTarget) -> WardenResult<()> {
+            self.0.freeze(target)
+        }
+
+        fn freeze_requested(&self, target: &CgroupTarget) -> WardenResult<bool> {
+            Ok(self
+                .0
+                .calls()
+                .iter()
+                .rev()
+                .find_map(|call| match call {
+                    RecordedCall::Freeze(path) if path == &target.path => Some(true),
+                    RecordedCall::Thaw(path) if path == &target.path => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false))
+        }
+    }
+
+    fn escalator_warden(fixture: &Fixture) -> TestResult<Warden> {
+        let mut parts = fixture.parts(
+            ring(&[("escalator", KEY_OLD)])?,
+            all_actions_policy(&["harw.slice"], DenyList::builtin())?,
+        )?;
+        parts.freezer = Box::new(ObserveRecordedFreeze(fixture.calls.clone()));
+        Ok(Warden::new(parts))
+    }
+
+    fn signed_early_thaw(freeze_nonce: &str, nonce: u8) -> TestResult<AuthorizationBody> {
+        let action = thaw()?;
+        let mut release = body(&action, EscalationStage::RuleTriggered, None, nonce)?;
+        let id = thaw_binding::operator_id(1002, freeze_nonce, &"ab".repeat(32))
+            .ok_or(TestError::Missing("early thaw binding"))?;
+        release.approver = ApprovalActor::Operator { id };
+        release.expires_at = at(20)?;
+        Ok(release)
+    }
+
+    #[test]
+    fn test_early_thaw_releases_exact_durable_freeze_after_warden_restart() -> TestResult {
+        let fixture = Fixture::new()?;
+        let mut original = body(&freeze()?, EscalationStage::RuleTriggered, Some(30), 42)?;
+        original.approver = ApprovalActor::Operator {
+            id: format!("polkit-requester:uid:1002:proposal:{}", "ab".repeat(32)),
+        };
+        let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+        let status = FreezeReceiptQuery::timed_status(original.clone());
+        {
+            let warden = escalator_warden(&fixture)?;
+            assert!(executed(&warden.handle(&freeze, at(0)?)));
+        }
+        let warden = escalator_warden(&fixture)?;
+        let now = at(1)?;
+        assert_eq!(
+            warden.timed_freeze_status(&status, || now),
+            TimedFreezeStatus::Active { thaw_at: at(30)? }
+        );
+        let wrong = signed_early_thaw(&"2b".repeat(16), 61)?;
+        let wrong = signed(KEY_OLD, "escalator", &wrong.action, wrong.clone())?;
+        assert_eq!(
+            denied(&warden.handle(&wrong, now)),
+            Some(Denial::TargetChanged)
+        );
+        let generic = body(&thaw()?, EscalationStage::RuleTriggered, None, 63)?;
+        let generic = signed(KEY_OLD, "escalator", &generic.action, generic.clone())?;
+        assert_eq!(
+            denied(&warden.handle(&generic, now)),
+            Some(Denial::TargetChanged)
+        );
+        let mut wrong_requester = signed_early_thaw(&"2a".repeat(16), 64)?;
+        wrong_requester.approver = ApprovalActor::Operator {
+            id: thaw_binding::operator_id(1003, &"2a".repeat(16), &"ab".repeat(32))
+                .ok_or(TestError::Missing("other requester"))?,
+        };
+        let wrong_requester = signed(
+            KEY_OLD,
+            "escalator",
+            &wrong_requester.action,
+            wrong_requester.clone(),
+        )?;
+        assert_eq!(
+            denied(&warden.handle(&wrong_requester, now)),
+            Some(Denial::TargetChanged)
+        );
+        assert_eq!(
+            fixture.calls.calls(),
+            vec![RecordedCall::Freeze(cgroup(JOB)?)]
+        );
+
+        let release = signed_early_thaw(&"2a".repeat(16), 62)?;
+        let receipt = FreezeReceiptQuery::new(release.clone());
+        let approved = signed(KEY_OLD, "escalator", &release.action, release.clone())?;
+        assert!(executed(&warden.handle(&approved, now)));
+        assert_eq!(warden.freeze_receipt(&receipt), FreezeReceipt::Executed);
+        assert_eq!(
+            warden.timed_freeze_status(&status, || now),
+            TimedFreezeStatus::Released
+        );
+        assert!(
+            warden
+                .state()
+                .holds()
+                .snapshot()
+                .map_err(ctx("hold removed"))?
+                .is_empty()
+        );
+        warden.expire_holds(at(31)?);
+        assert_eq!(
+            fixture.calls.calls(),
+            vec![
+                RecordedCall::Freeze(cgroup(JOB)?),
+                RecordedCall::Thaw(cgroup(JOB)?)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_expired_or_replaced_hold_cannot_authorize_early_thaw() -> TestResult {
+        for replaced in [false, true] {
+            let fixture = Fixture::new()?;
+            let warden = escalator_warden(&fixture)?;
+            let mut original = body(&freeze()?, EscalationStage::RuleTriggered, Some(30), 42)?;
+            original.approver = ApprovalActor::Operator {
+                id: format!("polkit-requester:uid:1002:proposal:{}", "ab".repeat(32)),
+            };
+            let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+            assert!(executed(&warden.handle(&freeze, at(0)?)));
+            let now = if replaced {
+                fixture
+                    .observer
+                    .set(&cgroup(JOB)?, kernel_id(KERNEL_ID + 1)?);
+                at(1)?
+            } else {
+                at(30)?
+            };
+            let query = FreezeReceiptQuery::timed_status(original);
+            assert_eq!(
+                warden.timed_freeze_status(&query, || now),
+                TimedFreezeStatus::Unknown
+            );
+            let mut release = signed_early_thaw(&"2a".repeat(16), 61)?;
+            // This proof itself still passes its TTL check in the expired-hold case.
+            release.expires_at = at(40)?;
+            let release = signed(KEY_OLD, "escalator", &release.action, release.clone())?;
+            assert_eq!(
+                denied(&warden.handle(&release, now)),
+                Some(Denial::TargetChanged)
+            );
+            assert_eq!(
+                fixture.calls.calls(),
+                vec![RecordedCall::Freeze(cgroup(JOB)?)]
+            );
+            if !replaced {
+                warden.expire_holds(now);
+                assert_eq!(
+                    warden.timed_freeze_status(&query, || now),
+                    TimedFreezeStatus::Released
+                );
+                assert_eq!(
+                    fixture.calls.calls(),
+                    vec![
+                        RecordedCall::Freeze(cgroup(JOB)?),
+                        RecordedCall::Thaw(cgroup(JOB)?)
+                    ]
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_pending_freeze_stays_unknown_across_backward_clock_step() -> TestResult {

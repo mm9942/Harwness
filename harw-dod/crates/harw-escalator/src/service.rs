@@ -15,8 +15,8 @@ use harw_dod_signals::{Hardness, Severity};
 use harw_dod_warden::trust::{FileSecrecy, TrustRules, read_trusted_file};
 use harw_dod_warden_proto::{
     AuthorizationBody, CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery,
-    KeyId, ProofKey, SignedAuthorization, WARDEN_PROTOCOL_VERSION, WardenAction, WardenReply,
-    WardenRequest, WardenResponse,
+    KeyId, ProofKey, SignedAuthorization, TimedFreezeStatus, WARDEN_PROTOCOL_VERSION, WardenAction,
+    WardenReply, WardenRequest, WardenResponse, thaw_binding,
 };
 use harw_fsutil::{OpenMode, open_beneath, open_dir_nofollow};
 use harw_types::{ApprovalActor, CgroupId, ContentDigest};
@@ -27,8 +27,10 @@ use crate::authority::{
     ConsumedApproval, CurrentApproval, Identities, Peer, PendingApproval, parse_frozen,
     proof_expiry,
 };
-use crate::journal::{Authentication, Entry, Journal};
-use crate::wire::{self, Confirmation, Outcome, Proposal, Review, ReviewResponse};
+use crate::journal::{Authentication, Entry, Journal, JournalKey};
+use crate::wire::{
+    self, Action, Confirmation, OriginalFreeze, Outcome, Proposal, Review, ReviewResponse,
+};
 
 const POLICY: &str = "/etc/harw-dod/escalator.toml";
 const ENABLED: &str = "/etc/harw-dod/escalator.enable";
@@ -53,6 +55,8 @@ struct PolicyFile {
     warden_uid: u32,
     spool_gid: u32,
     cgroup: String,
+    #[serde(default)]
+    allow_early_thaw: bool,
 }
 
 struct Policy {
@@ -151,11 +155,12 @@ pub fn run() -> Result<()> {
     let key = proof_key(effective)?;
     let journal = Journal::new(base);
     let recover_until = Instant::now() + Duration::from_secs(3);
-    for (digest, entry) in journal.entries()? {
+    for (key, entry) in journal.entries()? {
         if Instant::now() >= recover_until {
             break;
         }
-        reconcile(&journal, digest, &entry, &policy);
+        reconcile(&journal, key, &entry, &policy);
+        settle_hold(&journal, key, &entry, &policy);
     }
     for incoming in socket.incoming() {
         let stream = incoming?;
@@ -225,53 +230,95 @@ fn serve(
     let spool_id = SpoolId::parse(&review.spool_id)
         .filter(|id| id.seq() != 0)
         .ok_or_else(denied)?;
-    if let Some(entry) = journal.get(spool_id.digest())? {
+    let journal_key = JournalKey {
+        digest: spool_id.digest(),
+        action: review.action,
+    };
+    if let Some(entry) = journal.get(journal_key)? {
         let outcome = if entry.requester_uid == peer.uid && entry.spool_id == review.spool_id {
-            reconcile(journal, spool_id.digest(), &entry, &policy)
+            reconcile(journal, journal_key, &entry, &policy)
         } else {
             Outcome::Denied
         };
         wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
         return Ok(outcome);
     }
-    if journal.retired_unresolved(&review.spool_id, peer.uid)? {
+    if journal.retired_unresolved(&review.spool_id, peer.uid, review.action)? {
         let outcome = Outcome::RetiredUnresolved;
         wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
         return Ok(outcome);
     }
     require_enabled()?;
-    let spool =
-        VerifiedSpoolReader::open(Path::new(SPOOL), policy.ids.sentinel, policy.file.spool_gid)?;
-    let record = spool.get(&spool_id)?.ok_or_else(denied)?;
-    let now = Timestamp::now();
-    let target = record_target(&record, &policy, now)?;
-    if !journal.prepare(now.as_second(), record.observed_at().as_second())? {
-        wire::write_frame(
-            &mut &*stream,
-            &ReviewResponse::Receipt {
-                outcome: Outcome::Denied,
-            },
-        )?;
-        return Ok(Outcome::Denied);
+    let prepare_source = || -> Result<(ReviewSource, Observation)> {
+        let source = match review.action {
+            Action::Freeze => {
+                settle_old_holds(journal, &policy)?;
+                ReviewSource::Freeze(VerifiedSpoolReader::open(
+                    Path::new(SPOOL),
+                    policy.ids.sentinel,
+                    policy.file.spool_gid,
+                )?)
+            }
+            Action::Thaw if policy.file.allow_early_thaw => {
+                let freeze = JournalKey {
+                    digest: spool_id.digest(),
+                    action: Action::Freeze,
+                };
+                let original = journal
+                    .get(freeze)?
+                    .filter(|entry| {
+                        entry.requester_uid == peer.uid && entry.spool_id == review.spool_id
+                    })
+                    .ok_or_else(denied)?;
+                reconcile(journal, freeze, &original, &policy);
+                let entry = journal
+                    .get(freeze)?
+                    .filter(Entry::holds_original)
+                    .ok_or_else(denied)?;
+                ReviewSource::Thaw(Box::new(entry))
+            }
+            Action::Thaw => return Err(denied().into()),
+        };
+        let observation = source.observe(&spool_id, &policy, journal)?;
+        Ok((source, observation))
+    };
+    let (source, observation) = match prepare_source() {
+        Ok(result) => result,
+        Err(_) if review.action == Action::Thaw => {
+            let outcome = Outcome::Denied;
+            wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
+            return Ok(outcome);
+        }
+        Err(error) => return Err(error),
+    };
+    if !journal.prepare(
+        Timestamp::now().as_second(),
+        observation.target.first_seen.as_second(),
+        review.action,
+    )? {
+        let outcome = Outcome::Denied;
+        wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
+        return Ok(outcome);
     }
-    let proposal = proposal(&record, &target, &policy, peer, deadline)?;
+    let proposal = source.proposal(&observation, &policy, peer, deadline)?;
     let digest: ContentDigest = proposal.digest.parse()?;
     let pending = PendingApproval {
         peer,
         proposal_digest: *digest.as_bytes(),
-        record_digest: *record.digest().as_bytes(),
+        record_digest: *spool_id.digest().as_bytes(),
         policy_digest: *policy.digest.as_bytes(),
-        kernel_id: target.kernel_id.get(),
+        kernel_id: observation.target.kernel_id.get(),
         expires_at: proposal.expires_at,
     };
     let request = LiveReview {
         stream,
-        spool: &spool,
+        source,
         spool_id: &spool_id,
         admitted: &admitted,
         effective,
         deadline,
         digest,
+        journal,
     };
 
     wire::write_frame(
@@ -290,10 +337,17 @@ fn serve(
     }
     let authorized = polkit(&admitted, &proposal, stream, deadline)?;
     let outcome = match request.current() {
-        Ok((current, record, target, policy)) => {
+        Ok((current, observation, policy)) => {
             if let Some(grant) = pending.confirm(current, authorized) {
                 dispatch(
-                    key, journal, &request, &grant, &record, target, &policy, proposal, peer,
+                    key,
+                    &request,
+                    &grant,
+                    observation,
+                    &policy,
+                    proposal,
+                    peer,
+                    journal_key,
                 )?
             } else {
                 Outcome::Denied
@@ -305,35 +359,118 @@ fn serve(
     Ok(outcome)
 }
 
+enum ReviewSource {
+    Freeze(VerifiedSpoolReader),
+    Thaw(Box<Entry>),
+}
+
+struct Observation {
+    target: CgroupTarget,
+    record: Option<FindingRecord>,
+    original: Option<OriginalFreeze>,
+}
+
+impl ReviewSource {
+    fn observe(&self, id: &SpoolId, policy: &Policy, journal: &Journal) -> Result<Observation> {
+        match self {
+            Self::Freeze(spool) => {
+                let record = spool.get(id)?.ok_or_else(denied)?;
+                let target = record_target(&record, policy, Timestamp::now())?;
+                Ok(Observation {
+                    target,
+                    record: Some(record),
+                    original: None,
+                })
+            }
+            Self::Thaw(entry) => {
+                let target = entry.authorization.target.clone();
+                if !policy.file.allow_early_thaw || target.path != policy.cgroup {
+                    return Err(denied().into());
+                }
+                match timed_freeze_status(entry, policy)? {
+                    TimedFreezeStatus::Active { thaw_at }
+                        if thaw_at > Timestamp::now() && observed_frozen(&target, true)? =>
+                    {
+                        let original = OriginalFreeze {
+                            approval_digest: entry.proposal.digest.clone(),
+                            nonce: thaw_binding::nonce_hex(&entry.authorization.nonce),
+                            thaw_at,
+                        };
+                        Ok(Observation {
+                            target,
+                            record: None,
+                            original: Some(original),
+                        })
+                    }
+                    TimedFreezeStatus::Released => {
+                        mark_original_released(journal, id.digest(), entry)?;
+                        Err(denied().into())
+                    }
+                    _ => Err(denied().into()),
+                }
+            }
+        }
+    }
+
+    fn proposal(
+        &self,
+        observed: &Observation,
+        policy: &Policy,
+        peer: Peer,
+        deadline: Instant,
+    ) -> Result<Proposal> {
+        let mut view = match (self, &observed.record, &observed.original) {
+            (Self::Freeze(_), Some(record), None) => {
+                return proposal(record, &observed.target, policy, peer, deadline);
+            }
+            (Self::Thaw(prior), None, Some(original)) => {
+                let expiry = displayed_deadline(deadline)?.min(original.thaw_at.as_second());
+                if expiry <= Timestamp::now().as_second() {
+                    return Err(denied().into());
+                }
+                let mut view = prior.proposal.clone();
+                view.expires_at = expiry;
+                view.hold_secs = 0;
+                view.action = Action::Thaw;
+                view.original = Some(original.clone());
+                view
+            }
+            _ => return Err(denied().into()),
+        };
+        view.digest = proposal_digest(&view, policy.digest, peer)?.to_string();
+        Ok(view)
+    }
+}
+
 struct LiveReview<'a> {
     stream: &'a UnixStream,
-    spool: &'a VerifiedSpoolReader,
+    source: ReviewSource,
     spool_id: &'a SpoolId,
     admitted: &'a AdmittedPeer,
     effective: u32,
     deadline: Instant,
     digest: ContentDigest,
+    journal: &'a Journal,
 }
 
 impl LiveReview<'_> {
-    fn current(&self) -> Result<(CurrentApproval, FindingRecord, CgroupTarget, Policy)> {
+    fn current(&self) -> Result<(CurrentApproval, Observation, Policy)> {
         let policy = Policy::load()?;
         let peer = self.admitted.current(self.effective, &policy)?;
-        let record = self.spool.get(self.spool_id)?.ok_or_else(denied)?;
-        let target = record_target(&record, &policy, Timestamp::now())?;
+        let observation = self.source.observe(self.spool_id, &policy, self.journal)?;
         require_enabled()?;
         // Sample both deadlines after filesystem and peer validation.
         let connected = connected(self.stream)? && Instant::now() < self.deadline;
         let current = CurrentApproval {
             peer,
             proposal_digest: *self.digest.as_bytes(),
-            record_digest: *record.digest().as_bytes(),
+            record_digest: *self.spool_id.digest().as_bytes(),
             policy_digest: *policy.digest.as_bytes(),
-            kernel_id: target.kernel_id.get(),
+            kernel_id: observation.target.kernel_id.get(),
             now: Timestamp::now().as_second(),
             connected,
         };
-        Ok((current, record, target, policy))
+        Ok((current, observation, policy))
     }
 }
 
@@ -519,10 +656,8 @@ fn proposal(
     deadline: Instant,
 ) -> Result<Proposal> {
     let now = Timestamp::now().as_second();
-    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
-    let expires_at = now
-        .saturating_add(i64::try_from(remaining)?)
-        .min(record.observed_at().as_second().saturating_add(300));
+    let expires_at =
+        displayed_deadline(deadline)?.min(record.observed_at().as_second().saturating_add(300));
     if expires_at <= now {
         return Err(denied().into());
     }
@@ -541,9 +676,18 @@ fn proposal(
         kernel_id: target.kernel_id.get(),
         hold_secs: HOLD_SECS,
         expires_at,
+        action: Action::Freeze,
+        original: None,
     };
     view.digest = proposal_digest(&view, policy.digest, peer)?.to_string();
     Ok(view)
+}
+
+fn displayed_deadline(deadline: Instant) -> Result<i64> {
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+    Ok(Timestamp::now()
+        .as_second()
+        .saturating_add(i64::try_from(remaining)?))
 }
 
 fn proposal_digest(
@@ -554,7 +698,10 @@ fn proposal_digest(
     let mut view = proposal.clone();
     view.digest.clear();
     let material = serde_json::to_vec(&(
-        "harw:dod:freeze-proposal:v1",
+        match view.action {
+            Action::Freeze => "harw:dod:freeze-proposal:v1",
+            Action::Thaw => "harw:dod:early-thaw-proposal:v1",
+        },
         &view,
         policy,
         peer.uid,
@@ -584,7 +731,10 @@ fn polkit(
         .env("LANG", "C")
         .args([
             "--action-id",
-            "org.harw.dod.freeze",
+            match proposal.action {
+                Action::Freeze => "org.harw.dod.freeze",
+                Action::Thaw => "org.harw.dod.early-thaw",
+            },
             "--process",
             &subject,
             "--allow-user-interaction",
@@ -604,6 +754,10 @@ fn polkit(
         ("short_digest", &proposal.digest[..12]),
     ] {
         process.args(["-d", name, value]);
+    }
+    if let Some(original) = &proposal.original {
+        process.args(["-d", "original_approval", &original.approval_digest]);
+        process.args(["-d", "original_thaw_at", &original.thaw_at.to_string()]);
     }
     let mut child = process.spawn()?;
     let start = Instant::now();
@@ -633,30 +787,58 @@ fn polkit(
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     key: &ProofKey,
-    journal: &Journal,
     request: &LiveReview<'_>,
     grant: &ConsumedApproval,
-    record: &FindingRecord,
-    target: CgroupTarget,
+    observation: Observation,
     policy: &Policy,
     proposal: Proposal,
     peer: Peer,
+    journal_key: JournalKey,
 ) -> Result<Outcome> {
-    // The operator label binds the full proposal digest and identifies the
-    // kernel-authenticated requester. pkcheck does not identify the admin.
-    let actor = format!(
-        "polkit-requester:uid:{}:proposal:{}",
-        peer.uid, proposal.digest
-    );
     let issued_at = Timestamp::now();
     let Some(expires_sec) = proof_expiry(issued_at.as_second(), proposal.expires_at) else {
         return Ok(Outcome::Denied);
     };
-    let decision = OperatorDecision::new(Verdict::Confirmed, &actor, issued_at, record.digest());
-    let checked = triage_record_operator(record, decision)?;
-    let stage = Ladder::stage_for_or_reject(&checked)?;
-    let action = WardenAction::FreezeCgroup {
-        cgroup: target.path.clone(),
+    if proposal.original != observation.original || proposal.action != journal_key.action {
+        return Ok(Outcome::Denied);
+    }
+    let target = observation.target;
+    let (finding_id, stage, actor, action, hold_secs) = match (&request.source, observation.record)
+    {
+        (ReviewSource::Freeze(_), Some(record)) => {
+            // pkcheck identifies the requester. It does not disclose the administrator's UID.
+            let actor = format!(
+                "polkit-requester:uid:{}:proposal:{}",
+                peer.uid, proposal.digest
+            );
+            let decision =
+                OperatorDecision::new(Verdict::Confirmed, &actor, issued_at, record.digest());
+            let checked = triage_record_operator(&record, decision)?;
+            (
+                record.finding_id().clone(),
+                Ladder::stage_for_or_reject(&checked)?,
+                actor,
+                WardenAction::FreezeCgroup {
+                    cgroup: target.path.clone(),
+                },
+                Some(HOLD_SECS),
+            )
+        }
+        (ReviewSource::Thaw(prior), None) => {
+            let original = proposal.original.as_ref().ok_or_else(denied)?;
+            let actor = thaw_binding::operator_id(peer.uid, &original.nonce, &proposal.digest)
+                .ok_or_else(denied)?;
+            (
+                prior.authorization.finding_id.clone(),
+                prior.authorization.stage,
+                actor,
+                WardenAction::ThawCgroup {
+                    cgroup: target.path.clone(),
+                },
+                None,
+            )
+        }
+        _ => return Ok(Outcome::Denied),
     };
     if !Ladder::admissible(&action, stage) {
         return Ok(Outcome::Denied);
@@ -668,12 +850,12 @@ fn dispatch(
         return Ok(Outcome::Denied);
     }
     let ticket = AuthorizationBody {
-        finding_id: record.finding_id().clone(),
+        finding_id,
         approver: ApprovalActor::Operator { id: actor },
-        action: action.clone(),
+        action,
         stage,
-        target: target.clone(),
-        hold_secs: Some(HOLD_SECS),
+        target,
+        hold_secs,
         irreversible_ack: false,
         nonce,
         issued_at,
@@ -691,24 +873,21 @@ fn dispatch(
         authorization: ticket,
         submission_started: false,
         outcome: Outcome::Unresolved,
+        hold_released: false,
     };
-    let digest = record.digest();
-    journal.begin(digest, &entry)?;
-
+    let journal = request.journal;
+    journal.begin(journal_key, &entry)?;
     let outcome = if let Ok(warden) = connect_warden(policy.file.warden_uid) {
-        journal.mark_submission(digest)?;
+        journal.mark_submission(journal_key)?;
         entry.submission_started = true;
         send_approved(key, request, grant, &entry, &warden)?
     } else {
         Outcome::Denied
     };
     if outcome == Outcome::Unresolved {
-        return Ok(reconcile(journal, digest, &entry, policy));
+        return Ok(reconcile(journal, journal_key, &entry, policy));
     }
-    if journal.finish(digest, outcome).is_err() {
-        return Ok(Outcome::Unresolved);
-    }
-    Ok(outcome)
+    Ok(record_outcome(journal, journal_key, &entry, outcome))
 }
 
 fn send_approved(
@@ -725,15 +904,21 @@ fn send_approved(
     )?;
     if bound_proposal != request.digest
         || entry.proposal.digest != bound_proposal.to_string()
-        || entry.authorization.hold_secs != Some(entry.proposal.hold_secs)
+        || entry.authorization.hold_secs
+            != entry
+                .proposal
+                .action
+                .is_freeze()
+                .then_some(entry.proposal.hold_secs)
         || entry.authorization.expires_at.as_second() > entry.proposal.expires_at
     {
         return Ok(Outcome::Denied);
     }
     let exact = || {
-        request.current().is_ok_and(|(current, _, target, _)| {
+        request.current().is_ok_and(|(current, observation, _)| {
             grant.check(current)
-                && target == entry.authorization.target
+                && observation.target == entry.authorization.target
+                && observation.original == entry.proposal.original
                 && Timestamp::now() < entry.authorization.expires_at
         })
     };
@@ -754,7 +939,11 @@ fn send_approved(
     // intent unresolved until the exact Warden receipt proves its outcome.
     Ok(reply.map_or(Outcome::Unresolved, |reply| {
         classify_reply(reply, action, || {
-            frozen(&entry.authorization.target).unwrap_or(false)
+            observed_frozen(
+                &entry.authorization.target,
+                entry.proposal.action.is_freeze(),
+            )
+            .unwrap_or(false)
         })
     }))
 }
@@ -762,7 +951,7 @@ fn send_approved(
 fn classify_reply(
     reply: WardenReply,
     action: &WardenAction,
-    confirmed_frozen: impl FnOnce() -> bool,
+    confirmed_state: impl FnOnce() -> bool,
 ) -> Outcome {
     if reply.version != WARDEN_PROTOCOL_VERSION {
         return Outcome::Unresolved;
@@ -771,9 +960,13 @@ fn classify_reply(
         WardenResponse::Executed { audit }
             if audit.action == *action
                 && audit.audit_name == action.audit_name()
-                && confirmed_frozen() =>
+                && confirmed_state() =>
         {
-            Outcome::ObservedFrozen
+            match action {
+                WardenAction::FreezeCgroup { .. } => Outcome::ObservedFrozen,
+                WardenAction::ThawCgroup { .. } => Outcome::ObservedThawed,
+                _ => Outcome::Unresolved,
+            }
         }
         WardenResponse::Denied {
             reason:
@@ -788,9 +981,9 @@ fn classify_reply(
     }
 }
 
-fn reconcile(journal: &Journal, digest: ContentDigest, entry: &Entry, policy: &Policy) -> Outcome {
+fn reconcile(journal: &Journal, key: JournalKey, entry: &Entry, policy: &Policy) -> Outcome {
     if entry.outcome != Outcome::Unresolved {
-        return entry.outcome;
+        return record_outcome(journal, key, entry, entry.outcome);
     }
     let lookup = || -> Result<FreezeReceipt> {
         let peer = connect_warden(policy.file.warden_uid)?;
@@ -808,10 +1001,75 @@ fn reconcile(journal: &Journal, digest: ContentDigest, entry: &Entry, policy: &P
         // could not have been signed or sent.
         Outcome::Denied
     };
-    if journal.finish(digest, outcome).is_err() {
+    record_outcome(journal, key, entry, outcome)
+}
+
+fn record_outcome(journal: &Journal, key: JournalKey, entry: &Entry, outcome: Outcome) -> Outcome {
+    if journal.finish(key, outcome).is_err() {
         return Outcome::Unresolved;
     }
+    if key.action == Action::Thaw
+        && matches!(
+            outcome,
+            Outcome::ObservedThawed | Outcome::RecordedExecution
+        )
+    {
+        if let Some(original) = &entry.proposal.original {
+            let _ =
+                journal.mark_hold_released(key.digest, &original.approval_digest, &original.nonce);
+        }
+    }
     outcome
+}
+
+fn timed_freeze_status(entry: &Entry, policy: &Policy) -> Result<TimedFreezeStatus> {
+    let peer = connect_warden(policy.file.warden_uid)?;
+    let lookup = FreezeReceiptQuery::timed_status(entry.authorization.clone());
+    warden_exchange(&peer, &serde_json::to_vec(&lookup)?)
+}
+
+fn settle_hold(journal: &Journal, key: JournalKey, entry: &Entry, policy: &Policy) {
+    if entry.holds_original()
+        && matches!(
+            timed_freeze_status(entry, policy),
+            Ok(TimedFreezeStatus::Released)
+        )
+    {
+        let _ = mark_original_released(journal, key.digest, entry);
+    }
+}
+
+fn settle_old_holds(journal: &Journal, policy: &Policy) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(3);
+    let older = Timestamp::now().as_second().saturating_sub(300);
+    for (key, entry) in journal.entries()? {
+        if Instant::now() >= until {
+            break;
+        }
+        if entry.authorization.target.first_seen.as_second() < older {
+            if key.action.is_freeze() && entry.outcome == Outcome::Unresolved {
+                reconcile(journal, key, &entry, policy);
+                if let Some(recovered) = journal.get(key)? {
+                    settle_hold(journal, key, &recovered, policy);
+                }
+            } else {
+                settle_hold(journal, key, &entry, policy);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark_original_released(
+    journal: &Journal,
+    digest: ContentDigest,
+    entry: &Entry,
+) -> io::Result<()> {
+    journal.mark_hold_released(
+        digest,
+        &entry.proposal.digest,
+        &thaw_binding::nonce_hex(&entry.authorization.nonce),
+    )
 }
 
 fn connect_warden(warden_uid: u32) -> Result<std::os::fd::OwnedFd> {
@@ -864,7 +1122,7 @@ fn warden_exchange<T: DeserializeOwned>(fd: &std::os::fd::OwnedFd, packet: &[u8]
     Ok(serde_json::from_slice(&frame[..copied])?)
 }
 
-fn frozen(target: &CgroupTarget) -> Result<bool> {
+fn observed_frozen(target: &CgroupTarget, expected: bool) -> Result<bool> {
     let dir = cgroup_dir(&target.path)?;
     if dir.metadata()?.ino() != target.kernel_id.get() {
         return Ok(false);
@@ -884,8 +1142,8 @@ fn frozen(target: &CgroupTarget) -> Result<bool> {
             return Ok(false);
         }
         match parse_frozen(&state) {
-            Some(true) => return Ok(true),
-            Some(false) if start.elapsed() < Duration::from_secs(2) => {
+            Some(observed) if observed == expected => return Ok(true),
+            Some(_) if start.elapsed() < Duration::from_secs(2) => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             _ => return Ok(false),
@@ -896,6 +1154,77 @@ fn frozen(target: &CgroupTarget) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_early_thaw_requires_a_root_opt_in_and_the_wire_has_no_target_override() -> Result<()> {
+        let fields = r#"
+schema_version = 1
+escalator_uid = 10
+sentinel_uid = 11
+gateway_uid = 12
+approver_uid = 13
+warden_uid = 14
+spool_gid = 15
+cgroup = "harw.slice/job"
+"#;
+        let prior: PolicyFile = toml::from_str(fields)?;
+        assert!(!prior.allow_early_thaw);
+        let opted: PolicyFile = toml::from_str(&format!("{fields}\nallow_early_thaw = true"))?;
+        assert!(opted.allow_early_thaw);
+        assert_eq!(
+            serde_json::from_str::<Review>(r#"{"spool_id":"id"}"#)?.action,
+            Action::Freeze
+        );
+        assert_eq!(
+            serde_json::from_str::<Review>(r#"{"spool_id":"id","action":"thaw"}"#)?.action,
+            Action::Thaw
+        );
+        assert!(
+            serde_json::from_str::<Review>(r#"{"spool_id":"id","action":"thaw","cgroup":"/"}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<Review>(r#"{"spool_id":"id","action":"kill"}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_thaw_display_binds_original_nonce_and_deadline() -> Result<()> {
+        let policy = ContentDigest::of(b"policy");
+        let peer = Peer {
+            uid: 1002,
+            pid: 3,
+            start_ticks: 27,
+        };
+        let mut proposal = Proposal {
+            digest: String::new(),
+            finding: "finding-1".to_owned(),
+            record_digest: ContentDigest::of(b"finding").to_string(),
+            rule: "rule".to_owned(),
+            severity: "high".to_owned(),
+            cgroup: "harw.slice/job".to_owned(),
+            kernel_id: 3,
+            hold_secs: 30,
+            expires_at: 20,
+            action: Action::Freeze,
+            original: None,
+        };
+        let freeze = proposal_digest(&proposal, policy, peer)?;
+        proposal.action = Action::Thaw;
+        proposal.hold_secs = 0;
+        proposal.original = Some(OriginalFreeze {
+            approval_digest: freeze.to_string(),
+            nonce: "42".repeat(16),
+            thaw_at: Timestamp::from_second(30)?,
+        });
+        let thaw = proposal_digest(&proposal, policy, peer)?;
+        assert_ne!(thaw, freeze);
+        let mut wrong_nonce = proposal.clone();
+        wrong_nonce.original.as_mut().ok_or_else(denied)?.nonce = "43".repeat(16);
+        assert_ne!(proposal_digest(&wrong_nonce, policy, peer)?, thaw);
+        proposal.original.as_mut().ok_or_else(denied)?.thaw_at = Timestamp::from_second(31)?;
+        assert_ne!(proposal_digest(&proposal, policy, peer)?, thaw);
+        Ok(())
+    }
 
     #[test]
     fn test_policy_refusal_is_terminal_while_possible_partial_effect_stays_unknown() -> Result<()> {

@@ -55,7 +55,7 @@ use std::collections::VecDeque;
 
 use harw_dod_warden_proto::{
     AuthorizationBody, CgroupTarget, EscalationStage, FreezeReceipt, FreezeReceiptQuery, KeyId,
-    VerifiedAuthorization, WardenAction,
+    VerifiedAuthorization, WardenAction, thaw_binding,
 };
 use harw_types::{ApprovalActor, FindingId};
 use jiff::Timestamp;
@@ -254,15 +254,15 @@ impl ActionLedger {
     pub fn open(dir: &Path) -> WardenResult<Self> {
         let contents = fsutil::read_optional(dir, ACTION_LEDGER_FILE)?.unwrap_or_default();
         let verified = verify_contents(&contents)?;
-        let freeze_receipts = verified
+        let mut freeze_receipts: Vec<_> = verified
             .records
             .iter()
             .rev()
-            .filter(|record| escalator_freeze_terminal(&record.entry))
+            .filter(|record| containment_terminal(&record.entry))
             .take(FREEZE_RECEIPT_LIMIT)
-            .rev()
             .map(|record| record.entry.clone())
             .collect();
+        freeze_receipts.reverse();
         if verified.torn_tail {
             let path: PathBuf = dir.join(ACTION_LEDGER_FILE);
             let file = fsutil::open_state_file(&path, rustix::fs::OFlags::WRONLY)?;
@@ -277,7 +277,7 @@ impl ActionLedger {
                 head: verified.head,
                 next_seq: verified.next_seq,
                 locked: false,
-                freeze_receipts,
+                freeze_receipts: freeze_receipts.into(),
             }),
         })
     }
@@ -318,7 +318,7 @@ impl ActionLedger {
         }
         state.head = hash;
         state.next_seq = next_seq;
-        if escalator_freeze_terminal(entry) {
+        if containment_terminal(entry) {
             if state.freeze_receipts.len() == FREEZE_RECEIPT_LIMIT {
                 state.freeze_receipts.pop_front();
             }
@@ -349,6 +349,60 @@ impl ActionLedger {
         }
     }
 
+    /// Checks the original Freeze identified by the Escalator's signed Thaw binding.
+    pub(crate) fn exact_freeze_executed(
+        &self,
+        target: &CgroupTarget,
+        finding: &FindingId,
+        freeze_nonce: &str,
+        requester: u32,
+    ) -> WardenResult<bool> {
+        let state = self.state.lock().map_err(|_| WardenError::StatePoisoned)?;
+        let mut original = state.freeze_receipts.iter().filter(|entry| {
+            entry.target == *target
+                && matches!(entry.action, WardenAction::FreezeCgroup { .. })
+                && matches!(&entry.origin, LedgerOrigin::Authorization {
+                        finding_id, key_id, nonce, hold_secs, approver: ApprovalActor::Operator { id }, ..
+                    }
+                    if finding_id == finding && key_id.as_str() == "escalator" && nonce == freeze_nonce
+                        && hold_secs.is_some_and(|secs| secs != 0) && thaw_binding::freeze_requester(id) == Some(requester))
+        });
+        Ok(
+            matches!((original.next(), original.next()), (Some(entry), None) if entry.event == LedgerEvent::Executed),
+        )
+    }
+
+    /// Detects a durable release linked to this exact original freeze.
+    pub(crate) fn exact_freeze_released(
+        &self,
+        target: &CgroupTarget,
+        finding: &FindingId,
+        freeze_nonce: &str,
+    ) -> WardenResult<bool> {
+        let state = self.state.lock().map_err(|_| WardenError::StatePoisoned)?;
+        Ok(state.freeze_receipts.iter().any(|entry| {
+            entry.event == LedgerEvent::Executed
+                && entry.target == *target
+                && matches!(entry.action, WardenAction::ThawCgroup { .. })
+                && match &entry.origin {
+                    LedgerOrigin::HoldTimer { finding_id, nonce } => {
+                        finding_id == finding && nonce == freeze_nonce
+                    }
+                    LedgerOrigin::Authorization {
+                        finding_id,
+                        key_id,
+                        approver: ApprovalActor::Operator { id },
+                        ..
+                    } => {
+                        finding_id == finding
+                            && key_id.as_str() == "escalator"
+                            && thaw_binding::original_nonce(id) == Some(freeze_nonce)
+                    }
+                    _ => false,
+                }
+        }))
+    }
+
     /// Returns the hash of the newest record (or [`genesis_hash`] when empty).
     ///
     /// # Errors
@@ -374,10 +428,20 @@ impl ActionLedger {
     }
 }
 
-fn escalator_freeze_terminal(entry: &LedgerEntry) -> bool {
-    matches!(entry.event, LedgerEvent::Executed | LedgerEvent::Failed)
-        && matches!(entry.action, WardenAction::FreezeCgroup { .. })
-        && matches!(&entry.origin, LedgerOrigin::Authorization { key_id, .. } if key_id.as_str() == "escalator")
+fn containment_terminal(entry: &LedgerEntry) -> bool {
+    if !matches!(entry.event, LedgerEvent::Executed | LedgerEvent::Failed) {
+        return false;
+    }
+    match (&entry.action, &entry.origin) {
+        (
+            WardenAction::FreezeCgroup { .. } | WardenAction::ThawCgroup { .. },
+            LedgerOrigin::Authorization { key_id, .. },
+        ) => key_id.as_str() == "escalator",
+        (WardenAction::ThawCgroup { .. }, LedgerOrigin::HoldTimer { .. }) => {
+            entry.event == LedgerEvent::Executed
+        }
+        _ => false,
+    }
 }
 
 fn exact_receipt(entry: &LedgerEntry, body: &AuthorizationBody, exact_nonce: &str) -> bool {

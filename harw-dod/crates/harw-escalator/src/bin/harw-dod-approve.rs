@@ -10,12 +10,17 @@ fn run() -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
     use std::time::Instant;
     use wire::{
-        Confirmation, Outcome, Review, ReviewResponse, bind_timeouts, read_frame, write_frame,
+        Action, Confirmation, Outcome, Review, ReviewResponse, bind_timeouts, read_frame,
+        write_frame,
     };
 
     let mut args = std::env::args().skip(1);
-    let Some(spool_id) = args.next().filter(|_| args.next().is_none()) else {
-        return Err(io::Error::other("usage: harw-dod-approve <spool-id>"));
+    let usage = || io::Error::other("usage: harw-dod-approve <spool-id> [--thaw]");
+    let spool_id = args.next().ok_or_else(usage)?;
+    let action = match args.next().as_deref() {
+        None => Action::Freeze,
+        Some("--thaw") if args.next().is_none() => Action::Thaw,
+        _ => return Err(usage()),
     };
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("use an independent operator terminal"));
@@ -26,7 +31,7 @@ fn run() -> std::io::Result<()> {
         return Err(io::Error::other("untrusted Escalator listener"));
     }
     bind_timeouts(&stream)?;
-    write_frame(&mut &stream, &Review { spool_id })?;
+    write_frame(&mut &stream, &Review { spool_id, action })?;
     let mut input = wire::read_before(&stream, Instant::now() + wire::TIMEOUT);
     let proposal = match read_frame::<ReviewResponse>(&mut input)? {
         ReviewResponse::Proposal { proposal } => proposal,
@@ -38,13 +43,29 @@ fn run() -> std::io::Result<()> {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     };
-    if !valid_digest(&proposal.digest) || !valid_digest(&proposal.record_digest) {
+    if proposal.action != action
+        || !valid_digest(&proposal.digest)
+        || !valid_digest(&proposal.record_digest)
+    {
         return Err(io::Error::other("invalid proposal digest"));
     }
-    println!(
-        "Freeze cgroup {:?} (kernel ID {}) for {} seconds.",
-        proposal.cgroup, proposal.kernel_id, proposal.hold_secs
-    );
+    match (action, proposal.original.as_ref()) {
+        (Action::Freeze, None) => println!(
+            "Freeze cgroup {:?} (kernel ID {}) for {} seconds.",
+            proposal.cgroup, proposal.kernel_id, proposal.hold_secs
+        ),
+        (Action::Thaw, Some(original)) if valid_digest(&original.approval_digest) => {
+            println!(
+                "Thaw cgroup {:?} (kernel ID {}) before its timed hold ends.",
+                proposal.cgroup, proposal.kernel_id
+            );
+            println!(
+                "Original Freeze approval {}. Scheduled thaw {}.",
+                original.approval_digest, original.thaw_at
+            );
+        }
+        _ => return Err(io::Error::other("invalid original Freeze scope")),
+    }
     println!(
         "Finding {:?}, rule {:?}, severity {:?}.",
         proposal.finding, proposal.rule, proposal.severity
@@ -78,8 +99,11 @@ fn show_outcome(outcome: wire::Outcome) -> std::io::Result<()> {
         Outcome::ObservedFrozen => {
             println!("Warden acknowledged the action and the target was observed frozen.")
         }
+        Outcome::ObservedThawed => {
+            println!("Warden acknowledged early Thaw and the target was observed thawed.")
+        }
         Outcome::RecordedExecution => {
-            println!("The Warden recorded successful execution. The hold may have expired.");
+            println!("The Warden recorded successful execution.");
         }
         Outcome::RecordedFailure => {
             return Err(io::Error::other(

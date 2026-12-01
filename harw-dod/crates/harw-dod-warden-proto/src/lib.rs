@@ -189,6 +189,7 @@ pub mod proof;
 mod receipt;
 pub mod response;
 pub mod signed;
+pub mod thaw_binding;
 
 // Signierfreie Module aus `harw-dod-warden-types` (PL-100 WP 3.0), unter den
 // bisherigen Modulpfaden re-exportiert; `crate::action::…` usw. lösen
@@ -204,7 +205,7 @@ pub use harw_dod_warden_types::{
 #[allow(deprecated)]
 pub use proof::{ActionContentDigest, AuthorizationProof};
 // v1-Altlast: bleibt erreichbar, die Warnung trifft jeden Aufrufer.
-pub use receipt::{FreezeReceipt, FreezeReceiptQuery};
+pub use receipt::{FreezeReceipt, FreezeReceiptQuery, TimedFreezeStatus};
 #[allow(deprecated)]
 pub use response::WardenActionRequest;
 pub use response::{WardenActionAudit, WardenReply, WardenRequest, WardenResponse};
