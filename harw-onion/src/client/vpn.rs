@@ -118,6 +118,17 @@ impl ProtectedOnionClient {
         .map(|io| crate::DialedOnionStream { io, locator: target.clone() })
     }
 
+    /// Dial the exact DoD locator in the protected Tor context.
+    pub async fn dial_hub_dod(
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
+    ) -> Result<crate::DialedDodOnionStream, OnionError> {
+        self.dial_hub_isolated(target, IsolationScope::DOD, timeout)
+            .await
+            .map(|io| crate::DialedDodOnionStream { io, locator: target.clone() })
+    }
+
     /// Use the protected relay sockets and a separate Terminal circuit group.
     pub async fn dial_hub_terminal(
         &self,

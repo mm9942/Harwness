@@ -191,6 +191,27 @@ impl OnionClient {
             })
     }
 
+    /// Dial the selected DoD route and keep this client alive across upgrades.
+    pub async fn dial_dod_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedDodOnionStream, OnionError> {
+        self.dial_inner(
+            locator,
+            IsolationScope::DOD,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| crate::DialedDodOnionStream {
+            io: self.retain_stream(io),
+            locator: locator.clone(),
+        })
+    }
+
     /// Dial the pinned service on its separate Terminal circuit group.
     pub async fn dial_terminal(
         &self,
