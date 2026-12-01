@@ -4,12 +4,13 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 
 use harw_dod_sentinel::spool::SpoolId;
-use harw_dod_warden_proto::AuthorizationBody;
+use harw_dod_warden_proto::{AuthorizationBody, TimedFreezeStatus};
 use harw_types::ContentDigest;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::wire::{Outcome, Proposal};
+use crate::wire::{Action, Outcome, Proposal};
+use harw_dod_warden_proto::{WardenAction, thaw_binding};
 
 const MAX_APPROVALS: usize = 256;
 const MAX_BYTES: u64 = 8192;
@@ -40,6 +41,25 @@ pub(super) struct Entry {
     pub authorization: AuthorizationBody,
     pub submission_started: bool,
     pub outcome: Outcome,
+    #[serde(default)]
+    pub hold_settled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct JournalKey {
+    pub digest: ContentDigest,
+    pub action: Action,
+}
+
+impl Entry {
+    pub(super) fn holds_original(&self) -> bool {
+        self.proposal.action.is_freeze()
+            && !self.hold_settled
+            && matches!(
+                self.outcome,
+                Outcome::ObservedFrozen | Outcome::RecordedExecution
+            )
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +67,8 @@ pub(super) struct Entry {
 struct RetiredReceipt {
     spool_id: String,
     requester: u32,
+    #[serde(default)]
+    action: Action,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,14 +94,25 @@ impl Journal {
         Self { directory }
     }
 
-    pub(super) fn get(&self, digest: ContentDigest) -> io::Result<Option<Entry>> {
-        let entry: Option<Entry> = self.read(&entry_name(digest))?;
+    pub(super) fn get(&self, key: JournalKey) -> io::Result<Option<Entry>> {
+        let entry: Option<Entry> = self.read(&entry_name(key))?;
         if entry.as_ref().is_some_and(|entry| {
-            entry.proposal.record_digest != digest.to_string()
-                || SpoolId::parse(&entry.spool_id).is_none_or(|id| id.digest() != digest)
+            entry.proposal.record_digest != key.digest.to_string()
+                || SpoolId::parse(&entry.spool_id).is_none_or(|id| id.digest() != key.digest)
                 || entry.authorization.finding_id.as_str() != entry.proposal.finding
                 || entry.authorization.target.kernel_id.get() != entry.proposal.kernel_id
                 || entry.authorization.target.path.as_str() != entry.proposal.cgroup
+                || entry.authorization.action.cgroup() != &entry.authorization.target.path
+                || entry.proposal.action != key.action
+                || !matches!(
+                    (
+                        key.action,
+                        &entry.authorization.action,
+                        &entry.proposal.original
+                    ),
+                    (Action::Freeze, WardenAction::FreezeCgroup { .. }, None)
+                        | (Action::Thaw, WardenAction::ThawCgroup { .. }, Some(_))
+                )
         }) {
             return Err(invalid());
         }
@@ -87,10 +120,10 @@ impl Journal {
     }
 
     /// Reopen existing records at startup and preserve the original authorization.
-    pub(super) fn entries(&self) -> io::Result<Vec<(ContentDigest, Entry)>> {
+    pub(super) fn entries(&self) -> io::Result<Vec<(JournalKey, Entry)>> {
         let mut entries = Vec::new();
         for (index, item) in Dir::read_from(&self.directory)?.enumerate() {
-            if index > MAX_APPROVALS * 2 + 8 {
+            if index > MAX_APPROVALS * 4 + 8 {
                 return Err(invalid());
             }
             let item = item?;
@@ -102,29 +135,45 @@ impl Journal {
                 }
                 continue;
             };
-            if entries.len() == MAX_APPROVALS {
+            if entries.len() == MAX_APPROVALS * 2 {
                 return Err(invalid());
             }
-            let digest = digest.parse().map_err(|_| invalid())?;
-            let entry = self.get(digest)?.ok_or_else(invalid)?;
-            entries.push((digest, entry));
+            let (digest, action) = digest
+                .strip_suffix(".thaw")
+                .map_or((digest, Action::Freeze), |digest| (digest, Action::Thaw));
+            let key = JournalKey {
+                digest: digest.parse().map_err(|_| invalid())?,
+                action,
+            };
+            let entry = self.get(key)?.ok_or_else(invalid)?;
+            entries.push((key, entry));
         }
         Ok(entries)
     }
 
-    pub(super) fn prepare(&self, now: i64, observed_at: i64) -> io::Result<bool> {
+    pub(super) fn prepare(&self, now: i64, observed_at: i64, action: Action) -> io::Result<bool> {
         let entries = self.entries()?;
         let mut retirement = self.retirement()?;
         let older_than = now.saturating_sub(RETENTION_SECS);
         let uncertain_until = now.saturating_sub(UNCERTAIN_RETENTION_SECS);
+        let expired = |entry: &Entry| {
+            if entry.outcome == Outcome::Unresolved {
+                entry.authorization.expires_at.as_second() < uncertain_until
+            } else {
+                entry.authorization.target.first_seen.as_second() < older_than
+                    && !entry.holds_original()
+            }
+        };
         let mut retire: Vec<_> = entries
             .iter()
-            .filter(|(_, entry)| {
-                if entry.outcome == Outcome::Unresolved {
-                    entry.authorization.expires_at.as_second() < uncertain_until
-                } else {
-                    entry.authorization.target.first_seen.as_second() < older_than
-                }
+            .filter(|(key, entry)| {
+                expired(entry)
+                    && (key.action.is_freeze()
+                        || !entries.iter().any(|(original, row)| {
+                            original.digest == key.digest
+                                && original.action.is_freeze()
+                                && !expired(row)
+                        }))
             })
             .collect();
         if !retire.is_empty() {
@@ -134,7 +183,7 @@ impl Journal {
                     .cmp(&b.authorization.expires_at)
                     .then_with(|| a.spool_id.cmp(&b.spool_id))
             });
-            for (_, entry) in &retire {
+            for (key, entry) in &retire {
                 retirement.observed_through = retirement
                     .observed_through
                     .max(entry.authorization.target.first_seen.as_second());
@@ -143,10 +192,11 @@ impl Journal {
                     // its original entry. Keep one exact recipient receipt.
                     retirement
                         .uncertain
-                        .retain(|row| row.spool_id != entry.spool_id);
+                        .retain(|row| row.spool_id != entry.spool_id || row.action != key.action);
                     retirement.uncertain.push(RetiredReceipt {
                         spool_id: entry.spool_id.clone(),
                         requester: entry.requester_uid,
+                        action: key.action,
                     });
                 }
             }
@@ -162,8 +212,18 @@ impl Journal {
         if !retire.is_empty() {
             self.directory.sync_all()?;
         }
-        Ok(observed_at > retirement.observed_through
-            && entries.len() - retire.len() < MAX_APPROVALS)
+        let count = entries
+            .iter()
+            .filter(|(key, _)| key.action == action)
+            .count()
+            - retire
+                .iter()
+                .filter(|(key, _)| key.action == action)
+                .count();
+        Ok(
+            (!action.is_freeze() || observed_at > retirement.observed_through)
+                && count < MAX_APPROVALS,
+        )
     }
 
     fn retirement(&self) -> io::Result<Retirement> {
@@ -185,16 +245,21 @@ impl Journal {
         Ok(result)
     }
 
-    pub(super) fn retired_unresolved(&self, spool_id: &str, requester: u32) -> io::Result<bool> {
-        Ok(self
-            .retirement()?
-            .uncertain
-            .iter()
-            .any(|receipt| receipt.requester == requester && receipt.spool_id == spool_id))
+    pub(super) fn retired_unresolved(
+        &self,
+        spool_id: &str,
+        requester: u32,
+        action: Action,
+    ) -> io::Result<bool> {
+        Ok(self.retirement()?.uncertain.iter().any(|receipt| {
+            receipt.requester == requester
+                && receipt.spool_id == spool_id
+                && receipt.action == action
+        }))
     }
 
     /// Publish once before any signing or submission.
-    pub(super) fn begin(&self, digest: ContentDigest, entry: &Entry) -> io::Result<()> {
+    pub(super) fn begin(&self, digest: JournalKey, entry: &Entry) -> io::Result<()> {
         if entry.outcome != Outcome::Unresolved || entry.submission_started {
             return Err(invalid());
         }
@@ -202,7 +267,7 @@ impl Journal {
     }
 
     /// Commits the only possible submission opportunity before any signing.
-    pub(super) fn mark_submission(&self, digest: ContentDigest) -> io::Result<()> {
+    pub(super) fn mark_submission(&self, digest: JournalKey) -> io::Result<()> {
         let mut entry = self.get(digest)?.ok_or_else(invalid)?;
         if entry.outcome != Outcome::Unresolved || entry.submission_started {
             return Err(invalid());
@@ -212,7 +277,7 @@ impl Journal {
     }
 
     /// Reconcile or finish an existing intent without accepting another authorization.
-    pub(super) fn finish(&self, digest: ContentDigest, outcome: Outcome) -> io::Result<()> {
+    pub(super) fn finish(&self, digest: JournalKey, outcome: Outcome) -> io::Result<()> {
         let mut entry = self.get(digest)?.ok_or_else(invalid)?;
         if entry.outcome == outcome {
             return Ok(());
@@ -224,6 +289,38 @@ impl Journal {
         }
         entry.outcome = outcome;
         self.write(&entry_name(digest), &entry, false)
+    }
+
+    pub(super) fn apply_hold_status(
+        &self,
+        digest: ContentDigest,
+        original_approval: &str,
+        original_nonce: &str,
+        status: TimedFreezeStatus,
+    ) -> io::Result<()> {
+        if !matches!(
+            status,
+            TimedFreezeStatus::Released | TimedFreezeStatus::Dropped | TimedFreezeStatus::Settled
+        ) {
+            return Ok(());
+        }
+        let key = JournalKey {
+            digest,
+            action: Action::Freeze,
+        };
+        let Some(mut entry) = self.get(key)? else {
+            return Ok(());
+        };
+        if entry.proposal.digest != original_approval
+            || thaw_binding::nonce_hex(&entry.authorization.nonce) != original_nonce
+        {
+            return Err(invalid());
+        }
+        if entry.holds_original() {
+            entry.hold_settled = true;
+            self.write(&entry_name(key), &entry, false)?;
+        }
+        Ok(())
     }
 
     fn read<T: DeserializeOwned>(&self, name: &str) -> io::Result<Option<T>> {
@@ -284,8 +381,12 @@ impl Journal {
     }
 }
 
-fn entry_name(digest: ContentDigest) -> String {
-    format!("{digest}.approval")
+fn entry_name(key: JournalKey) -> String {
+    let digest = key.digest;
+    match key.action {
+        Action::Freeze => format!("{digest}.approval"),
+        Action::Thaw => format!("{digest}.thaw.approval"),
+    }
 }
 
 fn invalid() -> io::Error {

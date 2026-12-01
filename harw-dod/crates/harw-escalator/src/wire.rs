@@ -8,10 +8,34 @@ pub const APPROVER_SOCKET: &str = "/run/harw-escalator/approver.sock";
 const MAX_FRAME: u64 = 4096;
 pub const TIMEOUT: Duration = Duration::from_secs(90);
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    #[default]
+    Freeze,
+    Thaw,
+}
+
+impl Action {
+    pub fn is_freeze(&self) -> bool {
+        *self == Self::Freeze
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Review {
     pub spool_id: String,
+    #[serde(default, skip_serializing_if = "Action::is_freeze")]
+    pub action: Action,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalFreeze {
+    pub approval_digest: String,
+    pub nonce: String,
+    pub thaw_at: jiff::Timestamp,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -26,6 +50,10 @@ pub struct Proposal {
     pub kernel_id: u64,
     pub hold_secs: u32,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Action::is_freeze")]
+    pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<OriginalFreeze>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +75,7 @@ pub enum ReviewResponse {
 pub enum Outcome {
     Denied,
     ObservedFrozen,
+    ObservedThawed,
     RecordedExecution,
     RecordedFailure,
     NoEffect,
