@@ -49,6 +49,7 @@ impl FrameSource for ChannelSource {
 /// submit blocks until released.
 struct FakePort {
     sources: Mutex<Vec<mpsc::Receiver<FrameEnvelope>>>,
+    history: Vec<FrameEnvelope>,
     release: Arc<Notify>,
     hello_caps: ClientCaps,
     hellos: AtomicUsize,
@@ -77,7 +78,11 @@ impl SessionPort for FakePort {
                 features: params
                     .features
                     .into_iter()
-                    .filter(|f| f == harw_protocol::session_wire::features::CLOUD_FILES_V1)
+                    .filter(|f| {
+                        use harw_protocol::session_wire::features;
+                        f == features::CLOUD_FILES_V1
+                            || (f == features::BACKGROUND_RESULTS_V1 && self.hello_caps.observe)
+                    })
                     .collect(),
                 host_epoch: 1,
                 granted: self.hello_caps,
@@ -123,8 +128,15 @@ impl SessionPort for FakePort {
     fn detach(&self, _: SessionId) -> PortFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn history(&self, _: HistoryParams) -> PortFuture<'_, Vec<FrameEnvelope>> {
-        Box::pin(async { Ok(vec![]) })
+    fn history(&self, params: HistoryParams) -> PortFuture<'_, Vec<FrameEnvelope>> {
+        Box::pin(async move {
+            Ok(self
+                .history
+                .iter()
+                .filter(|row| row.session_id == params.session_id)
+                .cloned()
+                .collect())
+        })
     }
     fn submit(&self, _: SubmitParams) -> PortFuture<'_, SubmitResult> {
         let release = Arc::clone(&self.release);
@@ -165,6 +177,15 @@ struct Harness {
 }
 
 async fn harness(limits: WsLimits, attachments: usize, capacity: usize) -> Harness {
+    harness_with_history(limits, attachments, capacity, Vec::new()).await
+}
+
+async fn harness_with_history(
+    limits: WsLimits,
+    attachments: usize,
+    capacity: usize,
+    history: Vec<FrameEnvelope>,
+) -> Harness {
     // A small socket buffer: bytes already handed to the socket are outside
     // the multiplexer's control, so the fairness test must bound them.
     let (client_io, server_io) = tokio::io::duplex(8 * 1024);
@@ -181,6 +202,7 @@ async fn harness(limits: WsLimits, attachments: usize, capacity: usize) -> Harne
     let release = Arc::new(Notify::new());
     let port = Arc::new(FakePort {
         sources: Mutex::new(receivers),
+        history,
         release: Arc::clone(&release),
         hello_caps: ClientCaps::OPERATE,
         hellos: AtomicUsize::new(0),
@@ -606,6 +628,7 @@ async fn r18_methods_follow_the_caps_granted_at_hello() -> TestResult {
         let server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let session = Arc::new(FakePort {
             sources: Mutex::new(Vec::new()),
+            history: Vec::new(),
             release: Arc::new(Notify::new()),
             hello_caps: caps,
             hellos: AtomicUsize::new(0),
@@ -694,6 +717,7 @@ async fn queued_dispatch_checks_exact_admission_before_first_effect() -> TestRes
 
     let port = Arc::new(FakePort {
         sources: Mutex::new(Vec::new()),
+        history: Vec::new(),
         release: Arc::new(Notify::new()),
         hello_caps: ClientCaps::OPERATE,
         hellos: AtomicUsize::new(0),
@@ -783,6 +807,7 @@ async fn transient_denial_of_queued_hello_ends_the_driver_and_its_request_ids() 
     let initial_handoff = gate.clone();
     let port = Arc::new(FakePort {
         sources: Mutex::new(Vec::new()),
+        history: Vec::new(),
         release: Arc::new(Notify::new()),
         hello_caps: ClientCaps::OPERATE,
         hellos: AtomicUsize::new(0),
@@ -828,6 +853,7 @@ async fn first_detached_denial_fences_all_other_queued_effects() -> TestResult {
     let admission: Arc<dyn super::ConnectionAdmission> = gate.clone();
     let port = Arc::new(FakePort {
         sources: Mutex::new(Vec::new()),
+        history: Vec::new(),
         release: Arc::new(Notify::new()),
         hello_caps: ClientCaps::OPERATE,
         hellos: AtomicUsize::new(0),
@@ -887,6 +913,7 @@ async fn transient_denial_after_reply_reservation_discards_all_waiting_replies()
     let admission: Arc<dyn super::ConnectionAdmission> = gate.clone();
     let port = Arc::new(FakePort {
         sources: Mutex::new(Vec::new()),
+        history: Vec::new(),
         release: Arc::new(Notify::new()),
         hello_caps: ClientCaps::OPERATE,
         hellos: AtomicUsize::new(0),
@@ -1086,6 +1113,7 @@ async fn driver_denial_fences_queued_hello(deny_reply: bool, queue_second: bool)
     }
     let port = Arc::new(FakePort {
         sources: Mutex::new(Vec::new()),
+        history: Vec::new(),
         release: Arc::new(Notify::new()),
         hello_caps: ClientCaps::OPERATE,
         hellos: AtomicUsize::new(0),

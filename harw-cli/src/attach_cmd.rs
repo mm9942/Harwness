@@ -243,7 +243,7 @@ fn run_target(
                 .await
                 .map_err(|error| error.to_string());
         }
-        let options = ConnectOptions::new("harw attach");
+        let options = ConnectOptions::new("harw attach").with_background_results();
         #[cfg(all(unix, feature = "onion-operator-command-client"))]
         let command_home = crate::home::resolve_home(home_override.clone()).ok();
         let port: Arc<dyn SessionPort> = Arc::new(target.connect(home_override, options).await?);

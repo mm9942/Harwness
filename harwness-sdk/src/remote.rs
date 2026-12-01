@@ -227,7 +227,7 @@ impl RemoteBuilder {
     /// bei einem Unix-Verbindungsfehler und [`SdkError::RemoteConnect`] mit
     /// der Fehlerklasse bei einer authentifizierten Knotenverbindung.
     pub async fn connect(self) -> Result<RemoteHarwness> {
-        let options = ConnectOptions::new(self.label.clone());
+        let options = ConnectOptions::new(self.label.clone()).with_background_results();
         let target = self
             .target
             .ok_or_else(|| SdkError::invalid("socket", "a connection route must be set"))?;

@@ -124,6 +124,16 @@ impl ConnectOptions {
             limits: WsLimits::default(),
         }
     }
+
+    /// Advertise support when the calling application renders typed background results.
+    #[must_use]
+    pub fn with_background_results(mut self) -> Self {
+        let feature = harw_protocol::session_wire::features::BACKGROUND_RESULTS_V1;
+        if !self.features.iter().any(|name| name == feature) {
+            self.features.push(feature.to_owned());
+        }
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------

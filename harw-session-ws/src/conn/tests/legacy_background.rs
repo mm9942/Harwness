@@ -1,3 +1,4 @@
+use harw_protocol::TurnEvent;
 use harw_protocol::items::{BackgroundResultItem, ErrorItem, TurnItem, UserMessageItem};
 use harw_protocol::methods::METHOD_SESSION_HISTORY;
 use harw_protocol::session_wire::{HistoryResult, SESSION_WIRE_MINOR, features};
@@ -160,7 +161,11 @@ fn assert_legacy(legacy: LegacyEnvelope, source: &FrameEnvelope) {
     assert!(!marker.retryable);
     assert!(marker.message.starts_with("[background_notice_v1]"));
     assert!(!marker.message.contains(PRIVATE_BODY));
-    assert!(!marker.message.contains(&result.digest().to_string()));
+    assert!(
+        !marker
+            .message
+            .contains(result.digest().to_string().as_str())
+    );
 }
 
 #[tokio::test]
@@ -223,10 +228,17 @@ async fn old_strict_decoder_reads_snapshot_live_replay_and_can_submit_again() ->
     assert_eq!(old.frames.len(), 1);
     assert_legacy(old.frames.into_iter().next().unwrap(), &replay);
 
-    rig.client.send(request("send", METHOD_TURN_SUBMIT, serde_json::json!({
-        "session_id": session, "text": "ordinary follow-up", "client_msg_id": "legacy-follow-up",
-        "expect_head": live_child.cursor,
-    }))?).await?;
+    let literal = "[Nachricht von Nutzer] ordinary follow-up";
+    rig.client
+        .send(request(
+            "send",
+            METHOD_TURN_SUBMIT,
+            serde_json::json!({
+                "session_id": session, "text": literal, "client_msg_id": "legacy-follow-up",
+                "expect_head": live_child.cursor,
+            }),
+        )?)
+        .await?;
     rig.release.notify_one();
     assert!(matches!(
         serde_json::from_value::<SubmitResult>(
@@ -234,6 +246,28 @@ async fn old_strict_decoder_reads_snapshot_live_replay_and_can_submit_again() ->
         )?,
         SubmitResult::Accepted { position: 0 }
     ));
+    let user = UserMessageItem {
+        id: harw_types::ItemId::new(),
+        files: Vec::new(),
+        file_context: String::new(),
+        content: vec![harw_protocol::items::ContentPart::Text {
+            text: literal.into(),
+        }],
+    };
+    rig.senders[0]
+        .send(FrameEnvelope {
+            frame: SessionFrame::Turn(TurnEvent::ItemAdded {
+                turn_id: TurnId::new(),
+                item: TurnItem::UserMessage(user),
+            }),
+            ..super::frame(&session, 4)
+        })
+        .await?;
+    let user: LegacyEnvelope = serde_json::from_value(frame_payload(&mut rig.client).await?)?;
+    assert!(
+        matches!(user.frame, LegacyFrame::Turn(LegacyTurn::ItemAdded { item: LegacyItem::UserMessage(user), .. })
+        if matches!(user.content.as_slice(), [harw_protocol::items::ContentPart::Text { text }] if text == literal))
+    );
     Ok(())
 }
 

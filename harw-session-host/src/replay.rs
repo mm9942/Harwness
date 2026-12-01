@@ -626,7 +626,10 @@ pub fn record_to_frame(record: &TranscriptRecord) -> Option<SessionFrame> {
                     return None;
                 }
             };
-            let turn_id = replay_turn_id(record.sequence)?;
+            let turn_id = match &item {
+                TurnItem::BackgroundResult(item) => item.turn.clone(),
+                _ => replay_turn_id(record.sequence)?,
+            };
             Some(SessionFrame::Turn(TurnEvent::ItemAdded { turn_id, item }))
         }
         RecordKind::Lifecycle => {
@@ -888,6 +891,41 @@ mod tests {
             message.content.as_slice(),
             [ContentPart::Text { text }] if text == "hello"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn background_result_replay_keeps_actual_turn_record_and_cursor() -> TestResult {
+        use harw_protocol::items::BackgroundResultItem;
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let turn = TurnId::new();
+        let result = BackgroundResult::capture(
+            session(),
+            BackgroundSource::ChildCompletion {
+                child: SessionId::from_str("real-child"),
+                handoff: None,
+            },
+            "background data".into(),
+        )
+        .ok_or("valid typed background result")?;
+        let source = TurnItem::BackgroundResult(BackgroundResultItem {
+            turn: turn.clone(),
+            result: result.clone(),
+        });
+        let saved = record(7, RecordKind::Item, serde_json::to_value(source)?);
+        let frame = envelope(&saved, &session(), 3).ok_or("client-visible record")?;
+        assert_eq!(frame.session_id, session());
+        assert_eq!(frame.cursor, Cursor { generation: 3, durable: 8, live: 0 });
+        let SessionFrame::Turn(TurnEvent::ItemAdded {
+            turn_id,
+            item: TurnItem::BackgroundResult(item),
+        }) = frame.frame else {
+            return Err("expected the original typed result".into());
+        };
+        assert_eq!(turn_id, turn);
+        assert_eq!(item.turn, turn);
+        assert_eq!(item.result, result);
         Ok(())
     }
 

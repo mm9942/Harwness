@@ -145,6 +145,7 @@ const HOST_FEATURES: &[&str] = &[
     features::EXISTING_PROJECT_ASSIGNMENT_V1,
     features::COMPACT,
     features::HISTORY,
+    features::BACKGROUND_RESULTS_V1,
     features::CHILD_FRAMES,
     features::TOOLS,
     features::GATEWAY,
@@ -2347,6 +2348,7 @@ impl HostConnection {
                         && self.host.user_memberships.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
                         && params.features.iter().any(|name| name == features::CLOUD_ASSISTANT_V1),
+                    features::BACKGROUND_RESULTS_V1 => caps.observe,
                     features::SESSION_FILES_V1 => caps.observe && self.identity.agent.is_none(),
                     features::SESSION_MEDIA_PREVIEW_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && caps.observe && self.identity.agent.is_none()

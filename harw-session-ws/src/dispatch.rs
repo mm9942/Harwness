@@ -205,11 +205,25 @@ pub async fn dispatch_ports(
     granted: ClientCaps,
     request: RequestEnvelope,
 ) -> Dispatched {
+    dispatch_ports_with_background_results(ports, granted, false, request).await
+}
+
+pub(crate) async fn dispatch_ports_with_background_results(
+    ports: &Ports,
+    granted: ClientCaps,
+    background_results: bool,
+    request: RequestEnvelope,
+) -> Dispatched {
     if let Some(agent_tools) = &ports.agent_tools {
         return Dispatched::Response(dispatch_agent_tools(agent_tools.as_ref(), granted, request).await);
     }
     let Some(cap) = required_cap(&request.method) else {
-        return dispatch(ports.session.as_ref(), request).await;
+        return dispatch_with_background_results(
+            ports.session.as_ref(),
+            request,
+            background_results,
+        )
+        .await;
     };
     let RequestEnvelope {
         id, method, params, ..
@@ -386,6 +400,14 @@ where
 /// unencodable result answers `INTERNAL`, an unknown method answers
 /// `METHOD_NOT_FOUND` and a port error answers with [`PortError::code`].
 pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispatched {
+    dispatch_with_background_results(port, request, false).await
+}
+
+async fn dispatch_with_background_results(
+    port: &dyn SessionPort,
+    request: RequestEnvelope,
+    background_results: bool,
+) -> Dispatched {
     let RequestEnvelope {
         id, method, params, ..
     } = request;
@@ -432,7 +454,12 @@ pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispa
                 id,
                 port.history(params)
                     .await
-                    .map(|frames| HistoryResult { frames }),
+                    .map(|mut frames| {
+                        for frame in &mut frames {
+                            crate::codec::project_background_result(frame, background_results);
+                        }
+                        HistoryResult { frames }
+                    }),
             ),
             Err(response) => *response,
         },

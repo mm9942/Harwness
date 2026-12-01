@@ -105,6 +105,8 @@ pub mod features {
     pub const COMPACT: &str = "compact";
     /// The host serves `session.history` paging.
     pub const HISTORY: &str = "history";
+    /// The client understands typed background result items in live and historical frames.
+    pub const BACKGROUND_RESULTS_V1: &str = "background_results_v1";
     /// The host emits [`super::SessionFrame::Child`] frames.
     pub const CHILD_FRAMES: &str = "child_frames";
     /// The host honours [`super::StreamProfile::CompactReasoning`]. A client sends that profile only when the host granted this feature.

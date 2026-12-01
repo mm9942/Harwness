@@ -39,8 +39,11 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::codec::{CloseReason, Inbound, decode, encode_frame, encode_response, error_response};
-use crate::dispatch::{Dispatched, Ports, dispatch_ports, is_hello};
+use crate::codec::{
+    CloseReason, Inbound, decode, encode_frame, encode_response, error_response,
+    project_background_result,
+};
+use crate::dispatch::{Dispatched, Ports, dispatch_ports_with_background_results, is_hello};
 use crate::limits::WsLimits;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -207,9 +210,10 @@ where
     let mut pending_file_pull = None;
     let mut next_epoch: u64 = 0;
     let mut hello_done = false;
-    let mut hello_pending: Option<String> = None;
+    let mut hello_pending: Option<PendingHello> = None;
     let mut granted = ClientCaps::NONE;
     let mut cloud_files = false;
+    let mut background_results = false;
 
     let hello_deadline = Instant::now() + limits.hello_timeout;
     let mut last_inbound = Instant::now();
@@ -269,6 +273,7 @@ where
                             request,
                             &ports,
                             granted,
+                            background_results,
                             &limits,
                             &in_flight,
                             &done_tx,
@@ -306,15 +311,17 @@ where
                 if pending_file_pull.as_ref() == Some(&finished.request_id) {
                     pending_file_pull = None;
                 }
-                if hello_pending.as_deref() == Some(finished.request_id.as_str()) {
-                    hello_pending = None;
-                    if let Dispatched::Response(response) = &finished.dispatched {
-                        hello_done = response.error.is_none();
-                        if let Some(ack) = hello_ack(response) {
-                            granted = ack.granted;
-                            cloud_files = ack.wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
-                                && ack.features.iter().any(|f| f == harw_protocol::session_wire::features::CLOUD_FILES_V1);
-                        }
+                if hello_pending.as_ref().is_some_and(|pending| pending.id == finished.request_id)
+                    && let Some(pending) = hello_pending.take()
+                    && let Dispatched::Response(response) = &finished.dispatched
+                {
+                    hello_done = response.error.is_none();
+                    if let Some(ack) = hello_ack(response) {
+                        granted = ack.granted;
+                        cloud_files = ack.wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
+                            && ack.features.iter().any(|f| f == harw_protocol::session_wire::features::CLOUD_FILES_V1);
+                        background_results = pending.background_results && ack.granted.observe
+                            && ack.features.iter().any(|f| f == harw_protocol::session_wire::features::BACKGROUND_RESULTS_V1);
                     }
                 }
                 let result = match finished.dispatched {
@@ -354,7 +361,7 @@ where
             }
 
             frame = frame_rx.recv() => {
-                let Some(outbound) = frame else { continue };
+                let Some(mut outbound) = frame else { continue };
                 let current = attachments.get(&outbound.session).map(|attachment| attachment.epoch);
                 if current != Some(outbound.epoch) {
                     // Frame of a detached or replaced attachment.
@@ -365,6 +372,7 @@ where
                     SessionFrame::HostDraining { .. } => Some(CloseReason::Draining),
                     _ => None,
                 };
+                project_background_result(&mut outbound.envelope, background_results);
                 if let Err(end) = send(&mut ws, encode_frame(&outbound.envelope), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await {
                     break end;
                 }
@@ -397,6 +405,11 @@ where
     end
 }
 
+struct PendingHello {
+    id: String,
+    background_results: bool,
+}
+
 /// Only a decoded acknowledgement enables optional capabilities.
 fn hello_ack(response: &harw_protocol::ResponseEnvelope) -> Option<HelloAck> {
     if response.error.is_some() {
@@ -416,12 +429,13 @@ fn admit_request(
     request: RequestEnvelope,
     ports: &Ports,
     granted: ClientCaps,
+    background_results: bool,
     limits: &WsLimits,
     in_flight: &Arc<Semaphore>,
     done_tx: &mpsc::Sender<Finished>,
     denial_tx: &watch::Sender<Option<CloseReason>>,
     in_flight_ids: &mut HashSet<String>,
-    hello_pending: &mut Option<String>,
+    hello_pending: &mut Option<PendingHello>,
     hello_done: bool,
     attached: usize,
     admission: Option<&Arc<dyn ConnectionAdmission>>,
@@ -467,7 +481,20 @@ fn admit_request(
     };
     in_flight_ids.insert(id.clone());
     if hello {
-        *hello_pending = Some(id.clone());
+        use harw_protocol::session_wire::features;
+        let background_results = request
+            .params
+            .get("features")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.as_str() == Some(features::BACKGROUND_RESULTS_V1))
+            });
+        *hello_pending = Some(PendingHello {
+            id: id.clone(),
+            background_results,
+        });
     }
     let ports = ports.clone();
     let done_tx = done_tx.clone();
@@ -485,7 +512,9 @@ fn admit_request(
         }
         // After the operation enters its domain owner, it keeps that owner's
         // lifecycle. Transport retirement neither replays it nor fabricates an outcome.
-        let dispatched = dispatch_ports(&ports, granted, request).await;
+        let dispatched =
+            dispatch_ports_with_background_results(&ports, granted, background_results, request)
+                .await;
         let Ok(delivery) = done_tx.reserve().await else {
             return;
         };

@@ -2452,6 +2452,7 @@ fn retry_delay(attempt: u32, entropy: u64) -> Duration {
 /// Features the phone asks the host for in `session.hello`.
 fn requested_features() -> Vec<String> {
     [
+        features::BACKGROUND_RESULTS_V1,
         features::COMPACT,
         features::CHILD_FRAMES,
         features::COMPACT_REASONING,

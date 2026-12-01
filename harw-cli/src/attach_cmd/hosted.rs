@@ -333,6 +333,7 @@ impl HostedConnector for PinnedSource {
             options.requested_caps = Some(ClientCaps::ALL);
             options.features = [
                 features::HISTORY,
+                features::BACKGROUND_RESULTS_V1,
                 features::CHILD_FRAMES,
                 features::JOB_FRAMES,
                 features::MANAGE,

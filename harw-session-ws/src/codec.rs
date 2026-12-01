@@ -255,6 +255,34 @@ pub fn encode_request(request: &RequestEnvelope) -> Result<Message, CodecError> 
     encode_text(request)
 }
 
+/// Project an already admitted frame to the reader's negotiated item schema.
+pub(crate) fn project_background_result(envelope: &mut FrameEnvelope, negotiated: bool) {
+    use harw_protocol::{
+        SessionFrame, TurnEvent,
+        items::{ErrorItem, TurnItem},
+    };
+
+    if negotiated {
+        return;
+    }
+    let event = match &mut envelope.frame {
+        SessionFrame::Turn(event) | SessionFrame::Child { event, .. } => event,
+        _ => return,
+    };
+    let TurnEvent::ItemAdded { item, .. } = event else {
+        return;
+    };
+    let TurnItem::BackgroundResult(original) = item else {
+        return;
+    };
+    *item = TurnItem::Error(ErrorItem {
+        id: original.result.id().clone(),
+        message: "[background_notice_v1] A background result was recorded. Update this client to see it."
+            .into(),
+        retryable: false,
+    });
+}
+
 /// Encodes a session frame as an `event.frame` notification.
 ///
 /// # Errors

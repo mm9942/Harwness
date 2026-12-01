@@ -525,6 +525,39 @@ async fn requested_caps_only_narrow() -> TestResult {
 }
 
 #[tokio::test]
+async fn background_results_feature_requires_offer_and_observe() -> TestResult {
+    use harw_protocol::session_wire::features::BACKGROUND_RESULTS_V1;
+
+    let fx = fixture()?;
+    for (connection_id, offer, caps, expected) in [
+        (1, false, ClientCaps::OBSERVE, false),
+        (2, true, ClientCaps::NONE, false),
+        (3, true, ClientCaps::OBSERVE, true),
+    ] {
+        let connection = fx.host.connect(local(connection_id, PermissionTier::Observer))?;
+        let features = if offer {
+            vec![BACKGROUND_RESULTS_V1.to_owned()]
+        } else {
+            Vec::new()
+        };
+        let ack = connection
+            .hello(HelloParams {
+                client_label: "background result reader".into(),
+                wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+                features,
+                requested_caps: Some(caps),
+            })
+            .await?;
+        assert_eq!(ack.granted, caps);
+        assert_eq!(
+            ack.features.iter().any(|name| name == BACKGROUND_RESULTS_V1),
+            expected,
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cross_tenant_list_attach_and_history_are_denied() -> TestResult {
     // ID-03
     let fx = fixture()?;
