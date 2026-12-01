@@ -5,7 +5,7 @@ Status: draft. Source implementation does not imply executed verification or sec
 | Wave | Deliverable | Dependencies / exit |
 |---|---|---|
 | EE-00 | Source map + actual communication boundary inventory | ENC-01; record uncovered connects/listens/IPC/egress; current vs planned |
-| EE-01 | Pure bounded sealed-control header shape and negative tests | harw-protocol only; no crypto or capability advertised; draft canonical encoding |
+| EE-01 | Pure bounded sealed-control header shape and negative tests — source implemented/unverified | harw-protocol/src/e2ee.rs; no crypto or capability advertised; draft canonical encoding; compile and review pending |
 | EE-02 | Endpoint credential canonical encoding and trusted issuer/recipient resolution, KMS purpose review | ENC-03/DON-03, AuthHub exact key version/namespace, existing policy gates |
 | EE-03 | Direct endpoint transport policy and fresh full handshake lifecycle | NodeTransport, authenticated service/plane binding, no fallback; ensure no plaintext remote constructor |
 | EE-04 | Optional opaque inner TLS stream adapter | explicit constrained broker admission, endpoint runtime proof and grant, no arbitrary tunnel; live test relay cannot decrypt |
@@ -25,3 +25,5 @@ Status: draft. Source implementation does not imply executed verification or sec
 * Dual plane: A/B/C overlap, C fresh hybrid TLS and inner proof, unchanged B, old reject new mutation post-commit, lost device ack reconciliation, offline recovery, VPN network handover, process death, no unprotected/direct fallback, separate key/locator epochs, compromised key emergency no old trust. File tickets/cursors/PTY input/approval behavior preserved. No production domains in tests.
 * Performance: measure p50/p95 handshake, token stream latency, file throughput, signature/decap CPU, memory/queue bytes, idle power, rotation disruption on actual device. Enforce bounded per-node/tenant/peer/channel allocations, reserved control capacity. Proposed limits are hypotheses not measurements.
 * Run existing cargo fmt/check/test, lockfile, architecture/TCB gates; focused harw-protocol, node-transport, AuthHub, CG, session host and Android builds. Verify Warden/probe transitive dependency unchanged. Run ignored live Tor tests and real Android instrumentation. No feature advertisement before complete endpoint proof, grant and recovery test coverage. No public security claims until review. Rollout opt-in with explicit compatibility denial, no silent fallback to plaintext or weaker route.
+
+EE-01 source: fixed 149-byte HWE1 header, explicit plane/profile, nonzero opaque selectors, checked time/lifetime and 60 KiB inner envelope bound (reserves framing/signature overhead; final 64 KiB whole-wire check pending). Six unit tests added, not executed. No authentication or decryption code and no feature advertisement.
