@@ -5885,6 +5885,7 @@ fn portrait_reasoning_window_shrinks_to_three_rows_when_space_is_short() -> Test
                 &app,
                 Vec::new(),
                 render::BodyRows {
+                    top_rows: 0,
                     status_rows: 1,
                     input_height: 10,
                     history_min: 1,
@@ -6537,6 +6538,7 @@ fn a_dropped_card_row_releases_the_agents_focus() -> TestResult {
                     app,
                     Vec::new(),
                     render::BodyRows {
+                        top_rows: 0,
                         status_rows: 1,
                         input_height: 17,
                         history_min: 1,
@@ -6808,3 +6810,6 @@ fn modal_and_approval_dialogs_render_over_the_dock_not_inside_it_at_80x40() -> T
 
 #[cfg(all(unix, feature = "onion-terminal"))]
 mod terminal_input;
+
+#[cfg(all(unix, feature = "onion-operator-command"))]
+mod pinned_commands;

@@ -6099,6 +6099,7 @@ dependencies = [
  "harw-tools",
  "harw-tui-layout",
  "harw-types",
+ "harwness-sdk",
  "jiff 0.2.37",
  "ratatui",
  "rustix 1.1.5",

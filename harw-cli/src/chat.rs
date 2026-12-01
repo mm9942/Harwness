@@ -326,15 +326,17 @@ pub fn run_chat(
                 }),
                 fixed_agent: None,
             };
+            let sources = harw_tui::TuiClientSources::default();
             #[cfg(all(unix, feature = "onion-terminal-client"))]
-            let result = harw_tui::run_tui_with_terminals(
-                assembly,
-                options,
-                Arc::new(crate::terminal_cmd::WorkspaceSources::new(home)),
-            );
-            #[cfg(not(all(unix, feature = "onion-terminal-client")))]
-            let result = harw_tui::run_tui(assembly, options);
-            result.map_err(|error| error.to_string())
+            let sources = sources.with_terminals(Arc::new(
+                crate::terminal_cmd::WorkspaceSources::new(home.clone()),
+            ));
+            #[cfg(all(unix, feature = "onion-operator-command-client"))]
+            let sources = sources.with_operator_commands(Arc::new(
+                crate::operator_command_cmd::WorkspaceSources::new(home),
+            ));
+            harw_tui::run_tui_with_sources(assembly, options, sources)
+                .map_err(|error| error.to_string())
         }
     }
 }
