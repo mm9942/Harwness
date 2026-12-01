@@ -159,7 +159,7 @@ impl OnionClient {
             Some(dial_timeout),
         )
         .await
-        .map(crate::DialedOnionStream)
+        .map(|io| crate::DialedOnionStream { io, locator: locator.clone() })
     }
 
     /// Dials a Session-purpose stream which retains this client until the
@@ -185,7 +185,10 @@ impl OnionClient {
     ) -> Result<crate::DialedOnionStream, OnionError> {
         self.dial_files(locator, bootstrap_timeout, dial_timeout)
             .await
-            .map(|stream| crate::DialedOnionStream(self.retain_stream(stream.into_io())))
+            .map(|stream| crate::DialedOnionStream {
+                io: self.retain_stream(stream.into_io()),
+                locator: locator.clone(),
+            })
     }
 
     /// Dial the pinned service on its separate Terminal circuit group.

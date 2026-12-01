@@ -456,6 +456,7 @@ fn admit_request(
         // After the operation enters its domain owner, it keeps that owner's
         // lifecycle. Transport retirement neither replays it nor fabricates an outcome.
         let dispatched = dispatch_ports(&ports, granted, request).await;
+        let Ok(delivery) = done_tx.reserve().await else { return };
         if admission
             .as_ref()
             .is_some_and(|scope| scope.admit_reply().is_err())
@@ -463,12 +464,10 @@ fn admit_request(
             return;
         }
         // Detach of an unknown session still answers; the writer ignores it.
-        let _ = done_tx
-            .send(Finished {
-                request_id: id,
-                dispatched,
-            })
-            .await;
+        delivery.send(Finished {
+            request_id: id,
+            dispatched,
+        });
         drop(permit);
     });
     None
@@ -517,7 +516,7 @@ async fn send<S, F>(
 ) -> Result<(), ConnectionEnd>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    F: Future<Output = CloseReason>,
+    F: Future<Output = CloseReason> + ?Sized,
 {
     let message = match message {
         Ok(message) => message,

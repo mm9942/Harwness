@@ -18,10 +18,13 @@ use harw_onion::DialedOperatorCommandOnionStream;
 #[cfg(feature = "terminal")]
 use harw_onion::DialedTerminalOnionStream;
 #[cfg(feature = "onion")]
-use harw_onion::{
-    DialedOnionStream, OnionClient, OnionClientConfig, OnionError, OnionFailureKind, OnionLocator,
-    OnionStage, OnionStream,
-};
+use harw_onion::{OnionClient, OnionClientConfig, OnionStream};
+#[cfg(feature = "onion-files")]
+use harw_onion::DialedOnionStream;
+use harw_onion::{OnionError, OnionFailureKind, OnionStage};
+use harw_onion::rotation::LocatorGeneration;
+#[cfg(any(feature = "onion", feature = "onion-files"))]
+use harw_onion::OnionLocator;
 use harw_protocol::PortError;
 use harw_protocol::channel::ClientChannel;
 #[cfg(feature = "operator-command")]
@@ -36,7 +39,7 @@ use harw_types::NodeId;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::conn::{NodeUpgradeError, open_node_socket_for, start, verified_node_key};
+use crate::conn::{NodeUpgradeError, open_node_socket_for, verified_node_key};
 #[cfg(feature = "terminal")]
 use crate::terminal::{Disconnect, Refusal, TerminalConnection, TerminalError};
 use crate::{ConnectOptions, ConnectionProfile, NodeEndpoint, RemoteConnection};
@@ -100,7 +103,7 @@ pub struct ConnectFailure {
 }
 
 impl ConnectFailure {
-    pub(crate) fn new(stage: ConnectStage, kind: ConnectFailureKind) -> Self {
+    pub fn new(stage: ConnectStage, kind: ConnectFailureKind) -> Self {
         Self {
             stage,
             kind,
@@ -139,6 +142,11 @@ impl ConnectFailure {
             _ => ConnectFailureKind::Configuration,
         };
         Self::caused_by(ConnectStage::Upgrade, kind, error)
+    }
+
+    /// Classify a typed Onion failure for channel acquisition and recovery.
+    pub fn from_onion(error: OnionError) -> Self {
+        onion_failure(error)
     }
 
     /// Whether this failure permits another connection attempt to the same pin.
@@ -344,7 +352,7 @@ impl OnionConnector {
                     .await
             }
             RoutePolicy::OnionOnly => {
-                self.connect_profile_onion(profile, OnionPurpose::Session, options, cancellation)
+                self.connect_profile_onion(profile, OnionPurpose::Session, LocatorGeneration::FIRST, options, cancellation)
                     .await
             }
         }
@@ -362,7 +370,7 @@ impl OnionConnector {
         options: ConnectOptions,
         cancellation: &ConnectCancellation,
     ) -> Result<RemoteConnection, ConnectFailure> {
-        self.connect_profile_onion(profile, OnionPurpose::Files, options, cancellation)
+        self.connect_profile_onion(profile, OnionPurpose::Files, LocatorGeneration::FIRST, options, cancellation)
             .await
     }
 
@@ -373,7 +381,7 @@ impl OnionConnector {
         options: ConnectOptions,
         cancellation: &ConnectCancellation,
     ) -> Result<RemoteConnection, ConnectFailure> {
-        self.connect_profile_onion(profile, OnionPurpose::Dod, options, cancellation)
+        self.connect_profile_onion(profile, OnionPurpose::Dod, LocatorGeneration::FIRST, options, cancellation)
             .await
     }
 
@@ -414,6 +422,7 @@ impl OnionConnector {
             scope,
             &options,
         )?;
+        let locator_generation = scope.locator_generation;
         let connector = self.clone();
         let profile = profile.clone();
         self.channels
@@ -423,7 +432,7 @@ impl OnionConnector {
                 let options = options.clone();
                 async move {
                     connector
-                        .connect_profile_onion(&profile, purpose, options, &cancel)
+                        .connect_profile_onion(&profile, purpose, locator_generation, options, &cancel)
                         .await
                 }
             })
@@ -537,7 +546,7 @@ impl OnionConnector {
             node,
             fingerprint: None,
         };
-        self.connect_onion(locator, peer, OnionPurpose::Session, options, cancellation)
+        self.connect_onion(locator, peer, OnionPurpose::Session, LocatorGeneration::FIRST, options, cancellation)
             .await
     }
 
@@ -545,13 +554,14 @@ impl OnionConnector {
         &self,
         profile: &ConnectionProfile,
         purpose: OnionPurpose,
+        locator_generation: LocatorGeneration,
         options: ConnectOptions,
         cancellation: &ConnectCancellation,
     ) -> Result<RemoteConnection, ConnectFailure> {
         check_cancelled(cancellation, ConnectStage::Configuration)?;
         let locator = profile.onion().ok_or_else(missing_route)?;
         let peer = self.node.profile_peer(profile)?;
-        self.connect_onion(locator, peer, purpose, options, cancellation)
+        self.connect_onion(locator, peer, purpose, locator_generation, options, cancellation)
             .await
     }
 
@@ -560,9 +570,13 @@ impl OnionConnector {
         locator: &OnionLocator,
         peer: SelectedPeer<'_>,
         purpose: OnionPurpose,
+        locator_generation: LocatorGeneration,
         mut options: ConnectOptions,
         cancellation: &ConnectCancellation,
     ) -> Result<RemoteConnection, ConnectFailure> {
+        if matches!(purpose, OnionPurpose::Session) && locator_generation != LocatorGeneration::FIRST {
+            return Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::UnsupportedRoute));
+        }
         let OnionConnectBudgets {
             bootstrap, dial, ..
         } = self.budgets;
@@ -620,7 +634,7 @@ impl OnionConnector {
         let client = during(ConnectStage::NodeHandshake, deadline, cancellation, attempt)
             .await?
             .map_err(node_failure)?;
-        finish(client, peer, channel, &options, deadline, cancellation).await
+        finish(client, peer, channel, locator_generation, &options, deadline, cancellation, None).await
     }
 }
 
@@ -861,6 +875,62 @@ enum OnionDial {
     Dod(OnionStream),
 }
 
+/// A selected isolated stream from the caller's ordinary or protected Onion runtime.
+#[cfg(feature = "onion-files")]
+pub enum IsolatedOnionChannel {
+    Files(DialedOnionStream),
+    Dod(harw_onion::OnionStream),
+}
+
+/// Exact peer and publication supplied by trusted enrollment.
+#[cfg(feature = "onion-files")]
+pub struct PinnedOnionPublication<'a> {
+    pub locator: &'a OnionLocator,
+    pub locator_generation: LocatorGeneration,
+    pub node: &'a NodeId,
+    pub key_fingerprint: [u8; 32],
+}
+
+/// Authenticate an already selected stream using the same typed classification,
+/// upgrade proof, and hello as the managed Onion connector.
+#[cfg(feature = "onion-files")]
+pub async fn connect_onion_channel_over(
+    stream: IsolatedOnionChannel,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<RemoteConnection, ConnectFailure> {
+    let (stream, channel) = match stream {
+        IsolatedOnionChannel::Files(io) => {
+            if io.locator() != target.locator {
+                return Err(ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch));
+            }
+            (io.into_io(), ClientChannel::Files)
+        }
+        IsolatedOnionChannel::Dod(io) => (io, ClientChannel::Dod),
+    };
+    let deadline = checked_deadline(Instant::now(), options.limits.hello_timeout)?;
+    let peer = SelectedPeer { node: target.node, fingerprint: Some(target.key_fingerprint) };
+    let attempt = async {
+        let client = during(
+            ConnectStage::NodeHandshake, deadline, cancellation,
+            NodeTransportClient::connect_over(stream, local, target.node, verifier, transport),
+        )
+        .await?
+        .map_err(node_failure)?;
+        finish(client, peer, channel, target.locator_generation, &options, deadline, cancellation, Some(lifetime.clone())).await
+    };
+    tokio::select! {
+        biased;
+        () = lifetime.retired() => Err(cancelled(ConnectStage::Dial)),
+        result = attempt => result,
+    }
+}
+
 struct SelectedPeer<'a> {
     node: &'a NodeId,
     fingerprint: Option<[u8; 32]>,
@@ -903,9 +973,11 @@ async fn connect_direct(
         client,
         peer,
         ClientChannel::Session,
+        LocatorGeneration::FIRST,
         &options,
         deadline,
         cancellation,
+        None,
     )
     .await
 }
@@ -914,9 +986,11 @@ async fn finish(
     client: NodeTransportClient,
     peer: SelectedPeer<'_>,
     channel: ClientChannel,
+    locator_generation: LocatorGeneration,
     options: &ConnectOptions,
     deadline: Instant,
     cancellation: &ConnectCancellation,
+    lifetime: Option<crate::ChannelLiveness>,
 ) -> Result<RemoteConnection, ConnectFailure> {
     // Bind profile connects to the exact key that verified the handshake.
     // The preflight snapshot alone is insufficient for a dynamic verifier.
@@ -937,7 +1011,7 @@ async fn finish(
             client,
             options,
             channel,
-            harw_onion::rotation::LocatorGeneration::FIRST,
+            locator_generation,
         ),
     )
     .await?
@@ -946,7 +1020,7 @@ async fn finish(
         ConnectStage::SessionHello,
         deadline,
         cancellation,
-        start(ws, options, Some(node), channel == ClientChannel::Files),
+        crate::conn::start_with_liveness(ws, options, Some(node), channel == ClientChannel::Files, lifetime),
     )
     .await?
     .map_err(hello_failure)
@@ -1068,6 +1142,7 @@ fn upgrade_failure(error: NodeUpgradeError) -> ConnectFailure {
         NodeUpgradeError::Transport(UpgradeError::NotSwitched(401 | 403)) => {
             ConnectFailureKind::AuthorityDenied
         }
+        NodeUpgradeError::Transport(UpgradeError::NotSwitched(404)) => ConnectFailureKind::UnsupportedRoute,
         NodeUpgradeError::Transport(UpgradeError::NotSwitched(429 | 502..=504)) => {
             ConnectFailureKind::Unavailable
         }
@@ -1087,7 +1162,6 @@ fn hello_failure(error: PortError) -> ConnectFailure {
     ConnectFailure::caused_by(ConnectStage::SessionHello, kind, error)
 }
 
-#[cfg(feature = "onion")]
 pub(crate) fn onion_failure(error: OnionError) -> ConnectFailure {
     let stage = match error.stage() {
         OnionStage::Bootstrap => ConnectStage::TorBootstrap,
@@ -1098,7 +1172,6 @@ pub(crate) fn onion_failure(error: OnionError) -> ConnectFailure {
     ConnectFailure::caused_by(stage, kind, error)
 }
 
-#[cfg(feature = "onion")]
 fn onion_failure_kind(kind: OnionFailureKind) -> ConnectFailureKind {
     match kind {
         OnionFailureKind::AuthorityDenied => ConnectFailureKind::AuthorityDenied,

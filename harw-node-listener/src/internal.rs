@@ -475,12 +475,14 @@ mod tests {
         };
         assert!(policy.admits(&node, [1; 32]));
         let retiring = policy.retired(&node, [1; 32]);
-        let ((), ()) = tokio::join!(retiring, async {
-            tokio::task::yield_now().await;
-            allowed.store(false, Ordering::Release);
-            assert!(!policy.admits(&node, [1; 32]));
-            allowed.store(true, Ordering::Release);
-        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(retiring, async {
+                tokio::task::yield_now().await;
+                allowed.store(false, Ordering::Release);
+                assert!(!policy.admits(&node, [1; 32]));
+                allowed.store(true, Ordering::Release);
+            });
+        }).await?;
         assert!(!policy.admits(&node, [1; 32]));
         Ok(())
     }

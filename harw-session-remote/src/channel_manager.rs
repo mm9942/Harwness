@@ -177,6 +177,26 @@ impl Default for ChannelLimits {
 /// Different profile revisions and channel families never share a socket.
 pub struct ChannelManager<T: ReusableChannel>(Arc<Manager<T>>);
 
+/// Custody of a key whose purpose was allocated uniquely to this owner.
+/// Dropping it retires ready, in-flight, and terminal rows alike.
+pub struct UniqueChannelLease<T: ReusableChannel> {
+    manager: ChannelManager<T>,
+    key: ChannelKey,
+}
+
+impl<T: ReusableChannel> UniqueChannelLease<T> {
+    #[must_use]
+    pub fn key(&self) -> &ChannelKey {
+        &self.key
+    }
+}
+
+impl<T: ReusableChannel> Drop for UniqueChannelLease<T> {
+    fn drop(&mut self) {
+        self.manager.retire(&self.key);
+    }
+}
+
 impl<T: ReusableChannel> Clone for ChannelManager<T> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -310,6 +330,12 @@ impl<T: ReusableChannel> ChannelManager<T> {
             entry.retire();
         }
         Ok(())
+    }
+
+    /// Own a key whose purpose cannot be owned by another concurrent caller.
+    #[must_use]
+    pub fn lease_unique(&self, key: ChannelKey) -> UniqueChannelLease<T> {
+        UniqueChannelLease { manager: self.clone(), key }
     }
 
     /// Retire the exact configured authorization scope. A new enrollment
@@ -704,6 +730,35 @@ mod tests {
             )
             .await?;
         assert!(!Arc::ptr_eq(&held, &next));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unique_scope_drop_reclaims_failed_negotiations_without_releasing_another_key() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::new(NonZeroU64::MIN, ChannelLimits {
+            channels: 2,
+            ..ChannelLimits::default()
+        })?;
+        let generation = manager.network_generation();
+        let lease = manager.lease_unique(key(ClientChannel::Dod, generation)?);
+        let files = key(ClientChannel::Files, generation)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancel = ConnectCancellation::new();
+        let deny = |_| async { Err(ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::AuthorityDenied)) };
+
+        for channel in [lease.key().clone(), files.clone()] {
+            let result = manager.acquire(channel, deadline, &cancel, deny).await;
+            assert_eq!(result.unwrap_err().kind(), ConnectFailureKind::AuthorityDenied);
+        }
+        drop(lease);
+        let session = key(ClientChannel::Session, generation)?;
+        assert!(manager.acquire(session, deadline, &cancel, |_| async {
+            Ok(TestConnection::default())
+        }).await.is_ok());
+        let retained = manager.acquire(files, deadline, &cancel, |_| async {
+            panic!("a different terminal scope must survive this scope's drop")
+        }).await;
+        assert_eq!(retained.unwrap_err().kind(), ConnectFailureKind::AuthorityDenied);
         Ok(())
     }
 

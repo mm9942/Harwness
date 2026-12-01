@@ -505,11 +505,16 @@ impl MobileCore {
         self.shared.notify_link(&state);
     }
 
+    /// Retires optional channels when the platform default network changes.
+    /// The primary link's reconnect policy is independent of this fence.
+    pub fn network_route_changed(&self) {
+        #[cfg(feature = "onion")]
+        self.shared.dialer.retire_network_channels();
+    }
+
     /// Signals that the platform reports a usable network again.
     /// Never resends mutating calls; never lifts a revocation.
     pub fn network_available(&self) -> Result<(), MobileError> {
-        #[cfg(feature = "onion")]
-        self.shared.dialer.retire_network_channels();
         let (action, route_epoch) = {
             let mut state = self.shared.state();
             let revoked = state.apply_pending_revocation();

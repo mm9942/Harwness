@@ -224,10 +224,13 @@ impl MobileFileSource {
             Duration::from_secs(340),
             async move {
                 let port = source.connected().await?;
-                let reply = tokio::time::timeout(DEADLINE, port.cloud_files(cmd))
-                    .await
-                    .map_err(|_| CloudBrowseError::Offline)?
-                    .map_err(port_error)?;
+                let reply = match tokio::time::timeout(DEADLINE, port.cloud_files(cmd)).await {
+                    Ok(reply) => reply.map_err(port_error)?,
+                    Err(_) => {
+                        port.connection().abort_transport();
+                        return Err(CloudBrowseError::Offline);
+                    }
+                };
                 match reply {
                     FilesReply::Failed { error } => Err(error.into()),
                     reply => Ok((reply, port)),

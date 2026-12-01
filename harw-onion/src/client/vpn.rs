@@ -115,7 +115,7 @@ impl ProtectedOnionClient {
             timeout,
         )
         .await
-        .map(crate::DialedOnionStream)
+        .map(|io| crate::DialedOnionStream { io, locator: target.clone() })
     }
 
     /// Use the protected relay sockets and a separate Terminal circuit group.
