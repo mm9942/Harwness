@@ -500,6 +500,7 @@ mod api;
 mod completion;
 mod control;
 mod delegation;
+pub(crate) mod discovery;
 mod dispatch;
 mod persistence;
 mod round_context;
@@ -513,6 +514,7 @@ pub use delegation::{AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, HANDOFF_DESCRIPT
 pub(crate) use delegation::generated_delegation_tool_available;
 use completion::{ModelStopOutcome, cancel_turn, cancel_turn_with_pending_calls, finish_model_stop, skip_calls_over_tool_budget};
 use delegation::*;
+use discovery::{AdmittedTool, finish_tool_discovery, prepare_tool_discovery};
 use dispatch::{ParallelOutcome, admit_tool_call, try_execute_parallel_calls};
 use persistence::*;
 use round_context::*;
@@ -1441,50 +1443,60 @@ impl PreparedApprovals {
 /// - [`CoreError::DuplicateTool`]: two or more providers registered a tool
 ///   with the same name.
 pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
-    let mut specs = Vec::new();
+    Ok(
+        collect_tool_catalog(session, session.compact_tool_schemas())?
+            .into_iter()
+            .map(AdmittedTool::model_spec)
+            .collect(),
+    )
+}
+
+/// One canonical registry traversal for both the full model surface and metadata.
+fn collect_tool_catalog(
+    session: &AgentSession,
+    authored_help: bool,
+) -> CoreResult<Vec<AdmittedTool>> {
+    let mut entries = Vec::new();
     let mut names = BTreeSet::new();
     for provider in session.registry().tool_providers() {
-        let start = specs.len();
-        for spec in provider.tools() {
-            let name = match &spec {
-                ToolSpec::Function(function) => function.name.as_str(),
-            };
-            if !names.insert(name.to_owned()) {
+        let start = entries.len();
+        for full in provider.tools() {
+            if !names.insert(full.name().to_owned()) {
                 return Err(CoreError::DuplicateTool {
-                    name: name.to_owned(),
+                    name: full.name().to_owned(),
                 });
             }
-            let tool_name = match &spec {
-                ToolSpec::Function(f) => &f.name,
-            };
-            if tool_enabled(session, provider.as_ref(), tool_name) {
-                let spec = if session.compact_tool_schemas() {
-                    match provider.model_tool_spec(tool_name) {
-                        Some(projected) => {
-                            harw_tools::model_schema::authored_model_spec(&spec, projected)
-                                .map_err(|_| CoreError::InvalidToolProjection {
-                                    name: spec.name().to_owned(),
-                                })?
-                        }
-                        None => compact_tool_spec(spec),
-                    }
-                } else {
-                    spec
-                };
-                specs.push(spec);
+            let ToolSpec::Function(function) = &full;
+            if !tool_enabled(session, provider.as_ref(), &function.name) {
+                continue;
             }
+            let projected = if authored_help {
+                provider
+                    .model_tool_spec(&function.name)
+                    .map(|candidate| {
+                        harw_tools::model_schema::authored_model_spec(&full, candidate).map_err(
+                            |_| CoreError::InvalidToolProjection {
+                                name: full.name().to_owned(),
+                            },
+                        )
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            entries.push(AdmittedTool {
+                source: Arc::clone(provider),
+                full,
+                projected,
+            });
         }
-        // Projection may have observed retirement after taking the catalog snapshot.
-        // Discard the whole source's batch, including any earlier entries.
-        if specs.len() != start && !provider.tool_source_is_current() {
-            specs.truncate(start);
+        // A provider can retire while its catalog is being projected.
+        if entries.len() != start && !provider.tool_source_is_current() {
+            entries.truncate(start);
         }
     }
-    // Stabil nach Tool-Namen sortieren: Provider-Prompt-Caches brauchen ein
-    // byte-identisches Tool-Array über Runden hinweg; die Registrierungs-
-    // reihenfolge der `ToolProvider` ist dafür kein verlässliches Kriterium.
-    specs.sort_by(|a, b| a.name().cmp(b.name()));
-    Ok(specs)
+    entries.sort_by(|a, b| a.full.name().cmp(b.full.name()));
+    Ok(entries)
 }
 
 fn tool_enabled(
@@ -2241,42 +2253,13 @@ fn append_hint(result: &mut ToolCallResult, hint: &str) {
     }
 }
 
-/// Attach only the requested, currently active provider metadata. Catalog
-/// references and tool arguments cannot select another session or grant rights.
+#[cfg(test)]
 fn attach_tool_description(
     session: &AgentSession,
     context: ToolExecutionContext,
     call: &ToolCall,
 ) -> ToolExecutionContext {
-    if call.name.as_str() != harw_tools::spec::TOOL_DESCRIBE_NAME {
-        return context;
-    }
-    let Some(name) = call
-        .arguments
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return context;
-    };
-    let name = ToolName::new(name);
-    let spec = session
-        .registry()
-        .tool_providers()
-        .iter()
-        .find_map(|provider| {
-            if !tool_enabled(session, provider.as_ref(), &name) {
-                return None;
-            }
-            let spec = provider
-                .tools()
-                .into_iter()
-                .find(|spec| spec.name() == name.as_str())?;
-            provider.tool_source_is_current().then_some(spec)
-        });
-    match spec {
-        Some(spec) => context.with_described_tool(spec),
-        None => context,
-    }
+    prepare_tool_discovery(session, context, call).0
 }
 
 /// Builds the authority passed across the final tool-execution boundary.
@@ -3176,7 +3159,10 @@ async fn resume_after_approval_with_store(
                                     control.cancel_token(),
                                 ) {
                                     Ok(execution_context) => {
-                                        let execution_context = attach_tool_description(session, execution_context, &pending.call)
+                                        let (execution_context, discovered) = prepare_tool_discovery(
+                                            session, execution_context, &pending.call,
+                                        );
+                                        let execution_context = execution_context
                                             .with_lifetime_guard(permit.lifetime_guard());
                                         let started = std::time::Instant::now();
                                         let (outcome, placement) = tokio::select! {
@@ -3188,10 +3174,11 @@ async fn resume_after_approval_with_store(
                                         };
                                         let duration_ms = started.elapsed().as_millis() as u64;
                                         let cancelled = matches!(outcome, Err(ToolsError::Cancelled));
-                                        let result = match outcome {
+                                        let mut result = match outcome {
                                             Ok(output) => output_to_result(output),
                                             Err(e) => ToolCallResult::error(e.to_string()),
                                         };
+                                        finish_tool_discovery(session, discovered, &mut result);
                                         (result, duration_ms, cancelled, placement)
                                     }
                                     Err(error) => {
@@ -4503,8 +4490,8 @@ async fn drive_turn(
                             control.cancel_token(),
                         ) {
                             Ok(execution_context) => {
-                                let execution_context = attach_tool_description(session, execution_context, &call)
-                                    .with_lifetime_guard(permit.lifetime_guard());
+                                let (execution_context, discovered) = prepare_tool_discovery(session, execution_context, &call);
+                                let execution_context = execution_context.with_lifetime_guard(permit.lifetime_guard());
                                 let started = std::time::Instant::now();
                                 // Fix B (Moduldoku „Siebter Nachtrag"): racet
                                 // den Aufruf selbst gegen `control`s
@@ -4521,10 +4508,11 @@ async fn drive_turn(
                                 };
                                 let duration_ms = started.elapsed().as_millis() as u64;
                                 let cancelled = matches!(outcome, Err(ToolsError::Cancelled));
-                                let result = match outcome {
+                                let mut result = match outcome {
                                     Ok(output) => output_to_result(output),
                                     Err(e) => ToolCallResult::error(e.to_string()),
                                 };
+                                finish_tool_discovery(session, discovered, &mut result);
                                 (result, duration_ms, cancelled, placement)
                             }
                             Err(error) => {

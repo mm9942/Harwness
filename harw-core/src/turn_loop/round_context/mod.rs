@@ -260,7 +260,7 @@ pub(super) async fn assemble_round_request(
     let skill_fragments = prepare_skill_injection(session)
         .map(|round| round.fragments)
         .unwrap_or_default();
-    let mut tools = collect_tools(session)?;
+    let (mut tools, projection) = super::discovery::prepare_model_catalog(session)?;
     let mut workflow_delegation_available = false;
 
     // Nachtrag F (Delegationsprojektion): EIN deterministischer
@@ -335,6 +335,17 @@ pub(super) async fn assemble_round_request(
             instructions
                 .fragments
                 .extend(workflow.load().await.fragments);
+        }
+    }
+
+    if let Some(projection) = projection {
+        tools.retain(|spec| projection.allows_current(session, spec));
+        if let Some(fragment) = instruction_fragment(
+            "tool.discovery.v1",
+            "turn_loop.tool_discovery",
+            "Use tool.discover to find currently available tools by name. Call tool.describe once for an exact name to read its full help and expose its callable schema in the next model round. If a previously described schema is absent, use tool.describe again. Access and approval checks still apply to each call.",
+        ) {
+            fragments.push(fragment);
         }
     }
 

@@ -9,6 +9,7 @@
 //! - `ToolOutput`-Inhalt wird **niemals** geloggt — nur der `status` (`"ok"` / `"err"`).
 
 use crate::call::ToolCall;
+use crate::discovery::ToolDiscoveryResponse;
 use crate::error::ToolsError;
 use crate::output::ToolOutput;
 use crate::spec::ToolSpec;
@@ -136,6 +137,7 @@ pub struct ToolExecutionContext {
     cancel: Option<CancelToken>,
     lifetime_guard: Option<crate::ToolLifetimeGuard>,
     described_tool: Option<ToolSpec>,
+    tool_discovery: Option<ToolDiscoveryResponse>,
 }
 
 impl ToolExecutionContext {
@@ -148,6 +150,7 @@ impl ToolExecutionContext {
             cancel: None,
             lifetime_guard: None,
             described_tool: None,
+            tool_discovery: None,
         }
     }
 
@@ -179,6 +182,19 @@ impl ToolExecutionContext {
     #[must_use]
     pub fn described_tool(&self) -> Option<&ToolSpec> {
         self.described_tool.as_ref()
+    }
+
+    /// Attaches one session-bound catalog page for the built-in discovery call.
+    #[must_use]
+    pub fn with_tool_discovery(mut self, response: ToolDiscoveryResponse) -> Self {
+        self.tool_discovery = Some(response);
+        self
+    }
+
+    /// The catalog page computed for this discovery call.
+    #[must_use]
+    pub fn tool_discovery(&self) -> Option<&ToolDiscoveryResponse> {
+        self.tool_discovery.as_ref()
     }
 
     /// Retains an admitted effect's lease across cloned execution contexts.
@@ -525,6 +541,7 @@ mod tests {
         ToolExecutor, ToolExecutorFuture, TracedToolExecutor,
     };
     use crate::call::ToolCall;
+    use crate::discovery::ToolDiscoveryResponse;
     use crate::error::ToolsError;
     use crate::output::ToolOutput;
     use crate::spec::ToolName;

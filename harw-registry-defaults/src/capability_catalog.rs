@@ -555,6 +555,7 @@ pub const CATALOG: &[CapabilityEntry] = &[
     // tool specs, bundled skill manifests); read-only, auto-approved.
     row!("tool.index", TOOL, Meta),
     row!("tool.describe", TOOL, Meta),
+    row!("tool.discover", TOOL, Meta),
     // skill catalog (always there)
     row!("skills.search", SKILLS, Meta, always),
     row!("skills.load", SKILLS, Meta, always),

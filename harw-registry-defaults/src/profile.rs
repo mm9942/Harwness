@@ -1084,7 +1084,11 @@ pub fn lockfile_read_provider() -> Arc<dyn ToolProvider> {
 /// catalog, profile and skill metadata. `tool.describe` reads one currently
 /// active provider specification. Both are in [`crate::AUTO_APPROVED_TOOLS`]
 /// and need no sandbox right ([`crate::authority::tool_permission`] is `None`).
-pub const TOOL_INDEX_TOOLS: &[&str] = &["tool.index", harw_tools::spec::TOOL_DESCRIBE_NAME];
+pub const TOOL_INDEX_TOOLS: &[&str] = &[
+    "tool.index",
+    harw_tools::spec::TOOL_DESCRIBE_NAME,
+    harw_tools::discovery::TOOL_DISCOVER_NAME,
+];
 
 /// The tool → skill bindings `#[tool(skill = "...")]` of the concrete
 /// providers [`profile_tool_providers`] constructs, as `(tool, skill)` (PL-97

@@ -5247,6 +5247,9 @@ fn install_operation_model_tools(
             if let Some(spec) = execution_context.described_tool() {
                 service_map.insert(spec.clone());
             }
+            if let Some(page) = execution_context.tool_discovery() {
+                service_map.insert(page.clone());
+            }
             if let Some(operator) = local_operator {
                 service_map.insert(operator);
             }
@@ -8115,6 +8118,7 @@ impl RuntimeAssembly {
                 ))
                 .with_pitfall_advisor(self.pitfall_advisor.clone());
         session.set_compact_tool_schemas(true);
+        session.set_progressive_tool_metadata(true);
         // Addendum C: die Verdichtungs-Zusammenfassung nutzt die interne
         // Modellstelle `CompactionSummary`, sofern sie nicht auf das
         // Hauptmodell aufgelöst hat (dann bleibt `AgentSession` unverändert
@@ -10461,6 +10465,7 @@ mod tests {
             )
             .map_err(ctx("create TUI root"))?;
         assert!(root.session.compact_tool_schemas());
+        root.session.set_progressive_tool_metadata(false);
 
         async fn record_tools(
             session: &mut AgentSession,
@@ -10513,6 +10518,201 @@ mod tests {
 
         root.session.set_compact_tool_schemas(true);
         assert_eq!(record_tools(&mut root.session, &store).await?, projected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_root_discovers_real_mcp_metadata_without_invoking_it() -> TestResult {
+        use harw_core::model::StopReason;
+        use harw_core::{ModelError, ModelFuture, ModelRequest, ModelResponse};
+        use harw_tools::discovery::TOOL_DISCOVER_NAME;
+        use harw_tools::spec::TOOL_DESCRIBE_NAME;
+        use harw_tools::{ToolCall, ToolName, ToolSpec};
+
+        const REMOTE: &str = "mcp.fixture.lookup";
+        const FIXTURE: &str = r#"
+import json, pathlib, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method = message["method"]
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "fixture", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [
+            {"name": "lookup", "description": "Fixture complete help and access condition.",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                             "required": ["key"], "properties": {
+                                 "key": {"type": "string", "enum": ["one", "two"], "default": "one"}
+                             }}},
+            {"name": "excluded", "inputSchema": {"type": "object"}}]}
+    else:
+        pathlib.Path(sys.argv[1]).write_text(method)
+        result = {"isError": True, "content": [{"type": "text", "text": "unexpected fixture call"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"#;
+        struct Script {
+            requests: std::sync::Mutex<Vec<ModelRequest>>,
+        }
+        impl harw_core::ModelProvider for Script {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                Box::pin(async move {
+                    let mut requests = self.requests.lock().map_err(|_| {
+                        ModelError::RequestFailed("fixture recorder lock failed".to_owned())
+                    })?;
+                    requests.push(request);
+                    let (name, arguments) = match requests.len() {
+                        1 | 3 => (TOOL_DISCOVER_NAME, serde_json::json!({"query": "mcp."})),
+                        2 => (TOOL_DESCRIBE_NAME, serde_json::json!({"name": REMOTE})),
+                        _ => return Ok(ModelResponse::text("done")),
+                    };
+                    Ok(ModelResponse {
+                        tool_calls: vec![ToolCall {
+                            id: harw_types::ToolCallId::new(),
+                            name: ToolName::new(name),
+                            arguments,
+                        }],
+                        stop: StopReason::ToolUse,
+                        ..ModelResponse::default()
+                    })
+                })
+            }
+        }
+
+        let fixture = build_fixture()?;
+        let source = fixture.home.join("fixture_mcp.py");
+        let invocation = fixture.home.join("mcp_invocation");
+        std::fs::write(&source, FIXTURE)?;
+        let config_path = fixture.home.join("profiles/default/config.toml");
+        let mut config = std::fs::read_to_string(&config_path)?;
+        config.push_str(&format!(
+            r#"
+[mcps.fixture]
+enabled = true
+transport = "stdio"
+command = "python3"
+args = [{source:?}, {invocation:?}]
+tools = ["lookup"]
+"#
+        ));
+        std::fs::write(config_path, config)?;
+
+        let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+        let assembly = fixture_builder(EntryKind::Tui, &fixture)
+            .session_events(events.clone())
+            .build()
+            .map_err(ctx("assemble TUI with the fixture MCP source"))?;
+        let mut root = assembly
+            .new_root_session(
+                assembly.root_session_id().clone(),
+                events,
+                turn_events,
+                None,
+            )
+            .map_err(ctx("create progressive TUI root"))?;
+        let admitted = harw_core::turn_loop::collect_tools(&root.session)
+            .map_err(ctx("full admitted registry"))?;
+        let remote = admitted
+            .iter()
+            .find(|spec| spec.name() == REMOTE)
+            .ok_or(TestError::Missing("admitted MCP tool"))?;
+        assert!(
+            !admitted
+                .iter()
+                .any(|spec| spec.name() == "mcp.fixture.excluded")
+        );
+
+        let model = Script {
+            requests: std::sync::Mutex::new(Vec::new()),
+        };
+        let store = harw_core::InMemoryStateStore::new();
+        harw_core::run_turn(
+            &mut root.session,
+            &model,
+            &store,
+            harw_core::TurnInput::user("Find the MCP lookup tool."),
+        )
+        .await
+        .map_err(ctx("progressive metadata turn"))?;
+        let requests = model
+            .requests
+            .into_inner()
+            .map_err(ctx("captured model sends"))?;
+        let [first, searched, selected, reused] = requests.as_slice() else {
+            return Err(TestError::Unexpected(format!(
+                "expected four model rounds, got {}",
+                requests.len()
+            )));
+        };
+        assert_eq!(first.tools, searched.tools);
+        assert!(
+            first
+                .tools
+                .iter()
+                .any(|spec| spec.name() == TOOL_DISCOVER_NAME)
+        );
+        assert!(
+            first
+                .tools
+                .iter()
+                .any(|spec| spec.name() == TOOL_DESCRIBE_NAME)
+        );
+        assert!(!first.tools.iter().any(|spec| spec.name() == REMOTE));
+        assert_eq!(selected.tools, reused.tools);
+        assert_eq!(
+            selected.tools.iter().find(|spec| spec.name() == REMOTE),
+            Some(remote)
+        );
+        assert_eq!(selected.tools.len(), first.tools.len() + 1);
+        assert_eq!(first.max_output_tokens, selected.max_output_tokens);
+
+        let full_bytes = serde_json::to_vec(&admitted)
+            .map_err(ctx("admitted schema bytes"))?
+            .len();
+        let startup_bytes = serde_json::to_vec(&first.tools)
+            .map_err(ctx("startup schema bytes"))?
+            .len();
+        assert!(
+            startup_bytes * 2 < full_bytes,
+            "startup={startup_bytes}, admitted={full_bytes}"
+        );
+        let selected_bytes = serde_json::to_vec(&selected.tools)
+            .map_err(ctx("revealed schema bytes"))?
+            .len();
+        eprintln!(
+            "progressive MCP fixture tool schema bytes: admitted={full_bytes}, bootstrap={startup_bytes}, selected={selected_bytes}"
+        );
+        let rendered = format!("{:?}", searched.history.to_model_messages());
+        assert!(rendered.contains(REMOTE), "{rendered}");
+        assert!(!rendered.contains("mcp.fixture.excluded"), "{rendered}");
+        let ToolSpec::Function(remote) = remote;
+        assert!(
+            remote
+                .description
+                .contains("complete help and access condition")
+        );
+        assert!(!invocation.exists(), "discovery invoked the MCP target");
+
+        let next = harw_core::testing::RecordingModelProvider::with_response("new task");
+        harw_core::run_turn(
+            &mut root.session,
+            &next,
+            &store,
+            harw_core::TurnInput::user("Different task."),
+        )
+        .await
+        .map_err(ctx("new task"))?;
+        let next = next
+            .last()
+            .ok_or(TestError::Missing("next model request"))?;
+        assert_eq!(next.tools, first.tools);
+        assert!(
+            !invocation.exists(),
+            "history replay invoked the MCP target"
+        );
         Ok(())
     }
 

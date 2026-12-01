@@ -8,6 +8,7 @@
 //!   family one compact line per tool: name, capability class, first
 //!   sentence of the real description, linked skill and the profiles that
 //!   register it. The text is the table, `data` the same content as JSON.
+//! - `tool.discover` — a page of admitted registered names for the current model session.
 //! - `tool.describe` — full provider help for one currently active registered tool.
 //! - `harw tool list [FAMILY]` and `harw tool describe NAME`
 //!   (`harw-cli/src/tool_cmd.rs`) render through [`index_view`] and
@@ -47,6 +48,7 @@ use harw_operations::adapter::model_tool::model_tool_schema_for;
 use harw_operations::registry::OperationRegistry;
 use harw_operations::{OpContext, OpError, OpOutput, Operation};
 use harw_registry_defaults::tool_index::{ToolIndex, ToolIndexEntry, ToolSkillMap};
+use harw_tools::discovery::ToolDiscoveryResponse;
 use harw_tools::{FunctionToolSpec, JsonSchema, ToolName, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,6 +91,57 @@ async fn tool_index(ctx: &OpContext, args: ToolIndexArgs) -> Result<OpOutput, Op
     })
 }
 
+/// Arguments of the current registered tool catalog.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, harw_macros::OpArgs)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDiscoverArgs {
+    /// Case-insensitive substring of the exact registered name. Omit for all names.
+    pub query: Option<String>,
+    /// Continuation returned by the previous page with the same query.
+    pub cursor: Option<String>,
+}
+
+impl harw_operations::FromRawArgs for ToolDiscoverArgs {
+    fn from_raw_args(_tokens: &[String]) -> Result<Self, OpError> {
+        Err(OpError::NotAvailable(
+            "`tool.discover` is available only within a model session".to_owned(),
+        ))
+    }
+}
+
+/// Read-only metadata discovery inside the current admitted provider catalog.
+#[operation(
+    name = "tool.discover",
+    summary = "Lists exact currently admitted registered tool names, including external tools. Search by name substring or page with cursor. Call tool.describe with an exact name to see its full help and expose its schema.",
+    domain = "catalog_config",
+    permission = "observer",
+    model_tool(readonly, approval = "none")
+)]
+async fn tool_discover(ctx: &OpContext, _args: ToolDiscoverArgs) -> Result<OpOutput, OpError> {
+    let response = ctx.service::<ToolDiscoveryResponse>();
+    let page = match response {
+        Some(ToolDiscoveryResponse::Page(page)) => page,
+        Some(ToolDiscoveryResponse::StaleCursor) => {
+            return Err(OpError::InvalidArguments(
+                "Tool catalog changed. Restart discovery without a cursor.".to_owned(),
+            ));
+        }
+        Some(ToolDiscoveryResponse::InvalidQuery) => {
+            return Err(OpError::InvalidArguments(
+                "Discovery query exceeds 128 bytes.".to_owned(),
+            ));
+        }
+        None | Some(ToolDiscoveryResponse::Unavailable) => {
+            return Err(OpError::NotAvailable(
+                "The current tool catalog is unavailable.".to_owned(),
+            ));
+        }
+    };
+    let text = serde_json::to_string(page)
+        .map_err(|_| OpError::Execution("Could not encode tool names.".to_owned()))?;
+    Ok(OpOutput { text, data: None })
+}
+
 /// Arguments of `tool.describe`.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, harw_macros::OpArgs)]
 #[serde(deny_unknown_fields)]
@@ -108,7 +161,7 @@ impl harw_operations::FromRawArgs for ToolDescribeArgs {
 /// Full provider-authored help for one active tool.
 #[operation(
     name = "tool.describe",
-    summary = "Returns full help and argument schema for one active registered tool by exact name. Discovery carries no permission or approval.",
+    summary = "Returns full help and exposes the exact callable schema for one active registered tool by name. Use tool.discover to find names. Each tool call still requires its own access and approval.",
     domain = "catalog_config",
     permission = "observer",
     model_tool(readonly, approval = "none")
@@ -476,7 +529,11 @@ mod tests {
     fn tool_index_permission_parity_with_the_registry_defaults() {
         assert_eq!(
             harw_registry_defaults::profile::TOOL_INDEX_TOOLS,
-            [TOOL_INDEX_TOOL, harw_tools::spec::TOOL_DESCRIBE_NAME]
+            [
+                TOOL_INDEX_TOOL,
+                harw_tools::spec::TOOL_DESCRIBE_NAME,
+                harw_tools::discovery::TOOL_DISCOVER_NAME,
+            ]
         );
         assert!(harw_registry_defaults::AUTO_APPROVED_TOOLS.contains(&TOOL_INDEX_TOOL));
         assert!(!harw_registry_defaults::ALWAYS_ASK_TOOLS.contains(&TOOL_INDEX_TOOL));

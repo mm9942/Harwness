@@ -9104,6 +9104,211 @@ fn discovery_help_follows_activation_and_exposes_only_the_requested_full_spec() 
     Ok(())
 }
 
+#[test]
+fn discovery_rechecks_exact_source_and_descriptor_before_revealing() -> TestResult {
+    use super::discovery::{AdmittedTool, ProgressiveTools};
+    let first: Arc<dyn ToolProvider> = StubToolProvider::with_names(&["fs.read"]);
+    let replacement: Arc<dyn ToolProvider> = StubToolProvider::with_names(&["fs.read"]);
+    let spec = first
+        .tools()
+        .into_iter()
+        .next()
+        .ok_or(TestError::Missing("tool spec"))?;
+    let original = AdmittedTool::new(first, spec.clone());
+    let substitute = AdmittedTool::new(replacement, spec);
+    let mut discovery = ProgressiveTools::default();
+    discovery.set_enabled(true);
+    discovery.reveal(&original);
+    assert!(discovery.is_revealed(&original));
+    assert!(!discovery.is_revealed(&substitute));
+    let mut revised = original.clone();
+    let ToolSpec::Function(function) = &mut revised.full;
+    function.strict = !function.strict;
+    assert!(!discovery.is_revealed(&revised));
+    discovery.clear();
+    assert!(!discovery.is_revealed(&original));
+    Ok(())
+}
+
+#[test]
+fn discovery_pages_refuse_stale_catalog_and_late_description_after_source_retirement() -> TestResult
+{
+    use harw_tools::discovery::{TOOL_DISCOVER_NAME, ToolDiscoveryResponse};
+    use harw_tools::spec::TOOL_DESCRIBE_NAME;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Source {
+        specs: Vec<ToolSpec>,
+        current: AtomicBool,
+    }
+    impl ToolProvider for Source {
+        fn tools(&self) -> Vec<ToolSpec> {
+            self.specs.clone()
+        }
+
+        fn executor(&self, _: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+            None
+        }
+
+        fn tool_source_is_current(&self) -> bool {
+            self.current.load(Ordering::Acquire)
+        }
+    }
+
+    let names: Vec<_> = (0..35)
+        .map(|id| format!("mcp.fixture.lookup{id:02}"))
+        .collect();
+    let spec_names: Vec<_> = names.iter().map(String::as_str).collect();
+    let source = Arc::new(Source {
+        specs: StubToolProvider::with_names(&spec_names).tools(),
+        current: AtomicBool::new(true),
+    });
+    let mut activation = SessionActivation::new(ToolProfile::Full);
+    activation.disable_tool(ToolName::new(&names[4]));
+    let mut session = make_session(source.clone(), activation);
+    session.set_progressive_tool_metadata(true);
+    let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), test_sandbox()?);
+    let call = |tool, arguments| ToolCall {
+        id: Default::default(),
+        name: ToolName::new(tool),
+        arguments,
+    };
+    let request = call(TOOL_DISCOVER_NAME, serde_json::json!({"query":"mcp."}));
+    let (page, _) = prepare_tool_discovery(&session, context.clone(), &request);
+    let Some(ToolDiscoveryResponse::Page(page)) = page.tool_discovery() else {
+        return Err(TestError::Missing("first catalog page"));
+    };
+    assert_eq!(page.tools.len(), 32);
+    assert!(!page.tools.iter().any(|name| name == &names[4]));
+    let next = page
+        .next_cursor
+        .as_deref()
+        .ok_or(TestError::Missing("next cursor"))?;
+    let request = call(
+        TOOL_DISCOVER_NAME,
+        serde_json::json!({"query":"mcp.", "cursor":next}),
+    );
+    let (last, _) = prepare_tool_discovery(&session, context.clone(), &request);
+    let Some(ToolDiscoveryResponse::Page(last)) = last.tool_discovery() else {
+        return Err(TestError::Missing("second catalog page"));
+    };
+    assert_eq!(&last.tools[..], &names[33..]);
+    assert!(last.next_cursor.is_none());
+
+    let (_, described) = prepare_tool_discovery(
+        &session,
+        context.clone(),
+        &call(TOOL_DESCRIBE_NAME, serde_json::json!({"name": names[0]})),
+    );
+    let (_, browse) = prepare_tool_discovery(&session, context.clone(), &request);
+    assert!(described.is_some());
+    source.current.store(false, Ordering::Release);
+    for receipt in [described, browse] {
+        let mut result = ToolCallResult::success(serde_json::json!("retired data"));
+        finish_tool_discovery(&mut session, receipt, &mut result);
+        assert!(matches!(result, ToolCallResult::Error { .. }));
+    }
+    let (stale, _) = prepare_tool_discovery(&session, context, &request);
+    assert!(matches!(
+        stale.tool_discovery(),
+        Some(ToolDiscoveryResponse::StaleCursor)
+    ));
+    Ok(())
+}
+
+#[test]
+fn metadata_projection_does_not_mount_missing_discovery_operations() -> TestResult {
+    let source = StubToolProvider::with_names(&[
+        "fs.read",
+        harw_tools::discovery::TOOL_DISCOVER_NAME,
+        harw_tools::spec::TOOL_DESCRIBE_NAME,
+    ]);
+    let mut activation = SessionActivation::new(ToolProfile::Full);
+    activation.disable_tool(ToolName::new(harw_tools::spec::TOOL_DESCRIBE_NAME));
+    let mut session = make_session(source, activation);
+    session.set_progressive_tool_metadata(true);
+    let (specs, deferred) = super::discovery::prepare_model_catalog(&session)
+        .map_err(ctx("tools for the existing profile"))?;
+    assert!(deferred.is_none());
+    assert_eq!(
+        specs.iter().map(ToolSpec::name).collect::<Vec<_>>(),
+        ["fs.read", harw_tools::discovery::TOOL_DISCOVER_NAME],
+    );
+    assert!(find_executor(&session, &ToolName::new("fs.read")).is_some());
+    assert!(
+        find_executor(
+            &session,
+            &ToolName::new(harw_tools::spec::TOOL_DESCRIBE_NAME)
+        )
+        .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn same_turn_approval_replay_keeps_exact_selection_without_promoting_history() -> TestResult {
+    use super::discovery::{AdmittedTool, prepare_model_catalog};
+    use harw_tools::discovery::TOOL_DISCOVER_NAME;
+    use harw_tools::spec::TOOL_DESCRIBE_NAME;
+    let provider: Arc<dyn ToolProvider> = StubToolProvider::with_names(&[
+        TOOL_DISCOVER_NAME,
+        TOOL_DESCRIBE_NAME,
+        "fs.read",
+        "fs.write",
+    ]);
+    let mut session = make_session(provider.clone(), SessionActivation::new(ToolProfile::Full));
+    session.set_progressive_tool_metadata(true);
+    session
+        .try_start_turn()
+        .map_err(ctx("start approval fixture turn"))?;
+    let target = provider
+        .tools()
+        .into_iter()
+        .find(|spec| spec.name() == "fs.write")
+        .ok_or(TestError::Missing("write example"))?;
+    session
+        .progressive_tools_mut()
+        .reveal(&AdmittedTool::new(provider, target));
+    let pending = ToolCall {
+        id: Default::default(),
+        name: ToolName::new("fs.write"),
+        arguments: serde_json::json!({"path":"made.txt"}),
+    };
+    // A prior call remains in the history codec. It does not activate a schema.
+    session.history_mut().push_tool_call(
+        harw_types::ToolCallId::new(),
+        "fs.read".to_owned(),
+        serde_json::json!({"path":"old.txt"}),
+    );
+    let actor = ApprovalActor::Operator {
+        id: "discovery-approval-fixture".to_owned(),
+    };
+    session
+        .begin_approval(
+            pending.clone(),
+            harw_types::ItemId::new(),
+            actor.clone(),
+            jiff::Timestamp::UNIX_EPOCH,
+        )
+        .map_err(ctx("pause for exact call"))?;
+    let resumed = session
+        .resolve_approval(&actor)
+        .map_err(ctx("typed approval replay"))?;
+    assert_eq!(resumed.call.id, pending.id);
+    assert_eq!(resumed.call.arguments, pending.arguments);
+    let (specs, projection) =
+        prepare_model_catalog(&session).map_err(ctx("replay tool surface"))?;
+    let projection = projection.ok_or(TestError::Missing("progressive schema projection"))?;
+    let names: Vec<_> = specs
+        .iter()
+        .filter(|spec| projection.allows_current(&session, spec))
+        .map(ToolSpec::name)
+        .collect();
+    assert!(names.contains(&"fs.write"));
+    assert!(!names.contains(&"fs.read"));
+    Ok(())
+}
+
 // ------------------------------------------------------------------
 // R18 D-D (RP-T6): Platzierung aus den Ausführer-Metadaten
 // ------------------------------------------------------------------
