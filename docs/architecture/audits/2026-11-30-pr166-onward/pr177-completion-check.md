@@ -6,7 +6,7 @@
 
 | Package | Actual state | Required completion |
 | --- | --- | --- |
-| A0 integration | First four plus reviewed D1 integrated; newest 26 remain in isolated branches | Merge coherent reviewed candidates and validate the combined graph |
+| A0 integration | All 30 upstream commits integrated; D1/SDK, D3 initial owner, four mobile fixes, C04 and initial C06 also composed | Merge coherent reviewed candidates and validate the combined graph |
 | D1 hardening | Reviewed slice, 1738 original affected tests, focused corrections and 18 installer tests | Descriptor-free live filesystem foundation, actual S2 producer and kernel/upgrade acceptance remain |
 | D2 sensors | Existing observations and new v4 producer; completeness defect under correction | Complete attribution, application event seams and actual overflow/export coverage |
 | D3 owner/triage | Existing inbox/journal; server correction branch extends it | Trusted descriptors/host identity, host-global lifecycle, safe cursors, real bounded model worker and durable terminal verdict recovery |
@@ -28,4 +28,4 @@ C01–C03 have initial source implementations, with runtime/provider verificatio
 
 M1–M5 remain partial and under correction, including isolated optional DoD transport, native scope fencing, navigation, durable ambiguous-answer recovery and complete replay/paging. Pure JVM fixtures are useful evidence; stub-assisted typechecks do not establish generated UniFFI or an Android product build. M6 per-device FCM remains gated by explicit consent and relay/deployment review. M7 depends on source-isolated multi-node integration. M8 depends on independently verified defense outcomes; the phone never signs Warden authority in this release.
 
-Three Sol-6.2 implementation lanes are active: server/triage, mobile/UniFFI and terminal review corrections. No new signed release APK, OTA publication or production enablement has been completed for this PR. A signed candidate may be built for acceptance once implementation is coherent; publication requires the release gates.
+Sol-6.2 lanes now cover server/local operator, terminal SDK/CLI/TUI clients and independent terminal review; the mobile implementation is integrated with native paired-check evidence. No new signed release APK, OTA publication or production enablement has been completed for this PR. A signed candidate may be built for acceptance once implementation is coherent; publication requires the release gates.

@@ -271,6 +271,11 @@ pub(crate) type ChainCollector = Box<dyn Fn(Result<ChainRoot, String>) -> ChainI
 /// Only when the output cannot be written; every other failure is reported
 /// on stdout with its exit code (1 failure, 2 usage, 3 refused).
 pub fn run(global: &GlobalArgs, action: DodAction) -> Result<(), String> {
+    let action = match action {
+        DodAction::Inbox(args) => return crate::dod_operator_cmd::inbox(global, args),
+        DodAction::Answer(args) => return crate::dod_operator_cmd::answer(global, args),
+        other => other,
+    };
     let printer = Printer::new(global.output());
     let env = host_env(global.home.clone());
     let outcome = execute(action, &env, &mut HostSystem);
@@ -406,6 +411,11 @@ fn service_root_candidates(uid: u32) -> Vec<PathBuf> {
 /// Executes one action against `env` and `system`.
 pub(crate) fn execute(action: DodAction, env: &DodEnv, system: &mut dyn System) -> Outcome {
     match action {
+        DodAction::Inbox(_) | DodAction::Answer(_) => Outcome::new(
+            EXIT_REFUSED,
+            "Operator-Inbox und Antworten benötigen den authentifizierten Gateway-Port.",
+            json!({"state": "authenticated_port_required"}),
+        ),
         DodAction::Status => {
             let snapshot = snapshot(env);
             Outcome::new(

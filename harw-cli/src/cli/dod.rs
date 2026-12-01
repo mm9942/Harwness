@@ -29,6 +29,10 @@ pub enum DodAction {
         #[arg(long)]
         rationale: bool,
     },
+    /// Liest offene Operator-Fragen und gespeicherte Antworten vom laufenden Gateway.
+    Inbox(DodInboxArgs),
+    /// Sendet genau eine gespeicherte Frage-Antwort-Anfrage; keine automatische Wiederholung.
+    Answer(DodAnswerArgs),
     /// Zeigt den Gesundheitsbericht des Sentinels (`health.json`).
     Sensors,
     /// Prüft die Systemkonfiguration oder gibt eine Profilvorlage aus.
@@ -66,6 +70,30 @@ pub enum DodAction {
         #[arg(long, value_name = "UNIT", num_args = 0..=1, value_hint = ValueHint::Other)]
         print_systemd: Option<Option<String>>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct DodInboxArgs {
+    /// Geschützter lokaler Gateway-Socket; sonst der bestehende Profil-Standard.
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    pub socket: Option<PathBuf>,
+    /// Nächste Fragenseite: OWNER_EPOCH:REVISION aus der vorherigen Ausgabe.
+    #[arg(long, value_name = "EPOCH:REVISION")]
+    pub after: Option<String>,
+    /// Exakt gespeicherte Antwort für diese Request-UUID abfragen.
+    #[arg(long, value_name = "REQUEST_UUID")]
+    pub receipt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct DodAnswerArgs {
+    /// JSON mit request_id, unverändertem ticket und answer:
+    /// allow_current, treat_as_low oder treat_normally (nur Triage-Routing).
+    /// Diese Datei für die Auflösung eines unklaren Ergebnisses behalten.
+    #[arg(value_hint = ValueHint::FilePath)]
+    pub request: PathBuf,
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    pub socket: Option<PathBuf>,
 }
 
 /// Filter von `harw dod findings`.

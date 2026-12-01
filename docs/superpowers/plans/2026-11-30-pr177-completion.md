@@ -42,7 +42,7 @@ Shared manifest/lock edits occur only in each lane's isolated checkout; parent r
 
 ## Work queue and completion evidence
 
-- [ ] A0. Integrate all 30 PR177 commits and reviewed corrections against the existing branch. Preserve the 448-commit original audit and full 30-commit addendum (478 historical commits). Source audits are complete through f19d155c; the latest 26 are not yet integrated or runtime-verified in the common branch.
+- [ ] A0. Integrate all 30 PR177 commits and reviewed corrections against the existing branch. Preserve the 448-commit original audit and full 30-commit addendum (478 historical commits). Source audits are complete through f19d155c; all latest 26 are integrated at acb4223a, followed by D3 b056, four mobile fixes and reviewed C04. Combined remote/tool/core focused checks pass. Further reviewed terminal, local DoD and clients remain in isolated lanes before full graph acceptance.
 - [ ] D1. Correct rejected-history/deletion witness, runtime container transitions, target-aware TCB checks, safe fanotify boundary, genuine metrics/verdict/Warden evidence and advisory freshness. Verify each named negative case; privileged foundation stays disabled until real kernel proof.
 - [ ] D2. Existing real sensor and application metadata events reach rules/export with attribution and overflow accounting. No terminal keystrokes or credential capture.
 - [ ] D3. One durable bounded DodWatch/triage owner, exact digest-bound verdicts, cursor/retry/restart and notify behavior without an explicit model. No model-issued defense authority.
