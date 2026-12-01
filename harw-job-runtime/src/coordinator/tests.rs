@@ -1988,23 +1988,26 @@ async fn existing_process_dispatch_refuses_wrong_scope_kind_and_redacted_input()
 
 /// Validation must be bound to the very record claimed; a concurrent change
 /// cannot substitute a command or scope between dispatch load and claim.
-#[test]
-fn existing_process_claim_refuses_changed_input_and_scope_without_a_lease() -> TestResult {
+#[tokio::test]
+async fn existing_process_claim_refuses_changed_input_and_scope_without_a_lease() -> TestResult {
     let fixture = Fixture::new()?;
     let owner = runner("durable-change")?;
     let coordinator =
         fixture.coordinator(&owner, fixture.shim_options(), Duration::from_secs(3))?;
     for change in ["input", "scope"] {
         let expected = coordinator
-            .new_record(&sh("printf original")?, Timestamp::now())
+            .new_record(
+                &sh("printf original > refused-exact-claim")?,
+                Timestamp::now(),
+            )
             .map_err(ctx("new record"))?;
         let work_id = expected.job.id.clone();
         coordinator
             .store()
             .create_job(expected.clone())
             .map_err(ctx("persist admission"))?;
-        let substituted =
-            serde_json::to_value(sh("printf substituted")?).map_err(ctx("substituted envelope"))?;
+        let substituted = serde_json::to_value(sh("printf substituted > refused-exact-claim")?)
+            .map_err(ctx("substituted envelope"))?;
         let changed: harw_job_store::StoreResult<()> =
             coordinator
                 .store()
@@ -2026,18 +2029,13 @@ fn existing_process_claim_refuses_changed_input_and_scope_without_a_lease() -> T
             .store()
             .load(&work_id)
             .map_err(ctx("changed record"))?;
-        let refused = coordinator.store().claim_existing_job(
-            expected,
-            &owner,
-            ClaimTerms {
-                lease_ttl: SignedDuration::from_secs(3),
-                now: Timestamp::now(),
-            },
-        );
-        assert!(matches!(
-            refused,
-            Err(harw_job_store::StoreError::Conflict { .. })
-        ));
+        let refused = coordinator
+            .start_reviewed_existing(
+                expected,
+                Box::new(|_| panic!("changed row must not reach review")),
+            )
+            .await;
+        assert!(refused.is_err_and(|error| error.is_store_conflict()));
         assert_eq!(
             coordinator
                 .store()
@@ -2049,6 +2047,51 @@ fn existing_process_claim_refuses_changed_input_and_scope_without_a_lease() -> T
         assert_eq!(before.lease_epoch, 0);
         assert_eq!(before.job.state, JobState::Ready);
     }
+    assert!(!fixture.workspace().join("refused-exact-claim").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn current_review_refuses_exact_job_before_its_lease_is_published() -> TestResult {
+    let fixture = Fixture::new()?;
+    let owner = runner("reviewed-claim-refusal")?;
+    let coordinator =
+        fixture.coordinator(&owner, fixture.shim_options(), Duration::from_secs(3))?;
+    let ready = coordinator
+        .new_record(
+            &sh("printf forbidden > refused-current-review")?,
+            Timestamp::now(),
+        )
+        .map_err(ctx("new record"))?;
+    let id = ready.job.id.clone();
+    coordinator
+        .store()
+        .create_job(ready.clone())
+        .map_err(ctx("admit ready record"))?;
+    let reviewed = ready.clone();
+    let refused = coordinator
+        .start_reviewed_existing(
+            ready.clone(),
+            Box::new(move |actual| {
+                assert_eq!(actual, &reviewed);
+                Err(harw_job_store::StoreError::Conflict {
+                    id: actual.job.id.as_str().into(),
+                    conflict: harw_job_store::Conflict::Rejected {
+                        detail: "local approval expired".into(),
+                    },
+                })
+            }),
+        )
+        .await;
+    assert!(refused.is_err_and(|error| error.is_store_conflict()));
+    assert_eq!(
+        coordinator
+            .store()
+            .load(&id)
+            .map_err(ctx("unchanged record"))?,
+        ready
+    );
+    assert!(!fixture.workspace().join("refused-current-review").exists());
     Ok(())
 }
 

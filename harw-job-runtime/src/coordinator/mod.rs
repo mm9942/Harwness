@@ -68,4 +68,4 @@ pub use runner::{
     Coordinator, CoordinatorConfig, DEFAULT_LEASE_TTL, JobHandle, JobResult, MIN_LEASE_TTL,
     Persistence, RecoveredJob, RecoveryDecision, SubmitOptions,
 };
-pub use store::CoordinatorStore;
+pub use store::{CoordinatorStore, ExistingJobReview};

@@ -95,7 +95,7 @@ use super::executor::{
     AttemptContext, AttemptEvent, AttemptRun, Executor, OutputFiles, Probe, StdioHandoff,
 };
 use super::frames::{DEFAULT_FRAME_BUFFER, FrameTap, JobFrame, JobFrames};
-use super::store::CoordinatorStore;
+use super::store::{CoordinatorStore, ExistingJobReview};
 
 /// Default lease validity.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -672,6 +672,34 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
     pub async fn start_existing(&self, job_id: &WorkId) -> Result<JobHandle, RuntimeError> {
         let lookup = job_id.clone();
         let stored = blocking(&self.inner.store, move |store| store.load_job(&lookup)).await?;
+        self.start_stored_record(stored, None).await
+    }
+
+    /// Starts the exact durable process record already checked by the local
+    /// job owner. The store compares the complete snapshot under the same lock
+    /// that allocates its lease. The required authority check runs immediately
+    /// before the locked commit, with the original snapshot still current.
+    ///
+    /// This is a trusted local composition boundary. Callers must validate the
+    /// current authority that selected the snapshot and configure the executor
+    /// that owns all input materialization and launch effects.
+    ///
+    /// # Errors
+    /// Incorrect scope/kind, invalid record input, or atomic claim refusal.
+    pub async fn start_reviewed_existing(
+        &self,
+        stored: StoredJob,
+        review: ExistingJobReview,
+    ) -> Result<JobHandle, RuntimeError> {
+        self.start_stored_record(stored, Some(review)).await
+    }
+
+    async fn start_stored_record(
+        &self,
+        stored: StoredJob,
+        review: Option<ExistingJobReview>,
+    ) -> Result<JobHandle, RuntimeError> {
+        let job_id = stored.job.id.clone();
         if stored.scope != self.inner.config.scope
             || stored.job.kind != JobKind::Custom("process".to_owned())
         {
@@ -688,9 +716,14 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
                 }
             })?;
         let spec = envelope.into_spec()?;
-        self.start_record(job_id.clone(), spec, SubmitOptions::default(), Some(stored))
-            .await
-            .map(|(handle, _)| handle)
+        self.start_record(
+            job_id,
+            spec,
+            SubmitOptions::default(),
+            Some((stored, review)),
+        )
+        .await
+        .map(|(handle, _)| handle)
     }
 
     // Both fresh submission and durable dispatch pass through the same atomic
@@ -700,7 +733,7 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
         job_id: WorkId,
         spec: JobSpec,
         options: SubmitOptions,
-        expected: Option<StoredJob>,
+        expected: Option<(StoredJob, Option<ExistingJobReview>)>,
     ) -> Result<(JobHandle, Option<JobFrames>), RuntimeError> {
         let runner = self.inner.config.runner_id.clone();
         let terms_ttl = self.inner.lease_ttl;
@@ -711,7 +744,10 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
                 now: Timestamp::now(),
             };
             match expected {
-                Some(record) => store.claim_existing_job(record, &runner, terms),
+                Some((record, Some(review))) => {
+                    store.claim_reviewed_existing_job(record, &runner, terms, review)
+                }
+                Some((record, None)) => store.claim_existing_job(record, &runner, terms),
                 None => store.claim_job(&claim_job, &runner, terms),
             }
         })
