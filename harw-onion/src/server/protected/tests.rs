@@ -77,3 +77,106 @@ async fn unpinned_or_retired_launch_has_no_plain_fallback() -> TestResult {
     assert_eq!(protector.0.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn role_view_starts_closed_and_cannot_rebind_after_owner_drop() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut config = OnionServerConfig::new(dir.path().join("state"), dir.path().join("cache"));
+    let target = OnionServer::provision_identity(&config)?;
+    config.expected_locator = Some(target.clone());
+    let protector = Arc::new(CountProtection::default());
+    let (owner, network) = ProtectedOnionNetworkOwner::new(NonZeroU64::MIN, protector.clone());
+    let role = ProtectedOnionRole::new(config.clone(), network.clone())?;
+    let old = role.outbound();
+
+    assert!(!old.is_live());
+    assert!(matches!(
+        old.dial_peer(&target, Duration::from_secs(1)).await,
+        Err(OnionError::RelayNetworkUnavailable)
+    ));
+    drop(role);
+    old.retired().await;
+    assert!(
+        network.is_current(),
+        "closing a role must not retire the physical owner"
+    );
+
+    // A replacement may reuse the configured identity and physical network,
+    // but old observers must remain retired.
+    let replacement = ProtectedOnionRole::new(config, network.clone())?;
+    let new = replacement.outbound();
+    assert!(matches!(
+        old.dial_peer(&target, Duration::from_secs(1)).await,
+        Err(OnionError::RelayNetworkRetired)
+    ));
+    assert!(matches!(
+        new.dial_peer(&target, Duration::from_secs(1)).await,
+        Err(OnionError::RelayNetworkUnavailable)
+    ));
+    owner.retire();
+    tokio::time::timeout(Duration::from_secs(1), new.retired()).await?;
+    assert_eq!(protector.0.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn roles_on_one_physical_generation_keep_independent_lifetimes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut config = OnionServerConfig::new(dir.path().join("state"), dir.path().join("cache"));
+    config.expected_locator = Some(OnionServer::provision_identity(&config)?);
+    let (_owner, network) =
+        ProtectedOnionNetworkOwner::new(NonZeroU64::MIN, Arc::new(CountProtection::default()));
+    let first = ProtectedOnionRole::new(config.clone(), network.clone())?;
+    let sibling = ProtectedOnionRole::new(config.clone(), network.clone())?;
+    let sibling_view = sibling.outbound();
+    drop(first);
+    let target = config.expected_locator.unwrap();
+    assert!(matches!(
+        sibling_view
+            .dial_peer(&target, Duration::from_secs(1))
+            .await,
+        Err(OnionError::RelayNetworkUnavailable)
+    ));
+    assert!(network.is_current());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retirement_wakes_both_existing_read_and_write_without_relay_activity() -> TestResult {
+    use futures::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::oneshot;
+    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    let lifetime = CancellationToken::new();
+    let (io, _peer) = tokio::io::duplex(1);
+    let (mut reader, mut writer) = RoleStream::new(Box::pin(io.compat()), &lifetime).split();
+    // Saturate the write direction and leave the remote side entirely idle.
+    writer.write_all(b"x").await?;
+
+    let (read_entered, read_started) = oneshot::channel();
+    let read = tokio::spawn(async move {
+        let mut bytes = [0; 1];
+        let pending = reader.read(&mut bytes);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        read_entered.send(()).unwrap();
+        pending.await
+    });
+    let (write_entered, write_started) = oneshot::channel();
+    let write = tokio::spawn(async move {
+        let pending = writer.write(b"y");
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        write_entered.send(()).unwrap();
+        pending.await
+    });
+
+    read_started.await?;
+    write_started.await?;
+    lifetime.cancel();
+    for operation in [read, write] {
+        let result = tokio::time::timeout(Duration::from_secs(1), operation).await??;
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotConnected));
+    }
+    Ok(())
+}
