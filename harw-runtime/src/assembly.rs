@@ -10585,19 +10585,21 @@ for line in sys.stdin:
         let source = fixture.home.join("fixture_mcp.py");
         let invocation = fixture.home.join("mcp_invocation");
         std::fs::write(&source, FIXTURE)?;
-        let config_path = fixture.home.join("profiles/default/config.toml");
-        let mut config = std::fs::read_to_string(&config_path)?;
-        config.push_str(&format!(
-            r#"
-[mcps.fixture]
+        let mcp_dir = fixture.home.join("profiles/default/mcps");
+        std::fs::create_dir_all(&mcp_dir)?;
+        std::fs::write(
+            mcp_dir.join("fixture.toml"),
+            format!(
+                r#"
+name = "fixture"
 enabled = true
 transport = "stdio"
 command = "python3"
 args = [{source:?}, {invocation:?}]
 tools = ["lookup"]
 "#
-        ));
-        std::fs::write(config_path, config)?;
+            ),
+        )?;
 
         let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
