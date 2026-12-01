@@ -700,7 +700,7 @@ async fn queued_dispatch_checks_exact_admission_before_first_effect() -> TestRes
     let gate: Arc<dyn super::ConnectionAdmission> = Arc::new(TestAdmission(live));
     let in_flight = Arc::new(Semaphore::new(1));
     let (done_tx, mut done_rx) = mpsc::channel(1);
-    let (denial_tx, mut denials) = mpsc::channel(1);
+    let (denial_tx, denials) = watch::channel(None);
     let outcome = super::admit_request(
         RequestEnvelope {
             jsonrpc: "2.0".into(),
@@ -729,7 +729,7 @@ async fn queued_dispatch_checks_exact_admission_before_first_effect() -> TestRes
     let _finished = tokio::time::timeout(Duration::from_secs(2), in_flight.acquire()).await??;
     assert_eq!(port.creates.load(Ordering::Relaxed), 0);
     assert!(done_rx.try_recv().is_err());
-    assert!(matches!(denials.try_recv(), Ok(CloseReason::Draining)));
+    assert_eq!(*denials.borrow(), Some(CloseReason::Draining));
     Ok(())
 }
 
@@ -804,7 +804,53 @@ async fn transient_denial_of_queued_hello_ends_the_driver_and_its_request_ids() 
 }
 
 #[tokio::test]
-async fn transient_denial_after_reply_reservation_discards_queued_file_pull() -> TestResult {
+async fn first_detached_denial_fences_all_other_queued_effects() -> TestResult {
+    let gate = Arc::new(EnabledBit::default());
+    let admission: Arc<dyn super::ConnectionAdmission> = gate.clone();
+    let port = Arc::new(FakePort {
+        sources: Mutex::new(Vec::new()),
+        release: Arc::new(Notify::new()),
+        hello_caps: ClientCaps::OPERATE,
+        creates: AtomicUsize::new(0),
+        file_pulls: AtomicUsize::new(0),
+    });
+    let ports = Ports::session_only(port.clone());
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(2));
+    let (done_tx, mut done_rx) = mpsc::channel(2);
+    let (denial_tx, denials) = watch::channel(None);
+    let mut ids = std::collections::HashSet::new();
+    for id in ["first", "second"] {
+        let outcome = super::admit_request(
+            RequestEnvelope {
+                jsonrpc: "2.0".into(),
+                id: id.into(),
+                protocol: ProtocolVersion::default(),
+                method: harw_protocol::methods::METHOD_SESSION_CREATE.into(),
+                params: serde_json::to_value(CreateParams::default())?,
+            },
+            &ports, ClientCaps::OPERATE, &WsLimits::default(), &in_flight, &done_tx,
+            &denial_tx, &mut ids, &mut None, true, 0, Some(&admission),
+        );
+        assert!(outcome.is_none());
+    }
+    assert_eq!(ids.len(), 2);
+    assert_eq!(in_flight.available_permits(), 0);
+
+    // Both tasks first poll after the temporary disable. The first records
+    // the denial and restores the external enabled bit. No driver consumes
+    // retirement until after both tasks have had a chance to dispatch.
+    gate.disabled.store(true, Ordering::Release);
+    let _finished = tokio::time::timeout(Duration::from_secs(2), in_flight.acquire_many(2)).await??;
+    assert!(!gate.disabled.load(Ordering::Acquire));
+    assert_eq!(gate.denials.load(Ordering::Acquire), 1);
+    assert_eq!(*denials.borrow(), Some(CloseReason::Draining));
+    assert_eq!(port.creates.load(Ordering::Acquire), 0);
+    assert!(done_rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_denial_after_reply_reservation_discards_all_waiting_replies() -> TestResult {
     use crate::dispatch::Dispatched;
 
     let gate = Arc::new(EnabledBit::default());
@@ -817,39 +863,49 @@ async fn transient_denial_after_reply_reservation_discards_queued_file_pull() ->
         file_pulls: AtomicUsize::new(0),
     });
     let ports = Ports::session_only(port.clone());
-    let in_flight = Arc::new(tokio::sync::Semaphore::new(1));
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(2));
     let (done_tx, mut done_rx) = mpsc::channel(1);
-    let (denial_tx, mut denials) = mpsc::channel(1);
+    let (denial_tx, denials) = watch::channel(None);
     let mut ids = std::collections::HashSet::new();
     done_tx.send(super::Finished {
         request_id: "already-buffered".into(),
         dispatched: Dispatched::Response(crate::codec::ok_response("already-buffered".into(), serde_json::Value::Null)),
     }).await.map_err(|_| "fixture response queue closed")?;
-    let outcome = super::admit_request(
-        RequestEnvelope {
-            jsonrpc: "2.0".into(),
-            id: "pull".into(),
-            protocol: ProtocolVersion::default(),
-            method: harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK.into(),
-            params: serde_json::json!({"ticket": "fixture-ticket", "offset": 0}),
-        },
-        &ports, ClientCaps::OPERATE, &WsLimits::default(), &in_flight, &done_tx,
-        &denial_tx, &mut ids, &mut None, true, 0, Some(&admission),
-    );
-    assert!(outcome.is_none());
-    tokio::time::timeout(Duration::from_secs(2), gate.checked.notified()).await?;
+
+    for (id, method, params) in [
+        ("pull", harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK,
+            serde_json::json!({"ticket": "fixture-ticket", "offset": 0})),
+        ("create", harw_protocol::methods::METHOD_SESSION_CREATE,
+            serde_json::to_value(CreateParams::default())?),
+    ] {
+        let outcome = super::admit_request(
+            RequestEnvelope {
+                jsonrpc: "2.0".into(),
+                id: id.into(),
+                protocol: ProtocolVersion::default(),
+                method: method.into(),
+                params,
+            },
+            &ports, ClientCaps::OPERATE, &WsLimits::default(), &in_flight, &done_tx,
+            &denial_tx, &mut ids, &mut None, true, 0, Some(&admission),
+        );
+        assert!(outcome.is_none());
+        tokio::time::timeout(Duration::from_secs(2), gate.checked.notified()).await?;
+    }
     assert_eq!(in_flight.available_permits(), 0);
     assert_eq!(port.file_pulls.load(Ordering::Acquire), 1);
-    assert!(ids.contains("pull"));
+    assert_eq!(port.creates.load(Ordering::Acquire), 1);
+    assert_eq!(ids.len(), 2);
     assert_eq!(gate.denials.load(Ordering::Acquire), 0);
+
     gate.disabled.store(true, Ordering::Release);
     assert!(matches!(done_rx.recv().await, Some(done) if done.request_id == "already-buffered"));
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), denials.recv()).await?,
-        Some(CloseReason::Draining)
-    ));
+    // Both deliveries have a chance to take the queue slot. Only the first
+    // observes the disabled bit, which is restored before the next admission.
+    let _finished = tokio::time::timeout(Duration::from_secs(2), in_flight.acquire_many(2)).await??;
     assert!(!gate.disabled.load(Ordering::Acquire));
     assert_eq!(gate.denials.load(Ordering::Acquire), 1);
+    assert_eq!(*denials.borrow(), Some(CloseReason::Draining));
     assert!(done_rx.try_recv().is_err(), "no private result may enter the writer queue");
     Ok(())
 }

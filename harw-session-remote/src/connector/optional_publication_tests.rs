@@ -272,12 +272,16 @@ async fn optional_channel_requires_the_exact_publication_and_keeps_authority_ver
     let current = LocatorGeneration::new(2)?;
     // A different physical endpoint has the same service identity, node
     // key and generation in this fixture. It must never reach the upgrade.
-    let other_locator = format!("{}:444", locator.host()).parse()?;
-    let wrong_route = make_dial(address, current, other_locator)(cancellation.clone())
-        .await
-        .expect_err("the observed dial locator must exactly match the selected endpoint");
-    assert_eq!(wrong_route.stage(), ConnectStage::Trust);
-    assert_eq!(wrong_route.kind(), ConnectFailureKind::PinMismatch);
+    for wrong in [
+        "aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaea37ead.onion:443".parse()?,
+        format!("{}:444", locator.host()).parse()?,
+    ] {
+        let wrong_route = make_dial(address, current, wrong)(cancellation.clone())
+            .await
+            .expect_err("the observed dial locator must exactly match the selected endpoint");
+        assert_eq!(wrong_route.stage(), ConnectStage::Trust);
+        assert_eq!(wrong_route.kind(), ConnectFailureKind::PinMismatch);
+    }
     assert_eq!(server.gate.calls.load(Ordering::SeqCst), 0);
     let mismatch = manager
         .acquire(
