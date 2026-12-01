@@ -1044,7 +1044,7 @@ impl Drop for DriverDenial {
     }
 }
 
-async fn driver_denial_fences_queued_hello(deny_reply: bool) -> TestResult {
+async fn driver_denial_fences_queued_hello(deny_reply: bool, queue_second: bool) -> TestResult {
     use std::future::{Future as _, poll_fn};
     use std::task::Poll;
 
@@ -1073,13 +1073,15 @@ async fn driver_denial_fences_queued_hello(deny_reply: bool) -> TestResult {
             }),
         )?)
         .await?;
-    client
-        .send(request(
-            "denied-by-driver",
-            "fixture.denied",
-            serde_json::Value::Null,
-        )?)
-        .await?;
+    if queue_second {
+        client
+            .send(request(
+                "denied-by-driver",
+                "fixture.denied",
+                serde_json::Value::Null,
+            )?)
+            .await?;
+    }
     let port = Arc::new(FakePort {
         sources: Mutex::new(Vec::new()),
         release: Arc::new(Notify::new()),
@@ -1104,7 +1106,7 @@ async fn driver_denial_fences_queued_hello(deny_reply: bool) -> TestResult {
         // Polling the actual driver once queues hello, then observes the
         // second request's synchronous denial before detached dispatch runs.
         let first = poll_fn(|cx| Poll::Ready(driver.as_mut().poll(cx))).await;
-        if deny_reply {
+        if deny_reply && queue_second {
             assert!(matches!(
                 first,
                 Poll::Ready(ConnectionEnd::Closed(CloseReason::Draining))
@@ -1127,10 +1129,15 @@ async fn driver_denial_fences_queued_hello(deny_reply: bool) -> TestResult {
 
 #[tokio::test]
 async fn driver_request_denial_fences_effects_while_close_is_blocked() -> TestResult {
-    driver_denial_fences_queued_hello(false).await
+    driver_denial_fences_queued_hello(false, true).await
 }
 
 #[tokio::test]
 async fn driver_reply_denial_fences_effects_after_writer_exits() -> TestResult {
-    driver_denial_fences_queued_hello(true).await
+    driver_denial_fences_queued_hello(true, true).await
+}
+
+#[tokio::test]
+async fn driver_drop_fences_queued_effects_without_shutdown_signal() -> TestResult {
+    driver_denial_fences_queued_hello(true, false).await
 }
