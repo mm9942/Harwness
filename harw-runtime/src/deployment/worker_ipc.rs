@@ -484,6 +484,15 @@ mod tests {
                 cancel: CancelToken::new(),
             },
         };
+        // A live ordinary child can carry scoped I/O, but cannot confer
+        // the authority to open a LocalBroker-required artifact.
+        let refusal = tokio::time::timeout(
+            Duration::from_secs(1),
+            channel
+                .admit_mounted_worker(harw_agent_artifact::ArtifactDigest::of(b"worker"), "worker"),
+        )
+        .await?;
+        assert!(matches!(refusal, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
         let mut stop = pin!(manager.stop(&job.job_id, Caller::Agent("parent"), JobSignal::Term));
         let mut cx = Context::from_waker(Waker::noop());
         let mut byte = [0];

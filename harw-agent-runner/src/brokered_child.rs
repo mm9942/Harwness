@@ -948,6 +948,19 @@ mod tests {
         ))
     }
 
+    #[test]
+    #[ignore = "requires an actual root owner to exercise launch refusal"]
+    fn root_owner_is_refused_before_worker_provisioning() -> Result<(), SetupError> {
+        if rustix::process::geteuid().as_raw() != 0 {
+            return Err(error("fixture requires an actual root owner"));
+        }
+        let refused = WorkerMode::from_deployment("fixture");
+        assert!(
+            matches!(refused, Err(error) if error.to_string() == "rootful worker launch is refused")
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires a disposable nonroot delegated cgroup and the built runner binary"]
     async fn required_native_worker_runs_through_the_real_mounted_job_owner()

@@ -622,11 +622,28 @@ peer.recv(1)
                 "worker shares the owner's network namespace".to_owned(),
             ));
         }
+        let cgroup = worker
+            .status
+            .meta
+            .job_cgroup_path()
+            .ok_or(TestError::Missing("worker cgroup path"))?;
+        assert!(crate::procfs::IsolatedWorkerPeer::bind(pid, cgroup, uid + 1).is_none());
+        assert!(
+            manager
+                .bind_isolated_worker_ipc(&worker.job_id, "wrong-owner", "child", pid)
+                .is_none()
+        );
+        assert!(
+            manager
+                .bind_isolated_worker_ipc(&worker.job_id, "owner", "wrong-child", pid)
+                .is_none()
+        );
         let binding = manager
             .bind_isolated_worker_ipc(&worker.job_id, "owner", "child", pid)
             .ok_or(TestError::Missing(
                 "running exact isolated worker PID and cgroup",
             ))?;
+        assert_eq!(binding.isolated_worker_uid(), Some(uid));
         let mut marker = [0; 8];
         stream
             .read_exact(&mut marker)

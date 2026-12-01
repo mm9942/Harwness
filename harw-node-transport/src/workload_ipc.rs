@@ -456,9 +456,10 @@ mod tests {
     fn worker_isolation_reports_the_failed_kernel_check() {
         let rootless = "0 400000123 1";
         assert!(check_worker_isolation(rootless, 0, true, true).is_ok());
+        assert!(check_worker_isolation("0 0 1", 0, true, true).is_ok());
         assert!(matches!(
-            check_worker_isolation("0 0 1", 0, true, true),
-            Err(WorkloadIpcError::IsolationParentRoot)
+            check_worker_isolation("0 0 1", 0, false, true),
+            Err(WorkloadIpcError::IsolationPipe)
         ));
         assert!(matches!(
             check_worker_isolation("0 0 4294967295", 400000123, true, true),

@@ -621,6 +621,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn worker_uid_map_is_checked_in_the_deployment_owners_namespace() {
+        let owner = 400000123;
+        assert!(worker_map_covers_owner("0 400000123 1", owner).is_some());
+        assert!(worker_map_covers_owner("0 400000121 3", owner).is_some());
+        assert!(worker_map_covers_owner("0 400000123 1", owner + 1).is_none());
+        assert!(worker_map_covers_owner("0 0 1", owner).is_none());
+        assert!(worker_map_covers_owner("0 0 1", 0).is_none());
+        assert!(worker_map_covers_owner("0 0 4294967295", owner).is_none());
+        assert!(worker_map_covers_owner("0 0 1\n1 400000123 1", owner).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_own_leader_signals_group_and_detects_exit() -> TestResult {
         use std::os::unix::process::CommandExt as _;
         let mut child = std::process::Command::new("sleep")
