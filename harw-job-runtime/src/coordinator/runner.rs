@@ -1987,6 +1987,15 @@ where
     record.apply(LifecycleEvent::Start, Timestamp::now())?;
     persist(inner, &record).await?;
 
+    let preparation = match inner.executor.prepare(spec, &ctx) {
+        Some(prepare) => tokio::task::spawn_blocking(prepare)
+            .await
+            .map_err(|error| RuntimeError::TaskFailed {
+                detail: error.to_string(),
+            })?,
+        None => Ok(()),
+    };
+
     let deadline = match spec.resources.wall_timeout {
         Some(timeout) => Some(Deadline::after(Timestamp::now(), timeout).map_err(|error| {
             RuntimeError::InvalidSpec(SpecError::InvalidResource {
@@ -2051,7 +2060,7 @@ where
         });
     }
 
-    let started = match inner.executor.start(spec, &ctx) {
+    let started = match preparation.and_then(|()| inner.executor.start(spec, &ctx)) {
         Ok(started) => started,
         Err(error) => {
             let reason = match &error {

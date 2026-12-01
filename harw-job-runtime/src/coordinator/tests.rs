@@ -24,7 +24,9 @@ use tempfile::TempDir;
 
 use super::attempt::{AttemptRecord, attempt_id_for};
 use super::capture::OutputCapture;
-use super::executor::AttemptContext;
+use super::executor::{
+    AttemptContext, AttemptPreparation, AttemptRun, Executor, Probe, StartedAttempt,
+};
 use super::linux::{LinuxExecutor, LinuxExecutorOptions};
 use super::runner::{
     Coordinator, CoordinatorConfig, JobHandle, JobResult, RecoveryDecision, retry_attempt_id,
@@ -2092,6 +2094,95 @@ async fn current_review_refuses_exact_job_before_its_lease_is_published() -> Tes
         ready
     );
     assert!(!fixture.workspace().join("refused-current-review").exists());
+    Ok(())
+}
+
+struct ParkedPreparation {
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<AttemptContext>>>,
+    resume: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl Executor for ParkedPreparation {
+    type Identity = LinuxRecoveryIdentity;
+
+    fn prepare(&self, _: &JobSpec, ctx: &AttemptContext) -> Option<AttemptPreparation> {
+        let ctx = ctx.clone();
+        let entered = self.entered.lock().unwrap().take()?;
+        let resume = self.resume.lock().unwrap().take()?;
+        Some(Box::new(move || {
+            let _ = entered.send(ctx);
+            resume
+                .recv_timeout(LIMIT)
+                .map_err(|error| super::RuntimeError::TaskFailed {
+                    detail: error.to_string(),
+                })
+        }))
+    }
+
+    fn start(
+        &self,
+        _: &JobSpec,
+        _: &AttemptContext,
+    ) -> Result<StartedAttempt<Self::Identity>, super::RuntimeError> {
+        panic!("a cancelled preparation must never launch")
+    }
+
+    fn probe(&self, _: &Self::Identity) -> Result<Probe, super::RuntimeError> {
+        panic!("no launched process to probe")
+    }
+
+    fn reattach(
+        &self,
+        _: &Self::Identity,
+        _: &AttemptContext,
+    ) -> Result<AttemptRun, super::RuntimeError> {
+        panic!("no launched process to reattach")
+    }
+}
+
+#[tokio::test]
+async fn attempt_preparation_follows_claim_and_cancellation_refuses_launch() -> TestResult {
+    let fixture = Fixture::new()?;
+    let owner = runner("attempt-preparation")?;
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    let coordinator = Coordinator::new(
+        fixture.store()?,
+        ParkedPreparation {
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            resume: std::sync::Mutex::new(Some(resume_rx)),
+        },
+        CoordinatorConfig::new(owner, fixture.workspace()).with_lease_ttl(LIMIT * 2),
+    )
+    .map_err(ctx("coordinator"))?;
+    let ready = coordinator
+        .new_record(&sh("true")?, Timestamp::now())
+        .map_err(ctx("new record"))?;
+    coordinator
+        .store()
+        .create_job(ready.clone())
+        .map_err(ctx("save ready record"))?;
+    let handle = coordinator
+        .start_reviewed_existing(ready, Box::new(|_| Ok(())))
+        .await
+        .map_err(ctx("claim"))?;
+    let attempt = tokio::time::timeout(LIMIT, entered)
+        .await
+        .map_err(ctx("begin preparation within deadline"))?
+        .map_err(ctx("begin preparation"))?;
+    let job = coordinator
+        .store()
+        .load(&attempt.job_id)
+        .map_err(ctx("read durable claim"))?;
+    assert_eq!(job.job.state, JobState::Running);
+    assert_eq!(job.lease_epoch, attempt.lease_epoch);
+    let sidecar = read_attempt(coordinator.store(), attempt.attempt_id.as_str())?
+        .ok_or_else(|| TestError::Unexpected("missing durable attempt".into()))?;
+    assert_eq!(sidecar.state, LifecycleState::Starting);
+    handle.cancel();
+    resume.send(()).map_err(ctx("finish preparation"))?;
+    let result = wait(handle).await?;
+    assert_eq!(result.state, LifecycleState::Cancelled);
     Ok(())
 }
 

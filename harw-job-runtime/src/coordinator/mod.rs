@@ -57,9 +57,9 @@ pub use capture::{DEFAULT_OUTPUT_HEAD_BYTES, DEFAULT_OUTPUT_TAIL_BYTES, OutputCa
 pub use darwin::DarwinExecutor;
 pub use error::RuntimeError;
 pub use executor::{
-    AttemptContext, AttemptControl, AttemptEvent, AttemptEventSender, AttemptEvents, AttemptRun,
-    Executor, HandedStdio, OutputFiles, Probe, StartedAttempt, StdioHandoff, check_requirement,
-    requests_resource_limits, unsandboxed_report,
+    AttemptContext, AttemptControl, AttemptEvent, AttemptEventSender, AttemptEvents,
+    AttemptPreparation, AttemptRun, Executor, HandedStdio, OutputFiles, Probe, StartedAttempt,
+    StdioHandoff, check_requirement, requests_resource_limits, unsandboxed_report,
 };
 pub use frames::{DEFAULT_FRAME_BUFFER, FrameEvent, JobFrame, JobFrames};
 #[cfg(target_os = "linux")]

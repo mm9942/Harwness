@@ -355,6 +355,48 @@ impl CompileRegistration {
         approvals: &ApprovalStore,
         jobs: &impl CoordinatorStore,
     ) -> Result<StoredJob, CompilePreflightError> {
+        let now = timestamp(placement.now)?;
+        self.verify_authority(owner, inputs, placement, approvals)?;
+        let record = jobs
+            .load_job(&self.intent.work)
+            .map_err(|_| CompilePreflightError::Record)?;
+        self.verify_ready_record(&record, now)?;
+        Ok(record)
+    }
+
+    fn verify_ready_record(
+        &self,
+        record: &StoredJob,
+        now: Timestamp,
+    ) -> Result<(), CompilePreflightError> {
+        let intent = &self.intent;
+        let input =
+            serde_json::to_value(&self.job_input).map_err(|_| CompilePreflightError::Binding)?;
+        if record.job.id != intent.work
+            || record.scope != intent.scope
+            || record.revision != intent.record_revision
+            || record.job.kind != JobKind::Custom("process".to_owned())
+            || record.job.state != JobState::Ready
+            || now < record.not_before
+            || record.job.attempts != 0
+            || record.lease_epoch != 0
+            || record.lease.is_some()
+            || record.cancellation.is_some()
+            || record.completion.is_some()
+            || record.input != input
+        {
+            return Err(CompilePreflightError::Record);
+        }
+        Ok(())
+    }
+
+    fn verify_authority(
+        &self,
+        owner: &Principal,
+        inputs: &PinnedCompileInputs,
+        placement: CompilePlacement<'_>,
+        approvals: &ApprovalStore,
+    ) -> Result<(), CompilePreflightError> {
         let intent = &self.intent;
         if !owner_matches(owner, &intent.scope) {
             return Err(CompilePreflightError::Owner);
@@ -392,28 +434,7 @@ impl CompileRegistration {
         if stored_payload.as_ref() != Some(&self.approval_payload) {
             return Err(CompilePreflightError::Receipt);
         }
-
-        let record = jobs
-            .load_job(&intent.work)
-            .map_err(|_| CompilePreflightError::Record)?;
-        let input =
-            serde_json::to_value(&self.job_input).map_err(|_| CompilePreflightError::Binding)?;
-        if record.job.id != intent.work
-            || record.scope != intent.scope
-            || record.revision != intent.record_revision
-            || record.job.kind != JobKind::Custom("process".to_owned())
-            || record.job.state != JobState::Ready
-            || now < record.not_before
-            || record.job.attempts != 0
-            || record.lease_epoch != 0
-            || record.lease.is_some()
-            || record.cancellation.is_some()
-            || record.completion.is_some()
-            || record.input != input
-        {
-            return Err(CompilePreflightError::Record);
-        }
-        Ok(record)
+        Ok(())
     }
 }
 
