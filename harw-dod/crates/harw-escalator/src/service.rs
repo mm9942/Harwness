@@ -350,15 +350,8 @@ fn record_target(record: &FindingRecord, policy: &Policy, now: Timestamp) -> Res
         return Err(denied().into());
     }
     let kernel_id = CgroupKernelId::new(cgroup_dir(&policy.cgroup)?.metadata()?.ino())?;
-    if evidence.events.is_empty()
-        || !evidence.events.iter().all(|event| {
-            event
-                .actor
-                .as_ref()
-                .and_then(harw_dod_signals::Actor::raw_cgroup_id)
-                == Some(kernel_id.get())
-        })
-    {
+    let origin = record.trigger_origin().ok_or_else(denied)?;
+    if origin.cgroup_kid() != kernel_id.get() {
         return Err(denied().into());
     }
     Ok(CgroupTarget::new(

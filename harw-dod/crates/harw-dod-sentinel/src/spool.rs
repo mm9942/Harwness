@@ -637,6 +637,26 @@ pub fn slice_record(
     captured_at: Timestamp,
     max_record_bytes: u64,
 ) -> SpoolResult<FindingRecord> {
+    slice_record_with_trigger_coverage(
+        finding,
+        triggers,
+        context,
+        captured_at,
+        max_record_bytes,
+        false,
+    )
+}
+
+/// Preserves the collector's trigger coverage attestation only when every trigger is retained.
+/// An oversized prefix falls back to a displayable record without an enforcement origin.
+pub fn slice_record_with_trigger_coverage(
+    finding: &Finding<RuleChecked>,
+    triggers: &[SecurityEvent],
+    context: &[SecurityEvent],
+    captured_at: Timestamp,
+    max_record_bytes: u64,
+    complete: bool,
+) -> SpoolResult<FindingRecord> {
     let newest_start = context.len().saturating_sub(MAX_CONTEXT_EVENTS);
     let context = context.get(newest_start..).unwrap_or(&[]);
     let mut trigger_count = triggers.len();
@@ -651,7 +671,11 @@ pub fn slice_record(
         events.extend_from_slice(kept_context);
         let evidence = SecurityEvidence::capture(Vec::new(), events, captured_at)
             .map_err(SpoolError::Evidence)?;
-        let record = finding.record(evidence);
+        let record = if complete && trigger_count == triggers.len() {
+            finding.record_with_complete_triggers(evidence, trigger_count)
+        } else {
+            finding.record(evidence)
+        };
         let encoded = serde_json::to_vec(&record).map_err(SpoolError::Encode)?;
         let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
         if len <= max_record_bytes {
@@ -2106,6 +2130,54 @@ mod tests {
     fn encoded_len(record: &FindingRecord) -> TestResult<u64> {
         let bytes = serde_json::to_vec(record).map_err(ctx("record encodes"))?;
         u64::try_from(bytes.len()).map_err(ctx("length fits u64"))
+    }
+
+    #[test]
+    fn test_complete_origin_requires_all_triggers_to_survive_spool_bounding() -> TestResult {
+        use harw_dod_signals::Actor;
+        let finding = one_finding()?;
+        let mut event = write_event(1, 40_000);
+        event.actor = Some(Actor {
+            uid: 1000,
+            auid: None,
+            cgroup: Actor::raw_cgroup(42),
+            process: None,
+        });
+        let bounds = |triggers: &[SecurityEvent], complete| {
+            slice_record_with_trigger_coverage(
+                &finding,
+                triggers,
+                &[write_event(2, 40_000)],
+                Timestamp::UNIX_EPOCH,
+                MAX_SLICE_RECORD_BYTES,
+                complete,
+            )
+            .map_err(ctx("slice fits"))
+        };
+        let full = bounds(std::slice::from_ref(&event), true)?;
+        assert_eq!(
+            full.trigger_origin().map(|origin| origin.cgroup_kid()),
+            Some(42)
+        );
+        assert_eq!(full.evidence().events.len(), 1);
+        let json = serde_json::to_value(&full).map_err(ctx("encode V2"))?;
+        let roundtrip: FindingRecord =
+            serde_json::from_value(json.clone()).map_err(ctx("decode V2"))?;
+        assert_eq!(roundtrip, full);
+        let mut tampered = json;
+        tampered["trigger_origin"]["cgroup_kid"] = 77.into();
+        assert!(serde_json::from_value::<FindingRecord>(tampered).is_err());
+        assert!(
+            bounds(std::slice::from_ref(&event), false)?
+                .trigger_origin()
+                .is_none()
+        );
+        assert!(
+            bounds(&[event.clone(), event], true)?
+                .trigger_origin()
+                .is_none()
+        );
+        Ok(())
     }
 
     /// PL-100 WP0.12: bei vollem Ring bleibt der Record unter 64 KiB, trägt
