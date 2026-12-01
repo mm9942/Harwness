@@ -1043,10 +1043,9 @@ impl RemoteSessionOps {
             .source
             .begin_mutation(id, operation, session.map(SessionId::as_str))?;
         let result = call(request()).await;
-        if matches!(
-            &result,
-            Err(PortError::Transport(_) | PortError::Protocol(_))
-        ) {
+        // A generic RPC error (including revocation) may replace an ACK
+        // after the host performed the operation. Only a typed reply settles it.
+        if result.is_err() {
             drop(guard);
             self.notice(format!(
                 "{operation} outcome unknown (request {id}) on {}. Check /receipts and review the worker.",
@@ -1113,11 +1112,11 @@ mod tests {
     fn equal_host_local_ids_from_different_drivers_are_different_targets() {
         let id = SessionId::new();
         let reference = SessionRef {
-            source: Arc::new(()),
+            source: Visit::new(),
             id: id.clone(),
         };
         let other = SessionRef {
-            source: Arc::new(()),
+            source: Visit::new(),
             id,
         };
         assert_eq!(reference, reference.clone());

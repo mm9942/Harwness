@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::hosted::HostedMutation;
 use harw_protocol::PortFuture;
@@ -22,6 +22,7 @@ struct ScriptPort {
     attaches: AtomicUsize,
     detaches: AtomicUsize,
     submits: Mutex<Vec<SubmitParams>>,
+    revoke_submit: AtomicBool,
     pending: Arc<Mutex<Option<String>>>,
 }
 
@@ -71,7 +72,11 @@ impl SessionPort for ScriptPort {
                 .lock()
                 .map_err(|_| PortError::Protocol("test recorder poisoned".into()))?
                 .push(params);
-            Err(PortError::Transport("reply lost".into()))
+            if self.revoke_submit.load(Ordering::SeqCst) {
+                Err(PortError::Revoked)
+            } else {
+                Err(PortError::Transport("reply lost".into()))
+            }
         })
     }
     fn detach(&self, _: SessionId) -> PortFuture<'_, ()> {
@@ -193,6 +198,7 @@ fn source_with_id(session_id: SessionId) -> Arc<ScriptPort> {
         attaches: AtomicUsize::new(0),
         detaches: AtomicUsize::new(0),
         submits: Mutex::new(Vec::new()),
+        revoke_submit: AtomicBool::new(false),
         pending: Arc::default(),
     })
 }
@@ -285,6 +291,46 @@ async fn lost_submit_ack_redials_without_repeating_a_mutation() -> TestResult {
     assert!(!request.force);
     assert!(unknown.is_some_and(|message| message.contains(&request.client_msg_id)));
     assert_eq!(port.attaches.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_after_submit_preserves_the_original_unknown_receipt() -> TestResult {
+    let port = source();
+    port.revoke_submit.store(true, Ordering::SeqCst);
+    let mut driver = Driver::start(
+        Arc::new(ScriptSource(port.clone(), "original")),
+        Some(port.row.session_id.as_str().into()),
+    );
+    let observed = attached(&mut driver).await?;
+    let head = observed
+        .ready_head
+        .ok_or(TestError::Missing("first durable head"))?;
+    send(
+        &driver,
+        &driver.initial_visit,
+        Action::Submit(observed.reference, head, "one mutation".into()),
+    )?;
+    loop {
+        if matches!(
+            event(&mut driver).await?,
+            DriverEvent::Connection("access revoked")
+        ) {
+            break;
+        }
+    }
+    {
+        let submits = port.submits.lock().map_err(ctx("submit effects"))?;
+        let [sent] = submits.as_slice() else {
+            return Err(TestError::Missing("one applied submit"));
+        };
+        let pending = port
+            .pending
+            .lock()
+            .map_err(ctx("pending recovery receipt"))?;
+        assert_eq!(pending.as_deref(), Some(sent.client_msg_id.as_str()));
+    }
+    driver.finish().await;
     Ok(())
 }
 
