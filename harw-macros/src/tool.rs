@@ -39,6 +39,14 @@
 //!    exakt wie ohne die Schlüssel erzeugt (Golden-Test in
 //!    `tests/tool_activity.rs`).
 //!
+//! `model_description = "..."` supplies separately authored concise model
+//! help as `MODEL_DESCRIPTION: Option<&str>`. `description` and `spec()`
+//! retain full operator help. Unit/stateful `tool_provider!` providers expose
+//! this optional projection through the existing admitted ToolProvider; core
+//! validates exact callable-schema parity before use. Include effect and
+//! validation conditions in the authored help. No prose is auto-truncated and
+//! no permission or approval is granted by descriptive metadata.
+//!
 //! Der Descriptor wird über `::harw_tools::ActivityDescriptor::new(..)`
 //! gebaut (`harw-tools` re-exportiert `harw-activity`), damit `harw-tools`
 //! die einzige Pfadwurzel des generierten Codes bleibt und `harw-macros`
@@ -270,6 +278,8 @@ pub(crate) struct ToolAttr {
     name: Option<String>,
     /// `description = "..."` — Beschreibung für Modell und `ToolSpec`.
     description: String,
+    /// Optional authored concise help; never derived by truncating the full help.
+    model_description: Option<LitStr>,
     /// `permission = "..."` — bereits gegen [`PERMISSION_VALUES`] validiert.
     permission: Option<LitStr>,
     /// `host_from = "..."` — Feldname im Args-Struct, aus dem der Host gezogen wird.
@@ -315,6 +325,7 @@ pub(crate) struct ToolAttr {
 pub(crate) fn parse_tool_attr(attr: proc_macro2::TokenStream) -> syn::Result<ToolAttr> {
     let mut name: Option<String> = None;
     let mut description = String::new();
+    let mut model_description: Option<LitStr> = None;
     let mut permission: Option<LitStr> = None;
     let mut host_from: Option<LitStr> = None;
     let mut parallel_safe = false;
@@ -331,6 +342,16 @@ pub(crate) fn parse_tool_attr(attr: proc_macro2::TokenStream) -> syn::Result<Too
         } else if meta.path.is_ident("description") {
             let lit: LitStr = meta.value()?.parse()?;
             description = lit.value();
+            Ok(())
+        } else if meta.path.is_ident("model_description") {
+            let lit: LitStr = meta.value()?.parse()?;
+            if model_description.is_some() {
+                return Err(meta.error("duplicate `model_description`"));
+            }
+            if lit.value().trim().is_empty() {
+                return Err(meta.error("`model_description` must preserve nonempty semantic help"));
+            }
+            model_description = Some(lit);
             Ok(())
         } else if meta.path.is_ident("permission") {
             let lit: LitStr = meta.value()?.parse()?;
@@ -379,7 +400,7 @@ pub(crate) fn parse_tool_attr(attr: proc_macro2::TokenStream) -> syn::Result<Too
             Ok(())
         } else {
             Err(meta.error(
-                "unsupported `tool` attribute key (expected `name`, `description`, \
+                "unsupported `tool` attribute key (expected `name`, `description`, `model_description`, \
                  `permission`, `host_from`, `parallel_safe`, `state`, `schema_from`, \
                  `activity`, or `skill`)",
             ))
@@ -416,6 +437,7 @@ pub(crate) fn parse_tool_attr(attr: proc_macro2::TokenStream) -> syn::Result<Too
     Ok(ToolAttr {
         name,
         description,
+        model_description,
         permission,
         host_from,
         parallel_safe,
@@ -655,6 +677,7 @@ pub(crate) fn expand_tool_fn(
     let ToolAttr {
         name,
         description,
+        model_description,
         permission,
         host_from,
         parallel_safe,
@@ -664,6 +687,10 @@ pub(crate) fn expand_tool_fn(
         skill,
     } = attr;
     let tool_name = name.unwrap_or_else(|| fn_name.clone());
+    let model_description_const = match model_description {
+        Some(help) => quote! { ::core::option::Option::Some(#help) },
+        None => quote! { ::core::option::Option::None },
+    };
 
     // `PERMISSION` ist die auditierbare Deklaration; der Prolog unten ist die
     // tatsächliche Durchsetzung. Beide stammen aus demselben Attribut-Literal.
@@ -823,6 +850,8 @@ pub(crate) fn expand_tool_fn(
 
             pub const NAME: &'static str = #tool_name;
             pub const DESCRIPTION: &'static str = #description;
+            /// Authored model help only. The full spec and execution guards stay unchanged.
+            pub const MODEL_DESCRIPTION: ::core::option::Option<&'static str> = #model_description_const;
             /// Ob unabhängige Aufrufe dieses Tools nebenläufig laufen dürfen.
             /// Default `false` — Seiteneffekte gelten als nicht kommutativ,
             /// solange das Tool nichts anderes erklärt.
@@ -902,6 +931,32 @@ mod tests {
     // ---------------------------------------------------------------------
     // parse_tool_attr
     // ---------------------------------------------------------------------
+
+    #[test]
+    fn authored_model_description_is_distinct_from_full_tool_help() -> TestResult {
+        let attr = parse_tool_attr(quote! {
+            name = "files.read",
+            description = "Full operator documentation with examples.",
+            model_description = "Reads selected workspace files with read permission.",
+            permission = "read_workspace",
+        })
+        .map_err(ctx("authored concise help parses"))?;
+        assert_eq!(
+            attr.description,
+            "Full operator documentation with examples."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn authored_model_description_rejects_empty_and_duplicate_help() {
+        for attr in [
+            quote! { model_description = "   " },
+            quote! { model_description = "Reads data.", model_description = "Writes data." },
+        ] {
+            assert!(parse_tool_attr(attr).is_err());
+        }
+    }
 
     /// Alle fünf Schlüssel werden gelesen und landen in [`ToolAttr`].
     #[test]
