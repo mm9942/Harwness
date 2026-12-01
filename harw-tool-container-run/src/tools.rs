@@ -263,7 +263,9 @@ impl ContainerToolExecutor {
                     "timed_out": run.output.timed_out,
                     "cancelled": run.output.cancelled,
                     "readback": readback,
-                    "readback_note": if run.readback.is_none() {
+                    "readback_note": if run.readback.is_none() && run.output.cancelled {
+                        "the job was cancelled before the workload started"
+                    } else if run.readback.is_none() {
                         "the container ended before it could be inspected; isolation was requested but not verified"
                     } else {
                         "isolation read back from the engine while the container ran"
