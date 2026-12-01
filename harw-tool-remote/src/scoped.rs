@@ -39,6 +39,7 @@ pub struct ScopedToolTarget {
 /// and descriptor digest, and the authentic server revalidates it.
 pub struct ScopedToolClient {
     state: Arc<ScopeState>,
+    refresh: tokio::task::AbortHandle,
 }
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -148,16 +149,18 @@ impl ScopedToolClient {
         });
         state.require_current()?;
         let source = Arc::downgrade(&state);
-        drop(runtime.spawn(async move {
-            loop {
-                tokio::time::sleep(REFRESH_INTERVAL).await;
-                let Some(state) = source.upgrade() else { break };
-                if state.refresh().await.is_err() {
-                    break;
+        let refresh = runtime
+            .spawn(async move {
+                loop {
+                    tokio::time::sleep(REFRESH_INTERVAL).await;
+                    let Some(state) = source.upgrade() else { break };
+                    if state.refresh().await.is_err() {
+                        break;
+                    }
                 }
-            }
-        }));
-        Ok(Self { state })
+            })
+            .abort_handle();
+        Ok(Self { state, refresh })
     }
 
     /// The exact destination selected at connection time.
@@ -178,6 +181,12 @@ impl ScopedToolClient {
             return Err(PortError::NotFound);
         }
         self.state.require_current()
+    }
+}
+
+impl Drop for ScopedToolClient {
+    fn drop(&mut self) {
+        self.refresh.abort();
     }
 }
 

@@ -3,15 +3,22 @@
 use std::sync::Arc;
 use std::{fmt, future::Future};
 
-use harw_protocol::agent_tools::{AgentToolPort, RuntimeBinding, RuntimeInstanceId};
-use harw_protocol::session_port::ToolPort;
-use harw_protocol::session_wire::{ToolCallParams, ToolCancelParams};
+use harw_protocol::agent_tools::{
+    AgentToolPort, BoundToolCall, RuntimeBinding, RuntimeInstanceId, ScopedTools,
+};
+use harw_protocol::session_port::{PortError, PortFuture, ToolPort};
+use harw_protocol::session_wire::{
+    HelloAck, HelloParams, ToolCallParams, ToolCallResultFrame, ToolCancelParams,
+};
 use harw_protocol::{ResultTrust, ToolCallResult};
 use harw_tool_remote::{ScopedToolClient, ScopedToolTarget};
 use harw_types::{ContentDigest, NodeId, TenantId, ToolCallId, TurnId, WorkspaceId};
 use serde_json::{Value, json};
 
-use crate::{RemoteCallErrorKind, Result, SdkError, SessionId};
+use crate::{
+    RemoteCallErrorKind, RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage, Result,
+    SdkError, SessionId,
+};
 
 /// The exact destination session, workspace and admitted standalone runtime.
 #[derive(Clone, Debug)]
@@ -335,8 +342,9 @@ impl<S: InternalServiceSigner> harw_node_transport::AuthHubSign for SignerAdapte
     }
 }
 
-/// Retains one explicit service credential and the caller's shared internal
-/// Arti client. Clones reuse the same client and its protected storage paths.
+/// Retains one explicit service credential and an internal Arti client.
+/// Clones share the client, its protected storage paths and its network
+/// executor. An admitted session keeps them alive while it is in use.
 #[derive(Clone)]
 pub struct AgentToolContext(Arc<InternalRuntime>);
 
@@ -345,6 +353,52 @@ struct InternalRuntime {
     key: ContentDigest,
     storage: harw_onion::OnionClientConfig,
     connector: tokio::sync::OnceCell<harw_session_remote::internal::InternalConnector>,
+    executor: tokio::sync::OnceCell<NetworkExecutor>,
+}
+
+struct NetworkExecutor(Option<tokio::runtime::Runtime>);
+
+impl Drop for NetworkExecutor {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+struct PendingAdmission(tokio::task::AbortHandle);
+
+impl Drop for PendingAdmission {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct OwnedAgentPort<P> {
+    wire: P,
+    _runtime: Arc<InternalRuntime>,
+}
+
+impl<P: AgentToolPort> AgentToolPort for OwnedAgentPort<P> {
+    fn require_current(&self) -> Result<(), PortError> {
+        self.wire.require_current()
+    }
+
+    fn hello_agent_tools(&self, params: HelloParams) -> PortFuture<'_, HelloAck> {
+        self.wire.hello_agent_tools(params)
+    }
+
+    fn list_scoped_tools(&self) -> PortFuture<'_, ScopedTools> {
+        self.wire.list_scoped_tools()
+    }
+
+    fn call_bound_tool(&self, params: BoundToolCall) -> PortFuture<'_, ToolCallResultFrame> {
+        self.wire.call_bound_tool(params)
+    }
+
+    fn cancel_bound_tool(&self, params: ToolCancelParams) -> PortFuture<'_, ()> {
+        self.wire.cancel_bound_tool(params)
+    }
 }
 
 impl AgentToolContext {
@@ -378,6 +432,7 @@ impl AgentToolContext {
             key: fingerprint,
             storage: harw_onion::OnionClientConfig::new(state_dir, cache_dir),
             connector: tokio::sync::OnceCell::new(),
+            executor: tokio::sync::OnceCell::new(),
         })))
     }
 
@@ -389,20 +444,55 @@ impl AgentToolContext {
         target: AgentToolTarget,
         proof: &AgentRuntimeProof,
     ) -> Result<AgentToolSession> {
-        self.0.admit(self.0.open(profile, target, &proof.0)).await
+        let owner = self.0.clone();
+        let profile = profile.clone();
+        let proof = zeroize::Zeroizing::new(*proof.0);
+        self.0
+            .admit(async move { owner.open(&profile, target, &proof).await })
+            .await
     }
 }
 
 impl InternalRuntime {
     async fn admit<P: AgentToolPort + 'static>(
-        &self,
-        open: impl Future<Output = Result<(P, ScopedToolTarget)>>,
+        self: &Arc<Self>,
+        open: impl Future<Output = Result<(P, ScopedToolTarget)>> + Send + 'static,
     ) -> Result<AgentToolSession> {
-        let (port, target) = open.await?;
-        let client = ScopedToolClient::connect(Arc::new(port), &target)
+        let executor = self
+            .executor
+            .get_or_try_init(|| async {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("harw-agent-tools")
+                    .enable_all()
+                    .build()
+                    .map(|runtime| NetworkExecutor(Some(runtime)))
+                    .map_err(|_| {
+                        RemoteConnectError::new(
+                            RemoteConnectStage::Configuration,
+                            RemoteConnectErrorKind::Configuration,
+                        )
+                    })
+            })
             .await
-            .map_err(port_error)?;
-        Ok(AgentToolSession(Arc::new(client)))
+            .map_err(SdkError::RemoteConnect)?;
+        let runtime = executor.0.as_ref().ok_or_else(executor_lost)?;
+        let owner = self.clone();
+        // Arti, its wire supervisor and scope confirmation all start on this
+        // executor. Synchronous local model assembly can occupy the embedder.
+        let connect = runtime.spawn(async move {
+            let (wire, target) = open.await?;
+            let port = Arc::new(OwnedAgentPort {
+                wire,
+                _runtime: owner,
+            });
+            let client = ScopedToolClient::connect(port, &target)
+                .await
+                .map_err(port_error)?;
+            Ok(AgentToolSession(Arc::new(client)))
+        });
+        let _pending = PendingAdmission(connect.abort_handle());
+        connect.await.map_err(|_| executor_lost())?
     }
 
     async fn open(
@@ -414,7 +504,6 @@ impl InternalRuntime {
         harw_session_remote::agent_tools::AgentToolConnection,
         ScopedToolTarget,
     )> {
-        use crate::{RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage};
         use harw_session_remote::{
             ConnectCancellation, agent_tools::AgentToolConnection, internal::InternalConnector,
         };
@@ -464,6 +553,13 @@ impl InternalRuntime {
         };
         Ok((wire, target))
     }
+}
+
+fn executor_lost() -> SdkError {
+    SdkError::RemoteConnect(RemoteConnectError::new(
+        RemoteConnectStage::SessionHello,
+        RemoteConnectErrorKind::Unavailable,
+    ))
 }
 
 #[cfg(test)]

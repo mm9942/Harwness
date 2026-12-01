@@ -24,7 +24,7 @@ browser = ["harw-runtime/browser"]
 remote = ["dep:harw-node-transport", "dep:harw-session-remote"]
 # Authenticated remote sessions over the embedded Tor client.
 onion = ["remote", "harw-session-remote/onion"]
-agent-tools = ["onion", "dep:harw-onion", "dep:harw-tool-remote", "dep:zeroize"]
+agent-tools = ["onion", "dep:harw-onion", "dep:harw-tool-remote", "dep:zeroize", "tokio/rt-multi-thread"]
 # Independent authenticated Onion terminal v1 capability and I/O.
 terminal = ["onion", "harw-session-remote/terminal"]
 # Separately admitted, fixed-profile human commands over Onion.

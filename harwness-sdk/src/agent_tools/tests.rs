@@ -2,9 +2,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
-use harw_protocol::agent_tools::{BoundToolCall, ScopedTools, ToolScope, digest};
-use harw_protocol::session_port::{PortError, PortFuture};
-use harw_protocol::session_wire::{HelloAck, HelloParams, ToolCallResultFrame, ToolDescriptor};
+use harw_protocol::agent_tools::{ToolScope, digest};
+use harw_protocol::session_wire::ToolDescriptor;
 use harw_protocol::{ToolApproval, ToolPlacement};
 
 use super::*;
@@ -167,5 +166,33 @@ async fn scoped_source_confirms_while_the_embedding_executor_is_blocked() -> Tes
         confirmations.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
     ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropping_a_scoped_connect_aborts_pending_admission() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    assert!(context.0.executor.get().is_none());
+
+    let (begin, began) = tokio::sync::oneshot::channel();
+    let (mut keep_pending, closed) = tokio::sync::oneshot::channel::<()>();
+    let mut connect = Box::pin(context.0.admit(async move {
+        let _ = begin.send(());
+        let _ = closed.await;
+        Err::<(ConfirmingPort, ScopedToolTarget), _>(SdkError::invalid(
+            "admission",
+            "the pending fixture closed",
+        ))
+    }));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            result = &mut connect => panic!("the pending fixture connected: {result:?}"),
+            started = began => started,
+        }
+    })
+    .await??;
+    drop(connect);
+    tokio::time::timeout(Duration::from_secs(3), keep_pending.closed()).await?;
     Ok(())
 }
