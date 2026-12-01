@@ -378,6 +378,14 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val store by lazy { DeviceStore(context) }
     private val cloudFilePins by lazy { CloudFilePins(store) }
 
+    fun operatorCommandAccess(): OperatorCommandAccess? {
+        val anchor = OperatorCommandAnchor.of(state.value) ?: return null
+        val native = core ?: return null
+        return OperatorCommandAccess(
+            anchor, state, cloudFilePins, context.noBackupFilesDir.path, native,
+        ) { core === native }
+    }
+
     fun cloudFilesSources(): CloudFilesSources {
         val owner = state.value
         val profile = checkNotNull(owner.profile)

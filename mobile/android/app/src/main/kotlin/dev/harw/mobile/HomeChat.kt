@@ -14,6 +14,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -100,6 +101,7 @@ internal fun HomeShortcutLayout(
     onLibrary: () -> Unit = {},
     onCloudLibrary: () -> Unit = {},
     onCloudFiles: () -> Unit = {},
+    onOperatorCommands: () -> Unit = {},
     overlayShortcuts: Boolean = true,
     content: @Composable (Modifier) -> Unit,
 ) {
@@ -109,7 +111,7 @@ internal fun HomeShortcutLayout(
             if (shortcuts.isNotEmpty()) {
                 HomeShortcutStack(
                     shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant,
-                    onLibrary, onCloudLibrary, onCloudFiles, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp),
+                    onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp),
                 )
             }
         }
@@ -122,12 +124,12 @@ internal fun HomeShortcutLayout(
         } else if (useSideRail) {
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Bottom) {
                 content(Modifier.weight(1f))
-                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, Modifier.padding(end = 12.dp, bottom = 8.dp))
+                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, Modifier.padding(end = 12.dp, bottom = 8.dp))
             }
         } else {
             Column(Modifier.fillMaxSize()) {
                 content(Modifier.weight(1f))
-                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, Modifier.align(Alignment.End).padding(end = 12.dp, bottom = 8.dp))
+                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, Modifier.align(Alignment.End).padding(end = 12.dp, bottom = 8.dp))
             }
         }
     }
@@ -143,6 +145,7 @@ private fun HomeShortcutStack(
     onLibrary: () -> Unit,
     onCloudLibrary: () -> Unit,
     onCloudFiles: () -> Unit,
+    onOperatorCommands: () -> Unit,
     modifier: Modifier,
 ) {
     Column(modifier, horizontalAlignment = Alignment.End) {
@@ -165,6 +168,9 @@ private fun HomeShortcutStack(
                 }
                 HomeAction.CloudFiles -> HomeAccentShortcut(onClick = onCloudFiles, enabled = shortcut.enabled) {
                     HomeShortcutLabel(Icons.Outlined.Folder, stringResource(R.string.cloud_files_title))
+                }
+                HomeAction.OperatorCommands -> HomeAccentShortcut(onClick = onOperatorCommands, enabled = shortcut.enabled) {
+                    HomeShortcutLabel(Icons.Outlined.Terminal, stringResource(R.string.operator_commands_title))
                 }
                 HomeAction.NewSession -> HomeAccentShortcut(onClick = onNewSession, enabled = shortcut.enabled) {
                     HomeShortcutLabel(Icons.Outlined.Add, stringResource(R.string.directory_new_session))
@@ -233,6 +239,7 @@ internal data class NewChatDraft(
     val images: List<DraftImage> = emptyList(),
     val error: String? = null,
     val draftId: String = java.util.UUID.randomUUID().toString(),
+    val operatorCommandOwner: ChatFileOwner? = null,
 )
 
 /**
@@ -285,7 +292,14 @@ internal fun NewChatScreen(
     val manage = cloudState.manage
     Column(Modifier.fillMaxSize().imePadding()) {
         HarwHeader(title = stringResource(R.string.directory_new_chat), onBack = onBack) { ConnectionBadge(targetState) }
-        BackendSwitch(local = draft.local, enabled = !busy, onSelect = onSwitch)
+        if (draft.operatorCommandOwner == null) {
+            BackendSwitch(local = draft.local, enabled = !busy, onSelect = onSwitch)
+        } else {
+            Text(
+                "${stringResource(R.string.operator_commands_review_target)} · ${draft.operatorCommandOwner.profile?.serverNodeId.orEmpty()}",
+                Modifier.padding(horizontal = 15.dp, vertical = 6.dp),
+            )
+        }
         Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 2.dp)) {
             if (draft.local) {
                 AssistChip(
@@ -406,7 +420,8 @@ internal fun NewChatScreen(
             galleryOwnerCurrent = fileComposer.current,
             draft = SessionDraft(text = draft.text, images = draft.images, error = draft.error, sending = busy),
             enabled = !busy,
-            canSend = targetState.online && targetState.canCreate && !busy,
+            canSend = targetState.online && targetState.canCreate && !busy &&
+                (draft.operatorCommandOwner == null || draft.operatorCommandOwner == ChatFileOwner.of(targetState)),
             busy = busy,
             hint = stringResource(R.string.directory_first_message),
             onEdit = onEdit,

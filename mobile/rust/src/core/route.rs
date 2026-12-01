@@ -110,8 +110,8 @@ struct ChannelEpoch {
 
 #[cfg(feature = "onion")]
 #[derive(Clone)]
-struct OptionalOnionRoute {
-    lifetime: ChannelLiveness,
+pub(super) struct OptionalOnionRoute {
+    pub(super) lifetime: ChannelLiveness,
     #[cfg(all(feature = "android-vpn", unix))]
     protected: Option<Arc<harw_onion::ProtectedOnionClient>>,
 }
@@ -203,12 +203,23 @@ impl Dialer {
         options: &ConnectOptions,
     ) -> Result<(ChannelKey, OptionalOnionRoute), ConnectFailure> {
         let mut epoch = lock(&self.inner.network);
+        let route = self.optional_onion_route(anchor, &mut epoch)?;
+        let key = self.channel_key(channel, profile, local, scope, options)?;
+        Ok((key, route))
+    }
+
+    #[cfg(feature = "onion")]
+    fn optional_onion_route(
+        &self,
+        anchor: &ValidatedProfile,
+        epoch: &mut ChannelEpoch,
+    ) -> Result<OptionalOnionRoute, ConnectFailure> {
         #[cfg(all(feature = "android-vpn", unix))]
         let protected = {
             let route = crate::android_vpn_jni::hub_route(anchor.onion.as_ref().ok_or_else(missing_onion)?)
                 .map_err(|_| onion_unavailable())?;
             if epoch.owner.as_ref().is_some_and(ConnectCancellation::is_cancelled) {
-                self.advance_network(&mut epoch);
+                self.advance_network(epoch);
             }
             epoch.owner = Some(route.lifetime);
             route.client
@@ -216,7 +227,6 @@ impl Dialer {
         #[cfg(not(all(feature = "android-vpn", unix)))]
         let _ = anchor;
         let lifetime = ChannelLiveness::new(epoch.network.clone(), epoch.owner.clone());
-        let key = self.channel_key(channel, profile, local, scope, options)?;
         let route = OptionalOnionRoute {
             lifetime,
             #[cfg(all(feature = "android-vpn", unix))]
@@ -225,7 +235,37 @@ impl Dialer {
         if route.lifetime.is_retired() {
             return Err(route_retired());
         }
-        Ok((key, route))
+        Ok(route)
+    }
+
+    #[cfg(feature = "onion")]
+    pub(super) fn operator_command_route(
+        &self,
+        anchor: &ValidatedProfile,
+    ) -> Result<OptionalOnionRoute, ConnectFailure> {
+        self.optional_onion_route(anchor, &mut lock(&self.inner.network))
+    }
+
+    #[cfg(feature = "onion")]
+    pub(super) async fn dial_operator_command(
+        &self,
+        route: &OptionalOnionRoute,
+        target: &ValidatedProfile,
+    ) -> Result<harw_onion::DialedOperatorCommandOnionStream, ConnectFailure> {
+        if route.lifetime.is_retired() {
+            return Err(route_retired());
+        }
+        let locator = target.onion.as_ref().ok_or_else(missing_onion)?;
+        #[cfg(all(feature = "android-vpn", unix))]
+        if let Some(client) = route.protected.as_ref() {
+            return client.dial_hub_operator_command(locator, ONION_DIAL_TIMEOUT)
+                .await.map_err(ConnectFailure::from_onion);
+        }
+        // The current authenticated Onion link already owns this Arti client.
+        // C1 never starts Tor or requests a change to the primary route.
+        let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
+        client.dial_operator_command_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
+            .await.map_err(ConnectFailure::from_onion)
     }
 
     #[cfg(all(feature = "android-vpn", feature = "onion", unix))]

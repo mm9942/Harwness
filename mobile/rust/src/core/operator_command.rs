@@ -1,0 +1,619 @@
+//! Independent, fixed-profile human commands over the current mobile Onion owner.
+
+use std::{future::Future, path::PathBuf, sync::Arc};
+
+use harw_session_remote::{ConnectFailure, ConnectFailureKind};
+use harwness_sdk::{
+    ConnectionProfile, NodeContext, OperatorCommandChannel, OperatorCommandClient,
+    OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent, OperatorCommandIntent,
+    OperatorCommandProfile, OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus,
+    RemoteConnectErrorKind, SdkError,
+};
+use tokio::{runtime::Handle, sync::Mutex};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+
+use super::{ConnectionRoute, Dialer, MobileCore, ValidatedProfile, route::OptionalOnionRoute};
+use crate::ServerProfile;
+
+mod capture;
+mod receipts;
+use capture::OutputCapture;
+use receipts::{ReceiptStore, StoredReceipt};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error, uniffi::Error)]
+pub enum MobileCommandError {
+    #[error("Select a pinned Onion source while the phone's Onion connection is active")]
+    OnionRequired,
+    #[error("The pinned command source or enrolled identity changed")]
+    ForeignSource,
+    #[error("The command source is no longer active")]
+    SourceChanged,
+    #[error("The command service is unavailable")]
+    Unavailable,
+    #[error("The source did not grant this command operation")]
+    Denied,
+    #[error("The source withdrew command access")]
+    Revoked,
+    #[error("The command service is busy")]
+    Busy,
+    #[error("This catalog entry or operation is no longer valid")]
+    Invalid,
+    #[error("The command receipt could not be saved or read")]
+    Storage,
+    #[error("The original outcome is still unresolved")]
+    Unresolved,
+    #[error("The outcome is unknown. Use the saved receipt at the original pinned source")]
+    OutcomeUnknown,
+    #[error("The command service returned an invalid response")]
+    Protocol,
+}
+
+type Result<T> = std::result::Result<T, MobileCommandError>;
+
+impl From<OperatorCommandError> for MobileCommandError {
+    fn from(error: OperatorCommandError) -> Self {
+        use OperatorCommandError as E;
+        match error {
+            E::ForeignSource => Self::ForeignSource,
+            E::Denied => Self::Denied,
+            E::Busy => Self::Busy,
+            E::NotFound => Self::Unresolved,
+            E::OutcomeUnknown => Self::OutcomeUnknown,
+            E::Invalid | E::Random | E::Conflict => Self::Invalid,
+            E::Unavailable | E::Timeout | E::Transport => Self::Unavailable,
+            _ => Self::Protocol,
+        }
+    }
+}
+
+impl From<ConnectFailure> for MobileCommandError {
+    fn from(error: ConnectFailure) -> Self {
+        match error.kind() {
+            ConnectFailureKind::PinMismatch | ConnectFailureKind::UnknownPeer => {
+                Self::ForeignSource
+            }
+            ConnectFailureKind::Cancelled => Self::SourceChanged,
+            ConnectFailureKind::AuthorityDenied => Self::Denied,
+            ConnectFailureKind::AuthorityRevoked => Self::Revoked,
+            ConnectFailureKind::Protocol => Self::Protocol,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<SdkError> for MobileCommandError {
+    fn from(error: SdkError) -> Self {
+        if let SdkError::RemoteConnect(error) = error {
+            return match error.kind() {
+                RemoteConnectErrorKind::PinMismatch | RemoteConnectErrorKind::UnknownPeer => {
+                    Self::ForeignSource
+                }
+                RemoteConnectErrorKind::AuthorityDenied => Self::Denied,
+                RemoteConnectErrorKind::AuthorityRevoked => Self::Revoked,
+                RemoteConnectErrorKind::Cancelled => Self::SourceChanged,
+                RemoteConnectErrorKind::Protocol => Self::Protocol,
+                _ => Self::Unavailable,
+            };
+        }
+        Self::Unavailable
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileCommandProfile {
+    pub id: String,
+    pub account: String,
+    pub cwd: String,
+    pub argv: Vec<String>,
+}
+
+impl From<&OperatorCommandProfile> for MobileCommandProfile {
+    fn from(profile: &OperatorCommandProfile) -> Self {
+        Self {
+            id: profile.id.clone(),
+            account: profile.account.clone(),
+            cwd: profile.cwd.clone(),
+            argv: profile.argv.clone(),
+        }
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MobileCommandReceipt {
+    pub id: String,
+    pub profile: String,
+    pub cwd: String,
+}
+
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum MobileCommandState {
+    Pending,
+    Running,
+    Cancelling,
+    Exited,
+    Cancelled,
+    Revoked,
+    TimedOut,
+    Refused,
+    OutcomeUnknown,
+}
+
+impl From<OperatorCommandState> for MobileCommandState {
+    fn from(state: OperatorCommandState) -> Self {
+        use OperatorCommandState as S;
+        match state {
+            S::Pending => Self::Pending,
+            S::Running => Self::Running,
+            S::Cancelling => Self::Cancelling,
+            S::Exited => Self::Exited,
+            S::Cancelled => Self::Cancelled,
+            S::Revoked => Self::Revoked,
+            S::TimedOut => Self::TimedOut,
+            S::Refused => Self::Refused,
+            _ => Self::OutcomeUnknown,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct MobileCommandStatus {
+    pub receipt: MobileCommandReceipt,
+    pub state: MobileCommandState,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+/// The private view of one selection. Its retirement cancels only C1 operations.
+#[derive(uniffi::Object)]
+pub struct MobileCommandSource {
+    runtime: Handle,
+    dialer: Dialer,
+    target: ValidatedProfile,
+    route: OptionalOnionRoute,
+    client: OperatorCommandClient,
+    receipts: ReceiptStore,
+    link_stop: CancellationToken,
+    visit_stop: CancellationToken,
+}
+
+#[uniffi::export]
+impl MobileCore {
+    /// Select a separately pinned publisher under the current cloud Onion link.
+    /// Kotlin supplies the explicitly selected pin and the app's no-backup directory.
+    pub fn operator_command_source(
+        &self,
+        anchor: ServerProfile,
+        target: ServerProfile,
+        private_directory: String,
+    ) -> Result<Arc<MobileCommandSource>> {
+        let anchor =
+            ValidatedProfile::new(anchor).map_err(|_| MobileCommandError::ForeignSource)?;
+        let target =
+            ValidatedProfile::new(target).map_err(|_| MobileCommandError::ForeignSource)?;
+        if anchor.onion.is_none() || target.onion.is_none() {
+            return Err(MobileCommandError::OnionRequired);
+        }
+        if target.expected_node == *self.local.node_id() {
+            return Err(MobileCommandError::ForeignSource);
+        }
+        let link_stop = {
+            let state = self.shared.state();
+            if state.route != Some(ConnectionRoute::Onion)
+                || state.phase != crate::ConnectionPhase::Connected
+            {
+                return Err(MobileCommandError::OnionRequired);
+            }
+            let link = state
+                .active()
+                .map_err(|_| MobileCommandError::SourceChanged)?;
+            if !state
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.same_route_authority(&anchor))
+            {
+                return Err(MobileCommandError::SourceChanged);
+            }
+            link.stop.clone()
+        };
+        let route = self.shared.dialer.operator_command_route(&anchor)?;
+        let profile = ConnectionProfile::from_json(
+            &serde_json::json!({
+                "version": target.profile.version,
+                "label": target.profile.label,
+                "server_node_id": target.profile.server_node_id,
+                "server_public_key_hex": target.profile.server_public_key_hex,
+                "onion": target.profile.onion,
+            })
+            .to_string(),
+        )
+        .map_err(|_| MobileCommandError::ForeignSource)?;
+        let client =
+            NodeContext::from_transport_node(self.local.clone(), std::slice::from_ref(&profile))?
+                .operator_commands(&profile)?;
+        let source = Arc::new(MobileCommandSource {
+            runtime: self
+                .runtime
+                .as_ref()
+                .ok_or(MobileCommandError::Unavailable)?
+                .handle()
+                .clone(),
+            dialer: self.shared.dialer.clone(),
+            target,
+            route,
+            client,
+            receipts: ReceiptStore::new(PathBuf::from(private_directory))?,
+            link_stop,
+            visit_stop: CancellationToken::new(),
+        });
+        source.require_live()?;
+        Ok(source)
+    }
+}
+
+impl MobileCommandSource {
+    fn require_live(&self) -> Result<()> {
+        if self.visit_stop.is_cancelled()
+            || self.link_stop.is_cancelled()
+            || self.route.lifetime.is_retired()
+        {
+            return Err(MobileCommandError::SourceChanged);
+        }
+        Ok(())
+    }
+
+    async fn live<T>(
+        &self,
+        retired: MobileCommandError,
+        operation: impl Future<Output = T>,
+    ) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.visit_stop.cancelled() => Err(retired),
+            () = self.link_stop.cancelled() => Err(retired),
+            () = self.route.lifetime.retired() => Err(retired),
+            result = operation => Ok(result),
+        }
+    }
+
+    async fn connected(&self) -> Result<OperatorCommandConnection> {
+        self.require_live()?;
+        let connection = self
+            .live(MobileCommandError::SourceChanged, async {
+                let stream = self
+                    .dialer
+                    .dial_operator_command(&self.route, &self.target)
+                    .await?;
+                self.client
+                    .connect_over(
+                        stream,
+                        &super::route::onion_transport_options(),
+                        &self.visit_stop,
+                    )
+                    .await
+                    .map_err(MobileCommandError::from)
+            })
+            .await??;
+        self.require_live()?;
+        if connection.node_id() != self.client.node_id() {
+            return Err(MobileCommandError::ForeignSource);
+        }
+        Ok(connection)
+    }
+
+    async fn receipt_operation(
+        self: &Arc<Self>,
+        id: String,
+        cancel: bool,
+    ) -> Result<MobileCommandStatus> {
+        let source = self.clone();
+        on_runtime(&self.runtime, async move {
+            source.require_live()?;
+            // Source mismatches and invalid receipt documents fail before network activity.
+            let entry = source.receipts.load(&source.client, &id)?;
+            let receipt = entry.receipt()?;
+            let mut connection = source.connected().await?;
+            let operation = async {
+                if cancel {
+                    connection.cancel(&receipt).await
+                } else {
+                    connection.status(&receipt).await
+                }
+            };
+            let retired = if cancel {
+                MobileCommandError::OutcomeUnknown
+            } else {
+                MobileCommandError::SourceChanged
+            };
+            let status = source.live(retired, operation).await??;
+            source.require_live().map_err(|_| retired)?;
+            entry.status(status)
+        })
+        .await
+    }
+}
+
+#[uniffi::export]
+impl MobileCommandSource {
+    pub fn retire(&self) {
+        self.visit_stop.cancel();
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.require_live().is_ok()
+    }
+
+    pub async fn await_retired(self: Arc<Self>) {
+        let _ = self
+            .live(
+                MobileCommandError::SourceChanged,
+                std::future::pending::<()>(),
+            )
+            .await;
+    }
+
+    pub async fn catalog(self: Arc<Self>) -> Result<Arc<MobileCommandCatalog>> {
+        let source = self.clone();
+        on_runtime(&self.runtime, async move {
+            let connection = source.connected().await?;
+            Ok(Arc::new(MobileCommandCatalog {
+                source,
+                profiles: connection.profiles().to_vec(),
+                connection: Mutex::new(Some(connection)),
+            }))
+        })
+        .await
+    }
+
+    pub async fn saved_receipts(self: Arc<Self>) -> Result<Vec<MobileCommandReceipt>> {
+        let source = self.clone();
+        on_runtime(&self.runtime, async move {
+            source.require_live()?;
+            let entries = source.receipts.entries(&source.client)?;
+            source.require_live()?;
+            Ok(entries)
+        })
+        .await
+    }
+
+    pub async fn status(self: Arc<Self>, receipt_id: String) -> Result<MobileCommandStatus> {
+        self.receipt_operation(receipt_id, false).await
+    }
+
+    pub async fn cancel(self: Arc<Self>, receipt_id: String) -> Result<MobileCommandStatus> {
+        self.receipt_operation(receipt_id, true).await
+    }
+}
+
+async fn on_runtime<T: Send + 'static>(
+    runtime: &Handle,
+    operation: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    AbortOnDropHandle::new(runtime.spawn(operation))
+        .await
+        .map_err(|_| MobileCommandError::Unavailable)?
+}
+
+/// A one-operation connection and the exact fixed profiles it negotiated.
+#[derive(uniffi::Object)]
+pub struct MobileCommandCatalog {
+    source: Arc<MobileCommandSource>,
+    profiles: Vec<OperatorCommandProfile>,
+    connection: Mutex<Option<OperatorCommandConnection>>,
+}
+
+#[uniffi::export]
+impl MobileCommandCatalog {
+    pub fn profiles(&self) -> Vec<MobileCommandProfile> {
+        self.profiles
+            .iter()
+            .map(MobileCommandProfile::from)
+            .collect()
+    }
+
+    /// Select a displayed profile ID. The account, cwd and full argv stay in this catalog.
+    pub fn prepare(&self, profile_id: String) -> Result<Arc<MobileCommandRun>> {
+        self.source.require_live()?;
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or(MobileCommandError::Invalid)?;
+        let intent = self
+            .source
+            .client
+            .prepare(&profile.id, &profile.cwd, profile.argv.clone())?;
+        let entry = StoredReceipt::new(&intent.receipt(), &profile.id, &profile.cwd);
+        let connection = self
+            .connection
+            .try_lock()
+            .map_err(|_| MobileCommandError::Busy)?
+            .take()
+            .ok_or(MobileCommandError::Invalid)?;
+        Ok(Arc::new(MobileCommandRun {
+            source: self.source.clone(),
+            entry,
+            state: Mutex::new(RunState::Prepared { connection, intent }),
+        }))
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileCommandRun {
+    source: Arc<MobileCommandSource>,
+    entry: StoredReceipt,
+    state: Mutex<RunState>,
+}
+
+enum RunState {
+    Prepared {
+        connection: OperatorCommandConnection,
+        intent: OperatorCommandIntent,
+    },
+    Streaming {
+        connection: OperatorCommandConnection,
+        stdout: OutputCapture,
+        stderr: OutputCapture,
+    },
+    Finished,
+}
+
+/// Sanitized display data. An object keeps output out of derived Kotlin or Rust Debug text.
+#[derive(uniffi::Object)]
+pub struct MobileCommandOutput {
+    stdout: String,
+    stderr: String,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+#[uniffi::export]
+impl MobileCommandOutput {
+    pub fn stdout(&self) -> String {
+        self.stdout.clone()
+    }
+    pub fn stderr(&self) -> String {
+        self.stderr.clone()
+    }
+    pub fn stdout_truncated(&self) -> bool {
+        self.stdout_truncated
+    }
+    pub fn stderr_truncated(&self) -> bool {
+        self.stderr_truncated
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct MobileCommandUpdate {
+    pub output: Arc<MobileCommandOutput>,
+    pub finished: Option<MobileCommandStatus>,
+}
+
+#[uniffi::export]
+impl MobileCommandRun {
+    pub fn receipt(&self) -> MobileCommandReceipt {
+        self.entry.summary()
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.state
+            .try_lock()
+            .is_ok_and(|state| matches!(*state, RunState::Streaming { .. }))
+    }
+
+    /// The receipt is privately and durably persisted before the first wire byte of submit.
+    pub async fn submit(self: Arc<Self>) -> Result<MobileCommandStatus> {
+        let run = self.clone();
+        on_runtime(&self.source.runtime, async move {
+            run.source.require_live()?;
+            let mut state = run.state.try_lock().map_err(|_| MobileCommandError::Busy)?;
+            if !matches!(*state, RunState::Prepared { .. }) {
+                return Err(MobileCommandError::Invalid);
+            }
+            let RunState::Prepared {
+                mut connection,
+                mut intent,
+            } = std::mem::replace(&mut *state, RunState::Finished)
+            else {
+                unreachable!("prepared state checked under lock");
+            };
+            let operation = run.source.receipts.save_before(&run.entry, || {
+                run.source.require_live()?;
+                Ok(connection.submit(&mut intent))
+            })?;
+            let status = run
+                .source
+                .live(MobileCommandError::OutcomeUnknown, operation)
+                .await??;
+            let status = run.entry.status(status)?;
+            run.source
+                .require_live()
+                .map_err(|_| MobileCommandError::OutcomeUnknown)?;
+            if connection.is_streaming() {
+                *state = RunState::Streaming {
+                    connection,
+                    stdout: OutputCapture::default(),
+                    stderr: OutputCapture::default(),
+                };
+            }
+            Ok(status)
+        })
+        .await
+    }
+
+    /// Read bounded output or a final status. Retirement drops this exact stream.
+    pub async fn next_update(self: Arc<Self>) -> Result<MobileCommandUpdate> {
+        let run = self.clone();
+        on_runtime(&self.source.runtime, async move {
+            run.source.require_live()?;
+            let mut state = run.state.try_lock().map_err(|_| MobileCommandError::Busy)?;
+            if !matches!(*state, RunState::Streaming { .. }) {
+                return Err(MobileCommandError::Invalid);
+            }
+            let RunState::Streaming {
+                mut connection,
+                mut stdout,
+                mut stderr,
+            } = std::mem::replace(&mut *state, RunState::Finished)
+            else {
+                unreachable!("streaming state checked under lock");
+            };
+            let update = run
+                .source
+                .live(MobileCommandError::OutcomeUnknown, connection.next_event())
+                .await?
+                .map_err(|_| MobileCommandError::OutcomeUnknown)?;
+            let finished = match update {
+                OperatorCommandEvent::Output(block) => {
+                    let capture = match block.channel {
+                        OperatorCommandChannel::Stdout => &mut stdout,
+                        OperatorCommandChannel::Stderr => &mut stderr,
+                    };
+                    if !capture.push(block.offset, &block.bytes) {
+                        return Err(MobileCommandError::OutcomeUnknown);
+                    }
+                    None
+                }
+                OperatorCommandEvent::Finished(status) => {
+                    if status.state == OperatorCommandState::Revoked {
+                        return Err(MobileCommandError::Revoked);
+                    }
+                    stdout.finish();
+                    stderr.finish();
+                    Some(run.entry.status(status)?)
+                }
+                _ => return Err(MobileCommandError::OutcomeUnknown),
+            };
+            run.source
+                .require_live()
+                .map_err(|_| MobileCommandError::OutcomeUnknown)?;
+            let output = Arc::new(MobileCommandOutput {
+                stdout: stdout.text().to_owned(),
+                stderr: stderr.text().to_owned(),
+                stdout_truncated: stdout.truncated()
+                    || finished
+                        .as_ref()
+                        .is_some_and(|status| status.stdout_truncated),
+                stderr_truncated: stderr.truncated()
+                    || finished
+                        .as_ref()
+                        .is_some_and(|status| status.stderr_truncated),
+            });
+            if finished.is_none() {
+                *state = RunState::Streaming {
+                    connection,
+                    stdout,
+                    stderr,
+                };
+            }
+            Ok(MobileCommandUpdate { output, finished })
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="operator_commands_title">Operator-Befehle</string>
+    <string name="operator_commands_review_target">Entwurf zur Prüfung für</string>
     <string name="app_name">Harw</string>
     <string name="connection_channel">Harw-Verbindung</string>
     <string name="notification_title">Harw-Arbeitsbereich</string>

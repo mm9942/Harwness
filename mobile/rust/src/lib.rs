@@ -87,6 +87,12 @@ pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedP
 pub use core::MobileCore;
 pub use dod::{MobileDodDispatchEvent, MobileDodJournal, MobileDodJournalCursor, MobileDodAnswer, MobileDodAnswerRequest, MobileDodAnswerReceipt, MobileDodDisposition, MobileDodInbox, MobileDodQuery, MobileDodQuestion, MobileDodQuestionCursor, MobileDodRead, MobileDodTerminalRow, MobileDodTicket, MobileDodCursor, MobileDodFeedPage, MobileDodFeedRequest, MobileDodFinding, MobileDodProbeCounters, MobileDodSensor, MobileDodSnapshot, MobileDodVerdict, MobileDodVerdictPage};
 pub use core::cloud_files::{CloudBrowseError, MobileFileBlock, MobileFileDownload, MobileFileEntry, MobileFileExport, MobileFilePage, MobileFileSource};
+#[cfg(feature = "onion")]
+pub use core::operator_command::{
+    MobileCommandCatalog, MobileCommandError, MobileCommandOutput, MobileCommandProfile,
+    MobileCommandReceipt, MobileCommandRun, MobileCommandSource, MobileCommandState,
+    MobileCommandStatus, MobileCommandUpdate,
+};
 pub use core::chat_files::{MobileChatFile, MobileChatFileScope, MobileStagedChatFile};
 pub use core::manual_cloud_work::ManualCloudWorkAccess;
 pub use core::local_assistant_sessions::LocalAssistantSessionAccess;

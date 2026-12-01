@@ -7,6 +7,18 @@ import org.junit.Test
 
 class HomeNavigationTest {
     @Test
+    fun operatorCommandsRequireTheCloudOnionSourceButNoChatCreationAuthority() {
+        assertTrue(homeShortcuts(true, false, false, viewingLocal = false, operatorCommands = true)
+            .single { it.action == HomeAction.OperatorCommands }.enabled)
+        assertFalse(homeShortcuts(true, true, false, viewingLocal = false)
+            .any { it.action == HomeAction.OperatorCommands })
+        assertFalse(homeShortcuts(true, true, false, operatorCommands = true)
+            .any { it.action == HomeAction.OperatorCommands })
+        assertFalse(homeShortcuts(false, true, false, viewingLocal = false, operatorCommands = true)
+            .any { it.action == HomeAction.OperatorCommands })
+    }
+
+    @Test
     fun homeShortcutsAreOrderedFromTopToBottom() {
         assertEquals(
             listOf(HomeAction.Assistant, HomeAction.Settings, HomeAction.Library, HomeAction.NewSession),

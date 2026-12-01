@@ -2,6 +2,8 @@ package dev.harw.mobile
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,6 +31,9 @@ internal fun checkFilePin(candidate: ServerProfile, existing: Collection<ServerP
  * identity so forgetting and re-adding the same pin invalidates earlier transfers. */
 internal class CloudFilePins(private val store: DeviceStore) {
     private val cache = mutableMapOf<String, Map<String, ServerProfile>>()
+    private val revision = MutableStateFlow(0L)
+    private val pinLeases = mutableMapOf<Pair<String, String>, MutableSet<() -> Unit>>()
+    val changes = revision.asStateFlow()
 
     private fun read() = store.readFilePins()?.let(::JSONObject) ?: JSONObject()
     private fun documents(db: JSONObject, owner: String): List<String> {
@@ -41,6 +46,24 @@ internal class CloudFilePins(private val store: DeviceStore) {
         documents(read(), owner).map(::parseServerProfile).associateBy { it.serverNodeId }
     }
 
+    @Synchronized fun hasCurrentPin(owner: String, pin: ServerProfile): Boolean =
+        cache[owner]?.get(pin.serverNodeId) === pin
+
+    /** Retire an exact consumer before a forgotten pin can be selected again. */
+    @Synchronized fun leasePin(owner: String, pin: ServerProfile, retire: () -> Unit): AutoCloseable? {
+        if (!hasCurrentPin(owner, pin)) return null
+        val key = owner to pin.serverNodeId
+        pinLeases.getOrPut(key) { mutableSetOf() }.add(retire)
+        return AutoCloseable {
+            synchronized(this) {
+                pinLeases[key]?.let { leases ->
+                    leases.remove(retire)
+                    if (leases.isEmpty()) pinLeases.remove(key)
+                }
+            }
+        }
+    }
+
     @Synchronized fun add(owner: String, anchor: ServerProfile, document: String) {
         if (document.length > 128 * 1024) fileFailure(CloudFileIssue.InvalidProfile)
         val candidate = try { parseServerProfile(document) } catch (_: Exception) { fileFailure(CloudFileIssue.InvalidProfile) }
@@ -51,6 +74,7 @@ internal class CloudFilePins(private val store: DeviceStore) {
         val db = read()
         store.writeFilePins(db.put(owner, JSONArray(documents(db, owner) + document)).toString())
         cache[owner] = pins + (candidate.serverNodeId to candidate)
+        revision.value += 1
     }
 
     @Synchronized fun remove(owner: String, id: String) {
@@ -61,9 +85,17 @@ internal class CloudFilePins(private val store: DeviceStore) {
         if (kept.isEmpty()) db.remove(owner) else db.put(owner, JSONArray(kept))
         store.writeFilePins(db.toString())
         cache[owner] = pins - id
+        pinLeases.remove(owner to id)?.forEach { it() }
+        revision.value += 1
     }
 
-    @Synchronized fun clearCache() = cache.clear()
+    @Synchronized fun clearCache() {
+        cache.clear()
+        val leases = pinLeases.values.flatten()
+        pinLeases.clear()
+        leases.forEach { it() }
+        revision.value += 1
+    }
 }
 
 private suspend fun <T> fileCall(block: suspend () -> T): T = try {
