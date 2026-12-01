@@ -198,7 +198,7 @@ use crate::containment::{ContainmentEntry, ContainmentMarkers, MarkerCreation, M
 use crate::error::{WardenError, WardenResult};
 use crate::executor::{CgroupFreezer, CgroupThawer, NetworkIsolator, ProcessTreeKiller};
 use crate::hex;
-use crate::holds::HoldEntry;
+use crate::holds::{HoldEntry, ReplacementResolution};
 use crate::observe::TargetObserver;
 use crate::policy::WardenPolicy;
 use crate::reconcile::{ContainmentReconciliation, Reconciler};
@@ -315,7 +315,8 @@ pub struct HoldSweep {
     /// Eindämmungen abgeräumt hat (cgroup verschwunden oder ersetzt, oder
     /// Freigabe schon gelaufen).
     pub cleared: usize,
-    /// Der Durchlauf konnte nicht arbeiten (Sperre oder Hold-Speicher).
+    /// Sperre, Hold-Speicher oder eine nicht abgeschlossene Hold-Ersetzung
+    /// verhinderten mindestens einen Teil des Durchlaufs.
     pub blocked: bool,
 }
 
@@ -522,7 +523,9 @@ impl Warden {
             .enforcement
             .lock()
             .map_err(|_| WardenError::StatePoisoned)?;
-        self.recover_hold_replacement(Timestamp::now())?;
+        // The reconciler independently excludes both targets of a pending
+        // replacement while the rest of the persisted state is reconciled.
+        let _ = self.recover_hold_replacement(Timestamp::now());
         self.reconciler().run()
     }
 
@@ -755,10 +758,7 @@ impl Warden {
             sweep.blocked = true;
             return sweep;
         };
-        if self.recover_hold_replacement(now).is_err() {
-            sweep.blocked = true;
-            return sweep;
-        }
+        sweep.blocked = self.recover_hold_replacement(now).is_err();
         let Ok(due) = self.state.holds().due(now) else {
             sweep.blocked = true;
             return sweep;
@@ -1016,7 +1016,11 @@ impl Warden {
                 }
                 if undo.changed
                     && undo.previous.is_some()
-                    && self.state.holds().finish_replacement(true).is_err()
+                    && self
+                        .state
+                        .holds()
+                        .finish_replacement(ReplacementResolution::KeepSuccessor)
+                        .is_err()
                 {
                     self.degraded(action, "completed hold replacement needs durable recovery");
                     return WardenOutcome::Unavailable;
@@ -1193,9 +1197,13 @@ impl Warden {
         let deadline = next.as_ref().map(|hold| hold.thaw_at);
         let holds = self.state.holds();
         match (&previous, next) {
-            (Some(old), next) => {
-                holds.stage_replacement(old.clone(), target.clone(), nonce, next)?
-            }
+            (Some(old), next) => holds.stage_replacement(
+                old.clone(),
+                target.clone(),
+                nonce,
+                next,
+                self.hold_has_ended(old)?,
+            )?,
             (None, Some(next)) => holds.arm(next)?,
             (None, None) => {
                 holds.cancel(cgroup)?;
@@ -1219,7 +1227,9 @@ impl Warden {
             return;
         }
         let restored = if undo.previous.is_some() {
-            self.state.holds().finish_replacement(false)
+            self.state
+                .holds()
+                .finish_replacement(ReplacementResolution::RestorePrevious)
         } else {
             self.state.holds().cancel(action.cgroup()).map(|_| ())
         };
@@ -1231,6 +1241,17 @@ impl Warden {
         }
     }
 
+    fn hold_has_ended(&self, hold: &HoldEntry) -> WardenResult<bool> {
+        let actions = self.state.actions();
+        Ok(actions
+            .exact_hold_displacement(&hold.target, &hold.finding_id, &hold.nonce)?
+            .is_some()
+            || matches!(
+                actions.exact_freeze_release(&hold.target, &hold.finding_id, &hold.nonce)?,
+                HoldReleaseEvidence::Released
+            ))
+    }
+
     fn recover_hold_replacement(&self, now: Timestamp) -> WardenResult<()> {
         let holds = self.state.holds();
         let Some(pending) = holds.pending_replacement()? else {
@@ -1238,24 +1259,19 @@ impl Warden {
         };
         let actions = self.state.actions();
         if actions.completed_hold_replacement(&pending)? {
-            return holds.finish_replacement(true);
+            return holds.finish_replacement(ReplacementResolution::KeepSuccessor);
         }
         let old = &pending.previous;
+        if pending.previous_ended || self.hold_has_ended(old)? {
+            // An ended predecessor cannot restore itself or authorize a successor.
+            return holds.finish_replacement(ReplacementResolution::Discard);
+        }
         if old.target == pending.target {
-            // Restore an unconfirmed renewal's original deadline only if
-            // that timer still owned the containment when replacement began.
-            let ended = actions
-                .exact_hold_displacement(&old.target, &old.finding_id, &old.nonce)?
-                .is_some()
-                || matches!(
-                    actions.exact_freeze_release(&old.target, &old.finding_id, &old.nonce)?,
-                    HoldReleaseEvidence::Released
-                );
-            return holds.finish_replacement(ended);
+            return holds.finish_replacement(ReplacementResolution::RestorePrevious);
         }
         match self.observer.kernel_id(&old.target.path) {
             Ok(current) if current == old.target.kernel_id => {
-                return holds.finish_replacement(false);
+                return holds.finish_replacement(ReplacementResolution::RestorePrevious);
             }
             Ok(_) => {}
             Err(error) if error.is_target_gone() => {}
@@ -1275,7 +1291,7 @@ impl Warden {
                 });
             }
         }
-        holds.finish_replacement(true)
+        holds.finish_replacement(ReplacementResolution::KeepSuccessor)
     }
 
     // Vor einem Freeze: den Eindämmungsdatensatz dauerhaft stellen, bevor es
@@ -2926,6 +2942,161 @@ mod tests {
                 RecordedCall::Thaw(cgroup(JOB)?)
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_interrupted_replacement_cannot_thaw_live_post_kill_containment() -> TestResult {
+        let fixture = Fixture::new()?;
+        let original = original_escrow_freeze()?;
+        let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+        let old_status = FreezeReceiptQuery::timed_status(original);
+        let kill = WardenAction::KillProcessTree {
+            cgroup: cgroup(JOB)?,
+        };
+        let approved_kill = body(&kill, EscalationStage::Escalated, None, 63)?;
+        let approved_kill = signed(KEY_NEW, "k-new", &kill, approved_kill)?;
+        {
+            let warden = Warden::new(mixed_warden_parts(&fixture)?);
+            assert!(executed(&warden.handle(&freeze, at(0)?)));
+            block_writes(&fixture, HOLDS_FILE)?;
+            assert!(executed(&warden.handle(&approved_kill, at(1)?)));
+            assert_eq!(holds_of(&warden)?.len(), 1);
+            assert!(fixture.marker(KERNEL_ID).is_file());
+        }
+        unblock_writes(&fixture, HOLDS_FILE)?;
+
+        let next = body(&freeze.action, EscalationStage::RuleTriggered, Some(45), 64)?;
+        let next_status = FreezeReceiptQuery::new(next.clone());
+        let next = signed(KEY_OLD, "escalator", &next.action, next.clone())?;
+        {
+            let mut parts = mixed_warden_parts(&fixture)?;
+            parts.freezer = Box::new(InterruptReplacement);
+            let crashed = Warden::new(parts);
+            let now = at(2)?;
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || crashed.handle(&next, now)
+                ))
+                .is_err()
+            );
+        }
+
+        let warden = Warden::new(mixed_warden_parts(&fixture)?);
+        warden
+            .reconcile_containments()
+            .map_err(ctx("recover staged post-Kill replacement"))?;
+        assert_eq!(warden.freeze_receipt(&next_status), FreezeReceipt::Unknown);
+        let now = at(3)?;
+        assert_eq!(
+            warden.timed_freeze_status(&old_status, || now),
+            TimedFreezeStatus::Settled
+        );
+        assert!(holds_of(&warden)?.is_empty());
+        assert_eq!(warden.expire_holds(at(30)?).thawed, 0);
+        assert_eq!(warden.expire_holds(at(47)?).thawed, 0);
+        assert!(fixture.marker(KERNEL_ID).is_file());
+        let records = stored_containments(&fixture)?;
+        assert_eq!(records.len(), 1);
+        assert!(records[0].is_active());
+        assert_eq!(
+            fixture.calls.calls(),
+            [
+                RecordedCall::Freeze(cgroup(JOB)?),
+                RecordedCall::Kill(cgroup(JOB)?)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_blocked_replacement_commit_does_not_delay_an_unrelated_due_timer() -> TestResult {
+        for restart in [false, true] {
+            let fixture = Fixture::new()?;
+            let sibling = cgroup("harw.slice/job-2")?;
+            let sibling_kid = KERNEL_ID + 5;
+            fixture.observer.set(&sibling, kernel_id(sibling_kid)?);
+            let original = original_escrow_freeze()?;
+            let original = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+            let other = WardenAction::FreezeCgroup {
+                cgroup: sibling.clone(),
+            };
+            let other_body = body_for(
+                &other,
+                EscalationStage::RuleTriggered,
+                Some(10),
+                63,
+                sibling_kid,
+            )?;
+            let other = signed(KEY_OLD, "escalator", &other, other_body)?;
+            {
+                let warden = Warden::new(mixed_warden_parts(&fixture)?);
+                assert!(executed(&warden.handle(&original, at(0)?)));
+                assert!(executed(&warden.handle(&other, at(0)?)));
+            }
+
+            let next = body(
+                &original.action,
+                EscalationStage::RuleTriggered,
+                Some(9),
+                64,
+            )?;
+            let next = signed(KEY_OLD, "escalator", &next.action, next.clone())?;
+            let blocker = fixture.dir.path().join(format!("{HOLDS_FILE}.tmp"));
+            let mut parts = mixed_warden_parts(&fixture)?;
+            parts.freezer = Box::new(BlockReplacementCommit {
+                calls: fixture.calls.clone(),
+                blocker: blocker.clone(),
+            });
+            let warden = Warden::new(parts);
+            assert_eq!(warden.handle(&next, at(1)?), WardenOutcome::Unavailable);
+            let warden = if restart {
+                drop(warden);
+                let reopened = Warden::new(mixed_warden_parts(&fixture)?);
+                reopened
+                    .reconcile_containments()
+                    .map_err(ctx("restart while hold snapshot remains blocked"))?;
+                reopened
+            } else {
+                warden
+            };
+
+            let sweep = warden.expire_holds(at(10)?);
+            assert!(sweep.blocked);
+            assert_eq!(sweep.thawed, 1);
+            assert!(
+                blocker
+                    .symlink_metadata()
+                    .map_err(ctx("hold snapshot still blocked"))?
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(fixture.marker(KERNEL_ID).is_file());
+            assert!(!fixture.marker(sibling_kid).exists());
+            let entries =
+                read_verified(fixture.dir.path()).map_err(ctx("durable sibling timer result"))?;
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|row| row.entry.target.path == sibling
+                        && row.entry.event == LedgerEvent::Executed
+                        && matches!(row.entry.origin, LedgerOrigin::HoldTimer { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                fixture.calls.calls(),
+                [
+                    RecordedCall::Freeze(cgroup(JOB)?),
+                    RecordedCall::Freeze(sibling.clone()),
+                    RecordedCall::Freeze(cgroup(JOB)?),
+                    RecordedCall::Thaw(sibling),
+                ]
+            );
+            assert_eq!(warden.expire_holds(at(30)?).thawed, 0);
+            unblock_writes(&fixture, HOLDS_FILE)?;
+            assert_eq!(warden.expire_holds(at(31)?).thawed, 1);
+        }
         Ok(())
     }
 

@@ -106,9 +106,22 @@ pub(crate) struct HoldReplacement {
     pub(crate) target: CgroupTarget,
     pub(crate) nonce: String,
     timed: bool,
+    // Preserve known termination even if other timers advance the ledger's receipt window.
+    #[serde(default)]
+    pub(crate) previous_ended: bool,
+}
+
+pub(crate) enum ReplacementResolution {
+    KeepSuccessor,
+    RestorePrevious,
+    Discard,
 }
 
 impl HoldReplacement {
+    pub(crate) fn contains_target(&self, target: &CgroupTarget) -> bool {
+        &self.previous.target == target || &self.target == target
+    }
+
     fn matches_snapshot(&self, holds: &[HoldEntry]) -> bool {
         self.previous.target.path == self.target.path
             && self.nonce.len() == 32
@@ -204,6 +217,7 @@ impl HoldStore {
         target: CgroupTarget,
         nonce: String,
         next: Option<HoldEntry>,
+        previous_ended: bool,
     ) -> WardenResult<()> {
         let mut state = self.lock()?;
         if state.replacement.is_some() || !state.holds.contains(&previous) {
@@ -217,6 +231,7 @@ impl HoldStore {
             target,
             nonce,
             timed: next.is_some(),
+            previous_ended,
         };
         let mut holds = state.holds.clone();
         holds.retain(|hold| hold.target.path != replacement.target.path);
@@ -240,15 +255,19 @@ impl HoldStore {
         Ok(self.lock()?.replacement.clone())
     }
 
-    pub(crate) fn finish_replacement(&self, keep_successor: bool) -> WardenResult<()> {
+    pub(crate) fn finish_replacement(&self, resolution: ReplacementResolution) -> WardenResult<()> {
         let mut state = self.lock()?;
         let Some(replacement) = &state.replacement else {
             return Ok(());
         };
         let mut holds = state.holds.clone();
-        if !keep_successor {
+        if !matches!(resolution, ReplacementResolution::KeepSuccessor) {
             holds.retain(|hold| hold.target.path != replacement.target.path);
-            holds.push(replacement.previous.clone());
+            if matches!(resolution, ReplacementResolution::RestorePrevious)
+                && !replacement.previous_ended
+            {
+                holds.push(replacement.previous.clone());
+            }
         }
         self.persist(&holds, None)?;
         *state = HoldState {
@@ -392,7 +411,8 @@ impl HoldStore {
         self.sync(&mut state)
     }
 
-    /// Returns the holds due at `now` (`thaw_at <= now`), oldest first.
+    /// Returns the active holds due at `now`, oldest first. A staged replacement
+    /// lacks a committed timer until its separate recovery completes.
     ///
     /// # Errors
     /// - [`WardenError::StatePoisoned`]: Mutex vergiftet.
@@ -401,7 +421,13 @@ impl HoldStore {
         let mut due: Vec<HoldEntry> = state
             .holds
             .iter()
-            .filter(|hold| hold.thaw_at <= now)
+            .filter(|hold| {
+                hold.thaw_at <= now
+                    && state
+                        .replacement
+                        .as_ref()
+                        .is_none_or(|pending| !pending.contains_target(&hold.target))
+            })
             .cloned()
             .collect();
         due.sort_by_key(|hold| hold.thaw_at);
