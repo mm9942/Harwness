@@ -1014,12 +1014,13 @@ fn validate_snapshot(trust: &dyn FleetTrust, snapshot: &FleetSnapshot) -> Result
     Ok(())
 }
 
-fn validate_grant(trust: &dyn FleetTrust, grant: &RoleGrant) -> Result<()> {
+pub(super) fn validate_grant(trust: &dyn FleetTrust, grant: &RoleGrant) -> Result<()> {
     canonical_locator(&grant.endpoint)?;
     if !trust.member_is_current(&grant.host)
         || trust
             .service_identity(&grant.endpoint, grant.role)
             .is_none()
+        || (grant.role == Role::HubCandidate && trust.surrender_verifier(&grant.endpoint).is_none())
         || (grant.role == Role::Worker
             && !grant.matches_worker_epoch(trust.worker_epoch(&grant.endpoint)))
     {

@@ -287,3 +287,101 @@ fn worker_probe_and_membership_transaction_require_the_same_tenant_at_generation
         Ok(true)
     );
 }
+
+#[cfg(feature = "hub-fleet-onion")]
+#[test]
+fn a_pinned_candidate_without_a_surrender_issuer_cannot_persist_a_grant() {
+    use std::num::NonZeroU64;
+
+    use harw_node_transport::{NodeIdentity, OwnerProcessChannelBinding, node_key_fingerprint};
+
+    use crate::fleet::runtime::validate_grant;
+
+    struct CandidateTrust {
+        owner: Member,
+        endpoint: PeerBinding,
+        identity: NodeIdentity,
+    }
+
+    impl FleetTrust for CandidateTrust {
+        fn current_owner(&self, _: &OwnerProcessChannelBinding) -> Option<Member> {
+            None
+        }
+
+        fn owner_is_current(&self, member: &Member) -> bool {
+            member == &self.owner
+        }
+
+        fn member_is_current(&self, member: &Member) -> bool {
+            self.owner_is_current(member)
+        }
+
+        fn service(&self, node: &str, fingerprint: [u8; 32], role: Role) -> Option<PeerBinding> {
+            (role == Role::HubCandidate
+                && node == self.endpoint.node
+                && fingerprint == self.endpoint.fingerprint)
+                .then(|| self.endpoint.clone())
+        }
+
+        fn service_identity(&self, endpoint: &PeerBinding, role: Role) -> Option<NodeIdentity> {
+            (role == Role::HubCandidate && endpoint == &self.endpoint)
+                .then(|| self.identity.clone())
+        }
+
+        fn worker_epoch(&self, _: &PeerBinding) -> Option<NonZeroU64> {
+            None
+        }
+
+        fn surrender_verifier(&self, _: &PeerBinding) -> Option<SurrenderVerifier> {
+            None
+        }
+    }
+
+    let scratch = Scratch::new();
+    let owner = admin("tenant");
+    let identity = NodeIdentity {
+        node_id: "candidate".parse().unwrap(),
+        public_key: vec![7; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN],
+        key_ref: String::new(),
+    };
+    let endpoint = PeerBinding {
+        node: identity.node_id.as_str().into(),
+        fingerprint: node_key_fingerprint(&identity.public_key).unwrap(),
+        onion: "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".into(),
+    };
+    let trust = CandidateTrust {
+        owner: owner.clone(),
+        endpoint: endpoint.clone(),
+        identity,
+    };
+    let store = HubStore::provision(
+        &scratch.0.join("coordinator"),
+        HubJournal::genesis("fleet".into(), binding("old", 5), owner.clone()).unwrap(),
+    )
+    .unwrap();
+    let grant = RoleGrant {
+        role: Role::HubCandidate,
+        host: owner.clone(),
+        endpoint: endpoint.clone(),
+        worker_epoch: None,
+    };
+    let result = store.update(|journal| {
+        validate_grant(&trust, &grant)?;
+        journal.apply_membership(
+            &owner,
+            1,
+            "approve",
+            [1; 32],
+            MembershipChange::Grant(grant),
+        )
+    });
+    assert_eq!(result, Err(FleetError::Denied));
+    assert_eq!(
+        store.read(|journal| Ok(journal.snapshot(&owner)?.revision)),
+        Ok(1)
+    );
+    assert_eq!(
+        store.read(|journal| journal.membership_retry(&owner, "approve", [1; 32])),
+        Ok(None)
+    );
+}
