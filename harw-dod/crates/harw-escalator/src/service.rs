@@ -279,7 +279,9 @@ fn serve(
             }
             Action::Thaw => return Err(denied().into()),
         };
-        let observation = source.observe(&spool_id, &policy, journal)?;
+        let observation = admitted.observe_current(effective, &policy, || {
+            source.observe(&spool_id, &policy, journal)
+        })?;
         Ok((source, observation))
     };
     let (source, observation) = match prepare_source() {
@@ -300,6 +302,7 @@ fn serve(
         wire::write_frame(&mut &*stream, &ReviewResponse::Receipt { outcome })?;
         return Ok(outcome);
     }
+    admitted.revalidate(effective, &policy)?;
     let proposal = source.proposal(&observation, &policy, peer, deadline)?;
     let digest: ContentDigest = proposal.digest.parse()?;
     let pending = PendingApproval {
@@ -402,11 +405,10 @@ impl ReviewSource {
                             original: Some(original),
                         })
                     }
-                    TimedFreezeStatus::Released | TimedFreezeStatus::Dropped => {
-                        mark_original_settled(journal, id.digest(), entry)?;
+                    status => {
+                        apply_hold_status(journal, id.digest(), entry, status)?;
                         Err(denied().into())
                     }
-                    _ => Err(denied().into()),
                 }
             }
         }
@@ -456,13 +458,13 @@ struct LiveReview<'a> {
 impl LiveReview<'_> {
     fn current(&self) -> Result<(CurrentApproval, Observation, Policy)> {
         let policy = Policy::load()?;
-        let peer = self.admitted.current(self.effective, &policy)?;
-        let observation = self.source.observe(self.spool_id, &policy, self.journal)?;
-        require_enabled()?;
+        let observation = self.admitted.observe_current(self.effective, &policy, || {
+            self.source.observe(self.spool_id, &policy, self.journal)
+        })?;
         // Sample both deadlines after filesystem and peer validation.
         let connected = connected(self.stream)? && Instant::now() < self.deadline;
         let current = CurrentApproval {
-            peer,
+            peer: self.admitted.initial,
             proposal_digest: *self.digest.as_bytes(),
             record_digest: *self.spool_id.digest().as_bytes(),
             policy_digest: *policy.digest.as_bytes(),
@@ -480,7 +482,54 @@ struct AdmittedPeer {
     proc_dir: OwnedFd,
 }
 
+fn observe_then_check<T>(
+    observe: impl FnOnce() -> Result<T>,
+    check: impl FnOnce(&T) -> Result<()>,
+) -> Result<T> {
+    let observation = observe()?;
+    check(&observation)?;
+    Ok(observation)
+}
+
 impl AdmittedPeer {
+    fn observe_current(
+        &self,
+        effective: u32,
+        policy: &Policy,
+        observe: impl FnOnce() -> Result<Observation>,
+    ) -> Result<Observation> {
+        self.current(effective, policy)?;
+        observe_then_check(observe, |observation| {
+            let target = &observation.target;
+            if target.path != policy.cgroup
+                || cgroup_dir(&target.path)?.metadata()?.ino() != target.kernel_id.get()
+            {
+                return Err(denied().into());
+            }
+            // Warden status and freezer readback can block. Read the authority
+            // again after both and after the final exact target observation.
+            self.revalidate(effective, policy)?;
+            if observation
+                .original
+                .as_ref()
+                .is_some_and(|original| Timestamp::now() >= original.thaw_at)
+            {
+                return Err(denied().into());
+            }
+            Ok(())
+        })
+    }
+
+    fn revalidate(&self, effective: u32, expected: &Policy) -> Result<()> {
+        require_enabled()?;
+        let current = Policy::load()?;
+        if current.digest != expected.digest {
+            return Err(denied().into());
+        }
+        self.current(effective, &current)?;
+        Ok(())
+    }
+
     fn current(&self, effective: u32, policy: &Policy) -> Result<Peer> {
         if !policy.ids.admits(effective, self.initial.uid) || !process_alive(&self.pidfd)? {
             return Err(denied().into());
@@ -887,7 +936,7 @@ fn dispatch(
     if outcome == Outcome::Unresolved {
         return Ok(reconcile(journal, journal_key, &entry, policy));
     }
-    Ok(record_outcome(journal, journal_key, &entry, outcome))
+    Ok(record_outcome(journal, journal_key, outcome))
 }
 
 fn send_approved(
@@ -983,7 +1032,7 @@ fn classify_reply(
 
 fn reconcile(journal: &Journal, key: JournalKey, entry: &Entry, policy: &Policy) -> Outcome {
     if entry.outcome != Outcome::Unresolved {
-        return record_outcome(journal, key, entry, entry.outcome);
+        return record_outcome(journal, key, entry.outcome);
     }
     let lookup = || -> Result<FreezeReceipt> {
         let peer = connect_warden(policy.file.warden_uid)?;
@@ -1001,23 +1050,12 @@ fn reconcile(journal: &Journal, key: JournalKey, entry: &Entry, policy: &Policy)
         // could not have been signed or sent.
         Outcome::Denied
     };
-    record_outcome(journal, key, entry, outcome)
+    record_outcome(journal, key, outcome)
 }
 
-fn record_outcome(journal: &Journal, key: JournalKey, entry: &Entry, outcome: Outcome) -> Outcome {
+fn record_outcome(journal: &Journal, key: JournalKey, outcome: Outcome) -> Outcome {
     if journal.finish(key, outcome).is_err() {
         return Outcome::Unresolved;
-    }
-    if key.action == Action::Thaw
-        && matches!(
-            outcome,
-            Outcome::ObservedThawed | Outcome::RecordedExecution
-        )
-    {
-        if let Some(original) = &entry.proposal.original {
-            let _ =
-                journal.mark_hold_settled(key.digest, &original.approval_digest, &original.nonce);
-        }
     }
     outcome
 }
@@ -1030,12 +1068,9 @@ fn timed_freeze_status(entry: &Entry, policy: &Policy) -> Result<TimedFreezeStat
 
 fn settle_hold(journal: &Journal, key: JournalKey, entry: &Entry, policy: &Policy) {
     if entry.holds_original()
-        && matches!(
-            timed_freeze_status(entry, policy),
-            Ok(TimedFreezeStatus::Released | TimedFreezeStatus::Dropped)
-        )
+        && let Ok(status) = timed_freeze_status(entry, policy)
     {
-        let _ = mark_original_settled(journal, key.digest, entry);
+        let _ = apply_hold_status(journal, key.digest, entry, status);
     }
 }
 
@@ -1060,15 +1095,17 @@ fn settle_old_holds(journal: &Journal, policy: &Policy) -> Result<()> {
     Ok(())
 }
 
-fn mark_original_settled(
+fn apply_hold_status(
     journal: &Journal,
     digest: ContentDigest,
     entry: &Entry,
+    status: TimedFreezeStatus,
 ) -> io::Result<()> {
-    journal.mark_hold_settled(
+    journal.apply_hold_status(
         digest,
         &entry.proposal.digest,
         &thaw_binding::nonce_hex(&entry.authorization.nonce),
+        status,
     )
 }
 
@@ -1154,6 +1191,49 @@ fn observed_frozen(target: &CgroupTarget, expected: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_late_revocation_or_requester_exit_denies_after_hold_observation() -> Result<()> {
+        use std::cell::Cell;
+        use std::sync::mpsc::sync_channel;
+
+        for outcome in [None, Some("policy"), Some("peer")] {
+            let (stream, _inherited_socket) = UnixStream::pair()?;
+            let scope = Cell::new(ContentDigest::of(b"initial policy"));
+            let expected = scope.get();
+            let requester_alive = Cell::new(true);
+            let result = std::thread::scope(|threads| {
+                let (started, observes) = sync_channel(0);
+                let (complete, resumes) = sync_channel(0);
+                threads.spawn(move || {
+                    if observes.recv().is_ok() {
+                        let _ = complete.send(outcome);
+                    }
+                });
+                observe_then_check(
+                    || {
+                        started.send(())?;
+                        match resumes.recv()? {
+                            Some("policy") => scope.set(ContentDigest::of(b"withdrawn policy")),
+                            Some("peer") => requester_alive.set(false),
+                            _ => (),
+                        }
+                        Ok(42)
+                    },
+                    |target| {
+                        assert_eq!(*target, 42);
+                        assert!(connected(&stream)?);
+                        if scope.get() != expected || !requester_alive.get() {
+                            return Err(denied().into());
+                        }
+                        Ok(())
+                    },
+                )
+            });
+            assert_eq!(result.is_err(), outcome.is_some());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_early_thaw_requires_a_root_opt_in_and_the_wire_has_no_target_override() -> Result<()> {

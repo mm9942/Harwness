@@ -179,6 +179,46 @@ fn test_expired_unknowns_reclaim_full_capacity_behind_durable_recipient_tombston
     Ok(())
 }
 
+#[test]
+fn test_exact_hold_settlement_recovers_a_saturated_freeze_slot_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    use harw_dod_warden_proto::TimedFreezeStatus;
+
+    let dir = TestDir::create()?;
+    let journal = dir.open()?;
+    for index in 0..MAX_APPROVALS {
+        let digest = ContentDigest::of(&index.to_le_bytes());
+        let row = entry(digest, u8::try_from(index)?)?;
+        let key = freeze_key(digest);
+        journal.begin(key, &row)?;
+        journal.mark_submission(key)?;
+        journal.finish(key, Outcome::RecordedExecution)?;
+    }
+    drop(journal);
+
+    let journal = dir.open()?;
+    let digest = ContentDigest::of(&0_usize.to_le_bytes());
+    let original = journal.get(freeze_key(digest))?.ok_or_else(invalid)?;
+    let nonce = "00".repeat(16);
+    journal.apply_hold_status(
+        digest,
+        &original.proposal.digest,
+        &nonce,
+        TimedFreezeStatus::Unknown,
+    )?;
+    assert!(!journal.prepare(200_000, 199_999, Action::Freeze)?);
+    journal.apply_hold_status(
+        digest,
+        &original.proposal.digest,
+        &nonce,
+        TimedFreezeStatus::Settled,
+    )?;
+    assert!(journal.prepare(200_000, 199_999, Action::Freeze)?);
+    assert_eq!(journal.entries()?.len(), MAX_APPROVALS - 1);
+    assert!(journal.get(freeze_key(digest))?.is_none());
+    Ok(())
+}
+
 fn freeze_key(digest: ContentDigest) -> JournalKey {
     JournalKey {
         digest,
@@ -238,13 +278,38 @@ fn test_thaw_has_an_independent_one_shot_identity_and_retains_its_freeze_until_r
             .outcome,
         Outcome::ObservedFrozen
     );
+    use harw_dod_warden_proto::TimedFreezeStatus;
+
     restarted.finish(key, Outcome::ObservedThawed)?;
     assert!(
         restarted
-            .mark_hold_settled(digest, &freeze.proposal.digest, &"01".repeat(16))
+            .apply_hold_status(
+                digest,
+                &freeze.proposal.digest,
+                &"01".repeat(16),
+                TimedFreezeStatus::Settled
+            )
             .is_err()
     );
-    restarted.mark_hold_settled(digest, &freeze.proposal.digest, &"2a".repeat(16))?;
+    restarted.apply_hold_status(
+        digest,
+        &freeze.proposal.digest,
+        &"2a".repeat(16),
+        TimedFreezeStatus::Unknown,
+    )?;
+    assert!(restarted.prepare(200_000, 199_999, Action::Freeze)?);
+    assert!(
+        restarted
+            .get(freeze_key(digest))?
+            .ok_or_else(invalid)?
+            .holds_original()
+    );
+    restarted.apply_hold_status(
+        digest,
+        &freeze.proposal.digest,
+        &"2a".repeat(16),
+        TimedFreezeStatus::Settled,
+    )?;
     assert!(restarted.prepare(200_000, 199_999, Action::Freeze)?);
     assert!(restarted.entries()?.is_empty());
     assert!(!restarted.prepare(120, 100, Action::Freeze)?);

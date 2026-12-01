@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 
 use harw_dod_sentinel::spool::SpoolId;
-use harw_dod_warden_proto::AuthorizationBody;
+use harw_dod_warden_proto::{AuthorizationBody, TimedFreezeStatus};
 use harw_types::ContentDigest;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -291,12 +291,19 @@ impl Journal {
         self.write(&entry_name(digest), &entry, false)
     }
 
-    pub(super) fn mark_hold_settled(
+    pub(super) fn apply_hold_status(
         &self,
         digest: ContentDigest,
         original_approval: &str,
         original_nonce: &str,
+        status: TimedFreezeStatus,
     ) -> io::Result<()> {
+        if !matches!(
+            status,
+            TimedFreezeStatus::Released | TimedFreezeStatus::Dropped | TimedFreezeStatus::Settled
+        ) {
+            return Ok(());
+        }
         let key = JournalKey {
             digest,
             action: Action::Freeze,

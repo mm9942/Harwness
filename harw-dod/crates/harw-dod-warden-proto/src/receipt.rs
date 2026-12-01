@@ -86,6 +86,8 @@ pub enum TimedFreezeStatus {
     Released,
     /// The Warden discarded the original hold after its cgroup disappeared.
     Dropped,
+    /// Another signed Warden action ended this exact timer's ownership.
+    Settled,
     /// There is insufficient evidence to authorize early Thaw or report release.
     Unknown,
 }
