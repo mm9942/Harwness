@@ -11,6 +11,13 @@ use super::*;
 /// Revalidates a sealed authorization against the Worker journal and trust.
 pub type CompileCurrent = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type CompileFuture<'a> = Pin<Box<dyn Future<Output = Result<CompileOutcome>> + Send + 'a>>;
+pub type CompileConfirmation =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+const LAUNCH_WINDOW: Duration = Duration::from_secs(180);
+const MAX_LAUNCHES: usize = 32;
+const CONFIRM_TRANSIT: Duration = Duration::from_secs(15);
+const CONFIRM_LOCAL: Duration = Duration::from_secs(3);
 
 /// A request authenticated as the exact active Hub and selected Worker. The
 /// sealed Fleet check is necessary in addition to the worker-local approval.
@@ -19,6 +26,8 @@ pub struct CompileAdmission {
     selector: CompileSelector,
     before_launch: CompileCurrent,
     while_owned: CompileCurrent,
+    confirm: CompileConfirmation,
+    confirmed: CompileCurrent,
 }
 
 impl CompileAdmission {
@@ -38,6 +47,16 @@ impl CompileAdmission {
     /// Keeps the current Worker and caller membership fences across handover.
     pub fn while_owned(&self) -> CompileCurrent {
         Arc::clone(&self.while_owned)
+    }
+
+    /// Ask the original current Hub to confirm its exact live grant after
+    /// staging; this cannot allocate another launch.
+    pub fn confirm(&self) -> CompileConfirmation {
+        Arc::clone(&self.confirm)
+    }
+
+    pub fn confirmed(&self) -> CompileCurrent {
+        Arc::clone(&self.confirmed)
     }
 }
 
@@ -70,11 +89,17 @@ pub trait FleetCompileOwner: Send + Sync + 'static {
     fn lookup(&self, request: CompileLookup) -> CompileFuture<'_>;
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Admit {
     request: CompileStartRequest,
     actor: Member,
+    nonce: Digest,
+}
+
+pub(super) struct CompileLaunch {
+    admitted: Admit,
+    deadline: Instant,
 }
 
 impl FleetRuntime {
@@ -102,6 +127,17 @@ impl FleetRuntime {
         self.compile_current_for(actor, selector, None)
     }
 
+    /// Confirms where the local owner may reconcile an already claimed
+    /// attempt, including cleanup after subsequent revocation.
+    pub fn compile_original_worker(&self, actor: &Member, selector: &CompileSelector) -> bool {
+        let Authority::Worker(store) = &self.authority else {
+            return false;
+        };
+        store
+            .read(|state| Ok(compile_worker_binding(state, actor, selector)))
+            .unwrap_or(false)
+    }
+
     fn compile_current_for(
         &self,
         actor: &Member,
@@ -115,10 +151,7 @@ impl FleetRuntime {
         store
             .read(|state| {
                 let original_worker = state.compile_role_current()
-                    && state.fleet() == selector.fleet
-                    && state.local() == &selector.worker
-                    && state.tenant() == actor.tenant
-                    && state.epoch() == selector.worker_epoch
+                    && compile_worker_binding(state, actor, selector)
                     && trust.worker_epoch(state.local()) == Some(state.epoch())
                     && trust.owner_is_current(actor);
                 if !original_worker {
@@ -148,6 +181,15 @@ impl FleetRuntime {
         B: BodyExt + Unpin,
         B::Data: AsRef<[u8]>,
     {
+        if path == COMPILE_CONFIRM_PATH {
+            let Some(worker) = self.authenticate_service(&ingress, Role::Worker).await else {
+                return refusal();
+            };
+            return match decode(body, CONTROL_LIMIT).await {
+                Ok(input) => reply(self.confirm_compile(input, worker, ingress).await),
+                Err(error) => reply::<()>(Err(error)),
+            };
+        }
         if path == COMPILE_ADMIT_PATH {
             let Some(hub) = self
                 .authenticate_service(&ingress, Role::HubCandidate)
@@ -197,27 +239,39 @@ impl FleetRuntime {
             move |store: &HubStore, trust: &dyn FleetTrust| {
                 store.read(|state| {
                     ingress.owner(trust, &actor)?;
-                    state.snapshot(&actor)?;
-                    if state.active()? != &request.hub {
-                        return Err(FleetError::Stale);
-                    }
-                    let selector = &request.selector;
-                    let grant = state
-                        .current_role(Role::Worker, &selector.worker)
-                        .ok_or(FleetError::Denied)?;
-                    if !state.worker_adopted(&selector.worker)
-                        || !grant.matches_worker_epoch(Some(selector.worker_epoch))
-                        || trust.worker_epoch(&selector.worker) != Some(selector.worker_epoch)
-                    {
-                        return Err(FleetError::Denied);
-                    }
-                    validate_grant(trust, grant)
+                    compile_hub_grant(state, trust, &request, &actor)
                 })
             }
         };
         self.with_hub(gate(request.clone(), actor.clone(), ingress.clone()))
             .await?;
-        let forwarded = Admit { request, actor };
+        let mut nonce = [0; 32];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| FleetError::Unavailable)?;
+        let forwarded = Admit {
+            request,
+            actor,
+            nonce,
+        };
+        {
+            let now = Instant::now();
+            let mut launches = self
+                .compile_launches
+                .lock()
+                .map_err(|_| FleetError::Unavailable)?;
+            launches.retain(|_, launch| launch.deadline > now);
+            if launches.len() >= MAX_LAUNCHES || launches.contains_key(&nonce) {
+                return Err(FleetError::Capacity);
+            }
+            launches.insert(
+                nonce,
+                CompileLaunch {
+                    admitted: forwarded.clone(),
+                    deadline: now + LAUNCH_WINDOW,
+                },
+            );
+        }
         let answer = self
             .call(&worker, Role::Worker, COMPILE_ADMIT_PATH, &forwarded)
             .await?;
@@ -227,24 +281,62 @@ impl FleetRuntime {
         valid_compile_outcome(answer)
     }
 
+    async fn confirm_compile(
+        &self,
+        input: Admit,
+        worker: PeerBinding,
+        ingress: Ingress,
+    ) -> Result<Digest> {
+        if input.request.selector.worker != worker {
+            return Err(FleetError::Denied);
+        }
+        let request = input.clone();
+        self.with_hub(move |store, trust| {
+            store.read(|state| {
+                ingress.require_peer(trust, Role::Worker, &worker)?;
+                compile_hub_grant(state, trust, &request.request, &request.actor)
+            })
+        })
+        .await?;
+        let mut launches = self
+            .compile_launches
+            .lock()
+            .map_err(|_| FleetError::Unavailable)?;
+        if !launches
+            .get(&input.nonce)
+            .is_some_and(|launch| launch.deadline > Instant::now() && launch.admitted == input)
+        {
+            return Err(FleetError::Denied);
+        }
+        launches.remove(&input.nonce);
+        Ok(input.nonce)
+    }
+
     async fn admit_compile(
         self: &Arc<Self>,
         forwarded: Admit,
         hub: PeerBinding,
         ingress: Ingress,
     ) -> Result<CompileOutcome> {
-        let Admit { request, actor } = forwarded;
+        let Admit {
+            request,
+            actor,
+            nonce,
+        } = &forwarded;
         if !ingress.live()
             || request.hub.endpoint != hub
             || !actor.valid()
             || !request.selector.valid()
+            || *nonce == [0; 32]
         {
             return Err(FleetError::Denied);
         }
         let owner = self.compile_owner.get().ok_or(FleetError::Unavailable)?;
-        let selector = request.selector;
-        let before_launch = compile_current(self, &actor, &selector, Some(request.hub));
+        let selector = request.selector.clone();
+        let actor = actor.clone();
+        let before_launch = compile_current(self, &actor, &selector, Some(request.hub.clone()));
         let while_owned = compile_current(self, &actor, &selector, None);
+        let (confirm, confirmed) = compile_confirmation(self, forwarded, before_launch.clone());
         require_compile_current(&before_launch).await?;
         let result = owner
             .start(CompileAdmission {
@@ -252,6 +344,8 @@ impl FleetRuntime {
                 selector,
                 before_launch,
                 while_owned: while_owned.clone(),
+                confirm,
+                confirmed,
             })
             .await?;
         require_compile_current(&while_owned)
@@ -283,6 +377,95 @@ impl FleetRuntime {
         require_compile_current(&current).await?;
         valid_compile_outcome(outcome)
     }
+}
+
+fn compile_worker_binding(
+    state: &WorkerJournal,
+    actor: &Member,
+    selector: &CompileSelector,
+) -> bool {
+    state.fleet() == selector.fleet
+        && state.local() == &selector.worker
+        && state.tenant() == actor.tenant
+        && state.epoch() == selector.worker_epoch
+}
+
+fn compile_hub_grant(
+    state: &HubJournal,
+    trust: &dyn FleetTrust,
+    request: &CompileStartRequest,
+    actor: &Member,
+) -> Result<()> {
+    let selector = &request.selector;
+    if !selector.valid() || selector.fleet != state.fleet() || !trust.owner_is_current(actor) {
+        return Err(FleetError::Denied);
+    }
+    state.snapshot(actor)?;
+    if state.active()? != &request.hub {
+        return Err(FleetError::Stale);
+    }
+    let grant = state
+        .current_role(Role::Worker, &selector.worker)
+        .ok_or(FleetError::Denied)?;
+    if !state.worker_adopted(&selector.worker)
+        || !grant.matches_worker_epoch(Some(selector.worker_epoch))
+        || trust.worker_epoch(&selector.worker) != Some(selector.worker_epoch)
+    {
+        return Err(FleetError::Denied);
+    }
+    validate_grant(trust, grant)
+}
+
+fn compile_confirmation(
+    runtime: &Arc<FleetRuntime>,
+    request: Admit,
+    before_launch: CompileCurrent,
+) -> (CompileConfirmation, CompileCurrent) {
+    let runtime = Arc::downgrade(runtime);
+    let proof = Arc::new(Mutex::new(None::<Instant>));
+    let confirmed: CompileCurrent = {
+        let proof = Arc::clone(&proof);
+        Arc::new(move || {
+            proof
+                .lock()
+                .is_ok_and(|deadline| deadline.is_some_and(|until| Instant::now() < until))
+        })
+    };
+    let confirm: CompileConfirmation = Arc::new(move || {
+        let (runtime, request, before_launch, proof) = (
+            runtime.clone(),
+            request.clone(),
+            before_launch.clone(),
+            Arc::clone(&proof),
+        );
+        Box::pin(async move {
+            let Some(runtime) = runtime.upgrade() else {
+                return false;
+            };
+            if require_compile_current(&before_launch).await.is_err() {
+                return false;
+            }
+            let endpoint = &request.request.hub.endpoint;
+            let call = runtime.call::<_, Digest>(
+                endpoint,
+                Role::HubCandidate,
+                COMPILE_CONFIRM_PATH,
+                &request,
+            );
+            let reply = tokio::time::timeout(CONFIRM_TRANSIT, call).await;
+            if !matches!(reply, Ok(Ok(echo)) if echo == request.nonce)
+                || require_compile_current(&before_launch).await.is_err()
+            {
+                return false;
+            }
+            let Ok(mut deadline) = proof.lock() else {
+                return false;
+            };
+            *deadline = Some(Instant::now() + CONFIRM_LOCAL);
+            true
+        })
+    });
+    (confirm, confirmed)
 }
 
 fn compile_current(

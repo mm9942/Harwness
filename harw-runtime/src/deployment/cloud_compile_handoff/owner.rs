@@ -2,11 +2,13 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
+use std::future::Future;
 use std::io::{self, Read};
 use std::num::NonZeroU64;
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,6 +62,7 @@ pub struct CargoBinary {
     platform: Vec<PlatformFile>,
     bwrap: PlatformFile,
     trampoline: PlatformFile,
+    registration: Option<ContentDigest>,
 }
 
 /// Exact bytes of one root-owned loader, system library, or trusted launcher.
@@ -106,7 +109,15 @@ impl CargoBinary {
             platform,
             bwrap,
             trampoline,
+            registration: None,
         })
+    }
+
+    /// Binds the exact independently provisioned remote-to-local registration.
+    #[must_use]
+    pub fn with_local_registration(mut self, registration: ContentDigest) -> Self {
+        self.registration = Some(registration);
+        self
     }
 
     pub(super) fn bound_approval(
@@ -121,6 +132,7 @@ impl CargoBinary {
         payload["bwrap"] = serde_json::json!(self.bwrap);
         payload["trampoline"] = serde_json::json!(self.trampoline);
         payload["policy_digest"] = serde_json::json!(policy);
+        payload["local_registration"] = serde_json::json!(self.registration);
         payload
     }
 
@@ -202,6 +214,19 @@ pub trait CompileAuthority: Send + Sync + 'static {
     fn current(&self, work: &WorkId) -> Option<CurrentCompileAuthority>;
 }
 
+/// Additional sealed service authority. The registered local Owner and its
+/// approval are still resolved independently on every gated operation.
+pub struct CompileEffectFences {
+    /// Valid current initial placement/generation through process activation.
+    pub before_launch: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Rechecks the original current Worker and caller across Hub handover.
+    pub while_owned: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Obtain the service owner's fresh placement confirmation after staging.
+    pub confirm: Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>,
+    /// Verifies the recent confirmation immediately before activation.
+    pub confirmed: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
 /// Local composition paths and launch binary pins. No request can override
 /// any of these values.
 pub struct CompileOwnerConfig {
@@ -237,6 +262,14 @@ pub struct CompileArtifact {
     pub bytes: u64,
 }
 
+/// Read-only status of a registered original attempt.
+pub enum CompileReadOutcome {
+    Pending(CompileStarted),
+    Artifact(CompileArtifact),
+    Failed(CompileStarted),
+    OutcomeUnknown,
+}
+
 struct ApprovedBuild {
     registration: CompileRegistration,
     inputs: PinnedCompileInputs,
@@ -244,6 +277,7 @@ struct ApprovedBuild {
     authority: Arc<dyn CompileAuthority>,
     stage: PathBuf,
     artifacts: PathBuf,
+    fences: Mutex<Option<Arc<CompileEffectFences>>>,
 }
 
 impl ApprovedBuild {
@@ -255,6 +289,11 @@ impl ApprovedBuild {
     }
 
     fn check(&self, fresh_approval: bool) -> Result<Timestamp, CompilePreflightError> {
+        if self.fences()?.is_some_and(|fences| {
+            !(fences.while_owned)() || (fresh_approval && !(fences.before_launch)())
+        }) {
+            return Err(CompilePreflightError::Owner);
+        }
         let intent = &self.registration.intent;
         let current = self
             .authority
@@ -289,6 +328,13 @@ impl ApprovedBuild {
             }
         }
         timestamp(now)
+    }
+
+    fn fences(&self) -> Result<Option<Arc<CompileEffectFences>>, CompilePreflightError> {
+        self.fences
+            .lock()
+            .map(|fences| fences.clone())
+            .map_err(|_| CompilePreflightError::Owner)
     }
 
     fn verify_platform(&self) -> io::Result<()> {
@@ -414,6 +460,7 @@ impl Executor for CompileExecutor {
         let shared = Arc::clone(&self.shared);
         let prepared = Arc::clone(&self.prepared);
         let attempt = ctx.attempt_id.clone();
+        let runtime = tokio::runtime::Handle::current();
         Some(Box::new(move || {
             if !admitted {
                 return Err(refused("attempt differs from the approved offline compile"));
@@ -423,6 +470,13 @@ impl Executor for CompileExecutor {
             let staged = MaterializedCompile::create(&shared.stage, &attempt, &shared.inputs)
                 .map_err(stage_error)?;
             shared.verify_platform().map_err(stage_error)?;
+            if let Some(fences) = shared.fences().map_err(authority_error)?
+                && !runtime.block_on((fences.confirm)())
+            {
+                return Err(refused(
+                    "the original Hub did not confirm the compile launch",
+                ));
+            }
             *prepared
                 .lock()
                 .map_err(|_| refused("compile preparation lock"))? = Some(staged);
@@ -447,6 +501,14 @@ impl Executor for CompileExecutor {
         stage.verify_location().map_err(stage_error)?;
         let executable = self.launch_spec(spec, &stage)?;
         self.shared.check(true).map_err(authority_error)?;
+        if self
+            .shared
+            .fences()
+            .map_err(authority_error)?
+            .is_some_and(|fences| !(fences.confirmed)())
+        {
+            return Err(refused("compile launch confirmation expired"));
+        }
         let attempt = AttemptContext {
             workspace_root: stage.path().to_path_buf(),
             ..ctx.clone()
@@ -543,6 +605,7 @@ impl LinuxCompileOwner {
             authority,
             stage,
             artifacts: config.artifacts,
+            fences: Mutex::new(None),
         });
         shared.verify_platform().map_err(stage_error)?;
         let coordinator = Coordinator::new(
@@ -569,6 +632,85 @@ impl LinuxCompileOwner {
             .map_err(|error| RuntimeError::TaskFailed {
                 detail: error.to_string(),
             })?
+    }
+
+    /// Starts with the additional service fences of an independently
+    /// authenticated admission. The service cannot replace the local
+    /// approval, scope, command, pins or output policy.
+    pub async fn start_scoped(
+        &self,
+        fences: CompileEffectFences,
+    ) -> Result<CompileStarted, RuntimeError> {
+        let owned = self.clone();
+        tokio::spawn(async move {
+            let fences = Arc::new(fences);
+            {
+                let mut current = owned
+                    .shared
+                    .fences
+                    .lock()
+                    .map_err(|_| refused("compile launch fence lock"))?;
+                if current.is_some() {
+                    return Err(refused(
+                        "the original compile admission is already selected",
+                    ));
+                }
+                *current = Some(Arc::clone(&fences));
+            }
+            let result = owned.claim().await;
+            if result.is_err()
+                && owned.bound_record().is_ok_and(|record| {
+                    record.job.state == harw_job_core::JobState::Ready && record.lease_epoch == 0
+                })
+            {
+                let mut current = owned
+                    .shared
+                    .fences
+                    .lock()
+                    .map_err(|_| refused("compile launch fence lock"))?;
+                if current
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &fences))
+                {
+                    *current = None;
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|error| RuntimeError::TaskFailed {
+            detail: error.to_string(),
+        })?
+    }
+
+    /// Reads the authoritative original attempt state without starting,
+    /// repairing or renewing anything.
+    pub fn outcome(&self) -> Result<CompileReadOutcome, RuntimeError> {
+        let Some(original) = self.original_attempt()? else {
+            return Ok(CompileReadOutcome::OutcomeUnknown);
+        };
+        if let Some(artifact) = self.artifact(&original)? {
+            return Ok(CompileReadOutcome::Artifact(artifact));
+        }
+        let record = self.bound_record()?;
+        if record.job.state == harw_job_core::JobState::Running {
+            return Ok(CompileReadOutcome::Pending(original));
+        }
+        let final_result = self
+            .coordinator
+            .finalized_attempt(&original.work, &original.attempt)?;
+        if final_result.is_some_and(|result| {
+            matches!(
+                result.state,
+                harw_job_core::LifecycleState::Failed
+                    | harw_job_core::LifecycleState::TimedOut
+                    | harw_job_core::LifecycleState::Cancelled
+            )
+        }) {
+            Ok(CompileReadOutcome::Failed(original))
+        } else {
+            Ok(CompileReadOutcome::OutcomeUnknown)
+        }
     }
 
     async fn claim(&self) -> Result<CompileStarted, RuntimeError> {
@@ -624,6 +766,9 @@ impl LinuxCompileOwner {
         }
         let owned = self.clone();
         tokio::task::spawn_blocking(move || {
+            if owned.shared.check(false).is_err() {
+                return Ok(());
+            }
             if let Some(original) = owned.original_attempt()?
                 && owned.artifact(&original)?.is_none()
                 && let Some(result) = owned

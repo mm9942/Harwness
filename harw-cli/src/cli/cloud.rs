@@ -114,4 +114,38 @@ pub enum CloudFleetAction {
         #[arg(long)]
         receipt: String,
     },
+    /// Run one exact Worker-local compile approval on its selected Worker.
+    #[cfg(feature = "onion-fleet-compile")]
+    Compile {
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        hub_profile: PathBuf,
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        worker_profile: PathBuf,
+        #[arg(long)]
+        worker_control: String,
+        #[arg(long)]
+        registration: String,
+        /// Lowercase BLAKE3 digest of the local approval.
+        #[arg(long)]
+        approval: String,
+    },
+    /// Read the original Worker compile result without submitting a job.
+    #[cfg(feature = "onion-fleet-compile")]
+    CompileStatus {
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        worker_profile: PathBuf,
+        #[arg(long)]
+        worker_control: String,
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        receipt: PathBuf,
+    },
+    /// Inspect or explicitly approve a root-provisioned Worker registration.
+    #[cfg(feature = "onion-fleet-compile")]
+    CompileReview {
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        config: PathBuf,
+        /// Exact approval digest shown by this action before approval.
+        #[arg(long)]
+        approve: Option<String>,
+    },
 }

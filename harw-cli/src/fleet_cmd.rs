@@ -47,6 +47,8 @@ struct Config {
     hosted_session_instance: Option<String>,
     #[serde(default)]
     enable_fixed_processes: bool,
+    #[cfg(feature = "onion-fleet-compile")]
+    compile_registration: Option<PathBuf>,
     predecessor: Option<ExpectedHub>,
     service_peers: Vec<Service>,
     auth_socket: PathBuf,
@@ -263,6 +265,8 @@ enum Mode {
     Provision,
     Prepare(String),
     Serve,
+    #[cfg(feature = "onion-fleet-compile")]
+    CompileReview(Option<String>),
 }
 
 #[path = "fleet_cmd/hosted_turn.rs"]
@@ -270,12 +274,25 @@ mod hosted_turn;
 #[cfg(feature = "onion-fleet-process")]
 #[path = "fleet_cmd/process.rs"]
 mod process;
+#[cfg(feature = "onion-fleet-compile")]
+#[path = "fleet_cmd/compile.rs"]
+mod compile;
 
 pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(), String> {
     let (path, mode) = match action {
         CloudFleetAction::Provision { config } => (config, Mode::Provision),
         CloudFleetAction::Prepare { config, id } => (config, Mode::Prepare(id)),
         CloudFleetAction::Serve { config } => (config, Mode::Serve),
+        #[cfg(feature = "onion-fleet-compile")]
+        CloudFleetAction::CompileReview { config, approve } => (config, Mode::CompileReview(approve)),
+        #[cfg(feature = "onion-fleet-compile")]
+        CloudFleetAction::Compile { hub_profile, worker_profile, worker_control, registration, approval } => {
+            return compile::run(home, compile::Action::Start { hub_profile, worker_profile, worker_control, registration, approval });
+        }
+        #[cfg(feature = "onion-fleet-compile")]
+        CloudFleetAction::CompileStatus { worker_profile, worker_control, receipt } => {
+            return compile::run(home, compile::Action::Lookup { worker_profile, worker_control, receipt });
+        }
         CloudFleetAction::HostedTurn {
             hub_profile,
             worker_profile,
@@ -368,7 +385,7 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
                 .await
             }
             Mode::Serve => {
-                let (control, service_config, verifier) = prepared.open_runtime()?;
+                let (control, service_config, verifier) = prepared.open_runtime().await?;
                 serve_fleet_onion(
                     control,
                     service_config,
@@ -378,6 +395,8 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
                 .await
                 .map_err(|_| "the pinned fleet Onion service is unavailable".into())
             }
+            #[cfg(feature = "onion-fleet-compile")]
+            Mode::CompileReview(approve) => compile::owner::review(&prepared, approve.as_deref()),
         }
     })
 }
@@ -395,7 +414,7 @@ struct PreparedFleet {
 }
 
 impl PreparedFleet {
-    fn open_runtime(
+    async fn open_runtime(
         self,
     ) -> Result<
         (
@@ -405,6 +424,8 @@ impl PreparedFleet {
         ),
         String,
     > {
+        #[cfg(feature = "onion-fleet-compile")]
+        let compile_registration = self.config.compile_registration.clone();
         let tor = OnionClient::launch(&OnionClientConfig::new(
             self.config.outbound_state,
             self.config.outbound_cache,
@@ -437,7 +458,12 @@ impl PreparedFleet {
             ),
         }
         .map_err(|error| error.to_string())?;
-        Ok((Arc::new(control), self.service_config, self.verifier))
+        let control = Arc::new(control);
+        #[cfg(feature = "onion-fleet-compile")]
+        if let Some(path) = compile_registration {
+            compile::owner::mount(&control, &path).await?;
+        }
+        Ok((control, self.service_config, self.verifier))
     }
 }
 
@@ -460,6 +486,12 @@ async fn prepare(home: &std::path::Path, path: &std::path::Path) -> Result<Prepa
             .is_some_and(|path| !plain_absolute(path))
     {
         return Err("invalid fleet configuration scope or paths".into());
+    }
+    #[cfg(feature = "onion-fleet-compile")]
+    if config.compile_registration.as_ref().is_some_and(|path| {
+        config.local.role != Role::Worker || !plain_absolute(path)
+    }) {
+        return Err("compile registration must be an absolute fixed Worker-local file".into());
     }
     let service_paths = [
         &config.service_state,
@@ -688,7 +720,7 @@ pub(crate) async fn mount_hosted_worker(
     let processes_enabled = prepared.config.enable_fixed_processes;
     #[cfg(not(feature = "onion-fleet-process"))]
     let _ = intake;
-    let (control, mut service_config, verifier) = prepared.open_runtime()?;
+    let (control, mut service_config, verifier) = prepared.open_runtime().await?;
     control
         .mount_hosted_turns(host, instance, onion.to_string(), live.clone())
         .map_err(|err| err.to_string())?;

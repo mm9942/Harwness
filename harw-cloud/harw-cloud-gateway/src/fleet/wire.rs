@@ -23,6 +23,8 @@ pub const COMPILE_START_PATH: &str = "/v1/fleet/workload/compile/start";
 pub const COMPILE_LOOKUP_PATH: &str = "/v1/fleet/workload/compile/lookup";
 #[cfg(feature = "hub-fleet-compile")]
 pub(super) const COMPILE_ADMIT_PATH: &str = "/v1/fleet/service/compile/admit";
+#[cfg(feature = "hub-fleet-compile")]
+pub(super) const COMPILE_CONFIRM_PATH: &str = "/v1/fleet/service/compile/confirm";
 #[cfg(feature = "hub-fleet-hosted-turns")]
 pub(super) const PROCESS_OFFER_PATH: &str = "/v1/fleet/service/fixed-process/offer";
 #[cfg(feature = "hub-fleet-hosted-turns")]
@@ -68,7 +70,7 @@ impl CompileSelector {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompileStartRequest {
     pub selector: CompileSelector,

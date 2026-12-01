@@ -60,6 +60,7 @@ owner-placement-hub = [
 owner-placement-hub-onion = ["owner-placement-hub", "onion", "harw-cloud-gateway/hub-owner-onion"]
 onion-fleet = ["owner-placement-hub-onion", "dep:harwness-sdk", "harw-cloud-gateway/hub-fleet-hosted-turns", "harwness-sdk/fleet", "harwness-sdk/operator-command-shared-carrier", "harw-tui/onion-fleet"]
 onion-fleet-process = ["onion-fleet", "onion-operator-command", "harw-session-remote/operator-command", "harwness-sdk/operator-command-shared-carrier"]
+onion-fleet-compile = ["onion-fleet", "harw-cloud-gateway/hub-fleet-compile", "harw-runtime/cloud-compile-owner", "dep:harw-job-executor-bwrap", "dep:harw-placement-model"]
 # jemalloc als globaler Allokator nur auf ausdrücklichen Wunsch (G-067): auf
 # Kerneln mit 16K-Seiten (RPi 5, `PAGESIZE=16384`) kann ein auf 4K-Systemen
 # gebautes jemalloc abstürzen. Ohne Feature gilt der System-Allokator.
@@ -255,6 +256,8 @@ harw-killer = { path = "../harw-killer" }
 # Bubblewrap backends (feature `bwrap`) next to the Landlock trampoline.
 # Linux-only.
 harw-job-runtime = { path = "../harw-job-runtime", features = ["bwrap"] }
+harw-job-executor-bwrap = { path = "../harw-job-executor-bwrap", optional = true }
+harw-placement-model = { path = "../harw-placement-model", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

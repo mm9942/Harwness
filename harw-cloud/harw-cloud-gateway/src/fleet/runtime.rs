@@ -54,6 +54,8 @@ pub struct FleetRuntime {
     process_offers: std::sync::OnceLock<Arc<process_runtime::LiveOffers>>,
     #[cfg(feature = "hub-fleet-compile")]
     compile_owner: std::sync::OnceLock<Arc<dyn compile_runtime::FleetCompileOwner>>,
+    #[cfg(feature = "hub-fleet-compile")]
+    compile_launches: Mutex<BTreeMap<Digest, compile_runtime::CompileLaunch>>,
 }
 
 enum Authority {
@@ -174,6 +176,8 @@ impl FleetRuntime {
             process_offers: std::sync::OnceLock::new(),
             #[cfg(feature = "hub-fleet-compile")]
             compile_owner: std::sync::OnceLock::new(),
+            #[cfg(feature = "hub-fleet-compile")]
+            compile_launches: Mutex::new(BTreeMap::new()),
         };
         let peer = runtime.local();
         canonical_locator(peer)?;
@@ -228,7 +232,7 @@ impl FleetRuntime {
             return refusal();
         }
         #[cfg(feature = "hub-fleet-compile")]
-        if matches!(path.as_str(), COMPILE_START_PATH | COMPILE_ADMIT_PATH | COMPILE_LOOKUP_PATH) {
+        if matches!(path.as_str(), COMPILE_START_PATH | COMPILE_ADMIT_PATH | COMPILE_LOOKUP_PATH | COMPILE_CONFIRM_PATH) {
             let response = self.route_compile(&path, request.into_body(), ingress.clone()).await;
             return if ingress.live() { response } else { refusal() };
         }
