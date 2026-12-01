@@ -113,7 +113,10 @@ pub struct AgentToolResult {
 /// A single, authenticated scoped agent connection. Clones share its catalog
 /// and lifetime. Use a newly admitted connection after a grant changes.
 #[derive(Clone)]
-pub struct AgentToolSession(pub(crate) Arc<ScopedToolClient>);
+pub struct AgentToolSession {
+    pub(crate) client: Arc<ScopedToolClient>,
+    executor: tokio::runtime::Handle,
+}
 
 impl fmt::Debug for AgentToolSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -127,14 +130,14 @@ impl AgentToolSession {
     /// The authenticated destination selected by this session.
     #[must_use]
     pub fn gateway_node(&self) -> &str {
-        self.0.scope().node.as_str()
+        self.client.scope().node.as_str()
     }
 
     /// The catalog confirmed on the live authenticated connection.
     /// A closed channel or expired confirmation returns a revoked error.
     pub fn catalog(&self) -> Result<Vec<AgentToolDescriptor>> {
         Ok(self
-            .0
+            .client
             .catalog()
             .map_err(port_error)?
             .tools
@@ -153,7 +156,7 @@ impl AgentToolSession {
     /// A prepared request has a single-use call ID and supports explicit cancellation.
     pub fn prepare(&self, tool: AgentTool, path: impl Into<String>) -> Result<AgentToolCall> {
         if !self
-            .0
+            .client
             .catalog()
             .map_err(port_error)?
             .tools
@@ -166,7 +169,7 @@ impl AgentToolSession {
             ));
         }
         let call = ToolCallParams {
-            session_id: self.0.scope().session.clone(),
+            session_id: self.client.scope().session.clone(),
             turn_id: TurnId::new(),
             call_id: ToolCallId::new(),
             tool_name: tool.name().into(),
@@ -190,10 +193,10 @@ impl AgentToolCall {
     /// Execute once. A transport failure leaves the outcome unknown.
     pub async fn run(&self) -> Result<AgentToolResult> {
         let mut cancel = CancelOnDrop {
-            client: &self.session.0,
+            session: &self.session,
             params: Some(self.cancel_params()),
         };
-        let answer = self.session.0.call_tool(self.call.clone()).await;
+        let answer = self.session.client.call_tool(self.call.clone()).await;
         cancel.params = None;
         let frame = answer.map_err(port_error)?;
         Ok(AgentToolResult {
@@ -213,7 +216,7 @@ impl AgentToolCall {
     /// Cancel this invocation on the same connection. Cancellation is idempotent.
     pub async fn cancel(&self) -> Result<()> {
         self.session
-            .0
+            .client
             .cancel_tool(self.cancel_params())
             .await
             .map_err(port_error)
@@ -228,19 +231,17 @@ impl AgentToolCall {
 }
 
 struct CancelOnDrop<'a> {
-    client: &'a Arc<ScopedToolClient>,
+    session: &'a AgentToolSession,
     params: Option<ToolCancelParams>,
 }
 
 impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
-        if let Some(params) = self.params.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let client = self.client.clone();
-            runtime.spawn(async move {
+        if let Some(params) = self.params.take() {
+            let client = self.session.client.clone();
+            drop(self.session.executor.spawn(async move {
                 let _ = client.cancel_tool(params).await;
-            });
+            }));
         }
     }
 }
@@ -315,7 +316,8 @@ impl AgentToolProfile {
 
 /// An independent ML-DSA-65 service identity signing custodian.
 /// The SDK calls it with canonical `ServiceHandshake` messages for the
-/// configured node ID in `harw.service-identity`. Retain the key separately.
+/// configured node ID in `harw.service-identity` on the context's network
+/// executor. Retain the key separately.
 pub trait InternalServiceSigner: Send + Sync + 'static {
     /// Sign a canonical service handshake message with the named key.
     fn sign_service<'a>(
@@ -478,6 +480,7 @@ impl InternalRuntime {
             .map_err(SdkError::RemoteConnect)?;
         let runtime = executor.0.as_ref().ok_or_else(executor_lost)?;
         let owner = self.clone();
+        let executor = runtime.handle().clone();
         // Arti, its wire supervisor and scope confirmation all start on this
         // executor. Synchronous local model assembly can occupy the embedder.
         let connect = runtime.spawn(async move {
@@ -489,7 +492,10 @@ impl InternalRuntime {
             let client = ScopedToolClient::connect(port, &target)
                 .await
                 .map_err(port_error)?;
-            Ok(AgentToolSession(Arc::new(client)))
+            Ok(AgentToolSession {
+                client: Arc::new(client),
+                executor,
+            })
         });
         let _pending = PendingAdmission(connect.abort_handle());
         connect.await.map_err(|_| executor_lost())?

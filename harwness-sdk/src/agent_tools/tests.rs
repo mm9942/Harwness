@@ -36,6 +36,12 @@ fn context(root: &std::path::Path) -> TestResult<AgentToolContext> {
 struct ConfirmingPort {
     catalog: ScopedTools,
     confirmations: mpsc::Sender<Instant>,
+    pending_call: Option<PendingCall>,
+}
+
+struct PendingCall {
+    started: tokio::sync::mpsc::Sender<ToolCallId>,
+    cancelled: mpsc::Sender<ToolCallId>,
 }
 
 impl AgentToolPort for ConfirmingPort {
@@ -54,16 +60,25 @@ impl AgentToolPort for ConfirmingPort {
         })
     }
 
-    fn call_bound_tool(&self, _: BoundToolCall) -> PortFuture<'_, ToolCallResultFrame> {
-        Box::pin(async {
-            Err(PortError::Protocol(
-                "fixture only confirms a catalog".into(),
-            ))
+    fn call_bound_tool(&self, request: BoundToolCall) -> PortFuture<'_, ToolCallResultFrame> {
+        Box::pin(async move {
+            let Some(call) = &self.pending_call else {
+                return Err(PortError::Protocol(
+                    "fixture only confirms a catalog".into(),
+                ));
+            };
+            let _ = call.started.send(request.call.call_id).await;
+            std::future::pending().await
         })
     }
 
-    fn cancel_bound_tool(&self, _: ToolCancelParams) -> PortFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn cancel_bound_tool(&self, request: ToolCancelParams) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(call) = &self.pending_call {
+                let _ = call.cancelled.send(request.call_id);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -122,6 +137,7 @@ fn confirming_port(
         ConfirmingPort {
             catalog: ScopedTools { scope, tools },
             confirmations,
+            pending_call: None,
         },
         target,
     ))
@@ -194,5 +210,40 @@ async fn dropping_a_scoped_connect_aborts_pending_admission() -> TestResult {
     .await??;
     drop(connect);
     tokio::time::timeout(Duration::from_secs(3), keep_pending.closed()).await?;
+    Ok(())
+}
+
+#[test]
+fn dropping_a_call_after_the_embedder_stops_cancels_the_exact_connection() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let caller = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let context = context(temp.path())?;
+    let (progress, _confirmations) = mpsc::channel();
+    let (mut wire, target) = confirming_port(&context, progress)?;
+    let (sent, mut began) = tokio::sync::mpsc::channel(1);
+    let (cancel, cancelled) = mpsc::channel();
+    wire.pending_call = Some(PendingCall {
+        started: sent,
+        cancelled: cancel,
+    });
+    let session = caller.block_on(context.0.admit(async move { Ok((wire, target)) }))?;
+    let call = session.prepare(AgentTool::ReadFile, "file.txt")?;
+    let mut execute = Box::pin(call.run());
+    let started = caller
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    result = &mut execute => panic!("the pending fixture finished: {result:?}"),
+                    id = began.recv() => id,
+                }
+            })
+            .await
+        })?
+        .ok_or("the scoped call did not start")?;
+    drop(caller);
+    drop(execute);
+    assert_eq!(cancelled.recv_timeout(Duration::from_secs(3))?, started);
     Ok(())
 }

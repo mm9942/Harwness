@@ -40,6 +40,7 @@ pub struct ScopedToolTarget {
 pub struct ScopedToolClient {
     state: Arc<ScopeState>,
     refresh: tokio::task::AbortHandle,
+    executor: tokio::runtime::Handle,
 }
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -160,7 +161,15 @@ impl ScopedToolClient {
                 }
             })
             .abort_handle();
-        Ok(Self { state, refresh })
+        Ok(Self {
+            state,
+            refresh,
+            executor: runtime,
+        })
+    }
+
+    pub(crate) fn executor(&self) -> &tokio::runtime::Handle {
+        &self.executor
     }
 
     /// The exact destination selected at connection time.

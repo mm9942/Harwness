@@ -356,7 +356,7 @@ impl HarwnessBuilder {
     #[cfg(feature = "agent-tools")]
     pub fn with_remote_tools(mut self, alias: impl Into<String>, source: &crate::AgentToolSession) -> Result<Self, SdkError> {
         let alias = alias.into();
-        harw_tool_remote::RemoteToolProvider::from_scoped_client(source.0.clone(), &alias)
+        harw_tool_remote::RemoteToolProvider::from_scoped_client(source.client.clone(), &alias)
             .map_err(|error| SdkError::invalid("remote_tools", error.to_string()))?;
         self.remote_tools.push((alias, source.clone()));
         Ok(self)

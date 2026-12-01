@@ -27,7 +27,7 @@ pub struct RemoteToolExecutor {
     session: SessionId,
     tool: String,
     model_name: String,
-    scoped: bool,
+    scoped_executor: Option<tokio::runtime::Handle>,
     node: Option<String>,
 }
 
@@ -51,15 +51,19 @@ impl RemoteToolExecutor {
             port,
             session,
             model_name: tool.clone(),
-            scoped: false,
+            scoped_executor: None,
             tool,
             node,
         }
     }
 
-    pub(crate) fn for_scoped_model_name(mut self, name: &str) -> Self {
+    pub(crate) fn for_scoped_model_name(
+        mut self,
+        name: &str,
+        executor: &tokio::runtime::Handle,
+    ) -> Self {
         self.model_name = name.to_owned();
-        self.scoped = true;
+        self.scoped_executor = Some(executor.clone());
         self
     }
 
@@ -91,7 +95,7 @@ impl RemoteToolExecutor {
                 placement: None,
             };
         }
-        let wire_id = if self.scoped {
+        let wire_id = if self.scoped_executor.is_some() {
             ToolCallId::new()
         } else {
             call.id.clone()
@@ -106,6 +110,7 @@ impl RemoteToolExecutor {
         };
         let mut guard = CancelOnDrop::arm(
             Arc::clone(&self.port),
+            self.scoped_executor.as_ref(),
             ToolCancelParams {
                 session_id: self.session.clone(),
                 call_id: wire_id.clone(),
@@ -256,18 +261,25 @@ async fn send_cancel(port: &dyn ToolPort, params: ToolCancelParams) {
 /// Der Turn-Loop racet jeden Aufruf gegen seinen `CancelToken` und verwirft
 /// bei einem Treffer das Future des Ausführers, bevor dieser den Abbruch
 /// selbst sehen kann. Solange der Wächter scharf ist, schickt sein `Drop`
-/// deshalb `tool.cancel` über die aktuelle Tokio-Runtime. `disarm` macht ihn
+/// deshalb `tool.cancel` über den Executor der Verbindung oder die aktuelle
+/// Tokio-Runtime des lokalen Aufrufers. `disarm` macht ihn
 /// unscharf, sobald die Antwort da ist oder der Ausführer selbst abbricht —
 /// so geht `tool.cancel` höchstens einmal hinaus.
-struct CancelOnDrop {
+struct CancelOnDrop<'a> {
     port: Arc<dyn ToolPort>,
+    executor: Option<&'a tokio::runtime::Handle>,
     params: Option<ToolCancelParams>,
 }
 
-impl CancelOnDrop {
-    fn arm(port: Arc<dyn ToolPort>, params: ToolCancelParams) -> Self {
+impl<'a> CancelOnDrop<'a> {
+    fn arm(
+        port: Arc<dyn ToolPort>,
+        executor: Option<&'a tokio::runtime::Handle>,
+        params: ToolCancelParams,
+    ) -> Self {
         Self {
             port,
+            executor,
             params: Some(params),
         }
     }
@@ -277,12 +289,16 @@ impl CancelOnDrop {
     }
 }
 
-impl Drop for CancelOnDrop {
+impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
         let Some(params) = self.params.take() else {
             return;
         };
-        match tokio::runtime::Handle::try_current() {
+        let executor = match self.executor {
+            Some(owner) => Ok(owner.clone()),
+            None => tokio::runtime::Handle::try_current(),
+        };
+        match executor {
             Ok(handle) => {
                 let port = Arc::clone(&self.port);
                 drop(handle.spawn(async move {

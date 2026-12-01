@@ -158,7 +158,7 @@ impl RemoteToolProvider {
                     reason: format!("the input schema does not decode: {error}"),
                 })?;
             let (model_name, model_help) = match &scoped {
-                Some((_, alias)) => {
+                Some((source, alias)) => {
                     let (suffix, help, path_help) = match descriptor.name.as_str() {
                         "fs.read" => (
                             "fs_read",
@@ -172,7 +172,10 @@ impl RemoteToolProvider {
                         ),
                         _ => return Err(invalid("unsupported scoped readonly tool")),
                     };
-                    (format!("remote_{alias}_{suffix}"), Some((help, path_help)))
+                    (
+                        format!("remote_{alias}_{suffix}"),
+                        Some((source, help, path_help)),
+                    )
                 }
                 None => (descriptor.name.clone(), None),
             };
@@ -188,8 +191,8 @@ impl RemoteToolProvider {
                 parameters,
                 strict: scoped.is_some(),
             });
-            if let Some((help, path_help)) = model_help {
-                executor = executor.for_scoped_model_name(&model_name);
+            if let Some((source, help, path_help)) = model_help {
+                executor = executor.for_scoped_model_name(&model_name, source.executor());
                 let mut authored = spec.clone();
                 let ToolSpec::Function(function) = &mut authored;
                 function.description = help.into();

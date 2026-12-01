@@ -24,6 +24,7 @@ struct Gateway {
     trust: ResultTrust,
     calls_seen: Mutex<HashSet<ToolCallId>>,
     cancels: Mutex<Vec<ToolCallId>>,
+    cancel_observed: tokio::sync::Notify,
     closed: AtomicBool,
     newer_grant: AtomicBool,
     stalled: AtomicBool,
@@ -37,6 +38,7 @@ impl Gateway {
             trust,
             calls_seen: Mutex::default(),
             cancels: Mutex::default(),
+            cancel_observed: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             newer_grant: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
@@ -102,6 +104,7 @@ impl AgentToolPort for Gateway {
                 .lock()
                 .map_err(|_| PortError::Protocol("fixture cancels poisoned".into()))?
                 .push(params.call_id);
+            self.cancel_observed.notify_one();
             Ok(())
         })
     }
@@ -402,5 +405,52 @@ async fn reused_model_id_gets_new_wire_ids_and_cancel_matches_only_its_call() ->
     assert!(!seen.contains(&call.id));
     assert_eq!(cancelled.len(), 1);
     assert!(seen.contains(&cancelled[0]));
+    Ok(())
+}
+
+#[test]
+fn dropping_a_model_call_off_runtime_cancels_the_scoped_wire_id() -> TestResult {
+    let owner = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let caller = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (target, catalog) = catalog()?;
+    let wire = Arc::new(Gateway::new(catalog, ResultTrust::Untrusted));
+    let client = owner.block_on(ScopedToolClient::connect(wire.clone(), &target))?;
+    let provider = RemoteToolProvider::from_scoped_client(Arc::new(client), "private")?;
+    let name = ToolName::new(*provider.tool_names().first().ok_or("no scoped tool")?);
+    let executor = provider.executor(&name).ok_or("no scoped executor")?;
+    let context = crate::tests::make_ctx("scoped-drop-cancel")?;
+    let call = ToolCall {
+        id: "call_text_0".try_into()?,
+        name,
+        arguments: json!({"path":"readme"}),
+    };
+    wire.stalled.store(true, Ordering::Release);
+    let mut execute = executor.execute(&context, &call);
+    caller.block_on(std::future::poll_fn(|cx| {
+        assert!(execute.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    }));
+    assert_eq!(wire.calls.load(Ordering::Acquire), 1);
+    drop(caller);
+    drop(execute);
+    owner.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), wire.cancel_observed.notified()).await
+    })?;
+    let seen = wire
+        .calls_seen
+        .lock()
+        .map_err(|_| "fixture calls poisoned")?;
+    let cancelled = wire
+        .cancels
+        .lock()
+        .map_err(|_| "fixture cancels poisoned")?;
+    assert_eq!(cancelled.len(), 1);
+    assert!(seen.contains(&cancelled[0]));
+    assert_ne!(cancelled[0], call.id);
     Ok(())
 }

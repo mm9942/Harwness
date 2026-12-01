@@ -23,7 +23,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 harw-test-support = { path = "../harw-test-support" }
 harw-authority = { path = "../harw-authority" }
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
 [lints]
 workspace = true
