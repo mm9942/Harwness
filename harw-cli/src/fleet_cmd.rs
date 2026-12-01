@@ -1,14 +1,15 @@
 //! Explicit Linux composition for the provisioned Onion fleet control plane.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use harw_cloud_gateway::fleet::{
-    FleetDialer, FleetRuntime, FleetTrust, HubBinding, HubJournal, HubStore, Member, PeerBinding,
-    Role, WorkerJournal, WorkerStore, serve_fleet_onion,
+    FleetDialer, FleetError, FleetRuntime, FleetTrust, HubBinding, HubJournal, HubStore, Member,
+    PeerBinding, Role, SURRENDER_KEY_NAMESPACE, SurrenderSignFuture, SurrenderSigner,
+    SurrenderTranscript, SurrenderVerifier, WorkerJournal, WorkerStore, serve_fleet_onion,
 };
 use harw_cloud_gateway::owner_liveness::ActiveOwnerLifecycle;
 use harw_cloud_gateway::owner_netsec::NetsecOwnerLifecycle;
@@ -27,7 +28,7 @@ use crate::cli::CloudFleetAction;
 use crate::owner_hub::{
     fixed_pin, plain_absolute, private_directory, read_exact_peers, read_private,
 };
-use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, PEERS_FILE};
+use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, PEERS_FILE, decode_hex};
 
 const CONFIG_LIMIT: u64 = 256 * 1024;
 const MAX_PEERS: usize = 64;
@@ -63,9 +64,33 @@ struct Service {
     node: String,
     key_blake3: String,
     onion: String,
+    surrender_key: Option<SurrenderKey>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SurrenderKey {
+    version: NonZeroU32,
+    public_key_hex: String,
 }
 
 impl Service {
+    fn surrender_verifier(&self) -> Result<Option<SurrenderVerifier>, String> {
+        match (self.role, &self.surrender_key) {
+            (Role::Worker, None) => Ok(None),
+            (Role::HubCandidate, Some(key)) => {
+                let bytes = decode_hex(&key.public_key_hex)
+                    .ok_or("invalid fleet surrender verification key")?;
+                SurrenderVerifier::new(key.version, bytes)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            }
+            _ => Err(
+                "every fleet hub role requires one versioned ML-DSA-87 surrender key pin".into(),
+            ),
+        }
+    }
+
     fn binding(&self) -> Result<PeerBinding, String> {
         let locator: OnionLocator = self
             .onion
@@ -93,13 +118,41 @@ struct ExpectedHub {
     revision: u64,
 }
 
+struct TrustedService {
+    role: Role,
+    binding: PeerBinding,
+    surrender_verifier: Option<SurrenderVerifier>,
+}
+
+struct AuthHubSurrender {
+    auth: AuthHubClient,
+    key: KeyRef,
+    version: NonZeroU32,
+}
+
+impl SurrenderSigner for AuthHubSurrender {
+    fn key_version(&self) -> NonZeroU32 {
+        self.version
+    }
+
+    fn sign<'a>(&'a self, transcript: &'a SurrenderTranscript) -> SurrenderSignFuture<'a> {
+        Box::pin(async move {
+            self.auth
+                .sign(&self.key, transcript.as_bytes())
+                .await
+                .map_err(|_| FleetError::Unavailable)
+        })
+    }
+}
+
 struct Trust {
     registry: Registry,
     peers_path: PathBuf,
     local: NodeIdentity,
     local_binding: PeerBinding,
     local_role: Role,
-    services: BTreeMap<String, (Role, PeerBinding)>,
+    local_surrender: Option<SurrenderVerifier>,
+    services: BTreeMap<String, TrustedService>,
     netsec: NetsecOwnerLifecycle,
 }
 
@@ -144,8 +197,9 @@ impl FleetTrust for Trust {
     }
 
     fn service(&self, node: &str, fingerprint: [u8; 32], role: Role) -> Option<PeerBinding> {
-        let (expected_role, binding) = self.services.get(node)?;
-        if *expected_role != role || binding.fingerprint != fingerprint {
+        let expected = self.services.get(node)?;
+        let binding = &expected.binding;
+        if expected.role != role || binding.fingerprint != fingerprint {
             return None;
         }
         self.service_identity(binding, role)?;
@@ -157,7 +211,7 @@ impl FleetTrust for Trust {
             return Some(self.local.clone());
         }
         let expected = self.services.get(&binding.node)?;
-        if expected.0 != role || &expected.1 != binding {
+        if expected.role != role || &expected.binding != binding {
             return None;
         }
         let (_, mut keys) = read_exact_peers(
@@ -180,6 +234,17 @@ impl FleetTrust for Trust {
     fn worker_epoch(&self, binding: &PeerBinding) -> Option<NonZeroU64> {
         self.service_identity(binding, Role::Worker)?;
         self.netsec.active_epoch(&binding.node)
+    }
+
+    fn surrender_verifier(&self, binding: &PeerBinding) -> Option<SurrenderVerifier> {
+        if binding == &self.local_binding {
+            return self.local_surrender.clone();
+        }
+        let service = self
+            .services
+            .get(&binding.node)
+            .filter(|service| &service.binding == binding)?;
+        service.surrender_verifier.clone()
     }
 }
 
@@ -230,6 +295,7 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
         );
     }
     let local_binding = config.local.binding()?;
+    let local_surrender = config.local.surrender_verifier()?;
     let local_id =
         NodeId::try_from_str(&local_binding.node).map_err(|_| "invalid local fleet identity")?;
     let locator: OnionLocator = local_binding
@@ -257,8 +323,13 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
         read_exact_peers(&peers_path, &local_id, local_binding.fingerprint)?;
     let mut services = BTreeMap::new();
     let mut locators = BTreeSet::from([local_binding.onion.clone()]);
+    let mut surrender_keys = BTreeSet::new();
+    if let Some(local) = &local_surrender {
+        surrender_keys.insert(local.public_key().to_vec());
+    }
     for service in &config.service_peers {
         let binding = service.binding()?;
+        let surrender_verifier = service.surrender_verifier()?;
         if binding.node == local_binding.node
             || binding.fingerprint == local_binding.fingerprint
             || !locators.insert(binding.onion.clone())
@@ -266,8 +337,18 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
                 .get(&binding.node)
                 .and_then(|bytes| node_key_fingerprint(bytes))
                 != Some(binding.fingerprint)
+            || surrender_verifier
+                .as_ref()
+                .is_some_and(|pin| !surrender_keys.insert(pin.public_key().to_vec()))
             || services
-                .insert(binding.node.clone(), (service.role, binding))
+                .insert(
+                    binding.node.clone(),
+                    TrustedService {
+                        role: service.role,
+                        binding,
+                        surrender_verifier,
+                    },
+                )
                 .is_some()
         {
             return Err("fleet role peers must use distinct, independently enrolled pins and Onion endpoints".into());
@@ -277,14 +358,17 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
         .predecessor
         .as_ref()
         .map(|expected| {
-            let (role, endpoint) = services
+            let service = services
                 .get(&expected.node)
                 .ok_or("unknown fleet predecessor")?;
-            if *role != Role::HubCandidate || expected.generation == 0 || expected.revision == 0 {
+            if service.role != Role::HubCandidate
+                || expected.generation == 0
+                || expected.revision == 0
+            {
                 return Err("invalid fleet predecessor role or generation");
             }
             Ok(HubBinding {
-                endpoint: endpoint.clone(),
+                endpoint: service.binding.clone(),
                 generation: expected.generation,
                 revision: expected.revision,
             })
@@ -331,12 +415,36 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
             public_key,
         };
         let local = LocalNode::new(identity.clone(), Arc::new(signer));
+        let surrender_signer = if let Some(pin) = &local_surrender {
+            let version = pin.version();
+            let key =
+                KeyRef::versioned(SURRENDER_KEY_NAMESPACE, &local_binding.node, version.get())
+                    .map_err(|_| "invalid fleet surrender key reference")?;
+            let actual = auth
+                .public_key(&key)
+                .await
+                .map_err(|_| "the fleet surrender key must already be provisioned")?;
+            if actual.into_vec() != pin.public_key() {
+                return Err(
+                    "the versioned AuthHub surrender key does not match the independent public pin"
+                        .into(),
+                );
+            }
+            Some(Arc::new(AuthHubSurrender {
+                auth: auth.clone(),
+                key,
+                version,
+            }))
+        } else {
+            None
+        };
         let trust = Arc::new(Trust {
             registry,
             peers_path,
             local: identity,
             local_binding: local_binding.clone(),
             local_role: config.local.role,
+            local_surrender,
             services,
             netsec: NetsecOwnerLifecycle::new(netsec),
         });
@@ -363,6 +471,7 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
                 dialer,
                 trust,
                 predecessor,
+                surrender_signer.ok_or("fleet surrender signer unavailable")?,
             ),
             Role::Worker => FleetRuntime::worker(
                 WorkerStore::open(&config.journal, &config.fleet, &local_binding)

@@ -19,7 +19,6 @@ pub(super) const PREPARE_PATH: &str = "/v1/fleet/service/prepare";
 pub(super) const FENCE_PATH: &str = "/v1/fleet/service/fence";
 pub(super) const STAGE_PATH: &str = "/v1/fleet/service/stage";
 pub(super) const COMMIT_PATH: &str = "/v1/fleet/service/commit";
-pub(super) const SURRENDER_PATH: &str = "/v1/fleet/service/surrender";
 pub(super) const ADOPT_PATH: &str = "/v1/fleet/service/adopt";
 pub(super) const ASSIGNMENT_PATH: &str = "/v1/fleet/service/assignment";
 

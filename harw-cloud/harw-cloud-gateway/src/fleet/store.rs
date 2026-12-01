@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{FleetError, HubJournal, PeerBinding, Result, WorkerJournal};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const RECORD: &str = "fleet-state.json";
 const LOCK: &str = ".fleet-state.lock";
 pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;

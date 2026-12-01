@@ -21,6 +21,7 @@ use super::wire::*;
 use super::*;
 
 const CONTROL_LIMIT: usize = 16 * 1024;
+const EVIDENCE_LIMIT: usize = 32 * 1024;
 const CONTACT_LIMIT: Duration = Duration::from_secs(60);
 const MAX_INFLIGHT: usize = 16;
 
@@ -36,6 +37,7 @@ enum Authority {
     Hub {
         store: Arc<HubStore>,
         predecessor: Option<HubBinding>,
+        signer: Arc<dyn SurrenderSigner>,
     },
     Worker(Arc<WorkerStore>),
 }
@@ -90,7 +92,14 @@ impl FleetRuntime {
         dialer: FleetDialer,
         trust: Arc<dyn FleetTrust>,
         predecessor: Option<HubBinding>,
+        signer: Arc<dyn SurrenderSigner>,
     ) -> Result<Self> {
+        if !trust
+            .surrender_verifier(store.local())
+            .is_some_and(|pin| pin.version() == signer.key_version())
+        {
+            return Err(FleetError::Denied);
+        }
         if let Some(expected) = &predecessor {
             canonical_locator(&expected.endpoint)?;
             if expected.generation == 0
@@ -99,6 +108,7 @@ impl FleetRuntime {
                 || trust
                     .service_identity(&expected.endpoint, Role::HubCandidate)
                     .is_none()
+                || trust.surrender_verifier(&expected.endpoint).is_none()
             {
                 return Err(FleetError::Denied);
             }
@@ -107,6 +117,7 @@ impl FleetRuntime {
             Authority::Hub {
                 store: Arc::new(store),
                 predecessor,
+                signer,
             },
             dialer,
             trust,
@@ -197,7 +208,7 @@ impl FleetRuntime {
                 self.from_hub(&path, request.into_body(), ingress.clone(), peer)
                     .await
             }
-            SURRENDER_PATH | ASSIGNMENT_PATH => {
+            ASSIGNMENT_PATH => {
                 let Some(peer) = self.authenticate_service(&ingress, Role::Worker).await else {
                     return refusal();
                 };
@@ -362,6 +373,8 @@ impl FleetRuntime {
             if response.probe != probe
                 || response.endpoint != grant.endpoint
                 || response.role != grant.role
+                || (grant.role == Role::HubCandidate
+                    && trust.surrender_verifier(&grant.endpoint).is_none())
                 || (grant.role == Role::Worker && response.enrolled_hub.is_none())
             {
                 return Err(FleetError::Denied);
@@ -508,19 +521,20 @@ impl FleetRuntime {
                 self.advance_fencing(ingress, actor, request, outcome).await
             }
             TransferOutcome::Surrendered(decision) => {
+                let artifact = self.release_surrender(&ingress, &actor, decision).await?;
                 let receipt: CommitReceipt = self
                     .call(
                         &decision.candidate,
                         Role::HubCandidate,
                         COMMIT_PATH,
-                        decision,
+                        &artifact,
                     )
                     .await?;
                 let candidate = decision.candidate.clone();
                 self.with_hub(move |store, trust| {
                     store.update(|state| {
                         ingress.owner(trust, &actor)?;
-                        state.record_commit(&candidate, receipt.clone())?;
+                        state.record_commit(&actor, &candidate, receipt.clone())?;
                         Ok(TransferOutcome::Committed(receipt))
                     })
                 })
@@ -534,6 +548,54 @@ impl FleetRuntime {
                 Ok(outcome)
             }
         }
+    }
+
+    async fn release_surrender(
+        &self,
+        ingress: &Ingress,
+        actor: &Member,
+        decision: &SurrenderDecision,
+    ) -> Result<SurrenderArtifact> {
+        let current = self
+            .with_hub({
+                let (ingress, actor, id) = (
+                    ingress.clone(),
+                    actor.clone(),
+                    decision.stage.transition.operation.clone(),
+                );
+                move |store, trust| {
+                    store.read(|state| {
+                        ingress.owner(trust, &actor)?;
+                        state.surrender_artifact(&actor, &id)
+                    })
+                }
+            })
+            .await?;
+        if let Some(artifact) = current {
+            return Ok(artifact);
+        }
+        let Authority::Hub { signer, .. } = &self.authority else {
+            return Err(FleetError::Denied);
+        };
+        let key_version = signer.key_version();
+        let transcript = SurrenderTranscript::new(decision, key_version)?;
+        let signature = signer.sign(&transcript).await?;
+        let artifact = SurrenderArtifact {
+            decision: decision.clone(),
+            proof: SurrenderProof {
+                key_version,
+                signature,
+            },
+        };
+        let (ingress, actor) = (ingress.clone(), actor.clone());
+        self.with_hub(move |store, trust| {
+            store.update(|state| {
+                ingress.owner(trust, &actor)?;
+                verify_surrender(trust, &artifact)?;
+                state.record_surrender_proof(&actor, &artifact.decision, artifact.proof)
+            })
+        })
+        .await
     }
 
     async fn advance_fencing(
@@ -594,12 +656,19 @@ impl FleetRuntime {
             .call(&candidate, Role::HubCandidate, STAGE_PATH, &checkpoint)
             .await?;
         let checkpoint_digest = hash(b"checkpoint", &checkpoint)?;
+        let worker_obligations_digest =
+            hash(b"worker-obligations", &checkpoint.intent.obligations)?;
         self.with_hub(move |store, trust| {
             store.update(|state| {
                 ingress.owner(trust, &actor)?;
                 validate_snapshot(trust, &checkpoint.snapshot)?;
                 state
-                    .surrender(&candidate, stage, checkpoint_digest)
+                    .surrender(
+                        &candidate,
+                        stage,
+                        checkpoint_digest,
+                        worker_obligations_digest,
+                    )
                     .map(TransferOutcome::Surrendered)
             })
         })
@@ -693,29 +762,32 @@ impl FleetRuntime {
                             ingress.require_peer(trust, Role::HubCandidate, &peer)?;
                             validate_snapshot(trust, &checkpoint.snapshot)?;
                             let digest = hash(b"checkpoint", &checkpoint)?;
-                            state.stage(&peer, checkpoint, digest)
+                            let obligations =
+                                hash(b"worker-obligations", &checkpoint.intent.obligations)?;
+                            state.stage(&peer, checkpoint, digest, obligations)
                         })
                     })
                     .await,
                 ),
                 Err(e) => reply::<()>(Err(e)),
             },
-            COMMIT_PATH => match decode::<SurrenderDecision, _>(body, CONTROL_LIMIT).await {
-                Ok(decision) => reply(
+            COMMIT_PATH => match decode::<SurrenderArtifact, _>(body, EVIDENCE_LIMIT).await {
+                Ok(artifact) => reply(
                     self.with_hub(move |store, trust| {
                         store.update(|state| {
                             ingress.require_peer(trust, Role::HubCandidate, &peer)?;
                             state.validate_staged_policy(|snapshot| {
                                 validate_snapshot(trust, snapshot).is_ok()
                             })?;
-                            state.commit(&peer, &decision)
+                            verify_surrender(trust, &artifact)?;
+                            state.commit(&peer, &artifact)
                         })
                     })
                     .await,
                 ),
                 Err(e) => reply::<()>(Err(e)),
             },
-            ADOPT_PATH => match decode(body, CONTROL_LIMIT).await {
+            ADOPT_PATH => match decode(body, EVIDENCE_LIMIT).await {
                 Ok(receipt) => reply(self.adopt(ingress, peer, receipt).await),
                 Err(e) => reply::<()>(Err(e)),
             },
@@ -807,21 +879,13 @@ impl FleetRuntime {
         {
             return Err(FleetError::Denied);
         }
-        let prior = receipt.surrender.previous.endpoint.clone();
-        let surrender: SurrenderDecision = self
-            .call(
-                &prior,
-                Role::HubCandidate,
-                SURRENDER_PATH,
-                &receipt.surrender.stage.transition,
-            )
-            .await?;
         let assignment: WorkerAssignment = self
             .call(&candidate, Role::HubCandidate, ASSIGNMENT_PATH, &receipt)
             .await?;
         self.with_worker(move |store, trust| {
             store.update(|state| {
                 ingress.require_peer(trust, Role::HubCandidate, &candidate)?;
+                verify_surrender(trust, &receipt.surrender)?;
                 if let Some(grant) = &assignment.grant {
                     if &grant.endpoint != state.local()
                         || assignment.obligation.retire
@@ -834,11 +898,10 @@ impl FleetRuntime {
                     return Err(FleetError::Denied);
                 }
                 state.adopt(
-                    &prior,
                     &candidate,
-                    &surrender,
                     &receipt,
                     &assignment.obligation,
+                    |obligations| hash(b"worker-obligations", obligations),
                 )
             })
         })
@@ -857,19 +920,7 @@ impl FleetRuntime {
         B::Data: AsRef<[u8]>,
     {
         match path {
-            SURRENDER_PATH => match decode::<Transition, _>(body, CONTROL_LIMIT).await {
-                Ok(transition) => reply(
-                    self.with_hub(move |store, trust| {
-                        store.read(|state| {
-                            ingress.require_peer(trust, Role::Worker, &peer)?;
-                            state.surrender_for_worker(&peer, &transition)
-                        })
-                    })
-                    .await,
-                ),
-                Err(e) => reply::<()>(Err(e)),
-            },
-            ASSIGNMENT_PATH => match decode::<CommitReceipt, _>(body, CONTROL_LIMIT).await {
+            ASSIGNMENT_PATH => match decode::<CommitReceipt, _>(body, EVIDENCE_LIMIT).await {
                 Ok(receipt) => reply(
                     self.with_hub(move |store, trust| {
                         store.read(|state| {
@@ -964,7 +1015,14 @@ fn validate_grant(trust: &dyn FleetTrust, grant: &RoleGrant) -> Result<()> {
     Ok(())
 }
 
-fn hash<T: Serialize>(kind: &[u8], value: &T) -> Result<Digest> {
+fn verify_surrender(trust: &dyn FleetTrust, artifact: &SurrenderArtifact) -> Result<()> {
+    trust
+        .surrender_verifier(&artifact.decision.previous.endpoint)
+        .ok_or(FleetError::Denied)?
+        .verify(artifact)
+}
+
+fn hash<T: Serialize + ?Sized>(kind: &[u8], value: &T) -> Result<Digest> {
     let mut context = Context::new(&SHA256);
     context.update(b"harw-fleet/v1\0");
     context.update(kind);

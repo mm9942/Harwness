@@ -2,9 +2,10 @@
 //! with its durable write and obtain authentication from local trust owners.
 
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 pub type Digest = [u8; 32];
+pub(super) const SURRENDER_SIGNATURE_BYTES: usize = 4627;
 pub type Result<T> = std::result::Result<T, FleetError>;
 
 const MAX_MEMBERSHIPS: usize = 256;
@@ -145,7 +146,7 @@ pub struct Membership {
     pub grant: RoleGrant,
     pub issued: u64,
     pub revoked: Option<u64>,
-    pub retired: bool,
+    pub retirement: Option<Transition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +308,7 @@ pub struct Checkpoint {
 pub struct StageAck {
     pub transition: Transition,
     pub checkpoint_digest: Digest,
+    pub worker_obligations_digest: Digest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,13 +318,36 @@ pub struct SurrenderDecision {
     pub stage: StageAck,
     pub previous: HubBinding,
     pub candidate: PeerBinding,
+    pub tenant: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "hub-fleet", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "hub-fleet", serde(deny_unknown_fields))]
+pub struct SurrenderProof {
+    pub key_version: NonZeroU32,
+    pub signature: Vec<u8>,
+}
+
+impl SurrenderProof {
+    fn valid(&self) -> bool {
+        self.signature.len() == SURRENDER_SIGNATURE_BYTES
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "hub-fleet", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "hub-fleet", serde(deny_unknown_fields))]
+pub struct SurrenderArtifact {
+    pub decision: SurrenderDecision,
+    pub proof: SurrenderProof,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "hub-fleet", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "hub-fleet", serde(deny_unknown_fields))]
 pub struct CommitReceipt {
-    pub surrender: SurrenderDecision,
+    pub surrender: SurrenderArtifact,
     pub current: HubBinding,
 }
 
@@ -425,6 +450,7 @@ struct MembershipReceipt {
 struct TransferRecord {
     request: TransferRequest,
     outcome: TransferOutcome,
+    proof: Option<SurrenderProof>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,7 +481,7 @@ impl FleetSnapshot {
         let mut obligations: Vec<_> = self
             .grants
             .iter()
-            .filter(|row| !row.retired)
+            .filter(|row| row.retirement.is_none())
             .filter_map(|row| {
                 Some(WorkerObligation {
                     endpoint: row.grant.endpoint.clone(),
@@ -468,7 +494,7 @@ impl FleetSnapshot {
         obligations
     }
 
-    fn retire_worker(&mut self, binding: &WorkerObligation) -> Result<()> {
+    fn retire_worker(&mut self, binding: &WorkerObligation, transition: &Transition) -> Result<()> {
         let row = self
             .grants
             .iter_mut()
@@ -478,7 +504,14 @@ impl FleetSnapshot {
                     && row.revoked.is_some()
             })
             .ok_or(FleetError::Stale)?;
-        row.retired = true;
+        if row
+            .retirement
+            .as_ref()
+            .is_some_and(|existing| existing != transition)
+        {
+            return Err(FleetError::Conflict);
+        }
+        row.retirement = Some(transition.clone());
         Ok(())
     }
 
@@ -498,7 +531,11 @@ impl FleetSnapshot {
                     && row
                         .revoked
                         .is_none_or(|revoked| row.issued < revoked && revoked <= self.revision)
-                    && (!row.retired || (row.grant.role == Role::Worker && row.revoked.is_some()))
+                    && row.retirement.as_ref().is_none_or(|retirement| {
+                        row.grant.role == Role::Worker && row.revoked.is_some()
+                            && self.handovers.iter().any(|history| matches!(&history.outcome,
+                                TransferOutcome::Committed(receipt) if &receipt.surrender.decision.stage.transition == retirement))
+                    })
             })
             && !duplicate(
                 self.grants
@@ -508,7 +545,7 @@ impl FleetSnapshot {
             && !duplicate(
                 self.grants
                     .iter()
-                    .filter(|row| !row.retired)
+                    .filter(|row| row.retirement.is_none())
                     .map(|row| &row.grant.endpoint),
             )
             && !duplicate(self.membership_operations.iter().map(|receipt| &receipt.id))
@@ -518,6 +555,14 @@ impl FleetSnapshot {
                     .map(|control| (&control.actor, &control.id)),
             )
             && !duplicate(self.handovers.iter().map(|record| &record.request.id))
+            && self.handovers.iter().all(|record| {
+                record.proof.as_ref().is_none_or(|proof| {
+                    proof.valid() && matches!(record.outcome, TransferOutcome::Surrendered(_))
+                }) && match &record.outcome {
+                    TransferOutcome::Committed(receipt) => receipt.valid(),
+                    _ => true,
+                }
+            })
             && !duplicate(
                 self.placements
                     .iter()
@@ -601,7 +646,7 @@ impl HubJournal {
                 },
                 issued: 1,
                 revoked: None,
-                retired: false,
+                retirement: None,
             }],
             placements: Vec::new(),
             membership_operations: Vec::new(),
@@ -742,13 +787,13 @@ impl HubJournal {
                 return Err(FleetError::Denied);
             }
             for (index, row) in state.grants.iter().enumerate() {
-                let fresh_activation = row.retired
+                let fresh_activation = row.retirement.is_some()
                     && row.grant.endpoint == enroll.endpoint
                     && row.grant.worker_epoch < enroll.worker_epoch;
                 if !fresh_activation
                     && (row.grant.endpoint.fingerprint == enroll.endpoint.fingerprint
                         || (row.grant.endpoint.overlaps(&enroll.endpoint)
-                            && (!row.retired && row.grant.role == Role::Worker
+                            && (row.retirement.is_none() && row.grant.role == Role::Worker
                                 || Some(index) != replaced && row.revoked.is_none()))
                         || row.grant.endpoint == enroll.endpoint)
                 {
@@ -765,7 +810,7 @@ impl HubJournal {
                 grant: grant.clone(),
                 issued: revision,
                 revoked: None,
-                retired: false,
+                retirement: None,
             });
         }
         state.revision = revision;
@@ -902,6 +947,7 @@ impl HubJournal {
         state.handovers.push(TransferRecord {
             request,
             outcome: TransferOutcome::Pending((&intent).into()),
+            proof: None,
         });
         self.phase = HubPhase::Fencing {
             intent: intent.clone(),
@@ -945,34 +991,71 @@ impl HubJournal {
             .map(|worker| (worker.endpoint.clone(), intent.clone())))
     }
 
-    pub fn surrender_for_worker(
+    /// Return only evidence already released by this local retiring hub.
+    pub fn surrender_artifact(
         &self,
-        worker: &PeerBinding,
-        transition: &Transition,
-    ) -> Result<SurrenderDecision> {
-        let state = self.state.as_ref().ok_or(FleetError::Unavailable)?;
-        if !state
-            .obligations()
-            .iter()
-            .any(|row| &row.endpoint == worker)
-            || transition.fleet != self.fleet
-        {
-            return Err(FleetError::Denied);
-        }
+        actor: &Member,
+        id: &str,
+    ) -> Result<Option<SurrenderArtifact>> {
+        let state = self.snapshot(actor)?;
         let record = state
             .handovers
             .iter()
-            .find(|row| row.request.id == transition.operation)
-            .ok_or(FleetError::Unavailable)?;
-        let decision = match &record.outcome {
-            TransferOutcome::Surrendered(decision) => decision,
-            TransferOutcome::Committed(receipt) => &receipt.surrender,
-            _ => return Err(FleetError::Unavailable),
-        };
-        if &decision.stage.transition != transition || decision.previous.endpoint != self.local {
-            return Err(FleetError::Stale);
+            .find(|row| row.request.id == id)
+            .ok_or(FleetError::Stale)?;
+        match &record.outcome {
+            TransferOutcome::Surrendered(decision) if decision.previous.endpoint == self.local => {
+                Ok(record.proof.as_ref().map(|proof| SurrenderArtifact {
+                    decision: decision.clone(),
+                    proof: proof.clone(),
+                }))
+            }
+            TransferOutcome::Committed(receipt)
+                if receipt.surrender.decision.previous.endpoint == self.local =>
+            {
+                Ok(Some(receipt.surrender.clone()))
+            }
+            _ => Err(FleetError::Stale),
         }
-        Ok(decision.clone())
+    }
+
+    /// Persist the independently verified signature of the exact irrevocable
+    /// decision before any caller is allowed to deliver it to the successor.
+    pub fn record_surrender_proof(
+        &mut self,
+        actor: &Member,
+        decision: &SurrenderDecision,
+        proof: SurrenderProof,
+    ) -> Result<SurrenderArtifact> {
+        let operation = &decision.stage.transition.operation;
+        if let Some(artifact) = self.surrender_artifact(actor, operation)? {
+            return if &artifact.decision == decision {
+                Ok(artifact)
+            } else {
+                Err(FleetError::Conflict)
+            };
+        }
+        if !proof.valid() || decision.previous.endpoint != self.local {
+            return Err(FleetError::Invalid);
+        }
+        let row = self
+            .state
+            .as_mut()
+            .and_then(|state| {
+                state
+                    .handovers
+                    .iter_mut()
+                    .find(|row| &row.request.id == operation)
+            })
+            .ok_or(FleetError::Stale)?;
+        if !matches!(&row.outcome, TransferOutcome::Surrendered(current) if current == decision) {
+            return Err(FleetError::Conflict);
+        }
+        row.proof = Some(proof.clone());
+        Ok(SurrenderArtifact {
+            decision: decision.clone(),
+            proof,
+        })
     }
 
     pub fn next_adoption(
@@ -1031,6 +1114,7 @@ impl HubJournal {
         sender: &PeerBinding,
         checkpoint: Checkpoint,
         digest: Digest,
+        worker_obligations_digest: Digest,
     ) -> Result<StageAck> {
         let intent = &checkpoint.intent;
         if sender != &intent.previous.endpoint
@@ -1042,6 +1126,7 @@ impl HubJournal {
         let stage = StageAck {
             transition: intent.into(),
             checkpoint_digest: digest,
+            worker_obligations_digest,
         };
         if let HubPhase::Staged {
             checkpoint: current,
@@ -1063,7 +1148,7 @@ impl HubJournal {
         if local != &intent.preparation || intent.successor <= self.high_water {
             return Err(FleetError::Stale);
         }
-        if digest == [0; 32] || !checkpoint.valid() {
+        if digest == [0; 32] || worker_obligations_digest == [0; 32] || !checkpoint.valid() {
             return Err(FleetError::Invalid);
         }
         self.phase = HubPhase::Staged {
@@ -1078,11 +1163,13 @@ impl HubJournal {
         sender: &PeerBinding,
         stage: StageAck,
         checkpoint_digest: Digest,
+        worker_obligations_digest: Digest,
     ) -> Result<SurrenderDecision> {
         if let HubPhase::Surrendered { decision } = &self.phase {
             return if sender == &decision.candidate
                 && decision.stage == stage
                 && checkpoint_digest == stage.checkpoint_digest
+                && worker_obligations_digest == stage.worker_obligations_digest
             {
                 Ok(decision.clone())
             } else {
@@ -1096,7 +1183,9 @@ impl HubJournal {
         }
         if stage.transition != Transition::from(&intent)
             || stage.checkpoint_digest != checkpoint_digest
+            || stage.worker_obligations_digest != worker_obligations_digest
             || checkpoint_digest == [0; 32]
+            || worker_obligations_digest == [0; 32]
         {
             return Err(FleetError::Conflict);
         }
@@ -1104,6 +1193,7 @@ impl HubJournal {
             stage,
             previous: intent.previous,
             candidate: sender.clone(),
+            tenant: checkpoint.snapshot.manager.tenant,
         };
         self.record_outcome(
             &intent.operation,
@@ -1130,9 +1220,11 @@ impl HubJournal {
     pub fn commit(
         &mut self,
         sender: &PeerBinding,
-        decision: &SurrenderDecision,
+        artifact: &SurrenderArtifact,
     ) -> Result<CommitReceipt> {
-        if sender != &decision.previous.endpoint
+        let decision = &artifact.decision;
+        if !artifact.proof.valid()
+            || sender != &decision.previous.endpoint
             || self.local != decision.candidate
             || self.fleet != decision.stage.transition.fleet
         {
@@ -1145,7 +1237,7 @@ impl HubJournal {
                 .find(|row| row.request.id == decision.stage.transition.operation)
         }) {
             if let TransferOutcome::Committed(receipt) = &record.outcome {
-                return if &receipt.surrender == decision {
+                return if &receipt.surrender == artifact {
                     Ok(receipt.clone())
                 } else {
                     Err(FleetError::Conflict)
@@ -1158,6 +1250,7 @@ impl HubJournal {
         let intent = &checkpoint.intent;
         if &decision.stage != stage
             || decision.previous != intent.previous
+            || decision.tenant != checkpoint.snapshot.manager.tenant
             || intent.successor <= self.high_water
         {
             return Err(FleetError::Conflict);
@@ -1169,7 +1262,7 @@ impl HubJournal {
             revision: state.revision,
         };
         let receipt = CommitReceipt {
-            surrender: decision.clone(),
+            surrender: artifact.clone(),
             current: current.clone(),
         };
         let record = state
@@ -1181,7 +1274,7 @@ impl HubJournal {
         let mut awaiting = BTreeSet::new();
         for obligation in &intent.obligations {
             if obligation.retire {
-                state.retire_worker(obligation)?;
+                state.retire_worker(obligation, &decision.stage.transition)?;
             } else {
                 awaiting.insert(obligation.endpoint.clone());
             }
@@ -1196,14 +1289,20 @@ impl HubJournal {
         Ok(receipt)
     }
 
-    pub fn record_commit(&mut self, sender: &PeerBinding, receipt: CommitReceipt) -> Result<()> {
-        let HubPhase::Surrendered { decision } = &self.phase else {
-            return Err(FleetError::Stale);
-        };
-        if sender != &decision.candidate || &receipt.surrender != decision || !receipt.valid() {
+    pub fn record_commit(
+        &mut self,
+        actor: &Member,
+        sender: &PeerBinding,
+        receipt: CommitReceipt,
+    ) -> Result<()> {
+        let decision = &receipt.surrender.decision;
+        let operation = decision.stage.transition.operation.clone();
+        let stored = self
+            .surrender_artifact(actor, &operation)?
+            .ok_or(FleetError::Stale)?;
+        if sender != &decision.candidate || stored != receipt.surrender || !receipt.valid() {
             return Err(FleetError::Denied);
         }
-        let operation = decision.stage.transition.operation.clone();
         self.record_outcome(&operation, TransferOutcome::Committed(receipt))
     }
 
@@ -1219,6 +1318,7 @@ impl HubJournal {
             })
             .ok_or(FleetError::Invalid)?;
         record.outcome = outcome;
+        record.proof = None;
         Ok(())
     }
 
@@ -1317,7 +1417,7 @@ impl HubJournal {
             return Err(FleetError::Frozen);
         };
         if !state.handovers.iter().any(|row| matches!(&row.outcome, TransferOutcome::Committed(receipt)
-            if receipt.current.generation == binding.generation && receipt.surrender.stage == ack.stage)) {
+            if receipt.current.generation == binding.generation && receipt.surrender.decision.stage == ack.stage)) {
             return Err(FleetError::Stale);
         }
         let current = state.grant(Role::Worker, sender);
@@ -1331,7 +1431,7 @@ impl HubJournal {
             {
                 return Err(FleetError::Denied);
             }
-            state.retire_worker(&ack.worker)?;
+            state.retire_worker(&ack.worker, &ack.stage.transition)?;
         } else {
             if !current.is_some_and(|grant| grant.matches_worker_epoch(Some(ack.worker.epoch))) {
                 return Err(FleetError::Denied);
@@ -1439,6 +1539,7 @@ impl HubJournal {
                     && checkpoint.intent.successor > self.high_water
                     && stage.transition == Transition::from(&checkpoint.intent)
                     && stage.checkpoint_digest != [0; 32]
+                    && stage.worker_obligations_digest != [0; 32]
             }
             HubPhase::Standby { preparation } => preparation.as_ref().is_none_or(|ready| {
                 ready.valid()
@@ -1452,10 +1553,12 @@ impl HubJournal {
                     && decision.previous.generation.checked_add(1)
                         == Some(decision.stage.transition.successor)
                     && decision.stage.checkpoint_digest != [0; 32]
+                    && decision.stage.worker_obligations_digest != [0; 32]
                     && self.state.as_ref().is_some_and(|state| {
-                        state
-                            .grant(Role::HubCandidate, &decision.candidate)
-                            .is_some()
+                        state.manager.tenant == decision.tenant
+                            && state
+                                .grant(Role::HubCandidate, &decision.candidate)
+                                .is_some()
                     })
             }
         }
@@ -1490,14 +1593,18 @@ impl Checkpoint {
 
 impl CommitReceipt {
     fn valid(&self) -> bool {
-        let stage = &self.surrender.stage;
+        let stage = &self.surrender.decision.stage;
         self.current.valid()
-            && self.surrender.previous.valid()
+            && self.surrender.proof.valid()
+            && self.surrender.decision.previous.valid()
             && stage.checkpoint_digest != [0; 32]
-            && self.current.endpoint == self.surrender.candidate
-            && self.current.revision == self.surrender.previous.revision
+            && stage.worker_obligations_digest != [0; 32]
+            && valid_id(&self.surrender.decision.tenant)
+            && self.current.endpoint == self.surrender.decision.candidate
+            && self.current.revision == self.surrender.decision.previous.revision
             && self.current.generation == stage.transition.successor
-            && self.surrender.previous.generation.checked_add(1) == Some(self.current.generation)
+            && self.surrender.decision.previous.generation.checked_add(1)
+                == Some(self.current.generation)
     }
 }
 
@@ -1603,17 +1710,16 @@ impl WorkerJournal {
 
     pub fn adopt(
         &mut self,
-        previous: &PeerBinding,
         candidate: &PeerBinding,
-        surrender: &SurrenderDecision,
         receipt: &CommitReceipt,
         assignment: &WorkerObligation,
+        obligations_digest: impl FnOnce(&[WorkerObligation]) -> Result<Digest>,
     ) -> Result<AdoptionAck> {
+        let surrender = &receipt.surrender.decision;
         if assignment.endpoint != self.local
             || assignment.epoch != self.epoch
-            || previous != &surrender.previous.endpoint
             || candidate != &surrender.candidate
-            || &receipt.surrender != surrender
+            || surrender.tenant != self.tenant
             || !receipt.valid()
         {
             return Err(FleetError::Denied);
@@ -1636,6 +1742,7 @@ impl WorkerJournal {
         if surrender.stage.transition != Transition::from(intent)
             || intent.previous != surrender.previous
             || &intent.preparation.endpoint != candidate
+            || obligations_digest(&intent.obligations)? != surrender.stage.worker_obligations_digest
         {
             return Err(FleetError::Stale);
         }
@@ -1711,7 +1818,8 @@ impl WorkerJournal {
                 Some(receipt) => {
                     receipt.valid()
                         && self.hub.continues(&receipt.current)
-                        && receipt.surrender.stage.transition.fleet == self.fleet
+                        && receipt.surrender.decision.stage.transition.fleet == self.fleet
+                        && receipt.surrender.decision.tenant == self.tenant
                 }
                 None => !self.retired || self.fenced.is_some(),
             }

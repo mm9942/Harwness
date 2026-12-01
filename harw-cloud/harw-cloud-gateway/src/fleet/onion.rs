@@ -43,6 +43,7 @@ pub trait FleetTrust: Send + Sync + 'static {
     fn service(&self, node: &str, fingerprint: [u8; 32], role: Role) -> Option<PeerBinding>;
     fn service_identity(&self, binding: &PeerBinding, role: Role) -> Option<NodeIdentity>;
     fn worker_epoch(&self, binding: &PeerBinding) -> Option<NonZeroU64>;
+    fn surrender_verifier(&self, binding: &PeerBinding) -> Option<super::SurrenderVerifier>;
 }
 
 #[derive(Clone)]
