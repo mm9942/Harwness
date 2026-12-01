@@ -10,6 +10,11 @@ Status definitions: planned; source-implemented/unverified; verified only with e
 | DON-03 independent internal ingress | planned |
 | OCH channel manager/admission/domain migration | planned |
 | AIP internal messaging/remote work | planned |
-| EOP profiles/compiler/provisioning/container broker | initial profile vocabulary; integration planned |
+| EOP profiles/compiler/provisioning/container broker | planned; profile vocabulary/integration not yet implemented |
+| ENC-01 inventory / ENC-02..10 encryption policy, E2EE, rekey, IPC | source-grounded design; inventory not exhaustive, implementation planned |
+| ROT-01 locator generation constraints | planned first source slice; see rotation integration |
+| ROT-02..10 managed publishers, signed handover, pins, drain, recovery | planned; no live rotation |
 
 Run cargo fmt --all -- --check; cargo test --locked -p harw-onion --no-default-features; cargo test --locked -p harw-onion --features client; cargo test --locked -p harw-onion --features service; unix vpn-client feature checks; protocol/listener/remote/CLI and Android UniFFI+Gradle; existing architecture/TCB gates; manually dispatched CI only after local build per repository policy. Live Tor ignored tests use temporary state: two distinct identities, actual service provenance, stable independent restart, wrong port and cross-plane refusal, active chat under bulk and internal activity. Negative tests: wrong pins, duplicate keys/paths, cancellation and upgrade lifetime, budget exhaustion, revoked peer/attempt, no TCP/unprotected fallback, no old tickets/terminal replay, stale cursor/epoch, crash and reconnect. Verify actual Linux sandbox/container enforcement and physical Android VPN handover. Baseline p50/p95 dial/interactive latency, memory, queue bytes and battery before target thresholds. No tests run by this authoring environment (Rust toolchain unavailable).
+
+Rotation adds a three-publisher maximum, authenticated candidate probes, signed continuity, durable receipts, stale/retired generation refusal and crash-injection gates in 09-rotation-integration.md. Source-implemented is not verified. Do not execute legacy onion-rotate for rollout.

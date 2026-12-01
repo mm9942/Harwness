@@ -16,6 +16,11 @@ Status: DRAFT, incremental implementation. Baseline #177 `f19d155cb9f2991b67585e
 - [Embedded profiles, compiler and deployment](04-embedded-profiles.md)
 - [Client and cloud integration](05-integration.md)
 - [Verification and ledger](06-verification.md)
+- [Encrypted communication and key lifecycle](07-encrypted-communication.md)
+- [Make-before-break Onion rotation](08-onion-rotation.md)
+- [Rotation integration and rollout](09-rotation-integration.md)
 
 ## Dependency sequence
 DON-01 generic scope/service provenance → DON-02 multi-service ownership and identity → DON-03 separate ingress and peer policy → OCH-01 channel admission and manager → OCH-02 files and DoD → OCH-03 session/terminal/jobs/tools; EOP-01 profiles can proceed alongside DON-01, EOP-02 compiler and runner after profile contract; AIP-01 internal authenticated probe only after DON-03, AIP-02 messaging and AIP-03 remote jobs after independent destination admission. Comnet is explicitly out of scope; generic transport must not import Harw domain crates.
+
+ENC/ROT are cross-cutting tracks: ENC-01 inventory and typed policy, ROT-01 pure locator constraints can start immediately; signed handover and rotation require DON multi-service provenance, dedicated signing policy, durable pin store, real probe and exact receipt/recovery gates. No legacy destructive rotation in automated rollout.
