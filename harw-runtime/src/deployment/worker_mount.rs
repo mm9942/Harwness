@@ -1,7 +1,7 @@
 //! Authenticated LocalBroker admission on one owned workload connection.
 
 use std::{
-    future::Future as _,
+    future::Future,
     io,
     pin::Pin,
     sync::{Arc, Weak},
@@ -18,7 +18,8 @@ use harw_types::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    time::{Instant, Sleep},
+    task::JoinHandle,
+    time::Instant,
 };
 
 const MOUNT_VERSION: u8 = 1;
@@ -176,12 +177,21 @@ async fn request_mount_grant(
     })
 }
 
+type RetirementWait = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+
+fn wait_for_retirement(token: &CancelToken) -> RetirementWait {
+    let token = token.clone();
+    Box::pin(async move { token.cancelled().await })
+}
+
 /// Worker end of the authenticated mounted channel. EOF, deadline, and
 /// closing the channel retire its factory evidence and its application I/O.
 pub struct MountedWorkerIpc<I = IsolatedWorkloadIpcClient> {
     transport: I,
     lease: Arc<Lease>,
-    expiry: Pin<Box<Sleep>>,
+    expiry: JoinHandle<()>,
+    read_retired: RetirementWait,
+    write_retired: RetirementWait,
 }
 
 impl MountedWorkerIpc {
@@ -213,10 +223,27 @@ impl MountedWorkerIpc {
 
 impl<I> MountedWorkerIpc<I> {
     fn new(transport: I, lease: Lease) -> Self {
+        let read_retired = wait_for_retirement(&lease.cancellation);
+        let write_retired = wait_for_retirement(&lease.cancellation);
+        // The channel owns one deadline task. Neither split half polls
+        // that timer or can replace its waker.
+        let deadline = lease.deadline;
+        let cancellation = lease.cancellation.clone();
+        let expiry = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {}
+                () = tokio::time::sleep_until(deadline) => {
+                    cancellation.cancel(CancelReason::LeaseLost);
+                }
+            }
+        });
         Self {
             transport,
-            expiry: Box::pin(tokio::time::sleep_until(lease.deadline)),
             lease: Arc::new(lease),
+            expiry,
+            read_retired,
+            write_retired,
         }
     }
 
@@ -236,10 +263,14 @@ impl<I> MountedWorkerIpc<I> {
     fn retire(&self) {
         self.lease.cancellation.cancel(CancelReason::LeaseLost);
     }
+}
 
-    fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if self.lease.cancellation.is_cancelled() || self.expiry.as_mut().poll(cx).is_ready() {
-            self.retire();
+impl Lease {
+    fn check_io(&self, cx: &mut Context<'_>, retired: &mut RetirementWait) -> io::Result<()> {
+        if Instant::now() >= self.deadline {
+            self.cancellation.cancel(CancelReason::LeaseLost);
+        }
+        if self.cancellation.is_cancelled() || retired.as_mut().poll(cx).is_ready() {
             return Err(refused());
         }
         Ok(())
@@ -249,23 +280,25 @@ impl<I> MountedWorkerIpc<I> {
 impl<I> Drop for MountedWorkerIpc<I> {
     fn drop(&mut self) {
         self.retire();
+        self.expiry.abort();
     }
 }
 
 impl<I: AsyncRead + Unpin> AsyncRead for MountedWorkerIpc<I> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.check(cx)?;
+        let channel = self.get_mut();
+        channel.lease.check_io(cx, &mut channel.read_retired)?;
         let before = buf.filled().len();
         let needs_bytes = buf.remaining() != 0;
-        let next = Pin::new(&mut self.transport).poll_read(cx, buf);
+        let next = Pin::new(&mut channel.transport).poll_read(cx, buf);
         if matches!(next, Poll::Ready(Err(_)))
             || (matches!(next, Poll::Ready(Ok(()))) && needs_bytes && before == buf.filled().len())
         {
-            self.retire();
+            channel.retire();
         }
         next
     }
@@ -273,32 +306,35 @@ impl<I: AsyncRead + Unpin> AsyncRead for MountedWorkerIpc<I> {
 
 impl<I: AsyncWrite + Unpin> AsyncWrite for MountedWorkerIpc<I> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.check(cx)?;
-        let next = Pin::new(&mut self.transport).poll_write(cx, bytes);
+        let channel = self.get_mut();
+        channel.lease.check_io(cx, &mut channel.write_retired)?;
+        let next = Pin::new(&mut channel.transport).poll_write(cx, bytes);
         if matches!(next, Poll::Ready(Err(_))) {
-            self.retire();
+            channel.retire();
         }
         next
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.check(cx)?;
-        let next = Pin::new(&mut self.transport).poll_flush(cx);
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let channel = self.get_mut();
+        channel.lease.check_io(cx, &mut channel.write_retired)?;
+        let next = Pin::new(&mut channel.transport).poll_flush(cx);
         if matches!(next, Poll::Ready(Err(_))) {
-            self.retire();
+            channel.retire();
         }
         next
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.check(cx)?;
-        let next = Pin::new(&mut self.transport).poll_shutdown(cx);
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let channel = self.get_mut();
+        channel.lease.check_io(cx, &mut channel.write_retired)?;
+        let next = Pin::new(&mut channel.transport).poll_shutdown(cx);
         if next.is_ready() {
-            self.retire();
+            channel.retire();
         }
         next
     }
