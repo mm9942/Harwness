@@ -6,7 +6,8 @@ use std::sync::{Arc, Weak};
 use harw_extension_api::ToolProvider;
 use harw_protocol::ToolCallResult;
 use harw_tools::discovery::{
-    TOOL_DISCOVER_NAME, ToolDiscoveryPage, ToolDiscoveryQuery, ToolDiscoveryResponse,
+    TOOL_DISCOVER_NAME, ToolDiscoveryBatch, ToolDiscoveryPage, ToolDiscoveryQuery,
+    ToolDiscoveryQueryPage, ToolDiscoveryResponse,
 };
 use harw_tools::spec::TOOL_DESCRIBE_NAME;
 use harw_tools::{CONTEXT_LOAD_TOOL_NAME, ToolCall, ToolExecutionContext, ToolSpec};
@@ -18,6 +19,7 @@ use crate::{AgentSession, CoreResult};
 
 const PAGE_SIZE: usize = 32;
 const MAX_QUERY_BYTES: usize = 128;
+const MAX_QUERIES: usize = 6;
 const MAX_REVEALED_TOOLS: usize = 6;
 const RESIDENT: &[&str] = &[
     TOOL_DISCOVER_NAME,
@@ -66,6 +68,26 @@ struct Reveal {
     source: Weak<dyn ToolProvider>,
 }
 
+impl Reveal {
+    fn from_current(tool: &AdmittedTool) -> Option<Self> {
+        if !tool.source.tool_source_is_current() {
+            return None;
+        }
+        Some(Self {
+            name: tool.name_digest(),
+            descriptor: tool.descriptor_digest()?,
+            source: Arc::downgrade(&tool.source),
+        })
+    }
+
+    fn matches(&self, tool: &AdmittedTool) -> bool {
+        self.name == tool.name_digest()
+            && self.source.ptr_eq(&Arc::downgrade(&tool.source))
+            && Some(self.descriptor) == tool.descriptor_digest()
+            && tool.source.tool_source_is_current()
+    }
+}
+
 /// Session-owned metadata only. Digests and weak identity retain neither
 /// provider lifetimes nor the full text of retained definitions.
 pub(crate) struct ProgressiveTools {
@@ -97,35 +119,28 @@ impl ProgressiveTools {
         self.reveals.clear();
     }
 
+    #[cfg(test)]
     pub(super) fn reveal(&mut self, tool: &AdmittedTool) {
-        if !self.enabled || !tool.source.tool_source_is_current() {
-            return;
+        self.reveal_all(Reveal::from_current(tool));
+    }
+
+    fn reveal_all(&mut self, reveals: impl IntoIterator<Item = Reveal>) {
+        if self.enabled {
+            for reveal in reveals {
+                self.reveals.retain(|entry| entry.name != reveal.name);
+                if self.reveals.len() == MAX_REVEALED_TOOLS {
+                    self.reveals.pop_front();
+                }
+                self.reveals.push_back(reveal);
+            }
         }
-        let Some(descriptor) = tool.descriptor_digest() else {
-            return;
-        };
-        let name = tool.name_digest();
-        self.reveals.retain(|entry| entry.name != name);
-        if self.reveals.len() == MAX_REVEALED_TOOLS {
-            self.reveals.pop_front();
-        }
-        self.reveals.push_back(Reveal {
-            name,
-            descriptor,
-            source: Arc::downgrade(&tool.source),
-        });
     }
 
     pub(super) fn is_revealed(&self, tool: &AdmittedTool) -> bool {
         if self.reveals.is_empty() || !tool.source.tool_source_is_current() {
             return false;
         }
-        let name = tool.name_digest();
-        self.reveals.iter().any(|entry| {
-            entry.name == name
-                && entry.source.ptr_eq(&Arc::downgrade(&tool.source))
-                && Some(entry.descriptor) == tool.descriptor_digest()
-        })
+        self.reveals.iter().any(|entry| entry.matches(tool))
     }
 
     fn can_project(&self, catalog: &[AdmittedTool]) -> bool {
@@ -209,9 +224,9 @@ pub(super) fn prepare_model_catalog(
 }
 
 /// The exact source/catalog consumed by a discovery operation.
-pub(super) enum DiscoveryReceipt {
-    Description(AdmittedTool),
-    Page(ContentDigest),
+pub(super) struct DiscoveryReceipt {
+    catalog_revision: Option<ContentDigest>,
+    reveals: Vec<Reveal>,
 }
 
 /// Attach metadata to the two discovery operations only. The optional receipt
@@ -234,13 +249,18 @@ pub(super) fn prepare_tool_discovery(
                 .into_iter()
                 .find(|tool| tool.full.name() == name && tool.source.tool_source_is_current())
         });
-        return match tool {
-            Some(tool) => (
-                context.with_described_tool(tool.full.clone()),
-                Some(DiscoveryReceipt::Description(tool)),
-            ),
-            None => (context, None),
-        };
+        if let Some(tool) = tool
+            && let Some(reveal) = Reveal::from_current(&tool)
+        {
+            return (
+                context.with_described_tool(tool.full),
+                Some(DiscoveryReceipt {
+                    catalog_revision: None,
+                    reveals: vec![reveal],
+                }),
+            );
+        }
+        return (context, None);
     }
 
     if call.name.as_str() == TOOL_DISCOVER_NAME
@@ -261,31 +281,18 @@ pub(super) fn finish_tool_discovery(
     let Some(receipt) = receipt.filter(|_| result.is_success()) else {
         return;
     };
-    let current = collect_tool_catalog(session, false);
-    let valid = match receipt {
-        DiscoveryReceipt::Description(original) => {
-            let current = current.ok().and_then(|tools| {
-                tools.into_iter().find(|tool| {
-                    Arc::ptr_eq(&original.source, &tool.source)
-                        && tool.full == original.full
-                        && tool.source.tool_source_is_current()
-                })
-            });
-            if let Some(current) = current {
-                session.progressive_tools_mut().reveal(&current);
-                true
-            } else {
-                false
-            }
-        }
-        DiscoveryReceipt::Page(original) => {
-            current
-                .ok()
-                .and_then(|tools| catalog_revision(session, &tools))
-                == Some(original)
-        }
-    };
-    if !valid {
+    let valid = collect_tool_catalog(session, false).is_ok_and(|current| {
+        receipt
+            .catalog_revision
+            .is_none_or(|revision| catalog_revision(session, &current) == Some(revision))
+            && receipt
+                .reveals
+                .iter()
+                .all(|reveal| current.iter().any(|tool| reveal.matches(tool)))
+    });
+    if valid {
+        session.progressive_tools_mut().reveal_all(receipt.reveals);
+    } else {
         *result = ToolCallResult::error(
             "Tool catalog changed. Restart discovery without a cursor.".to_owned(),
         );
@@ -316,56 +323,147 @@ fn catalog_revision(session: &AgentSession, catalog: &[AdmittedTool]) -> Option<
 
 fn page(
     session: &AgentSession,
-    mut catalog: Vec<AdmittedTool>,
+    catalog: Vec<AdmittedTool>,
     request: ToolDiscoveryQuery,
 ) -> (ToolDiscoveryResponse, Option<DiscoveryReceipt>) {
-    let query = request.query.as_deref().unwrap_or("");
-    if query.len() > MAX_QUERY_BYTES {
-        return (ToolDiscoveryResponse::InvalidQuery, None);
-    }
-    if request
-        .cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.len() > 96)
-    {
-        return (ToolDiscoveryResponse::StaleCursor, None);
-    }
-    let query = query.trim().to_ascii_lowercase();
-
-    catalog.retain(|tool| tool.source.tool_source_is_current());
+    let ToolDiscoveryQuery {
+        query,
+        queries,
+        cursor,
+        include_descriptions,
+    } = request;
+    let batch = queries.is_some();
+    let queries = match queries {
+        Some(queries) => {
+            if query.is_some()
+                || cursor.is_some()
+                || !(1..=MAX_QUERIES).contains(&queries.len())
+                || queries
+                    .iter()
+                    .any(|query| query.len() > MAX_QUERY_BYTES || query.trim().is_empty())
+            {
+                return (ToolDiscoveryResponse::InvalidQuery, None);
+            }
+            queries
+        }
+        None => {
+            let query = query.unwrap_or_default();
+            if query.len() > MAX_QUERY_BYTES {
+                return (ToolDiscoveryResponse::InvalidQuery, None);
+            }
+            vec![query]
+        }
+    };
     let Some(revision) = catalog_revision(session, &catalog) else {
         return (ToolDiscoveryResponse::Unavailable, None);
     };
+    let Some(mut pages) = queries
+        .iter()
+        .map(|query| search_page(&catalog, revision, query, cursor.as_deref()))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return (ToolDiscoveryResponse::StaleCursor, None);
+    };
+    let (described_tools, reveals) = if include_descriptions.unwrap_or(true) {
+        let Some(descriptions) = describe_matches(&pages) else {
+            return (ToolDiscoveryResponse::Unavailable, None);
+        };
+        descriptions
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let response = if batch {
+        let results = queries
+            .into_iter()
+            .zip(pages)
+            .map(|(query, page)| ToolDiscoveryQueryPage {
+                query,
+                tools: page.names(),
+                next_cursor: page.next_cursor,
+            })
+            .collect();
+        ToolDiscoveryResponse::Batch(ToolDiscoveryBatch {
+            results,
+            described_tools,
+        })
+    } else if let Some(page) = pages.pop() {
+        ToolDiscoveryResponse::Page(ToolDiscoveryPage {
+            tools: page.names(),
+            next_cursor: page.next_cursor,
+            described_tools,
+        })
+    } else {
+        return (ToolDiscoveryResponse::Unavailable, None);
+    };
+    (
+        response,
+        Some(DiscoveryReceipt {
+            catalog_revision: Some(revision),
+            reveals,
+        }),
+    )
+}
+
+struct SearchPage<'a> {
+    tools: Vec<&'a AdmittedTool>,
+    next_cursor: Option<String>,
+}
+
+impl SearchPage<'_> {
+    fn names(&self) -> Vec<String> {
+        self.tools
+            .iter()
+            .map(|tool| tool.full.name().to_owned())
+            .collect()
+    }
+}
+
+fn search_page<'a>(
+    catalog: &'a [AdmittedTool],
+    revision: ContentDigest,
+    query: &str,
+    cursor: Option<&str>,
+) -> Option<SearchPage<'a>> {
+    let query = query.trim().to_ascii_lowercase();
     let cursor_digest = ContentDigest::of(format!("{revision}:{query}").as_bytes()).to_string();
-    let offset = match request.cursor {
+    let offset = match cursor {
         None => 0,
         Some(cursor) => {
-            let Some((token, offset)) = cursor.split_once(':') else {
-                return (ToolDiscoveryResponse::StaleCursor, None);
-            };
-            if token != cursor_digest {
-                return (ToolDiscoveryResponse::StaleCursor, None);
+            let (token, offset) = cursor.split_once(':')?;
+            if cursor.len() > 96 || token != cursor_digest {
+                return None;
             }
-            let Ok(offset) = offset.parse::<usize>() else {
-                return (ToolDiscoveryResponse::StaleCursor, None);
-            };
-            offset
+            offset.parse::<usize>().ok()?
         }
     };
     let mut matches = catalog
-        .into_iter()
+        .iter()
         .filter(|tool| tool.full.name().to_ascii_lowercase().contains(&query))
         .skip(offset);
-    let tools: Vec<String> = matches
-        .by_ref()
-        .take(PAGE_SIZE)
-        .map(|tool| tool.full.name().to_owned())
-        .collect();
+    let tools: Vec<_> = matches.by_ref().take(PAGE_SIZE).collect();
     let next_cursor = matches
         .next()
         .map(|_| format!("{cursor_digest}:{}", offset + tools.len()));
-    (
-        ToolDiscoveryResponse::Page(ToolDiscoveryPage { tools, next_cursor }),
-        Some(DiscoveryReceipt::Page(revision)),
-    )
+    Some(SearchPage { tools, next_cursor })
+}
+
+fn describe_matches(pages: &[SearchPage<'_>]) -> Option<(Vec<ToolSpec>, Vec<Reveal>)> {
+    let mut names = BTreeSet::new();
+    let mut descriptions = Vec::new();
+    let mut reveals = Vec::new();
+    // Give each query a chance at the shared schema budget before continuing
+    // down a broad page of matches.
+    for index in 0..PAGE_SIZE {
+        for tool in pages.iter().filter_map(|page| page.tools.get(index)) {
+            if names.insert(tool.full.name()) {
+                reveals.push(Reveal::from_current(tool)?);
+                descriptions.push(tool.full.clone());
+                if reveals.len() == MAX_REVEALED_TOOLS {
+                    return Some((descriptions, reveals));
+                }
+            }
+        }
+    }
+    Some((descriptions, reveals))
 }

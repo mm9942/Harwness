@@ -8,7 +8,7 @@
 //!   family one compact line per tool: name, capability class, first
 //!   sentence of the real description, linked skill and the profiles that
 //!   register it. The text is the table, `data` the same content as JSON.
-//! - `tool.discover` — a page of admitted registered names for the current model session.
+//! - `tool.discover` — search admitted tools and expose selected callable schemas.
 //! - `tool.describe` — full provider help for one currently active registered tool.
 //! - `harw tool list [FAMILY]` and `harw tool describe NAME`
 //!   (`harw-cli/src/tool_cmd.rs`) render through [`index_view`] and
@@ -97,8 +97,12 @@ async fn tool_index(ctx: &OpContext, args: ToolIndexArgs) -> Result<OpOutput, Op
 pub struct ToolDiscoverArgs {
     /// Case-insensitive substring of the exact registered name. Omit for all names.
     pub query: Option<String>,
-    /// Continuation returned by the previous page with the same query.
+    /// Up to six nonempty name substrings, each at most 128 bytes. Omit query and cursor for a batch.
+    pub queries: Option<Vec<String>>,
+    /// Continuation returned by a page. Use its original query in the single-query format.
     pub cursor: Option<String>,
+    /// Return full help and expose up to six distinct matching schemas in total. Defaults to true.
+    pub include_descriptions: Option<bool>,
 }
 
 impl harw_operations::FromRawArgs for ToolDiscoverArgs {
@@ -112,15 +116,16 @@ impl harw_operations::FromRawArgs for ToolDiscoverArgs {
 /// Read-only metadata discovery inside the current admitted provider catalog.
 #[operation(
     name = "tool.discover",
-    summary = "Lists exact currently admitted registered tool names, including external tools. Search by name substring or page with cursor. Call tool.describe with an exact name to see its full help and expose its schema.",
+    summary = "Search admitted tool names by substring, with one query or up to six queries together. By default, described_tools gives full help and exposes the exact callable schemas for up to six distinct matches across the results. Use include_descriptions=false for names only. Continue each cursor with its original single query. Call tool.describe for another exact name. Access and approval still apply to every tool call.",
     domain = "catalog_config",
     permission = "observer",
     model_tool(readonly, approval = "none")
 )]
 async fn tool_discover(ctx: &OpContext, _args: ToolDiscoverArgs) -> Result<OpOutput, OpError> {
     let response = ctx.service::<ToolDiscoveryResponse>();
-    let page = match response {
-        Some(ToolDiscoveryResponse::Page(page)) => page,
+    let encoded = match response {
+        Some(ToolDiscoveryResponse::Page(page)) => serde_json::to_string(page),
+        Some(ToolDiscoveryResponse::Batch(batch)) => serde_json::to_string(batch),
         Some(ToolDiscoveryResponse::StaleCursor) => {
             return Err(OpError::InvalidArguments(
                 "Tool catalog changed. Restart discovery without a cursor.".to_owned(),
@@ -128,7 +133,7 @@ async fn tool_discover(ctx: &OpContext, _args: ToolDiscoverArgs) -> Result<OpOut
         }
         Some(ToolDiscoveryResponse::InvalidQuery) => {
             return Err(OpError::InvalidArguments(
-                "Discovery query exceeds 128 bytes.".to_owned(),
+                "Use one query of at most 128 bytes, or one to six nonempty queries of at most 128 bytes each without query or cursor.".to_owned(),
             ));
         }
         None | Some(ToolDiscoveryResponse::Unavailable) => {
@@ -137,8 +142,8 @@ async fn tool_discover(ctx: &OpContext, _args: ToolDiscoverArgs) -> Result<OpOut
             ));
         }
     };
-    let text = serde_json::to_string(page)
-        .map_err(|_| OpError::Execution("Could not encode tool names.".to_owned()))?;
+    let text = encoded
+        .map_err(|_| OpError::Execution("Could not encode discovery results.".to_owned()))?;
     Ok(OpOutput { text, data: None })
 }
 
