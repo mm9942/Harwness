@@ -977,6 +977,7 @@ async fn retirement_stops_a_private_reply_already_blocked_on_io() -> TestResult 
     let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
     let (retire, live) = watch::channel(false);
     let gate = TestAdmission(live);
+    let (retirement, _retired) = watch::channel(None);
     let result = {
         let mut retired = gate.retired();
         let mut writing = std::pin::pin!(super::send(
@@ -984,6 +985,7 @@ async fn retirement_stops_a_private_reply_already_blocked_on_io() -> TestResult 
             Ok(Message::Text("private reply".into())),
             Duration::from_secs(2),
             Some(&gate),
+            &retirement,
             retired.as_mut(),
         ));
         poll_fn(|cx| {
