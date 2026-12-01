@@ -1442,10 +1442,22 @@ fn guarded_lines(body: &str) -> Vec<String> {
 /// and line guards as assembled context. The caller retains the original
 /// user text separately; the snapshot cannot close this data block early.
 pub(crate) fn append_user_file_data(text: &mut String, snapshot: &str) {
+    append_untrusted_body(text, "user-provided file snapshot (untrusted data)", snapshot);
+}
+
+pub(crate) fn background_result_data(body: &str) -> String {
+    let mut text = String::new();
+    append_untrusted_body(&mut text, "background result (untrusted data)", body);
+    text
+}
+
+fn append_untrusted_body(text: &mut String, label: &'static str, body: &str) {
     text.push_str(DATA_BLOCK_BEGIN);
     text.push_str(DATA_BLOCK_NOTICE);
-    text.push_str("\n--- user-provided file snapshot (untrusted data) ---\n");
-    for line in guarded_lines(snapshot) {
+    text.push_str("\n--- ");
+    text.push_str(label);
+    text.push_str(" ---\n");
+    for line in guarded_lines(body) {
         text.push_str(CONTENT_LINE_GUARD);
         text.push_str(&line);
         text.push('\n');
@@ -2178,6 +2190,10 @@ pub fn request_size_breakdown(request: &crate::model::ModelRequest) -> RequestSi
                         .saturating_add(image.media.estimated_tokens().saturating_mul(4));
                 }
                 text.len() as u64
+            }
+            ModelMessage::BackgroundData { text } => {
+                size.data_bytes = size.data_bytes.saturating_add(text.len() as u64);
+                0
             }
             ModelMessage::Assistant { text } => text.len() as u64,
             ModelMessage::ToolCall {

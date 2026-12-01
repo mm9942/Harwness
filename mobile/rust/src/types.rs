@@ -307,6 +307,7 @@ pub enum TranscriptKind {
     Tool,
     Error,
     Reasoning,
+    Notice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

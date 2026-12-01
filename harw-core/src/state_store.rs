@@ -941,7 +941,9 @@ impl TranscriptStateStore {
                 Ok(location) => location,
                 Err(error) => {
                     slot.committed_next.store(0, Ordering::Release);
-                    // An append can fail after reaching disk. Rehydrate before certifying any count.
+                    // An append can fail after reaching disk. Rehydrate before reusing a
+                    // sequence or certifying any count.
+                    *writer_next = None;
                     slot.title_users_plus_one.store(0, Ordering::Release);
                     return Err(error.into());
                 }

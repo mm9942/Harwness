@@ -589,15 +589,9 @@ struct RecordedItem {
 
 impl RecordedItem {
     fn id(&self) -> &ItemId {
-        match &self.item {
-            TurnItem::UserMessage(item) => &item.id,
-            TurnItem::AssistantMessage(item) => &item.id,
-            TurnItem::Reasoning(item) => &item.id,
-            TurnItem::ToolCall(item) => &item.id,
-            TurnItem::ToolResult(item) => &item.id,
-            TurnItem::Error(item) => &item.id,
-        }
+        self.item.id()
     }
+
 
     fn has_visible_row(&self) -> bool {
         match &self.item {

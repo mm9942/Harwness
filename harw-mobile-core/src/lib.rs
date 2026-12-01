@@ -79,6 +79,8 @@ pub enum EntryKind {
         /// Where it stands.
         state: ToolState,
     },
+    /// Background data delivered into the visible transcript.
+    Notice(String),
     /// A turn-level error item.
     Error(String),
 }
@@ -281,6 +283,12 @@ impl SessionView {
                     state: ToolState::Running,
                 },
             ),
+            TurnItem::BackgroundResult(item) => {
+                if !item.result.is_valid() {
+                    return;
+                }
+                (item.result.id().as_str(), EntryKind::Notice(item.result.body().to_owned()))
+            }
             TurnItem::Error(e) => (e.id.as_str(), EntryKind::Error(e.message.clone())),
             TurnItem::Reasoning(reasoning) => {
                 // This is the same display field as Harw TUI. Never expose raw_content.

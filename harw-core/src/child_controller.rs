@@ -9605,15 +9605,14 @@ impl AgentSpawner for ManagedAgentSpawner {
         self.background
             .peek_notices(parent)
             .iter()
-            .map(|notice| harw_extension_api::PendingBackgroundNotice {
-                child: notice.child.clone(),
-                text: notice.model_text(),
-            })
+            .filter_map(crate::background_children::BackgroundNotice::record)
+            .chain(self.comms.pending_results(parent))
             .collect()
     }
 
-    fn acknowledge_background_notices(&self, parent: &SessionId, children: &[SessionId]) {
-        self.background.ack_notices(parent, children);
+    fn acknowledge_background_notices(&self, parent: &SessionId, ids: &[harw_types::ItemId]) {
+        self.background.acknowledge_results(parent, ids);
+        self.comms.acknowledge_results(parent, ids);
     }
 
     fn running_background_children(&self, parent: &SessionId) -> usize {

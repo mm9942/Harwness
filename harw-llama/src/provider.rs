@@ -730,11 +730,17 @@ fn chat_messages(
         projector_failure,
     };
     let mut shown = Vec::new();
+    let mut switch = None;
+    let latest_user = items.iter().rposition(|item| matches!(item, ModelMessage::User { .. }));
     for (index, item) in items.into_iter().enumerate() {
         match item {
-            ModelMessage::User { text, images } => {
+            ModelMessage::User { mut text, images } => {
+                if Some(index) == latest_user {
+                    switch = take_switch(&mut text);
+                }
                 messages.push(rendering.user_message(index, text, &images, &mut shown));
             }
+            ModelMessage::BackgroundData { text } => messages.push(ChatMessage::new("user", text)),
             ModelMessage::Assistant { text } => messages.push(ChatMessage::new("assistant", text)),
             ModelMessage::ToolCall {
                 name, arguments, ..
@@ -761,11 +767,6 @@ fn chat_messages(
     {
         messages.push(ChatMessage::new("user", block));
     }
-    let switch = messages
-        .iter_mut()
-        .rev()
-        .find(|m| m.role == "user")
-        .and_then(|m| take_switch(&mut m.content));
     Chat {
         messages,
         switch,

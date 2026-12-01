@@ -617,6 +617,9 @@ pub fn build_messages_body(model: &str, max_tokens: u32, request: &ModelRequest)
                     "content": crate::images::anthropic_user_content(text, &images),
                 }));
             }
+            harw_core::ModelMessage::BackgroundData { text } => {
+                messages.push(serde_json::json!({ "role": "user", "content": text }));
+            }
             harw_core::ModelMessage::Assistant { text } => {
                 messages.push(serde_json::json!({ "role": "assistant", "content": text }));
             }

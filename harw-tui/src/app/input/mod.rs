@@ -156,50 +156,26 @@ pub(super) fn build_shell_turn_message(shell: &ShellRunOutcome) -> String {
         .map(|note| format!("; {note}"))
         .unwrap_or_default();
     format!(
-        "Ich habe `! {}` auf dem Host ausgeführt (cwd `{}`, Exit {}{note}):\n```text\n{truncated}\n```",
+        "Operator command `! {}` ran on the host (cwd `{}`, Exit {}{note}):\n```text\n{truncated}\n```",
         shell.command,
         shell.cwd.display(),
         shell.exit_code,
     )
 }
 
-/// Reiht nach einem tatsächlich gelaufenen `!`/`!!`-Befehl den automatischen
-/// Folge-Turn ein (Plan Teil F).
-///
-/// # Beschreibung
-/// Merkt `shell.command` als [`ChatApp::last_shell_command`] für den
-/// nächsten `!!`-Aufruf, hinterlegt eine kompakte
-/// [`ChatApp::pending_turn_user_cell_override`] (vermeidet doppelte Anzeige
-/// der bereits in der Shell-Ergebniszelle sichtbaren Ausgabe — pragmatische
-/// Entscheidung nach Plan Teil F, siehe Feld-Doku) und reicht die volle,
-/// gekappte Turn-Nachricht ([`build_shell_turn_message`]) über denselben
-/// Pfad weiter wie eine normal abgeschickte Nachricht: frei (`submitted ==
-/// None`) wird sie sofort zum nächsten zu treibenden Turn; belegt
-/// (`submitted.is_some()`) wird sie ans Ende von [`ChatApp::pending_turns`]
-/// gehängt — identisch zu [`HarwEvent::Submit`] in `run_loop`.
-///
-/// # Argumente
-/// - `app` (`&mut ChatApp`): nimmt `last_shell_command` und die
-///   Anzeige-Überschreibung auf.
-/// - `submitted` (`&mut Option<String>`): dieselbe lokale Variable, die
-///   `run_loop` für den nächsten zu treibenden Turn verwendet.
-/// - `shell` ([`ShellRunOutcome`]): das strukturierte Ergebnis des soeben
-///   gelaufenen `!`/`!!`-Befehls.
-pub(super) fn queue_shell_follow_up_turn(
+/// Retain the actual operator command result as scoped background data.
+pub(super) fn queue_shell_result(
     app: &mut ChatApp,
-    submitted: &mut Option<String>,
     shell: ShellRunOutcome,
+    request: harw_types::ItemId,
+    auto_turn: bool,
 ) {
-    app.pending_turn_user_cell_override = Some(format!(
-        "↳ Ausgabe von ! {} an den Agenten übergeben",
-        shell.command
-    ));
-    // Runde 6, Teil B: Nachricht nennt Host, cwd und Exit-Code.
-    let message = build_shell_turn_message(&shell);
+    use harw_types::background_result::{BackgroundResult, BackgroundSource};
+    let text = build_shell_turn_message(&shell);
     app.last_shell_command = Some(shell.command);
-    if submitted.is_some() {
-        app.pending_turns.push_back(message);
-    } else {
-        *submitted = Some(message);
+    if let Some(record) = BackgroundResult::capture_with_id(
+        request.clone(), app.session_id().clone(), BackgroundSource::OperatorShell { request }, text,
+    ) {
+        super::background_agents::enqueue_background_notice(app, record, auto_turn);
     }
 }

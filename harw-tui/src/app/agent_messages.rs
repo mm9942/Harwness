@@ -9,8 +9,7 @@
 //!   „Frage:"),
 //! - die Meldung als Kontext für den nächsten UIA-Turn und — ist die UIA im
 //!   Leerlauf — ein Auto-Turn über denselben Mechanismus wie die
-//!   Hintergrund-Benachrichtigungen (`background_agents`). Bei einer Frage
-//!   nennt der Kontext `agent.message {child_id, text}` als Antwortweg.
+//!   Hintergrund-Benachrichtigungen (`background_agents`).
 //!
 //! - Runde 7, Teil B6: eine Meldung eines Kindes, dessen Lauf beim Abholen
 //!   schon beendet ist (Journal geschlossen), ist veraltet — der Endbericht
@@ -22,9 +21,9 @@
 //! Läuft auf dem Thread der Ereignisschleife; liest nur kurz den Eingang des
 //! Spawners.
 
-use harw_core::{ParentMessage, ParentMessageKind};
+use harw_core::ParentMessageKind;
 
-use super::background_agents::enqueue_background_notice;
+use super::background_agents::observe_background_notice;
 use super::{ChatApp, Role};
 
 /// Holt die Kind-Meldungen an die Wurzel ab, zeigt je Meldung eine Zeile
@@ -37,14 +36,17 @@ pub(crate) fn collect_parent_messages(app: &mut ChatApp) -> bool {
         return false;
     };
     let comms = spawner.child_comms();
-    let messages = comms.take_parent_messages(app.session_id());
-    let any = !messages.is_empty();
+    let messages = comms.peek_parent_messages(app.session_id());
+    let mut any = false;
     for message in messages {
         // Runde 7, Teil B6: Lauf schon beendet → veraltet. Ein bereits
         // verdrängtes Journal (unbekannt) gilt nicht als veraltet.
-        let stale = comms
-            .journal(&message.child)
-            .is_some_and(|journal| !journal.is_running());
+        let stale = comms.parent_message_is_stale(&message);
+        let Some(record) = message.record(stale) else { continue; };
+        if !observe_background_notice(app, record, !stale) {
+            continue;
+        }
+        any = true;
         tracing::info!(
             child = %message.child,
             kind = message.kind.as_str(),
@@ -71,11 +73,6 @@ pub(crate) fn collect_parent_messages(app: &mut ChatApp) -> bool {
                 summary: Some(message.text.clone()),
             },
         );
-        if stale {
-            enqueue_background_notice(app, stale_model_text(&message), false);
-        } else {
-            enqueue_background_notice(app, message.to_model_text(), true);
-        }
         app.recency.push(crate::recency::RecencyEntry {
             child: message.child.as_str().to_owned(),
             role: message.role.clone(),
@@ -93,25 +90,6 @@ pub(crate) fn collect_parent_messages(app: &mut ChatApp) -> bool {
 /// Kennzeichnung veralteter Kind-Meldungen (Runde 7, Teil B6).
 const STALE_MARK: &str = "(veraltet – Lauf bereits beendet)";
 
-/// Modelltext einer veralteten Meldung: gekennzeichnet, ohne Antwortaufforderung.
-///
-/// # Arguments
-/// - `message` (`&ParentMessage`): die Meldung eines schon beendeten Kindes.
-///
-/// # Returns
-/// Den Kontexttext für den nächsten UIA-Turn.
-fn stale_model_text(message: &ParentMessage) -> String {
-    let what = match message.kind {
-        ParentMessageKind::Info => "Nachricht",
-        ParentMessageKind::Question => "Frage",
-    };
-    format!(
-        "[{what} von {} ({}) {STALE_MARK}] {}\nDer Lauf ist bereits beendet; maßgeblich ist \
-         sein Endbericht. Nicht beantworten.",
-        message.role, message.child, message.text
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -126,7 +104,7 @@ mod tests {
 
     use super::collect_parent_messages;
     use crate::app::ChatApp;
-    use crate::app::background_agents::{attach_queued_notices, take_auto_turn};
+    use crate::app::background_agents::take_auto_turn;
     use crate::test_support::{TestError, TestResult, ctx};
 
     fn app_with_spawner(root: &SessionId) -> TestResult<(ChatApp, Arc<ManagedAgentSpawner>)> {
@@ -188,13 +166,10 @@ mod tests {
         assert!(collect_parent_messages(&mut app));
         assert_eq!(app.cells_len(), cells_before + 1, "eine Zeile im Verlauf");
         assert!(!collect_parent_messages(&mut app), "nur einmal zugestellt");
-        let auto = take_auto_turn(&mut app).ok_or(TestError::Missing("Auto-Turn"))?;
-        let turn = attach_queued_notices(&mut app, auto);
-        assert!(
-            turn.starts_with("[Nachricht von root-orchestrator"),
-            "{turn}"
-        );
-        assert!(turn.contains("3 von 5 Dateien"));
+        assert!(take_auto_turn(&mut app));
+        assert!(!take_auto_turn(&mut app));
+        let notices = comms.pending_results(&root);
+        assert!(notices[0].body().contains("3 von 5 Dateien"));
         // Runde 6, Teil C: die Meldung steht als Agenten-Eintrag im Export.
         assert!(
             app.export_entries.iter().any(|entry| matches!(
@@ -208,9 +183,8 @@ mod tests {
         Ok(())
     }
 
-    /// Eine Frage nennt `agent.message` als Antwortweg.
     #[test]
-    fn a_question_names_the_answer_tool() -> TestResult {
+    fn a_question_preserves_the_original_child_and_has_no_embedded_tool_instruction() -> TestResult {
         let root = SessionId::new();
         let (mut app, spawner) = app_with_spawner(&root)?;
         let child = SessionId::new();
@@ -220,9 +194,10 @@ mod tests {
             .ask_parent(&child, &root, "root-orchestrator", "Tabelle A oder B?")
             .map_err(TestError::Unexpected)?;
         assert!(collect_parent_messages(&mut app));
-        let turn = attach_queued_notices(&mut app, String::new());
+        let notices = comms.pending_results(&root);
+        let turn = notices[0].body();
         assert!(turn.contains("[Frage von root-orchestrator"), "{turn}");
-        assert!(turn.contains("agent.message"), "{turn}");
+        assert!(!turn.contains("agent.message"), "{turn}");
         assert!(turn.contains(child.as_str()), "{turn}");
         Ok(())
     }
@@ -243,12 +218,12 @@ mod tests {
         comms.close_journal(&child);
         assert!(collect_parent_messages(&mut app));
         assert!(
-            take_auto_turn(&mut app).is_none(),
+            !take_auto_turn(&mut app),
             "veraltete Meldung löst keinen Auto-Turn aus"
         );
-        let turn = attach_queued_notices(&mut app, String::new());
+        let notices = comms.pending_results(&root);
+        let turn = notices[0].body();
         assert!(turn.contains("veraltet – Lauf bereits beendet"), "{turn}");
-        assert!(turn.contains("Nicht beantworten"), "{turn}");
         assert!(!turn.contains("wartet auf eine Antwort"), "{turn}");
         Ok(())
     }

@@ -665,7 +665,7 @@ impl View {
                     },
                 );
             }
-            TurnItem::Reasoning(_) | TurnItem::Error(_) => {
+            TurnItem::Reasoning(_) | TurnItem::Error(_) | TurnItem::BackgroundResult(_) => {
                 handle_turn_event(app, &mut self.turns, TurnEvent::ItemAdded { turn_id, item });
             }
             _ => {}

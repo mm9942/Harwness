@@ -180,7 +180,6 @@ impl ChatApp {
             hard_quit_requested: false,
             jobs_ui: jobs_glue::JobsUi::default(),
             last_shell_command: None,
-            pending_turn_user_cell_override: None,
             needs_terminal_reassert: false,
             workbench: WorkbenchPane::new(),
             mention_popup: None,

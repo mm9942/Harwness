@@ -99,6 +99,10 @@ impl WorkerPrompt {
                         text: text_content(&message.content)?,
                     })
                 }
+                TurnItem::BackgroundResult(item) => Ok(WorkerMessage::User {
+                    text: harw_core::ConversationHistory::render_background_data(item)
+                        .ok_or(WorkerProviderError::Unsupported)?,
+                }),
                 TurnItem::AssistantMessage(message) => Ok(WorkerMessage::Assistant {
                     text: text_content(&message.content)?,
                 }),

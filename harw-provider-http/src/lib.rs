@@ -3026,6 +3026,12 @@ fn build_request(model: &str, request: &ModelRequest) -> ResponsesRequest {
                     content: images::responses_user_content(text, &images),
                 });
             }
+            harw_core::ModelMessage::BackgroundData { text } => {
+                input.push(InputItem::Message {
+                    role: "user".to_owned(),
+                    content: vec![ContentPart::InputText { text }],
+                });
+            }
             harw_core::ModelMessage::Assistant { text } => {
                 input.push(InputItem::Message {
                     role: "assistant".to_owned(),
@@ -3875,6 +3881,9 @@ fn build_chat_body_with(request: &ModelRequest, model: &str, compat: ChatCompat)
                     "role": "user",
                     "content": images::chat_user_content(text, &images),
                 }));
+            }
+            harw_core::ModelMessage::BackgroundData { text } => {
+                messages.push(serde_json::json!({ "role": "user", "content": text }));
             }
             harw_core::ModelMessage::Assistant { text } => {
                 messages.push(serde_json::json!({ "role": "assistant", "content": text }));

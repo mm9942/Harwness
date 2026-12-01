@@ -435,14 +435,7 @@ fn canonical_fork_prefix(
     let mut unique = std::collections::HashSet::with_capacity(items.len());
     let mut target = None;
     for (offset, item) in items.iter().enumerate() {
-        let id = match item {
-            TurnItem::UserMessage(m) => m.id.as_str(),
-            TurnItem::AssistantMessage(m) => m.id.as_str(),
-            TurnItem::Reasoning(m) => m.id.as_str(),
-            TurnItem::ToolCall(m) => m.id.as_str(),
-            TurnItem::ToolResult(m) => m.id.as_str(),
-            TurnItem::Error(m) => m.id.as_str(),
-        };
+        let id = item.id().as_str();
         if !unique.insert(id) {
             return Err(ambiguous());
         }

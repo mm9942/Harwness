@@ -279,7 +279,9 @@ fn poll_scoped(app: &mut ChatApp) -> bool {
             auto_turn,
             "tui.jobs.root_note"
         );
-        enqueue_background_notice(app, notification.event.render_note(), auto_turn);
+        if let Some(record) = harw_runtime::job_wiring::job_background_result(&notification, app.session_id()) {
+            enqueue_background_notice(app, record, auto_turn);
+        }
     }
     let refreshed = refresh(app, any);
     any || refreshed

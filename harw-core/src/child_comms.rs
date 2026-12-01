@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 
 use harw_extension_api::AgentSpawnError;
 use harw_types::SessionId;
+use harw_types::{ItemId, background_result::{BackgroundResult, BackgroundSource}};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
@@ -1034,6 +1035,8 @@ impl ChildJournal {
 /// Eine Meldung eines Kindes an seinen Elternteil.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentMessage {
+    id: ItemId,
+    question_id: Option<u64>,
     /// Das meldende Kind.
     pub child: SessionId,
     /// Sein Elternteil (Empfänger).
@@ -1049,27 +1052,33 @@ pub struct ParentMessage {
 }
 
 impl ParentMessage {
-    /// Der Text für das Modell des Elternteils (Wurzel).
+    pub fn record(&self, stale: bool) -> Option<BackgroundResult> {
+        let body = if stale {
+            format!(
+                "[Nachricht von {} ({}) (veraltet – Lauf bereits beendet)] {}",
+                self.role, self.child, self.text,
+            )
+        } else {
+            self.to_model_text()
+        };
+        BackgroundResult::capture_with_id(
+            self.id.clone(), self.parent.clone(),
+            BackgroundSource::ChildMessage {
+                child: self.child.clone(), question: self.kind == ParentMessageKind::Question && !stale,
+            },
+            body,
+        )
+    }
+
+    /// The original message body and the producing child. A record is a
+    /// historical observation and supplies no live question or tool authority.
     #[must_use]
     pub fn to_model_text(&self) -> String {
-        match self.kind {
-            ParentMessageKind::Info => format!(
-                "[Nachricht von {} ({})] {}",
-                self.role, self.child, self.text
-            ),
-            ParentMessageKind::Question => format!(
-                "[Frage von {} ({})] {}\nDas Kind wartet auf eine Antwort: agent.message \
-                 {{\"child_id\": \"{}\", \"text\": …}}. Deine nächste Nachricht an dieses Kind \
-                 gilt als Antwort auf genau diese Frage — frage bei Bedarf zuerst die Nutzerin und \
-                 gib ihre Antwort wörtlich weiter, keine anderen Hinweise vorher. Ohne Antwort \
-                 arbeitet es nach {} min mit einer begründeten Annahme weiter.",
-                self.role,
-                self.child,
-                self.text,
-                self.child,
-                PARENT_QUESTION_TIMEOUT.as_secs() / 60
-            ),
-        }
+        let label = match self.kind {
+            ParentMessageKind::Info => "Nachricht",
+            ParentMessageKind::Question => "Frage",
+        };
+        format!("[{label} von {} ({})] {}", self.role, self.child, self.text)
     }
 
     /// Die Anzeigezeile im Verlauf („root-orchestrator › …").
@@ -1139,6 +1148,7 @@ struct CommsState {
     journals: BTreeMap<String, ChildJournal>,
     finished: VecDeque<String>,
     mailboxes: BTreeMap<String, VecDeque<String>>,
+    background_results: BTreeMap<String, VecDeque<BackgroundResult>>,
     questions: BTreeMap<String, PendingQuestion>,
     inbox: BTreeMap<String, VecDeque<ParentMessage>>,
     last_info: BTreeMap<String, Instant>,
@@ -1149,6 +1159,14 @@ struct CommsState {
 }
 
 impl CommsState {
+    fn parent_message_is_stale(&self, message: &ParentMessage) -> bool {
+        let child = message.child.as_str();
+        self.journals.get(child).is_some_and(|journal| !journal.running)
+            || message.question_id.is_some_and(|id| {
+                !self.questions.get(child).is_some_and(|question| question.id == id)
+            })
+    }
+
     /// Entfernt die offene Frage von `child` und verbucht ihre Wartezeit.
     fn take_question(&mut self, child: &str) -> Option<PendingQuestion> {
         let question = self.questions.remove(child)?;
@@ -1308,6 +1326,8 @@ impl ChildComms {
     pub fn close_journal(&self, child: &SessionId) {
         let mut state = self.state();
         state.mailboxes.remove(child.as_str());
+        state.background_results.remove(child.as_str());
+        state.inbox.remove(child.as_str());
         state.questions.remove(child.as_str());
         state.question_waited.remove(child.as_str());
         state.last_info.remove(child.as_str());
@@ -1411,29 +1431,49 @@ impl ChildComms {
     /// `true`, wenn das Kind läuft und die Notiz abgelegt wurde; `false` für
     /// ein beendetes oder unbekanntes Kind (der Aufrufer leitet dann an den
     /// Elternteil weiter).
-    pub fn deliver_note_to_running_child(&self, child: &SessionId, text: &str) -> bool {
-        let mut guard = self.state();
-        let state = &mut *guard;
-        let Some(journal) = state
-            .journals
-            .get_mut(child.as_str())
-            .filter(|journal| journal.running)
-        else {
+    pub fn deliver_result_to_running_child(&self, result: BackgroundResult) -> bool {
+        let mut state = self.state();
+        let child = result.recipient().as_str().to_owned();
+        if !result.is_valid() || !state.journals.get(&child).is_some_and(|journal| journal.running) {
             return false;
-        };
-        journal.push(JournalEntryKind::Note(excerpt(
-            text,
-            ENTRY_DETAIL_MAX_CHARS,
-        )));
-        let mailbox = state
-            .mailboxes
-            .entry(child.as_str().to_owned())
-            .or_default();
-        if mailbox.len() >= MAILBOX_MAX_MESSAGES {
-            mailbox.pop_front();
         }
-        mailbox.push_back(text.to_owned());
+        let mailbox = state.background_results.entry(child.clone()).or_default();
+        if mailbox.len() >= MAILBOX_MAX_MESSAGES {
+            return false;
+        }
+        if let Some(journal) = state.journals.get_mut(&child) {
+            journal.push(JournalEntryKind::Note(excerpt(result.body(), ENTRY_DETAIL_MAX_CHARS)));
+        }
+        state.background_results.entry(child).or_default().push_back(result);
         true
+    }
+
+    pub fn pending_results(&self, recipient: &SessionId) -> Vec<BackgroundResult> {
+        let state = self.state();
+        let messages = state.inbox.get(recipient.as_str()).into_iter().flatten().filter_map(|message| {
+            message.record(state.parent_message_is_stale(message))
+        });
+        let jobs = state.background_results.get(recipient.as_str()).into_iter().flatten().cloned();
+        messages.chain(jobs).collect()
+    }
+
+    pub fn acknowledge_results(&self, recipient: &SessionId, ids: &[ItemId]) {
+        let mut state = self.state();
+        if let Some(inbox) = state.inbox.get_mut(recipient.as_str()) {
+            inbox.retain(|message| !ids.contains(&message.id));
+        }
+        if let Some(inbox) = state.background_results.get_mut(recipient.as_str()) {
+            inbox.retain(|record| !ids.contains(record.id()));
+        }
+    }
+
+    pub fn parent_message_is_stale(&self, message: &ParentMessage) -> bool {
+        self.state().parent_message_is_stale(message)
+    }
+
+    /// UI observation of the existing inbox without consuming model delivery.
+    pub fn peek_parent_messages(&self, parent: &SessionId) -> Vec<ParentMessage> {
+        self.state().inbox.get(parent.as_str()).map_or_else(Vec::new, |queue| queue.iter().cloned().collect())
     }
 
     /// Plan R9, Teil F: der direkte Elternteil von `child`, solange dessen
@@ -1506,30 +1546,13 @@ impl ChildComms {
     /// laufendes Kind), landet sie in dessen Postfach, sonst im Eingang der
     /// Wurzel ([`Self::take_parent_messages`]).
     fn route_to_parent(state: &mut CommsState, message: ParentMessage) -> bool {
-        if state
-            .journals
-            .get(message.parent.as_str())
-            .is_some_and(|journal| journal.running)
-        {
-            let mailbox = state
-                .mailboxes
-                .entry(message.parent.as_str().to_owned())
-                .or_default();
-            if mailbox.len() >= MAILBOX_MAX_MESSAGES {
-                mailbox.pop_front();
-            }
-            mailbox.push_back(message.to_model_text());
-            return false;
-        }
-        let inbox = state
-            .inbox
-            .entry(message.parent.as_str().to_owned())
-            .or_default();
+        let to_root = !state.journals.get(message.parent.as_str()).is_some_and(|journal| journal.running);
+        let inbox = state.inbox.entry(message.parent.as_str().to_owned()).or_default();
         if inbox.len() >= PARENT_INBOX_MAX {
             inbox.pop_front();
         }
         inbox.push_back(message);
-        true
+        to_root
     }
 
     /// `parent.message {kind: "info"}`: Rate-Limit je Kind
@@ -1567,6 +1590,8 @@ impl ChildComms {
         let to_root = Self::route_to_parent(
             &mut state,
             ParentMessage {
+                id: ItemId::new(),
+                question_id: None,
                 child: child.clone(),
                 parent: parent.clone(),
                 role: role.to_owned(),
@@ -1619,6 +1644,8 @@ impl ChildComms {
         let to_root = Self::route_to_parent(
             &mut state,
             ParentMessage {
+                id: ItemId::new(),
+                question_id: Some(id),
                 child: child.clone(),
                 parent: parent.clone(),
                 role: role.to_owned(),
@@ -2113,24 +2140,25 @@ mod tests {
     fn system_notes_reach_only_running_children() {
         let comms = ChildComms::default();
         let (child, parent) = ids();
-        assert!(!comms.deliver_note_to_running_child(&child, "[job x] started"));
+        let note = || BackgroundResult::capture(
+            child.clone(),
+            BackgroundSource::Job { owner: child.clone(), job_id: "job-x".to_owned() },
+            "[job x] finished".to_owned(),
+        ).unwrap();
+        assert!(!comms.deliver_result_to_running_child(note()));
         comms.open_journal(&child, &parent, "executor", None);
-        assert_eq!(comms.parent_of(&child), Some(parent.clone()));
-        // Der Empfänger der Antwort bleibt bis zum Testende am Leben.
-        let asked = comms.ask_parent(&child, &parent, "executor", "Frage?");
-        assert!(asked.is_ok(), "Frage an den Elternteil");
-        assert!(comms.deliver_note_to_running_child(&child, "[job x] finished"));
-        assert!(
-            comms.has_pending_question(&child),
-            "Notiz beantwortet keine Frage"
-        );
-        assert_eq!(
-            comms.take_inbound(&child),
-            vec!["[job x] finished".to_owned()]
-        );
-        comms.close_journal(&child);
-        assert!(!comms.deliver_note_to_running_child(&child, "[job x] late"));
+        let _question = comms.ask_parent(&child, &parent, "executor", "Frage?").unwrap();
+        let result = note();
+        assert!(comms.deliver_result_to_running_child(result.clone()));
+        assert!(comms.has_pending_question(&child));
         assert!(comms.take_inbound(&child).is_empty());
+        assert_eq!(comms.pending_results(&child), vec![result.clone()]);
+        comms.acknowledge_results(&parent, std::slice::from_ref(result.id()));
+        assert_eq!(comms.pending_results(&child), vec![result.clone()]);
+        comms.acknowledge_results(&child, std::slice::from_ref(result.id()));
+        assert!(comms.pending_results(&child).is_empty());
+        comms.close_journal(&child);
+        assert!(!comms.deliver_result_to_running_child(note()));
     }
 
     #[test]
@@ -2195,9 +2223,10 @@ mod tests {
                 .is_ok()
         );
         assert!(comms.take_parent_messages(&root).is_empty());
-        let inbound = comms.take_inbound(&orchestrator);
+        assert!(comms.take_inbound(&orchestrator).is_empty());
+        let inbound = comms.pending_results(&orchestrator);
         assert_eq!(inbound.len(), 1);
-        assert!(inbound[0].contains("Tests grün"));
+        assert!(inbound[0].body().contains("Tests grün"));
         // Der Start des Enkels steht im Journal des Orchestrators.
         let journal = comms.journal(&orchestrator);
         assert!(journal.is_some_and(|journal| {

@@ -1,0 +1,228 @@
+use harw_protocol::items::BackgroundResultItem;
+use harw_types::background_result::BackgroundResult;
+
+use super::*;
+
+const MAX_RESULTS_PER_DELIVERY: usize = 16;
+
+/// Commit each row before acknowledging its exact producer ID. A repeat of
+/// a committed record is a read of the original evidence. Changed content
+/// with an equal ID is refused and remains unacknowledged.
+pub(super) async fn persist_background_results(
+    session: &mut AgentSession,
+    store: &dyn StateStore,
+    supplied: Vec<BackgroundResult>,
+) -> CoreResult<bool> {
+    let spawner = session.registry().spawner().cloned();
+    let pending = spawner.as_ref().map_or_else(Vec::new, |spawner| {
+        spawner.pending_background_notices(session.id())
+    });
+    if pending.is_empty() && supplied.is_empty() {
+        return Ok(false);
+    }
+    let turn = session.current_turn().cloned().ok_or_else(|| {
+        CoreError::TurnRejected("background delivery requires an active turn".to_owned())
+    })?;
+    let mut delivered = false;
+    for (result, from_spawner) in pending
+        .into_iter()
+        .map(|row| (row, true))
+        .chain(supplied.into_iter().map(|row| (row, false)))
+        .take(MAX_RESULTS_PER_DELIVERY)
+    {
+        if !result.valid_for(session.id()) {
+            continue;
+        }
+        let id = result.id().clone();
+        if let Some(existing) = session.history().items().iter().find(|row| row.id() == &id) {
+            if !matches!(existing, TurnItem::BackgroundResult(original) if original.result == result)
+            {
+                return Err(CoreError::TurnRejected(
+                    "background result identity conflict".to_owned(),
+                ));
+            }
+        } else {
+            let item = TurnItem::BackgroundResult(BackgroundResultItem {
+                turn: turn.clone(),
+                result,
+            });
+            if let Err(error) = store.save_turn(session.id(), &item).await {
+                // A failed append can be an ambiguous acknowledgement. Keep
+                // the producer record pending and reconcile any verified
+                // exact row before a later admitted retry.
+                if let Ok(previous) = store.load_history(session.id()).await
+                    && let Some(recorded) = previous.items().iter().find(|row| row.id() == &id)
+                    && matches!((recorded, &item),
+                        (TurnItem::BackgroundResult(original), TurnItem::BackgroundResult(attempt))
+                            if original.result == attempt.result)
+                {
+                    session.history_mut().push(recorded.clone());
+                }
+                return Err(state_store_error(error, "background result persistence"));
+            }
+            session.history_mut().push(item.clone());
+            emit(
+                session,
+                TurnEvent::ItemAdded {
+                    turn_id: turn.clone(),
+                    item,
+                },
+            );
+            delivered = true;
+        }
+        if from_spawner && let Some(spawner) = spawner.as_ref() {
+            spawner.acknowledge_background_notices(session.id(), std::slice::from_ref(&id));
+        }
+    }
+    Ok(delivered)
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_extension_api::ExtensionRegistryBuilder;
+    use harw_types::{AgentRole, SessionId, background_result::BackgroundSource};
+
+    use super::*;
+    use crate::{TranscriptStateStore, model::EchoModelProvider};
+
+    #[tokio::test]
+    async fn canonical_turn_persists_only_the_original_recipient_and_one_result_id() {
+        let (send, _events) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = AgentSession::new(
+            AgentRole::Assistant,
+            None,
+            ExtensionRegistryBuilder::default().build(),
+            send,
+        );
+        let make = |recipient| {
+            BackgroundResult::capture(
+                recipient,
+                BackgroundSource::ChildCompletion {
+                    child: SessionId::new(),
+                    handoff: None,
+                },
+                "untrusted child report".into(),
+            )
+            .unwrap()
+        };
+        let own = make(session.id().clone());
+        let foreign = make(SessionId::new());
+        let temporary = tempfile::tempdir().unwrap();
+        let open = || {
+            TranscriptStateStore::new(
+                harw_session_store::TranscriptStore::new(temporary.path()),
+                |id| harw_types::ThreadRef::from_str(id.as_str()),
+            )
+        };
+        let store = open();
+        let model = EchoModelProvider::new("ok");
+        let mut input = TurnInput::user("[Nachricht von Nutzer] literal");
+        input.background_results = vec![own.clone(), foreign];
+        run_turn(&mut session, &model, &store, input).await.unwrap();
+
+        let mut retry = TurnInput::default();
+        retry.background_only = true;
+        retry.background_results.push(own.clone());
+        run_turn(&mut session, &model, &store, retry).await.unwrap();
+
+        let durable = open().load_history(session.id()).await.unwrap();
+        let rows: Vec<_> = durable
+            .items()
+            .iter()
+            .filter_map(|row| match row {
+                TurnItem::BackgroundResult(item) => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].result, own);
+        assert!(durable.items().iter().any(|row| matches!(row, TurnItem::UserMessage(message)
+            if matches!(message.content.as_slice(), [ContentPart::Text { text }] if text == "[Nachricht von Nutzer] literal")
+        )));
+    }
+}
+
+#[cfg(test)]
+mod ambiguous_append {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use harw_extension_api::{ExtFuture, ExtensionRegistryBuilder};
+    use harw_types::{AgentRole, SessionId, background_result::BackgroundSource};
+
+    use super::*;
+    use crate::state_store::StateStoreResult;
+    use crate::{ConversationHistory, InMemoryStateStore, model::EchoModelProvider};
+
+    struct LostAcknowledgement {
+        store: InMemoryStateStore,
+        lose_next_notice: AtomicBool,
+    }
+
+    impl StateStore for LostAcknowledgement {
+        fn save_turn<'a>(
+            &'a self,
+            session: &'a SessionId,
+            item: &'a TurnItem,
+        ) -> ExtFuture<'a, StateStoreResult<()>> {
+            Box::pin(async move {
+                self.store.save_turn(session, item).await?;
+                if matches!(item, TurnItem::BackgroundResult(_))
+                    && self.lose_next_notice.swap(false, Ordering::SeqCst)
+                {
+                    return Err(StateStoreError::PoisonedMutex {
+                        operation: "test lost result acknowledgement",
+                    });
+                }
+                Ok(())
+            })
+        }
+
+        fn load_history<'a>(
+            &'a self,
+            session: &'a SessionId,
+        ) -> ExtFuture<'a, StateStoreResult<ConversationHistory>> {
+            self.store.load_history(session)
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_append_is_reconciled_without_a_second_result_or_model_turn() {
+        let (send, _events) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = AgentSession::new(
+            AgentRole::Assistant,
+            None,
+            ExtensionRegistryBuilder::default().build(),
+            send,
+        );
+        let notice = BackgroundResult::capture(
+            session.id().clone(),
+            BackgroundSource::ChildCompletion {
+                child: SessionId::new(),
+                handoff: None,
+            },
+            "first result".to_owned(),
+        )
+        .unwrap();
+        let store = LostAcknowledgement {
+            store: InMemoryStateStore::new(),
+            lose_next_notice: AtomicBool::new(true),
+        };
+        let model = EchoModelProvider::new("ok");
+        let mut first = TurnInput::user("only real prompt");
+        first.background_results = vec![notice.clone()];
+        assert!(run_turn(&mut session, &model, &store, first).await.is_err());
+        session.recover().unwrap();
+        let retry = TurnInput {
+            background_only: true,
+            background_results: vec![notice],
+            ..TurnInput::default()
+        };
+        run_turn(&mut session, &model, &store, retry).await.unwrap();
+        let history = store.load_history(session.id()).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(matches!(
+            history.items(),
+            [TurnItem::UserMessage(_), TurnItem::BackgroundResult(_)]
+        ));
+    }
+}

@@ -117,7 +117,7 @@ pub use dod::{
     DodSnapshot, DodVerdict,
 };
 pub use error::{Result, SdkError};
-pub use event::{EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};
+pub use event::{BackgroundResultOrigin, EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};
 pub use harwness::Harwness;
 pub use ids::SessionId;
 pub use media::{Image, MAX_IMAGES_PER_MESSAGE};

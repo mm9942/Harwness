@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_extension_api::{AgentSpawnError, FAIL_FAST_CONSEQUENCE, SpawnRejectionKind};
-use harw_types::SessionId;
+use harw_types::{ItemId, SessionId, ToolCallId, background_result::{BackgroundResult, BackgroundSource}};
 use jiff::Timestamp;
 
 use crate::agent_events::{AgentEvent, AgentEventKind};
@@ -407,6 +407,7 @@ pub struct BackgroundRun {
     pub child: SessionId,
     /// Sein Elternteil (die UIA-Wurzel).
     pub parent: SessionId,
+    handoff: Option<ToolCallId>,
     /// Rollenname des Kindes.
     pub role: String,
     /// Kurzform des Auftrags (erste Zeile, gekürzt).
@@ -446,6 +447,8 @@ impl BackgroundRun {
 /// Eine noch nicht zugestellte Abschlussmeldung für den Elternteil.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundNotice {
+    id: ItemId,
+    handoff: Option<ToolCallId>,
     /// Das beendete Kind.
     pub child: SessionId,
     /// Sein Elternteil.
@@ -464,6 +467,19 @@ pub struct BackgroundNotice {
 }
 
 impl BackgroundNotice {
+    /// The immutable result addressed to the admitted parent.
+    pub fn record(&self) -> Option<BackgroundResult> {
+        BackgroundResult::capture_with_id(
+            self.id.clone(),
+            self.parent.clone(),
+            BackgroundSource::ChildCompletion {
+                child: self.child.clone(),
+                handoff: self.handoff.clone(),
+            },
+            self.model_text(),
+        )
+    }
+
     /// Die Abschlussmeldung, wie das Modell des Elternteils sie liest
     /// (dasselbe Format wie die UIA-Meldungen der TUI).
     #[must_use]
@@ -551,6 +567,17 @@ impl BackgroundChildren {
         role: &str,
         task: Option<&str>,
     ) -> bool {
+        self.register_handoff(child, parent, role, task, None)
+    }
+
+    fn register_handoff(
+        &self,
+        child: &SessionId,
+        parent: &SessionId,
+        role: &str,
+        task: Option<&str>,
+        handoff: Option<ToolCallId>,
+    ) -> bool {
         self.with_state(|state| {
             if state
                 .runs
@@ -564,6 +591,7 @@ impl BackgroundChildren {
                 BackgroundRun {
                     child: child.clone(),
                     parent: parent.clone(),
+                    handoff,
                     role: role.to_owned(),
                     task: task.and_then(|task| first_line_excerpt(task, 120)),
                     started_at: Timestamp::now(),
@@ -623,6 +651,8 @@ impl BackgroundChildren {
             run.finished_after = Some(elapsed);
             run.summary = first_line_excerpt(&text, SUMMARY_MAX_CHARS);
             let notice = BackgroundNotice {
+                id: ItemId::new(),
+                handoff: run.handoff.clone(),
                 child: run.child.clone(),
                 parent: run.parent.clone(),
                 role: run.role.clone(),
@@ -687,6 +717,13 @@ impl BackgroundChildren {
             state
                 .notices
                 .retain(|notice| !(&notice.parent == parent && children.contains(&notice.child)));
+        });
+    }
+
+    /// Acknowledge only exact delivered immutable results.
+    pub fn acknowledge_results(&self, parent: &SessionId, ids: &[ItemId]) {
+        self.with_state(|state| {
+            state.notices.retain(|notice| &notice.parent != parent || !ids.contains(&notice.id));
         });
     }
 
@@ -863,7 +900,7 @@ impl ManagedAgentSpawner {
         })?;
         if !self
             .background
-            .register(child, &record.parent, &record.role, task)
+            .register_handoff(child, &record.parent, &record.role, task, Some(record.handoff_call_id.clone()))
         {
             return Err(AgentSpawnError {
                 kind: Default::default(),

@@ -7,7 +7,7 @@
 //! - [`JobEventRouter`]: Zustellung jedes [`JobNotification`] als
 //!   Systemnotiz an die **erste noch lebende** Sitzung entlang
 //!   [`harw_tool_job::JobOwner::delivery_chain`] — ein laufendes Kind über
-//!   sein Postfach ([`ChildComms::deliver_note_to_running_child`], gelesen an
+//!   sein Postfach ([`ChildComms::deliver_result_to_running_child`], gelesen an
 //!   seiner nächsten Runden-Grenze), die Wurzel über die Notizen-Warteschlange,
 //!   die die TUI abholt ([`JobEventRouter::take_root_notes`]). Endet die Kette
 //!   ohne lebenden Empfänger, landet die Notiz bei der Wurzel (UIA). Jedes
@@ -44,7 +44,7 @@ use harw_core::{AgentEventHub, ChildComms};
 use harw_tool_job::{
     ChannelNotifier, FnLineage, JobEvent, JobLineage, JobManager, JobManagerConfig, JobNotification,
 };
-use harw_types::SessionId;
+use harw_types::{SessionId, background_result::{BackgroundResult, BackgroundSource}};
 use tokio::sync::{Notify, mpsc};
 
 /// Höchstzahl gepufferter Notizen an die Wurzel bzw. Oberflächen-Ereignisse
@@ -163,7 +163,6 @@ impl JobEventRouter {
     /// # Returns
     /// Den tatsächlichen Empfänger.
     pub fn route(&self, notification: JobNotification) -> JobDelivery {
-        let note = notification.event.render_note();
         let root = self.root.get();
         let mut delivery = JobDelivery::Root;
         for session in notification.owner.delivery_chain() {
@@ -176,7 +175,9 @@ impl JobEventRouter {
             let Ok(id) = SessionId::try_from_str(session) else {
                 continue;
             };
-            if comms.deliver_note_to_running_child(&id, &note) {
+            if job_background_result(&notification, &id)
+                .is_some_and(|record| comms.deliver_result_to_running_child(record))
+            {
                 delivery = JobDelivery::Child(session.to_owned());
                 break;
             }
@@ -231,6 +232,21 @@ impl JobEventRouter {
     pub async fn notified(&self) {
         self.wake.notified().await;
     }
+}
+
+/// Snapshot a real job notification for a recipient named by its owner chain.
+pub fn job_background_result(notification: &JobNotification, recipient: &SessionId) -> Option<BackgroundResult> {
+    if !notification.owner.may_control(recipient.as_str()) {
+        return None;
+    }
+    BackgroundResult::capture(
+        recipient.clone(),
+        BackgroundSource::Job {
+            owner: SessionId::try_from_str(&notification.owner.session).ok()?,
+            job_id: notification.event.job_id().as_str().to_owned(),
+        },
+        notification.event.render_note(),
+    )
 }
 
 /// Reiht eine Wurzel-Notiz ein; eine noch nicht abgeholte
@@ -429,7 +445,10 @@ mod tests {
             router.route(notification.clone()),
             JobDelivery::Child(worker.as_str().to_owned())
         );
-        assert_eq!(comms.take_inbound(&worker), vec![note.clone()]);
+        let records = comms.pending_results(&worker);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].body(), note);
+        assert!(records[0].valid_for(&worker));
 
         // 2. Der Worker ist beendet: der Orchestrator.
         comms.close_journal(&worker);
@@ -437,7 +456,10 @@ mod tests {
             router.route(notification.clone()),
             JobDelivery::Child(orchestrator.as_str().to_owned())
         );
-        assert_eq!(comms.take_inbound(&orchestrator), vec![note.clone()]);
+        let records = comms.pending_results(&orchestrator);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].body(), note);
+        assert!(records[0].valid_for(&orchestrator));
         assert!(router.take_root_notes().is_empty());
 
         // 3. Beide beendet: die Wurzel (UIA/TUI).
@@ -498,9 +520,9 @@ mod tests {
             router.route(child),
             JobDelivery::Child(worker.as_str().to_owned())
         );
-        let inbound = comms.take_inbound(&worker);
+        let inbound = comms.pending_results(&worker);
         assert_eq!(inbound.len(), 1);
-        assert!(inbound[0].contains("job-child"));
+        assert!(inbound[0].body().contains("job-child"));
         assert!(router.take_root_notes().is_empty());
         Ok(())
     }

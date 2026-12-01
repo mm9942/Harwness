@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod background_result;
 pub mod cancel;
 pub mod clock;
 pub mod confidence;
