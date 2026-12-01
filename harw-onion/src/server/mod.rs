@@ -18,6 +18,7 @@ pub use supervisor::{OnionPublisherStatus, OnionSupervisor};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use safelog::DisplayRedacted;
@@ -139,8 +140,7 @@ pub struct OnionServer {
     // Field order is drop order: tasks first, then the service, then the client.
     tasks: TaskGuard,
     status: watch::Receiver<OnionServiceStatus>,
-    stream_slots: Arc<Semaphore>,
-    stream_capacity: usize,
+    live_streams: Arc<AtomicUsize>,
     _service: Arc<RunningOnionService>,
     _client: Arc<ArtiClient>,
     runtime: PublisherRuntime,
@@ -314,15 +314,16 @@ impl OnionServer {
 
         let (publication_owner, publication) =
             PublicationOwner::new(id, plane, locator, locator_generation)?;
-        let stream_capacity = config.limits.max_streams.min(Semaphore::MAX_PERMITS);
-        let stream_slots = Arc::new(Semaphore::new(stream_capacity));
+        let stream_slots = stream_slots(config.limits, reservation.as_deref());
+        let live_streams = Arc::new(AtomicUsize::new(0));
         let ctx = Arc::new(AcceptCtx {
             publication: publication.clone(),
             reservation: reservation.clone(),
             handler,
             limits: config.limits,
             virtual_port: config.virtual_port,
-            stream_slots: Arc::clone(&stream_slots),
+            stream_slots,
+            live_streams: live_streams.clone(),
         });
         let (health, status) = watch::channel(OnionServiceStatus::Publishing);
         let accept_health = health.clone();
@@ -342,8 +343,7 @@ impl OnionServer {
             accept: Some(accept),
             tasks,
             status,
-            stream_slots,
-            stream_capacity,
+            live_streams,
             _service: service,
             _client: client,
             runtime,
@@ -391,7 +391,7 @@ impl OnionServer {
     }
 
     fn has_active_streams(&self) -> bool {
-        self.stream_slots.available_permits() < self.stream_capacity
+        self.live_streams.load(Ordering::Relaxed) != 0
     }
 
     /// Retire admission, close the accept loop and join this publisher runtime.
@@ -423,6 +423,20 @@ impl Drop for OnionServer {
         }
         self.tasks.abort_all();
     }
+}
+
+fn stream_slots(
+    limits: AcceptLimits,
+    reservation: Option<&manager::Reservation>,
+) -> Arc<Semaphore> {
+    reservation.map_or_else(
+        || {
+            Arc::new(Semaphore::new(
+                limits.max_streams.min(Semaphore::MAX_PERMITS),
+            ))
+        },
+        manager::Reservation::stream_slots,
+    )
 }
 
 /// Builds the arti onion-service configuration: nickname and per-circuit
