@@ -1850,10 +1850,7 @@ impl RuntimeAssemblyBuilder {
         if let Some(deployment_profile) = deployment_profile {
             crate::deployment::admit_local_assembly(deployment_profile)?;
         }
-        crate::deployment::admit_local_embedded_transport(
-            spec.embedded.as_ref().and_then(|agent| agent.transport()),
-            embedded_transport,
-        )?;
+        crate::deployment::admit_embedded_agent_transport(spec.embedded.as_deref(), embedded_transport)?;
         if !mixed_remote_tools.is_empty() && (remote_tools.is_some()
             || !matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
             || mixed_remote_tools.len() > 8)

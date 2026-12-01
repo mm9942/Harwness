@@ -506,8 +506,8 @@ impl HarwnessBuilder {
     pub fn build(self) -> Result<Harwness, SdkError> {
         harw_runtime::deployment::admit_local_assembly(self.deployment_profile.to_runtime())
             .map_err(SdkError::from_runtime)?;
-        harw_runtime::deployment::admit_local_embedded_transport(
-            self.embedded.as_ref().and_then(|agent| agent.transport()),
+        harw_runtime::deployment::admit_embedded_agent_transport(
+            self.embedded.as_deref(),
             self.embedded_transport
                 .map(crate::TransportProfile::to_runtime),
         )

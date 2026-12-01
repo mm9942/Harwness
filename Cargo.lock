@@ -2986,6 +2986,7 @@ name = "harw-agent-runner"
 version = "0.10.0"
 dependencies = [
  "aws-lc-rs",
+ "blake3",
  "bytes",
  "futures-core",
  "harw-agent-artifact",
@@ -4805,6 +4806,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rustix 1.1.5",
  "rustls",
  "serde",
  "serde_json",

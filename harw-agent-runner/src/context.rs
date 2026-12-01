@@ -57,6 +57,8 @@ pub fn offline_echo_enabled(env_set: bool, flag: bool, debug: bool) -> bool {
 pub(crate) enum ChildBrokerDeployment {
     Disabled,
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    MountedAttempt,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     Enabled(crate::brokered_child::WorkerMode),
 }
 
@@ -173,6 +175,16 @@ impl RunnerContext {
             .embedded(self.agent.clone())
             .embedded_transport(self.configured_transport.map(sdk_transport_profile))
             .cwd(cwd);
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        if matches!(
+            &self.brokered_children,
+            ChildBrokerDeployment::MountedAttempt
+        ) {
+            builder = builder.child_backend(Arc::new(crate::brokered_child::MountedWorkerChildren));
+        } else if self.root_ir().binary.child_execution == ChildExecution::Job {
+            builder = builder.child_backend(self.job_child_backend()?);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
         if self.root_ir().binary.child_execution == ChildExecution::Job {
             builder = builder.child_backend(self.job_child_backend()?);
         }

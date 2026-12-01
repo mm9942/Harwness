@@ -129,6 +129,7 @@ eop-local-broker = [
     "harw-tool-container-run/eop-worker",
     "dep:aws-lc-rs",
     "dep:hex",
+    "dep:blake3",
     "dep:rustix",
     "dep:tempfile",
     "tokio/fs",
@@ -136,11 +137,12 @@ eop-local-broker = [
 
 [dependencies]
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
+blake3 = { workspace = true, optional = true }
 hex = { version = "0.4.3", optional = true }
 harw-tool-container = { path = "../harw-tool-container", optional = true }
 harw-tool-container-run = { path = "../harw-tool-container-run", optional = true }
 harw-node-transport = { path = "../harw-node-transport", optional = true }
-rustix = { workspace = true, features = ["process"], optional = true }
+rustix = { workspace = true, features = ["fs", "process"], optional = true }
 tempfile = { workspace = true, optional = true }
 # The artifact container: `EmbeddedArtifact::from_current_exe`, `Bundle`.
 harw-agent-artifact = { path = "../harw-agent-artifact" }

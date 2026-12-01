@@ -1,9 +1,9 @@
 //! The existing job-backed child protocol over per-attempt encrypted IPC.
 
 use std::{
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     num::NonZeroU32,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -11,6 +11,7 @@ use std::{
 };
 
 use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
+use harw_agent_artifact::{ArtifactDigest, Bundle, EmbeddedArtifact, TransportProfile};
 use harw_core::child_backend::{ChildIo, ChildRunOutcome, ChildRunSpec, ChildRunStatus};
 use harw_node_transport::{
     ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
@@ -43,13 +44,36 @@ use crate::{
 };
 
 pub(crate) const BOOTSTRAP_PROTOCOL: &str = "local-broker-v1";
-const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_NATIVE_WORKER_BYTES: u64 = 1024 * 1024 * 1024;
 const BOOTSTRAP_LIMIT: usize = 16 * 1024;
 type SetupError = Box<dyn std::error::Error + Send + Sync>;
+
+pub(crate) struct MountedWorkerChildren;
+
+impl harw_core::child_backend::ChildBackend for MountedWorkerChildren {
+    fn run<'a>(
+        &'a self,
+        _: ChildRunSpec,
+        _: &'a dyn ChildIo,
+    ) -> harw_core::child_backend::ChildBackendFuture<'a> {
+        Box::pin(async {
+            ChildRunOutcome {
+                status: ChildRunStatus::Failed {
+                    reason: "nested workers require independent owner admission".to_owned(),
+                },
+                text: None,
+                usage: Default::default(),
+                continuation: None,
+            }
+        })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum WorkerMode {
     Native,
+    RequiredNative(VerifiedWorkerExecutable),
     RootlessContainer(VerifiedWorkerImage),
 }
 
@@ -64,26 +88,168 @@ pub(crate) struct BrokeredWorker {
 #[derive(Clone)]
 pub(crate) struct VerifiedWorkerImage(ImageRef);
 
+/// An operator-selected executable whose signed identity is specific to one
+/// indexed artifact root and its LocalBroker deployment role.
+#[derive(Clone)]
+pub(crate) struct VerifiedWorkerExecutable {
+    path: PathBuf,
+    executable_digest: ArtifactDigest,
+    bundle: ArtifactDigest,
+    agent: String,
+}
+
 impl WorkerMode {
     pub(crate) fn from_deployment(bundle_digest: &str) -> Result<Self, SetupError> {
         if rustix::process::geteuid().as_raw() == 0 {
             return Err(error("rootful worker launch is refused"));
         }
-        let image = std::env::var("HARW_EMBEDDED_CHILD_WORKER_IMAGE");
-        let publisher = std::env::var("HARW_EMBEDDED_CHILD_WORKER_PUBLISHER");
-        let signature = std::env::var("HARW_EMBEDDED_CHILD_WORKER_SIGNATURE");
-        match (image, publisher, signature) {
+        let image = deployment_value("HARW_EMBEDDED_CHILD_WORKER_IMAGE")?;
+        let native = deployment_value("HARW_EMBEDDED_CHILD_WORKER_EXECUTABLE")?;
+        let executable_digest = deployment_value("HARW_EMBEDDED_CHILD_WORKER_EXECUTABLE_DIGEST")?;
+        let artifact = deployment_value("HARW_EMBEDDED_CHILD_WORKER_ARTIFACT_DIGEST")?;
+        let agent = deployment_value("HARW_EMBEDDED_CHILD_WORKER_AGENT")?;
+        let publisher = deployment_value("HARW_EMBEDDED_CHILD_WORKER_PUBLISHER")?;
+        let signature = deployment_value("HARW_EMBEDDED_CHILD_WORKER_SIGNATURE")?;
+        match (
+            image,
+            native,
+            executable_digest,
+            artifact,
+            agent,
+            publisher,
+            signature,
+        ) {
+            (None, None, None, None, None, None, None) => Ok(Self::Native),
+            (Some(image), None, None, None, None, Some(publisher), Some(signature)) => {
+                Ok(Self::RootlessContainer(VerifiedWorkerImage::verify(
+                    &image,
+                    bundle_digest,
+                    &publisher,
+                    &signature,
+                )?))
+            }
             (
-                Err(std::env::VarError::NotPresent),
-                Err(std::env::VarError::NotPresent),
-                Err(std::env::VarError::NotPresent),
-            ) => Ok(Self::Native),
-            (Ok(image), Ok(publisher), Ok(signature)) => Ok(Self::RootlessContainer(
-                VerifiedWorkerImage::verify(&image, bundle_digest, &publisher, &signature)?,
-            )),
-            _ => Err(error("incomplete signed container worker deployment")),
+                None,
+                Some(path),
+                Some(digest),
+                Some(bundle),
+                Some(agent),
+                Some(publisher),
+                Some(signature),
+            ) => Ok(Self::RequiredNative(VerifiedWorkerExecutable::verify(
+                PathBuf::from(path),
+                digest.parse()?,
+                bundle.parse()?,
+                agent,
+                &publisher,
+                &signature,
+            )?)),
+            _ => Err(error("incomplete or conflicting signed worker deployment")),
         }
     }
+}
+
+fn deployment_value(key: &str) -> Result<Option<String>, SetupError> {
+    match std::env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl VerifiedWorkerExecutable {
+    fn verify(
+        path: PathBuf,
+        executable_digest: ArtifactDigest,
+        bundle: ArtifactDigest,
+        agent: String,
+        publisher: &str,
+        signature: &str,
+    ) -> Result<Self, SetupError> {
+        if !path.is_absolute() || agent.is_empty() || agent.len() > 256 || agent.contains('\0') {
+            return Err(error("invalid configured native worker identity"));
+        }
+        verify_publisher(
+            &native_statement(executable_digest, bundle, &agent),
+            publisher,
+            signature,
+        )?;
+        Ok(Self {
+            path,
+            executable_digest,
+            bundle,
+            agent,
+        })
+    }
+
+    fn stage(&self, destination: &Path) -> Result<(), SetupError> {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let mut source = std::fs::File::from(open(
+            &self.path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let source_size = source.metadata()?;
+        if !source_size.is_file() || source_size.len() > MAX_NATIVE_WORKER_BYTES {
+            return Err(error(
+                "native worker executable exceeds the admitted file bounds",
+            ));
+        }
+        let mut staged = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o500)
+            .open(destination)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0; 64 * 1024];
+        let mut remaining = source_size.len();
+        while remaining != 0 {
+            let count = remaining.min(buffer.len() as u64) as usize;
+            source.read_exact(&mut buffer[..count])?;
+            staged.write_all(&buffer[..count])?;
+            hasher.update(&buffer[..count]);
+            remaining -= count as u64;
+        }
+        if source.read(&mut buffer[..1])? != 0
+            || hasher.finalize().as_bytes() != self.executable_digest.as_bytes()
+        {
+            return Err(error(
+                "native worker executable differs from the signed deployment",
+            ));
+        }
+        drop(staged);
+        let embedded = EmbeddedArtifact::from_path(destination)?;
+        let artifact = embedded.artifact();
+        let agent =
+            harw_runtime::EmbeddedAgent::from_bundle(Bundle::from_artifact(artifact)?, artifact)?;
+        if *agent.digest() != self.bundle
+            || agent.root_id() != self.agent
+            || agent.agent_ids().count() != 1
+            || !agent
+                .transport()
+                .is_some_and(|profile| profile.profile == TransportProfile::LocalBroker)
+        {
+            return Err(error(
+                "native worker artifact differs from the signed LocalBroker scope",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn native_statement(executable: ArtifactDigest, bundle: ArtifactDigest, agent: &str) -> String {
+    format!("harw.native-worker-artifact.v1\0{executable}\0{bundle}\0{agent}\0local-broker")
+}
+
+fn verify_publisher(statement: &str, publisher: &str, signature: &str) -> Result<(), SetupError> {
+    let mut key = [0; ML_DSA_65_PUBLIC_KEY_LEN];
+    let mut proof = [0; ML_DSA_65_SIGNATURE_LEN];
+    hex::decode_to_slice(publisher, &mut key).map_err(|_| error("invalid worker publisher key"))?;
+    hex::decode_to_slice(signature, &mut proof).map_err(|_| error("invalid worker signature"))?;
+    UnparsedPublicKey::new(&ML_DSA_65, key.as_slice())
+        .verify(statement.as_bytes(), &proof)
+        .map_err(|_| error("worker publisher verification failed"))
 }
 
 impl VerifiedWorkerImage {
@@ -94,18 +260,11 @@ impl VerifiedWorkerImage {
         signature: &str,
     ) -> Result<Self, SetupError> {
         let reference = ImageRef::parse(reference)?;
-        let mut key = [0; ML_DSA_65_PUBLIC_KEY_LEN];
-        let mut proof = [0; ML_DSA_65_SIGNATURE_LEN];
-        hex::decode_to_slice(publisher, &mut key)
-            .map_err(|_| error("invalid worker publisher key"))?;
-        hex::decode_to_slice(signature, &mut proof)
-            .map_err(|_| error("invalid worker image signature"))?;
-        UnparsedPublicKey::new(&ML_DSA_65, key.as_slice())
-            .verify(
-                image_statement(&reference, bundle_digest).as_bytes(),
-                &proof,
-            )
-            .map_err(|_| error("worker image publisher verification failed"))?;
+        verify_publisher(
+            &image_statement(&reference, bundle_digest),
+            publisher,
+            signature,
+        )?;
         Ok(Self(reference))
     }
 }
@@ -187,7 +346,10 @@ pub(crate) async fn run(
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
     let outcome = match &worker.mode {
-        WorkerMode::Native => run_attempt(worker, manager, workspace, spec, io).await,
+        WorkerMode::Native => run_attempt(worker, None, manager, workspace, spec, io).await,
+        WorkerMode::RequiredNative(native) => {
+            run_attempt(worker, Some(native), manager, workspace, spec, io).await
+        }
         WorkerMode::RootlessContainer(image) => {
             run_container_attempt(image, worker, manager, workspace, spec, io).await
         }
@@ -251,6 +413,7 @@ fn worker_staging_parent(
 
 async fn run_attempt(
     worker: &BrokeredWorker,
+    required: Option<&VerifiedWorkerExecutable>,
     manager: &Arc<JobManager>,
     workspace: Option<&Path>,
     spec: &ChildRunSpec,
@@ -267,6 +430,9 @@ async fn run_attempt(
         return Err(error(
             "isolated worker has no persistent continuation store",
         ));
+    }
+    if required.is_some_and(|native| native.agent != spec.agent_id) {
+        return Err(error("native worker deployment does not admit this child"));
     }
     let workspace = workspace.ok_or_else(|| error("worker needs a dedicated workspace"))?;
     let parent = worker_staging_parent(&manager.config().state_dir, workspace, uid)?;
@@ -290,6 +456,9 @@ async fn run_attempt(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if required.is_some() {
+        command.env("HARW_EMBEDDED_TRANSPORT_PROFILE", "local-broker");
+    }
     if worker.offline_echo {
         command.arg("--offline-echo");
     }
@@ -306,9 +475,18 @@ async fn run_attempt(
     if spec.cancel.is_cancelled() {
         return Err(error("worker attempt cancelled before boot"));
     }
-    // /proc/self/exe pins the artifact inode that is already executing.
-    std::fs::copy("/proc/self/exe", &executable)?;
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500))?;
+    let required_worker = required.cloned();
+    let staging = tokio::task::spawn_blocking(move || {
+        if let Some(native) = required_worker {
+            native.stage(&executable)?;
+        } else {
+            // /proc/self/exe pins the artifact inode that is already executing.
+            std::fs::copy("/proc/self/exe", &executable)?;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500))?;
+        }
+        Ok::<_, SetupError>(staging)
+    })
+    .await??;
     // Keep ownership through startup even if the caller's biased cancellation
     // drops this future while the command port is returning the process.
     let request = StartRequest {
@@ -346,9 +524,12 @@ async fn run_attempt(
             SETUP_TIMEOUT, provision(manager, &mut job, guard.path()?, uid, spec),
         ) => result.map_err(|_| error("worker provisioning timed out"))?,
     };
+    let mount = required.map(|native| native.bundle);
+    let bundle = mount.map(|digest| digest.to_string());
+    let expected_bundle = bundle.as_deref().unwrap_or(&worker.bundle_digest);
     let result = match broker {
         Ok(broker) => {
-            drive_attempt(broker, spec, io, &worker.bundle_digest, Some(&job.status)).await
+            drive_attempt(broker, spec, io, expected_bundle, mount, Some(&job.status)).await
         }
         Err(error) => Err(error),
     };
@@ -361,13 +542,22 @@ async fn drive_attempt(
     spec: &ChildRunSpec,
     io: &dyn ChildIo,
     expected_bundle: &str,
+    mount: Option<ArtifactDigest>,
     record: Option<&harw_tool_job::JobStatus>,
 ) -> Result<ChildRunOutcome, SetupError> {
     Ok(broker
         .run(
-            &(record, spec, io, expected_bundle),
-            |channel, (record, spec, io, expected_bundle)| {
+            &(record, spec, io, expected_bundle, mount),
+            |channel, (record, spec, io, expected_bundle, mount)| {
                 Box::pin(async move {
+                    if let Some(bundle) = mount {
+                        tokio::time::timeout(
+                            SETUP_TIMEOUT,
+                            channel.admit_mounted_worker(*bundle, &spec.agent_id),
+                        )
+                        .await
+                        .map_err(io::Error::other)??;
+                    }
                     let operation = channel.operation();
                     let (read, mut write) = tokio::io::split(channel);
                     let mut reader = BrokerFrames {
@@ -443,7 +633,7 @@ async fn run_container_attempt(
             result.unwrap_or_else(|_| Err(error("container worker provisioning timed out"))),
     };
     let result = match broker {
-        Ok(broker) => drive_attempt(broker, spec, io, &deployment.bundle_digest, None).await,
+        Ok(broker) => drive_attempt(broker, spec, io, &deployment.bundle_digest, None, None).await,
         Err(error) => Err(error),
     };
     worker.finish().await?;
@@ -714,6 +904,192 @@ async fn stop_worker(manager: &JobManager, job: &JobId, parent: &str) -> Result<
 mod tests {
     use super::*;
     use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+    #[test]
+    fn native_worker_signature_binds_the_exact_executable_bundle_and_child()
+    -> Result<(), SetupError> {
+        let path = PathBuf::from("/operator/runner");
+        let binary = ArtifactDigest::of(b"compiled worker");
+        let artifact = ArtifactDigest::of(b"bundle");
+        let (publisher, proof) = native_fixture_signature(binary, artifact, "worker")?;
+        let verify = |digest, bundle, agent: &str| {
+            VerifiedWorkerExecutable::verify(
+                path.clone(),
+                digest,
+                bundle,
+                agent.to_owned(),
+                &publisher,
+                &proof,
+            )
+        };
+        assert!(verify(binary, artifact, "worker").is_ok());
+        assert!(verify(ArtifactDigest::of(b"other"), artifact, "worker").is_err());
+        assert!(verify(binary, ArtifactDigest::of(b"other"), "worker").is_err());
+        assert!(verify(binary, artifact, "different-worker").is_err());
+        Ok(())
+    }
+
+    fn native_fixture_signature(
+        executable: ArtifactDigest,
+        bundle: ArtifactDigest,
+        agent: &str,
+    ) -> Result<(String, String), SetupError> {
+        let publisher = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[9; 32])
+            .map_err(|_| error("native fixture key"))?;
+        let mut signature = [0; ML_DSA_65_SIGNATURE_LEN];
+        let len = publisher
+            .sign(
+                native_statement(executable, bundle, agent).as_bytes(),
+                &mut signature,
+            )
+            .map_err(|_| error("native fixture signature"))?;
+        Ok((
+            hex::encode(publisher.public_key().as_ref()),
+            hex::encode(&signature[..len]),
+        ))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable nonroot delegated cgroup and the built runner binary"]
+    async fn required_native_worker_runs_through_the_real_mounted_job_owner()
+    -> Result<(), SetupError> {
+        use harw_agent_compiler::{AgentInput, Compiler, CompilerEnv, CompilerOptions};
+        use harw_command::{HostPortOptions, JobCommandPort};
+        use harw_core::child_backend::{ChildAnswerFuture, ChildBackend, ChildBackendRights};
+        use harw_types::{SessionId, cancel::CancelToken};
+
+        struct NoInteractions;
+        impl ChildIo for NoInteractions {
+            fn on_event(&self, _: serde_json::Value) {}
+
+            fn on_question<'a>(&'a self, _: String, _: String) -> ChildAnswerFuture<'a> {
+                Box::pin(async { String::new() })
+            }
+
+            fn on_approval_request<'a>(
+                &'a self,
+                _: String,
+                _: String,
+                _: String,
+            ) -> ChildAnswerFuture<'a> {
+                Box::pin(async { "deny: fixture has no approval grants".into() })
+            }
+        }
+
+        let configured = |key| -> Result<PathBuf, SetupError> {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| error(key))
+        };
+        if rustix::process::geteuid().as_raw() == 0 {
+            return Err(error("fixture requires a nonroot operator"));
+        }
+        let root = configured("HARW_TEST_WORKER_ROOT")?;
+        let delegated = configured("HARW_TEST_CGROUP_ROOT")?;
+        let trampoline = configured("HARW_TEST_TRAMPOLINE")?;
+        let runner = configured("HARW_TEST_WORKER_ELF")?;
+        let fixture = tempfile::Builder::new().prefix("lm-").tempdir_in(&root)?;
+        let project = fixture.path().join("project");
+        let state = fixture.path().join("state");
+        let home = fixture.path().join("compile-home");
+        let definition = home.join("agents/brokerleaf");
+        std::fs::create_dir(&project)?;
+        std::fs::create_dir_all(&definition)?;
+        std::fs::write(
+            definition.join("definition.toml"),
+            r#"schema = "harwness.agent/v1"
+version = "1.0.0"
+id = "acme.agent.brokerleaf@1"
+specialization = "brokerleaf"
+extends = { id = "harwness.agent.worker-base@1" }
+role = "worker"
+[binary]
+interfaces = ["cli"]
+default_interface = "cli"
+[tools]
+admitted = ["fs.read"]
+"#,
+        )?;
+        harw_registry_defaults::compiler_defaults::install();
+        let mut compiler = Compiler::new(
+            CompilerEnv::isolated(home, project.clone()),
+            CompilerOptions {
+                transport_profile: Some(TransportProfile::LocalBroker),
+                ..CompilerOptions::default()
+            },
+        )?;
+        let compiled = compiler.compile_input(&AgentInput::Name("brokerleaf".into()))?;
+        let bundle = compiled.artifact.digest();
+        let worker_agent = Bundle::from_artifact(&compiled.artifact)?.header.root;
+        let bytes =
+            harw_agent_artifact::append_to_executable(&std::fs::read(runner)?, &compiled.artifact);
+        let executable = ArtifactDigest::of(&bytes);
+        let path = fixture.path().join("enrolled");
+        harw_agent_artifact::write_executable(&path, &bytes)?;
+        drop(bytes);
+        let (public_key, signature) = native_fixture_signature(executable, bundle, &worker_agent)?;
+        let enrolled = VerifiedWorkerExecutable::verify(
+            path,
+            executable,
+            bundle,
+            worker_agent.clone(),
+            &public_key,
+            &signature,
+        )?;
+        let options = HostPortOptions {
+            cgroup_root: Some(delegated.clone()),
+            trampoline: Some(trampoline),
+        };
+        if options.delegated_cgroup_root().as_deref() != Some(delegated.as_path()) {
+            return Err(error("fixture cgroup is not delegated to this operator"));
+        }
+        let port = Arc::new(
+            JobCommandPort::host_with(&fixture.path().join("runtime"), &options)
+                .map_err(io::Error::other)?,
+        );
+        let manager = JobManager::with_command_port(
+            harw_tool_job::JobManagerConfig::new(state),
+            Arc::new(harw_tool_job::NoopNotifier),
+            port,
+        )?;
+        let backend = crate::job_child_backend::JobChildBackend::new(manager.clone(), true)
+            .with_workspace_root(project)
+            .with_brokered_worker(BrokeredWorker {
+                mode: WorkerMode::RequiredNative(enrolled),
+                offline_echo: true,
+                bundle_digest: ArtifactDigest::of(b"independent parent").to_string(),
+            });
+        let parent = SessionId::new();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(40),
+            backend.run(
+                ChildRunSpec {
+                    child: SessionId::new(),
+                    parent: parent.clone(),
+                    agent_id: worker_agent,
+                    task: "mounted worker echo".to_owned(),
+                    context: None,
+                    continue_from: None,
+                    rights: ChildBackendRights::default(),
+                    budget: None,
+                    live_mode: false,
+                    cancel: CancelToken::new(),
+                },
+                &NoInteractions,
+            ),
+        )
+        .await?;
+        let jobs = manager.list(Caller::Agent(parent.as_str()));
+        assert_eq!(jobs.len(), 1, "{outcome:?}");
+        let record = &jobs[0];
+        assert_eq!(outcome.status, ChildRunStatus::Completed, "{outcome:?}");
+        assert_eq!(outcome.text.as_deref(), Some("offline echo"));
+        assert!(record.meta.state.is_terminal());
+        assert!(record.log_dir.join("broker-ready").is_file());
+        assert!(record.log_dir.join("broker-handoff").is_file());
+        Ok(())
+    }
 
     #[test]
     fn native_staging_inside_project_is_refused_before_any_file_is_created()

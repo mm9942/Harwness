@@ -101,16 +101,7 @@ pub fn run_child(ctx: RunnerContext, agent_id: &str) -> ExitCode {
 async fn run_child_transport(ctx: RunnerContext, agent_id: String) -> ExitCode {
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     if ctx.args.child_protocol.as_deref() == Some(crate::brokered_child::BOOTSTRAP_PROTOCOL) {
-        return match crate::brokered_child::child_stream().await {
-            Ok(stream) => {
-                let (read, write) = tokio::io::split(stream);
-                run_child_async(ctx, agent_id, read, write, true).await
-            }
-            Err(error) => {
-                eprintln!("harw-agent-runner: worker broker setup: {error}");
-                ExitCode::FAILURE
-            }
-        };
+        return run_brokered_worker(ctx, agent_id).await;
     }
     if ctx.args.child_protocol.as_deref() != Some("stdio") {
         eprintln!("harw-agent-runner: unsupported child transport");
@@ -124,6 +115,60 @@ async fn run_child_transport(ctx: RunnerContext, agent_id: String) -> ExitCode {
         false,
     )
     .await
+}
+
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+async fn run_brokered_worker(mut ctx: RunnerContext, agent_id: String) -> ExitCode {
+    use harw_runtime::deployment::{TransportProfile, worker_mount::MountedWorkerIpc};
+
+    let required = ctx.configured_transport == Some(TransportProfile::LocalBroker);
+    let result = async {
+        if required {
+            harw_node_transport::workload_ipc::verify_worker_isolation()?;
+        }
+        crate::brokered_child::child_stream().await
+    }
+    .await;
+    let refused = |error: &dyn std::fmt::Display| {
+        eprintln!("harw-agent-runner: worker broker setup: {error}");
+        ExitCode::FAILURE
+    };
+    let stream = match result {
+        Ok(stream) => stream,
+        Err(error) => return refused(&error),
+    };
+    if required {
+        let link = match stream.into_isolated_owner_link() {
+            Ok(link) => link,
+            Err(error) => return refused(&error),
+        };
+        let mounted = match MountedWorkerIpc::receive(
+            link,
+            *ctx.agent.digest(),
+            &agent_id,
+            crate::brokered_child::SETUP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(mounted) => mounted,
+            Err(error) => return refused(&error),
+        };
+        let agent = match ctx
+            .agent
+            .as_ref()
+            .clone()
+            .with_worker_mount(mounted.evidence())
+        {
+            Ok(agent) => agent,
+            Err(error) => return refused(&error),
+        };
+        ctx.agent = Arc::new(agent);
+        let (read, write) = tokio::io::split(mounted);
+        run_child_async(ctx, agent_id, read, write, true).await
+    } else {
+        let (read, write) = tokio::io::split(stream);
+        run_child_async(ctx, agent_id, read, write, true).await
+    }
 }
 
 async fn run_child_async(

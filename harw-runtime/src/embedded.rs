@@ -41,6 +41,8 @@ pub struct EmbeddedAgent {
     agent_irs: BTreeMap<String, AgentIr>,
     digest: ArtifactDigest,
     rights: EffectiveRights,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    worker_mount: Option<crate::deployment::worker_mount::WorkerMountEvidence>,
 }
 
 impl EmbeddedAgent {
@@ -109,6 +111,8 @@ impl EmbeddedAgent {
             blobs,
             agent_irs,
             rights,
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            worker_mount: None,
         })
     }
 
@@ -206,6 +210,35 @@ impl EmbeddedAgent {
         self
     }
 
+    /// Binds a live local worker mount to this exact selected root artifact.
+    ///
+    /// # Errors
+    /// The evidence is retired or names another child, artifact, or profile.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub fn with_worker_mount(
+        mut self,
+        evidence: crate::deployment::worker_mount::WorkerMountEvidence,
+    ) -> RuntimeResult<Self> {
+        if !self
+            .transport()
+            .is_some_and(|m| m.profile == harw_agent_artifact::TransportProfile::LocalBroker)
+            || !evidence.matches(&self.digest, self.root_id())
+        {
+            return Err(RuntimeError::Config {
+                detail: "worker mount does not match the selected artifact".to_owned(),
+            });
+        }
+        self.worker_mount = Some(evidence);
+        Ok(self)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub(crate) fn has_worker_mount(&self) -> bool {
+        self.worker_mount
+            .as_ref()
+            .is_some_and(|evidence| evidence.matches(&self.digest, self.root_id()))
+    }
+
     /// Selects a bundled agent as the root while retaining the parent's
     /// current permission ceiling.
     ///
@@ -218,6 +251,10 @@ impl EmbeddedAgent {
         let mut selected = self.clone();
         if id != self.root_id() {
             selected.bundle.header.transport = None;
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            {
+                selected.worker_mount = None;
+            }
         }
         selected.bundle.header.root = id.to_owned();
         selected.rights = EffectiveRights::from_manifest(&ir.permissions).intersect(&self.rights);

@@ -310,14 +310,42 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         tracing::warn!(item = %finding.item, "admitted degraded: {finding}");
     }
 
-    let configured_transport =
-        match harw_runtime::deployment::admit_deployed_local_transport(agent.transport()) {
-            Ok(configured) => configured,
-            Err(error) => return report_error(&RunnerError::Transport(error)),
-        };
-
-    let brokered_children = match context::configured_child_broker(&agent) {
-        Ok(enabled) => enabled,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    let (configured_transport, brokered_children) = if args.child_protocol.as_deref()
+        == Some(brokered_child::BOOTSTRAP_PROTOCOL)
+    {
+        use harw_runtime::deployment::TransportProfile;
+        let selected =
+            match harw_runtime::deployment::selected_deployed_transport(agent.transport()) {
+                Ok(selected) => selected,
+                Err(error) => return report_error(&RunnerError::Transport(error)),
+            };
+        match selected {
+            Some(TransportProfile::LocalBroker)
+                if args.child.as_deref() != Some(agent.root_id())
+                    || agent.agent_ids().count() != 1 =>
+            {
+                return report_error(&RunnerError::Usage(
+                    "a LocalBroker mount requires the exact standalone worker artifact".to_owned(),
+                ));
+            }
+            None | Some(TransportProfile::Offline | TransportProfile::LocalBroker) => {}
+            Some(_) => {
+                return report_error(&RunnerError::Usage(
+                    "deployed profile cannot serve a local worker".to_owned(),
+                ));
+            }
+        }
+        (selected, context::ChildBrokerDeployment::MountedAttempt)
+    } else {
+        match local_startup_transport(&agent) {
+            Ok(transport) => transport,
+            Err(error) => return report_error(&error),
+        }
+    };
+    #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+    let (configured_transport, brokered_children) = match local_startup_transport(&agent) {
+        Ok(transport) => transport,
         Err(error) => return report_error(&error),
     };
 
@@ -353,6 +381,20 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         brokered_children,
     };
     dispatch(interface, ctx)
+}
+
+fn local_startup_transport(
+    agent: &EmbeddedAgent,
+) -> Result<
+    (
+        Option<harw_runtime::deployment::TransportProfile>,
+        context::ChildBrokerDeployment,
+    ),
+    RunnerError,
+> {
+    let configured = harw_runtime::deployment::admit_deployed_local_transport(agent.transport())
+        .map_err(RunnerError::Transport)?;
+    Ok((configured, context::configured_child_broker(agent)?))
 }
 
 #[cfg(test)]
