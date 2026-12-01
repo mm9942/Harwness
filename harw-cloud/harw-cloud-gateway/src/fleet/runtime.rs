@@ -6,7 +6,6 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aws_lc_rs::digest::{Context, SHA256};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use harw_node_transport::{NodeBody, OwnerProcessChannelBinding, node_key_fingerprint};
 use harw_onion::AcceptedOnionIngress;
@@ -16,8 +15,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
 
-use super::onion::{canonical_locator, decode, encode, refusal, reply};
+use super::onion::{refusal, reply};
 use super::store::MAX_BYTES;
+use super::transport::{canonical_locator, decode, encode, hash};
 use super::wire::*;
 use super::*;
 
@@ -290,19 +290,20 @@ impl FleetRuntime {
                 Ok(request) => reply(self.begin(ingress, actor, request).await),
                 Err(error) => reply::<()>(Err(error)),
             },
-            ADVANCE_PATH | OUTCOME_PATH => {
-                match decode::<OutcomeRequest, _>(body, CONTROL_LIMIT).await {
-                    Ok(request) if super::machine::valid_id(&request.id) => {
-                        if path == ADVANCE_PATH {
-                            reply(self.advance(ingress, actor, request).await)
-                        } else {
-                            reply(self.read_outcome(ingress, actor, request.id).await)
-                        }
-                    }
-                    Ok(_) => reply::<()>(Err(FleetError::Invalid)),
-                    Err(error) => reply::<()>(Err(error)),
+            ADVANCE_PATH => match decode::<AdvanceRequest, _>(body, CONTROL_LIMIT).await {
+                Ok(request) if super::machine::valid_id(&request.id) && request.digest != [0; 32] => {
+                    reply(self.advance(ingress, actor, request).await)
                 }
-            }
+                Ok(_) => reply::<()>(Err(FleetError::Invalid)),
+                Err(error) => reply::<()>(Err(error)),
+            },
+            OUTCOME_PATH => match decode::<OutcomeRequest, _>(body, CONTROL_LIMIT).await {
+                Ok(request) if super::machine::valid_id(&request.id) => {
+                    reply(self.read_outcome(ingress, actor, request.id).await)
+                }
+                Ok(_) => reply::<()>(Err(FleetError::Invalid)),
+                Err(error) => reply::<()>(Err(error)),
+            },
             _ => refusal(),
         }
     }
@@ -456,7 +457,7 @@ impl FleetRuntime {
         actor: Member,
         request: BeginRequest,
     ) -> Result<TransferOutcome> {
-        let digest = hash(b"handover", &request)?;
+        let digest = request.digest()?;
         let retry = self
             .with_hub({
                 let (ingress, actor, request) = (ingress.clone(), actor.clone(), request.clone());
@@ -544,15 +545,24 @@ impl FleetRuntime {
         self: &Arc<Self>,
         ingress: Ingress,
         actor: Member,
-        request: OutcomeRequest,
+        request: AdvanceRequest,
     ) -> Result<TransferOutcome> {
         let outcome = self
             .read_outcome(ingress.clone(), actor.clone(), request.id.clone())
             .await?;
+        let original_digest = match &outcome {
+            TransferOutcome::Unknown => return Ok(outcome),
+            TransferOutcome::Pending(transition) => transition.digest,
+            TransferOutcome::Surrendered(decision) => decision.stage.transition.digest,
+            TransferOutcome::Committed(receipt) => receipt.surrender.decision.stage.transition.digest,
+        };
+        if original_digest != request.digest {
+            return Err(FleetError::Conflict);
+        }
         match &outcome {
             TransferOutcome::Unknown => Ok(outcome),
-            TransferOutcome::Pending(_) => {
-                self.advance_fencing(ingress, actor, request, outcome).await
+            TransferOutcome::Pending(transition) => {
+                self.advance_fencing(ingress, actor, transition.clone(), outcome).await
             }
             TransferOutcome::Surrendered(decision) => {
                 let artifact = self.release_surrender(&ingress, &actor, decision).await?;
@@ -636,16 +646,18 @@ impl FleetRuntime {
         self: &Arc<Self>,
         ingress: Ingress,
         actor: Member,
-        request: OutcomeRequest,
+        transition: Transition,
         outcome: TransferOutcome,
     ) -> Result<TransferOutcome> {
         let fence = self
             .with_hub({
-                let (ingress, actor) = (ingress.clone(), actor.clone());
+                let (ingress, actor, id) = (
+                    ingress.clone(), actor.clone(), transition.operation.clone(),
+                );
                 move |store, trust| {
                     store.read(|state| {
                         ingress.owner(trust, &actor)?;
-                        state.next_fence(&actor, &request.id)
+                        state.next_fence(&actor, &id)
                     })
                 }
             })
@@ -679,6 +691,9 @@ impl FleetRuntime {
                     store.read(|state| {
                         ingress.owner(trust, &actor)?;
                         let checkpoint = state.checkpoint()?;
+                        if Transition::from(&checkpoint.intent) != transition {
+                            return Err(FleetError::Stale);
+                        }
                         validate_snapshot(trust, &checkpoint.snapshot)?;
                         Ok(checkpoint)
                     })
@@ -1068,19 +1083,6 @@ fn verify_surrender(trust: &dyn FleetTrust, artifact: &SurrenderArtifact) -> Res
         .surrender_verifier(&artifact.decision.previous.endpoint)
         .ok_or(FleetError::Denied)?
         .verify(artifact)
-}
-
-fn hash<T: Serialize + ?Sized>(kind: &[u8], value: &T) -> Result<Digest> {
-    let mut context = Context::new(&SHA256);
-    context.update(b"harw-fleet/v1\0");
-    context.update(kind);
-    context.update(b"\0");
-    context.update(&encode(value)?);
-    context
-        .finish()
-        .as_ref()
-        .try_into()
-        .map_err(|_| FleetError::Invalid)
 }
 
 fn nonce() -> Result<Digest> {

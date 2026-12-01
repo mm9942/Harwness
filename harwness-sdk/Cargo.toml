@@ -35,6 +35,8 @@ terminal-shared-carrier = ["terminal", "dep:harw-onion"]
 operator-command = ["onion", "harw-session-remote/operator-command", "dep:hex"]
 # Internal platform adapter for an already-owned, command-isolated Tor carrier.
 operator-command-shared-carrier = ["operator-command", "dep:harw-onion"]
+# Typed Onion fleet client. The coordinator and publisher are separate.
+fleet = ["operator-command", "dep:harw-cloud-gateway", "dep:harw-onion", "dep:serde"]
 # Rohe Erweiterungspunkte (eigene `ToolProvider`/`ContextProvider`/
 # `ModelProvider`, `secrets:`-Resolver). KEINE semver-Zusage.
 unstable-internals = ["dep:harw-provider-http"]
@@ -61,6 +63,7 @@ harw-tools = { path = "../harw-tools" }
 harw-types = { path = "../harw-types" }
 hex = { version = "0.4.3", optional = true }
 # Öffentlich: Werkzeug-Argumente/-Ergebnisse und Ereignis-Nutzdaten sind JSON.
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { workspace = true }
 # `Stream`-Trait für `EventStream` (identisch zu `tokio_stream::Stream`).
 futures-core = "0.3.32"
@@ -69,6 +72,9 @@ tokio = { version = "1.53.0", features = ["rt", "sync", "time", "macros"] }
 # `BroadcastStream` über den `AgentEventHub` (Version = Cargo.lock).
 tokio-stream = { version = "0.1.18", features = ["sync"] }
 tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+harw-cloud-gateway = { path = "../harw-cloud/harw-cloud-gateway", optional = true, features = ["hub-fleet-client"] }
 
 [dev-dependencies]
 # Authenticated SDK loopback fixture. The consuming side imports only the SDK.

@@ -916,6 +916,32 @@ impl HubJournal {
         Ok(local.clone())
     }
 
+    /// Read an already persisted local preparation for the exact originally
+    /// enrolled caller. The live candidate probe still verifies this value.
+    pub fn local_preparation(
+        &self,
+        id: &str,
+        previous: &HubBinding,
+        caller: &str,
+        fingerprint: Digest,
+    ) -> Result<PreparedCandidate> {
+        let candidate = match &self.phase {
+            HubPhase::Standby {
+                preparation: Some(row),
+            } => row,
+            HubPhase::Staged { checkpoint, .. } => &checkpoint.intent.preparation,
+            _ => return Err(FleetError::Denied),
+        };
+        if candidate.id != id
+            || &candidate.previous != previous
+            || candidate.actor.node != caller
+            || candidate.actor.fingerprint != fingerprint
+        {
+            return Err(FleetError::Denied);
+        }
+        Ok(candidate.clone())
+    }
+
     pub fn reserve(&mut self, actor: &Member, request: TransferRequest) -> Result<HandoverIntent> {
         let state = self.snapshot(actor)?;
         if let Some(record) = state

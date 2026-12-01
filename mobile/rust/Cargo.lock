@@ -4472,6 +4472,7 @@ name = "harwness-sdk"
 version = "0.10.0"
 dependencies = [
  "futures-core",
+ "harw-cloud-gateway",
  "harw-config",
  "harw-core",
  "harw-extension-api",
@@ -4487,6 +4488,7 @@ dependencies = [
  "harw-tools",
  "harw-types",
  "hex",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-stream",

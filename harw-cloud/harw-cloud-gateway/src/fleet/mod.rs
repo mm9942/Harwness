@@ -7,17 +7,22 @@ mod store;
 pub use machine::*;
 pub use store::{HubStore, PrivateJournal, WorkerStore};
 
+#[cfg(feature = "hub-fleet-client")]
+mod transport;
+#[cfg(feature = "hub-fleet-client")]
+pub use transport::FleetDialer;
+
 #[cfg(feature = "hub-fleet-onion")]
 mod onion;
 #[cfg(feature = "hub-fleet-onion")]
 mod runtime;
 #[cfg(feature = "hub-fleet-role-keys")]
 mod surrender;
-#[cfg(feature = "hub-fleet-onion")]
+#[cfg(feature = "hub-fleet-client")]
 pub mod wire;
 
 #[cfg(feature = "hub-fleet-onion")]
-pub use onion::{FleetDialer, FleetTrust, serve_fleet_onion};
+pub use onion::{FleetTrust, serve_fleet_onion};
 #[cfg(feature = "hub-fleet-protected-service")]
 pub use onion::launch_fleet_onion_protected;
 #[cfg(feature = "hub-fleet-onion")]

@@ -406,6 +406,29 @@ pub struct OperatorCommandConnection {
 }
 
 impl OperatorCommandConnection {
+
+    #[cfg(all(unix, feature = "fleet"))]
+    pub(crate) async fn fleet_offer(
+        &mut self,
+        profile: &str,
+        id: String,
+    ) -> Result<(harw_protocol::fleet_process::ProcessOffer, OperatorCommandReceipt), OperatorCommandError> {
+        let offer = self.connection.prepare_fleet_process(profile, id).await
+            .map_err(OperatorCommandError::from_remote)?;
+        let receipt = OperatorCommandReceipt::new(offer.placement.receipt.clone(), self.scope.clone());
+        Ok((offer, receipt))
+    }
+
+    #[cfg(all(unix, feature = "fleet"))]
+    pub(crate) async fn fleet_commit(
+        &mut self,
+        offer: &harw_protocol::fleet_process::ProcessOffer,
+    ) -> Result<OperatorCommandStatus, OperatorCommandError> {
+        let status = self.connection.commit_fleet_process(offer).await
+            .map_err(OperatorCommandError::from_remote)?;
+        Ok(OperatorCommandStatus::from_remote(status, &self.scope))
+    }
+
     /// The authenticated node ID.
     #[must_use]
     pub fn node_id(&self) -> &str {

@@ -4,9 +4,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    HubBinding, Membership, MembershipChange, PeerBinding, PreparedCandidate, Role, RoleGrant,
-    WorkerEnrollment, WorkerObligation,
+    Digest, HubBinding, Membership, MembershipChange, PeerBinding, PreparedCandidate, Result,
 };
+#[cfg(feature = "hub-fleet-onion")]
+use super::{Role, RoleGrant, WorkerEnrollment, WorkerObligation};
 
 pub const STATUS_PATH: &str = "/v1/fleet/status";
 pub const MEMBERSHIP_PATH: &str = "/v1/fleet/membership";
@@ -21,12 +22,19 @@ pub(super) const PROCESS_OFFER_PATH: &str = "/v1/fleet/service/fixed-process/off
 #[cfg(feature = "hub-fleet-hosted-turns")]
 pub(super) const PROCESS_LOOKUP_PATH: &str = "/v1/fleet/service/fixed-process/lookup";
 
+#[cfg(feature = "hub-fleet-onion")]
 pub(super) const PROBE_PATH: &str = "/v1/fleet/service/probe";
+#[cfg(feature = "hub-fleet-onion")]
 pub(super) const PREPARE_PATH: &str = "/v1/fleet/service/prepare";
+#[cfg(feature = "hub-fleet-onion")]
 pub(super) const FENCE_PATH: &str = "/v1/fleet/service/fence";
+#[cfg(feature = "hub-fleet-onion")]
 pub(super) const STAGE_PATH: &str = "/v1/fleet/service/stage";
+#[cfg(feature = "hub-fleet-onion")]
 pub(super) const COMMIT_PATH: &str = "/v1/fleet/service/commit";
+#[cfg(feature = "hub-fleet-onion")]
 pub(super) const ADOPT_PATH: &str = "/v1/fleet/service/adopt";
+#[cfg(feature = "hub-fleet-onion")]
 pub(super) const ASSIGNMENT_PATH: &str = "/v1/fleet/service/assignment";
 #[cfg(feature = "hub-fleet-hosted-turns")]
 pub(super) const HOSTED_TURN_OBSERVE_PATH: &str = "/v1/fleet/service/hosted-turn/observe";
@@ -63,10 +71,24 @@ pub struct BeginRequest {
     pub preparation: PreparedCandidate,
 }
 
+impl BeginRequest {
+    /// Canonical operation digest shared with the accepting coordinator.
+    pub fn digest(&self) -> Result<Digest> {
+        super::transport::hash(b"handover", self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutcomeRequest {
     pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvanceRequest {
+    pub id: String,
+    pub digest: Digest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +119,7 @@ pub struct FleetStatus {
     pub workers: Vec<WorkerStatus>,
 }
 
+#[cfg(feature = "hub-fleet-onion")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Probe {
@@ -105,6 +128,7 @@ pub(super) struct Probe {
     pub nonce: [u8; 32],
 }
 
+#[cfg(feature = "hub-fleet-onion")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProbeReply {
@@ -114,6 +138,7 @@ pub(super) struct ProbeReply {
     pub enrolled_hub: Option<WorkerEnrollment>,
 }
 
+#[cfg(feature = "hub-fleet-onion")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WorkerAssignment {

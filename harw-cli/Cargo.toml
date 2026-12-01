@@ -55,7 +55,7 @@ owner-placement-hub = [
     "harw-cloud-gateway/hub-owner-create-receipt",
 ]
 owner-placement-hub-onion = ["owner-placement-hub", "onion", "harw-cloud-gateway/hub-owner-onion"]
-onion-fleet = ["owner-placement-hub-onion", "harw-cloud-gateway/hub-fleet-hosted-turns", "harw-session-remote/onion-files"]
+onion-fleet = ["owner-placement-hub-onion", "harw-cloud-gateway/hub-fleet-hosted-turns", "harwness-sdk/fleet", "harwness-sdk/operator-command-shared-carrier"]
 onion-fleet-process = ["onion-fleet", "onion-operator-command", "harw-session-remote/operator-command", "harwness-sdk/operator-command-shared-carrier"]
 # jemalloc als globaler Allokator nur auf ausdrücklichen Wunsch (G-067): auf
 # Kerneln mit 16K-Seiten (RPi 5, `PAGESIZE=16384`) kann ein auf 4K-Systemen

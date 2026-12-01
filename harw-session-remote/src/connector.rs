@@ -288,6 +288,13 @@ pub struct OnionConnector {
 
 #[cfg(feature = "onion")]
 impl OnionConnector {
+    /// Share the existing Arti runtime owner with an independent typed
+    /// harw control channel. Session and command dials remain isolated.
+    #[must_use]
+    pub fn onion_client_owner(&self) -> Arc<OnionClient> {
+        self.client.clone()
+    }
+
     /// Launches a reusable context with the configured Tor storage, without
     /// waiting for the network. Call from the Tokio runtime that will drive it.
     ///

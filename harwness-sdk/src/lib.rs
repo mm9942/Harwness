@@ -60,6 +60,8 @@ mod error;
 mod event;
 mod harwness;
 mod ids;
+#[cfg(all(unix, feature = "fleet"))]
+pub mod fleet;
 mod media;
 mod session;
 mod tool;

@@ -33,12 +33,28 @@ pub struct NodeContext {
 }
 
 #[cfg(feature = "onion")]
-struct OnionRuntime {
-    config: OnionClientConfig,
-    connector: OnceCell<OnionConnector>,
+enum OnionRuntime {
+    Configured {
+        config: OnionClientConfig,
+        connector: OnceCell<OnionConnector>,
+    },
+    #[cfg(all(unix, feature = "fleet", feature = "operator-command-shared-carrier"))]
+    Existing(OnionConnector),
 }
 
 impl NodeContext {
+    #[cfg(all(unix, feature = "fleet"))]
+    pub(crate) fn fleet_caller(&self) -> &LocalNode {
+        &self.local
+    }
+
+    #[cfg(all(unix, feature = "fleet"))]
+    pub(crate) fn require_fleet_pin(&self, profile: &ConnectionProfile) -> Result<()> {
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0)
+            .map_err(|error| RemoteConnectError::from_remote(error).into())
+    }
+
     /// Internal platform composition using an already enrolled transport signer.
     /// Remote pins and their verification are identical to the regular constructor.
     #[cfg(any(feature = "operator-command-shared-carrier", feature = "terminal-shared-carrier"))]
@@ -102,10 +118,23 @@ impl NodeContext {
         state_dir: impl Into<PathBuf>,
         cache_dir: impl Into<PathBuf>,
     ) -> Self {
-        self.onion = Some(Arc::new(OnionRuntime {
+        self.onion = Some(Arc::new(OnionRuntime::Configured {
             config: OnionClientConfig::new(state_dir, cache_dir),
             connector: OnceCell::new(),
         }));
+        self
+    }
+
+    /// Internal platform composition using the application's existing Arti
+    /// owner. Node authentication still uses this context's enrolled caller
+    /// and reviewed peer pins.
+    #[cfg(all(unix, feature = "fleet", feature = "operator-command-shared-carrier"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_existing_onion_client(mut self, client: Arc<harw_onion::OnionClient>) -> Self {
+        let connector =
+            OnionConnector::with_client(self.local.clone(), self.verifier.clone(), client);
+        self.onion = Some(Arc::new(OnionRuntime::Existing(connector)));
         self
     }
 
@@ -233,13 +262,16 @@ impl NodeContext {
                 RemoteConnectErrorKind::MissingOnionStorage,
             ))
         })?;
-        runtime
-            .connector
-            .get_or_try_init(|| async {
-                OnionConnector::launch(self.local.clone(), self.verifier.clone(), &runtime.config)
-                    .map_err(RemoteConnectError::from_remote)
-            })
-            .await
+        match runtime.as_ref() {
+            OnionRuntime::Configured { config, connector } => connector
+                .get_or_try_init(|| async {
+                    OnionConnector::launch(self.local.clone(), self.verifier.clone(), config)
+                        .map_err(RemoteConnectError::from_remote)
+                })
+                .await,
+            #[cfg(all(unix, feature = "fleet", feature = "operator-command-shared-carrier"))]
+            OnionRuntime::Existing(connector) => Ok(connector),
+        }
     }
 }
 
