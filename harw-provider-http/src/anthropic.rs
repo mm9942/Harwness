@@ -126,6 +126,7 @@ pub enum AnthropicCredential {
 /// `Send + Sync`; hinter einem `Arc` von mehreren Threads nutzbar.
 pub struct AnthropicMessagesProvider {
     client: reqwest::Client,
+    exact_admission: Option<crate::ExactRequestAdmission>,
     /// Vollständige Endpoint-URL, z. B. `https://api.anthropic.com/v1/messages`
     /// oder `https://<res>.services.ai.azure.com/anthropic/v1/messages`.
     messages_url: String,
@@ -174,8 +175,12 @@ pub struct AnthropicMessagesProvider {
 }
 
 impl AnthropicMessagesProvider {
-    pub(crate) fn force_single_dispatch(&mut self) -> crate::HttpProviderResult<()> {
+    pub(crate) fn force_single_dispatch(
+        &mut self,
+        admission: Option<crate::ExactRequestAdmission>,
+    ) -> crate::HttpProviderResult<()> {
         self.client = super::one_shot_http_client()?;
+        self.exact_admission = admission;
         self.credential_pool = None;
         Ok(())
     }
@@ -201,6 +206,7 @@ impl AnthropicMessagesProvider {
     ) -> super::HttpProviderResult<Self> {
         Ok(Self {
             client: super::http_client()?,
+            exact_admission: None,
             messages_url: messages_url.into(),
             provider_id: "anthropic".to_owned(),
             model: model.into(),
@@ -1247,6 +1253,7 @@ impl AnthropicMessagesProvider {
             builder.json(&wire),
             self.request_timeout,
             stream_sink.is_some(),
+            self.exact_admission.as_ref(),
         )
         .await?;
 

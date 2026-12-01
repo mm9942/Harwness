@@ -10,7 +10,9 @@ use harw_extension_api::{ToolProvider, types::LoadedInstructions};
 use harw_operations::{OpContext, Operation, adapter::ModelToolProvider, context::ServiceMap};
 use harw_ops::dod::{self, DodBackend, DodService, DodSnapshot};
 use harw_protocol::items::ToolCallResult;
-use harw_provider_http::SecretResolver;
+use harw_provider_http::{ExactRequestAdmission, SecretResolver};
+
+use super::{EGRESS_UNAVAILABLE, triage_egress_ready};
 use harw_registry_defaults::profile::DOD_TRIAGE_ROLE_TOOLS;
 use harw_tools::{ToolExecutionContext, ToolOutput};
 use harw_types::cancel::CancelToken;
@@ -81,11 +83,15 @@ impl DodTriageSpawner {
         exact.harness.default_provider = Some(provider_id.into());
         exact.harness.default_model = Some(model_id.into());
         exact.auth.credential_pool.clear();
-        let backend =
-            harw_provider_http::build_exact_backend(&exact, provider_id, home, resolver, None)
-                .map_err(
-                    |_| "triage provider could not be built with the configured route and budget",
-                )?;
+        let backend = harw_provider_http::build_exact_backend_with_admission(
+            &exact,
+            provider_id,
+            home,
+            resolver,
+            None,
+            Some(ExactRequestAdmission::new(triage_egress_ready)),
+        )
+        .map_err(|_| "triage provider could not be built with the configured route and budget")?;
         let sandbox = crate::sandbox::root_sandbox(crate::EntryKind::GatewayDream, home)
             .map_err(|_| "triage read-only runtime is unavailable")?;
         Ok(Self {
@@ -199,11 +205,13 @@ impl DodTriageSpawner {
             request.max_output_tokens = Some(output_cap);
             request.tool_result_max_bytes = Some(MAX_RESULT_BYTES);
             request.cancel = Some(cancel.clone());
-            let response = self
-                .provider
-                .respond(request)
-                .await
-                .map_err(|_| "triage model request failed")?;
+            let response = self.provider.respond(request).await.map_err(|error| {
+                if ExactRequestAdmission::is_denied(&error) {
+                    EGRESS_UNAVAILABLE
+                } else {
+                    "triage model request failed"
+                }
+            })?;
             remaining = remaining
                 .checked_sub(response.usage.fresh_tokens())
                 .ok_or("triage budget exhausted")?;

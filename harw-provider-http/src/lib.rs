@@ -532,6 +532,47 @@ pub fn build_exact_backend(
     resolver: Option<&dyn SecretResolver>,
     account_scope: Option<&str>,
 ) -> HttpProviderResult<Box<dyn ModelProvider>> {
+    build_exact_backend_with_admission(config, provider_name, home, resolver, account_scope, None)
+}
+
+/// Trusted local policy evaluated immediately before an exact backend sends a
+/// request, after rate and concurrency waits. The check runs on a blocking worker.
+#[derive(Clone)]
+pub struct ExactRequestAdmission(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl ExactRequestAdmission {
+    const DENIED: &str = "local exact model request admission denied";
+
+    /// Bind the independently configured local policy checker.
+    pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(check))
+    }
+
+    /// Identify a request the local policy withheld before HTTP dispatch.
+    #[must_use]
+    pub fn is_denied(error: &ModelError) -> bool {
+        matches!(error, ModelError::RequestFailed(message) if message == Self::DENIED)
+    }
+
+    async fn check(&self) -> Result<(), ModelError> {
+        let check = std::sync::Arc::clone(&self.0);
+        if tokio::task::spawn_blocking(move || check()).await.unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(ModelError::RequestFailed(Self::DENIED.into()))
+        }
+    }
+}
+
+/// Build a one-shot backend with an optional trusted pre-send admission check.
+pub fn build_exact_backend_with_admission(
+    config: &harw_config::ResolvedConfig,
+    provider_name: &str,
+    home: &Path,
+    resolver: Option<&dyn SecretResolver>,
+    account_scope: Option<&str>,
+    admission: Option<ExactRequestAdmission>,
+) -> HttpProviderResult<Box<dyn ModelProvider>> {
     let model = config.harness.default_model.as_deref().ok_or_else(|| {
         HttpProviderError::MissingDefault { what: "default_model".to_owned() }
     })?;
@@ -551,7 +592,7 @@ pub fn build_exact_backend(
         model,
         sources,
         &budget::ProviderBudgetRegistry::global(),
-        BackendDispatch::OneShot { account_scope },
+        BackendDispatch::OneShot { account_scope, admission: admission.as_ref() },
     )?;
     Ok(backend)
 }
@@ -691,7 +732,10 @@ type NamedProviderBuild = (
 #[derive(Clone, Copy)]
 enum BackendDispatch<'a> {
     Conversation,
-    OneShot { account_scope: Option<&'a str> },
+    OneShot {
+        account_scope: Option<&'a str>,
+        admission: Option<&'a ExactRequestAdmission>,
+    },
 }
 
 /// Builds one named provider backend, plus its [`ProviderLoadControl`] handle
@@ -856,8 +900,8 @@ fn build_named_provider(
                 rate_limiter: backend.rate_limiter_handle(),
                 budgets: anthropic_budgets,
             });
-        if matches!(dispatch, BackendDispatch::OneShot { .. }) {
-            backend.force_single_dispatch()?;
+        if let BackendDispatch::OneShot { admission, .. } = dispatch {
+            backend.force_single_dispatch(admission.cloned())?;
             return Ok((Box::new(backend), Some(load_control)));
         }
         return Ok((
@@ -886,8 +930,9 @@ fn build_named_provider(
             rate_limiter: http_provider.rate_limiter_handle(),
             budgets: http_provider.budgets(),
         });
-    if let BackendDispatch::OneShot { account_scope } = dispatch {
+    if let BackendDispatch::OneShot { account_scope, admission } = dispatch {
         http_provider.exact_once = true;
+        http_provider.exact_admission = admission.cloned();
         http_provider.one_shot_account_scope = account_scope.map(str::to_owned);
         // Same validated configured origin; never forward the transcript via
         // a redirect or environment proxy.
@@ -1738,6 +1783,7 @@ pub struct OpenAiResponsesProvider {
     codex_route: Option<codex::CodexRoute>,
     chatgpt_plan: Option<harw_oauth::chatgpt_plan::ChatGptPlanStore>,
     exact_once: bool,
+    exact_admission: Option<ExactRequestAdmission>,
     one_shot_account_scope: Option<String>,
     auth_header: String,
     headers: reqwest::header::HeaderMap,
@@ -1881,6 +1927,7 @@ impl OpenAiResponsesProvider {
             codex_route: None,
             chatgpt_plan: None,
             exact_once: false,
+            exact_admission: None,
             one_shot_account_scope: None,
             auth_header: "bearer".into(),
             headers: reqwest::header::HeaderMap::new(),
@@ -4501,6 +4548,7 @@ impl OpenAiResponsesProvider {
                 builder.json(&wire),
                 self.request_timeout,
                 stream_sink.is_some() || self.chatgpt_plan.is_some(),
+                self.exact_admission.as_ref(),
             )
             .await?;
 
@@ -4709,7 +4757,11 @@ pub(crate) async fn send_with_timeout(
     builder: reqwest::RequestBuilder,
     timeout: Duration,
     streaming: bool,
+    admission: Option<&ExactRequestAdmission>,
 ) -> Result<reqwest::Response, ModelError> {
+    if let Some(admission) = admission {
+        admission.check().await?;
+    }
     if !streaming {
         return builder
             .timeout(timeout)

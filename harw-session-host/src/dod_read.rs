@@ -108,6 +108,7 @@ pub type DodReadProvider =
 #[derive(Default)]
 pub struct DodReadOptions {
     pub question_paging: bool,
+    /// Exact actor allowed to see its receipts. `None` withholds receipts.
     pub actor: Option<String>,
 }
 
