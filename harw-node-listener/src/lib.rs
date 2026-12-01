@@ -23,6 +23,8 @@ pub mod identity;
 pub mod internal;
 #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
 mod operator_command;
+#[cfg(all(target_os = "linux", any(feature = "onion-terminal", feature = "onion-operator-command")))]
+mod owner_execution;
 pub mod revoke;
 #[cfg(feature = "onion-rollover")]
 pub mod rollover;
@@ -179,6 +181,10 @@ impl ClientStreamScope {
     }
 
     fn live(&self) -> bool {
+        self.client_publication_live() && self.admission.enabled()
+    }
+
+    fn client_publication_live(&self) -> bool {
         #[cfg(any(
             feature = "onion-files",
             feature = "onion-terminal",
@@ -197,7 +203,24 @@ impl ClientStreamScope {
             feature = "onion-operator-command"
         )))]
         let _ = &self.onion;
-        self.admission.enabled()
+        true
+    }
+
+    /// Final gate for an immediate mutation on this accepted stream. Acquire
+    /// managed rollover authority before the exact listener registration.
+    /// The effect must not call scope/current admission checks recursively.
+    #[cfg(all(target_os = "linux", any(
+        feature = "onion-files", feature = "onion-terminal", feature = "onion-operator-command"
+    )))]
+    fn with_live_mutation<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        if !self.client_publication_live() {
+            return None;
+        }
+        #[cfg(feature = "onion-rollover")]
+        if let Some(rollover) = &self.rollover {
+            return rollover.with_mutation(|| self.admission.with_live_registration(effect)).flatten();
+        }
+        self.admission.with_live_registration(effect)
     }
 
     async fn retired(&self) {
@@ -445,6 +468,8 @@ impl UpgradeHandler {
                 let dod_admission = admission.clone();
                 let dod_scope = scope.clone();
                 let decision_mapper = Arc::clone(&self.mapper);
+                let decision_identity = dod_identity.clone();
+                let decision_scope = scope.clone();
                 let connection_closed = closed.clone();
                 port.bind_dod_read(
                     &ingress,
@@ -460,7 +485,14 @@ impl UpgradeHandler {
                         if *closed {
                             return Err(harw_protocol::PortError::Revoked);
                         }
-                        let result = decision_mapper.dod_policy_decide(write);
+                        let scope = decision_scope.as_ref().ok_or(harw_protocol::PortError::Revoked)?;
+                        let result = decision_mapper.with_human_policy(&mut || {
+                            if !decision_mapper.dod_owner_current(&decision_identity) {
+                                return Err(harw_protocol::PortError::Revoked);
+                            }
+                            scope.with_live_mutation(&mut *write)
+                                .ok_or(harw_protocol::PortError::Revoked)?
+                        });
                         drop(closed);
                         result
                     }),

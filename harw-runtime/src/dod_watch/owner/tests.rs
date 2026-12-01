@@ -151,7 +151,7 @@ fn ipc_committed_answer_recovers_exact_receipt_across_daemon_restart() -> TestRe
     let owner = OwnerProcess::start(home.path(), rustix::process::geteuid().as_raw())?;
     let (stream, lock, reply) = prepare(&owner, &log, &request)?;
     let Reply::Prepared(lease) = reply else { return Err("answer not prepared".into()); };
-    log.record(&lock, &lease)?;
+    commit_prepared(&log, &lock, &stream, &lease, |rename| rename(), || lease.expires_unix)?;
     // Kill before releasing the decision lock or sending Apply. The first
     // process cannot have saved the answer checkpoint or returned a receipt.
     drop(owner);
@@ -184,6 +184,56 @@ fn ipc_committed_answer_recovers_exact_receipt_across_daemon_restart() -> TestRe
     let journal = inbox.journal.ok_or("dispatcher journal not projected")?;
     assert_eq!(journal.rows.iter()
         .filter(|row| row.kind == wire::DispatchEventKind::AnswerSaved).count(), 1);
+    Ok(())
+}
+
+#[test]
+fn ipc_expiry_is_checked_after_the_decision_file_is_staged() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let request = seed(home.path())?;
+    let log = fixture_log(home.path())?;
+    let owner = OwnerProcess::start(home.path(), rustix::process::geteuid().as_raw())?;
+    let (stream, lock, reply) = prepare(&owner, &log, &request)?;
+    let Reply::Prepared(lease) = reply else { return Err("answer not prepared".into()); };
+    let now = std::cell::Cell::new(lease.expires_unix);
+    let publish = commit_prepared(&log, &lock, &stream, &lease, |rename| {
+        assert!(log.path.join(STAGED_DECISION).is_file());
+        assert!(!log.path.join(DECISION).exists());
+        now.set(lease.expires_unix + 1);
+        rename()
+    }, || now.get());
+    assert!(matches!(publish, Err(PortError::Denied(_))));
+    assert!(!log.path.join(STAGED_DECISION).exists());
+    assert!(log.read(&lock)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn ipc_daemon_death_after_prepare_refuses_decision_at_final_rename() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let request = seed(home.path())?;
+    let log = fixture_log(home.path())?;
+    let owner = OwnerProcess::start(home.path(), rustix::process::geteuid().as_raw())?;
+    let (stream, lock, reply) = prepare(&owner, &log, &request)?;
+    let Reply::Prepared(lease) = reply else { return Err("answer not prepared".into()); };
+    let publish = commit_prepared(&log, &lock, &stream, &lease, |rename| {
+        // The root decision file was already staged. Kill and reap the owner
+        // before the final nonblocking peer observation and rename.
+        assert!(log.path.join(STAGED_DECISION).is_file());
+        drop(owner);
+        rename()
+    }, || lease.expires_unix);
+    assert!(matches!(publish, Err(PortError::Busy(_))));
+    assert!(!log.path.join(STAGED_DECISION).exists());
+    assert!(log.read(&lock)?.is_none());
+    drop(lock);
+    drop(stream);
+
+    let restarted = OwnerProcess::start(home.path(), rustix::process::geteuid().as_raw())?;
+    let (_stream, _lock, reply) = prepare(&restarted, &log, &request)?;
+    let Reply::Prepared(reopened) = reply else { return Err("question was not retryable".into()); };
+    assert_ne!(lease.generation, reopened.generation);
+    assert_eq!(lease.receipt.request.ticket, reopened.receipt.request.ticket);
     Ok(())
 }
 

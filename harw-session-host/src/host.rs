@@ -291,7 +291,7 @@ struct HostInner {
     cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
     cloud_library: std::sync::OnceLock<Arc<CloudLibrary>>,
     dod_read: std::sync::OnceLock<crate::dod_read::DodReadService>,
-    dod_decision: Mutex<()>,
+    human_decision: Mutex<()>,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     revoked_devices: Mutex<HashSet<DeviceId>>,
     revoked_connections: Mutex<HashSet<ConnectionId>>,
@@ -408,7 +408,7 @@ impl SessionHost {
                 cloud_files: std::sync::OnceLock::new(),
                 cloud_library: std::sync::OnceLock::new(),
                 dod_read: std::sync::OnceLock::new(),
-                dod_decision: Mutex::new(()),
+                human_decision: Mutex::new(()),
                 slots: Mutex::new(HashMap::new()),
                 revoked_devices: Mutex::new(HashSet::new()),
                 revoked_connections: Mutex::new(HashSet::new()),
@@ -683,7 +683,7 @@ impl SessionHost {
     /// REV-01, R18 §7).
     pub fn revoke_device(&self, device: &DeviceId) {
         {
-            let _decision = self.inner.dod_decision.lock();
+            let _decision = self.inner.human_decision.lock();
             if let Ok(mut revoked) = self.inner.revoked_devices.lock() {
                 revoked.insert(device.clone());
             }
@@ -808,6 +808,14 @@ impl SessionHost {
     #[must_use]
     pub fn is_draining(&self) -> bool {
         self.inner.is_draining()
+    }
+
+    /// Order one immediate human effect with host drain and revocation. Route
+    /// policy, carrier and any operation grant are checked by the effect's
+    /// caller. Finish preparation before entry and release the gate before
+    /// waiting for confirmation of the effect.
+    pub fn with_current_human<T>(&self, identity: &ClientIdentity, effect: impl FnOnce() -> T) -> Option<T> {
+        self.inner.with_current_human(identity, effect)
     }
 
     /// The R18 gateway tool host.
@@ -987,6 +995,16 @@ fn revoked_frame(_: &SessionId) -> SessionFrame {
 }
 
 impl HostInner {
+    fn with_current_human<T>(&self, identity: &ClientIdentity, effect: impl FnOnce() -> T) -> Option<T> {
+        let _decision = self.human_decision.lock().ok()?;
+        if identity.principal.kind() != harw_types::PrincipalKind::Human
+            || identity.agent.is_some() || self.is_revoked(identity) || self.is_draining()
+        {
+            return None;
+        }
+        Some(effect())
+    }
+
     fn is_revoked(&self, identity: &ClientIdentity) -> bool {
         let device = identity.device.as_ref().is_some_and(|device| {
             self.revoked_devices
@@ -1134,7 +1152,7 @@ impl HostInner {
 
     fn revoke_connection(&self, connection: ConnectionId) {
         {
-            let _decision = self.dod_decision.lock();
+            let _decision = self.human_decision.lock();
             if let Ok(mut revoked) = self.revoked_connections.lock() {
                 revoked.insert(connection);
             }
@@ -1149,7 +1167,7 @@ impl HostInner {
 
     fn drain(&self, retry_after_ms: u64) {
         {
-            let _decision = self.dod_decision.lock();
+            let _decision = self.human_decision.lock();
             self.draining.store(true, Ordering::SeqCst);
         }
         if let Some(assistant) = self.cloud_assistant.get() {
@@ -4408,8 +4426,8 @@ impl HostConnection {
     ) -> Result<GatewayListenerInfo, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
         self.require_unscoped()?;
-        let _decision = self.host.dod_decision.lock()
-            .map_err(|_| HostError::Storage("DoD authority gate unavailable".into()))?;
+        let _decision = self.host.human_decision.lock()
+            .map_err(|_| HostError::Storage("human authority gate unavailable".into()))?;
         self.host.listeners.set_enabled(&params.name, params.enabled)
     }
 
@@ -4927,35 +4945,39 @@ impl SessionPort for HostConnection {
             let onion = self.dod_read_current.clone();
             let host = Arc::clone(&self.host);
             let identity = self.identity.clone();
-            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                if host.is_draining() || host.is_revoked(&identity) {
-                    return false;
-                }
+            let decision_identity = identity.clone();
+            let current_host = Arc::clone(&host);
+            let current_identity = identity.clone();
+            let local = unix.is_some();
+            let permits = Arc::new(move || {
                 if let Some(service) = &unix {
                     return service.admits(&identity);
                 }
-                onion.as_ref().is_some_and(|current| current())
-                    && host.dod_read.get().is_some_and(|service| {
-                        service.grant.admits(&identity)
-                            && service.answer.as_ref().is_some_and(|answer| answer.grant.admits(&identity))
-                    })
+                current_host.dod_read.get().is_some_and(|service| {
+                    service.grant.admits(&identity)
+                        && service.answer.as_ref().is_some_and(|answer| answer.grant.admits(&identity))
+                })
             });
-            let check = Arc::clone(&current);
-            let host = Arc::clone(&self.host);
+            let check = Arc::clone(&permits);
+            let current_host = Arc::clone(&host);
+            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                !current_host.is_draining() && !current_host.is_revoked(&current_identity)
+                    && check() && (local || onion.as_ref().is_some_and(|current| current()))
+            });
             let carrier = self.dod_carrier_gate.get().cloned();
             let policy = self.dod_policy_gate.clone();
             let authority = crate::dod_read::DodAnswerAuthority::new(Arc::clone(&current), Arc::new(move |write| {
                 // Lock order: in-process authority, carrier retirement,
-                // node policy. Do not prepare or apply over IPC under these guards.
-                let _decision = host.dod_decision.lock().map_err(|_| PortError::Revoked)?;
+                // connection, node policy, managed publication, then exact listener registration.
+                // No remote prepare, apply or journal fsync under these guards.
                 let carrier = carrier.as_ref().ok_or(PortError::Revoked)?;
                 let policy = policy.as_ref().ok_or(PortError::Revoked)?;
-                carrier(&mut || policy(&mut || {
-                    if !check() {
+                host.with_current_human(&decision_identity, || {
+                    if !permits() {
                         return Err(PortError::Revoked);
                     }
-                    write()
-                }))
+                    carrier(&mut || policy(write))
+                }).ok_or(PortError::Revoked)?
             }));
             let worker_authority = authority.clone();
             let expected = request.clone();

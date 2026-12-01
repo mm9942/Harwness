@@ -113,8 +113,8 @@ pub struct DodReadOptions {
     pub actor: Option<String>,
 }
 
-/// Runs only the local durable decision write while its authority is held.
-/// The caller must complete all remote preparation and I/O beforehand.
+/// Runs the local decision rename while its authority is held. Remote I/O and
+/// staged-file writes precede this action. Directory sync follows the rename.
 pub type DodDecisionGate = Arc<
     dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + Send + Sync,
 >;

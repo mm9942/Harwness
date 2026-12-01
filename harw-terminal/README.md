@@ -47,4 +47,4 @@ The host terminal profile is `owner-root` with account `root`. Fixed Commands re
 
 Both services start the process at `/root` with host-wide UID 0 authority. The launcher leaves the host capabilities and resource policy in effect. It checks the traced process, cwd, stdio and cgroup attachment before releasing the approved image. Lease cleanup acts on the exact tracked process and cgroup. Host files and effects persist after the lease ends. Empty verified cgroup tombstones count toward the existing launcher journal capacity and can be retired during quiesced maintenance.
 
-The root process tests in `harw-terminal/tests/owner_host.rs` require a disposable writable cgroup v2 subtree in `HARW_OWNER_HOST_TEST_CGROUP_ROOT` and the matching root-owned `harw-job-exec` binary in `HARW_OWNER_HOST_TEST_TRAMPOLINE`.
+The root process tests in `harw-terminal/tests/owner_host.rs` require a disposable writable cgroup v2 subtree in `HARW_OWNER_HOST_TEST_CGROUP_ROOT`, a private root-owned `/root/harw-owner-native-fixture-<nonce>` directory in `HARW_OWNER_HOST_TEST_DIR` and the matching root-owned `harw-job-exec` binary in `HARW_OWNER_HOST_TEST_TRAMPOLINE`.

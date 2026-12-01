@@ -114,6 +114,16 @@ impl CommandRoute {
         let revoked = closed.clone();
         let carrier = scope.clone();
         let current_host = Arc::clone(&host);
+        let (release_gate, owner_connection) = if requires_owner {
+            let (gate, connection) = crate::owner_execution::gate(
+                Arc::clone(&host), port.identity().clone(), Arc::clone(&mapper),
+                scope.clone(), closed.clone(),
+                |mapper, identity| mapper.operator_command_identity_current(identity),
+            );
+            (Some(gate), Some(connection))
+        } else {
+            (None, None)
+        };
         // The mapper rereads enrollment and matches the original tier and key.
         let current = Arc::new(move || {
             !*revoked.borrow()
@@ -145,7 +155,13 @@ impl CommandRoute {
             key_fingerprint,
             node: service.node().clone(),
         };
-        let access = match blocking(move || service.admit(identity, current)).await {
+        let access = match blocking(move || {
+            if let Some(gate) = release_gate {
+                service.admit_with_owner_gate(identity, current, gate)
+            } else {
+                service.admit(identity, current)
+            }
+        }).await {
             Ok(access) => access,
             Err(Refusal::Denied) => return status(StatusCode::FORBIDDEN, ""),
             Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE, ""),
@@ -179,6 +195,7 @@ impl CommandRoute {
             SUBPROTOCOL,
             move |socket| async move {
                 let _guard = guard;
+                let _owner_connection = owner_connection;
                 let effect_scope = scope.clone();
                 let available: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
                     onion.is_client() && effect_scope.current() && !host.is_draining()

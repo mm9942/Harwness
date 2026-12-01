@@ -72,9 +72,10 @@ pub trait IdentityMapper: Send + Sync {
     /// Revalidate current pinned Owner identity, not a DoD or file grant.
     fn dod_owner_current(&self, _identity: &ClientIdentity) -> bool { false }
 
-    /// Hold current owner policy stable across a local durable decision.
+    /// Hold canonical human identity and peer-pin policy stable across the
+    /// route's currentness check and immediate effect.
     #[cfg(target_os = "linux")]
-    fn dod_policy_decide(
+    fn with_human_policy(
         &self,
         _write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
     ) -> Result<(), harw_protocol::PortError> {
@@ -560,7 +561,7 @@ impl RegistryIdentityMapper {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn try_lock_dod_policy(&self) -> Result<fs::File, harw_protocol::PortError> {
+    pub fn try_lock_human_policy(&self) -> Result<fs::File, harw_protocol::PortError> {
         let directory = self.registry.policy_directory().map_err(|_| harw_protocol::PortError::Revoked)?;
         directory.try_lock_shared().map_err(|_| harw_protocol::PortError::Revoked)?;
         Ok(directory)

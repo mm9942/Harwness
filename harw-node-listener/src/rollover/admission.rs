@@ -136,16 +136,39 @@ impl RolloverAdmissionOwner {
 impl RolloverAdmission {
     /// Check the exact live publisher currently admitted for new work.
     pub fn current_publication(&self, publication: &OnionPublication) -> bool {
-        if self.routes.has_changed().is_err() {
-            return false;
-        }
-        let routes = self.routes.borrow();
-        routes.admit_mutations
-            && publication.is_live()
-            && publication.plane() == harw_onion::OnionPlane::Client
-            && publication.service_id().as_str() == self.scope.service
-            && matches_version(&routes.active, publication)
+        self.with_current_publication(publication, || ()).is_some()
     }
+
+    fn with_current_publication<T>(
+        &self,
+        publication: &OnionPublication,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        with_mutating_routes(&self.routes, |routes| {
+            if !publication.is_live()
+                || publication.plane() != harw_onion::OnionPlane::Client
+                || publication.service_id().as_str() != self.scope.service
+                || !matches_version(&routes.active, publication)
+            {
+                return None;
+            }
+            Some(effect())
+        })
+    }
+}
+
+fn with_mutating_routes<T>(
+    routes: &watch::Receiver<CommittedRoutes>,
+    effect: impl FnOnce(&CommittedRoutes) -> Option<T>,
+) -> Option<T> {
+    routes.has_changed().ok()?;
+    let active = routes.borrow();
+    if !active.admit_mutations {
+        return None;
+    }
+    let result = effect(&active);
+    drop(active);
+    result
 }
 
 #[derive(Clone)]
@@ -158,6 +181,12 @@ pub(crate) struct ScopedPublication {
 impl ScopedPublication {
     pub(crate) fn mutating(&self) -> bool {
         self.admission.current_publication(&self.publication)
+    }
+
+    /// Hold the active publication through an immediate local mutation.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_mutation<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        self.admission.with_current_publication(&self.publication, effect)
     }
 
     pub(crate) fn logical_locator(&self) -> Option<&OnionLocator> {
@@ -408,4 +437,50 @@ impl StreamIntake {
 fn matches_version(version: &RouteVersion, publication: &OnionPublication) -> bool {
     publication.locator_generation().get() == version.generation
         && publication.locator().to_string() == version.locator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn rollover_hold_waits_for_current_mutation_and_refuses_the_next() {
+        let (sender, routes) = watch::channel(CommittedRoutes {
+            active: RouteVersion { generation: 1, locator: "fixture".into() },
+            admit_mutations: true,
+            candidate: None,
+            draining: None,
+            handover: None,
+        });
+        let owner = RolloverAdmissionOwner(sender);
+        let timeout = Duration::from_secs(2);
+        std::thread::scope(|threads| {
+            let (paused, pause_seen) = mpsc::channel();
+            let (resume, decision_released) = mpsc::channel();
+            let active = routes.clone();
+            let decision = threads.spawn(move || with_mutating_routes(&active, |route| {
+                paused.send(()).expect("decision reached its effect");
+                decision_released.recv_timeout(timeout).expect("test released decision");
+                Some(route.active.generation)
+            }));
+            pause_seen.recv_timeout(timeout).expect("decision paused under route guard");
+
+            let (attempting, hold_started) = mpsc::channel();
+            let (finished, hold_finished) = mpsc::channel();
+            let hold = threads.spawn(|| {
+                attempting.send(()).expect("rollover hold started");
+                owner.hold_current_mutations();
+                finished.send(()).expect("rollover hold finished");
+            });
+            hold_started.recv_timeout(timeout).expect("hold reached its entry");
+            assert!(matches!(hold_finished.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)));
+            resume.send(()).expect("decision still paused");
+            assert_eq!(decision.join().expect("decision thread"), Some(1));
+            hold.join().expect("hold thread");
+            hold_finished.recv_timeout(timeout).expect("hold completed");
+            assert_eq!(with_mutating_routes(&routes, |_| Some(())), None);
+        });
+    }
 }

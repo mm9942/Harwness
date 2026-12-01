@@ -1,10 +1,15 @@
 //! Private Linux IPC between the root gateway and the installed DoD owner.
 //!
 //! The owner stages a complete checkpoint while holding its dispatcher lock.
-//! The gateway writes the exact lease to its root-owned decision journal under
-//! a current-authority guard. The journal's atomic replacement is the decision
-//! point. A successful directory sync makes it durable. The daemon applies only
-//! that decision, including after a lost reply or process restart.
+//! The gateway stages and syncs the exact lease in its root-owned decision
+//! journal. Its atomic replacement under current authority is the decision
+//! point. A successful directory sync makes it durable. The daemon applies
+//! that decision after a lost reply or process restart too.
+//!
+//! An observable private socket EOF before rename refuses the decision. Linux
+//! cannot make a socket observation and a filesystem rename atomic. An EOF
+//! first observable after the final check may race the rename, in which case
+//! the journal determines the outcome and the exact receipt can be recovered.
 //!
 //! A separate lock serializes the gateway's prepare/decision round with owner
 //! recovery. The gateway drops it before asking the daemon to settle. EOF has
@@ -20,8 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harw_fsutil::{
-    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_private_regular, entry_type_at,
-    open_beneath, open_dir_nofollow, same_file_at, unlink_at, write_atomic_at_with_outcome,
+    OpenMode, ensure_private_regular, entry_type_at, open_beneath, open_dir_nofollow,
+    same_file_at, unlink_at,
 };
 use harw_observe::{DispatchMetrics, RoutingSink, TelemetrySink as _};
 use harw_observe_file::FileSink;
@@ -40,6 +45,7 @@ use harw_dod_dispatch::{DispatchConfig, Dispatcher};
 const VERSION: u32 = 1;
 const PREPARED: &str = "answer-prepare.v1";
 const DECISION: &str = "decision.json";
+const STAGED_DECISION: &str = ".decision.pending";
 const DECISION_LOCK: &str = "lock";
 const MAX_CONFIG: usize = 4096;
 const MAX_REQUEST: usize = 16 * 1024;
@@ -435,11 +441,8 @@ impl RemoteDodOwner {
         {
             return Err(PortError::Protocol("DoD answer lease mismatch".into()));
         }
-        authorize(&mut || {
-            if OffsetDateTime::now_utc().unix_timestamp() > lease.expires_unix {
-                return Err(denied());
-            }
-            self.decisions.record(&guard, &lease).map_err(|_| unknown_answer())
+        commit_prepared(&self.decisions, &guard, &stream, &lease, authorize, || {
+            OffsetDateTime::now_utc().unix_timestamp()
         })?;
         drop(guard);
         // Apply is only a wake-up. After a decision, a disconnect is an
@@ -450,6 +453,43 @@ impl RemoteDodOwner {
             Reply::Receipt(receipt) if receipt == lease.receipt => check_receipt(receipt, &request),
             _ => Err(unknown_answer()),
         }
+    }
+}
+
+fn commit_prepared(
+    decisions: &DecisionLog,
+    lock: &File,
+    stream: &UnixStream,
+    lease: &Lease,
+    authorize: impl FnOnce(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError>,
+    now: impl Fn() -> i64,
+) -> Result<(), PortError> {
+    let mut staged = decisions.stage(lock, lease).map_err(|_| unavailable())?;
+    authorize(&mut || {
+        check_prepared_peer(stream)?;
+        if now() > lease.expires_unix {
+            return Err(denied());
+        }
+        staged.rename().map_err(|_| unknown_answer())
+    })?;
+    // Keep the cross-process journal lock through directory sync, outside the
+    // listener/carrier/policy fence. An interrupted sync is reconciled from
+    // decision.json under this same lock before applying the checkpoint.
+    decisions.directory.sync_all().map_err(|_| unknown_answer())?;
+    decisions.confirm_lock(lock).map_err(|_| unknown_answer())
+}
+
+fn check_prepared_peer(stream: &UnixStream) -> Result<(), PortError> {
+    use rustix::io::Errno;
+    use rustix::net::{RecvFlags, recv};
+
+    // A prepared owner sends nothing until the gateway's Apply. Peek without
+    // waiting so EOF, resets and out-of-order replies all fail closed here.
+    let mut byte = [0];
+    match recv(stream, &mut byte, RecvFlags::DONTWAIT | RecvFlags::PEEK) {
+        Err(Errno::AGAIN) => Ok(()),
+        Ok((0, _)) | Err(_) => Err(unavailable()),
+        Ok(_) => Err(PortError::Protocol("unexpected reply before DoD answer decision".into())),
     }
 }
 
@@ -472,6 +512,30 @@ fn check_receipt(
 pub(super) struct DecisionLog {
     directory: File,
     path: PathBuf,
+}
+
+struct StagedDecision<'a> {
+    directory: &'a File,
+    renamed: bool,
+}
+
+impl StagedDecision<'_> {
+    fn rename(&mut self) -> io::Result<()> {
+        let dir = self.directory.as_fd();
+        // A single rename syscall follows the final clock check. Do not retry
+        // an interrupted syscall with a possibly expired lease.
+        rustix::fs::renameat(dir, STAGED_DECISION, dir, DECISION)?;
+        self.renamed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedDecision<'_> {
+    fn drop(&mut self) {
+        if !self.renamed {
+            let _ = unlink_at(self.directory.as_fd(), Path::new(STAGED_DECISION));
+        }
+    }
 }
 
 impl DecisionLog {
@@ -561,15 +625,28 @@ impl DecisionLog {
         Ok(expected)
     }
 
-    fn record(&self, lock: &File, lease: &Lease) -> io::Result<()> {
+    fn stage(&self, lock: &File, lease: &Lease) -> io::Result<StagedDecision<'_>> {
         self.confirm_lock(lock)?;
         let bytes = serde_json::to_vec(lease)?;
-        match write_atomic_at_with_outcome(
-            self.directory.as_fd(), DECISION.as_ref(), &bytes, AtomicWriteOptions::with_mode(0o640),
-        )? {
-            AtomicWriteOutcome::Committed => self.confirm_lock(lock),
-            AtomicWriteOutcome::DurabilityUncertain(error) => Err(error),
+        let dir = self.directory.as_fd();
+        let path = Path::new(STAGED_DECISION);
+        // An interrupted gateway can leave only this fixed, unpublished file.
+        // The exclusive decision lock also protects reclaiming its name.
+        match unlink_at(dir, path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
         }
+        let mut file = open_beneath(dir, path, OpenMode::write_create_new(0o600))?;
+        let staged = StagedDecision { directory: &self.directory, renamed: false };
+        file.write_all(&bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o640))?;
+        file.sync_all()?;
+        if !same_file_at(dir, path, &file)? {
+            return Err(invalid());
+        }
+        self.confirm_lock(lock)?;
+        Ok(staged)
     }
 
     fn read(&self, lock: &File) -> io::Result<Option<Lease>> {

@@ -2,7 +2,7 @@
 
 use std::fs::{File, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use harw_job_exec::TerminalDirectoryIdentity;
 use harw_protocol::operator_command::{CommandSpec, CommandState, ProfileInfo, Receipt, Refusal};
 use harw_protocol::terminal::{TerminalBlock, TerminalSize, TerminalState};
 use harw_terminal::operator_command::{OperatorCommandIdentity, OperatorCommandService};
-use harw_terminal::{TerminalGrant, TerminalIdentity, TerminalOutput, TerminalService};
+use harw_terminal::{OwnerExecutionGate, TerminalGrant, TerminalIdentity, TerminalOutput, TerminalService};
 use harw_types::{DeviceId, NodeId, TenantId};
 use serde_json::{Value, json};
 
@@ -53,6 +53,10 @@ fn command_identity(owner: &TerminalIdentity) -> OperatorCommandIdentity {
 
 fn command_result<T>(result: Result<T, Refusal>) -> io::Result<T> {
     result.map_err(|code| io::Error::other(format!("owner host command refused: {code:?}")))
+}
+
+fn fixture_gate() -> Arc<OwnerExecutionGate> {
+    Arc::new(OwnerExecutionGate::new(|decide| decide(), |release| release()))
 }
 
 fn eventually<T>(mut observe: impl FnMut() -> TestResult<Option<T>>) -> TestResult<T> {
@@ -115,7 +119,21 @@ struct Sandbox {
 impl Sandbox {
     fn new() -> TestResult<Self> {
         assert_eq!(rustix::process::geteuid().as_raw(), 0);
-        let files = tempfile::tempdir_in("/root")?;
+        let parent = std::env::var_os("HARW_OWNER_HOST_TEST_DIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::other("set HARW_OWNER_HOST_TEST_DIR to the controller-owned fixture directory"))?;
+        let valid_name = parent.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("harw-owner-native-fixture-"))
+            .is_some_and(|nonce| !nonce.is_empty());
+        let meta = parent.symlink_metadata()?;
+        if parent.parent() != Some(Path::new("/root")) || !valid_name
+            || parent.canonicalize()? != parent || !meta.is_dir()
+            || meta.uid() != 0 || meta.mode() & 0o777 != 0o700
+        {
+            return Err(io::Error::other("invalid Owner native fixture directory").into());
+        }
+        let files = tempfile::tempdir_in(parent)?;
+        std::fs::set_permissions(files.path(), Permissions::from_mode(0o700))?;
         let base = std::env::var_os("HARW_OWNER_HOST_TEST_CGROUP_ROOT")
             .ok_or_else(|| io::Error::other("set HARW_OWNER_HOST_TEST_CGROUP_ROOT to a writable delegated cgroup"))?;
         let cgroups = PathBuf::from(base).join(format!("test-{}", uuid::Uuid::new_v4().simple()));
@@ -181,7 +199,9 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
     assert!(service.requires_owner());
     let current = Arc::new(AtomicBool::new(true));
     let live_owner = Arc::clone(&current);
-    let terminal = service.access(exact.clone(), Arc::new(move || live_owner.load(Ordering::Acquire)))?;
+    let terminal = service.access_with_owner_gate(
+        exact.clone(), Arc::new(move || live_owner.load(Ordering::Acquire)), fixture_gate(),
+    )?;
     eventually(|| {
         child.check()?;
         Ok(terminal.ready().ok())
@@ -235,7 +255,7 @@ fn owner_host_terminal_uses_a_real_root_pty_and_leaves_host_files_intact() -> Te
 
     drop(child);
     let mut child = Supervisor::start(launcher_bin, &launcher_config)?;
-    let renewed = service.access(exact, Arc::new(|| true))?;
+    let renewed = service.access_with_owner_gate(exact, Arc::new(|| true), fixture_gate())?;
     eventually(|| {
         child.check()?;
         Ok(renewed.ready().ok())
@@ -275,7 +295,9 @@ fn owner_host_command_executes_only_the_reviewed_root_profile() -> TestResult {
     let wrong_device = TerminalIdentity { device: DeviceId::try_from_str("other-phone")?, ..exact.clone() };
     assert!(service.admit(command_identity(&wrong_device), Arc::new(|| true)).is_err());
     assert!(service.admit(command_identity(&exact), Arc::new(|| false)).is_err());
-    let access = command_result(service.admit(command_identity(&exact), Arc::new(|| true)))?;
+    let access = command_result(service.admit_with_owner_gate(
+        command_identity(&exact), Arc::new(|| true), fixture_gate(),
+    ))?;
     let ready = eventually(|| {
         child.check()?;
         let advertised = command_result(access.ready())?;

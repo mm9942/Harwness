@@ -15,6 +15,7 @@ fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
         return Ok(());
     }
     let dir = tempfile::tempdir_in("/root")?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
     let journal = dir.path().join("journal");
     std::fs::create_dir(&journal)?;
     std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
@@ -382,6 +383,36 @@ fn same_revision_grant_file_replacement_cannot_authorize_commit() -> Test {
     assert!(replaced.get());
     assert_eq!(outcome, Err(Refusal::Denied));
     assert!(!committed.get());
+    Ok(())
+}
+
+#[test]
+fn owner_grant_replaced_during_final_registration_is_refused() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    let path = dir.path().join("grants.json");
+    let replacement = dir.path().join("replacement.json");
+    let owner = owner()?;
+    let profile = "owner-root";
+    std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
+        "execution_scope": "owner_host", "revision": 1,
+        "grants": [{"identity": owner, "profile": profile, "expires_unix_secs": u64::MAX}],
+    }))?)?;
+    std::fs::write(&replacement, br#"{"execution_scope":"owner_host","revision":2,"grants":[]}"#)?;
+    let grants = TerminalGrantTable::from_terminal_file(path.clone(), ExecutionScope::OwnerHost)?;
+    let gate = OwnerExecutionGate::new(|decision| decision(), move |release| {
+        std::fs::rename(&replacement, &path).map_err(|_| Refusal::Unavailable)?;
+        release()
+    });
+    let sent = std::cell::Cell::new(false);
+    let result = grants.commit_owner_at_revision(&owner, profile, 1, &gate, || true, || {
+        sent.set(true);
+        Ok(())
+    });
+    assert_eq!(result, Err(Refusal::Denied));
+    assert!(!sent.get());
     Ok(())
 }
 

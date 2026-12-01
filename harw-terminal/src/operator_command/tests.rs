@@ -307,7 +307,7 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
     let stage = || (&writer).write_all(&[local::COMMIT]);
     let release = || (&writer).write_all(&[local::RELEASE]);
     assert_eq!(
-        access.authority.authorize_gate(&run, profile, 1, stage),
+        access.authority.authorize_gate(&run, profile, 1, false, stage),
         Ok(())
     );
     let mut decision = [0];
@@ -318,7 +318,7 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
         .map_err(|_| io::Error::other("fixture state unavailable"))?
         .stop = Some(CommandState::Cancelled);
     assert_eq!(
-        access.authority.authorize_gate(&run, profile, 1, release),
+        access.authority.authorize_gate(&run, profile, 1, true, release),
         Err(Refusal::Busy)
     );
     run.inner
@@ -330,7 +330,7 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
         .grants
         .replace(2, vec![Gateway::grant(&gateway.owner)])?;
     assert_eq!(
-        access.authority.authorize_gate(&run, profile, 1, release),
+        access.authority.authorize_gate(&run, profile, 1, true, release),
         Err(Refusal::Denied)
     );
     assert_eq!(
