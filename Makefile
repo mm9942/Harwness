@@ -23,6 +23,7 @@
 # the normal PATH lookup still applies; `make CARGO=…` explicitly overrides
 # both.
 CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
+CARGO_OUTPUT = $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
 
 # Install prefix. BINDIR defaults to ~/.local/bin (no root required);
 # PREFIX=/some/prefix, if given, is honored as $(PREFIX)/bin unless BINDIR
@@ -117,10 +118,10 @@ release-apk: ## Build the Android app, bump the version (VERSION=x.y.z to pin) a
 
 install: build ## Install harw, Linux helpers and the agent runner into BINDIR (default ~/.local/bin)
 	@set -e; for binary in $(HOST_BINS); do \
-		install -Dm755 "target/release/$$binary" "$(BINDIR)/$$binary"; \
+		install -Dm755 "$(CARGO_OUTPUT)/release/$$binary" "$(BINDIR)/$$binary"; \
 	done
-	install -Dm755 target/release-runner/harw-agent-runner $(BINDIR)/harw-agent-runner
-	install -Dm755 target/release-runner/harw-agent-runner \
+	install -Dm755 "$(CARGO_OUTPUT)/release-runner/harw-agent-runner" "$(BINDIR)/harw-agent-runner"
+	install -Dm755 "$(CARGO_OUTPUT)/release-runner/harw-agent-runner" \
 		"$(HARW_HOME)/bin/.runners/$(HARW_HOST_TARGET)/$(HARW_VERSION)/harw-agent-runner"
 	@echo "Installed into $(BINDIR): $(strip $(HOST_BINS)) harw-agent-runner"
 	@echo "Runner copy: $(HARW_HOME)/bin/.runners/$(HARW_HOST_TARGET)/$(HARW_VERSION)/harw-agent-runner"
@@ -128,8 +129,8 @@ install: build ## Install harw, Linux helpers and the agent runner into BINDIR (
 		*":$(BINDIR):"*) ;; \
 		*) echo "Hint: $(BINDIR) is not on your PATH. Add e.g. 'export PATH=\"$(BINDIR):\$$PATH\"' to your shell profile." ;; \
 	esac
-	$(BINDIR)/harw agent install-record --source-dir $(CURDIR) --bindir $(BINDIR)
-	$(BINDIR)/harw agent auto-build-uia || true
+	"$(BINDIR)/harw" agent install-record --source-dir "$(CURDIR)" --bindir "$(BINDIR)"
+	"$(BINDIR)/harw" agent auto-build-uia || true
 
 # Release tarballs in the layout `harw update` and `install.sh --binary` read
 # (scripts/package-release.sh). RELEASE_TARGET defaults to the host;
@@ -153,7 +154,7 @@ release: ## Build and package a release tarball + SHA256SUMS into $(DIST)/ (RELE
 	$(if $(or $(RELEASE_IS_LINUX),$(RELEASE_IS_ANDROID)),,$(error release packaging supports Linux and Android targets))
 	$(CARGO) build --release --locked $(addprefix -p ,$(RELEASE_PACKAGES)) $(addprefix --bin ,$(RELEASE_BINS)) $(call feature_flags,$(TARGET_FEATURES)) --target $(RELEASE_TARGET)
 	$(CARGO) build --profile release-runner --locked -p harw-agent-runner --target $(RELEASE_TARGET)
-	scripts/package-release.sh "$(RELEASE_TAG)" "$(RELEASE_TARGET)" "$(DIST)" "$(RELEASE_LAYOUT)"
+	CARGO_TARGET_DIR="$(CARGO_OUTPUT)" scripts/package-release.sh "$(RELEASE_TAG)" "$(RELEASE_TARGET)" "$(DIST)" "$(RELEASE_LAYOUT)"
 
 release-publish: ## Refuse unverified publication; use the guarded Release workflow
 	@echo "Publication disabled here: use Release workflow_dispatch with publish=true and exact-commit CI evidence." >&2

@@ -3,7 +3,8 @@
 #
 # Usage: scripts/package-release.sh TAG TARGET [DIST [LAYOUT]]
 #
-# Expects the binaries of a `--target TARGET` build:
+# Expects the binaries of a `--target TARGET` build under CARGO_TARGET_DIR
+# (default: target):
 #   target/TARGET/release/harw, target/TARGET/release/killer,
 #   target/TARGET/release/harw-job-exec, target/TARGET/release/harw-cloud-files,
 #   target/TARGET/release/harw-{terminal,operator-command}-launcher (by layout),
@@ -26,8 +27,9 @@ layout="${4:-}"
 case "$tag" in v[0-9]*) ;; *) die "TAG must look like vX.Y.Z, got '$tag'" ;; esac
 
 stage_name="harw-${tag}-${target}"
-release_dir="target/${target}/release"
-runner_dir="target/${target}/release-runner"
+target_dir="${CARGO_TARGET_DIR:-target}"
+release_dir="$target_dir/$target/release"
+runner_dir="$target_dir/$target/release-runner"
 # `killer` needs Linux procfs and pidfd (harw-killer refuses other target
 # OSes at compile time); Android releases ship without it. `harw-job-exec`
 # is the job sandbox trampoline (Landlock, cgroup join, rlimits) that harw

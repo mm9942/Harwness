@@ -175,16 +175,18 @@ class BundleTests(unittest.TestCase):
         repo.mkdir()
         for name in self.bundle.DOCUMENTS:
             (repo / name).write_text(name)
+        target_dir = repo / 'custom target'
         for profile, names in [('release', self.LINUX_BINARIES - {'harw-agent-runner'}),
                                ('release-runner', ['harw-agent-runner'])]:
-            directory = repo / 'target' / target / profile
+            directory = target_dir / target / profile
             directory.mkdir(parents=True)
             for name in names:
                 path = directory / name
                 path.write_text('#!/bin/sh\nexit 0\n')
                 path.chmod(0o755)
         subprocess.run(['bash', str(ROOT / 'scripts/package-release.sh'), self.TAG,
-                        target, str(self.dist)], cwd=repo, check=True, capture_output=True)
+                        target, str(self.dist)], cwd=repo, check=True, capture_output=True,
+                       env=dict(os.environ, CARGO_TARGET_DIR=str(target_dir)))
         archive = self.dist / f'harw-{self.TAG}-{target}.tar.gz'
         with tarfile.open(archive) as tar:
             for name in self.LINUX_BINARIES | {self.LAYOUT}:
@@ -239,27 +241,33 @@ class MakePackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
             cargo = repo / 'fixture-cargo'
+            bindir = repo / 'install bin'
             cargo.write_text('''#!/usr/bin/env python3
-import pathlib, sys
+import os, pathlib, sys
 args = sys.argv[1:]
 profile = args[args.index('--profile') + 1] if '--profile' in args else 'release'
 for index, arg in enumerate(args):
     if arg == '--bin':
-        path = pathlib.Path('target') / profile / args[index + 1]
+        path = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / profile / args[index + 1]
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('#!/bin/sh\\nexit 0\\n')
         path.chmod(0o755)
 ''')
             cargo.chmod(0o755)
-            subprocess.run(
+            result = subprocess.run(
                 ['make', '--no-print-directory', '-f', str(ROOT / 'Makefile'), 'install',
-                 f'CARGO={cargo}', f'BINDIR={repo / "bin"}', f'HARW_HOME={repo / "home"}',
+                 f'CARGO={cargo}', f'BINDIR={bindir}', f'HARW_HOME={repo / "home"}',
+                 f'CARGO_TARGET_DIR={repo / "custom target"}',
                  'HARW_VERSION=9.9.9', 'HARW_HOST_TARGET=x86_64-unknown-linux-gnu',
-                 'HOST_IS_ANDROID='], cwd=repo, capture_output=True, text=True, check=True)
+                 'HOST_IS_ANDROID='], cwd=repo, capture_output=True, text=True, check=True,
+                env=dict(os.environ, PATH=f'{bindir}:' + os.environ['PATH']))
+            self.assertNotIn('is not on your PATH', result.stdout)
             for name in ('harw-cloud-files', 'harw-terminal-launcher', 'harw-operator-command-launcher'):
-                helper = repo / 'bin' / name
+                helper = bindir / name
                 self.assertTrue(helper.is_file(), f'make install omitted {name}')
                 self.assertTrue(os.access(helper, os.X_OK))
+            self.assertTrue((bindir / 'harw-agent-runner').is_file())
+            self.assertTrue((repo / 'home/bin/.runners/x86_64-unknown-linux-gnu/9.9.9/harw-agent-runner').is_file())
 
 
 class MirrorTests(BundleTests):
