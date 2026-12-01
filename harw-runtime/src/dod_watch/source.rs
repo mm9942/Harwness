@@ -5,7 +5,7 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
-use harw_dod_client::findings::VerifiedFindingsExport;
+use harw_dod_client::findings::{VerifiedExportTail, VerifiedFindingsExport};
 use harw_dod_client::{FindingsTail, MAX_TAIL_BYTES, SYSTEM_EXPORT_DIR};
 use harw_types::HostId;
 use serde::{Deserialize, Serialize};
@@ -59,10 +59,11 @@ impl DodSystemSource {
 
     /// Check the source identity and read a bounded export tail. A verified absent
     /// export is returned as `None`. A foreign record invalidates the batch.
-    pub fn tail(&self, now: OffsetDateTime) -> io::Result<Option<FindingsTail>> {
-        match self.export.read_tail(MAX_TAIL_BYTES, now) {
+    pub fn tail(&self, now: OffsetDateTime) -> io::Result<Option<VerifiedExportTail>> {
+        match self.export.read_checked(MAX_TAIL_BYTES, now) {
             Ok(tail)
                 if tail
+                    .tail
                     .lines
                     .iter()
                     .all(|line| line.host == self.identity.host) =>
@@ -183,7 +184,10 @@ mod tests {
     {
         let temp = tempfile::tempdir()?;
         let uid = temp.path().metadata()?.uid();
-        let now = OffsetDateTime::now_utc();
+        let now = OffsetDateTime::parse(
+            "2026-12-01T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )?;
         let source =
             DodSystemSource::open_verified(temp.path(), uid, HostId::try_from_str("host-a")?)?;
         assert!(source.verified_empty()?);

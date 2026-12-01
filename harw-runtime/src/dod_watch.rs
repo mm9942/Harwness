@@ -12,7 +12,7 @@ use self::source::SourceIdentity;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt as _, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,9 +20,7 @@ use std::time::{Duration, Instant};
 use harw_core_bridge::security_verdict::{
     ObservedVerdictSink, VerdictAcceptError, VerdictBinding, accept_security_verdict,
 };
-use harw_dod_client::{
-    FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsTail,
-};
+use harw_dod_client::{FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsTail};
 use harw_dod_dispatch::{
     AskAnswer, AskTicket, DispatchAction, DispatchConfig, DispatchFinding, DispatchState,
     Dispatcher, Hardness, Severity, TriageFingerprint, TriageJob, TriageOutcome,
@@ -389,7 +387,7 @@ struct Namespace {
     root: File,
     lock: File,
     dod_name: &'static str,
-    host_global: bool,
+    admin_uid: Option<u32>,
 }
 fn private(dir: &File) -> io::Result<()> {
     ensure_owned_directory(dir)?;
@@ -407,26 +405,31 @@ impl Namespace {
         if mkdir_at(home.as_fd(), Path::new("dod"), 0o700)? {
             home.sync_all()?;
         }
-        Self::claim_root(home_path, home, "dod", false)
+        Self::claim_root(home_path, home, "dod", None)
     }
 
-    fn claim_installed() -> io::Result<(Self, bool)> {
+    fn claim_installed(sentinel_uid: u32) -> io::Result<(Self, bool)> {
         for path in ["/", "/var", "/var/lib", HOST_PARENT] {
             source::check_directory(Path::new(path), 0)?;
         }
         let home_path = PathBuf::from(HOST_PARENT);
         let home = File::from(open_dir_nofollow(&home_path)?);
-        Self::claim_root(home_path, home, HOST_OWNER, true)
+        let service = open_dir_at(home.as_fd(), Path::new(HOST_OWNER))?;
+        let owner_uid = service.metadata()?.uid();
+        if owner_uid == 0 || owner_uid == sentinel_uid {
+            return Err(invalid());
+        }
+        Self::claim_root(home_path, home, HOST_OWNER, Some(0))
     }
 
     fn claim_root(
         home_path: PathBuf,
         home: File,
         dod_name: &'static str,
-        host_global: bool,
+        admin_uid: Option<u32>,
     ) -> io::Result<(Self, bool)> {
         let dod = open_dir_at(home.as_fd(), Path::new(dod_name))?;
-        if host_global {
+        if admin_uid.is_some() {
             private(&dod)?;
         } else {
             ensure_owned_directory(&dod)?;
@@ -434,15 +437,23 @@ impl Namespace {
         let created = mkdir_at(dod.as_fd(), Path::new(ROOT), 0o700)?;
         let root = open_dir_at(dod.as_fd(), Path::new(ROOT))?;
         private(&root)?;
-        let mode = if created {
-            OpenMode {
-                read: true,
-                ..OpenMode::write_create_new(0o600)
+        let create = OpenMode {
+            read: true,
+            ..OpenMode::write_create_new(0o600)
+        };
+        let lock_path = Path::new(LOCK);
+        let lock = if created || admin_uid.is_some() {
+            match open_beneath(root.as_fd(), lock_path, create) {
+                Err(error)
+                    if admin_uid.is_some() && error.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    open_beneath(root.as_fd(), lock_path, OpenMode::read_write())?
+                }
+                result => result?,
             }
         } else {
-            OpenMode::read_write()
+            open_beneath(root.as_fd(), lock_path, OpenMode::read_write())?
         };
-        let lock = open_beneath(root.as_fd(), Path::new(LOCK), mode)?;
         lock.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => {
                 io::Error::new(io::ErrorKind::WouldBlock, "DoD owner already active")
@@ -456,20 +467,51 @@ impl Namespace {
             root,
             lock,
             dod_name,
-            host_global,
+            admin_uid,
         };
         ns.confirm()?;
-        if created {
+        if created || admin_uid.is_some() {
             ns.lock.sync_all()?;
             ns.root.sync_all()?;
             ns.dod.sync_all()?;
         }
-        Ok((ns, created))
+        let uninitialized = if admin_uid.is_some() {
+            !ns.sealed()?
+                && harw_fsutil::entry_type_at(ns.root.as_fd(), Path::new(STATE))?.is_none()
+        } else {
+            created
+        };
+        Ok((ns, uninitialized))
+    }
+
+    fn sealed(&self) -> io::Result<bool> {
+        match self.lock.metadata()?.len() {
+            0 => Ok(false),
+            1 => {
+                let mut marker = [0];
+                self.lock.read_exact_at(&mut marker, 0)?;
+                if marker == *b"1" {
+                    Ok(true)
+                } else {
+                    Err(invalid())
+                }
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    fn seal_initial_checkpoint(&self) -> io::Result<()> {
+        self.confirm()?;
+        if !self.sealed()? {
+            self.lock.write_all_at(b"1", 0)?;
+            self.lock.sync_all()?;
+        }
+        Ok(())
     }
 
     fn confirm(&self) -> io::Result<()> {
-        if self.host_global {
-            source::check_directory(&self.home_path, 0)?;
+        if let Some(admin_uid) = self.admin_uid {
+            source::check_directory(&self.home_path, admin_uid)?;
             private(&self.dod)?;
         } else {
             ensure_owned_directory(&self.home)?;
@@ -624,7 +666,11 @@ fn initialize(
     let (mut header, dispatcher) = if let Some(legacy) = legacy {
         let (mut header, dispatcher) = legacy.load(uid, config)?;
         let now = OffsetDateTime::now_utc();
-        let tail = source.tail(now)?.unwrap_or_default();
+        let capture = source.tail(now)?.unwrap_or_default();
+        if capture.unstable {
+            return Err(invalid());
+        }
+        let tail = capture.tail;
         if let Some(cursor) = &header.ingest {
             if !tail
                 .lines
@@ -689,6 +735,7 @@ struct Live {
     header: Header,
     dispatcher: Dispatcher,
     last_poll: Option<Instant>,
+    egress_ready: bool,
     poisoned: bool,
 }
 
@@ -721,6 +768,15 @@ impl Live {
             },
         );
     }
+}
+
+/// Public status when the installed Sentinel egress policy cannot be established.
+pub const EGRESS_UNAVAILABLE: &str = "notify only: trusted Sentinel triage egress unavailable";
+
+/// Whether the installed, root-trusted Sentinel active profile permits triage egress.
+#[must_use]
+pub fn triage_egress_ready() -> bool {
+    harw_dod_client::read_system_config(None).is_ok_and(|report| report.allows_triage_egress())
 }
 
 /// Production triage availability for one installed owner lease.
@@ -765,13 +821,11 @@ impl DodWatch {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             _ => return Err(invalid()),
         };
-        let (ns, created) = Namespace::claim_installed()?;
+        let (ns, created) = Namespace::claim_installed(uid)?;
         let owner_uid = ns.dod.metadata()?.uid();
-        if owner_uid == 0
-            || owner_uid == uid
-            || legacy
-                .as_ref()
-                .is_some_and(|ns| ns.dod.metadata().map_or(true, |m| m.uid() != owner_uid))
+        if legacy
+            .as_ref()
+            .is_some_and(|ns| ns.dod.metadata().map_or(true, |m| m.uid() != owner_uid))
         {
             return Err(invalid());
         }
@@ -780,6 +834,8 @@ impl DodWatch {
             ..config()
         };
         let (header, dispatcher) = initialize(&ns, created, legacy.as_ref(), &source, config)?;
+        ns.seal_initial_checkpoint()?;
+        let egress_ready = matches!(&route, DodRoute::Triage(_)) && triage_egress_ready();
         let owner = Self {
             ns,
             _legacy: legacy,
@@ -792,6 +848,7 @@ impl DodWatch {
                 header,
                 dispatcher,
                 last_poll: None,
+                egress_ready,
                 poisoned: false,
             }),
         };
@@ -800,11 +857,7 @@ impl DodWatch {
             let now = OffsetDateTime::now_utc();
             if let (Ok(tail), Ok(health)) = (source.tail(now), source.health(now)) {
                 let current = tail.is_some() && health.is_some();
-                owner.ingest_with_source(
-                    tail.unwrap_or_default(),
-                    now.unix_timestamp(),
-                    current,
-                )?;
+                owner.ingest_capture(tail.unwrap_or_default(), now.unix_timestamp(), current)?;
             }
         }
         Ok(owner)
@@ -833,9 +886,16 @@ impl DodWatch {
                 header,
                 dispatcher,
                 last_poll: None,
+                egress_ready: true,
                 poisoned: false,
             }),
         })
+    }
+
+    /// The descriptor-pinned export shared by the read-only operator ports.
+    #[must_use]
+    pub fn system_source(&self) -> Option<&DodSystemSource> {
+        self.source.as_ref()
     }
 
     /// Verified verdicts written by this host owner.
@@ -860,14 +920,38 @@ impl DodWatch {
         let source = self.source.as_ref().ok_or_else(invalid)?;
         let now = OffsetDateTime::now_utc();
         let health = source.health(now)?;
-        let tail = source.tail(now)?;
-        let fresh = tail.is_some() && health.is_some();
-        let tail = tail.unwrap_or_default();
-        self.ingest_with_source(tail.clone(), now.unix_timestamp(), fresh)?;
-        if !fresh {
-            return Ok(Vec::new());
+        let capture = source.tail(now)?;
+        let fresh = capture.as_ref().is_some_and(|capture| !capture.unstable) && health.is_some();
+        let capture = capture.unwrap_or_default();
+        let snapshot = fresh.then(|| source.snapshot(capture.tail.clone(), health, now));
+        let egress_ready = matches!(&self.route, DodRoute::Triage(_)) && triage_egress_ready();
+        self.live.lock().map_err(|_| invalid())?.egress_ready = egress_ready;
+        self.ingest_capture(capture, now.unix_timestamp(), fresh)?;
+        match snapshot {
+            Some(snapshot) => self.prepare(snapshot, now.unix_timestamp()),
+            None => Ok(Vec::new()),
         }
-        self.prepare(source.snapshot(tail, health, now), now.unix_timestamp())
+    }
+
+    fn ingest_capture(
+        &self,
+        capture: harw_dod_client::findings::VerifiedExportTail,
+        now: i64,
+        current: bool,
+    ) -> io::Result<()> {
+        if !capture.unstable {
+            return self.ingest_with_source(capture.tail, now, current);
+        }
+        let mut live = self.live.lock().map_err(|_| invalid())?;
+        live.last_poll = None;
+        if live.poisoned {
+            return Err(invalid());
+        }
+        self.ns.confirm()?;
+        if live.header.mark_gap(now, "unstable-export") {
+            self.persist(&mut live)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -965,6 +1049,7 @@ impl DodWatch {
                 .iter()
                 .any(|row| row.disposition.is_none() && row.line.finding_id == line.finding_id);
             let routed = current
+                && live.egress_ready
                 && (matches!(self.route, DodRoute::Triage(_)) || self.source.is_none())
                 && !duplicate_id;
             let id = line.finding_id.clone();
@@ -985,7 +1070,16 @@ impl DodWatch {
                 .canonical_rule_id(&line.rule_id)
                 .unwrap_or(harw_dod_dispatch::UNKNOWN_RULE);
             let unattributed = line.dispatch.is_none();
-            live.header.progress.enqueue(position.clone(), line);
+            let gap_before = match &live.header.ingest {
+                Some(old) if old.instance == position.instance => {
+                    old.seq.checked_add(1) != Some(position.seq)
+                }
+                _ => position.seq != 1,
+            };
+            if gap_before {
+                live.header.mark_gap(now, "cursor-gap");
+            }
+            live.header.progress.enqueue(position.clone(), line, gap_before);
             if let Some(finding) = finding {
                 let actions = live.dispatcher.offer(finding, now);
                 live.header.record_actions(now, Some(id.as_str()), &actions);
@@ -1016,16 +1110,6 @@ impl DodWatch {
                     } else {
                         Disposition::Notice
                     });
-                }
-            }
-            if let Some(old) = &live.header.ingest {
-                let continuous = if old.instance == position.instance {
-                    old.seq.checked_add(1) == Some(position.seq)
-                } else {
-                    position.seq == 1
-                };
-                if !continuous {
-                    live.header.mark_gap(now, "cursor-gap");
                 }
             }
             live.header.ingest = Some(position);
@@ -1136,7 +1220,7 @@ impl DodWatch {
         snapshot: &harw_ops::dod::DodSnapshot,
         now: i64,
     ) -> Option<Work> {
-        if !matches!(self.route, DodRoute::Triage(_)) {
+        if !live.egress_ready || !matches!(self.route, DodRoute::Triage(_)) {
             return None;
         }
         let line = live.header.progress.representative(&job)?.clone();
@@ -1204,23 +1288,32 @@ impl DodWatch {
     }
 
     async fn execute(&self, work: Work, cancel: CancelToken) -> Finished {
-        let result = if let DodRoute::Triage(spawner) = &self.route {
-            let request = spawner.run(&work.job, work.context.clone(), cancel.clone());
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err("triage cancelled"),
-                answer = tokio::time::timeout_at(work.deadline, request) => match answer {
-                    Ok(reply) => reply,
-                    Err(_) => {
-                        cancel.cancel(CancelReason::Budget);
-                        Err("triage deadline exhausted")
-                    }
-                },
+        let request = async {
+            let DodRoute::Triage(spawner) = &self.route else {
+                return Err("triage route unavailable");
+            };
+            if self.source.is_some()
+                && !tokio::task::spawn_blocking(triage_egress_ready).await.unwrap_or(false)
+            {
+                return Err(EGRESS_UNAVAILABLE);
             }
-        } else {
-            Err("triage route unavailable")
+            spawner.run(&work.job, work.context.clone(), cancel.clone()).await
         };
-        let retry = result.is_err() && !cancel.is_cancelled() && work.attempt.count < 2;
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err("triage cancelled"),
+            answer = tokio::time::timeout_at(work.deadline, request) => match answer {
+                Ok(reply) => reply,
+                Err(_) => {
+                    cancel.cancel(CancelReason::Budget);
+                    Err("triage deadline exhausted")
+                }
+            },
+        };
+        let retry = result.is_err()
+            && result.as_ref().err() != Some(&EGRESS_UNAVAILABLE)
+            && !cancel.is_cancelled()
+            && work.attempt.count < 2;
         Finished {
             work,
             result,
@@ -1246,7 +1339,7 @@ impl DodWatch {
         {
             return Err(invalid());
         }
-        if retry && Self::current(&live) && tokio::time::Instant::now() < work.deadline {
+        if retry && live.egress_ready && Self::current(&live) && tokio::time::Instant::now() < work.deadline {
             let existing = live
                 .header
                 .progress
@@ -1519,12 +1612,12 @@ impl DodWatch {
     /// Operator-readable route and owner status for read-only surfaces.
     #[must_use]
     pub fn route_status(&self) -> &'static str {
-        if !self.ready() {
-            return "observation source or durable owner unavailable";
-        }
-        match &self.route {
-            DodRoute::Notify(reason) => reason,
-            DodRoute::Triage(_) => "explicit triage route available",
+        match (&self.route, self.live.lock()) {
+            (_, Ok(live)) if !Self::current(&live) => "observation source or durable owner unavailable",
+            (DodRoute::Notify(reason), Ok(_)) => reason,
+            (DodRoute::Triage(_), Ok(live)) if live.egress_ready => "explicit triage route available",
+            (DodRoute::Triage(_), Ok(_)) => EGRESS_UNAVAILABLE,
+            (_, Err(_)) => "observation source or durable owner unavailable",
         }
     }
 
@@ -1566,7 +1659,7 @@ impl DodWatch {
         if !Self::current(&live)
             || self.source.as_ref().is_none_or(|source| {
                 source.health(sampled).ok().flatten().is_none()
-                    || source.tail(sampled).ok().flatten().is_none()
+                    || source.tail(sampled).ok().flatten().is_none_or(|capture| capture.unstable)
             })
         {
             return Err(denied());
@@ -1691,6 +1784,42 @@ mod tests {
     }
 
     #[test]
+    fn fixed_owner_recovers_interrupted_initialization_and_refuses_deleted_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host_parent = tempfile::tempdir()?;
+        let admin = host_parent.path().metadata()?.uid();
+        let owner = host_parent.path().join(HOST_OWNER);
+        let mut builder = fs::DirBuilder::new();
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700).create(owner)?;
+        let claim = || {
+            Namespace::claim_root(
+                host_parent.path().to_path_buf(),
+                File::from(open_dir_nofollow(host_parent.path())?),
+                HOST_OWNER,
+                Some(admin),
+            )
+        };
+        let (first, needs_initial_checkpoint) = claim()?;
+        assert!(needs_initial_checkpoint);
+        assert!(matches!(claim(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        drop(first);
+        let (interrupted, needs_initial_checkpoint) = claim()?;
+        assert!(needs_initial_checkpoint);
+        let header = Header::fresh(12345);
+        let dispatcher = Dispatcher::new(config())?;
+        interrupted.save(&header, &dispatcher)?;
+        interrupted.seal_initial_checkpoint()?;
+        let state = interrupted.root_path().join(STATE);
+        drop(interrupted);
+        fs::remove_file(state)?;
+        let (restored, needs_initial_checkpoint) = claim()?;
+        assert!(!needs_initial_checkpoint);
+        assert!(restored.load(12345, config()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn exclusive_owner_restores_exact_question_and_receipt()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
@@ -1772,6 +1901,42 @@ mod tests {
     }
 
     #[test]
+    fn terminal_prefix_never_crosses_a_missing_sequence_across_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let owner = fixture(temp.path())?;
+        let notice = |number| -> io::Result<FindingLine> {
+            let mut row = line(number, 4)?;
+            row.dispatch = None;
+            Ok(row)
+        };
+        owner.ingest(tail(Vec::new()), 100)?;
+        owner.ingest(tail(vec![notice(1)?, notice(3)?]), 101)?;
+        let query = wire::SnapshotRequest { include_inbox: true, ..Default::default() };
+        let page = owner.inbox_query(101, &query, true, None)?;
+        assert!(page.coverage_gap);
+        assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
+        assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(3));
+        drop(owner);
+
+        let owner = fixture(temp.path())?;
+        owner.ingest(tail(vec![notice(3)?, notice(4)?]), 102)?;
+        let page = owner.inbox_query(102, &query, true, None)?;
+        assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
+        assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(4));
+
+        let mut restarted = notice(1)?;
+        restarted.instance = Some("b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291".into());
+        owner.ingest(tail(vec![notice(4)?, restarted]), 103)?;
+        let page = owner.inbox_query(103, &query, true, None)?;
+        let cursor = page.terminal_committed.ok_or_else(invalid)?;
+        assert_eq!(cursor.instance, "b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291");
+        assert_eq!(cursor.sequence, 1);
+        assert!(page.coverage_gap);
+        Ok(())
+    }
+
+    #[test]
     fn missing_initial_export_does_not_skip_first_new_finding()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
@@ -1782,6 +1947,34 @@ mod tests {
         let inbox = owner.inbox(101)?;
         assert!(inbox.source_current && !inbox.coverage_gap);
         assert_eq!(inbox.questions.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unstable_capture_holds_owner_cursor_until_stable_overlap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let owner = fixture(dir.path())?;
+        owner.ingest(tail(vec![line(4, 4)?]), 100)?;
+        assert!(owner.ready());
+        let before = owner.live.lock().map_err(|_| invalid())?.header.ingest.clone();
+        let recovered = tail(vec![line(4, 4)?, line(5, 4)?]);
+        owner.ingest_capture(
+            harw_dod_client::findings::VerifiedExportTail {
+                tail: recovered.clone(),
+                unstable: true,
+            },
+            101,
+            false,
+        )?;
+        let state = owner.live.lock().map_err(|_| invalid())?;
+        assert_eq!(state.header.ingest, before);
+        assert!(state.header.coverage_gap);
+        drop(state);
+        assert!(!owner.ready());
+        owner.ingest(recovered, 102)?;
+        assert!(owner.ready());
+        assert_eq!(owner.live.lock().map_err(|_| invalid())?.header.ingest.as_ref().map(|cursor| cursor.seq), Some(5));
         Ok(())
     }
 
@@ -2052,6 +2245,7 @@ mod tests {
             ..wire::SnapshotRequest::default()
         };
         let visible = restored.inbox_query(101, &query, true, Some(ACTOR))?;
+        assert!(!visible.source_current);
         assert_eq!(
             visible
                 .receipt

@@ -128,6 +128,15 @@ impl DodTriageSpawner {
         snapshot: DodSnapshot,
         cancel: CancelToken,
     ) -> Result<String, &'static str> {
+        let incomplete = snapshot
+            .findings
+            .as_ref()
+            .is_some_and(|tail| tail.truncated);
+        let degraded = snapshot
+            .status
+            .health
+            .as_ref()
+            .is_some_and(|health| health.degraded_sensors() > 0);
         let service = Arc::new(DodService::new(Arc::new(CapturedSnapshot(snapshot))));
         let tools = read_tools(Some(service));
         let specs = tools.tools();
@@ -154,7 +163,18 @@ impl DodTriageSpawner {
             fragments: Vec::new(),
         };
         let mut history = ConversationHistory::new();
-        history.push_user_text(job.template());
+        let mut template = job.template();
+        if incomplete {
+            template.push_str(
+                "\nTrusted source context: the retained export window has incomplete coverage.",
+            );
+        }
+        if degraded {
+            template.push_str(
+                "\nTrusted source context: the recent health report lists degraded sensors.",
+            );
+        }
+        history.push_user_text(template);
         let mut remaining = u64::from(self.max_tokens);
         let mut calls_left = MAX_CALLS;
         for _ in 0..=MAX_CALLS {

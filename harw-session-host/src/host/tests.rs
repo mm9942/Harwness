@@ -1553,3 +1553,86 @@ async fn session_file_requires_steering_and_a_canonical_message_in_the_reader_se
     assert!(observer.file_read(FileReadParams { session_id: different, ..wanted }).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers() -> TestResult {
+    use harw_protocol::{dod, session_wire::features};
+    use harw_types::{AuthStrength, FindingId, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
+    use std::sync::atomic::AtomicBool;
+
+    let fx = fixture()?;
+    let source_current = Arc::new(AtomicBool::new(false));
+    let key = [0x12; 32];
+    let grant_text = format!("tenant-a phone-a node-a {}", "12".repeat(32));
+    let read = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("read grant")?;
+    let answer = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("answer grant")?;
+    let actor = answer.answer_actor();
+    let epoch = FindingId::new().to_string();
+    let request_id = FindingId::new().to_string();
+    let receipt = dod::AnswerReceipt {
+        request: dod::AnswerRequest {
+            request_id: request_id.clone(),
+            ticket: dod::QuestionTicket {
+                owner_epoch: epoch.clone(), finding_id: FindingId::new().to_string(),
+                record_digest: "ab".repeat(32), revision: 1,
+            },
+            answer: dod::TriageAnswer::AllowCurrent,
+        },
+        accepted_unix: 1,
+        disposition: dod::AnswerDisposition::SkippedCurrentTriage,
+    };
+    let reader = {
+        let source_current = Arc::clone(&source_current);
+        let actor = actor.clone();
+        Arc::new(move |request: dod::SnapshotRequest, options: crate::dod_read::DodReadOptions| {
+            let current = source_current.load(Ordering::Acquire);
+            let receipt = (request.receipt_request_id.as_ref() == Some(&receipt.request.request_id)
+                && options.actor.as_ref() == Some(&actor)).then(|| receipt.clone());
+            Ok(dod::Snapshot {
+                as_of_unix: 2, source: dod::ExportSource::System, installed: true,
+                warden: dod::WardenState::Unknown, health: dod::ReadState::Missing,
+                health_written_unix: None, health_stale: None, sensors: Vec::new(), probes: None,
+                findings_state: dod::ReadState::Missing, findings_complete: false, verified_empty: false,
+                owner_status: Some(if current { "source current" } else { "source unavailable" }.into()),
+                findings: Vec::new(), verdicts: None, feed_head: None, feed: None,
+                inbox: request.include_inbox.then(|| dod::InboxPage {
+                    owner_epoch: epoch.clone(), source_current: current, coverage_gap: false,
+                    skipped_unattributed: 0, queued: 0, in_flight: 0, pending_total: 0,
+                    as_of_unix: 2, questions: Vec::new(), recent_answers: Vec::new(),
+                    journal: None, question_next: None, question_gap: false, receipt,
+                    answer_scope: None, terminal_committed: None, terminal: Vec::new(),
+                }),
+            })
+        })
+    };
+    let answer_provider: crate::dod_read::DodAnswerProvider = Arc::new(|_, _, _|
+        Err(PortError::Denied("verified source unavailable".into())));
+    fx.host.install_dod_owner(read, reader, true, Some((answer, answer_provider)))?;
+    let mut identity = scoped(912, PermissionTier::Owner, &TenantId::try_from_str("tenant-a")?);
+    identity.principal = Principal::trusted_ingress(PrincipalKind::Human, "device:phone-a", IngressSurface::Gateway, PermissionTier::Owner);
+    identity.device = Some(DeviceId::try_from_str("phone-a")?);
+    identity.authenticated_node = Some(NodeId::try_from_str("node-a")?);
+    identity.authenticated_key_fingerprint = Some(key);
+    identity.zone = TrustZone::Remote;
+    identity.strength = AuthStrength::MutualTls;
+    let mut connection = fx.host.connect(identity)?;
+    // The pinned Onion witness supplies this current-identity guard after admission.
+    connection.dod_read_current = Some(Arc::new(|| true));
+    let requested = [features::DOD_READ_V1, features::DOD_INBOX_V1, features::DOD_INBOX_PAGES_V1, features::DOD_ANSWER_V1];
+    let hello = connection.hello(HelloParams {
+        client_label: "dod-source-recovery".into(), wire_minor: dod::WIRE_MINOR,
+        features: requested.iter().map(|name| (*name).to_owned()).collect(), requested_caps: None,
+    }).await?;
+    assert!(requested.iter().all(|feature| hello.features.iter().any(|name| name == feature)));
+    let query = dod::SnapshotRequest { include_inbox: true, receipt_request_id: Some(request_id.clone()), ..dod::SnapshotRequest::default() };
+    let stale = connection.dod_snapshot(query).await?.inbox.ok_or("stale inbox")?;
+    assert!(!stale.source_current);
+    assert_eq!(stale.answer_scope.as_deref(), Some(actor.as_str()));
+    assert_eq!(stale.receipt.as_ref().map(|row| row.request.request_id.as_str()), Some(request_id.as_str()));
+    source_current.store(true, Ordering::Release);
+    let recovered = connection.dod_snapshot(dod::SnapshotRequest { include_inbox: true, ..dod::SnapshotRequest::default() }).await?
+        .inbox.ok_or("recovered inbox")?;
+    assert!(recovered.source_current);
+    assert_eq!(recovered.answer_scope.as_deref(), Some(actor.as_str()));
+    Ok(())
+}

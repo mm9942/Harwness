@@ -438,7 +438,8 @@ pub struct InboxPage {
     /// Opaque identifier of the currently authorized exact answer scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_scope: Option<String>,
-    /// Terminal source position, independent of routing and journal cursors.
+    /// Contiguous terminal source position, independent of routing and journal cursors.
+    /// After a coverage gap, exact retained outcomes may be newer than this prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_committed: Option<FeedCursor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -477,10 +478,10 @@ impl InboxPage {
                 .is_some_and(|cursor| !cursor.valid())
             || self.terminal.len() > MAX_RECENT_DISPATCH
             || self.terminal.iter().any(|row| !row.valid())
-            || self
+            || (!self.coverage_gap && self
                 .terminal
                 .last()
-                .is_some_and(|row| self.terminal_committed.as_ref() != Some(&row.position))
+                .is_some_and(|row| self.terminal_committed.as_ref() != Some(&row.position)))
         {
             return Err(invalid());
         }

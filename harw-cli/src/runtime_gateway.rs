@@ -514,11 +514,14 @@ pub(crate) fn mount_dod_watch(
     profile: &Path,
     metrics: Arc<harw_observe::DispatchMetrics>,
 ) -> Result<Option<Arc<harw_runtime::dod_watch::DodWatch>>, String> {
-    use harw_runtime::dod_watch::{DodTriageSpawner, DodWatch};
+    use harw_runtime::dod_watch::{DodTriageSpawner, DodWatch, EGRESS_UNAVAILABLE, triage_egress_ready};
     let mut config = harw_config::discover_config(&[home.to_path_buf(), profile.to_path_buf()])
         .map_err(|error| error.to_string())?;
     let dod = config.dod.clone();
     let Some(route) = dod_route(&dod, || {
+        if !triage_egress_ready() {
+            return Err(EGRESS_UNAVAILABLE);
+        }
         let provider = config
             .dod
             .triage

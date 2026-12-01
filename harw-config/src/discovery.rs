@@ -1348,6 +1348,12 @@ fn merge_trusted_dod(trusted: &mut DodSection, layer: DodSection, table: &toml::
     if field_present(table, &["dispatch", "owner"]) {
         trusted.dispatch.owner = dispatch.owner;
     }
+    if field_present(table, &["dispatch", "local_read"]) {
+        trusted.dispatch.local_read = dispatch.local_read;
+    }
+    if field_present(table, &["dispatch", "local_answer"]) {
+        trusted.dispatch.local_answer = dispatch.local_answer;
+    }
 }
 
 /// Rolle der Ebene, aus der eine `[dod]`-Untertabelle verworfen wird; bestimmt

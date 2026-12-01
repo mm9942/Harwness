@@ -96,8 +96,8 @@ pub struct FindingsSince {
     /// New lines in file order, oldest first.
     pub lines: Vec<FindingLine>,
     /// `true` when lines between the cursor and [`lines`](Self::lines) may
-    /// have been lost (rotation, unobserved restart); `lines` then holds the
-    /// whole tail, already processed lines included.
+    /// have been lost. Rotation and unobserved restart can return the whole
+    /// tail. An unstable verified capture holds the supplied cursor for retry.
     pub gap: bool,
     /// Where to continue: the position of the last v3 line read, else the
     /// cursor that was given.
@@ -499,6 +499,59 @@ mod trusted_export_tests {
     use time::OffsetDateTime;
 
     use crate::findings::{MAX_TAIL_BYTES, VerifiedFindingsExport};
+
+    #[test]
+    fn automatic_export_surfaces_torn_records_without_admitting_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let line = r#"{"finding_id":"legacy-1","host":"host-a","rule_id":"listener-new","severity":"high","summary":"fixture","observed_at":"1970-01-01T00:00:00Z"}"#;
+        fs::write(&path, line)?;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        let torn = export.read_tail(MAX_TAIL_BYTES, OffsetDateTime::UNIX_EPOCH)?;
+        assert!(torn.truncated && torn.lines.is_empty());
+        fs::write(&path, format!("{line}\n"))?;
+        let sealed = export.read_tail(MAX_TAIL_BYTES, OffsetDateTime::UNIX_EPOCH)?;
+        assert!(!sealed.truncated);
+        assert_eq!(sealed.lines.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_cursor_holds_on_invalid_newest_row_but_survives_retained_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let instance = "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d";
+        let line = format!(
+            r#"{{"schema_version":3,"finding_id":"5e1f0c2a-7b3d-4c9e-8f10-000100000001","host":"host-a","rule_id":"listener-new","severity":"high","summary":"fixture","observed_at":"1970-01-01T00:00:00Z","instance":"{instance}","seq":1}}"#
+        );
+        let cursor = crate::FindingsCursor {
+            instance: instance.into(),
+            seq: 1,
+        };
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        fs::write(&path, format!("{line}\n{{invalid}}\n"))?;
+        let unstable = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(unstable.unstable && unstable.tail.truncated);
+        assert_eq!(unstable.tail.lines.len(), 1);
+        let retry = export.read_since(Some(&cursor), MAX_TAIL_BYTES, now)?;
+        assert!(retry.gap && retry.lines.is_empty());
+        assert_eq!(retry.cursor, Some(cursor.clone()));
+
+        fs::write(&path, format!("{line}\n"))?;
+        fs::write(path.with_extension("jsonl.1"), "")?;
+        fs::write(path.with_extension("jsonl.2"), "")?;
+        let retained = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(!retained.unstable && retained.tail.truncated);
+        assert!(!export.read_since(Some(&cursor), MAX_TAIL_BYTES, now)?.gap);
+        fs::remove_file(path.with_extension("jsonl.1"))?;
+        assert!(export.read_checked(MAX_TAIL_BYTES, now)?.unstable);
+        Ok(())
+    }
 
     #[test]
     fn automatic_export_rejects_writable_files_and_replaced_directory()

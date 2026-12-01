@@ -481,16 +481,16 @@ pub fn run(
     // explicit, so a start failure ends the gateway with an error before any
     // other subsystem runs.
     let session_serve = session_socket.map(|socket| {
-        (
-            crate::session_serve::SessionServeConfig::for_profile(
-                &home,
-                &cwd,
-                &roots.profile,
-                socket,
-                std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
-            ),
-            Arc::clone(&session_model),
-        )
+        let local = crate::session_serve::SessionServeConfig::for_profile(
+            &home,
+            &cwd,
+            &roots.profile,
+            socket,
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        );
+        #[cfg(target_os = "linux")]
+        let local = local.with_local_dod(dod_watch.clone(), &config.dod.dispatch);
+        (local, Arc::clone(&session_model))
     });
 
     // Remote (own-cloud) session ingress: `[session_listener]` is global-only
