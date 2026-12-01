@@ -136,7 +136,7 @@ time = { version = "0.3.53", features = ["parsing"] }
 tempfile = { workspace = true }
 # `tests/remote_tools.rs`: `#[tokio::test]` über den entfernten Proxy und
 # `harw_tools::executor::ExecutionPlacement`/Spezifikationen der Test-Attrappen.
-tokio = { version = "1.53.0", features = ["rt", "macros"] }
+tokio = { version = "1.53.0", features = ["rt", "macros", "test-util"] }
 # `embedded.rs` tests: `compile_agent(..., now: OffsetDateTime, ...)`
 # (`harw-agent-dsl`), Version wie dort (kein `[workspace.dependencies]`-Eintrag).
 

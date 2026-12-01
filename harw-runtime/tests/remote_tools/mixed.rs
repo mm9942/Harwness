@@ -24,6 +24,9 @@ impl ModelProvider for Model {
     }
 }
 
+// These fake-wire cases exercise routing, catalog transitions and assembly.
+// Tokio's paused clock keeps synchronous fixture setup time out of the
+// three-second source confirmation window. The proxy tests exercise its expiry.
 struct ScopedGateway {
     tools: ScopedTools,
     calls: Arc<AtomicUsize>,
@@ -151,7 +154,7 @@ tool_calling = true
     Ok(fixture)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn mixed_registry_keeps_local_read_and_never_falls_back_after_revocation() -> TestResult {
     let fixture = configured_fixture()?;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -273,17 +276,17 @@ async fn assert_retired_catalog_snapshot_is_hidden(live_checks: usize) -> TestRe
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn source_retirement_after_catalog_snapshot_hides_the_scoped_tool() -> TestResult {
     assert_retired_catalog_snapshot_is_hidden(1).await
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn source_retirement_during_projection_hides_the_scoped_tool() -> TestResult {
     assert_retired_catalog_snapshot_is_hidden(2).await
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn duplicate_source_scoped_alias_fails_assembly() -> TestResult {
     let fixture = configured_fixture()?;
     let calls = Arc::new(AtomicUsize::new(0));
