@@ -497,7 +497,11 @@ async fn isolated_worker_refuses_bwrap_without_delegation_before_start() -> Test
 #[ignore = "needs an explicit nonroot disposable cgroup, executable staging root and trampoline"]
 async fn isolated_worker_binds_a_real_peer_on_a_delegated_host() -> TestResult {
     use harw_command::{HostPortOptions, JobCommandPort};
-    use std::{num::NonZeroU32, os::unix::fs::PermissionsExt as _, path::PathBuf};
+    use std::{
+        num::NonZeroU32,
+        os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _},
+        path::PathBuf,
+    };
     use tokio::{io::AsyncReadExt as _, net::UnixListener};
 
     let uid = rustix::process::geteuid().as_raw();
@@ -509,6 +513,7 @@ async fn isolated_worker_binds_a_real_peer_on_a_delegated_host() -> TestResult {
     let configured = |key| {
         std::env::var_os(key)
             .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
             .ok_or(TestError::Missing(key))
     };
     let delegated = configured("HARW_TEST_CGROUP_ROOT")?;
@@ -520,7 +525,10 @@ async fn isolated_worker_binds_a_real_peer_on_a_delegated_host() -> TestResult {
         .tempdir_in(&root)
         .map_err(ctx("private fixture"))?;
     let stage = fixture.path().join("stage");
-    std::fs::create_dir(&stage).map_err(ctx("stage directory"))?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(ctx("stage directory"))?;
     let socket = stage.join("broker.sock");
     let listener = UnixListener::bind(&socket).map_err(ctx("attempt socket"))?;
     let executable = stage.join("runner");
@@ -596,6 +604,24 @@ peer.recv(1)
             .and_then(|pid| u32::try_from(pid).ok())
             .and_then(NonZeroU32::new)
             .ok_or(TestError::Missing("worker PID"))?;
+        if worker.status.meta.pid == Some(pid.get())
+            || worker.status.meta.job_cgroup_path().is_none()
+        {
+            return Err(TestError::Unexpected(
+                "expected a dedicated cgroup and a peer distinct from the wrapper".to_owned(),
+            ));
+        }
+        let parent_network =
+            std::fs::metadata("/proc/self/ns/net").map_err(ctx("parent network namespace"))?;
+        let worker_network = std::fs::metadata(format!("/proc/{pid}/ns/net"))
+            .map_err(ctx("worker network namespace"))?;
+        if (parent_network.dev(), parent_network.ino())
+            == (worker_network.dev(), worker_network.ino())
+        {
+            return Err(TestError::Unexpected(
+                "worker shares the owner's network namespace".to_owned(),
+            ));
+        }
         let binding = manager
             .bind_isolated_worker_ipc(&worker.job_id, "owner", "child", pid)
             .ok_or(TestError::Missing(
@@ -618,12 +644,17 @@ peer.recv(1)
         .stop(&worker.job_id, Caller::Agent("owner"), JobSignal::Kill)
         .await
         .map_err(ctx("stop exact fixture job"))?;
-    let (binding, _stream) = proof.map_err(ctx("worker readiness deadline"))??;
+    let (binding, stream) = proof.map_err(ctx("worker readiness deadline"))??;
     tokio::time::timeout(LIMIT, binding.revoked())
         .await
         .map_err(ctx("worker revocation"))?;
     assert!(stopped.meta.state.is_terminal());
     assert!(!binding.is_live());
+    assert!(
+        binding
+            .while_live(|| stream.try_write(b"after stop"))
+            .is_none()
+    );
     Ok(())
 }
 
