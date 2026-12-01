@@ -552,11 +552,10 @@ fn parse_cli() -> (Cli, bool) {
     try_parse_cli_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
 }
 
-fn try_parse_cli_from(
-    args: impl IntoIterator<Item = OsString>,
-) -> Result<(Cli, bool), clap::Error> {
+fn try_parse_cli_from(args: impl IntoIterator<Item = OsString>) -> Result<(Cli, bool), clap::Error> {
     use clap::FromArgMatches;
     let mut command = cli::command();
+    let args = cli::attach_ambiguous_global_values(&command, args);
     let mut matches = command.try_get_matches_from_mut(args)?;
     let log_explicit = log_flag_explicit(&matches);
     Cli::from_arg_matches_mut(&mut matches)

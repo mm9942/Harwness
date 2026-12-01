@@ -17,12 +17,84 @@
 //! Subcommands nach oben; ohne eigene ID würde etwa ein positionales `model`
 //! eines Subcommands als globales `--model` erscheinen.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, ValueHint};
 use harw_extension_api::ApprovalMode;
 
 use super::values::{ApprovalParser, LogFilterParser, ModeParser};
+
+/// Preserve global option values which clap's root subcommand precedence
+/// would otherwise interpret as a command. An attached value has the same
+/// parser and validation as its separate spelling.
+pub(crate) fn attach_ambiguous_global_values(
+    command: &clap::Command,
+    args: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
+    let is_subcommand = |token: &OsString| {
+        command.find_subcommand(token).is_some()
+            || (token == "help" && !command.is_disable_help_subcommand_set())
+    };
+    let mut args = args.into_iter().peekable();
+    let mut normalized = Vec::new();
+    normalized.extend(args.next());
+    while let Some(mut token) = args.next() {
+        if token == "--" || is_subcommand(&token) {
+            normalized.push(token);
+            normalized.extend(args);
+            break;
+        }
+        if token
+            .to_str()
+            .and_then(|token| separate_value_option(command, token))
+            .is_some_and(|arg| {
+                arg.is_global_set()
+                    && arg.get_action().takes_values()
+                    && !arg.is_require_equals_set()
+                    && arg
+                        .get_num_args()
+                        .is_none_or(|range| range.min_values() == 1 && range.max_values() == 1)
+            })
+            && let Some(value) = args.next_if(&is_subcommand)
+        {
+            token.push("=");
+            token.push(value);
+        }
+        normalized.push(token);
+    }
+    normalized
+}
+
+/// Find an option which starts consuming a separate value at this token.
+/// A short flag group can end in such an option (for example `-vC`).
+fn separate_value_option<'a>(command: &'a clap::Command, token: &str) -> Option<&'a clap::Arg> {
+    if let Some(long) = token.strip_prefix("--") {
+        if long.contains('=') {
+            return None;
+        }
+        return command.get_arguments().find(|arg| {
+            arg.get_long() == Some(long)
+                || arg
+                    .get_all_aliases()
+                    .is_some_and(|aliases| aliases.contains(&long))
+        });
+    }
+
+    let mut letters = token.strip_prefix('-')?.chars().peekable();
+    while let Some(short) = letters.next() {
+        let arg = command.get_arguments().find(|arg| {
+            arg.get_short() == Some(short)
+                || arg
+                    .get_all_short_aliases()
+                    .is_some_and(|aliases| aliases.contains(&short))
+        })?;
+        if arg.get_action().takes_values() {
+            return letters.peek().is_none().then_some(arg);
+        }
+    }
+    None
+}
 
 /// Globale Flags, die hinter jedem Befehl angegeben werden dürfen.
 #[derive(Debug, Clone, Args)]
