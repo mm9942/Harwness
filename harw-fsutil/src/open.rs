@@ -311,6 +311,24 @@ pub fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// Opens a directory as a path-resolution anchor without following its final
+/// component. Intermediate components follow the same rules as
+/// [`open_dir_nofollow`]; use [`open_beneath`] for a confined relative descent.
+///
+/// Linux uses `O_PATH`, so this does not request directory-listing authority.
+/// The descriptor supports metadata and relative opens, not `readdir` or
+/// `fsync`. Other platforms use the readable directory fallback.
+///
+/// # Errors
+/// Refuses a symlink or non-directory final component and propagates open or
+/// metadata errors.
+pub fn open_dir_anchor_nofollow(path: &Path) -> io::Result<OwnedFd> {
+    let fd =
+        retry_on_intr(|| rustix::fs::openat(CWD, path, INTERMEDIATE_DIR_FLAGS, Mode::empty()))?;
+    ensure_directory(&fd)?;
+    Ok(fd)
+}
+
 /// Öffnet `rel` relativ zu `root`, ohne je einem Symlink zu folgen und ohne
 /// `root` zu verlassen.
 ///
@@ -1027,6 +1045,37 @@ mod tests {
             return Err(TestError::Unexpected("Err erwartet".into()));
         };
         expect_errno(&err, &[Errno::NOTDIR])
+    }
+
+    #[test]
+    fn directory_anchor_keeps_confined_reads_without_listing_authority() -> TestResult {
+        let tmp = fixture()?;
+        let anchor = open_dir_anchor_nofollow(tmp.path())?;
+        #[cfg(target_os = "linux")]
+        assert!(rustix::fs::fcntl_getfl(&anchor)?.contains(OFlags::PATH));
+        let file = open_beneath(
+            anchor.as_fd(),
+            Path::new("dir/inner.txt"),
+            OpenMode::read_only(),
+        )?;
+        assert_eq!(read_all(file)?, "inner");
+        for path in ["link_dir", "top.txt"] {
+            let Err(error) = open_dir_anchor_nofollow(&tmp.path().join(path)) else {
+                return Err(TestError::Unexpected(
+                    "directory anchor accepted a link or file".into(),
+                ));
+            };
+            expect_errno(&error, &[Errno::LOOP, Errno::NOTDIR])?;
+        }
+        assert!(
+            open_beneath(
+                anchor.as_fd(),
+                Path::new("link_dir/inner.txt"),
+                OpenMode::read_only()
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     /// Gemeinsame Prüfungen für beide `open_beneath`-Pfade.

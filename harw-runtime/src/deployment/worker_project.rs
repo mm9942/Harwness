@@ -14,7 +14,7 @@ use std::{
 
 use harw_authority::{Permission, SandboxSpec};
 use harw_core::child_backend::{ChildProjectGrant, ChildProjectRoot, ChildRunSpec};
-use harw_fsutil::{OpenMode, open_beneath, open_dir_nofollow};
+use harw_fsutil::{OpenMode, open_beneath, open_dir_anchor_nofollow};
 use harw_types::{ContentDigest, SessionId, ToolCallId, TurnId, cancel::CancelToken};
 use serde::{Deserialize, Serialize};
 
@@ -55,7 +55,7 @@ fn validate_relative(name: &str) -> io::Result<&Path> {
 }
 
 fn open_root(root: &Path) -> io::Result<File> {
-    let anchor = open_dir_nofollow(Path::new("/"))?;
+    let anchor = open_dir_anchor_nofollow(Path::new("/"))?;
     let relative = root
         .strip_prefix("/")
         .map_err(|_| refuse("workspace root is not absolute"))?;
