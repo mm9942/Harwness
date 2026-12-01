@@ -3032,6 +3032,7 @@ name = "harw-explorer"
 version = "0.10.0"
 dependencies = [
  "globset",
+ "harw-fsutil",
  "ignore",
  "infer",
  "serde",
@@ -4203,8 +4204,10 @@ dependencies = [
  "harw-macros",
  "harw-sandbox",
  "harw-tools",
+ "harw-types",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
