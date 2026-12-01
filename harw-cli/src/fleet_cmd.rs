@@ -1,6 +1,7 @@
 //! Explicit Linux composition for the provisioned Onion fleet control plane.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -174,9 +175,9 @@ impl FleetTrust for Trust {
         })
     }
 
-    fn worker_is_active(&self, binding: &PeerBinding) -> bool {
-        self.service_identity(binding, Role::Worker).is_some()
-            && self.netsec.active_epoch(&binding.node).is_some()
+    fn worker_epoch(&self, binding: &PeerBinding) -> Option<NonZeroU64> {
+        self.service_identity(binding, Role::Worker)?;
+        self.netsec.active_epoch(&binding.node)
     }
 }
 
@@ -395,9 +396,9 @@ fn provision_journal(
             HubStore::provision(&config.journal, state).map_err(|error| error.to_string())?;
         }
         (Role::Worker, None, Some(tenant), Some(previous)) => {
-            if !trust.worker_is_active(&binding) {
-                return Err("fleet worker provisioning requires active NetSec enrollment".into());
-            }
+            let epoch = trust
+                .worker_epoch(&binding)
+                .ok_or("fleet worker provisioning requires active NetSec enrollment")?;
             let tenant =
                 TenantId::try_from_str(tenant).map_err(|_| "invalid fleet worker tenant")?;
             let state = WorkerJournal::enrolled(
@@ -405,6 +406,7 @@ fn provision_journal(
                 tenant.as_str().into(),
                 binding,
                 previous,
+                epoch,
             )
             .map_err(|error| error.to_string())?;
             WorkerStore::provision(&config.journal, state).map_err(|error| error.to_string())?;

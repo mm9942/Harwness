@@ -362,6 +362,7 @@ impl FleetRuntime {
             if response.probe != probe
                 || response.endpoint != grant.endpoint
                 || response.role != grant.role
+                || (grant.role == Role::Worker && response.enrolled_hub.is_none())
             {
                 return Err(FleetError::Denied);
             }
@@ -393,9 +394,7 @@ impl FleetRuntime {
                         ..
                     }) = &probe
                     {
-                        if current.generation == 1 {
-                            state.record_enrollment(endpoint, enrolled)?;
-                        }
+                        state.record_enrollment(endpoint, enrolled)?;
                     }
                     Ok(revision)
                 })
@@ -643,12 +642,14 @@ impl FleetRuntime {
             self.with_hub(move |store, trust| {
                 store.update(|state| {
                     ingress.owner(trust, &actor)?;
-                    validate_grant(
-                        trust,
-                        state
-                            .current_role(Role::Worker, &worker)
-                            .ok_or(FleetError::Denied)?,
-                    )?;
+                    if !ack.worker.retire {
+                        validate_grant(
+                            trust,
+                            state
+                                .current_role(Role::Worker, &worker)
+                                .ok_or(FleetError::Denied)?,
+                        )?;
+                    }
                     state.record_adoption(&worker, &ack)
                 })
             })
@@ -747,11 +748,13 @@ impl FleetRuntime {
                     .with_worker(move |store, trust| {
                         store.read(|state| {
                             ingress.require_peer(trust, Role::HubCandidate, &peer)?;
-                            let hub = state.active_hub()?;
-                            if hub.endpoint != peer {
+                            let enrolled = state.enrollment()?;
+                            if enrolled.hub.endpoint != peer
+                                || trust.worker_epoch(state.local()) != Some(enrolled.epoch)
+                            {
                                 return Err(FleetError::Denied);
                             }
-                            Ok(hub.clone())
+                            Ok(enrolled)
                         })
                     })
                     .await?;
@@ -814,17 +817,30 @@ impl FleetRuntime {
                 &receipt.surrender.stage.transition,
             )
             .await?;
-        let grant: RoleGrant = self
+        let assignment: WorkerAssignment = self
             .call(&candidate, Role::HubCandidate, ASSIGNMENT_PATH, &receipt)
             .await?;
-        if grant.role != Role::Worker || &grant.endpoint != self.local() {
-            return Err(FleetError::Denied);
-        }
         self.with_worker(move |store, trust| {
             store.update(|state| {
                 ingress.require_peer(trust, Role::HubCandidate, &candidate)?;
-                validate_grant(trust, &grant)?;
-                state.adopt(&prior, &candidate, &surrender, &receipt, true)
+                if let Some(grant) = &assignment.grant {
+                    if &grant.endpoint != state.local()
+                        || assignment.obligation.retire
+                        || grant.worker_epoch != Some(assignment.obligation.epoch)
+                    {
+                        return Err(FleetError::Denied);
+                    }
+                    validate_grant(trust, grant)?;
+                } else if !assignment.obligation.retire {
+                    return Err(FleetError::Denied);
+                }
+                state.adopt(
+                    &prior,
+                    &candidate,
+                    &surrender,
+                    &receipt,
+                    &assignment.obligation,
+                )
             })
         })
         .await
@@ -859,20 +875,11 @@ impl FleetRuntime {
                     self.with_hub(move |store, trust| {
                         store.read(|state| {
                             ingress.require_peer(trust, Role::Worker, &peer)?;
-                            let current = state.active()?;
-                            if current.generation != receipt.current.generation
-                                || current.endpoint != receipt.current.endpoint
-                            {
-                                return Err(FleetError::Stale);
+                            let (obligation, grant) = state.adoption_assignment(&peer, &receipt)?;
+                            if let Some(grant) = &grant {
+                                validate_grant(trust, grant)?;
                             }
-                            let grant = state
-                                .current_role(Role::Worker, &peer)
-                                .ok_or(FleetError::Denied)?;
-                            validate_grant(trust, grant)?;
-                            if !state.receipt_is_current(&receipt) {
-                                return Err(FleetError::Stale);
-                            }
-                            Ok(grant.clone())
+                            Ok(WorkerAssignment { obligation, grant })
                         })
                     })
                     .await,
@@ -950,7 +957,8 @@ fn validate_grant(trust: &dyn FleetTrust, grant: &RoleGrant) -> Result<()> {
         || trust
             .service_identity(&grant.endpoint, grant.role)
             .is_none()
-        || (grant.role == Role::Worker && !trust.worker_is_active(&grant.endpoint))
+        || (grant.role == Role::Worker
+            && !grant.matches_worker_epoch(trust.worker_epoch(&grant.endpoint)))
     {
         return Err(FleetError::Denied);
     }

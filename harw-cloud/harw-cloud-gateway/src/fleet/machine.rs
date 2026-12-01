@@ -2,6 +2,7 @@
 //! with its durable write and obtain authentication from local trust owners.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
 pub type Digest = [u8; 32];
 pub type Result<T> = std::result::Result<T, FleetError>;
@@ -111,6 +112,7 @@ pub struct RoleGrant {
     pub role: Role,
     pub host: Member,
     pub endpoint: PeerBinding,
+    pub worker_epoch: Option<NonZeroU64>,
 }
 
 impl RoleGrant {
@@ -119,6 +121,11 @@ impl RoleGrant {
             && self.host.valid()
             && self.endpoint.valid()
             && self.host.independent_of(&self.endpoint)
+            && (self.role == Role::Worker) == self.worker_epoch.is_some()
+    }
+
+    pub fn matches_worker_epoch(&self, current: Option<NonZeroU64>) -> bool {
+        self.role == Role::Worker && self.worker_epoch.is_some() && self.worker_epoch == current
     }
 }
 
@@ -138,6 +145,7 @@ pub struct Membership {
     pub grant: RoleGrant,
     pub issued: u64,
     pub revoked: Option<u64>,
+    pub retired: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,7 +209,7 @@ pub struct HandoverIntent {
     pub previous: HubBinding,
     pub preparation: PreparedCandidate,
     pub successor: u64,
-    pub obligations: Vec<PeerBinding>,
+    pub obligations: Vec<WorkerObligation>,
 }
 
 impl HandoverIntent {
@@ -219,8 +227,34 @@ impl HandoverIntent {
             && self.previous == self.preparation.previous
             && self.previous.generation.checked_add(1) == Some(self.successor)
             && self.obligations.len() <= MAX_MEMBERSHIPS
-            && self.obligations.iter().all(PeerBinding::valid)
-            && self.obligations.windows(2).all(|pair| pair[0] < pair[1])
+            && self
+                .obligations
+                .iter()
+                .all(|worker| worker.endpoint.valid())
+            && self
+                .obligations
+                .windows(2)
+                .all(|pair| pair[0].endpoint < pair[1].endpoint)
+    }
+}
+
+/// The precise worker activation that could still accept predecessor control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "hub-fleet", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "hub-fleet", serde(deny_unknown_fields))]
+pub struct WorkerObligation {
+    pub endpoint: PeerBinding,
+    pub epoch: NonZeroU64,
+    pub retire: bool,
+}
+
+impl HandoverIntent {
+    fn obligation(&self, endpoint: &PeerBinding) -> Option<&WorkerObligation> {
+        let idx = self
+            .obligations
+            .binary_search_by(|row| row.endpoint.cmp(endpoint))
+            .ok()?;
+        self.obligations.get(idx)
     }
 }
 
@@ -250,7 +284,7 @@ impl From<&HandoverIntent> for Transition {
 #[cfg_attr(feature = "hub-fleet", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "hub-fleet", serde(deny_unknown_fields))]
 pub struct FenceAck {
-    pub worker: PeerBinding,
+    pub worker: WorkerObligation,
     pub transition: Transition,
 }
 
@@ -292,8 +326,16 @@ pub struct CommitReceipt {
 #[cfg_attr(feature = "hub-fleet", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "hub-fleet", serde(deny_unknown_fields))]
 pub struct AdoptionAck {
-    pub worker: PeerBinding,
+    pub worker: WorkerObligation,
     pub stage: StageAck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "hub-fleet", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "hub-fleet", serde(deny_unknown_fields))]
+pub struct WorkerEnrollment {
+    pub hub: HubBinding,
+    pub epoch: NonZeroU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +357,7 @@ pub struct Control {
     pub fleet: String,
     pub actor: Member,
     pub worker: PeerBinding,
+    pub worker_epoch: NonZeroU64,
     pub id: String,
     pub digest: Digest,
     pub hub: HubBinding,
@@ -338,6 +381,7 @@ impl Control {
         self.same_operation(other)
             && self.digest == other.digest
             && self.worker == other.worker
+            && self.worker_epoch == other.worker_epoch
             && self.fleet == other.fleet
     }
 }
@@ -403,14 +447,35 @@ impl FleetSnapshot {
             .map(|row| &row.grant)
     }
 
-    fn obligations(&self) -> Vec<PeerBinding> {
-        self.grants
+    fn obligations(&self) -> Vec<WorkerObligation> {
+        let mut obligations: Vec<_> = self
+            .grants
             .iter()
-            .filter(|row| row.grant.role == Role::Worker)
-            .map(|row| row.grant.endpoint.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+            .filter(|row| !row.retired)
+            .filter_map(|row| {
+                Some(WorkerObligation {
+                    endpoint: row.grant.endpoint.clone(),
+                    epoch: row.grant.worker_epoch?,
+                    retire: row.revoked.is_some(),
+                })
+            })
+            .collect();
+        obligations.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
+        obligations
+    }
+
+    fn retire_worker(&mut self, binding: &WorkerObligation) -> Result<()> {
+        let row = self
+            .grants
+            .iter_mut()
+            .find(|row| {
+                row.grant.endpoint == binding.endpoint
+                    && row.grant.worker_epoch == Some(binding.epoch)
+                    && row.revoked.is_some()
+            })
+            .ok_or(FleetError::Stale)?;
+        row.retired = true;
+        Ok(())
     }
 
     fn valid(&self) -> bool {
@@ -429,8 +494,19 @@ impl FleetSnapshot {
                     && row
                         .revoked
                         .is_none_or(|revoked| row.issued < revoked && revoked <= self.revision)
+                    && (!row.retired || (row.grant.role == Role::Worker && row.revoked.is_some()))
             })
-            && !duplicate(self.grants.iter().map(|row| &row.grant.endpoint))
+            && !duplicate(
+                self.grants
+                    .iter()
+                    .map(|row| (&row.grant.endpoint, row.grant.worker_epoch)),
+            )
+            && !duplicate(
+                self.grants
+                    .iter()
+                    .filter(|row| !row.retired)
+                    .map(|row| &row.grant.endpoint),
+            )
             && !duplicate(self.membership_operations.iter().map(|receipt| &receipt.id))
             && !duplicate(
                 self.controls
@@ -475,6 +551,7 @@ enum HubPhase {
     Active {
         binding: HubBinding,
         adopted: BTreeSet<PeerBinding>,
+        awaiting: BTreeSet<PeerBinding>,
     },
     Fencing {
         intent: HandoverIntent,
@@ -516,9 +593,11 @@ impl HubJournal {
                     role: Role::HubCandidate,
                     host: manager,
                     endpoint: local.clone(),
+                    worker_epoch: None,
                 },
                 issued: 1,
                 revoked: None,
+                retired: false,
             }],
             placements: Vec::new(),
             membership_operations: Vec::new(),
@@ -532,6 +611,7 @@ impl HubJournal {
                 revision: 1,
             },
             adopted: BTreeSet::new(),
+            awaiting: BTreeSet::new(),
         };
         Ok(journal)
     }
@@ -658,11 +738,15 @@ impl HubJournal {
                 return Err(FleetError::Denied);
             }
             for (index, row) in state.grants.iter().enumerate() {
-                if row.grant.endpoint.fingerprint == enroll.endpoint.fingerprint
-                    || (Some(index) != replaced
-                        && row.revoked.is_none()
-                        && row.grant.endpoint.overlaps(&enroll.endpoint))
-                    || row.grant.endpoint == enroll.endpoint
+                let fresh_activation = row.retired
+                    && row.grant.endpoint == enroll.endpoint
+                    && row.grant.worker_epoch < enroll.worker_epoch;
+                if !fresh_activation
+                    && (row.grant.endpoint.fingerprint == enroll.endpoint.fingerprint
+                        || (row.grant.endpoint.overlaps(&enroll.endpoint)
+                            && (!row.retired && row.grant.role == Role::Worker
+                                || Some(index) != replaced && row.revoked.is_none()))
+                        || row.grant.endpoint == enroll.endpoint)
                 {
                     return Err(FleetError::Conflict);
                 }
@@ -677,6 +761,7 @@ impl HubJournal {
                 grant: grant.clone(),
                 issued: revision,
                 revoked: None,
+                retired: false,
             });
         }
         state.revision = revision;
@@ -686,7 +771,10 @@ impl HubJournal {
             change,
             revision,
         });
-        if let HubPhase::Active { binding, adopted } = &mut self.phase {
+        if let HubPhase::Active {
+            binding, adopted, ..
+        } = &mut self.phase
+        {
             binding.revision = revision;
             if let Some(index) = replaced {
                 adopted.remove(&state.grants[index].grant.endpoint);
@@ -751,6 +839,9 @@ impl HubJournal {
             };
         }
         let previous = self.active()?.clone();
+        if matches!(&self.phase, HubPhase::Active { awaiting, .. } if !awaiting.is_empty()) {
+            return Err(FleetError::AwaitingWorkerAdoption);
+        }
         if previous != request.expected || request.preparation.previous != previous {
             return Err(FleetError::Stale);
         }
@@ -822,7 +913,7 @@ impl HubJournal {
             .obligations
             .iter()
             .find(|worker| !fences.iter().any(|ack| &ack.worker == *worker))
-            .map(|worker| (worker.clone(), intent.clone())))
+            .map(|worker| (worker.endpoint.clone(), intent.clone())))
     }
 
     pub fn surrender_for_worker(
@@ -831,7 +922,12 @@ impl HubJournal {
         transition: &Transition,
     ) -> Result<SurrenderDecision> {
         let state = self.state.as_ref().ok_or(FleetError::Unavailable)?;
-        if !state.obligations().contains(worker) || transition.fleet != self.fleet {
+        if !state
+            .obligations()
+            .iter()
+            .any(|row| &row.endpoint == worker)
+            || transition.fleet != self.fleet
+        {
             return Err(FleetError::Denied);
         }
         let record = state
@@ -855,38 +951,29 @@ impl HubJournal {
         actor: &Member,
         receipt: &CommitReceipt,
     ) -> Result<Option<PeerBinding>> {
-        let state = self.snapshot(actor)?;
-        let binding = self.active()?;
-        if !binding.continues(&receipt.current)
-            || self.outcome(actor, &receipt.surrender.stage.transition.operation)?
-                != TransferOutcome::Committed(receipt.clone())
-        {
+        self.snapshot(actor)?;
+        if !self.receipt_is_current(receipt) {
             return Err(FleetError::Stale);
         }
-        Ok(state
-            .grants
-            .iter()
-            .find(|row| {
-                row.grant.role == Role::Worker
-                    && row.revoked.is_none()
-                    && !self.worker_adopted(&row.grant.endpoint)
-            })
-            .map(|row| row.grant.endpoint.clone()))
+        let HubPhase::Active { awaiting, .. } = &self.phase else {
+            return Err(FleetError::Frozen);
+        };
+        Ok(awaiting.first().cloned())
     }
 
     pub fn record_fence(&mut self, sender: &PeerBinding, ack: FenceAck) -> Result<()> {
-        if sender != &ack.worker {
+        if sender != &ack.worker.endpoint {
             return Err(FleetError::Denied);
         }
         let HubPhase::Fencing { intent, fences } = &mut self.phase else {
             return Err(FleetError::Stale);
         };
         if ack.transition != Transition::from(&*intent)
-            || intent.obligations.binary_search(sender).is_err()
+            || intent.obligation(sender) != Some(&ack.worker)
         {
             return Err(FleetError::Stale);
         }
-        match fences.binary_search_by(|row| row.worker.cmp(sender)) {
+        match fences.binary_search_by(|row| row.worker.endpoint.cmp(sender)) {
             Ok(_) => Ok(()),
             Err(index) => {
                 fences.insert(index, ack);
@@ -1062,10 +1149,19 @@ impl HubJournal {
             .find(|row| row.request.id == intent.operation)
             .ok_or(FleetError::Invalid)?;
         record.outcome = TransferOutcome::Committed(receipt.clone());
+        let mut awaiting = BTreeSet::new();
+        for obligation in &intent.obligations {
+            if obligation.retire {
+                state.retire_worker(obligation)?;
+            } else {
+                awaiting.insert(obligation.endpoint.clone());
+            }
+        }
         self.high_water = current.generation;
         self.phase = HubPhase::Active {
             binding: current,
             adopted: BTreeSet::new(),
+            awaiting,
         };
         self.state = Some(state);
         Ok(receipt)
@@ -1124,38 +1220,96 @@ impl HubJournal {
     }
 
     pub fn worker_adopted(&self, worker: &PeerBinding) -> bool {
-        matches!(&self.phase, HubPhase::Active { binding, adopted }
-            if binding.generation > 0 && adopted.contains(worker)
-                && self.current_role(Role::Worker, worker).is_some())
+        matches!(&self.phase, HubPhase::Active { adopted, .. } if adopted.contains(worker))
+            && self.current_role(Role::Worker, worker).is_some()
     }
 
-    pub fn record_enrollment(&mut self, worker: &PeerBinding, enrolled: &HubBinding) -> Result<()> {
-        if self.current_role(Role::Worker, worker).is_none() {
+    pub fn record_enrollment(
+        &mut self,
+        worker: &PeerBinding,
+        enrolled: &WorkerEnrollment,
+    ) -> Result<()> {
+        if !self
+            .current_role(Role::Worker, worker)
+            .is_some_and(|grant| grant.matches_worker_epoch(Some(enrolled.epoch)))
+        {
             return Err(FleetError::Denied);
         }
-        let HubPhase::Active { binding, adopted } = &mut self.phase else {
+        let HubPhase::Active {
+            binding,
+            adopted,
+            awaiting,
+        } = &mut self.phase
+        else {
             return Err(FleetError::Frozen);
         };
-        if binding.generation != 1 || !binding.continues(enrolled) {
+        if !binding.continues(&enrolled.hub) || awaiting.contains(worker) {
             return Err(FleetError::Stale);
         }
         adopted.insert(worker.clone());
         Ok(())
     }
 
-    pub fn record_adoption(&mut self, sender: &PeerBinding, ack: &AdoptionAck) -> Result<()> {
+    pub fn adoption_assignment(
+        &self,
+        worker: &PeerBinding,
+        receipt: &CommitReceipt,
+    ) -> Result<(WorkerObligation, Option<RoleGrant>)> {
+        if !self.receipt_is_current(receipt) {
+            return Err(FleetError::Stale);
+        }
         let state = self.state.as_ref().ok_or(FleetError::Unavailable)?;
-        if sender != &ack.worker || state.grant(Role::Worker, sender).is_none() {
+        let HubPhase::Active { awaiting, .. } = &self.phase else {
+            return Err(FleetError::Frozen);
+        };
+        if !awaiting.contains(worker) {
             return Err(FleetError::Denied);
         }
-        let HubPhase::Active { binding, adopted } = &mut self.phase else {
+        let obligation = state
+            .obligations()
+            .into_iter()
+            .find(|row| &row.endpoint == worker)
+            .ok_or(FleetError::Denied)?;
+        let grant = state.grant(Role::Worker, worker).cloned();
+        Ok((obligation, grant))
+    }
+
+    pub fn record_adoption(&mut self, sender: &PeerBinding, ack: &AdoptionAck) -> Result<()> {
+        if sender != &ack.worker.endpoint {
+            return Err(FleetError::Denied);
+        }
+        let state = self.state.as_mut().ok_or(FleetError::Unavailable)?;
+        let HubPhase::Active {
+            binding,
+            adopted,
+            awaiting,
+        } = &mut self.phase
+        else {
             return Err(FleetError::Frozen);
         };
         if !state.handovers.iter().any(|row| matches!(&row.outcome, TransferOutcome::Committed(receipt)
             if receipt.current.generation == binding.generation && receipt.surrender.stage == ack.stage)) {
             return Err(FleetError::Stale);
         }
-        adopted.insert(sender.clone());
+        let current = state.grant(Role::Worker, sender);
+        if ack.worker.retire {
+            if current.is_some()
+                || !state.grants.iter().any(|row| {
+                    &row.grant.endpoint == sender
+                        && row.grant.worker_epoch == Some(ack.worker.epoch)
+                        && row.revoked.is_some()
+                })
+            {
+                return Err(FleetError::Denied);
+            }
+            state.retire_worker(&ack.worker)?;
+        } else {
+            if !current.is_some_and(|grant| grant.matches_worker_epoch(Some(ack.worker.epoch))) {
+                return Err(FleetError::Denied);
+            }
+            adopted.insert(sender.clone());
+        }
+        awaiting.remove(sender);
         Ok(())
     }
 
@@ -1178,7 +1332,10 @@ impl HubJournal {
         if self.active()? != &operation.hub {
             return Err(FleetError::Stale);
         }
-        if self.current_role(Role::Worker, &operation.worker).is_none() {
+        if !self
+            .current_role(Role::Worker, &operation.worker)
+            .is_some_and(|grant| grant.matches_worker_epoch(Some(operation.worker_epoch)))
+        {
             return Err(FleetError::Denied);
         }
         if !self.worker_adopted(&operation.worker) {
@@ -1216,8 +1373,19 @@ impl HubJournal {
                 })
         };
         match &self.phase {
-            HubPhase::Active { binding, adopted } => {
+            HubPhase::Active {
+                binding,
+                adopted,
+                awaiting,
+            } => {
                 binding_valid(binding)
+                    && adopted.is_disjoint(awaiting)
+                    && self.state.as_ref().is_some_and(|state| {
+                        let obligations = state.obligations();
+                        awaiting
+                            .iter()
+                            .all(|peer| obligations.iter().any(|row| &row.endpoint == peer))
+                    })
                     && adopted
                         .iter()
                         .all(|worker| self.current_role(Role::Worker, worker).is_some())
@@ -1312,6 +1480,8 @@ pub struct WorkerJournal {
     tenant: String,
     local: PeerBinding,
     hub: HubBinding,
+    epoch: NonZeroU64,
+    retired: bool,
     fenced: Option<HandoverIntent>,
     adoption: Option<CommitReceipt>,
     accepted: Vec<Control>,
@@ -1323,17 +1493,20 @@ impl WorkerJournal {
         tenant: String,
         local: PeerBinding,
         hub: HubBinding,
+        epoch: NonZeroU64,
     ) -> Result<Self> {
         let journal = Self {
             fleet,
             tenant,
             local,
             hub,
+            epoch,
+            retired: false,
             fenced: None,
             adoption: None,
             accepted: Vec::new(),
         };
-        if !journal.valid() || journal.hub.generation != 1 {
+        if !journal.valid() {
             return Err(FleetError::Invalid);
         }
         Ok(journal)
@@ -1348,20 +1521,37 @@ impl WorkerJournal {
     }
 
     pub fn active_hub(&self) -> Result<&HubBinding> {
+        if self.retired {
+            return Err(FleetError::Withdrawn);
+        }
         if self.fenced.is_some() {
             return Err(FleetError::Frozen);
         }
         Ok(&self.hub)
     }
 
+    pub fn epoch(&self) -> NonZeroU64 {
+        self.epoch
+    }
+
+    pub fn enrollment(&self) -> Result<WorkerEnrollment> {
+        Ok(WorkerEnrollment {
+            hub: self.active_hub()?.clone(),
+            epoch: self.epoch,
+        })
+    }
+
     pub fn pre_fence(&mut self, sender: &PeerBinding, intent: &HandoverIntent) -> Result<FenceAck> {
         if sender != &intent.previous.endpoint
             || intent.preparation.fleet != self.fleet
             || intent.actor.tenant != self.tenant
-            || intent.obligations.binary_search(&self.local).is_err()
         {
             return Err(FleetError::Denied);
         }
+        let obligation = intent
+            .obligation(&self.local)
+            .filter(|row| row.epoch == self.epoch)
+            .ok_or(FleetError::Denied)?;
         if !intent.valid() || !intent.previous.continues(&self.hub) {
             return Err(FleetError::Stale);
         }
@@ -1370,10 +1560,14 @@ impl WorkerJournal {
                 return Err(FleetError::Conflict);
             }
         } else {
+            if self.retired {
+                return Err(FleetError::Withdrawn);
+            }
             self.fenced = Some(intent.clone());
+            self.retired = obligation.retire;
         }
         Ok(FenceAck {
-            worker: self.local.clone(),
+            worker: obligation.clone(),
             transition: intent.into(),
         })
     }
@@ -1384,9 +1578,10 @@ impl WorkerJournal {
         candidate: &PeerBinding,
         surrender: &SurrenderDecision,
         receipt: &CommitReceipt,
-        current_role: bool,
+        assignment: &WorkerObligation,
     ) -> Result<AdoptionAck> {
-        if !current_role
+        if assignment.endpoint != self.local
+            || assignment.epoch != self.epoch
             || previous != &surrender.previous.endpoint
             || candidate != &surrender.candidate
             || &receipt.surrender != surrender
@@ -1395,11 +1590,18 @@ impl WorkerJournal {
             return Err(FleetError::Denied);
         }
         let ack = AdoptionAck {
-            worker: self.local.clone(),
+            worker: assignment.clone(),
             stage: surrender.stage.clone(),
         };
         if self.adoption.as_ref() == Some(receipt) && self.fenced.is_none() {
+            if self.retired && !assignment.retire {
+                return Err(FleetError::Withdrawn);
+            }
+            self.retired = assignment.retire;
             return Ok(ack);
+        }
+        if self.retired {
+            return Err(FleetError::Withdrawn);
         }
         let intent = self.fenced.as_ref().ok_or(FleetError::Stale)?;
         if surrender.stage.transition != Transition::from(intent)
@@ -1411,6 +1613,7 @@ impl WorkerJournal {
         self.hub = receipt.current.clone();
         self.adoption = Some(receipt.clone());
         self.fenced = None;
+        self.retired = assignment.retire;
         Ok(ack)
     }
 
@@ -1425,9 +1628,13 @@ impl WorkerJournal {
         if !currently_allowed
             || sender != &control.hub.endpoint
             || control.worker != self.local
+            || control.worker_epoch != self.epoch
             || !control.valid(&self.fleet, &self.tenant)
         {
             return Err(FleetError::Denied);
+        }
+        if self.retired {
+            return Err(FleetError::Withdrawn);
         }
         if !control.hub.continues(&self.hub) {
             return Err(FleetError::Stale);
@@ -1467,7 +1674,9 @@ impl WorkerJournal {
                     && intent.preparation.fleet == self.fleet
                     && intent.actor.tenant == self.tenant
                     && intent.previous.continues(&self.hub)
-                    && intent.obligations.binary_search(&self.local).is_ok()
+                    && intent.obligation(&self.local).is_some_and(|worker| {
+                        worker.epoch == self.epoch && worker.retire == self.retired
+                    })
             })
             && match &self.adoption {
                 Some(receipt) => {
@@ -1475,12 +1684,13 @@ impl WorkerJournal {
                         && self.hub.continues(&receipt.current)
                         && receipt.surrender.stage.transition.fleet == self.fleet
                 }
-                None => self.hub.generation == 1,
+                None => !self.retired || self.fenced.is_some(),
             }
             && self.accepted.len() <= MAX_OUTCOMES
             && self.accepted.iter().all(|row| {
                 row.valid(&self.fleet, &self.tenant)
                     && row.worker == self.local
+                    && row.worker_epoch == self.epoch
                     && row.hub.generation <= self.hub.generation
             })
             && !duplicate(self.accepted.iter().map(|row| (&row.actor, &row.id)))
@@ -1512,9 +1722,10 @@ fn fences_valid(intent: &HandoverIntent, fences: &[FenceAck]) -> bool {
     let transition = Transition::from(intent);
     fences
         .windows(2)
-        .all(|pair| pair[0].worker < pair[1].worker)
+        .all(|pair| pair[0].worker.endpoint < pair[1].worker.endpoint)
         && fences.iter().all(|ack| {
-            ack.transition == transition && intent.obligations.binary_search(&ack.worker).is_ok()
+            ack.transition == transition
+                && intent.obligation(&ack.worker.endpoint) == Some(&ack.worker)
         })
 }
 

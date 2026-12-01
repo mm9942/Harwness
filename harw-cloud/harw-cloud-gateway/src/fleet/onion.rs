@@ -4,6 +4,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -41,7 +42,7 @@ pub trait FleetTrust: Send + Sync + 'static {
     fn member_is_current(&self, member: &Member) -> bool;
     fn service(&self, node: &str, fingerprint: [u8; 32], role: Role) -> Option<PeerBinding>;
     fn service_identity(&self, binding: &PeerBinding, role: Role) -> Option<NodeIdentity>;
-    fn worker_is_active(&self, binding: &PeerBinding) -> bool;
+    fn worker_epoch(&self, binding: &PeerBinding) -> Option<NonZeroU64>;
 }
 
 #[derive(Clone)]

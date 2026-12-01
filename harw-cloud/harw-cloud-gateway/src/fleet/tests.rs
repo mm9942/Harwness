@@ -24,6 +24,19 @@ fn grant(role: Role, endpoint: &PeerBinding) -> RoleGrant {
         role,
         host: admin("tenant"),
         endpoint: endpoint.clone(),
+        worker_epoch: (role == Role::Worker).then_some(epoch()),
+    }
+}
+
+fn epoch() -> NonZeroU64 {
+    NonZeroU64::new(11).unwrap()
+}
+
+fn assignment(endpoint: &PeerBinding) -> WorkerObligation {
+    WorkerObligation {
+        endpoint: endpoint.clone(),
+        epoch: epoch(),
+        retire: false,
     }
 }
 
@@ -57,14 +70,16 @@ fn fleet() -> Fleet {
     )
     .unwrap();
     let expected = old.active().unwrap().clone();
-    old.record_enrollment(&worker_peer, &expected).unwrap();
     let worker = WorkerJournal::enrolled(
         "fleet".into(),
         "tenant".into(),
         worker_peer.clone(),
         expected.clone(),
+        epoch(),
     )
     .unwrap();
+    old.record_enrollment(&worker_peer, &worker.enrollment().unwrap())
+        .unwrap();
     let mut candidate = HubJournal::candidate("fleet".into(), candidate_peer.clone()).unwrap();
     let preparation = candidate.prepare(&expected, "prep").unwrap();
     let request = TransferRequest {
@@ -170,7 +185,9 @@ fn revoked_workers_remain_barrier_obligations_until_their_real_fence() {
     fleet.request.preparation = fleet.candidate.prepare(&expected, "after-revoke").unwrap();
     fleet.request.expected = expected;
     let intent = fleet.old.reserve(&admin("tenant"), fleet.request).unwrap();
-    assert_eq!(intent.obligations, vec![fleet.worker_peer.clone()]);
+    let mut retiring = assignment(&fleet.worker_peer);
+    retiring.retire = true;
+    assert_eq!(intent.obligations, vec![retiring]);
     assert_eq!(fleet.old.checkpoint(), Err(FleetError::AwaitingWorkerFence));
     let ack = fleet
         .worker
@@ -270,6 +287,7 @@ fn accepted_worker_effect_survives_fence_and_adoption_but_old_control_stops() {
         fleet: "fleet".into(),
         actor: admin("tenant"),
         worker: fleet.worker_peer.clone(),
+        worker_epoch: epoch(),
         id: "job-1".into(),
         digest: [7; 32],
         hub: fleet.request.expected.clone(),
@@ -322,7 +340,10 @@ fn accepted_worker_effect_survives_fence_and_adoption_but_old_control_stops() {
             &fleet.candidate_peer,
             &decision,
             &receipt,
-            false
+            &WorkerObligation {
+                epoch: NonZeroU64::new(13).unwrap(),
+                ..assignment(&fleet.worker_peer)
+            }
         ),
         Err(FleetError::Denied)
     );
@@ -333,7 +354,7 @@ fn accepted_worker_effect_survives_fence_and_adoption_but_old_control_stops() {
             &fleet.candidate_peer,
             &decision,
             &receipt,
-            true,
+            &assignment(&fleet.worker_peer),
         )
         .unwrap();
     assert_eq!(
@@ -342,7 +363,7 @@ fn accepted_worker_effect_survives_fence_and_adoption_but_old_control_stops() {
             &fleet.candidate_peer,
             &decision,
             &receipt,
-            true
+            &assignment(&fleet.worker_peer)
         ),
         Ok(adoption.clone())
     );
@@ -409,5 +430,205 @@ fn beginning_a_handover_requires_the_actual_initiators_hosting_role() {
     assert_eq!(
         fleet.old.reserve(&admin("tenant"), fleet.request),
         Err(FleetError::Denied)
+    );
+}
+
+fn commit_prepared(fleet: &mut Fleet) -> (SurrenderDecision, CommitReceipt) {
+    let intent = fleet
+        .old
+        .reserve(&admin("tenant"), fleet.request.clone())
+        .unwrap();
+    let ack = fleet
+        .worker
+        .pre_fence(&intent.previous.endpoint, &intent)
+        .unwrap();
+    fleet.old.record_fence(&fleet.worker_peer, ack).unwrap();
+    let checkpoint = fleet.old.checkpoint().unwrap();
+    let stage = fleet
+        .candidate
+        .stage(&intent.previous.endpoint, checkpoint, [5; 32])
+        .unwrap();
+    let surrender = fleet
+        .old
+        .surrender(&fleet.candidate_peer, stage, [5; 32])
+        .unwrap();
+    let receipt = fleet
+        .candidate
+        .commit(&intent.previous.endpoint, &surrender)
+        .unwrap();
+    (surrender, receipt)
+}
+
+fn return_to_old(fleet: &mut Fleet) -> TransferRequest {
+    let expected = fleet.candidate.active().unwrap().clone();
+    let preparation = fleet.old.prepare(&expected, "local-return").unwrap();
+    TransferRequest {
+        id: "return".into(),
+        digest: [77; 32],
+        expected,
+        preparation,
+    }
+}
+
+#[test]
+fn a_second_transfer_waits_for_the_first_worker_adoption() {
+    let mut fleet = fleet();
+    let (surrender, receipt) = commit_prepared(&mut fleet);
+    let next = return_to_old(&mut fleet);
+    assert_eq!(
+        fleet.candidate.reserve(&admin("tenant"), next.clone()),
+        Err(FleetError::AwaitingWorkerAdoption)
+    );
+    let ack = fleet
+        .worker
+        .adopt(
+            &surrender.previous.endpoint,
+            &fleet.candidate_peer,
+            &surrender,
+            &receipt,
+            &assignment(&fleet.worker_peer),
+        )
+        .unwrap();
+    fleet
+        .candidate
+        .record_adoption(&fleet.worker_peer, &ack)
+        .unwrap();
+    assert!(fleet.candidate.reserve(&admin("tenant"), next).is_ok());
+}
+
+#[test]
+fn a_terminal_fence_discharges_only_the_revoked_worker_from_the_next_transfer() {
+    let mut fleet = fleet();
+    fleet
+        .old
+        .apply_membership(
+            &admin("tenant"),
+            3,
+            "revoke",
+            [4; 32],
+            MembershipChange::Revoke(Role::Worker, fleet.worker_peer.clone()),
+        )
+        .unwrap();
+    let expected = fleet.old.active().unwrap().clone();
+    fleet.request.preparation = fleet.candidate.prepare(&expected, "after-revoke").unwrap();
+    fleet.request.expected = expected;
+    commit_prepared(&mut fleet);
+    let next = return_to_old(&mut fleet);
+    let intent = fleet.candidate.reserve(&admin("tenant"), next).unwrap();
+    assert!(intent.obligations.is_empty());
+    assert_eq!(fleet.worker.active_hub(), Err(FleetError::Withdrawn));
+}
+
+#[test]
+fn a_new_worker_can_enroll_under_the_committed_second_generation() {
+    let mut fleet = fleet();
+    let (_, receipt) = commit_prepared(&mut fleet);
+    let endpoint = peer("late-worker", 22);
+    let late_worker = WorkerJournal::enrolled(
+        "fleet".into(),
+        "tenant".into(),
+        endpoint.clone(),
+        receipt.current.clone(),
+        epoch(),
+    )
+    .unwrap();
+    fleet
+        .candidate
+        .apply_membership(
+            &admin("tenant"),
+            3,
+            "late-worker",
+            [6; 32],
+            MembershipChange::Grant(grant(Role::Worker, &endpoint)),
+        )
+        .unwrap();
+    fleet
+        .candidate
+        .record_enrollment(&endpoint, &late_worker.enrollment().unwrap())
+        .unwrap();
+    assert!(fleet.candidate.worker_adopted(&endpoint));
+    assert!(!fleet.candidate.worker_adopted(&fleet.worker_peer));
+}
+
+#[test]
+fn a_reactivated_pin_cannot_reuse_an_old_grant_or_acknowledge_its_fence() {
+    let mut fleet = fleet();
+    let endpoint = fleet.worker_peer.clone();
+    let old_grant = fleet.old.current_role(Role::Worker, &endpoint).unwrap();
+    let next_epoch = NonZeroU64::new(12).unwrap();
+    assert!(old_grant.matches_worker_epoch(Some(epoch())));
+    assert!(!old_grant.matches_worker_epoch(None));
+    assert!(!old_grant.matches_worker_epoch(Some(next_epoch)));
+    let mut reactivated = WorkerJournal::enrolled(
+        "fleet".into(),
+        "tenant".into(),
+        endpoint.clone(),
+        fleet.request.expected.clone(),
+        next_epoch,
+    )
+    .unwrap();
+    assert_eq!(
+        fleet
+            .old
+            .record_enrollment(&endpoint, &reactivated.enrollment().unwrap()),
+        Err(FleetError::Denied)
+    );
+    let intent = fleet.old.reserve(&admin("tenant"), fleet.request).unwrap();
+    assert_eq!(
+        reactivated.pre_fence(&intent.previous.endpoint, &intent),
+        Err(FleetError::Denied)
+    );
+    assert_eq!(fleet.old.checkpoint(), Err(FleetError::AwaitingWorkerFence));
+}
+
+#[test]
+fn revoked_pending_adoption_finishes_by_durable_retirement() {
+    let mut fleet = fleet();
+    let (surrender, receipt) = commit_prepared(&mut fleet);
+    let mut retired = assignment(&fleet.worker_peer);
+    retired.retire = true;
+    fleet
+        .candidate
+        .apply_membership(
+            &admin("tenant"),
+            3,
+            "revoke-pending",
+            [12; 32],
+            MembershipChange::Revoke(Role::Worker, fleet.worker_peer.clone()),
+        )
+        .unwrap();
+    assert_eq!(
+        fleet
+            .candidate
+            .adoption_assignment(&fleet.worker_peer, &receipt),
+        Ok((retired.clone(), None))
+    );
+    let next = return_to_old(&mut fleet);
+    assert_eq!(
+        fleet.candidate.reserve(&admin("tenant"), next.clone()),
+        Err(FleetError::AwaitingWorkerAdoption)
+    );
+    let ack = fleet
+        .worker
+        .adopt(
+            &surrender.previous.endpoint,
+            &fleet.candidate_peer,
+            &surrender,
+            &receipt,
+            &retired,
+        )
+        .unwrap();
+    assert_eq!(fleet.worker.active_hub(), Err(FleetError::Withdrawn));
+    fleet
+        .candidate
+        .record_adoption(&fleet.worker_peer, &ack)
+        .unwrap();
+    assert!(
+        fleet
+            .candidate
+            .reserve(&admin("tenant"), next)
+            .unwrap()
+            .obligations
+            .is_empty()
     );
 }
