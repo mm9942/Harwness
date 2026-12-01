@@ -188,7 +188,11 @@ impl MountedRollover {
     /// Fetch the exact controller's current progress without staging,
     /// committing, probing a candidate or acknowledging an operation.
     pub async fn preflight(&self, cancellation: &ConnectCancellation) -> Result<RolloverStatus> {
-        let workflow = self.workflow.lock().await;
+        let workflow = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(RolloverError::Probe),
+            workflow = self.workflow.lock() => workflow,
+        };
         let current = self.store.current()?;
         if self.checkpoints.current(&self.scope)? != Some(current.checkpoint()) {
             return Err(RolloverError::Checkpoint);
