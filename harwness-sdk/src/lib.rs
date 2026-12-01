@@ -52,6 +52,8 @@ mod adapter;
 mod approval;
 mod builder;
 mod deployment;
+#[cfg(feature = "onion")]
+mod dod;
 mod error;
 mod event;
 mod harwness;
@@ -98,6 +100,12 @@ pub use approval::{
 };
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
 pub use deployment::{DeploymentProfile, TransportProfile};
+#[cfg(feature = "onion")]
+pub use dod::{
+    DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDisposition, DodError, DodFinding,
+    DodInbox, DodPageCursor, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor,
+    DodSnapshot, DodVerdict,
+};
 pub use error::{Result, SdkError};
 pub use event::{EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};
 pub use harwness::Harwness;

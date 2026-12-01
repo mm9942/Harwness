@@ -9,6 +9,11 @@ mod replay;
 
 pub(crate) use driver::{Action, Attached, AttachmentRef, Driver, DriverEvent, SessionRef, Visit};
 
+#[cfg(feature = "onion-dod")]
+mod dod;
+#[cfg(feature = "onion-dod")]
+pub use dod::{DodFuture, HostedDodSource};
+
 /// Redial only the authenticated source selected by the caller. A permanent
 /// identity or enrollment change is returned as `Denied` or `Revoked`.
 pub trait HostedConnector: Send + Sync {
@@ -40,6 +45,12 @@ pub trait HostedConnector: Send + Sync {
 
     /// Acknowledge a listed outcome after the operator has reviewed it.
     fn review(&self, id: &str) -> Result<(), PortError>;
+
+    /// Select DoD independently on this already pinned source.
+    #[cfg(feature = "onion-dod")]
+    fn dod(self: Arc<Self>) -> DodFuture<'static, Arc<dyn HostedDodSource>> {
+        Box::pin(async { Err("DoD is unavailable for this source.".into()) })
+    }
 
     /// Open a new connection to the same pinned source and complete hello.
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>>;

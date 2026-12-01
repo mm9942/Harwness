@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+onion-dod = ["dep:harwness-sdk", "harwness-sdk/onion"]
 onion-operator-command = ["dep:harwness-sdk", "harwness-sdk/operator-command", "tokio/rt-multi-thread"]
 onion-terminal = [
     "dep:harw-session-remote", "harw-session-remote/terminal", "dep:vt100",

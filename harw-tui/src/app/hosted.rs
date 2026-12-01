@@ -17,7 +17,7 @@ use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /new [title], /status, /usage, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /new [title], /status, /usage, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
 
 fn source_label(source: &dyn HostedConnector) -> String {
     format!(
@@ -34,8 +34,12 @@ pub(crate) async fn run(
 ) -> Result<(), TuiError> {
     let mut guard = TerminalGuard::enter()?;
     let label = source_label(source.as_ref());
-    let mut driver = Driver::start(source, initial);
+    let mut driver = Driver::start(source.clone(), initial);
     let mut view = View::new(label, driver.initial_visit.clone());
+    #[cfg(feature = "onion-dod")]
+    {
+        view.dod_source = Some(source);
+    }
     let mut app = ChatApp::hosted(SessionId::new(), view.title());
     app.push_line(Role::System, HOSTED_HELP);
     app.refresh_cell_aspect();
@@ -94,6 +98,7 @@ pub(crate) async fn run(
                         }
                         continue;
                     }
+                    let input_time = input.captured_at;
                     let event = match route_workspace_input(&mut app, input) {
                         Ok(event) => event,
                         Err(redraw) => {
@@ -103,8 +108,8 @@ pub(crate) async fn run(
                     };
                     if matches!(event, TuiEvent::Draw) {
                         draw_viewport(&mut guard, &app, &spinner, app.pending_quit.map(|arm| arm.label))?;
-                        view.did_draw(&app);
-                    } else if view.handle_input(&mut app, event, &harw_tx, &driver) {
+                        view.did_draw(&mut app);
+                    } else if view.handle_input(&mut app, event, input_time, &harw_tx, &driver) {
                         wake.schedule_frame();
                     }
                     // Bind a composer effect to the attachment visible during
@@ -149,6 +154,8 @@ struct View {
     switching: bool,
     input_after: Option<Instant>,
     workers: Vec<Arc<dyn HostedConnector>>,
+    #[cfg(feature = "onion-dod")]
+    dod_source: Option<Arc<dyn HostedConnector>>,
     retired_aux: VecDeque<String>,
     connection: &'static str,
     sessions: Vec<(SessionRef, SessionSummary)>,
@@ -175,6 +182,8 @@ impl View {
             switching: false,
             input_after: None,
             workers: Vec::new(),
+            #[cfg(feature = "onion-dod")]
+            dod_source: None,
             retired_aux: VecDeque::new(),
             connection: "connecting",
             sessions: Vec::new(),
@@ -224,6 +233,10 @@ impl View {
         match event {
             DriverEvent::Connection(state) => {
                 self.connection = state;
+                #[cfg(feature = "onion-dod")]
+                if state == "access revoked" && dod_open(app) {
+                    app.overlay = None;
+                }
                 if state != "connected" {
                     self.head = None;
                     self.target = None;
@@ -235,8 +248,10 @@ impl View {
                 Self::notice(app, &text);
             }
             DriverEvent::Sources(sessions) if !self.switching => self.open_picker(app, sessions),
-            DriverEvent::Workers(workers) if !self.switching => self.open_workers(app, workers),
-            DriverEvent::Switched(visit, source) => self.switched(app, visit, source.as_ref()),
+            DriverEvent::Workers(workers) if !self.switching && !dod_open(app) => {
+                self.open_workers(app, workers)
+            }
+            DriverEvent::Switched(visit, source) => self.switched(app, visit, source),
             DriverEvent::SwitchRefused(reason) => {
                 self.switching = false;
                 Self::notice(app, &reason);
@@ -290,6 +305,10 @@ impl View {
             let mut next = ChatApp::hosted(attached.summary.session_id.clone(), self.title());
             if same {
                 std::mem::swap(&mut next.input, &mut app.input);
+            }
+            #[cfg(feature = "onion-dod")]
+            if dod_open(app) {
+                next.overlay = app.overlay.take();
             }
             #[cfg(all(unix, feature = "onion-terminal"))]
             {
@@ -419,9 +438,13 @@ impl View {
         }
     }
 
-    fn switched(&mut self, app: &mut ChatApp, visit: Visit, source: &dyn HostedConnector) {
+    fn switched(&mut self, app: &mut ChatApp, visit: Visit, source: Arc<dyn HostedConnector>) {
         let notes = std::mem::take(&mut self.retired_aux);
-        *self = Self::new(source_label(source), visit);
+        *self = Self::new(source_label(source.as_ref()), visit);
+        #[cfg(feature = "onion-dod")]
+        {
+            self.dod_source = Some(source);
+        }
         self.retired_aux = notes;
         #[allow(unused_mut)]
         let mut next = ChatApp::hosted(SessionId::new(), self.title());
@@ -444,7 +467,7 @@ impl View {
 
     fn open_picker(&mut self, app: &mut ChatApp, sessions: Vec<(SessionRef, SessionSummary)>) {
         self.sessions = sessions;
-        if !self.workers.is_empty() {
+        if !self.workers.is_empty() || dod_open(app) {
             return;
         }
         if self.sessions.is_empty() {
@@ -651,10 +674,13 @@ impl View {
         &mut self,
         app: &mut ChatApp,
         event: TuiEvent,
+        input_time: Option<Instant>,
         bus: &HarwEventSender,
         driver: &Driver,
     ) -> bool {
         self.expire_quit_arm(app);
+        #[cfg(not(feature = "onion-dod"))]
+        let _ = input_time;
         if let Some(redraw) = scroll_routing::route_scroll_input(app, &event) {
             return redraw;
         }
@@ -664,7 +690,11 @@ impl View {
                     && matches!(key.code, KeyCode::Char('c' | 'C'));
                 let ctrl_d = key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('d' | 'D'));
-                if ctrl_c && app.pending_quit.is_none() && self.request_interrupt(app, driver) {
+                if ctrl_c
+                    && !dod_open(app)
+                    && app.pending_quit.is_none()
+                    && self.request_interrupt(app, driver)
+                {
                     app.pending_quit = Some(QuitArm {
                         label: "Ctrl+C",
                         at: Instant::now(),
@@ -673,6 +703,17 @@ impl View {
                 }
                 if !ctrl_c && !ctrl_d && app.pending_approval_dialog.is_some() {
                     self.approval_key(app, key, driver);
+                    return true;
+                }
+                #[cfg(feature = "onion-dod")]
+                if !ctrl_c
+                    && !ctrl_d
+                    && let Some(Overlay::HostedDod(view)) = app.overlay.as_mut()
+                {
+                    if view.key(key, input_time) {
+                        app.overlay = None;
+                    }
+                    app.pending_quit = None;
                     return true;
                 }
                 if !ctrl_c && !ctrl_d && self.worker_key(app, key, driver) {
@@ -695,6 +736,10 @@ impl View {
                 true
             }
             TuiEvent::Resize(_, _) => {
+                #[cfg(feature = "onion-dod")]
+                if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
+                    view.invalidate_draw();
+                }
                 self.approval_shown = None;
                 app.full_redraw.set(true);
                 app.refresh_cell_aspect();
@@ -737,6 +782,20 @@ impl View {
             "/detach" | "/quit" | "/q" => return true,
             "/help" => {
                 Self::notice(app, HOSTED_HELP);
+                return false;
+            }
+            "/dod" => {
+                #[cfg(feature = "onion-dod")]
+                if arg.is_none()
+                    && app.pending_approval_dialog.is_none()
+                    && let Some(source) = self.dod_source.clone()
+                {
+                    app.overlay = Some(Overlay::HostedDod(Box::new(
+                        super::hosted_dod::HostedDod::open(source),
+                    )));
+                    return false;
+                }
+                Self::notice(app, "Use /dod on an enrolled Onion worker with DoD access.");
                 return false;
             }
             "/sessions" => Action::Discover,
@@ -973,7 +1032,11 @@ impl View {
         }
     }
 
-    fn did_draw(&mut self, app: &ChatApp) {
+    fn did_draw(&mut self, app: &mut ChatApp) {
+        #[cfg(feature = "onion-dod")]
+        if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
+            view.did_draw();
+        }
         if !self.switching {
             self.input_after.get_or_insert_with(Instant::now);
         }
@@ -1050,6 +1113,10 @@ impl View {
 
     fn tick(&mut self, app: &mut ChatApp, spinner: &mut Spinner) -> bool {
         let mut redraw = false;
+        #[cfg(feature = "onion-dod")]
+        if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
+            redraw |= view.poll();
+        }
         let before = self.approvals.len();
         if self
             .approvals
@@ -1067,6 +1134,15 @@ impl View {
         }
         redraw
     }
+}
+
+fn dod_open(app: &ChatApp) -> bool {
+    #[cfg(feature = "onion-dod")]
+    if matches!(app.overlay, Some(Overlay::HostedDod(_))) {
+        return true;
+    }
+    let _ = app;
+    false
 }
 
 #[cfg(test)]

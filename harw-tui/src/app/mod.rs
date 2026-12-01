@@ -102,6 +102,8 @@ mod turn_events;
 mod key_routing;
 mod viewport;
 pub(crate) mod hosted;
+#[cfg(feature = "onion-dod")]
+mod hosted_dod;
 mod error;
 mod composition;
 mod session_overlays;
@@ -727,6 +729,8 @@ enum Overlay {
     /// Wissensbrowser). Schreibaktionen erzeugen Slash-Zeilen; Daten kommen
     /// über [`OverlayView::refresh_command`] bzw. `Fetch` aus `OpOutput.data`.
     View(Box<dyn OverlayView>),
+    #[cfg(feature = "onion-dod")]
+    HostedDod(Box<hosted_dod::HostedDod>),
     /// Plan R9, Teil F: Beenden mit laufenden Hintergrund-Jobs — „Jobs
     /// stoppen“ / „Weiterlaufen lassen“ / „Abbrechen“
     /// ([`jobs_glue::before_quit`]).

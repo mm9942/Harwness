@@ -190,6 +190,25 @@ impl NodeContext {
         Ok(crate::terminal::TerminalClient::new(self.clone(), profile.clone()))
     }
 
+    /// Select an isolated DoD client for this reviewed Onion profile.
+    /// The connection negotiates only observation and explicitly granted DoD features.
+    ///
+    /// # Errors
+    /// The profile must declare an Onion locator and match the current context pin.
+    #[cfg(feature = "onion")]
+    pub fn dod(&self, profile: &ConnectionProfile) -> Result<crate::DodClient> {
+        if profile.0.onion().is_none() {
+            return Err(SdkError::RemoteConnect(RemoteConnectError::new(
+                RemoteConnectStage::Configuration,
+                RemoteConnectErrorKind::MissingRoute,
+            )));
+        }
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0)
+            .map_err(RemoteConnectError::from_remote)?;
+        Ok(crate::DodClient::new(profile.clone(), self.clone()))
+    }
+
     #[cfg(feature = "onion")]
     pub(crate) async fn onion_connector(&self) -> Result<&OnionConnector> {
         let runtime = self.onion.as_ref().ok_or_else(|| {

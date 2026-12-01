@@ -72,6 +72,8 @@ pub(super) fn handle_overlay_key(app: &mut ChatApp, key: KeyEvent, bus: &HarwEve
                 bus.send(HarwEvent::Command(command));
             }
         },
+        #[cfg(feature = "onion-dod")]
+        Some(Overlay::HostedDod(_)) => {}
         Some(Overlay::View(view)) => {
             let outcome = view.on_key(key);
             apply_overlay_outcome(app, outcome, bus);

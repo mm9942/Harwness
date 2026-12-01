@@ -104,6 +104,12 @@ pub(super) fn render_viewport_scoped(
             dialog.render(area, frame.buffer_mut(), theme);
             return;
         }
+        #[cfg(feature = "onion-dod")]
+        Some(Overlay::HostedDod(view)) => {
+            frame.render_widget(Clear, area);
+            view.render(frame);
+            return;
+        }
         Some(Overlay::View(view)) => {
             frame.render_widget(Clear, area);
             view.render(area, frame.buffer_mut(), theme);

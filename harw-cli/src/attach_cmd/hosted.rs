@@ -17,6 +17,8 @@ use super::{
     NodeCustodyConfig, NodeRoute, Target, alias_store, load_node_identity, target_from_record,
 };
 
+#[cfg(feature = "onion-dod-client")]
+mod dod;
 mod receipts;
 
 pub(super) struct PinnedSource {
@@ -43,6 +45,7 @@ struct Enrollment {
         feature = "onion",
         feature = "eop-client",
         feature = "onion-terminal-client",
+        feature = "onion-dod-client",
         all(unix, feature = "onion-operator-command-client")
     ))]
     onion: tokio::sync::OnceCell<harw_session_remote::OnionConnector>,
@@ -54,6 +57,7 @@ enum Route {
         feature = "onion",
         feature = "eop-client",
         feature = "onion-terminal-client",
+        feature = "onion-dod-client",
         all(unix, feature = "onion-operator-command-client")
     ))]
     Onion(harw_session_remote::OnionLocator),
@@ -77,6 +81,7 @@ impl Enrollment {
         feature = "onion",
         feature = "eop-client",
         feature = "onion-terminal-client",
+        feature = "onion-dod-client",
         all(unix, feature = "onion-operator-command-client")
     ))]
     async fn onion(&self) -> Result<&harw_session_remote::OnionConnector, PortError> {
@@ -131,6 +136,7 @@ impl PinnedSource {
                 feature = "onion",
                 feature = "eop-client",
                 feature = "onion-terminal-client",
+                feature = "onion-dod-client",
                 all(unix, feature = "onion-operator-command-client")
             ))]
             onion: tokio::sync::OnceCell::new(),
@@ -171,6 +177,7 @@ impl PinnedSource {
                 feature = "onion",
                 feature = "eop-client",
                 feature = "onion-terminal-client",
+                feature = "onion-dod-client",
                 all(unix, feature = "onion-operator-command-client")
             ))]
             NodeRoute::OnionOnly => Route::Onion(
@@ -182,6 +189,7 @@ impl PinnedSource {
                 feature = "onion",
                 feature = "eop-client",
                 feature = "onion-terminal-client",
+                feature = "onion-dod-client",
                 all(unix, feature = "onion-operator-command-client")
             )))]
             NodeRoute::OnionOnly => {
@@ -286,6 +294,13 @@ impl HostedConnector for PinnedSource {
             .review(id, self.node(), &self.fingerprint, &self.enrollment.caller)
     }
 
+    #[cfg(feature = "onion-dod-client")]
+    fn dod(
+        self: Arc<Self>,
+    ) -> harw_tui::hosted::DodFuture<'static, Arc<dyn harw_tui::hosted::HostedDodSource>> {
+        Box::pin(async move { dod::Source::from_pinned(self).await })
+    }
+
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>> {
         Box::pin(async move {
             self.verify_caller().await?;
@@ -332,6 +347,7 @@ impl HostedConnector for PinnedSource {
                     feature = "onion",
                     feature = "eop-client",
                     feature = "onion-terminal-client",
+                    feature = "onion-dod-client",
                     all(unix, feature = "onion-operator-command-client")
                 ))]
                 Route::Onion(locator) => {
