@@ -3169,7 +3169,8 @@ mod tests {
         for bound in [true, false] {
             let fixture = Fixture::new()?;
             let original = original_escrow_freeze()?;
-            let freeze = signed(KEY_OLD, "escalator", &original.action, original)?;
+            let action = original.action.clone();
+            let freeze = signed(KEY_OLD, "escalator", &action, original)?;
             {
                 let warden = Warden::new(mixed_warden_parts(&fixture)?);
                 assert!(executed(&warden.handle(&freeze, at(0)?)));
