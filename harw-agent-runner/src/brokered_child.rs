@@ -1089,7 +1089,7 @@ admitted = ["fs.read"]
             // Read only this worker's bounded stderr, never its setup pipe.
             let stderr = harw_tool_job::logs::read_log(
                 &record.log_dir.join(harw_tool_job::model::STDERR_LOG),
-                harw_tool_job::LogQuery {
+                &harw_tool_job::LogQuery {
                     tail: Some(12),
                     max_lines: 12,
                     max_bytes: 4096,
