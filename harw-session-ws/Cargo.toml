@@ -25,6 +25,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util"] 
 # 0.30 line the lockfile already carries through thirtyfour. No TLS/connect
 # features: TLS and identity come from the underlying transport.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+zeroize = "1.9.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

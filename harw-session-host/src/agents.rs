@@ -83,6 +83,8 @@ pub(crate) struct AgentState {
     pub(crate) principal: AgentPrincipal,
     pub(crate) tenant: Option<TenantId>,
     pub(crate) revoked: bool,
+    pub(crate) revision: u64,
+    pub(crate) standalone_lease: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +93,8 @@ struct AgentEntry {
     tenant: Option<TenantId>,
     sandbox: Option<PermissionRequest>,
     revoked: bool,
+    ceiling: Option<ToolGrant>,
+    revision: u64,
 }
 
 #[derive(Debug, Default)]
@@ -110,6 +114,18 @@ impl Agents {
             return Err(HostError::Revoked);
         }
         Ok(entry)
+    }
+
+    fn bump_revision(&mut self, id: &str) -> Result<(), HostError> {
+        let mut affected = self.descendants(id);
+        affected.push(id.to_owned());
+        if affected.iter().any(|id| self.by_id.get(id).is_some_and(|entry| entry.revision == u64::MAX)) {
+            return Err(HostError::Storage("agent grant revision exhausted".into()));
+        }
+        for id in affected {
+            if let Some(entry) = self.by_id.get_mut(&id) { entry.revision += 1; }
+        }
+        Ok(())
     }
 
     fn register(
@@ -213,8 +229,29 @@ impl AgentRegistry {
         tenant: Option<TenantId>,
         tools: &ToolGrant,
     ) -> Result<AgentPrincipal, HostError> {
+        self.enroll_uia_inner(credential, id.into(), tenant, tools, None)
+    }
+
+    pub(crate) fn enroll_remote_uia(
+        &self,
+        credential: AgentCredential,
+        id: String,
+        tenant: TenantId,
+        tools: &ToolGrant,
+    ) -> Result<AgentPrincipal, HostError> {
+        self.enroll_uia_inner(credential, id, Some(tenant), tools, Some(tools.clone()))
+    }
+
+    fn enroll_uia_inner(
+        &self,
+        credential: AgentCredential,
+        id: String,
+        tenant: Option<TenantId>,
+        tools: &ToolGrant,
+        ceiling: Option<ToolGrant>,
+    ) -> Result<AgentPrincipal, HostError> {
         let principal = AgentPrincipal {
-            id: id.into(),
+            id,
             role: AgentRole::UserInterface,
             parent: None,
             tools: self.uia_ceiling.narrow_to(tools)?,
@@ -227,6 +264,8 @@ impl AgentRegistry {
                 tenant,
                 sandbox: None,
                 revoked: false,
+                ceiling,
+                revision: 1,
             },
         )
     }
@@ -258,6 +297,8 @@ impl AgentRegistry {
                 tenant: parent_entry.tenant,
                 sandbox: delegation.sandbox,
                 revoked: false,
+                ceiling: None,
+                revision: 1,
             },
         )
     }
@@ -282,6 +323,8 @@ impl AgentRegistry {
             principal: entry.principal.clone(),
             tenant: entry.tenant.clone(),
             revoked: entry.revoked,
+            revision: entry.revision,
+            standalone_lease: entry.ceiling.is_some(),
         })
     }
 
@@ -339,9 +382,10 @@ impl AgentRegistry {
         let entry = agents.active(id)?;
         let ceiling = match entry.principal.parent.as_deref() {
             Some(parent) => agents.entry(parent)?.principal.tools.clone(),
-            None => self.uia_ceiling.clone(),
+            None => entry.ceiling.as_ref().unwrap_or(&self.uia_ceiling).clone(),
         };
         let granted = ceiling.narrow_to(tools)?;
+        agents.bump_revision(id)?;
         let principal = match agents.by_id.get_mut(id) {
             Some(entry) => {
                 entry.principal.tools = granted;
@@ -358,6 +402,7 @@ impl AgentRegistry {
     pub fn narrow(&self, id: &str, tools: &ToolGrant) -> Result<AgentPrincipal, HostError> {
         let mut agents = self.lock()?;
         agents.active(id)?;
+        agents.bump_revision(id)?;
         let principal = match agents.by_id.get_mut(id) {
             Some(entry) => {
                 entry.principal.tools = entry.principal.tools.without(tools);
@@ -374,6 +419,7 @@ impl AgentRegistry {
     pub fn revoke(&self, id: &str) -> Result<Vec<String>, HostError> {
         let mut agents = self.lock()?;
         agents.entry(id)?;
+        agents.bump_revision(id)?;
         let mut targets = vec![id.to_owned()];
         targets.extend(agents.descendants(id));
         let mut revoked = Vec::new();
@@ -386,11 +432,6 @@ impl AgentRegistry {
             }
         }
         Ok(revoked)
-    }
-
-    /// Tenant of `id` (for admission of `gateway.tools.*`).
-    pub(crate) fn tenant_of(&self, id: &str) -> Result<Option<TenantId>, HostError> {
-        Ok(self.lock()?.entry(id)?.tenant.clone())
     }
 
     /// Wire view of the active agents visible to `caller`'s tenant.

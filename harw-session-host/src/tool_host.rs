@@ -624,6 +624,13 @@ impl ToolHost {
         }
     }
 
+    pub(crate) fn cancel_scoped_call(&self, session: &SessionId, id: &ToolCallId, owner: ConnectionId) {
+        let Ok(calls) = self.calls() else { return };
+        if let Some(call) = calls.get(&(session.clone(), id.clone())) && call.connection == owner {
+            call.cancel("cancelled by the caller");
+        }
+    }
+
     /// Cancel every in-flight call of a revoked connection.
     pub(crate) fn cancel_connection(&self, connection: ConnectionId, why: &str) {
         let Ok(calls) = self.calls() else { return };

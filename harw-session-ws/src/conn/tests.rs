@@ -570,6 +570,7 @@ async fn r18_methods_follow_the_caps_granted_at_hello() -> TestResult {
             session,
             tools: None,
             gateway: Some(Arc::clone(&gateway) as Arc<dyn GatewayPort>),
+            agent_tools: None,
         };
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let _server = tokio::spawn(serve_connection_with(

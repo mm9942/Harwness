@@ -29,6 +29,7 @@ const _: () = assert!(matches!(
     log::LevelFilter::Off | log::LevelFilter::Error | log::LevelFilter::Warn | log::LevelFilter::Info
 ));
 
+pub mod agent_proof;
 pub mod codec;
 pub mod conn;
 pub mod dispatch;

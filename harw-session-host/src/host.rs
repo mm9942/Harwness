@@ -798,6 +798,22 @@ impl SessionHost {
         Ok(())
     }
 
+    pub(crate) fn require_agent_tool_workspace(
+        &self,
+        session: &SessionId,
+        tenant: &TenantId,
+        workspace: &harw_types::WorkspaceId,
+    ) -> Result<(), HostError> {
+        let slot = self.inner.slot(session)?;
+        let state = slot.lock()?;
+        if state.record.tenant.as_ref() != Some(tenant)
+            || state.record.workspace.as_deref() != Some(workspace.as_str())
+        {
+            return Err(HostError::NotFound);
+        }
+        Ok(())
+    }
+
     /// Announce a configured listener (`gateway.listeners.*`). A listener
     /// with the same name is replaced.
     pub fn register_listener(&self, listener: GatewayListenerInfo) {
@@ -4047,6 +4063,14 @@ impl HostConnection {
         &self,
         params: ToolCallParams,
     ) -> Result<ToolCallResultFrame, HostError> {
+        self.call_tool_at_revision(params, None).await
+    }
+
+    pub(crate) async fn call_tool_at_revision(
+        &self,
+        params: ToolCallParams,
+        binding: Option<(u64, &std::sync::atomic::AtomicBool)>,
+    ) -> Result<ToolCallResultFrame, HostError> {
         let admission = self.tool_admission(&params.session_id, Some(&params.tool_name))?;
         // Step 7.
         if self.host.is_draining() {
@@ -4066,6 +4090,7 @@ impl HostConnection {
             .tools
             .sandbox_for(&scope, &admission.principal.id)?;
         // Step 9.
+        let scope_call = binding.map(|(_, cancelled)| (params.session_id.clone(), params.call_id.clone(), cancelled));
         let call = self.host.tools.reserve(
             params,
             sandbox,
@@ -4077,10 +4102,24 @@ impl HostConnection {
         if self.host.is_revoked(&self.identity) {
             return Err(HostError::Revoked);
         }
+        if let Some((revision, _)) = binding
+            && self.host.tools.agents().state(&admission.principal.id)?.revision != revision
+        {
+            return Err(HostError::Denied("agent tool grant changed".into()));
+        }
+        if let Some((session, id, cancelled)) = scope_call && cancelled.load(Ordering::Acquire) {
+            self.host.tools.cancel_scoped_call(&session, &id, self.identity.connection);
+        }
         let events = SlotEvents {
             slot: admission.slot,
         };
         Ok(self.host.tools.run(call, &events).await)
+    }
+
+    pub(crate) fn cancel_scoped_tool(&self, params: &ToolCancelParams) -> Result<(), HostError> {
+        self.tool_admission(&params.session_id, None)?;
+        self.host.tools.cancel_scoped_call(&params.session_id, &params.call_id, self.identity.connection);
+        Ok(())
     }
 
     fn cancel_tool_sync(&self, params: &ToolCancelParams) -> Result<(), HostError> {
@@ -4260,8 +4299,8 @@ impl HostConnection {
     /// the caller's tenant (a foreign agent reads as `NotFound`).
     fn tool_rights_target(&self, params: &GatewayToolRightsParams) -> Result<ToolGrant, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
-        let tenant = self.host.tools.agents().tenant_of(&params.agent)?;
-        if !tenant_admits(self.caller_tenant(), tenant.as_ref()) {
+        let agent = self.host.tools.agents().state(&params.agent)?;
+        if agent.standalone_lease || !tenant_admits(self.caller_tenant(), agent.tenant.as_ref()) {
             return Err(HostError::NotFound);
         }
         Ok(ToolGrant::from_names(params.tools.iter()))
