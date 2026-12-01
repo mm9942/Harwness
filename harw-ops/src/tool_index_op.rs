@@ -116,7 +116,7 @@ impl harw_operations::FromRawArgs for ToolDiscoverArgs {
 /// Read-only metadata discovery inside the current admitted provider catalog.
 #[operation(
     name = "tool.discover",
-    summary = "Search admitted tool names by substring, with one query or up to six queries together. By default, described_tools gives full help and exposes the exact callable schemas for up to six distinct matches across the results. Use include_descriptions=false for names only. Continue each cursor with its original single query. Call tool.describe for another exact name. Access and approval still apply to every tool call.",
+    summary = "Use when you need to search admitted tool names by substring, with one query or up to six queries together. By default, described_tools gives full help and exposes the exact callable schemas for up to six distinct matches across the results. Use include_descriptions=false for names only. Continue each cursor with its original single query. Call tool.describe for another exact name. Access and approval still apply to every tool call.",
     domain = "catalog_config",
     permission = "observer",
     model_tool(readonly, approval = "none")
