@@ -266,8 +266,12 @@ impl KernelFixture {
         receipt: &FleetCompileReceipt,
     ) -> TestResult<FleetCompileArtifact> {
         let artifact = tokio::time::timeout(COMPILE_BUDGET, async {
+            let reader = context.fleet_receipts();
             loop {
-                let status = context.fleet_receipts().compile(worker, receipt).await?;
+                let lookup: std::pin::Pin<
+                    Box<dyn Future<Output = Result<FleetCompileOutcome, FleetError>> + '_>,
+                > = Box::pin(reader.compile(worker, receipt));
+                let status = lookup.await?;
                 match status {
                     FleetCompileOutcome::Artifact(artifact) => {
                         return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(artifact);
