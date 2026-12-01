@@ -398,6 +398,65 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn quiet_read_keeps_its_expiry_after_a_successful_write_and_flush() -> TestResult {
+        use std::{future::poll_fn, pin::pin};
+        use tokio::sync::{mpsc, oneshot};
+
+        let bundle = ArtifactDigest::of(b"worker");
+        let (transport, owner) = tokio::io::duplex(MAX_FRAME);
+        let ttl = Duration::from_secs(3);
+        let mounted = MountedWorkerIpc::new(
+            transport,
+            Lease {
+                bundle,
+                child: "leaf".to_owned(),
+                deadline: Instant::now() + ttl,
+                cancellation: CancelToken::new(),
+            },
+        );
+        let evidence = mounted.evidence();
+        let pending = evidence
+            .turn_token(&bundle, "leaf")
+            .ok_or("missing live turn token")?;
+        let (mut read, mut write) = tokio::io::split(mounted);
+        let (reading, read_started) = oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut quiet = pin!(read.read_u8());
+            let first = poll_fn(|cx| Poll::Ready(quiet.as_mut().poll(cx))).await;
+            assert!(first.is_pending());
+            let _ = reading.send(());
+            quiet.await
+        });
+
+        read_started.await?;
+        let (flushed, flush_finished) = oneshot::channel();
+        let (_mailbox, mut events) = mpsc::channel::<()>(1);
+        let writer = tokio::spawn(async move {
+            write.write_all(b"event").await?;
+            write.flush().await?;
+            let _ = flushed.send(());
+            // Like the worker event writer, stop polling the stream while
+            // waiting for another event. The quiet owner stays connected.
+            let _ = events.recv().await;
+            Ok::<_, io::Error>(())
+        });
+        flush_finished.await?;
+
+        tokio::time::advance(ttl).await;
+        let retired = tokio::time::timeout(Duration::from_secs(1), pending.cancelled()).await;
+        // Check the pending token before any factory check can itself notice
+        // the deadline and retire the attempt.
+        if retired.is_ok() {
+            assert!(evidence.turn_token(&bundle, "leaf").is_none());
+        }
+        reader.abort();
+        writer.abort();
+        drop(owner);
+        retired?;
+        Ok(())
+    }
+
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test(start_paused = true)]
