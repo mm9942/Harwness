@@ -100,9 +100,14 @@ impl KernelFixture {
             worker: &site.binding,
         };
         let file = self.outbox.join("bootstrap.json");
-        let mut output = open_nofollow(&file, OpenMode::write_create_new(0o600))?;
-        output.write_all(&serde_json::to_vec(&bootstrap)?)?;
-        output.sync_all()?;
+        if file.try_exists()? {
+            return Err("compile fixture outbox already contains a request".into());
+        }
+        write_atomic(
+            &file,
+            &serde_json::to_vec(&bootstrap)?,
+            AtomicWriteOptions::private(),
+        )?;
         let ready = self.control.join("ready");
         tokio::time::timeout(CONTROL_BUDGET, async {
             loop {
