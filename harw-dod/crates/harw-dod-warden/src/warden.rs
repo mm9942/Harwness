@@ -185,8 +185,9 @@
 use std::sync::Mutex;
 
 use harw_dod_warden_proto::{
-    CgroupKernelId, CgroupTarget, Denial, KeyRing, VerifiedAuthorization, WardenAction,
-    WardenActionAudit, WardenReply, WardenRequest, WardenResponse,
+    CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery, KeyRing,
+    VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply, WardenRequest,
+    WardenResponse,
 };
 use jiff::{SignedDuration, Timestamp};
 
@@ -541,6 +542,15 @@ impl Warden {
     /// # Concurrency
     /// Serialisiert über die Eingriffssperre.
     pub fn handle(&self, request: &WardenRequest, now: Timestamp) -> WardenOutcome {
+        self.handle_with_clock(request, || now)
+    }
+
+    /// Samples the clock after acquiring serialized enforcement admission.
+    pub fn handle_with_clock(
+        &self,
+        request: &WardenRequest,
+        clock: impl FnOnce() -> Timestamp,
+    ) -> WardenOutcome {
         let Ok(_guard) = self.enforcement.lock() else {
             self.audit.record(AuditEvent::Unavailable {
                 action: request.action.clone(),
@@ -548,6 +558,7 @@ impl Warden {
             });
             return WardenOutcome::Unavailable;
         };
+        let now = clock();
         // Abgelaufene Nonces verwerfen; scheitert das, scheitert auch die
         // Nonce-Prüfung (fail closed).
         if self.state.nonces().prune(now).is_err() {
@@ -566,6 +577,15 @@ impl Warden {
             Ok(TargetPresence::StaleContainment) => self.clear_stale_containment(&verified, now),
             Err(denial) => self.deny(verified.action(), denial),
         }
+    }
+
+    /// Queries the durable terminal result of a timed Freeze.
+    #[must_use]
+    pub fn freeze_receipt(&self, query: &FreezeReceiptQuery) -> FreezeReceipt {
+        self.state
+            .actions()
+            .freeze_receipt(query)
+            .unwrap_or(FreezeReceipt::Unknown)
     }
 
     /// Thaws every hold due at `now` (and nothing else), then sweeps stale containments.
@@ -812,10 +832,6 @@ impl Warden {
                 WardenOutcome::Unavailable
             }
             Ok(()) => {
-                if !self.isolation_hit_the_signed_target(verified) {
-                    self.record_outcome(now, verified, LedgerEvent::Failed);
-                    return self.deny(action, Denial::TargetChanged);
-                }
                 self.record_outcome(now, verified, LedgerEvent::Executed);
                 self.settle_hold_after_success(action);
                 self.settle_containment_after_success(action, verified.target());
@@ -914,27 +930,6 @@ impl Warden {
             WardenAction::LiftIsolation { .. } => false,
             _ => error.is_target_replaced_or_gone(),
         }
-    }
-
-    // Nach einer Isolation: liegt unter dem Pfad noch die signierte cgroup?
-    // `nft` löst den Pfad beim Einfügen selbst auf. Wurde die cgroup
-    // dazwischen ersetzt, kann die Regel eine andere cgroup getroffen haben:
-    // dann sofort aufheben und `false` melden. Für jede andere Aktion `true`.
-    fn isolation_hit_the_signed_target(&self, verified: &VerifiedAuthorization) -> bool {
-        let WardenAction::IsolateNetwork { cgroup } = verified.action() else {
-            return true;
-        };
-        let target = verified.target();
-        if matches!(self.observer.kernel_id(cgroup), Ok(observed) if observed == target.kernel_id) {
-            return true;
-        }
-        if self.isolator.release_isolation(cgroup).is_err() {
-            self.audit.record(AuditEvent::Unavailable {
-                action: verified.action().clone(),
-                reason: "isolation of a replaced target could not be undone",
-            });
-        }
-        false
     }
 
     // Schreibt den Ergebniseintrag; ein Fehler wird gemeldet, ändert aber
@@ -1224,9 +1219,11 @@ impl Warden {
             WardenAction::FreezeCgroup { .. } => self.contain_and_freeze(verified, containment),
             // Auftauen hebt nur den Freeze auf, nie eine Netz-Isolation.
             WardenAction::ThawCgroup { .. } => self.release_freeze(target),
-            WardenAction::IsolateNetwork { cgroup } => self.isolator.isolate(cgroup),
+            WardenAction::IsolateNetwork { cgroup } => self.isolator.isolate_checked_target(target, &|| {
+                matches!(self.observer.kernel_id(cgroup), Ok(observed) if observed == target.kernel_id)
+            }),
             // Aufheben der Isolation lässt einen Freeze unberührt.
-            WardenAction::LiftIsolation { cgroup } => self.isolator.release_isolation(cgroup),
+            WardenAction::LiftIsolation { .. } => self.isolator.release_target(target),
             WardenAction::KillProcessTree { .. } => self.killer.kill(target),
             // Stillgelegt (PL-100 WP 3.1); `verify` lehnt die Variante vorher
             // mit `RetiredAction` ab, der Ausführer verweigert sie trotzdem.
@@ -2133,6 +2130,78 @@ mod tests {
     }
 
     // -- Ausführung und Ledger ---------------------------------------------------
+
+    #[test]
+    fn test_pending_freeze_stays_unknown_across_backward_clock_step() -> TestResult {
+        use std::cell::Cell;
+
+        let fixture = Fixture::new()?;
+        let policy = all_actions_policy(&["harw.slice"], DenyList::builtin())?;
+        let warden = Warden::new(fixture.parts(ring(&[("escalator", KEY_OLD)])?, policy)?);
+        let action = freeze()?;
+        let mut planned = body(&action, EscalationStage::RuleTriggered, Some(30), 18)?;
+        let before_expiry = at(0)?;
+        planned.expires_at = at(1)?;
+        let clock = Cell::new(planned.expires_at);
+        let lookup = FreezeReceiptQuery::new(planned.clone());
+        let queued = signed(KEY_OLD, "escalator", &action, planned)?;
+
+        let receipt_while_queued = warden.freeze_receipt(&lookup);
+        assert!(ledger_events(&fixture)?.is_empty());
+        clock.set(before_expiry);
+        assert!(executed(&warden.handle_with_clock(&queued, || clock.get())));
+        assert_eq!(receipt_while_queued, FreezeReceipt::Unknown);
+        assert_eq!(warden.freeze_receipt(&lookup), FreezeReceipt::Executed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_request_waiting_for_enforcement_cannot_use_pre_lock_time() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fixture = Fixture::new()?;
+        let warden = fixture.warden()?;
+        let action = freeze()?;
+        let mut planned = body(&action, EscalationStage::RuleTriggered, Some(30), 17)?;
+        let before = planned.issued_at;
+        let expired = at(1)?;
+        planned.expires_at = expired;
+        let request = signed(KEY_OLD, "k-old", &action, planned)?;
+        let locked = warden.enforcement.lock().map_err(ctx("hold admission"))?;
+        let (queued, called) = std::sync::mpsc::sync_channel(0);
+        let deadline_passed = AtomicBool::new(false);
+        let before_release = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let _ = queued.send(());
+                warden.handle_with_clock(&request, || {
+                    if deadline_passed.load(Ordering::Acquire) {
+                        expired
+                    } else {
+                        before
+                    }
+                })
+            });
+            let queued = called.recv();
+            deadline_passed.store(true, Ordering::Release);
+            drop(locked);
+            queued.map_err(ctx("queued"))?;
+            worker
+                .join()
+                .map_err(|_| TestError::Unexpected("worker panicked".to_owned()))
+        })?;
+        let reply = denied(&before_release);
+        assert_eq!(reply, Some(Denial::ProofMismatch));
+        let under_lock = warden.handle_with_clock(&request, || {
+            assert!(matches!(
+                warden.enforcement.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            expired
+        });
+        assert_eq!(denied(&under_lock), Some(Denial::ProofMismatch));
+        assert!(fixture.calls.calls().is_empty());
+        assert!(ledger_events(&fixture)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn test_ledger_write_failure_refuses_action_and_reports_dedicated_audit_evidence() -> TestResult

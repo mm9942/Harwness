@@ -470,6 +470,8 @@ pub const CRATE_PRIVILEGE: &[(&str, RequiredPrivilege)] = &[
     // `harw-container-model`.
     ("harw-container-model", RequiredPrivilege::Unprivileged),
     ("harw-dod-netpolicy", RequiredPrivilege::Unprivileged),
+    // Syscalls are confined to the Warden's existing CAP_NET_ADMIN policy.
+    ("harw-dod-nft", RequiredPrivilege::Unprivileged),
     ("harw-dod-warden", RequiredPrivilege::Unprivileged),
     ("harw-dod-warden-proto", RequiredPrivilege::Unprivileged),
     // PL-100 WP 3.0 (Leitprinzip I8): das signierfreie Warden-Vokabular

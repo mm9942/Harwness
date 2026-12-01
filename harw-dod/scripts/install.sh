@@ -17,6 +17,7 @@ logdir=${LOGDIR:-${LOCALSTATEDIR:-/var}/log/harw-dod}
 unitdir=${SYSTEMD_UNITDIR:-$prefix/lib/systemd/system}
 sysusersdir=${SYSUSERSDIR:-$prefix/lib/sysusers.d}
 tmpfilesdir=${TMPFILESDIR:-$prefix/lib/tmpfiles.d}
+polkitdir=${POLKIT_ACTIONSDIR:-/usr/share/polkit-1/actions}
 binary_dir=${BINARY_DIR:-$(CDPATH= cd -- "$(dirname "$0")/../target/release" && pwd)}
 bpf_artifact_dir=${BPF_ARTIFACT_DIR:-$(CDPATH= cd -- "$(dirname "$0")/../bpf" && pwd)}
 manifest=$(CDPATH= cd -- "$(dirname "$0")/../packaging" && pwd)/manifest
@@ -32,7 +33,7 @@ deploy_dir=${DEPLOY_DIR:-$(CDPATH= cd -- "$(dirname "$0")/../../deploy" && pwd)}
 # ...) in the same directory are not part of the DoD package.
 # harw-probe-netlink.service is installed but never enabled or started here and
 # is not pulled in by harw-dod.target (opt-in, PL-100 WP1.8).
-dod_units='harw-dod.target harw-sentinel.service harw-probe-bpf.service harw-probe-fs.service harw-probe-netlink.service harw-warden.service harw-warden.socket'
+dod_units='harw-dod.target harw-sentinel.service harw-probe-bpf.service harw-probe-fs.service harw-probe-netlink.service harw-warden.service harw-warden.socket harw-escalator.service harw-escalator.socket'
 # Files of the pre-H10 layout (the old harw-dod/packaging unit, sysusers and tmpfiles trees). Removed on
 # install and uninstall so an upgraded host never keeps two unit sets.
 legacy_files='systemd/harw-dod-sentinel.service systemd/harw-dod-bpf.service systemd/harw-dod-warden.service systemd/harw-dod-warden.socket sysusers/harw-dod.conf tmpfiles/harw-dod.conf'
@@ -60,7 +61,7 @@ ensure_dir() {
 }
 
 check_artifacts() {
-	for binary in harw-sentinel harw-probe-bpf harw-probe-fs harw-probe-netlink harw-warden; do
+	for binary in harw-sentinel harw-probe-bpf harw-probe-fs harw-probe-netlink harw-warden harw-escalator harw-dod-approve; do
 		[ -f "$binary_dir/$binary" ] || fail "missing $binary_dir/$binary; build release binaries before install (do not build as root)"
 		test -x "$binary_dir/$binary" || fail "binary is not executable: $binary_dir/$binary"
 	done
@@ -128,10 +129,28 @@ stop_legacy_filesystem_probe() {
 	[ "$probe_state" = inactive ] || fail "$unit is still $probe_state after stop"
 }
 
+check_legacy_warden_upgrade() {
+	existing_warden=$libexecdir/harw-warden
+	[ -x "$existing_warden" ] || return 0
+	format=$("$existing_warden" native-network-format 2>/dev/null) || format=
+	[ "$format" != harw-nft-native-v1 ] || return 0
+	for warden_unit in harw-warden.socket harw-warden.service; do
+		warden_state=$(systemctl show --property=ActiveState --value "$warden_unit") ||
+			fail "could not confirm $warden_unit is quiescent for the Warden network upgrade"
+		case "$warden_state" in
+			inactive|failed) ;;
+			*) fail "release old Warden isolations through the old backend and stop both Warden units before upgrading" ;;
+		esac
+	done
+	"$binary_dir/harw-warden" check-legacy-network-upgrade ||
+		fail "legacy Warden network state cannot be migrated safely; use the installed Warden to release active isolation before upgrading"
+}
+
 install_package() {
 	require_root_for_host_install
 	check_artifacts
 	if [ -z "$destdir" ]; then
+		check_legacy_warden_upgrade
 		stop_legacy_filesystem_probe
 	fi
 
@@ -142,11 +161,12 @@ install_package() {
 	ensure_dir 0755 "$unitdir"
 	ensure_dir 0755 "$sysusersdir"
 	ensure_dir 0755 "$tmpfilesdir"
+	ensure_dir 0755 "$polkitdir"
 	ensure_dir 0750 "$sysconfdir"
 	ensure_dir 0750 "$statedir"
 	ensure_dir 0750 "$logdir"
 
-	for binary in harw-sentinel harw-probe-bpf harw-probe-fs harw-probe-netlink harw-warden; do
+	for binary in harw-sentinel harw-probe-bpf harw-probe-fs harw-probe-netlink harw-warden harw-escalator harw-dod-approve; do
 		install_file 0755 "$binary_dir/$binary" "$libexecdir/$binary"
 	done
 	for object in exec.bpf.o exit.bpf.o tcp_v4_connect.bpf.o tcp_v6_connect.bpf.o manifest.json; do
@@ -163,6 +183,8 @@ install_package() {
 	[ -f "$deploy_dir/tmpfiles.d/harw.conf" ] || fail "deployment source missing: $deploy_dir/tmpfiles.d/harw.conf"
 	render_unit "$deploy_dir/tmpfiles.d/harw.conf" "$(root_path "$tmpfilesdir/harw.conf")"
 	install_file 0640 "$packaging_dir/config.example.toml" "$sysconfdir/config.toml.example"
+	install_file 0640 "$packaging_dir/escalator.example.toml" "$sysconfdir/escalator.toml.example"
+	install_file 0644 "$deploy_dir/polkit/org.harw.dod.policy" "$polkitdir/org.harw.dod.policy"
 
 	if [ -z "$destdir" ]; then
 		command -v systemd-sysusers >/dev/null 2>&1 || fail 'systemd-sysusers is required for host installation'
@@ -226,7 +248,8 @@ LoadState=not-found') continue ;;
 			systemd/*) destination=$unitdir/${entry#systemd/} ;;
 			sysusers/*) destination=$sysusersdir/${entry#sysusers/} ;;
 			tmpfiles/*) destination=$tmpfilesdir/${entry#tmpfiles/} ;;
-			config/config.toml.example) destination=$sysconfdir/config.toml.example ;;
+			polkit/*) destination=$polkitdir/${entry#polkit/} ;;
+			config/config.toml.example|config/escalator.toml.example) destination=$sysconfdir/${entry#config/} ;;
 			*) fail "unknown manifest entry: $entry" ;;
 		esac
 		rm -f "$(root_path "$destination")"

@@ -1,0 +1,10 @@
+# Copy to /etc/harw-dod/escalator.toml as root for the disposable-VM setup.
+# Substitute the actual local UIDs/GID and one dedicated cgroup.
+schema_version = 1
+escalator_uid = 980
+sentinel_uid = 981
+gateway_uid = 1001
+approver_uid = 1002
+warden_uid = 983
+spool_gid = 984
+cgroup = "harw-d4-vm.slice/fixture.scope"

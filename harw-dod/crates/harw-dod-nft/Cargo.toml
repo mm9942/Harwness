@@ -14,7 +14,7 @@ rust-version.workspace = true
 # tragbare externe Crate; diese Crate ist die dort genannte Alternative,
 # „eine eigene, kleine Kodierung über rustix und NETLINK_NETFILTER“.
 #
-# Einzige Abhängigkeit ist `rustix` (Workspace-Fassung, Feature `net`) für
+# Einzige Abhängigkeit ist `rustix` (Workspace-Fassung) für
 # `socket`/`bind`/`setsockopt`/`sendto`/`recvfrom` und die
 # `NETLINK_NETFILTER`-Konstante — dieselbe Fassung, die `harw-warden` schon
 # mit `net` in seiner Hülle hat, also kein neuer Knoten außer dieser Crate.
@@ -23,7 +23,7 @@ rust-version.workspace = true
 # und Antwortleser sind reiner Code ohne Systemabhängigkeit; nur
 # `src/socket.rs` (`#[cfg(target_os = "linux")]`) ruft `rustix::net` auf.
 [dependencies]
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "rand"] }
 
 [dev-dependencies]
 # `define_test_error!` (TestError/TestResult/ctx/missing) für panikfreie Tests.

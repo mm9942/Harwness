@@ -146,6 +146,11 @@ pub const TABLE_NAME: &str = "harw_warden";
 /// das. Der Kodierer reserviert genau so viel und wächst nie darüber hinaus.
 pub const MAX_BATCH_LEN: usize = 4096;
 
+pub(crate) const NFNL_BATCH_GENID: u16 = 1;
+pub(crate) const NFTA_RULE_USERDATA: u16 = 7;
+pub(crate) const OWNER_TAG: &[u8; 8] = b"harw-n1\0";
+pub(crate) type IsolationMarker = [u8; 16];
+
 /// Kettentyp der Basisketten (`NFTA_CHAIN_TYPE`, `NLA_NUL_STRING`).
 const CHAIN_TYPE_FILTER: &str = "filter";
 
@@ -307,13 +312,25 @@ impl fmt::Debug for Batch {
 /// [`NftError::Encoding`] nur bei verletzter Kodier-Invariante
 /// (für geprüfte Regeln unerreichbar).
 pub fn isolate_batch(rule: &CgroupRule, first_seq: u32) -> NftResult<Batch> {
-    let mut builder = BatchBuilder::begin(first_seq)?;
+    isolate_at(rule, first_seq, None)
+}
+
+pub(crate) fn isolate_at(
+    rule: &CgroupRule,
+    first_seq: u32,
+    guarded: Option<(u32, &IsolationMarker)>,
+) -> NftResult<Batch> {
+    let mut builder = BatchBuilder::begin_at(first_seq, guarded.map(|(generation, _)| generation))?;
     builder.new_table()?;
     for hook in Hook::BOTH {
         let chain = rule.chain_name(hook);
         builder.new_base_chain(&chain, hook)?;
         builder.flush_chain(&chain)?;
-        builder.new_drop_rule(&chain, rule.kernel_id(), rule.level())?;
+        if let Some((_, marker)) = guarded {
+            builder.drop_rule(&chain, rule.kernel_id(), rule.level(), Some(marker))?;
+        } else {
+            builder.new_drop_rule(&chain, rule.kernel_id(), rule.level())?;
+        }
     }
     builder.finish()
 }
@@ -348,11 +365,23 @@ pub fn release_batch(rule: &CgroupRule, first_seq: u32) -> NftResult<Batch> {
 /// # Errors
 /// [`NftError::Encoding`] nur bei verletzter Kodier-Invariante.
 pub(crate) fn release_chains_batch(chain_suffix: &str, first_seq: u32) -> NftResult<Batch> {
-    let mut builder = BatchBuilder::begin(first_seq)?;
-    builder.new_table()?;
+    release_at(chain_suffix, first_seq, None)
+}
+
+pub(crate) fn release_at(
+    chain_suffix: &str,
+    first_seq: u32,
+    generation: Option<u32>,
+) -> NftResult<Batch> {
+    let mut builder = BatchBuilder::begin_at(first_seq, generation)?;
+    if generation.is_none() {
+        builder.new_table()?;
+    }
     for hook in Hook::BOTH {
         let chain = chain_name(hook, chain_suffix);
-        builder.new_base_chain(&chain, hook)?;
+        if generation.is_none() {
+            builder.new_base_chain(&chain, hook)?;
+        }
         builder.flush_chain(&chain)?;
         builder.delete_chain(&chain)?;
     }
@@ -399,19 +428,27 @@ impl BatchBuilder {
     /// Kernel bestätigen ihn und zeigen damit, dass sie auch `BATCH_END`
     /// bestätigen; siehe Moduldoku).
     pub(crate) fn begin(first_seq: u32) -> NftResult<Self> {
+        Self::begin_at(first_seq, None)
+    }
+
+    fn begin_at(first_seq: u32, generation: Option<u32>) -> NftResult<Self> {
         let mut builder = Self {
             writer: NlWriter::with_limit(MAX_BATCH_LEN),
             first_seq,
             message_count: 0,
             kinds: Vec::new(),
         };
-        builder.control(MessageKind::BatchBegin, NLM_F_REQUEST | NLM_F_ACK)?;
+        builder.control(
+            MessageKind::BatchBegin,
+            NLM_F_REQUEST | NLM_F_ACK,
+            generation,
+        )?;
         Ok(builder)
     }
 
     /// Schließt den Batch mit `NFNL_MSG_BATCH_END` (`NLM_F_ACK`).
     pub(crate) fn finish(mut self) -> NftResult<Batch> {
-        self.control(MessageKind::BatchEnd, NLM_F_REQUEST | NLM_F_ACK)?;
+        self.control(MessageKind::BatchEnd, NLM_F_REQUEST | NLM_F_ACK, None)?;
         Ok(Batch {
             bytes: self.writer.into_bytes(),
             first_seq: self.first_seq,
@@ -434,8 +471,8 @@ impl BatchBuilder {
     }
 
     // Batch-Anfang/-Ende: Familie `NFPROTO_UNSPEC`, `res_id` =
-    // `NFNL_SUBSYS_NFTABLES` (Big Endian), keine Attribute.
-    fn control(&mut self, kind: MessageKind, flags: u16) -> NftResult<()> {
+    // `NFNL_SUBSYS_NFTABLES` (Big Endian). Use the full generation for a guarded begin.
+    fn control(&mut self, kind: MessageKind, flags: u16, generation: Option<u32>) -> NftResult<()> {
         let seq = self.next_seq(kind)?;
         let message = self.writer.begin_message(MessageHeader {
             msg_type: kind.nlmsg_type(),
@@ -444,6 +481,14 @@ impl BatchBuilder {
             family: NFPROTO_UNSPEC,
             res_id: NFNL_SUBSYS_NFTABLES,
         })?;
+        if let Some(generation) = generation {
+            if generation == 0 {
+                return Err(NftError::Encoding {
+                    reason: "zero nftables generation disables the guard",
+                });
+            }
+            self.writer.attr_be32(NFNL_BATCH_GENID, generation)?;
+        }
         self.writer.end_message(message)
     }
 
@@ -519,12 +564,28 @@ impl BatchBuilder {
         kernel_id: u64,
         level: u32,
     ) -> NftResult<()> {
+        self.drop_rule(chain, kernel_id, level, None)
+    }
+
+    fn drop_rule(
+        &mut self,
+        chain: &str,
+        kernel_id: u64,
+        level: u32,
+        marker: Option<&IsolationMarker>,
+    ) -> NftResult<()> {
         let message = self.object(
             MessageKind::NewRule,
             NLM_F_REQUEST | NLM_F_CREATE | NLM_F_APPEND,
         )?;
         self.writer.attr_cstr(NFTA_RULE_TABLE, TABLE_NAME)?;
         self.writer.attr_cstr(NFTA_RULE_CHAIN, chain)?;
+        if let Some(marker) = marker {
+            let mut identity = [0; OWNER_TAG.len() + size_of::<IsolationMarker>()];
+            identity[..OWNER_TAG.len()].copy_from_slice(OWNER_TAG);
+            identity[OWNER_TAG.len()..].copy_from_slice(marker);
+            self.writer.attr_bytes(NFTA_RULE_USERDATA, &identity)?;
+        }
         let expressions = self.writer.begin_nested(NFTA_RULE_EXPRESSIONS)?;
 
         // socket: Schlüssel cgroupv2, Zielregister 1, Ebene.

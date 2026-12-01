@@ -13,6 +13,8 @@ libexec/harw-probe-bpf
 libexec/harw-probe-fs
 libexec/harw-probe-netlink
 libexec/harw-warden
+libexec/harw-escalator
+libexec/harw-dod-approve
 bpf/exec.bpf.o
 bpf/exit.bpf.o
 bpf/tcp_v4_connect.bpf.o
@@ -25,6 +27,10 @@ systemd/harw-probe-fs.service
 systemd/harw-probe-netlink.service
 systemd/harw-warden.service
 systemd/harw-warden.socket
+systemd/harw-escalator.service
+systemd/harw-escalator.socket
+polkit/org.harw.dod.policy
 sysusers/harw.conf
 tmpfiles/harw.conf
 config/config.toml.example
+config/escalator.toml.example

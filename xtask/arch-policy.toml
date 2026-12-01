@@ -237,6 +237,9 @@ layer = "D"
 layer = "D"
 [packages."harw-dod-escalate"]
 layer = "D"
+[packages."harw-escalator"]
+layer = "D"
+tcb = true
 # Crypto-Masterplan v2 §3/H2: Harw-Schlüsselzwecke, Nutzungsrichtlinie,
 # sichere Rahmen, Abbildung auf crypt_guard_service. Kein TCB; von der
 # Fassade `harw-dod`, Warden, Probes und Sensoren aus unerreichbar
@@ -520,9 +523,22 @@ layer = "A"
 [tcb."harw-warden"]
 allowed_internal = [
     "harw-completions",
+    "harw-dod-nft",
     "harw-dod-warden",
     "harw-dod-warden-proto",
     "harw-macros",
+    "harw-types",
+]
+
+[tcb."harw-escalator"]
+allowed_internal = [
+    "harw-dod-ladder",
+    "harw-dod-rules",
+    "harw-dod-sentinel",
+    "harw-dod-signals",
+    "harw-dod-warden",
+    "harw-dod-warden-proto",
+    "harw-fsutil",
     "harw-types",
 ]
 

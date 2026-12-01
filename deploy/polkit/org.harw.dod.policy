@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Harw</vendor>
+  <action id="org.harw.dod.freeze">
+    <description>Approve a bounded Harw DoD freeze</description>
+    <message>Allow a $(hold_secs)-second freeze of $(cgroup) (kernel ID $(kernel_id)), finding $(finding), rule $(rule), severity $(severity), proposal $(proposal_digest), expires at Unix time $(expires_at)?</message>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:harw-escalator</annotate>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

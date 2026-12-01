@@ -86,7 +86,7 @@ const NETLINK_UNIT: &str = "harw-probe-netlink.service";
 
 /// The logical prefixes that `install.sh uninstall` maps to a directory.
 const MANIFEST_PREFIXES: &[&str] = &[
-    "libexec", "bpf", "systemd", "sysusers", "tmpfiles", "config",
+    "libexec", "bpf", "systemd", "sysusers", "tmpfiles", "config", "polkit",
 ];
 
 /// The `[Service]` keys that start a program.
@@ -513,6 +513,7 @@ fn test_manifest_lists_the_dod_package_in_order() -> TestResult {
         ("systemd", "deploy/systemd/"),
         ("sysusers", "deploy/sysusers.d/"),
         ("tmpfiles", "deploy/tmpfiles.d/"),
+        ("polkit", "deploy/polkit/"),
     ] {
         let package: Vec<&str> = DOD_PACKAGE_ASSETS
             .iter()
@@ -786,7 +787,11 @@ fn test_every_shipped_binary_ships_its_unit() -> TestResult {
     }
 
     let classes: BTreeSet<&str> = UNIT_CLASSES.iter().map(|class| class.binary).collect();
-    let package: BTreeSet<&str> = DOD_PACKAGE_BINARIES.iter().copied().collect();
+    let package: BTreeSet<&str> = DOD_PACKAGE_BINARIES
+        .iter()
+        .copied()
+        .filter(|name| *name != "harw-dod-approve")
+        .collect();
     assert_eq!(
         classes, package,
         "UNIT_CLASSES and DOD_PACKAGE_BINARIES name different binaries"
@@ -812,11 +817,21 @@ fn test_dod_build_recipe_builds_every_shipped_binary() -> TestResult {
         .map(|word| word.trim_end_matches(';'))
         .collect();
     for binary in DOD_PACKAGE_BINARIES {
+        let package = if *binary == "harw-dod-approve" {
+            assert!(
+                repo_root()
+                    .join("harw-dod/crates/harw-escalator/src/bin/harw-dod-approve.rs")
+                    .is_file()
+            );
+            "harw-escalator"
+        } else {
+            *binary
+        };
         assert!(
             words
                 .iter()
                 .zip(words.iter().skip(1))
-                .any(|(flag, package)| *flag == "-p" && package == binary),
+                .any(|(flag, member)| *flag == "-p" && *member == package),
             "harw-dod/Makefile `build` does not build {binary}; `make install` would stop in check_artifacts"
         );
     }
@@ -1134,6 +1149,7 @@ mod staged {
     const SYSUSERS_DIR: &str = "/usr/local/lib/sysusers.d";
     /// `install.sh`'s `$tmpfilesdir` default (`$prefix/lib/tmpfiles.d`).
     const TMPFILES_DIR: &str = "/usr/local/lib/tmpfiles.d";
+    const POLKIT_ACTIONS_DIR: &str = "/usr/share/polkit-1/actions";
 
     /// The only real programs on `PATH` for the host-path uninstall run:
     /// what `install.sh uninstall` needs besides shell builtins and the
@@ -1227,6 +1243,7 @@ esac
         "SYSTEMD_UNITDIR",
         "SYSUSERSDIR",
         "TMPFILESDIR",
+        "POLKIT_ACTIONSDIR",
         "BINARY_DIR",
         "BPF_ARTIFACT_DIR",
         "DEPLOY_DIR",
@@ -1349,6 +1366,7 @@ esac
                 ("SYSTEMD_UNITDIR", self.path(UNIT_DIR)),
                 ("SYSUSERSDIR", self.path(SYSUSERS_DIR)),
                 ("TMPFILESDIR", self.path(TMPFILES_DIR)),
+                ("POLKIT_ACTIONSDIR", self.path(POLKIT_ACTIONS_DIR)),
                 ("BINARY_DIR", self.binaries.clone()),
                 ("BPF_ARTIFACT_DIR", self.bpf.clone()),
             ];
@@ -1445,7 +1463,15 @@ esac
             "systemd" => UNIT_DIR,
             "sysusers" => SYSUSERS_DIR,
             "tmpfiles" => TMPFILES_DIR,
-            "config" if entry.name == "config.toml.example" => paths.sysconfdir.as_str(),
+            "polkit" => POLKIT_ACTIONS_DIR,
+            "config"
+                if matches!(
+                    entry.name.as_str(),
+                    "config.toml.example" | "escalator.toml.example"
+                ) =>
+            {
+                paths.sysconfdir.as_str()
+            }
             _ => {
                 return Err(TestError::Unexpected(format!(
                     "no install location for manifest entry {}/{}",
@@ -1463,6 +1489,7 @@ esac
             "systemd" => "deploy/systemd",
             "sysusers" => "deploy/sysusers.d",
             "tmpfiles" => "deploy/tmpfiles.d",
+            "polkit" => "deploy/polkit",
             _ => return None,
         };
         Some(format!("{dir}/{}", entry.name))

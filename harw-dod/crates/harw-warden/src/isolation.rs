@@ -1019,6 +1019,78 @@ impl<B: NetfilterBackend> NetworkIsolator for NftNetworkIsolator<B> {
     }
 }
 
+/// Production native nft path. It accepts only the identity carried by the
+/// Warden's verified proof and confirms both rules over the same bounded socket.
+pub struct NativeNetworkIsolator {
+    netlink: harw_dod_nft::NftNetlink,
+    cgroup_parent: Vec<String>,
+}
+
+impl NativeNetworkIsolator {
+    pub fn open(cgroup_root: &Path) -> WardenResult<Self> {
+        let cgroup_parent = parent_segments(cgroup_root).ok_or_else(|| {
+            WardenError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid native cgroup root",
+            ))
+        })?;
+        let netlink = harw_dod_nft::NftNetlink::open().map_err(io::Error::from)?;
+        Ok(Self {
+            netlink,
+            cgroup_parent,
+        })
+    }
+
+    fn rule(
+        &self,
+        target: &harw_dod_warden_proto::CgroupTarget,
+    ) -> WardenResult<harw_dod_nft::CgroupRule> {
+        let path = NftCgroupTarget::resolve(&self.cgroup_parent, &target.path)?;
+        harw_dod_nft::CgroupRule::new(
+            target.kernel_id.get(),
+            u32::try_from(path.level()).map_err(io::Error::other)?,
+            &path.chain_stem,
+        )
+        .map_err(|error| WardenError::Io(error.into()))
+    }
+
+    fn unbound() -> WardenError {
+        WardenError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "network action requires a signed kernel target",
+        ))
+    }
+}
+
+impl NetworkIsolator for NativeNetworkIsolator {
+    fn isolate(&self, _: &CgroupId) -> WardenResult<()> {
+        Err(Self::unbound())
+    }
+
+    fn release_isolation(&self, _: &CgroupId) -> WardenResult<()> {
+        Err(Self::unbound())
+    }
+
+    fn isolate_checked_target(
+        &self,
+        target: &harw_dod_warden_proto::CgroupTarget,
+        verify_target: &dyn Fn() -> bool,
+    ) -> WardenResult<()> {
+        self.netlink
+            .isolate_checked(&self.rule(target)?, verify_target)
+            .map_err(|error| match error {
+                harw_dod_nft::NftError::TargetChanged => WardenError::TargetChanged,
+                other => WardenError::Io(other.into()),
+            })
+    }
+
+    fn release_target(&self, target: &harw_dod_warden_proto::CgroupTarget) -> WardenResult<()> {
+        self.netlink
+            .release_verified(&self.rule(target)?)
+            .map_err(|error| WardenError::Io(error.into()))
+    }
+}
+
 /// Isolator, solange die Policy keine Netzaktion erlaubt.
 ///
 /// # Description

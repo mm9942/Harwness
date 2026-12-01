@@ -228,6 +228,7 @@ members = [
     "harw-dod/crates/harw-probe-fs",
     "harw-dod/crates/harw-probe-netlink",
     "harw-dod/crates/harw-sentinel",
+    "harw-dod/crates/harw-escalator",
     "harw-dod/crates/harw-warden",
 ]
 

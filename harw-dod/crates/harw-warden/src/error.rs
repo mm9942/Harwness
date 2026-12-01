@@ -59,6 +59,14 @@ use harw_macros::HarwError;
 /// [`WardenBinResult`] — **kein** `Debug` (siehe `impl Debug` unterhalb).
 #[derive(HarwError)]
 pub enum WardenBinError {
+    /// Read-only legacy Warden table inspection was inconclusive.
+    #[msg("could not verify whether the legacy Warden nftables table is empty")]
+    NetworkUpgradeCheck(#[source] harw_dod_nft::NftError),
+
+    /// Replacing the old Warden would strand its existing isolation rules.
+    #[msg("release the old Warden's active network isolations before upgrading")]
+    LegacyIsolationActive,
+
     /// `LISTEN_PID` ist nicht gesetzt — dieser Prozess wurde nicht über
     /// systemd-Socket-Aktivierung gestartet.
     #[msg(
