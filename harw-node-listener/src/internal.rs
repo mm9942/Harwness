@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::future::{Future, Ready, ready};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use harw_types::NodeId;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body as _, Incoming};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::{ListenerError, box_response, status};
 
@@ -131,7 +131,25 @@ struct InternalLocalIdentity {
 
 enum AdmissionLifetime {
     Http(OwnerProcessChannelBinding),
-    Upgraded(Weak<()>),
+    Upgraded(watch::Receiver<()>),
+}
+
+impl AdmissionLifetime {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Http(channel) => channel.is_live(),
+            Self::Upgraded(task) => task.has_changed().is_ok(),
+        }
+    }
+
+    async fn retired(&self) {
+        match self {
+            Self::Http(channel) => channel.retired().await,
+            Self::Upgraded(task) => {
+                let _ = task.clone().changed().await;
+            }
+        }
+    }
 }
 
 /// The independently authorized application owns the runtime/attempt grant.
@@ -172,17 +190,19 @@ impl InternalPeerAdmission {
 
     #[must_use]
     pub fn is_live(&self) -> bool {
-        let connected = match &self.lifetime {
-            AdmissionLifetime::Http(channel) => channel.is_live(),
-            AdmissionLifetime::Upgraded(task) => task.strong_count() > 0,
-        };
-        connected && self.publication.is_live() && self.peers.admits(self.node_id(), self.key)
+        self.lifetime.is_live()
+            && self.publication.is_live()
+            && self.peers.admits(self.node_id(), self.key)
     }
 
     /// The exact transport/pin lifetime. Temporary denial observed by this
     /// admission is permanent for the old pin snapshot.
     pub async fn retired(&self) -> CloseReason {
-        peer_retired(&self.publication, &self.peers, &self.node, self.key).await
+        tokio::select! {
+            biased;
+            reason = peer_retired(&self.publication, &self.peers, &self.node, self.key) => reason,
+            () = self.lifetime.retired() => CloseReason::Draining,
+        }
     }
 }
 
@@ -421,8 +441,8 @@ impl ProbeService {
             INTERNAL_REMOTE_TOOLS_PATH,
             INTERNAL_REMOTE_TOOLS_SUBPROTOCOL,
             move |socket| async move {
-                let live = Arc::new(());
-                admission.lifetime = AdmissionLifetime::Upgraded(Arc::downgrade(&live));
+                let (task, lifetime) = watch::channel(());
+                admission.lifetime = AdmissionLifetime::Upgraded(lifetime);
                 if !admission.is_live() {
                     return;
                 }
@@ -435,7 +455,7 @@ impl ProbeService {
                     _ = peer_retired(&publication, &peers, &node, key) => {}
                     () = handler.serve(admission, socket) => {}
                 }
-                drop(live);
+                drop(task);
             },
         );
         match upgraded {
@@ -462,6 +482,22 @@ impl tower_service::Service<Request<Incoming>> for ProbeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn normal_upgraded_task_drop_wakes_all_carrier_waiters() -> Result<(), Box<dyn std::error::Error>> {
+        let (task, lifetime) = watch::channel(());
+        let lifetime = AdmissionLifetime::Upgraded(lifetime);
+        assert!(lifetime.is_live());
+        let ((), (), ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(lifetime.retired(), lifetime.retired(), async {
+                tokio::task::yield_now().await;
+                drop(task);
+            })
+        }).await?;
+        assert!(!lifetime.is_live());
+        tokio::time::timeout(Duration::from_secs(2), lifetime.retired()).await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn restored_pins_cannot_revive_observed_retirement()
