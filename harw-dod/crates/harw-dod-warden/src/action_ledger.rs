@@ -254,15 +254,15 @@ impl ActionLedger {
     pub fn open(dir: &Path) -> WardenResult<Self> {
         let contents = fsutil::read_optional(dir, ACTION_LEDGER_FILE)?.unwrap_or_default();
         let verified = verify_contents(&contents)?;
-        let freeze_receipts = verified
+        let mut freeze_receipts: Vec<_> = verified
             .records
             .iter()
             .rev()
             .filter(|record| escalator_freeze_terminal(&record.entry))
             .take(FREEZE_RECEIPT_LIMIT)
-            .rev()
             .map(|record| record.entry.clone())
             .collect();
+        freeze_receipts.reverse();
         if verified.torn_tail {
             let path: PathBuf = dir.join(ACTION_LEDGER_FILE);
             let file = fsutil::open_state_file(&path, rustix::fs::OFlags::WRONLY)?;
@@ -277,7 +277,7 @@ impl ActionLedger {
                 head: verified.head,
                 next_seq: verified.next_seq,
                 locked: false,
-                freeze_receipts,
+                freeze_receipts: freeze_receipts.into(),
             }),
         })
     }
