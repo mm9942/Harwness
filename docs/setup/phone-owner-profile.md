@@ -27,6 +27,8 @@ The unprivileged `harw-dod-owner` has its own UID and `harw-dod-readers` members
 }
 ```
 
+If the matching Sentinel was verified and installed from an earlier source revision, include its full revision in the optional `sentinel_source_revision` field and stage the recorded binary. The preview lists only executable paths whose current bytes differ from the manifest.
+
 ## Prepare and install
 
 From the reviewed checkout, use explicit grant expiry and increasing revision values. The default prepare operation reads the live installed CLI's device-list JSON and the protected pin file, verifies the candidate digests and prints the files it would install. Directory identities and the DoD owner UID appear as `null` in the preview and resolve from the provisioned paths and account at install. The tool refuses unknown, ambiguous, revoked or non-Owner identities before preparing files. It also checks for one valid phone pin and uses the CLI's full `cloud_files_fingerprint`.
@@ -47,7 +49,7 @@ python3 -B scripts/provision-owner-profile.py --apply \
   --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires"
 ```
 
-`--apply` re-checks live identity, creates protected state directories where needed, installs content-verified binaries under `/usr/local/lib/harw-owner-profile`, and replaces the two known executable files in place. It saves prior executables and touched configuration files under the printed rollback receipt. Existing read-grant configuration, journals, decision lock, registry, peer pins, keys and telemetry stay in place. The command installs files only. It also performs file rollback if publication fails after saving the receipt. Keep the receipt and its directory for service-level rollback.
+`--apply` re-checks live identity, creates protected state directories where needed, installs content-verified binaries under `/usr/local/lib/harw-owner-profile`, and replaces the known executable files whose bytes differ. It saves prior executables and touched configuration files under the printed rollback receipt. Existing read-grant configuration, journals, decision lock, registry, peer pins, keys and telemetry stay in place. The command installs files only. It also performs file rollback if publication fails after saving the receipt. Keep the receipt and its directory for service-level rollback.
 
 ## Activate and verify
 
@@ -57,10 +59,9 @@ systemd-analyze verify /etc/systemd/system/harw-owner-execution-cgroups.service 
   /etc/systemd/system/harw-dod-owner.service
 systemctl daemon-reload
 systemctl --user daemon-reload
-systemctl restart harw-sentinel.service
 ```
 
-Check that Sentinel now writes a fresh health report and retains the existing finding export. Verify the state directory is `0710`, export directory is `2750` and export files are `0640`, owned by `harw-sentinel:harw-dod-readers`. Confirm the dedicated Owner account can read both exports. A schema v4 finding with an instance, sequence and `dispatch` attribution requires a matching real event with a complete trigger set. Older records and missing sensor coverage are expected to remain visible. Record actual freshness, source and sensor coverage including any persisting BPF and netlink problems. If startup fails, use the receipt to restore the executable and configuration.
+Run `systemctl restart harw-sentinel.service` if the installation replaced its binary. Check that the verified producer writes a fresh health report and retains the existing finding export. Verify the state directory is `0710`, export directory is `2750` and export files are `0640`, owned by `harw-sentinel:harw-dod-readers`. Confirm the dedicated Owner account can read both exports. A schema v4 finding with an instance, sequence and `dispatch` attribution requires a matching real event with a complete trigger set. Older records and missing sensor coverage are expected to remain visible. Record actual freshness, source and sensor coverage including any persisting BPF and netlink problems. If startup fails, use the receipt to restore the executable and configuration.
 
 ```sh
 systemctl start harw-owner-terminal.service harw-owner-commands.service harw-dod-owner.service

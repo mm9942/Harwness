@@ -48,6 +48,7 @@ BINARIES = (
     "harw", "harw-sentinel", "harw-terminal-launcher",
     "harw-operator-command-launcher", "harw-job-exec", "harw-dod-owner",
 )
+ACTIVE_BINARIES = {GATEWAY: "harw", SENTINEL: "harw-sentinel"}
 CONFIG_FILES = (
     "terminal-gateway.json", "terminal-grant.json", "terminal-launcher.json",
     "commands-gateway.json", "commands-grant.json", "commands-launcher.json",
@@ -176,11 +177,13 @@ def file_hash(path, **requirements):
 
 def verified_release(path):
     manifest = read_json(path)
-    if not isinstance(manifest, dict) or set(manifest) != {"source_revision", "sha256"}:
+    if (not isinstance(manifest, dict) or not {"source_revision", "sha256"} <= manifest.keys()
+            or manifest.keys() - {"source_revision", "sentinel_source_revision", "sha256"}):
         raise Refused("Expected a provenance manifest with source_revision and sha256")
     revision = manifest["source_revision"]
     hashes = manifest["sha256"]
-    if (not is_hex(revision, 40) or not isinstance(hashes, dict) or set(hashes) != set(BINARIES)
+    if (not is_hex(revision, 40) or not is_hex(manifest.get("sentinel_source_revision", revision), 40)
+            or not isinstance(hashes, dict) or set(hashes) != set(BINARIES)
             or any(not is_hex(digest, 64) for digest in hashes.values())):
         raise Refused("Invalid source revision or incomplete binary digest set")
     for name in BINARIES:
@@ -231,6 +234,23 @@ def atomic_copy(source, path, mode, gid=0, expected=None):
 
 def atomic_bytes(data, path, mode=0o600):
     return atomic_copy(io.BytesIO(data), path, mode)
+
+
+def file_snapshot(path, executable=False):
+    with read_protected(path, executable=executable) as (file, metadata):
+        return {"mode": stat.S_IMODE(metadata.st_mode), "gid": metadata.st_gid,
+                "sha256": hash_stream(file)}
+
+
+def executable_plan(manifest):
+    plan = {}
+    for path, name in ACTIVE_BINARIES.items():
+        previous = file_snapshot(path, executable=True)
+        digest = manifest["sha256"][name]
+        replace = previous["sha256"] != digest
+        after = {"mode": 0o555, "gid": 0, "sha256": digest} if replace else previous
+        plan[path] = (name, after, replace)
+    return plan
 
 
 def copy_binary(source, path, expected):
@@ -410,9 +430,7 @@ def rollback(receipt):
     pending = []
     for slot, (path, row) in enumerate(zip(paths, rows)):
         try:
-            with read_protected(path) as (file, metadata):
-                current = {"mode": stat.S_IMODE(metadata.st_mode), "gid": metadata.st_gid,
-                           "sha256": hash_stream(file)}
+            current = file_snapshot(path)
         except FileNotFoundError:
             current = None
         before = row["before"]
@@ -450,14 +468,13 @@ def install(args, pin, manifest, release):
             raise Refused("Owner identity or grant expiry changed during preflight")
         ensure_grant_revision(args.revision)
         owner = dod_account()
+        executables = executable_plan(manifest)
         stage_release(args.manifest.parent, release, manifest)
         ids = setup_state(owner)
         files = deployment_files(pin, args.revision, args.expires, release, ids, owner.pw_uid)
-        replacements = {GATEWAY: "harw", SENTINEL: "harw-sentinel"}
         changes = {path: {"mode": mode, "gid": 0, "sha256": hashlib.sha256(data).hexdigest()}
                    for path, (data, mode) in files.items()}
-        for path, name in replacements.items():
-            changes[path] = {"mode": 0o555, "gid": 0, "sha256": manifest["sha256"][name]}
+        changes.update({path: after for path, (_, after, _) in executables.items()})
         receipt = save_rollback(changes, {**manifest, "device_key_fingerprint": pin,
                                           "grant_revision": args.revision, "grant_expiry": args.expires})
         print(f"Rollback receipt: {receipt}", flush=True)
@@ -467,8 +484,9 @@ def install(args, pin, manifest, release):
             for path, (data, mode) in files.items():
                 if path != GATEWAY_DROPIN:
                     atomic_bytes(data, path, mode)
-            for path, name in replacements.items():
-                copy_binary(release / name, path, manifest["sha256"][name])
+            for path, (name, after, replace) in executables.items():
+                if replace:
+                    copy_binary(release / name, path, after["sha256"])
             data, mode = files[GATEWAY_DROPIN]
             atomic_bytes(data, GATEWAY_DROPIN, mode)
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -511,10 +529,12 @@ def main():
         else:
             files = deployment_files(pin, args.revision, args.expires, release,
                                      dict.fromkeys(STATE_DIRS), None)
+            executables = executable_plan(manifest)
             preview = {"device": PHONE, "peer_node": PHONE, "tenant": TENANT, "target": NODE,
                        "key_fingerprint": pin, "revision": args.revision, "expires": args.expires,
                        "release": str(release), "provenance": manifest,
-                       "replace_executables": [str(GATEWAY), str(SENTINEL)],
+                       "replace_executables": [str(path) for path, (_, _, replace) in executables.items()
+                                               if replace],
                        "files": {str(path): {"mode": oct(mode), "contents": data.decode()}
                                  for path, (data, mode) in files.items()}}
             print(json_bytes(preview).decode(), end="")
