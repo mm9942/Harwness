@@ -226,7 +226,7 @@ grants = [{{namespace = "{NODE_NAMESPACE}", ops = [{operations}]}}]
         private_file(&input, b"public packaged CLI workload")?;
         let hub = self.home.join(format!("{}.json", hub.node_id()));
         let worker = self.home.join(format!("{}.json", worker.node_id()));
-        let mut command = self.harw();
+        let mut command = self.harw()?;
         command
             .args(["cloud", "fleet", "hosted-turn", "--hub-profile"])
             .arg(hub)
@@ -265,7 +265,7 @@ grants = [{{namespace = "{NODE_NAMESPACE}", ops = [{operations}]}}]
         private_file(&receipt_path, receipt.as_bytes())?;
         let output = tokio::time::timeout(
             PROCESS_BUDGET,
-            self.harw()
+            self.harw()?
                 .args(["cloud", "fleet", "hosted-turn-status", "--worker-profile"])
                 .arg(worker)
                 .arg("--receipt")
@@ -359,17 +359,17 @@ control_onion = "{}"
         command
     }
 
-    fn harw(&self) -> Command {
-        let mut command = self.command(env!("CARGO_BIN_EXE_harw"));
+    fn harw(&self) -> TestResult<Command> {
+        let mut command = self.command(cli_binary()?);
         command.arg("--home").arg(&self.home);
-        command
+        Ok(command)
     }
 
     pub(super) fn tui(&self, session: &harwness_sdk::SessionId, alias: &str) -> TestResult<Tui> {
         let mut child = self.command("/usr/bin/script")
             .env("TERM", "xterm-256color")
             .env("SHELL", "/bin/sh")
-            .env("HARW_FIXTURE_BIN", env!("CARGO_BIN_EXE_harw"))
+            .env("HARW_FIXTURE_BIN", cli_binary()?)
             .env("HARW_FIXTURE_HOME", &self.home)
             .env("HARW_FIXTURE_WORKER", alias)
             .env("HARW_FIXTURE_SESSION", session.as_str())
@@ -390,6 +390,18 @@ control_onion = "{}"
             screen: Vec::new(),
         })
     }
+}
+
+// Delegated-UID and masked-root controllers stage and SHA-verify the exact
+// packaged executable outside /root, which those fixtures cannot traverse.
+fn cli_binary() -> TestResult<PathBuf> {
+    let path = std::env::var_os("HARW_FIXTURE_CLI_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_harw")));
+    if !path.is_absolute() || !std::fs::symlink_metadata(&path)?.is_file() {
+        return Err("The packaged fixture CLI must be an absolute regular file".into());
+    }
+    Ok(path)
 }
 
 async fn start_auth_hub(
