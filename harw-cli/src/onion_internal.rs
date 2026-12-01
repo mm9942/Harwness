@@ -153,6 +153,22 @@ impl PreparedService {
 
     #[allow(
         dead_code,
+        reason = "the internal application validates its actual processing endpoint"
+    )]
+    pub(crate) fn local_node_id(&self) -> &NodeId {
+        self.intake.local_node_id()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the internal application validates its actual processing key"
+    )]
+    pub(crate) fn local_key_fingerprint(&self) -> [u8; 32] {
+        self.intake.local_key_fingerprint()
+    }
+
+    #[allow(
+        dead_code,
         reason = "the independently admitted runtime application owns this mount"
     )]
     pub(crate) fn with_remote_tools(

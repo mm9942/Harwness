@@ -191,6 +191,16 @@ impl AgentInternalIntake {
         })
     }
 
+    #[must_use]
+    pub fn local_node_id(&self) -> &NodeId {
+        &self.local.node
+    }
+
+    #[must_use]
+    pub fn local_key_fingerprint(&self) -> [u8; 32] {
+        self.local.key
+    }
+
     /// Called only by trusted composition after the independent runtime
     /// admission owner and its fixed authorized adapter have been installed.
     #[must_use]
