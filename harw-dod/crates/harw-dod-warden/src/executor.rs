@@ -213,6 +213,20 @@ pub trait NetworkIsolator {
         self.isolate(&target.path)
     }
 
+    /// Installs isolation and corroborates the exact live identity after readback.
+    fn isolate_checked_target(
+        &self,
+        target: &CgroupTarget,
+        verify_target: &dyn Fn() -> bool,
+    ) -> WardenResult<()> {
+        self.isolate_target(target)?;
+        if verify_target() {
+            return Ok(());
+        }
+        self.release_target(target)?;
+        Err(WardenError::TargetChanged)
+    }
+
     /// Hebt eine zuvor gesetzte Netz-Isolation wieder auf (idempotent).
     ///
     /// # Description

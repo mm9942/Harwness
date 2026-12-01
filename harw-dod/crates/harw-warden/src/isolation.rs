@@ -1071,10 +1071,17 @@ impl NetworkIsolator for NativeNetworkIsolator {
         Err(Self::unbound())
     }
 
-    fn isolate_target(&self, target: &harw_dod_warden_proto::CgroupTarget) -> WardenResult<()> {
+    fn isolate_checked_target(
+        &self,
+        target: &harw_dod_warden_proto::CgroupTarget,
+        verify_target: &dyn Fn() -> bool,
+    ) -> WardenResult<()> {
         self.netlink
-            .isolate_verified(&self.rule(target)?)
-            .map_err(|error| WardenError::Io(error.into()))
+            .isolate_checked(&self.rule(target)?, verify_target)
+            .map_err(|error| match error {
+                harw_dod_nft::NftError::TargetChanged => WardenError::TargetChanged,
+                other => WardenError::Io(other.into()),
+            })
     }
 
     fn release_target(&self, target: &harw_dod_warden_proto::CgroupTarget) -> WardenResult<()> {

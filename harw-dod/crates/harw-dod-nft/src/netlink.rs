@@ -282,8 +282,17 @@ impl NftNetlink {
 
     /// Atomically isolate exactly this kernel target and confirm both rules.
     /// Rollback requires the exact submitted per-attempt marker and an atomic generation guard.
-    #[cfg(target_os = "linux")]
     pub fn isolate_verified(&self, target: &CgroupRule) -> NftResult<()> {
+        self.isolate_checked(target, || true)
+    }
+
+    /// Checks the live target after the nftables readback and retains exact rollback ownership.
+    #[cfg(target_os = "linux")]
+    pub fn isolate_checked(
+        &self,
+        target: &CgroupRule,
+        verify_target: impl FnOnce() -> bool,
+    ) -> NftResult<()> {
         let mut marker = crate::batch::IsolationMarker::default();
         let filled =
             rustix::rand::getrandom(&mut marker[..], rustix::rand::GetRandomFlags::empty())
@@ -296,12 +305,16 @@ impl NftNetlink {
             .map_err(|_| crate::NftError::MalformedReply {
                 reason: "netfilter session state poisoned",
             })?
-            .isolate_verified(target, &marker)
+            .isolate_checked(target, &marker, verify_target)
     }
 
     /// Native verified isolation requires Linux.
     #[cfg(not(target_os = "linux"))]
-    pub fn isolate_verified(&self, _target: &CgroupRule) -> NftResult<()> {
+    pub fn isolate_checked(
+        &self,
+        _target: &CgroupRule,
+        _verify_target: impl FnOnce() -> bool,
+    ) -> NftResult<()> {
         Err(NftError::Unsupported)
     }
 

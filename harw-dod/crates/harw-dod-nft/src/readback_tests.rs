@@ -400,3 +400,48 @@ fn release_generation_conflict_never_retries_a_same_name_replacement() -> NftRes
     assert!(session.transport().guards.is_empty());
     Ok(())
 }
+
+#[test]
+fn target_change_after_ack_cannot_roll_back_a_concurrent_replacement() -> NftResult<()> {
+    use crate::transport::Session;
+    let rule = CgroupRule::new(0x8080, 3, "aa")?;
+    let marker = [4; 16];
+    let before = 0x1234_5678;
+    let after = before + 1;
+    let mut responses: std::collections::VecDeque<_> = absent_snapshot(1, before)?.into();
+    let apply = [
+        NFNL_MSG_BATCH_BEGIN,
+        nft(NFT_MSG_NEWTABLE),
+        nft(NFT_MSG_NEWCHAIN),
+        nft(NFT_MSG_DELRULE),
+        nft(NFT_MSG_NEWRULE),
+        nft(NFT_MSG_NEWCHAIN),
+        nft(NFT_MSG_DELRULE),
+        nft(NFT_MSG_NEWRULE),
+        NFNL_MSG_BATCH_END,
+    ]
+    .into_iter()
+    .zip(4..)
+    .map(|(kind, seq)| ack(seq, kind, 0))
+    .collect();
+    responses.push_back((NFNL_MSG_BATCH_BEGIN, apply));
+    responses.extend(readback_snapshot(&rule, &marker, 13, after)?);
+    responses.push_back((
+        NFNL_MSG_BATCH_BEGIN,
+        vec![ack(20, NFNL_MSG_BATCH_BEGIN, 85)],
+    ));
+    responses.extend(readback_snapshot(&rule, &[9; 16], 26, after + 1)?);
+    let script = Script {
+        responses,
+        guards: [(before, false), (after, false)].into(),
+        pending: Default::default(),
+    };
+    let mut session = Session::new(script, 1);
+    assert_eq!(
+        session.isolate_checked(&rule, &marker, || false),
+        Err(malformed("isolation release readback inconclusive"))
+    );
+    assert!(session.transport().responses.is_empty());
+    assert!(session.transport().guards.is_empty());
+    Ok(())
+}

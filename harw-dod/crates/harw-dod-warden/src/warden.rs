@@ -822,10 +822,6 @@ impl Warden {
                 WardenOutcome::Unavailable
             }
             Ok(()) => {
-                if !self.isolation_hit_the_signed_target(verified) {
-                    self.record_outcome(now, verified, LedgerEvent::Failed);
-                    return self.deny(action, Denial::TargetChanged);
-                }
                 self.record_outcome(now, verified, LedgerEvent::Executed);
                 self.settle_hold_after_success(action);
                 self.settle_containment_after_success(action, verified.target());
@@ -924,27 +920,6 @@ impl Warden {
             WardenAction::LiftIsolation { .. } => false,
             _ => error.is_target_replaced_or_gone(),
         }
-    }
-
-    // Nach einer Isolation: liegt unter dem Pfad noch die signierte cgroup?
-    // `nft` löst den Pfad beim Einfügen selbst auf. Wurde die cgroup
-    // dazwischen ersetzt, kann die Regel eine andere cgroup getroffen haben:
-    // dann sofort aufheben und `false` melden. Für jede andere Aktion `true`.
-    fn isolation_hit_the_signed_target(&self, verified: &VerifiedAuthorization) -> bool {
-        let WardenAction::IsolateNetwork { cgroup } = verified.action() else {
-            return true;
-        };
-        let target = verified.target();
-        if matches!(self.observer.kernel_id(cgroup), Ok(observed) if observed == target.kernel_id) {
-            return true;
-        }
-        if self.isolator.release_target(target).is_err() {
-            self.audit.record(AuditEvent::Unavailable {
-                action: verified.action().clone(),
-                reason: "isolation of a replaced target could not be undone",
-            });
-        }
-        false
     }
 
     // Schreibt den Ergebniseintrag; ein Fehler wird gemeldet, ändert aber
@@ -1234,7 +1209,9 @@ impl Warden {
             WardenAction::FreezeCgroup { .. } => self.contain_and_freeze(verified, containment),
             // Auftauen hebt nur den Freeze auf, nie eine Netz-Isolation.
             WardenAction::ThawCgroup { .. } => self.release_freeze(target),
-            WardenAction::IsolateNetwork { .. } => self.isolator.isolate_target(target),
+            WardenAction::IsolateNetwork { cgroup } => self.isolator.isolate_checked_target(target, &|| {
+                matches!(self.observer.kernel_id(cgroup), Ok(observed) if observed == target.kernel_id)
+            }),
             // Aufheben der Isolation lässt einen Freeze unberührt.
             WardenAction::LiftIsolation { .. } => self.isolator.release_target(target),
             WardenAction::KillProcessTree { .. } => self.killer.kill(target),

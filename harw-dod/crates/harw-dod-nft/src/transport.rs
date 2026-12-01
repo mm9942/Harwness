@@ -214,14 +214,24 @@ impl<T: Transport> Session<T> {
         Ok(self.collect(batch, intent, &mut buf))
     }
 
+    #[cfg(test)]
     pub(crate) fn isolate_verified(
         &mut self,
         rule: &CgroupRule,
         marker: &IsolationMarker,
     ) -> NftResult<()> {
+        self.isolate_checked(rule, marker, || true)
+    }
+
+    pub(crate) fn isolate_checked(
+        &mut self,
+        rule: &CgroupRule,
+        marker: &IsolationMarker,
+        verify_target: impl FnOnce() -> bool,
+    ) -> NftResult<()> {
         let before = self.isolation_readback(rule)?;
         if before.marker.is_some() {
-            return Ok(());
+            return verify_target().then_some(()).ok_or(NftError::TargetChanged);
         }
         let batch = isolate_at(rule, self.next_seq, Some((before.generation, marker)))?;
         let mutation = self.transact(&batch, Intent::Isolate)?;
@@ -229,7 +239,13 @@ impl<T: Transport> Session<T> {
             .isolation_readback(rule)
             .map_err(|_| readback_error("isolation readback inconclusive"))?;
         match (mutation, after.marker) {
-            (Ok(_), Some(actual)) if &actual == marker => Ok(()),
+            (Ok(_), Some(actual)) if &actual == marker => {
+                if verify_target() {
+                    return Ok(());
+                }
+                self.release_snapshot(rule, after)?;
+                Err(NftError::TargetChanged)
+            }
             (Err(error), None) => Err(error),
             (Err(error), Some(actual)) if &actual == marker => {
                 // The exact per-attempt marker proves this transaction installed
