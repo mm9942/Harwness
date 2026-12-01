@@ -182,7 +182,7 @@ impl FleetRuntime {
         B::Data: AsRef<[u8]>,
     {
         if path == COMPILE_CONFIRM_PATH {
-            let Some(worker) = self.authenticate_service(&ingress, Role::Worker).await else {
+            let Some(worker) = self.authenticate_service(&ingress, Role::Worker, false).await else {
                 return refusal();
             };
             return match decode(body, CONTROL_LIMIT).await {
@@ -192,7 +192,7 @@ impl FleetRuntime {
         }
         if path == COMPILE_ADMIT_PATH {
             let Some(hub) = self
-                .authenticate_service(&ingress, Role::HubCandidate)
+                .authenticate_service(&ingress, Role::HubCandidate, false)
                 .await
             else {
                 return refusal();
