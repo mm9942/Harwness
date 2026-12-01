@@ -90,7 +90,7 @@ async fn tool_index(ctx: &OpContext, args: ToolIndexArgs) -> Result<OpOutput, Op
 }
 
 /// Arguments of `tool.describe`.
-#[derive(Debug, Clone, Serialize, Deserialize, harw_macros::OpArgs)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, harw_macros::OpArgs)]
 #[serde(deny_unknown_fields)]
 pub struct ToolDescribeArgs {
     /// Exact name of a tool available in the current session.
