@@ -9,6 +9,38 @@ const SIZE: TerminalSize = TerminalSize { rows: 24, cols: 80 };
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    let journal = dir.path().join("journal");
+    std::fs::create_dir(&journal)?;
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
+    let grants = dir.path().join("grants.json");
+    std::fs::write(&grants, r#"{"revision":1,"grants":[]}"#)?;
+    let config = dir.path().join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "node": "node-a",
+            "execution_scope": "owner_host",
+            "state_dir": journal,
+            "state_dir_identity": TerminalDirectoryIdentity::from_fd(std::fs::File::open(&journal)?)?,
+            "grant_file": grants,
+            "profiles": [{
+                "id": "owner-root",
+                "account": "root",
+                "launcher_uid": 0,
+                "socket": dir.path().join("launcher.sock"),
+            }],
+        }))?,
+    )?;
+    assert_eq!(TerminalService::from_file(&config)?.node().as_str(), "node-a");
+    Ok(())
+}
+
 fn owner() -> Result<TerminalIdentity, Box<dyn std::error::Error>> {
     Ok(TerminalIdentity {
         tenant: TenantId::try_from_str("tenant-a")?,
