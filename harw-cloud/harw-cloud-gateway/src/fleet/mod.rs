@@ -11,7 +11,7 @@ pub use store::{HubStore, PrivateJournal, WorkerStore};
 mod onion;
 #[cfg(feature = "hub-fleet-onion")]
 mod runtime;
-#[cfg(feature = "hub-fleet-onion")]
+#[cfg(feature = "hub-fleet-role-keys")]
 mod surrender;
 #[cfg(feature = "hub-fleet-onion")]
 pub mod wire;
@@ -21,7 +21,7 @@ pub use onion::{FleetDialer, FleetTrust, serve_fleet_onion};
 #[cfg(feature = "hub-fleet-onion")]
 pub use runtime::FleetRuntime;
 
-#[cfg(feature = "hub-fleet-onion")]
+#[cfg(feature = "hub-fleet-role-keys")]
 pub use surrender::{
     SURRENDER_KEY_NAMESPACE, SurrenderSignFuture, SurrenderSigner, SurrenderTranscript,
     SurrenderVerifier,

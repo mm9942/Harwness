@@ -20,16 +20,20 @@ struct PhoneSigner(PqdsaKeyPair);
 
 impl NodeSigner for PhoneSigner {
     fn sign<'a>(&'a self, transcript: &'a [u8]) -> SignFuture<'a> {
-        Box::pin(async move {
-            let mut signature = vec![0_u8; ML_DSA_65_SIGNATURE_LEN];
-            let length = self
-                .0
-                .sign(transcript, &mut signature)
-                .map_err(|_| SignerError::new("phone signing failed"))?;
-            signature.truncate(length);
-            Ok(signature)
-        })
+        Box::pin(async move { sign_mobile_node(&self.0, transcript) })
     }
+}
+
+pub(crate) fn sign_mobile_node(
+    key: &PqdsaKeyPair,
+    transcript: &[u8],
+) -> Result<Vec<u8>, SignerError> {
+    let mut signature = vec![0_u8; ML_DSA_65_SIGNATURE_LEN];
+    let length = key
+        .sign(transcript, &mut signature)
+        .map_err(|_| SignerError::new("phone signing failed"))?;
+    signature.truncate(length);
+    Ok(signature)
 }
 
 #[uniffi::export]

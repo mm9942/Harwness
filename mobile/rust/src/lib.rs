@@ -11,6 +11,8 @@ mod dod;
 #[cfg(all(feature = "android-vpn", unix))]
 mod android_vpn_jni;
 pub mod diagnostics;
+#[cfg(all(unix, feature = "fleet-hub-custody"))]
+mod fleet_hub_custody;
 mod home;
 mod hybrid;
 mod identity;
@@ -118,6 +120,12 @@ pub use device::{
     ShellRequest, check_shell_request, device_limits, normalize_device_path,
 };
 pub use device_tools::{device_tools_enabled, set_device_tools_enabled};
+#[cfg(all(unix, feature = "fleet-hub-custody"))]
+pub use fleet_hub_custody::{
+    FleetHubRoleInputs, MobileFleetHubCustody, MobileFleetHubCustodyError,
+    MobileFleetHubKeyMaterialSink, MobileFleetHubKeyPin, MobileFleetHubKeyPreparation,
+    MobileFleetHubKeyRetirement, MobileFleetHubKeyState, MobileFleetHubKeyStore,
+};
 pub use hybrid::{
     ApiVisionChoice, ApiVisionObservation, ApiVisionStatus, HybridVisionChoice,
     HybridVisionProgress,

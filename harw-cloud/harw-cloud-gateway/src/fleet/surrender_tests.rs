@@ -1,4 +1,4 @@
-use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair};
 
 use super::*;
 use crate::fleet::{HubBinding, PeerBinding, StageAck, SurrenderProof, Transition};
@@ -40,8 +40,12 @@ fn a_surviving_worker_verifies_exact_durable_claims_without_the_old_signer() {
     let verifier = SurrenderVerifier::new(version, key.public_key().as_ref().to_vec()).unwrap();
     let decision = decision();
     let transcript = SurrenderTranscript::new(&decision, version).unwrap();
-    let mut signature = vec![0; SURRENDER_SIGNATURE_BYTES];
-    key.sign(transcript.as_bytes(), &mut signature).unwrap();
+    let transport_key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    assert_eq!(
+        transcript.sign_in_process(&transport_key),
+        Err(FleetError::Denied)
+    );
+    let signature = transcript.sign_in_process(&key).unwrap();
     drop(key);
     let artifact = SurrenderArtifact {
         decision,

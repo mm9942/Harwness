@@ -24,8 +24,10 @@ required-features = ["bindgen"]
 
 [features]
 # Embedded Tor (arti) onion dialer; the Android build uses the default features.
-default = ["onion"]
+default = ["onion", "fleet-hub-custody"]
 onion = ["harw-onion/client", "harw-session-remote/onion-files", "dep:harwness-sdk", "dep:vt100"]
+# Key custody only. Inbound publication remains a separate feature and service.
+fleet-hub-custody = ["dep:harw-cloud-gateway"]
 android-vpn = ["dep:harw-vpn", "dep:jni", "dep:rustix", "tokio/net"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 # Explicit Android vault opt-in; not in the APK defaults.
@@ -63,6 +65,7 @@ clap = { version = "4.6", features = ["derive"], optional = true }
 crc32fast = { version = "1.5.5", optional = true }
 flate2 = { version = "1.1.11", optional = true }
 crypt_guard = { version = "=3.1.0", default-features = false, features = ["ml-kem-backend", "ml-dsa-backend"], optional = true }
+harw-cloud-gateway = { path = "../../harw-cloud/harw-cloud-gateway", features = ["hub-fleet-role-keys"], optional = true }
 harw-config = { path = "../../harw-config" }
 harw-core = { path = "../../harw-core", optional = true }
 harw-extension-api = { path = "../../harw-extension-api", optional = true }

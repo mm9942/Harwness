@@ -5,11 +5,17 @@ use std::future::Future;
 use std::num::NonZeroU32;
 use std::pin::Pin;
 
+#[cfg(any(test, feature = "hub-fleet-onion"))]
 use aws_lc_rs::signature::{ML_DSA_87, UnparsedPublicKey};
-use harw_dod_encrypt::{HarwKeyPurpose, KeyUsagePolicy, SignPurpose, SignTranscript};
+use aws_lc_rs::signature::{ML_DSA_87_SIGNING, PqdsaKeyPair};
+use harw_dod_encrypt::{HarwKeyPurpose, SignTranscript};
+#[cfg(any(test, feature = "hub-fleet-onion"))]
+use harw_dod_encrypt::{KeyUsagePolicy, SignPurpose};
 
 use super::machine::SURRENDER_SIGNATURE_BYTES;
-use super::{FleetError, Result, SurrenderArtifact, SurrenderDecision};
+use super::{FleetError, Result};
+#[cfg(any(test, feature = "hub-fleet-onion"))]
+use super::{SurrenderArtifact, SurrenderDecision};
 
 pub const SURRENDER_KEY_NAMESPACE: &str = HarwKeyPurpose::ArtifactSigning.namespace();
 const PUBLIC_KEY_BYTES: usize = 2592;
@@ -41,6 +47,7 @@ impl SurrenderVerifier {
         &self.public_key
     }
 
+    #[cfg(any(test, feature = "hub-fleet-onion"))]
     pub(super) fn verify(&self, artifact: &SurrenderArtifact) -> Result<()> {
         if artifact.proof.key_version != self.version
             || artifact.proof.signature.len() != SURRENDER_SIGNATURE_BYTES
@@ -59,6 +66,7 @@ impl SurrenderVerifier {
 pub struct SurrenderTranscript(SignTranscript);
 
 impl SurrenderTranscript {
+    #[cfg(any(test, feature = "hub-fleet-onion"))]
     pub(super) fn new(decision: &SurrenderDecision, version: NonZeroU32) -> Result<Self> {
         let stage = &decision.stage;
         let transition = &stage.transition;
@@ -87,6 +95,22 @@ impl SurrenderTranscript {
         KeyUsagePolicy::authorize_sign(HarwKeyPurpose::ArtifactSigning, &manifest)
             .map_err(|_| FleetError::Denied)?;
         Ok(Self(manifest))
+    }
+
+    /// Signs an already-authorized fleet transcript using the local,
+    /// purpose-specific ML-DSA-87 key. The transcript constructor stays sealed.
+    pub fn sign_in_process(&self, key: &PqdsaKeyPair) -> Result<Vec<u8>> {
+        if key.algorithm() != &ML_DSA_87_SIGNING {
+            return Err(FleetError::Denied);
+        }
+        let mut signature = vec![0; SURRENDER_SIGNATURE_BYTES];
+        let length = key
+            .sign(self.as_bytes(), &mut signature)
+            .map_err(|_| FleetError::Unavailable)?;
+        if length != SURRENDER_SIGNATURE_BYTES {
+            return Err(FleetError::Denied);
+        }
+        Ok(signature)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
