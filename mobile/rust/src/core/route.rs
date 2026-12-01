@@ -378,14 +378,19 @@ impl Dialer {
         let dialer = self.clone();
         let profile = profile.clone();
         let local = local.clone();
-        let connection = self.inner.channels.acquire(key, tokio::time::Instant::now() + budget, cancellation, move |attempt| {
+        let acquisition = self.inner.channels.acquire(key, tokio::time::Instant::now() + budget, cancellation, move |attempt| {
             let dialer = dialer.clone();
             let route = route.clone();
             let profile = profile.clone();
             let local = local.clone();
             let options = options.clone();
             async move { dialer.dial_optional(route, channel, &profile, &local, options, &attempt).await }
-        }).await?;
+        });
+        let connection = tokio::select! {
+            biased;
+            () = lifetime.retired() => return Err(route_retired()),
+            result = acquisition => result?,
+        };
         if lifetime.is_retired() {
             connection.abort_transport();
             return Err(route_retired());
@@ -418,7 +423,7 @@ impl Dialer {
                 ClientChannel::Files => self.tor_client().map_err(|_| onion_unavailable())?
                     .dial_files_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Files),
                 ClientChannel::Dod => {
-                    let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable())?;
+                    let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
                     client.dial_isolated(locator, scope, ONION_DIAL_TIMEOUT).await.map(IsolatedOnionChannel::Dod)
                 },
                 _ => unreachable!("optional channel selected by the caller"),

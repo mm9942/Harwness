@@ -85,9 +85,13 @@ impl OperatorCommandClient {
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct OperatorCommandProfile {
+    /// Execution profile ID to pass to `OperatorCommandClient::prepare`.
     pub id: String,
+    /// Display name of the destination account configured for this profile.
     pub account: String,
+    /// Configured workspace selector for the destination working directory.
     pub cwd: String,
+    /// Exact permitted argument vector, including the executable in its first slot.
     pub argv: Vec<String>,
 }
 
@@ -159,14 +163,23 @@ impl OperatorCommandReceipt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum OperatorCommandState {
+    /// The destination reserved the request and is preparing execution.
     Pending,
+    /// The launcher released the command for execution.
     Running,
+    /// The destination recorded a cancellation request and is awaiting cleanup.
     Cancelling,
+    /// The launcher observed the process exit and confirmed cleanup.
     Exited,
+    /// The launcher confirmed cleanup after cancellation.
     Cancelled,
+    /// The destination ended execution after the command authority changed.
     Revoked,
+    /// The command reached its execution time limit.
     TimedOut,
+    /// The destination refused execution before release.
     Refused,
+    /// The destination could not establish a definitive outcome.
     OutcomeUnknown,
 }
 
@@ -191,15 +204,25 @@ impl OperatorCommandState {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct OperatorCommandStatus {
+    /// Reference for looking up or cancelling this exact command.
     pub receipt: OperatorCommandReceipt,
+    /// Execution profile selected by the original command.
     pub profile: String,
+    /// Configured workspace selector for the destination working directory.
     pub cwd: String,
+    /// Lifecycle state reported by the selected destination.
     pub state: OperatorCommandState,
+    /// Exit code when the launcher observed a normal process exit.
     pub exit_code: Option<i32>,
+    /// Signal number when the launcher observed a signal terminate the process.
     pub signal: Option<i32>,
+    /// Number of stdout bytes retained for delivery to the original stream.
     pub stdout_bytes: u64,
+    /// Number of stderr bytes retained for delivery to the original stream.
     pub stderr_bytes: u64,
+    /// Whether stdout exceeded its capture limit.
     pub stdout_truncated: bool,
+    /// Whether stderr exceeded its capture limit.
     pub stderr_truncated: bool,
 }
 
@@ -226,15 +249,20 @@ impl OperatorCommandStatus {
 /// An independent output channel. Offsets start at zero on each channel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperatorCommandChannel {
+    /// Standard output.
     Stdout,
+    /// Standard error.
     Stderr,
 }
 
 /// Raw bytes for an application-owned display or explicit share action.
 #[non_exhaustive]
 pub struct OperatorCommandOutput {
+    /// Stream that emitted these bytes.
     pub channel: OperatorCommandChannel,
+    /// Byte offset of the block within its individual stream.
     pub offset: u64,
+    /// Untrusted output bytes for application-controlled rendering.
     pub bytes: Vec<u8>,
 }
 
@@ -274,7 +302,9 @@ pub fn operator_command_text(bytes: &[u8]) -> String {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum OperatorCommandEvent {
+    /// A bounded block from one output channel.
     Output(OperatorCommandOutput),
+    /// The final lifecycle and output metadata for this stream.
     Finished(OperatorCommandStatus),
 }
 
@@ -282,17 +312,29 @@ pub enum OperatorCommandEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum OperatorCommandError {
+    /// The arguments are invalid or the intent has already been attempted.
     Invalid,
+    /// The intent or receipt belongs to a different authenticated source.
     ForeignSource,
+    /// The client could not generate a random request ID.
     Random,
+    /// The server refused the requested operation on authority grounds.
     Denied,
+    /// The selected command service is currently unavailable.
     Unavailable,
+    /// The request ID already belongs to a different command digest.
     Conflict,
+    /// The server could not reserve capacity for the operation.
     Busy,
+    /// The server returned no receipt for the supplied reference.
     NotFound,
+    /// The connection ended before a non-mutating operation completed.
     Transport,
+    /// The reply deadline expired on a non-mutating operation.
     Timeout,
+    /// The peer returned an invalid or unexpected reply.
     Protocol,
+    /// A mutation or its final result could not be confirmed. Reconcile on the original source.
     OutcomeUnknown,
 }
 

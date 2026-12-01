@@ -91,10 +91,7 @@ pub(super) async fn accept_loop<S, H, F>(
             Some(_) = circuits.join_next(), if !circuits.is_empty() => {}
             next = rend_requests.next() => {
                 let Some(rend) = next else { break };
-                // Tokio's circuit future can complete just before its JoinSet
-                // completion becomes ready. Count records until joined.
-                while circuits.try_join_next().is_some() {}
-                if circuits.len() < ctx.limits.max_circuits {
+                if circuit_capacity(&mut circuits, ctx.limits.max_circuits) {
                     circuits.spawn(serve_circuit(rend, Arc::clone(&ctx)));
                 } else {
                     debug!("onion circuit limit reached; rejecting rendezvous request");
@@ -109,6 +106,12 @@ pub(super) async fn accept_loop<S, H, F>(
     }
     report(&health, OnionServiceStatus::AcceptLoopEnded);
     while circuits.join_next().await.is_some() {}
+}
+
+fn circuit_capacity(circuits: &mut JoinSet<()>, limit: usize) -> bool {
+    // A task remains charged to the circuit limit until its record is joined.
+    while circuits.try_join_next().is_some() {}
+    circuits.len() < limit
 }
 
 async fn serve_circuit<H, F>(rend: RendRequest, ctx: Arc<AcceptCtx<H>>)
@@ -369,6 +372,26 @@ mod tests {
         ));
         let socket = recv.recv().await.ok_or("upgrade failed")?;
         Ok((owner, slots, handler, socket))
+    }
+
+    #[tokio::test]
+    async fn ready_circuit_records_are_reaped_before_the_next_available_inlet() -> TestResult {
+        let mut circuits = JoinSet::new();
+        for _ in 0..8 {
+            let (finished, completed) = oneshot::channel();
+            circuits.spawn(async move {
+                let _ = finished.send(());
+            });
+            completed.await?;
+            assert_eq!(circuits.len(), 1);
+            assert!(circuit_capacity(&mut circuits, 1));
+            assert!(circuits.is_empty());
+        }
+
+        circuits.spawn(std::future::pending());
+        assert!(!circuit_capacity(&mut circuits, 1));
+        circuits.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

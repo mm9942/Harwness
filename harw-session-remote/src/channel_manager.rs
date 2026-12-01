@@ -737,6 +737,7 @@ mod tests {
     async fn unique_scope_drop_reclaims_failed_negotiations_without_releasing_another_key() -> TestResult {
         let manager = ChannelManager::<TestConnection>::new(NonZeroU64::MIN, ChannelLimits {
             channels: 2,
+            parallel_dials: 1,
             ..ChannelLimits::default()
         })?;
         let generation = manager.network_generation();
