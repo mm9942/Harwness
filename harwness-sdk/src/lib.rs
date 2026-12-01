@@ -82,6 +82,8 @@ mod remote_profile;
 mod remote_source;
 #[cfg(feature = "onion")]
 mod rollover;
+#[cfg(feature = "onion")]
+mod rollover_error;
 #[cfg(feature = "operator-command")]
 mod operator_command;
 #[cfg(feature = "operator-command")]
@@ -152,6 +154,8 @@ pub use rollover::{
     CheckpointOwner, LocatorAuthority, LocatorGeneration, ManagedRolloverTarget, PinCheckpoint, PinMount,
     RolloverError, RolloverPhase, RolloverPlane, RolloverScope, RolloverStatus,
 };
+#[cfg(feature = "onion")]
+pub use rollover_error::RolloverFailure;
 #[cfg(feature = "terminal")]
 pub use terminal::{
     TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError, TerminalEvent,

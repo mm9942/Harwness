@@ -42,7 +42,7 @@ impl OperatorCommandClient {
         if !owner.matches_profile(&self.profile.0)
             || !owner.matches_recipient(self.context.rollover_identity())
         {
-            return Err(crate::SdkError::Rollover(crate::RolloverError::Scope));
+            return Err(crate::SdkError::from_rollover(crate::RolloverError::Scope));
         }
         self.managed = Some(owner);
         Ok(self)
@@ -78,11 +78,11 @@ impl OperatorCommandClient {
             owner
                 .synchronize_before(deadline, &cancellation)
                 .await
-                .map_err(crate::SdkError::Rollover)?;
+                .map_err(crate::SdkError::from_rollover)?;
             let connection = owner
                 .connect_operator_command(deadline, &cancellation)
                 .await
-                .map_err(crate::SdkError::Rollover)?;
+                .map_err(crate::SdkError::from_rollover)?;
             return Ok(self.connection(connection));
         }
         let connector = self.context.onion_connector().await?;
@@ -105,7 +105,7 @@ impl OperatorCommandClient {
         cancellation: &ConnectCancellation,
     ) -> crate::Result<OperatorCommandConnection> {
         if self.managed.is_some() {
-            return Err(crate::SdkError::Rollover(crate::RolloverError::Scope));
+            return Err(crate::SdkError::from_rollover(crate::RolloverError::Scope));
         }
         let (local, verifier) = self.context.shared_carrier_identity();
         let connection = harw_session_remote::connect_operator_command_over(

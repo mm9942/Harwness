@@ -50,13 +50,13 @@ impl NodeContext {
             authority,
             harw_session_remote::rollover::LocatorGeneration::FIRST,
         )
-        .map_err(SdkError::Rollover)?;
+        .map_err(SdkError::from_rollover)?;
         let connector = self.onion_connector().await?;
         let mounted = connector
             .mount_rollover(journal, enrollment, checkpoints, mode)
-            .map_err(SdkError::Rollover)?;
+            .map_err(SdkError::from_rollover)?;
         let key = node_key_fingerprint(profile.public_key())
-            .ok_or(SdkError::Rollover(RolloverError::Scope))?;
+            .ok_or(SdkError::from_rollover(RolloverError::Scope))?;
         Ok(ManagedRolloverTarget {
             owner: Arc::new(mounted),
             source: RemoteSource::authenticated(profile.node_id().to_owned(), key),
@@ -71,14 +71,14 @@ impl ManagedRolloverTarget {
     /// Start independently admitted DoD operations on this managed route.
     pub fn dod(&self) -> Result<crate::DodClient> {
         crate::DodClient::from_managed_rollover(self.profile.clone(), self.owner.clone())
-            .map_err(SdkError::Rollover)
+            .map_err(SdkError::from_rollover)
     }
 
     /// Select independent Files visits on this managed route.
     #[cfg(feature = "cloud-files")]
     pub fn cloud_files(&self) -> Result<crate::CloudFilesClient> {
         crate::CloudFilesClient::from_managed_rollover(self.profile.clone(), self.owner.clone())
-            .map_err(SdkError::Rollover)
+            .map_err(SdkError::from_rollover)
     }
 
     /// Open separately granted Terminal connections on the managed publication.
@@ -117,7 +117,7 @@ impl ManagedRolloverTarget {
 
     /// Read the local generation and verified durable pin state without dialing.
     pub async fn status(&self) -> Result<RolloverStatus> {
-        self.owner.status().await.map_err(SdkError::Rollover)
+        self.owner.status().await.map_err(SdkError::from_rollover)
     }
 
     /// Check for the enrolled controller's exact handover, preserving the
@@ -126,7 +126,7 @@ impl ManagedRolloverTarget {
         self.owner
             .synchronize(&ConnectCancellation::new())
             .await
-            .map_err(SdkError::Rollover)
+            .map_err(SdkError::from_rollover)
     }
 
     pub(crate) async fn connect(
@@ -138,7 +138,7 @@ impl ManagedRolloverTarget {
         self.owner
             .synchronize_before(deadline, &cancellation)
             .await
-            .map_err(SdkError::Rollover)?;
+            .map_err(SdkError::from_rollover)?;
         let connection = self
             .owner
             .acquire_channel(
@@ -149,7 +149,7 @@ impl ManagedRolloverTarget {
                 &cancellation,
             )
             .await
-            .map_err(SdkError::Rollover)?;
+            .map_err(SdkError::from_rollover)?;
         Ok((
             RemotePort::from_rollover_session(connection, self.owner.clone()),
             self.source.clone(),

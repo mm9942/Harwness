@@ -230,12 +230,16 @@ impl MountedRollover {
     }
 
     /// Synchronize within the caller's existing absolute connection budget.
-    pub async fn synchronize_before(
-        &self,
+    pub fn synchronize_before<'a>(
+        &'a self,
         deadline: Instant,
-        cancellation: &ConnectCancellation,
-    ) -> Result<RolloverStatus> {
-        by_deadline(deadline, cancellation, self.synchronize(cancellation)).await
+        cancellation: &'a ConnectCancellation,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<RolloverStatus>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            by_deadline(deadline, cancellation, self.synchronize(cancellation)).await
+        })
     }
 
     async fn synchronize_once(&self, cancellation: &ConnectCancellation) -> Result<RolloverStatus> {
@@ -293,18 +297,22 @@ impl MountedRollover {
 
     /// Acquire service I/O only after checking the exact durable route and
     /// independently retained floor. No ordinary profile address is used.
-    pub async fn acquire_channel(
-        &self,
+    pub fn acquire_channel<'a>(
+        &'a self,
         channel: ClientChannel,
-        purpose: &[u8],
+        purpose: &'a [u8],
         options: ConnectOptions,
         deadline: Instant,
-        cancellation: &ConnectCancellation,
-    ) -> Result<Arc<RemoteConnection>> {
-        let _workflow = self.authorize_acquisition(deadline, cancellation).await?;
-        self.carrier
-            .acquire_channel(channel, purpose, options, deadline, cancellation)
-            .await
+        cancellation: &'a ConnectCancellation,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Arc<RemoteConnection>>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let _workflow = self.authorize_acquisition(deadline, cancellation).await?;
+            self.carrier
+                .acquire_channel(channel, purpose, options, deadline, cancellation)
+                .await
+        })
     }
 
     /// Negotiate a separately authorized Terminal socket on the exact active
