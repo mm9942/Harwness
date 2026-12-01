@@ -24,14 +24,22 @@
 //!   im Ergebnis vermerkt.
 //!
 //! # Nebenläufigkeit
-//! Zustandslos; alle vier Tools sind `parallel_safe`.
+//! All four read-only tools are `parallel_safe` and share a bounded blocking
+//! scan pool.
 
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use harw_explorer::{ExplorerIndex, ExplorerOptions, Node, Project, Relation, RelationKind};
+use harw_explorer::projects::ProjectScan;
+use harw_explorer::{
+    ExplorerError, ExplorerIndex, ExplorerOptions, ExplorerResult, Node, Project, Relation,
+    RelationKind,
+};
 use harw_tools::{ToolOutput, ToolsError, executor::ToolExecutionContext};
+use harw_types::cancel::{CancelReason, CancelToken};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 /// Namen aller vier Explorer-Werkzeuge (in Registrierungsreihenfolge).
 pub const EXPLORER_TOOL_NAMES: [&str; 4] = [
@@ -184,17 +192,95 @@ fn bounded_items(items: impl IntoIterator<Item = Value>, budget: usize) -> (Vec<
     (kept, omitted)
 }
 
-/// Baut den Index ab der Workspace-Wurzel der Sandbox.
-fn build_index(
+// The worker keeps its slot and effect lifetime even if a syscall is still
+// pending after the caller cancelled. Queued tools cannot add blocking jobs.
+static SCAN_SLOTS: Semaphore = Semaphore::const_new(2);
+const SCAN_TIME_BUDGET: Duration = Duration::from_secs(15);
+
+struct CancelScanOnDrop(CancelToken);
+
+impl Drop for CancelScanOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel(CancelReason::Shutdown);
+    }
+}
+
+enum ScanFailure {
+    Cancelled,
+    Failed(String),
+}
+
+impl ScanFailure {
+    fn output(self, tool: &str) -> Result<ToolOutput, ToolsError> {
+        match self {
+            Self::Cancelled => Err(ToolsError::Cancelled),
+            Self::Failed(message) => Ok(error_output(tool, &message)),
+        }
+    }
+
+    fn deadline() -> Self {
+        Self::Failed(format!(
+            "Workspace scan did not finish within {} seconds. Use a smaller workspace or search for a known path with fsread.find.",
+            SCAN_TIME_BUDGET.as_secs()
+        ))
+    }
+}
+
+/// Run bounded, cooperative filesystem work outside the async executor.
+async fn run_scan<T: Send + 'static>(
+    context: &ToolExecutionContext,
+    scan: impl FnOnce(&Path, &dyn Fn() -> bool) -> ExplorerResult<T> + Send + 'static,
+) -> Result<T, ScanFailure> {
+    let root = context.sandbox().workspace().canonical_root().to_path_buf();
+    let cancel = context
+        .cancel()
+        .map_or_else(CancelToken::new, CancelToken::child);
+    let worker_cancel = cancel.clone();
+    let _stop_on_drop = CancelScanOnDrop(cancel.clone());
+    let deadline = Instant::now() + SCAN_TIME_BUDGET;
+    let timer = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+    tokio::pin!(timer);
+    let permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ScanFailure::Cancelled),
+        () = &mut timer => return Err(ScanFailure::deadline()),
+        permit = SCAN_SLOTS.acquire() => permit.map_err(|_| ScanFailure::Failed("Workspace scan is unavailable.".to_owned()))?,
+    };
+    let lifetime_guard = context.lifetime_guard().cloned();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _lifetime_guard = lifetime_guard;
+        scan(&root, &|| {
+            worker_cancel.is_cancelled() || Instant::now() >= deadline
+        })
+    });
+    let outcome = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ScanFailure::Cancelled),
+        () = &mut timer => return Err(ScanFailure::deadline()),
+        outcome = result => outcome.map_err(|_| ScanFailure::Failed("Workspace scan worker failed.".to_owned()))?,
+    };
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(ExplorerError::Interrupted) if cancel.is_cancelled() => Err(ScanFailure::Cancelled),
+        Err(ExplorerError::Interrupted) => Err(ScanFailure::deadline()),
+        Err(error) => Err(ScanFailure::Failed(error.to_string())),
+    }
+}
+
+/// Build the complete file and relation index for views that need it.
+async fn build_index(
     context: &ToolExecutionContext,
     include_ignored: bool,
-) -> Result<ExplorerIndex, String> {
-    let root = context.sandbox().workspace().canonical_root().to_path_buf();
+) -> Result<ExplorerIndex, ScanFailure> {
     let options = ExplorerOptions {
         include_ignored,
         ..ExplorerOptions::default()
     };
-    ExplorerIndex::build(&root, &options).map_err(|error| error.to_string())
+    run_scan(context, move |root, should_stop| {
+        ExplorerIndex::build_interruptible(root, &options, should_stop)
+    })
+    .await
 }
 
 /// Einheitliche Fehlerausgabe mit strukturiertem Log.
@@ -301,9 +387,9 @@ async fn explore_tree(
         .depth
         .unwrap_or(DEFAULT_TREE_DEPTH)
         .clamp(1, MAX_TREE_DEPTH);
-    let index = match build_index(context, args.include_ignored.unwrap_or(false)) {
+    let index = match build_index(context, args.include_ignored.unwrap_or(false)).await {
         Ok(index) => index,
-        Err(message) => return Ok(error_output(TOOL, &message)),
+        Err(failure) => return failure.output(TOOL),
     };
 
     tracing::info!(
@@ -320,7 +406,7 @@ async fn explore_tree(
     // Zusammenfassung vor dem Kürzen sichern, damit sie immer sichtbar bleibt.
     let mut summary = index.summary();
     if index.truncated {
-        summary.push_str(" (index truncated: node limit reached)");
+        summary.push_str(" (index truncated: scan limit reached)");
     }
     let budget = MAX_OUTPUT_BYTES.saturating_sub(summary.len() + 64);
     let mut out = truncate_text(text, budget);
@@ -348,9 +434,13 @@ async fn explore_projects(
 ) -> Result<ToolOutput, ToolsError> {
     const TOOL: &str = "explore.projects";
 
-    let index = match build_index(context, false) {
+    let index = match run_scan(context, |root, should_stop| {
+        ProjectScan::build(root, &ExplorerOptions::default(), should_stop)
+    })
+    .await
+    {
         Ok(index) => index,
-        Err(message) => return Ok(error_output(TOOL, &message)),
+        Err(failure) => return failure.output(TOOL),
     };
     tracing::info!(projects = index.projects.len(), "explore.projects");
 
@@ -359,7 +449,7 @@ async fn explore_projects(
     let mut value = json!({
         "projects": projects,
         "total": total,
-        "summary": index.summary(),
+        "summary": format!("{} Einträge · {total} Projekte", index.entries),
         "truncated": index.truncated || omitted > 0,
     });
     if omitted > 0 {
@@ -406,9 +496,9 @@ async fn explore_relations(
         },
     };
 
-    let index = match build_index(context, false) {
+    let index = match build_index(context, false).await {
         Ok(index) => index,
-        Err(message) => return Ok(error_output(TOOL, &message)),
+        Err(failure) => return failure.output(TOOL),
     };
 
     let matching: Vec<&Relation> = index
@@ -469,9 +559,9 @@ async fn explore_find(
         .unwrap_or(DEFAULT_FIND_LIMIT)
         .clamp(1, MAX_FIND_LIMIT);
 
-    let index = match build_index(context, false) {
+    let index = match build_index(context, false).await {
         Ok(index) => index,
-        Err(message) => return Ok(error_output(TOOL, &message)),
+        Err(failure) => return failure.output(TOOL),
     };
 
     // Einen Treffer mehr anfordern, um ein erreichtes Limit zu erkennen.
@@ -617,6 +707,7 @@ mod tests {
             arguments,
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .map_err(ctx("Tokio-Runtime bauen"))?;
         runtime
@@ -643,6 +734,58 @@ mod tests {
             ToolOutput::Error { message } => Ok(message),
             other => Err(TestError::Unexpected(format!("Fehler erwartet: {other:?}"))),
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_dropped_owner_signal_running_scan() -> TestResult {
+        for cancel_explicitly in [true, false] {
+            let (_harness, context) = fixture()?;
+            let token = CancelToken::new();
+            let context = context.with_cancel(token.clone());
+            let (entered_sender, entered_receiver) = tokio::sync::oneshot::channel();
+            let (release_sender, release_receiver) = std::sync::mpsc::channel();
+            let (observed_sender, mut observed_receiver) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                run_scan(&context, move |_, should_stop| {
+                    let _ = entered_sender.send(());
+                    let _ = release_receiver.recv();
+                    let _ = observed_sender.send(should_stop());
+                    Err::<(), _>(ExplorerError::Interrupted)
+                })
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), entered_receiver)
+                .await
+                .map_err(ctx("worker reached its blocking read"))?
+                .map_err(ctx("worker started"))?;
+
+            if cancel_explicitly {
+                token.cancel(CancelReason::User);
+            } else {
+                task.abort();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .map_err(ctx("released the async caller during blocking work"))?;
+            if cancel_explicitly {
+                assert!(matches!(result, Ok(Err(ScanFailure::Cancelled))));
+            } else {
+                assert!(result.is_err_and(|error| error.is_cancelled()));
+            }
+            assert!(matches!(
+                observed_receiver.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            release_sender
+                .send(())
+                .map_err(ctx("release simulated blocking read"))?;
+            assert!(
+                observed_receiver
+                    .await
+                    .map_err(ctx("worker saw cancellation"))?
+            );
+        }
+        Ok(())
     }
 
     #[test]

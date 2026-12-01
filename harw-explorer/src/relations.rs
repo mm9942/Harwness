@@ -18,10 +18,11 @@
 //! normalisiert (kein Auflösen von Symlinks). Nicht lesbare oder fehlerhafte
 //! Manifeste werden per `tracing::debug` protokolliert und übersprungen.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use crate::{FileKind, Node, Project, ProjectKind, Relation, RelationKind};
+use crate::scan::Scan;
+use crate::{ExplorerResult, FileKind, Node, Project, ProjectKind, Relation, RelationKind};
 
 /// Markdown-Dateien oberhalb dieser Größe werden nicht nach Links durchsucht.
 const MAX_MARKDOWN_BYTES: u64 = 1024 * 1024;
@@ -37,23 +38,35 @@ const MAX_LABEL_CHARS: usize = 80;
 /// ein fehlendes) und deterministisch sortiert.
 #[must_use]
 pub fn find_relations(root: &Path, projects: &[Project], nodes: &[Node]) -> Vec<Relation> {
+    Scan::new(root, &|| false)
+        .and_then(|scan| find_relations_with(&scan, projects, nodes))
+        .unwrap_or_default()
+}
+
+pub(crate) fn find_relations_with(
+    scan: &Scan<'_>,
+    projects: &[Project],
+    nodes: &[Node],
+) -> ExplorerResult<Vec<Relation>> {
     let mut sink = RelationSink::default();
 
-    workspace_members(projects, &mut sink);
+    workspace_members(scan, projects, &mut sink)?;
     for project in projects {
+        scan.checkpoint()?;
         match project.kind {
             ProjectKind::CargoCrate | ProjectKind::CargoWorkspace => {
-                cargo_dependencies(root, project, projects, &mut sink);
+                cargo_dependencies(scan, project, projects, &mut sink);
             }
-            ProjectKind::Node => npm_dependencies(root, project, projects, &mut sink),
-            ProjectKind::Python => python_dependencies(root, project, &mut sink),
+            ProjectKind::Node => npm_dependencies(scan, project, projects, &mut sink),
+            ProjectKind::Python => python_dependencies(scan, project, &mut sink),
             ProjectKind::Go | ProjectKind::Git | ProjectKind::Documents => {}
         }
     }
-    nested_projects(projects, &mut sink);
-    doc_links(root, nodes, &mut sink);
+    nested_projects(scan, projects, &mut sink)?;
+    doc_links(scan, nodes, &mut sink)?;
 
-    sink.finish()
+    scan.checkpoint()?;
+    Ok(sink.finish())
 }
 
 // ---------------------------------------------------------------------------
@@ -208,16 +221,6 @@ fn manifest_path(project: &Project, file_name: &str) -> PathBuf {
     }
 }
 
-fn read_manifest(root: &Path, rel: &Path) -> Option<String> {
-    match std::fs::read_to_string(root.join(rel)) {
-        Ok(text) => Some(text),
-        Err(error) => {
-            tracing::debug!(path = %rel.display(), %error, "manifest not readable");
-            None
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Workspace-Mitglieder und Verschachtelung
 // ---------------------------------------------------------------------------
@@ -245,9 +248,15 @@ fn project_name_at<'a>(
         .map(|p| p.name.as_str())
 }
 
-fn workspace_members(projects: &[Project], sink: &mut RelationSink) {
+fn workspace_members(
+    scan: &Scan<'_>,
+    projects: &[Project],
+    sink: &mut RelationSink,
+) -> ExplorerResult<()> {
     for project in projects {
+        scan.checkpoint()?;
         for member in &project.members {
+            scan.checkpoint()?;
             let label = project_name_at(projects, member, Some(project.kind)).map(str::to_owned);
             sink.push(
                 project.root.clone(),
@@ -257,18 +266,21 @@ fn workspace_members(projects: &[Project], sink: &mut RelationSink) {
             );
         }
     }
+    Ok(())
 }
 
-fn nested_projects(projects: &[Project], sink: &mut RelationSink) {
-    let mut roots: Vec<&Path> = projects.iter().map(|p| p.root.as_path()).collect();
-    roots.sort();
-    roots.dedup();
-
-    for inner in &roots {
-        let outer = roots
-            .iter()
-            .filter(|candidate| candidate != &inner && inner.starts_with(candidate))
-            .max_by_key(|candidate| candidate.components().count());
+fn nested_projects(
+    scan: &Scan<'_>,
+    projects: &[Project],
+    sink: &mut RelationSink,
+) -> ExplorerResult<()> {
+    let roots: BTreeSet<&Path> = projects.iter().map(|p| p.root.as_path()).collect();
+    for &inner in &roots {
+        scan.checkpoint()?;
+        let outer = inner
+            .ancestors()
+            .skip(1)
+            .find(|candidate| roots.contains(candidate));
         let Some(outer) = outer else { continue };
         if sink.contains(outer, inner, RelationKind::WorkspaceMember) {
             continue;
@@ -281,6 +293,7 @@ fn nested_projects(projects: &[Project], sink: &mut RelationSink) {
             label,
         );
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -390,13 +403,14 @@ fn push_sections<'a>(table: &'a toml::Table, out: &mut Vec<&'a toml::Table>) {
 }
 
 fn cargo_dependencies(
-    root: &Path,
+    scan: &Scan<'_>,
     project: &Project,
     projects: &[Project],
     sink: &mut RelationSink,
 ) {
+    let root = scan.root;
     let rel = manifest_path(project, "Cargo.toml");
-    let Some(text) = read_manifest(root, &rel) else {
+    let Some(text) = scan.manifest(&rel) else {
         return;
     };
     let manifest: toml::Table = match toml::from_str(&text) {
@@ -440,9 +454,15 @@ fn npm_dep_ref(name: &str, spec: &str) -> DepRef {
     DepRef::Name(name.to_owned())
 }
 
-fn npm_dependencies(root: &Path, project: &Project, projects: &[Project], sink: &mut RelationSink) {
+fn npm_dependencies(
+    scan: &Scan<'_>,
+    project: &Project,
+    projects: &[Project],
+    sink: &mut RelationSink,
+) {
+    let root = scan.root;
     let rel = manifest_path(project, "package.json");
-    let Some(text) = read_manifest(root, &rel) else {
+    let Some(text) = scan.manifest(&rel) else {
         return;
     };
     let manifest: serde_json::Value = match serde_json::from_str(&text) {
@@ -472,12 +492,10 @@ fn npm_dependencies(root: &Path, project: &Project, projects: &[Project], sink: 
 /// Pfad-Abhängigkeiten aus `pyproject.toml`: `[tool.poetry.dependencies]`,
 /// `[tool.poetry.group.*.dependencies]`, `[tool.poetry.dev-dependencies]` und
 /// `[tool.uv.sources]` mit `path = "…"`.
-fn python_dependencies(root: &Path, project: &Project, sink: &mut RelationSink) {
+fn python_dependencies(scan: &Scan<'_>, project: &Project, sink: &mut RelationSink) {
+    let root = scan.root;
     let rel = manifest_path(project, "pyproject.toml");
-    if !root.join(&rel).is_file() {
-        return;
-    }
-    let Some(text) = read_manifest(root, &rel) else {
+    let Some(text) = scan.manifest(&rel) else {
         return;
     };
     let manifest: toml::Table = match toml::from_str(&text) {
@@ -532,7 +550,7 @@ fn python_dependencies(root: &Path, project: &Project, sink: &mut RelationSink) 
 // Dokument-Links
 // ---------------------------------------------------------------------------
 
-fn doc_links(root: &Path, nodes: &[Node], sink: &mut RelationSink) {
+fn doc_links(scan: &Scan<'_>, nodes: &[Node], sink: &mut RelationSink) -> ExplorerResult<()> {
     let known: HashSet<&Path> = nodes.iter().map(|node| node.path.as_path()).collect();
     let mut markdown: Vec<&Node> = nodes
         .iter()
@@ -542,22 +560,14 @@ fn doc_links(root: &Path, nodes: &[Node], sink: &mut RelationSink) {
 
     let mut count = 0usize;
     for node in markdown {
+        scan.checkpoint()?;
         if count >= MAX_DOC_LINKS {
             break;
         }
         if node.size > MAX_MARKDOWN_BYTES {
             continue;
         }
-        let absolute = root.join(&node.path);
-        match std::fs::metadata(&absolute) {
-            Ok(meta) if meta.len() <= MAX_MARKDOWN_BYTES => {}
-            Ok(_) => continue,
-            Err(error) => {
-                tracing::debug!(path = %node.path.display(), %error, "markdown not readable");
-                continue;
-            }
-        }
-        let text = match std::fs::read(&absolute) {
+        let text = match scan.bounded_file(&node.path, MAX_MARKDOWN_BYTES) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(error) => {
                 tracing::debug!(path = %node.path.display(), %error, "markdown not readable");
@@ -591,6 +601,7 @@ fn doc_links(root: &Path, nodes: &[Node], sink: &mut RelationSink) {
             }
         }
     }
+    Ok(())
 }
 
 /// Bereinigt ein Link-Ziel: verwirft externe Schemata und reine Anker,

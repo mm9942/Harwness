@@ -10,10 +10,11 @@
 //! die der gefilterte Lauf nicht geliefert hätte, tragen [`Node::ignored`].
 
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use ignore::{DirEntry, WalkBuilder};
 
+use crate::scan::Scan;
 use crate::{ExplorerError, ExplorerOptions, ExplorerResult, FileKind, Node};
 
 /// Ordner, die selbst gelistet, aber ohne `include_ignored` nicht betreten
@@ -38,19 +39,30 @@ pub fn walk(root: &Path, opts: &ExplorerOptions) -> ExplorerResult<(Vec<Node>, b
         return Err(ExplorerError::InvalidRoot(root.to_path_buf()));
     }
 
+    walk_scan(&Scan::new(root, &|| false)?, opts, true)
+}
+
+pub(crate) fn walk_scan(
+    scan: &Scan<'_>,
+    opts: &ExplorerOptions,
+    sniff_contents: bool,
+) -> ExplorerResult<(Vec<Node>, bool)> {
     let (mut nodes, truncated) = if opts.include_ignored {
         // Beide Läufe sind nach Dateinamen sortiert; der ungefilterte ist eine
         // Obermenge in gleicher Reihenfolge. Daher genügt es, vom gefilterten
         // Lauf höchstens `max_nodes` Pfade zu sammeln.
         let mut visible = HashSet::new();
-        run(root, opts, true, |rel, _| {
+        run(scan, opts, true, |rel, _| {
             visible.insert(rel.to_path_buf());
             visible.len() < opts.max_nodes
-        });
-        collect(root, opts, false, |rel| !visible.contains(rel))
+        })?;
+        collect(scan, opts, false, sniff_contents, |rel| {
+            !visible.contains(rel)
+        })?
     } else {
-        collect(root, opts, true, |_| false)
+        collect(scan, opts, true, sniff_contents, |_| false)?
     };
+    scan.checkpoint()?;
 
     nodes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((nodes, truncated))
@@ -59,27 +71,28 @@ pub fn walk(root: &Path, opts: &ExplorerOptions) -> ExplorerResult<(Vec<Node>, b
 /// Führt einen Lauf aus und baut die Knoten; `is_ignored` entscheidet über
 /// [`Node::ignored`].
 fn collect(
-    root: &Path,
+    scan: &Scan<'_>,
     opts: &ExplorerOptions,
     filtered: bool,
+    sniff_contents: bool,
     is_ignored: impl Fn(&Path) -> bool,
-) -> (Vec<Node>, bool) {
+) -> ExplorerResult<(Vec<Node>, bool)> {
     let mut nodes = Vec::new();
     let mut truncated = false;
     if opts.max_nodes == 0 {
-        return (nodes, has_any_entry(root));
+        return Ok((nodes, has_any_entry(scan.root)));
     }
-    run(root, opts, filtered, |rel, entry| {
-        nodes.push(make_node(rel, entry, is_ignored(rel)));
+    run(scan, opts, filtered, |rel, entry| {
+        nodes.push(make_node(scan, rel, entry, is_ignored(rel), sniff_contents));
         if nodes.len() >= opts.max_nodes {
             truncated = true;
             return false;
         }
         true
-    });
+    })?;
     // Genau `max_nodes` Einträge ohne weitere wären kein echter Abbruch –
     // der Einfachheit halber gilt Erreichen der Grenze als abgeschnitten.
-    (nodes, truncated)
+    Ok((nodes, truncated))
 }
 
 /// Prüft, ob die Wurzel überhaupt Einträge hat (für `max_nodes == 0`).
@@ -90,11 +103,13 @@ fn has_any_entry(root: &Path) -> bool {
 /// Kern-Durchlauf: ruft `visit` für jeden Eintrag (ohne Wurzel) mit relativem
 /// Pfad auf; liefert `visit` `false`, wird abgebrochen.
 fn run(
-    root: &Path,
+    scan: &Scan<'_>,
     opts: &ExplorerOptions,
     filtered: bool,
     mut visit: impl FnMut(&Path, &DirEntry) -> bool,
-) {
+) -> ExplorerResult<()> {
+    scan.checkpoint()?;
+    let root = scan.root;
     let filter_root = root.to_path_buf();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -106,6 +121,7 @@ fn run(
         .filter_entry(move |entry| keep_entry(&filter_root, entry, filtered));
 
     for result in builder.build() {
+        scan.checkpoint()?;
         let entry = match result {
             Ok(entry) => entry,
             Err(error) => {
@@ -113,7 +129,11 @@ fn run(
                 continue;
             }
         };
-        if entry.depth() == 0 {
+        if entry.depth() == 0
+            || !entry
+                .file_type()
+                .is_some_and(|kind| kind.is_dir() || kind.is_file())
+        {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
@@ -124,6 +144,7 @@ fn run(
             break;
         }
     }
+    scan.checkpoint()
 }
 
 /// Filter für den Walker: `.git` nie; im gefilterten Lauf nichts unterhalb
@@ -143,30 +164,35 @@ fn keep_entry(root: &Path, entry: &DirEntry, filtered: bool) -> bool {
 
 /// `true`, wenn ein Vorfahre (nicht der Eintrag selbst) ein Heavy-Ordner ist.
 fn inside_heavy_dir(rel: &Path) -> bool {
-    let components: Vec<Component<'_>> = rel.components().collect();
-    let ancestors = components.len().saturating_sub(1);
-    components
-        .iter()
-        .take(ancestors)
-        .any(|component| match component {
-            Component::Normal(name) => name.to_str().is_some_and(|name| HEAVY_DIRS.contains(&name)),
-            _ => false,
-        })
+    rel.ancestors().skip(1).any(|ancestor| {
+        ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| HEAVY_DIRS.contains(&name))
+    })
 }
 
-fn make_node(rel: &Path, entry: &DirEntry, ignored: bool) -> Node {
+fn make_node(
+    scan: &Scan<'_>,
+    rel: &Path,
+    entry: &DirEntry,
+    ignored: bool,
+    sniff_contents: bool,
+) -> Node {
     let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
     let (kind, size) = if is_dir {
         (FileKind::Dir, 0)
+    } else if sniff_contents {
+        let size = entry.metadata().map_or(0, |metadata| metadata.len());
+        let head = scan
+            .head(rel, crate::filetype::HEAD_LEN)
+            .unwrap_or_default();
+        (crate::filetype::classify(rel, &head), size)
     } else {
-        let size = match entry.metadata() {
-            Ok(meta) => meta.len(),
-            Err(error) => {
-                tracing::debug!(%error, path = %rel.display(), "explorer: metadaten nicht lesbar");
-                0
-            }
-        };
-        (crate::filetype::classify_path(entry.path()), size)
+        (
+            crate::filetype::classify_name(rel).unwrap_or(FileKind::Text),
+            0,
+        )
     };
     let depth = u16::try_from(rel.components().count()).unwrap_or(u16::MAX);
     Node {

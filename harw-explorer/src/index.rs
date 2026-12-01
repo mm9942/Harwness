@@ -37,18 +37,32 @@ impl ExplorerIndex {
         if !root.is_dir() {
             return Err(ExplorerError::InvalidRoot(root));
         }
-        let (mut nodes, truncated) = crate::walk::walk(&root, opts)?;
-        if !nodes.windows(2).all(|pair| pair[0].path <= pair[1].path) {
-            nodes.sort_by(|a, b| a.path.cmp(&b.path));
-        }
-        let projects = crate::projects::detect_projects(&root, &nodes);
-        let relations = crate::relations::find_relations(&root, &projects, &nodes);
+        Self::build_interruptible(&root, opts, &|| false)
+    }
+
+    /// Builds the full index at an already resolved workspace root.
+    ///
+    /// The caller can stop between directory entries, file reads and project
+    /// processing. Content sniffing still takes precedence over filenames.
+    ///
+    /// # Errors
+    /// Returns an I/O error for an inaccessible root and `Interrupted` if
+    /// the caller stops the scan.
+    pub fn build_interruptible(
+        root: &Path,
+        opts: &ExplorerOptions,
+        should_stop: &dyn Fn() -> bool,
+    ) -> ExplorerResult<Self> {
+        let scan = crate::scan::Scan::new(root, should_stop)?;
+        let (nodes, truncated) = crate::walk::walk_scan(&scan, opts, true)?;
+        let projects = crate::projects::detect_projects_with(&scan, &nodes)?;
+        let relations = crate::relations::find_relations_with(&scan, &projects, &nodes)?;
         Ok(Self {
-            root,
+            root: root.to_path_buf(),
             nodes,
             projects,
             relations,
-            truncated,
+            truncated: truncated || scan.read_limit_reached(),
         })
     }
 

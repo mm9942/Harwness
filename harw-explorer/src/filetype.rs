@@ -6,6 +6,7 @@
 //! [`infer`], ansonsten gültiges UTF-8 ohne NUL-Bytes als Text, sonst binär.
 //! Ein Kopf, der mit `%PDF` beginnt, gewinnt immer gegen die Endung.
 
+#[cfg(not(unix))]
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -13,7 +14,7 @@ use std::path::Path;
 use crate::FileKind;
 
 /// Anzahl Bytes, die [`classify_path`] vom Dateianfang liest.
-const HEAD_LEN: usize = 512;
+pub(crate) const HEAD_LEN: u64 = 512;
 
 /// Klassifiziert eine Datei anhand von Name, Endung und Dateikopf.
 ///
@@ -24,21 +25,19 @@ pub fn classify(path: &Path, head: &[u8]) -> FileKind {
     if head.starts_with(b"%PDF") {
         return FileKind::Pdf;
     }
+    classify_name(path).unwrap_or_else(|| by_content(head))
+}
+
+pub(crate) fn classify_name(path: &Path) -> Option<FileKind> {
     let by_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(by_file_name);
-    if let Some(kind) = by_name {
-        return kind;
-    }
-    let by_ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .and_then(|ext| by_extension(&ext.to_ascii_lowercase()));
-    if let Some(kind) = by_ext {
-        return kind;
-    }
-    by_content(head)
+    by_name.or_else(|| {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(|ext| by_extension(&ext.to_ascii_lowercase()))
+    })
 }
 
 /// Klassifiziert einen (absoluten) Pfad; Verzeichnisse ergeben
@@ -46,7 +45,7 @@ pub fn classify(path: &Path, head: &[u8]) -> FileKind {
 /// Lesefehler werden ignoriert (leerer Kopf).
 #[must_use]
 pub fn classify_path(path: &Path) -> FileKind {
-    if path.is_dir() {
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
         return FileKind::Dir;
     }
     let head = read_head(path).unwrap_or_default();
@@ -55,10 +54,15 @@ pub fn classify_path(path: &Path) -> FileKind {
 
 /// Liest bis zu [`HEAD_LEN`] Bytes vom Anfang der Datei.
 fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let file = harw_fsutil::open_nofollow(path, harw_fsutil::OpenMode::read_only())?;
+    #[cfg(not(unix))]
     let file = File::open(path)?;
-    let mut head = Vec::with_capacity(HEAD_LEN);
-    // `HEAD_LEN` passt immer in `u64`.
-    file.take(HEAD_LEN as u64).read_to_end(&mut head)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let mut head = Vec::with_capacity(HEAD_LEN as usize);
+    file.take(HEAD_LEN).read_to_end(&mut head)?;
     Ok(head)
 }
 

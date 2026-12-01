@@ -16,6 +16,8 @@ pub mod projects;
 pub mod relations;
 pub mod walk;
 
+mod scan;
+
 use std::fmt;
 use std::path::PathBuf;
 
@@ -202,7 +204,8 @@ pub struct ExplorerIndex {
     pub nodes: Vec<Node>,
     pub projects: Vec<Project>,
     pub relations: Vec<Relation>,
-    /// `true`, wenn [`ExplorerOptions::max_nodes`] erreicht wurde.
+    /// The node budget was reached or a file needed for the index exceeded
+    /// its read budget.
     pub truncated: bool,
 }
 
@@ -213,6 +216,8 @@ pub enum ExplorerError {
     InvalidRoot(PathBuf),
     /// E/A-Fehler beim Lesen.
     Io(std::io::Error),
+    /// The caller stopped the scan before it completed.
+    Interrupted,
     /// Ein Pfad liegt außerhalb der Wurzel.
     OutsideRoot(PathBuf),
 }
@@ -224,6 +229,7 @@ impl fmt::Display for ExplorerError {
                 write!(f, "explorer root is not a directory: {}", path.display())
             }
             Self::Io(error) => write!(f, "explorer i/o error: {error}"),
+            Self::Interrupted => f.write_str("explorer scan interrupted"),
             Self::OutsideRoot(path) => {
                 write!(f, "path is outside the explorer root: {}", path.display())
             }
