@@ -26,7 +26,9 @@
 //!    dem Entfernen des Markers dauerhaft gebucht; der Marker ließ sich nicht
 //!    entfernen, oder der Warden stürzte vor dem Entfernen des Datensatzes
 //!    ab): erst den Marker (falls noch da), dann den Datensatz entfernen
-//!    ([`ContainmentReconciliation::released`]). Nie wird ein Marker neu
+//!    ([`ContainmentReconciliation::released`]). Solange ein exakter Hold
+//!    zugeordnet ist, bleibt der Freigabebeleg für den Hold-Timer erhalten.
+//!    Nie wird ein Marker neu
 //!    angelegt, auch wenn die cgroup noch eingefroren ist (das Bit gehört
 //!    dann einem anderen, etwa harws `job.suspend`).
 //!
@@ -305,9 +307,16 @@ impl Reconciler<'_> {
         let Ok(records) = self.containment.snapshot() else {
             return 0;
         };
+        let Ok(holds) = self.holds.snapshot() else {
+            return 0;
+        };
         let mut cleared: Vec<(&CgroupTarget, &'static str)> = Vec::new();
         for entry in &records {
             let target = &entry.target;
+            if entry.released && holds.iter().any(|hold| hold.target == *target) {
+                // Keep the release evidence until the exact timer can settle.
+                continue;
+            }
             let reason = if entry.released && released_durably {
                 SWEPT_RELEASED
             } else {
@@ -377,6 +386,12 @@ impl Reconciler<'_> {
     ) -> RecordFate {
         let target = &entry.target;
         if entry.released {
+            if holds.iter().any(|hold| hold.target == *target) {
+                return RecordFate::Kept {
+                    restored: false,
+                    completed: false,
+                };
+            }
             return self.clear(dir, target, CLEARED_RELEASED, RecordFate::Released);
         }
         match self.observer.kernel_id(&target.path) {

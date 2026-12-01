@@ -192,7 +192,7 @@ use harw_dod_warden_proto::{
 use harw_types::{ApprovalActor, FindingId};
 use jiff::{SignedDuration, Timestamp};
 
-use crate::action_ledger::{HoldReleaseEvidence, LedgerEntry, LedgerEvent};
+use crate::action_ledger::{HoldDisplacement, HoldReleaseEvidence, LedgerEntry, LedgerEvent};
 use crate::audit::{AuditEvent, AuditLedgerPhase, AuditSink};
 use crate::containment::{ContainmentEntry, ContainmentMarkers, MarkerCreation, MarkerDir};
 use crate::error::{WardenError, WardenResult};
@@ -522,6 +522,7 @@ impl Warden {
             .enforcement
             .lock()
             .map_err(|_| WardenError::StatePoisoned)?;
+        self.recover_hold_replacement(Timestamp::now())?;
         self.reconciler().run()
     }
 
@@ -559,6 +560,9 @@ impl Warden {
             return WardenOutcome::Unavailable;
         };
         let now = clock();
+        if self.recover_hold_replacement(now).is_err() {
+            return self.deny(&request.action, Denial::Unavailable);
+        }
         // Abgelaufene Nonces verwerfen; scheitert das, scheitert auch die
         // Nonce-Prüfung (fail closed).
         if self.state.nonces().prune(now).is_err() {
@@ -610,7 +614,15 @@ impl Warden {
         let Some(original) = query.expected().filter(|_| query.wants_timed_status()) else {
             return TimedFreezeStatus::Unknown;
         };
-        if self.freeze_receipt(query) != FreezeReceipt::Executed {
+        if self.freeze_receipt(query) != FreezeReceipt::Executed
+            || !self
+                .state
+                .holds()
+                .pending_replacement()
+                .is_ok_and(|pending| {
+                    pending.is_none_or(|pending| pending.target.path != original.target.path)
+                })
+        {
             return TimedFreezeStatus::Unknown;
         }
         let nonce = hex::encode(&original.nonce);
@@ -620,9 +632,9 @@ impl Warden {
             Ok(HoldReleaseEvidence::Unrecorded) => {}
             Ok(HoldReleaseEvidence::Ambiguous) | Err(_) => return TimedFreezeStatus::Unknown,
         }
-        match actions.exact_hold_displaced(&original.target, &original.finding_id, &nonce) {
-            Ok(true) => return TimedFreezeStatus::Settled,
-            Ok(false) => {}
+        match actions.exact_hold_displacement(&original.target, &original.finding_id, &nonce) {
+            Ok(Some(_)) => return TimedFreezeStatus::Settled,
+            Ok(None) => {}
             Err(_) => return TimedFreezeStatus::Unknown,
         }
         if self
@@ -678,8 +690,8 @@ impl Warden {
             && self
                 .state
                 .actions()
-                .exact_hold_displaced(target, finding, original_nonce)
-                .is_ok_and(|displaced| !displaced)
+                .exact_hold_displacement(target, finding, original_nonce)
+                .is_ok_and(|displaced| displaced.is_none())
             && self
                 .active_freeze_hold(target, finding, original_nonce, now)
                 .is_some_and(|thaw_at| verified.expires_at() <= thaw_at)
@@ -743,6 +755,10 @@ impl Warden {
             sweep.blocked = true;
             return sweep;
         };
+        if self.recover_hold_replacement(now).is_err() {
+            sweep.blocked = true;
+            return sweep;
+        }
         let Ok(due) = self.state.holds().due(now) else {
             sweep.blocked = true;
             return sweep;
@@ -751,6 +767,12 @@ impl Warden {
             match self.expire_one(&hold, now) {
                 HoldFate::Thawed => sweep.thawed = sweep.thawed.saturating_add(1),
                 HoldFate::Dropped => sweep.dropped = sweep.dropped.saturating_add(1),
+                HoldFate::Settled { cleared } => {
+                    sweep.dropped = sweep.dropped.saturating_add(1);
+                    if cleared {
+                        sweep.cleared = sweep.cleared.saturating_add(1);
+                    }
+                }
                 HoldFate::Retried => sweep.retried = sweep.retried.saturating_add(1),
                 HoldFate::Abandoned => sweep.abandoned = sweep.abandoned.saturating_add(1),
             }
@@ -761,7 +783,7 @@ impl Warden {
             // gemeldet wurde der Schreibfehler schon beim ersten Mal, ein
             // erneuter bleibt still.
             let _ = self.state.holds().flush();
-            sweep.cleared = self.reconciler().sweep();
+            sweep.cleared = sweep.cleared.saturating_add(self.reconciler().sweep());
         }
         sweep
     }
@@ -987,9 +1009,35 @@ impl Warden {
                     _ => None,
                 }
                 .filter(|hold| hold.nonce != hex::encode(verified.nonce()));
-                self.record_outcome(now, verified, LedgerEvent::Executed, displaced_hold);
-                self.settle_hold_after_success(action);
-                self.settle_containment_after_success(action, verified.target());
+                if !self.record_outcome(now, verified, LedgerEvent::Executed, displaced_hold) {
+                    // The effect may already have happened. Keep the old hold
+                    // or staged transition until its result can be recovered.
+                    return WardenOutcome::Unavailable;
+                }
+                if undo.changed
+                    && undo.previous.is_some()
+                    && self.state.holds().finish_replacement(true).is_err()
+                {
+                    self.degraded(action, "completed hold replacement needs durable recovery");
+                    return WardenOutcome::Unavailable;
+                }
+                match &undo.previous {
+                    Some(previous)
+                        if matches!(action, WardenAction::ThawCgroup { .. })
+                            && previous.target == *verified.target() =>
+                    {
+                        if self
+                            .recover_released_containment(action, &previous.target)
+                            .is_some()
+                        {
+                            self.settle_hold_after_success(action);
+                        }
+                    }
+                    _ => {
+                        self.settle_hold_after_success(action);
+                        self.settle_containment_after_success(action, verified.target());
+                    }
+                }
                 let audit = WardenActionAudit::for_action(action.clone());
                 self.audit.record(AuditEvent::Executed {
                     audit: audit.clone(),
@@ -1087,15 +1135,15 @@ impl Warden {
         }
     }
 
-    // Schreibt den Ergebniseintrag; ein Fehler wird gemeldet, ändert aber
-    // das (bereits eingetretene) Ergebnis nicht.
+    // Schreibt den Ergebniseintrag. Der Rückgabewert beschreibt nur seine
+    // Dauerhaftigkeit, unabhängig von einer bereits eingetretenen Wirkung.
     fn record_outcome(
         &self,
         now: Timestamp,
         verified: &VerifiedAuthorization,
         event: LedgerEvent,
         displaced_hold: Option<&HoldEntry>,
-    ) {
+    ) -> bool {
         let entry =
             LedgerEntry::for_authorization(event, verified).with_displaced_hold(displaced_hold);
         if self.state.actions().append(now, &entry).is_err() {
@@ -1103,7 +1151,9 @@ impl Warden {
                 action: verified.action().clone(),
                 phase: AuditLedgerPhase::Outcome,
             });
+            return false;
         }
+        true
     }
 
     // Vor einem Freeze: Hold stellen (mit Dauer) bzw. aufheben (bis zur
@@ -1120,29 +1170,42 @@ impl Warden {
                 changed: false,
             });
         };
-        match verified.hold_secs() {
-            Some(secs) => {
+        let target = verified.target();
+        let nonce = hex::encode(verified.nonce());
+        let next = verified
+            .hold_secs()
+            .map(|secs| {
                 let thaw_at = now
                     .checked_add(SignedDuration::from_secs(i64::from(secs)))
                     .map_err(|_| WardenError::LedgerUnavailable {
                         ledger: "holds",
                         reason: "hold end is out of range",
                     })?;
-                self.state.holds().arm(HoldEntry {
-                    target: verified.target().clone(),
+                Ok::<_, WardenError>(HoldEntry {
+                    target: target.clone(),
                     thaw_at,
                     finding_id: verified.finding_id().clone(),
-                    nonce: hex::encode(verified.nonce()),
+                    nonce: nonce.clone(),
                     attempts: 0,
-                })?;
-                self.audit.record(AuditEvent::HoldArmed {
-                    cgroup: cgroup.clone(),
-                    thaw_at,
-                });
+                })
+            })
+            .transpose()?;
+        let deadline = next.as_ref().map(|hold| hold.thaw_at);
+        let holds = self.state.holds();
+        match (&previous, next) {
+            (Some(old), next) => {
+                holds.stage_replacement(old.clone(), target.clone(), nonce, next)?
             }
-            None => {
-                self.state.holds().cancel(cgroup)?;
+            (None, Some(next)) => holds.arm(next)?,
+            (None, None) => {
+                holds.cancel(cgroup)?;
             }
+        }
+        if let Some(thaw_at) = deadline {
+            self.audit.record(AuditEvent::HoldArmed {
+                cgroup: cgroup.clone(),
+                thaw_at,
+            });
         }
         Ok(HoldUndo {
             previous,
@@ -1155,9 +1218,10 @@ impl Warden {
         if !undo.changed {
             return;
         }
-        let restored = match undo.previous {
-            Some(previous) => self.state.holds().arm(previous),
-            None => self.state.holds().cancel(action.cgroup()).map(|_| ()),
+        let restored = if undo.previous.is_some() {
+            self.state.holds().finish_replacement(false)
+        } else {
+            self.state.holds().cancel(action.cgroup()).map(|_| ())
         };
         if restored.is_err() {
             self.audit.record(AuditEvent::Unavailable {
@@ -1165,6 +1229,53 @@ impl Warden {
                 reason: "hold store not writable; previous hold not restored",
             });
         }
+    }
+
+    fn recover_hold_replacement(&self, now: Timestamp) -> WardenResult<()> {
+        let holds = self.state.holds();
+        let Some(pending) = holds.pending_replacement()? else {
+            return Ok(());
+        };
+        let actions = self.state.actions();
+        if actions.completed_hold_replacement(&pending)? {
+            return holds.finish_replacement(true);
+        }
+        let old = &pending.previous;
+        if old.target == pending.target {
+            // Restore an unconfirmed renewal's original deadline only if
+            // that timer still owned the containment when replacement began.
+            let ended = actions
+                .exact_hold_displacement(&old.target, &old.finding_id, &old.nonce)?
+                .is_some()
+                || matches!(
+                    actions.exact_freeze_release(&old.target, &old.finding_id, &old.nonce)?,
+                    HoldReleaseEvidence::Released
+                );
+            return holds.finish_replacement(ended);
+        }
+        match self.observer.kernel_id(&old.target.path) {
+            Ok(current) if current == old.target.kernel_id => {
+                return holds.finish_replacement(false);
+            }
+            Ok(_) => {}
+            Err(error) if error.is_target_gone() => {}
+            Err(error) => return Err(error),
+        }
+        // The old cgroup no longer exists under this path. Keep a proposed
+        // timer for the new identity in case the Freeze reached the kernel.
+        // This records only the old identity's discard, not the action result.
+        if !actions.exact_hold_dropped(&old.target, &old.finding_id, &old.nonce)? {
+            let action = WardenAction::ThawCgroup {
+                cgroup: old.target.path.clone(),
+            };
+            if !self.record_hold_outcome(old, &action, now, LedgerEvent::HoldDropped) {
+                return Err(WardenError::LedgerUnavailable {
+                    ledger: "action",
+                    reason: "old hold discard not durable",
+                });
+            }
+        }
+        holds.finish_replacement(true)
     }
 
     // Vor einem Freeze: den Eindämmungsdatensatz dauerhaft stellen, bevor es
@@ -1329,6 +1440,48 @@ impl Warden {
             });
         }
         removed || entry.is_some()
+    }
+
+    // Recovery may use an existing terminal release to finish bookkeeping.
+    // It may not adopt an orphan marker, a different target incarnation, or
+    // an active containment whose owned freezer bit still appears asserted.
+    fn recover_released_containment(
+        &self,
+        action: &WardenAction,
+        target: &CgroupTarget,
+    ) -> Option<bool> {
+        let entry = match self.state.containment().get(target.kernel_id) {
+            Ok(Some(entry)) if entry.target == *target => entry,
+            Ok(_) => return Some(false),
+            Err(_) => return None,
+        };
+        if !entry.released {
+            match self.observer.kernel_id(&target.path) {
+                Ok(current) if current == target.kernel_id => {
+                    match self.freezer.freeze_requested(target) {
+                        Ok(false) => {}
+                        Err(error) if error.is_target_replaced_or_gone() => {}
+                        _ => return None,
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.is_target_gone() => {}
+                Err(_) => return None,
+            }
+        }
+        self.release_containment(action, target).then_some(true)
+    }
+
+    fn finish_released_hold(&self, hold: &HoldEntry, action: &WardenAction) -> HoldFate {
+        let Some(cleared) = self.recover_released_containment(action, &hold.target) else {
+            return HoldFate::Retried;
+        };
+        self.forget_hold(
+            hold,
+            action,
+            "hold store not writable; released hold removed in memory only",
+        );
+        HoldFate::Settled { cleared }
     }
 
     // Entfernt den Marker von `kernel_id` (nur eine reguläre Datei); ohne
@@ -1569,25 +1722,29 @@ impl Warden {
         let action = WardenAction::ThawCgroup {
             cgroup: hold.target.path.clone(),
         };
-        // The outcome row precedes hold cancellation. If a crash retained a
-        // cancelled timer on disk, its own exact outcome is enough to discard it.
+        // A completed action can leave its old timer behind after a crash.
+        // Only a release can authorize cleanup of the exact containment.
         let actions = self.state.actions();
+        match actions.exact_hold_displacement(&hold.target, &hold.finding_id, &hold.nonce) {
+            Ok(Some(HoldDisplacement::ReleasedContainment)) => {
+                return self.finish_released_hold(hold, &action);
+            }
+            Ok(Some(HoldDisplacement::EndedTimer)) => {
+                self.forget_hold(
+                    hold,
+                    &action,
+                    "hold store not writable; settled hold removed in memory only",
+                );
+                return HoldFate::Dropped;
+            }
+            Ok(None) => {}
+            Err(_) => return HoldFate::Retried,
+        }
         if actions
-            .exact_hold_displaced(&hold.target, &hold.finding_id, &hold.nonce)
-            .is_ok_and(|displaced| displaced)
-            || actions
-                .exact_freeze_release(&hold.target, &hold.finding_id, &hold.nonce)
-                .is_ok_and(|release| matches!(release, HoldReleaseEvidence::Released))
+            .exact_freeze_release(&hold.target, &hold.finding_id, &hold.nonce)
+            .is_ok_and(|release| matches!(release, HoldReleaseEvidence::Released))
         {
-            self.forget_hold(
-                hold,
-                &action,
-                "hold store not writable; settled hold removed in memory only",
-            );
-            self.audit.record(AuditEvent::HoldDropped {
-                cgroup: hold.target.path.clone(),
-            });
-            return HoldFate::Dropped;
+            return self.finish_released_hold(hold, &action);
         }
         match self.observer.kernel_id(&hold.target.path) {
             Ok(observed) if observed == hold.target.kernel_id => {}
@@ -1605,6 +1762,14 @@ impl Warden {
         // gehören, etwa harws `job.suspend`: nichts auftauen (fail closed,
         // ein signierter Thaw gibt die cgroup frei), Hold verwerfen.
         match self.state.containment().get(hold.target.kernel_id) {
+            Ok(Some(entry)) if entry.target == hold.target && entry.released => {
+                // An action may have released the exact containment durably
+                // even though its separate execution receipt was lost.
+                if !self.record_hold_outcome(hold, &action, now, LedgerEvent::HoldSettled) {
+                    return HoldFate::Retried;
+                }
+                return self.finish_released_hold(hold, &action);
+            }
             Ok(Some(entry)) if entry.target.path == hold.target.path && !entry.released => {}
             Ok(_) => return self.drop_uncontained_hold(hold, &action, now),
             Err(_) => {
@@ -1625,20 +1790,17 @@ impl Warden {
                 action: action.clone(),
                 phase: AuditLedgerPhase::Attempt,
             });
-            return self.retry_hold(hold, &action, now);
+            return HoldFate::Retried;
         }
         self.audit.record(AuditEvent::Attempting {
             action: action.clone(),
         });
         match self.release_freeze(&hold.target) {
             Ok(()) => {
-                self.record_hold_outcome(hold, &action, now, LedgerEvent::Executed);
-                self.release_containment(&action, &hold.target);
-                self.forget_hold(
-                    hold,
-                    &action,
-                    "hold store not writable; thawed hold removed in memory only",
-                );
+                if !self.record_hold_outcome(hold, &action, now, LedgerEvent::Executed) {
+                    return HoldFate::Retried;
+                }
+                self.finish_released_hold(hold, &action);
                 self.audit.record(AuditEvent::Executed {
                     audit: WardenActionAudit::for_action(action),
                 });
@@ -1676,7 +1838,9 @@ impl Warden {
     // Ziel verschwunden oder ersetzt: nichts auftauen, Hold verwerfen. Die
     // cgroup des Holds gibt es nicht mehr; ihre Eindämmung geht mit.
     fn drop_hold(&self, hold: &HoldEntry, action: &WardenAction, now: Timestamp) -> HoldFate {
-        self.record_hold_outcome(hold, action, now, LedgerEvent::HoldDropped);
+        if !self.record_hold_outcome(hold, action, now, LedgerEvent::HoldDropped) {
+            return HoldFate::Retried;
+        }
         self.audit.record(AuditEvent::HoldDropped {
             cgroup: hold.target.path.clone(),
         });
@@ -1706,7 +1870,9 @@ impl Warden {
         action: &WardenAction,
         now: Timestamp,
     ) -> HoldFate {
-        self.record_hold_outcome(hold, action, now, LedgerEvent::HoldDropped);
+        if !self.record_hold_outcome(hold, action, now, LedgerEvent::HoldDropped) {
+            return HoldFate::Retried;
+        }
         self.audit.record(AuditEvent::HoldDropped {
             cgroup: hold.target.path.clone(),
         });
@@ -1756,7 +1922,9 @@ impl Warden {
         now: Timestamp,
         attempts: u32,
     ) -> HoldFate {
-        self.record_hold_outcome(hold, action, now, LedgerEvent::HoldAbandoned);
+        if !self.record_hold_outcome(hold, action, now, LedgerEvent::HoldAbandoned) {
+            return HoldFate::Retried;
+        }
         self.audit.record(AuditEvent::HoldAbandoned {
             cgroup: hold.target.path.clone(),
             attempts,
@@ -1787,7 +1955,7 @@ impl Warden {
         action: &WardenAction,
         now: Timestamp,
         event: LedgerEvent,
-    ) {
+    ) -> bool {
         if self
             .state
             .actions()
@@ -1798,7 +1966,9 @@ impl Warden {
                 action: action.clone(),
                 phase: AuditLedgerPhase::Outcome,
             });
+            return false;
         }
+        true
     }
 }
 
@@ -1806,6 +1976,7 @@ impl Warden {
 enum HoldFate {
     Thawed,
     Dropped,
+    Settled { cleared: bool },
     Retried,
     Abandoned,
 }
@@ -2530,6 +2701,394 @@ mod tests {
             fixture.calls.calls(),
             vec![RecordedCall::Freeze(cgroup(JOB)?)]
         );
+        Ok(())
+    }
+
+    fn mixed_warden_parts(fixture: &Fixture) -> TestResult<WardenParts> {
+        let mut parts = fixture.parts(
+            ring(&[("escalator", KEY_OLD), ("k-new", KEY_NEW)])?,
+            all_actions_policy(&["harw.slice"], DenyList::builtin())?,
+        )?;
+        parts.freezer = Box::new(ObserveRecordedFreeze(fixture.calls.clone()));
+        Ok(parts)
+    }
+
+    struct InterruptReplacement;
+
+    impl CgroupFreezer for InterruptReplacement {
+        fn freeze(&self, _target: &CgroupTarget) -> WardenResult<()> {
+            panic!("simulated process loss after hold preparation");
+        }
+
+        fn freeze_requested(&self, _target: &CgroupTarget) -> WardenResult<bool> {
+            Ok(true)
+        }
+    }
+
+    fn fail_terminal_for(fixture: &Fixture, warden: &Warden) -> TestResult {
+        let read_only = std::fs::File::open(
+            fixture
+                .dir
+                .path()
+                .join(crate::action_ledger::ACTION_LEDGER_FILE),
+        )
+        .map_err(ctx("read-only actual ledger"))?;
+        warden
+            .state()
+            .actions()
+            .fail_next_terminal_in_test(read_only)
+            .map_err(ctx("inject terminal write failure"))
+    }
+
+    #[test]
+    fn test_interrupted_replacement_preserves_the_original_timer_and_uncertain_action() -> TestResult
+    {
+        for (hold, append_failure) in [
+            (None, false),
+            (Some(45), false),
+            (None, true),
+            (Some(45), true),
+        ] {
+            let fixture = Fixture::new()?;
+            let original = original_escrow_freeze()?;
+            let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+            let original_status = FreezeReceiptQuery::timed_status(original);
+            {
+                let warden = Warden::new(mixed_warden_parts(&fixture)?);
+                assert!(executed(&warden.handle(&freeze, at(0)?)));
+            }
+            let mut parts = mixed_warden_parts(&fixture)?;
+            if !append_failure {
+                parts.freezer = Box::new(InterruptReplacement);
+            }
+            let crashed = Warden::new(parts);
+            let next = body(&freeze.action, EscalationStage::RuleTriggered, hold, 64)?;
+            let next_status = FreezeReceiptQuery::new(next.clone());
+            let replacement = signed(KEY_OLD, "escalator", &next.action, next.clone())?;
+            let now = at(1)?;
+            if append_failure {
+                fail_terminal_for(&fixture, &crashed)?;
+                assert_eq!(
+                    crashed.handle(&replacement, now),
+                    WardenOutcome::Unavailable
+                );
+            } else {
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crashed.handle(&replacement, now)
+                    }))
+                    .is_err()
+                );
+            }
+            drop(crashed);
+
+            let warden = Warden::new(mixed_warden_parts(&fixture)?);
+            warden
+                .reconcile_containments()
+                .map_err(ctx("recover staged replacement"))?;
+            assert_eq!(warden.freeze_receipt(&next_status), FreezeReceipt::Unknown);
+            assert_eq!(
+                warden.timed_freeze_status(&original_status, || now),
+                TimedFreezeStatus::Active { thaw_at: at(30)? }
+            );
+            assert_eq!(warden.expire_holds(at(30)?).thawed, 1);
+            assert_eq!(
+                warden.timed_freeze_status(&original_status, || now),
+                TimedFreezeStatus::Released
+            );
+            let target = cgroup(JOB)?;
+            let mut expected = vec![RecordedCall::Freeze(target.clone())];
+            if append_failure {
+                expected.push(RecordedCall::Freeze(target.clone()));
+            }
+            expected.push(RecordedCall::Thaw(target));
+            assert_eq!(fixture.calls.calls(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_interrupted_replacement_drops_proven_stale_predecessor_and_keeps_new_timer()
+    -> TestResult {
+        let fixture = Fixture::new()?;
+        let original = original_escrow_freeze()?;
+        let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+        let original_status = FreezeReceiptQuery::timed_status(original);
+        {
+            let warden = Warden::new(mixed_warden_parts(&fixture)?);
+            assert!(executed(&warden.handle(&freeze, at(0)?)));
+        }
+        let next = body_for(
+            &freeze.action,
+            EscalationStage::RuleTriggered,
+            Some(45),
+            64,
+            KERNEL_ID + 5,
+        )?;
+        let next_query = FreezeReceiptQuery::new(next.clone());
+        let target = next.target.clone();
+        let packet = signed(KEY_OLD, "escalator", &next.action, next.clone())?;
+        fixture.observer.set(&target.path, target.kernel_id);
+        {
+            let mut parts = mixed_warden_parts(&fixture)?;
+            parts.freezer = Box::new(InterruptReplacement);
+            let crashed = Warden::new(parts);
+            let now = at(1)?;
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || crashed.handle(&packet, now)
+                ))
+                .is_err()
+            );
+        }
+        let now = at(2)?;
+        let warden = Warden::new(mixed_warden_parts(&fixture)?);
+        warden
+            .reconcile_containments()
+            .map_err(ctx("recover across kernel identity replacement"))?;
+        assert_eq!(warden.freeze_receipt(&next_query), FreezeReceipt::Unknown);
+        assert_eq!(
+            warden.timed_freeze_status(&original_status, || now),
+            TimedFreezeStatus::Dropped
+        );
+        let holds = holds_of(&warden)?;
+        let [next] = holds.as_slice() else {
+            return Err(TestError::Missing("proposed successor timer"));
+        };
+        assert_eq!(next.target, target);
+        assert_eq!(next.thaw_at, at(46)?);
+        assert!(!fixture.marker(KERNEL_ID).exists());
+        assert_eq!(fixture.calls.calls(), [RecordedCall::Freeze(cgroup(JOB)?)]);
+        Ok(())
+    }
+
+    struct BlockReplacementCommit {
+        calls: RecordingExecutor,
+        blocker: PathBuf,
+    }
+
+    impl CgroupFreezer for BlockReplacementCommit {
+        fn freeze(&self, target: &CgroupTarget) -> WardenResult<()> {
+            self.calls.freeze(target)?;
+            std::os::unix::fs::symlink("missing", &self.blocker)?;
+            Ok(())
+        }
+
+        fn freeze_requested(&self, target: &CgroupTarget) -> WardenResult<bool> {
+            ObserveRecordedFreeze(self.calls.clone()).freeze_requested(target)
+        }
+    }
+
+    #[test]
+    fn test_durable_replacement_survives_failure_to_commit_the_hold_snapshot() -> TestResult {
+        let fixture = Fixture::new()?;
+        let original = original_escrow_freeze()?;
+        let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+        let original_status = FreezeReceiptQuery::timed_status(original);
+        {
+            let warden = Warden::new(mixed_warden_parts(&fixture)?);
+            assert!(executed(&warden.handle(&freeze, at(0)?)));
+        }
+        let now = at(1)?;
+        let next = body(&freeze.action, EscalationStage::RuleTriggered, Some(45), 64)?;
+        let next_query = FreezeReceiptQuery::timed_status(next.clone());
+        let next = signed(KEY_OLD, "escalator", &next.action, next.clone())?;
+        {
+            let mut parts = mixed_warden_parts(&fixture)?;
+            parts.freezer = Box::new(BlockReplacementCommit {
+                calls: fixture.calls.clone(),
+                blocker: fixture.dir.path().join(format!("{HOLDS_FILE}.tmp")),
+            });
+            let warden = Warden::new(parts);
+            assert_eq!(warden.handle(&next, now), WardenOutcome::Unavailable);
+            assert_eq!(warden.freeze_receipt(&next_query), FreezeReceipt::Executed);
+        }
+        unblock_writes(&fixture, HOLDS_FILE)?;
+        let warden = Warden::new(mixed_warden_parts(&fixture)?);
+        warden
+            .reconcile_containments()
+            .map_err(ctx("recover durable replacement"))?;
+        assert_eq!(
+            warden.timed_freeze_status(&original_status, || now),
+            TimedFreezeStatus::Settled
+        );
+        assert_eq!(
+            warden.timed_freeze_status(&next_query, || now),
+            TimedFreezeStatus::Active { thaw_at: at(46)? }
+        );
+        assert_eq!(warden.expire_holds(at(30)?).thawed, 0);
+        assert_eq!(warden.expire_holds(at(46)?).thawed, 1);
+        assert_eq!(
+            fixture.calls.calls(),
+            [
+                RecordedCall::Freeze(cgroup(JOB)?),
+                RecordedCall::Freeze(cgroup(JOB)?),
+                RecordedCall::Thaw(cgroup(JOB)?)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_terminal_append_failure_preserves_the_last_old_hold_pointer() -> TestResult {
+        for action in [
+            thaw()?,
+            WardenAction::KillProcessTree {
+                cgroup: cgroup(JOB)?,
+            },
+        ] {
+            let fixture = Fixture::new()?;
+            let original = original_escrow_freeze()?;
+            let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+            let original_status = FreezeReceiptQuery::timed_status(original);
+            let now = at(1)?;
+            {
+                let warden = Warden::new(mixed_warden_parts(&fixture)?);
+                assert!(executed(&warden.handle(&freeze, at(0)?)));
+                fail_terminal_for(&fixture, &warden)?;
+                let release = body(&action, EscalationStage::Escalated, None, 64)?;
+                let packet = signed(KEY_NEW, "k-new", &action, release)?;
+                assert_eq!(warden.handle(&packet, now), WardenOutcome::Unavailable);
+                assert_eq!(holds_of(&warden)?.len(), 1);
+            }
+            let warden = Warden::new(mixed_warden_parts(&fixture)?);
+            let report = warden
+                .reconcile_containments()
+                .map_err(ctx("startup with the retained old hold"))?;
+            assert_eq!(report.kept, 1);
+            assert_eq!(holds_of(&warden)?.len(), 1);
+            assert_eq!(
+                ledger_events(&fixture)?,
+                [
+                    LedgerEvent::Attempt,
+                    LedgerEvent::Executed,
+                    LedgerEvent::Attempt
+                ]
+            );
+            let due = at(30)?;
+            let sweep = warden.expire_holds(due);
+            let expected = if matches!(action, WardenAction::ThawCgroup { .. }) {
+                assert_eq!(sweep.dropped, 1);
+                TimedFreezeStatus::Settled
+            } else {
+                assert_eq!(sweep.thawed, 1);
+                TimedFreezeStatus::Released
+            };
+            assert_eq!(
+                warden.timed_freeze_status(&original_status, || due),
+                expected
+            );
+            assert!(holds_of(&warden)?.is_empty());
+            assert_eq!(
+                fixture.calls.calls().len(),
+                if matches!(action, WardenAction::ThawCgroup { .. }) {
+                    2
+                } else {
+                    3
+                }
+            );
+            assert!(!fixture.marker(KERNEL_ID).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_durable_thaw_repairs_exact_containment_after_restart_without_repeating_thaw()
+    -> TestResult {
+        for bound in [true, false] {
+            let fixture = Fixture::new()?;
+            let original = original_escrow_freeze()?;
+            let freeze = signed(KEY_OLD, "escalator", &original.action, original)?;
+            {
+                let warden = Warden::new(mixed_warden_parts(&fixture)?);
+                assert!(executed(&warden.handle(&freeze, at(0)?)));
+                block_writes(&fixture, CONTAINMENT_FILE)?;
+                block_writes(&fixture, HOLDS_FILE)?;
+                let (key, kid, release) = if bound {
+                    (
+                        KEY_OLD,
+                        "escalator",
+                        signed_early_thaw(&"2a".repeat(16), 61)?,
+                    )
+                } else {
+                    (
+                        KEY_NEW,
+                        "k-new",
+                        body(&thaw()?, EscalationStage::RuleTriggered, None, 61)?,
+                    )
+                };
+                let release = signed(key, kid, &release.action, release.clone())?;
+                assert!(executed(&warden.handle(&release, at(1)?)));
+            }
+            unblock_writes(&fixture, CONTAINMENT_FILE)?;
+            unblock_writes(&fixture, HOLDS_FILE)?;
+            let warden = Warden::new(mixed_warden_parts(&fixture)?);
+            assert_eq!(
+                warden
+                    .reconcile_containments()
+                    .map_err(ctx("reconcile active saved state"))?
+                    .kept,
+                1
+            );
+            assert!(fixture.marker(KERNEL_ID).is_file());
+            assert!(
+                stored_containments(&fixture)?
+                    .iter()
+                    .all(ContainmentEntry::is_active)
+            );
+
+            block_writes(&fixture, CONTAINMENT_FILE)?;
+            assert_eq!(warden.expire_holds(at(30)?).retried, 1);
+            assert_eq!(holds_of(&warden)?.len(), 1);
+            assert!(fixture.marker(KERNEL_ID).is_file());
+            unblock_writes(&fixture, CONTAINMENT_FILE)?;
+            assert_eq!(warden.expire_holds(at(31)?).dropped, 1);
+            assert!(holds_of(&warden)?.is_empty());
+            assert!(stored_containments(&fixture)?.is_empty());
+            assert!(!fixture.marker(KERNEL_ID).exists());
+            assert_eq!(
+                fixture.calls.calls(),
+                [
+                    RecordedCall::Freeze(cgroup(JOB)?),
+                    RecordedCall::Thaw(cgroup(JOB)?)
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_released_hold_recovery_preserves_a_record_for_another_cgroup_incarnation() -> TestResult
+    {
+        let fixture = Fixture::new()?;
+        let original = original_escrow_freeze()?;
+        let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+        {
+            let warden = Warden::new(mixed_warden_parts(&fixture)?);
+            assert!(executed(&warden.handle(&freeze, at(0)?)));
+            block_writes(&fixture, CONTAINMENT_FILE)?;
+            let release = signed_early_thaw(&"2a".repeat(16), 61)?;
+            let release = signed(KEY_OLD, "escalator", &release.action, release.clone())?;
+            assert!(executed(&warden.handle(&release, at(1)?)));
+        }
+        unblock_writes(&fixture, CONTAINMENT_FILE)?;
+        let warden = Warden::new(mixed_warden_parts(&fixture)?);
+        let mut successor = stored_containments(&fixture)?
+            .pop()
+            .ok_or(TestError::Missing("saved containment"))?;
+        successor.target.first_seen = at(-3)?;
+        warden
+            .state()
+            .containment()
+            .record(successor.clone())
+            .map_err(ctx("store distinct target tuple"))?;
+        let report = warden.expire_holds(at(30)?);
+        assert_eq!(report.dropped, 1);
+        assert_eq!(report.cleared, 0);
+        assert!(holds_of(&warden)?.is_empty());
+        assert_eq!(stored_containments(&fixture)?, [successor]);
+        assert!(fixture.marker(KERNEL_ID).is_file());
+        assert_eq!(fixture.calls.calls().len(), 2);
         Ok(())
     }
 

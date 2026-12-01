@@ -98,12 +98,38 @@ pub struct HoldEntry {
     pub attempts: u32,
 }
 
+/// A proposed replacement and its exact predecessor, saved together before effect.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HoldReplacement {
+    pub(crate) previous: HoldEntry,
+    pub(crate) target: CgroupTarget,
+    pub(crate) nonce: String,
+    timed: bool,
+}
+
+impl HoldReplacement {
+    fn matches_snapshot(&self, holds: &[HoldEntry]) -> bool {
+        self.previous.target.path == self.target.path
+            && self.nonce.len() == 32
+            && match holds
+                .iter()
+                .find(|hold| hold.target.path == self.target.path)
+            {
+                Some(hold) => self.timed && hold.target == self.target && hold.nonce == self.nonce,
+                None => !self.timed,
+            }
+    }
+}
+
 // Dateiform des Schnappschusses.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HoldFile {
     version: u16,
     holds: Vec<HoldEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<HoldReplacement>,
 }
 
 /// Persistenter Speicher der laufenden Holds.
@@ -121,6 +147,7 @@ pub struct HoldStore {
 #[derive(Debug, Default)]
 struct HoldState {
     holds: Vec<HoldEntry>,
+    replacement: Option<HoldReplacement>,
     unsaved: bool,
 }
 
@@ -136,8 +163,8 @@ impl HoldStore {
             ledger: "holds",
             line: 0,
         };
-        let holds = match fsutil::read_optional(dir, HOLDS_FILE)? {
-            None => Vec::new(),
+        let (holds, replacement) = match fsutil::read_optional(dir, HOLDS_FILE)? {
+            None => (Vec::new(), None),
             Some(bytes) => {
                 let file: HoldFile = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
                 if file.version != HOLDS_FORMAT_VERSION || file.holds.len() > MAX_ACTIVE_HOLDS {
@@ -150,19 +177,86 @@ impl HoldStore {
                     .collect();
                 paths.sort_unstable();
                 paths.dedup();
-                if paths.len() != file.holds.len() {
+                if paths.len() != file.holds.len()
+                    || file
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|pending| !pending.matches_snapshot(&file.holds))
+                {
                     return Err(corrupt());
                 }
-                file.holds
+                (file.holds, file.replacement)
             }
         };
         Ok(Self {
             dir: dir.to_path_buf(),
             state: Mutex::new(HoldState {
                 holds,
+                replacement,
                 unsaved: false,
             }),
         })
+    }
+
+    pub(crate) fn stage_replacement(
+        &self,
+        previous: HoldEntry,
+        target: CgroupTarget,
+        nonce: String,
+        next: Option<HoldEntry>,
+    ) -> WardenResult<()> {
+        let mut state = self.lock()?;
+        if state.replacement.is_some() || !state.holds.contains(&previous) {
+            return Err(WardenError::LedgerUnavailable {
+                ledger: "holds",
+                reason: "previous hold changed or replacement already pending",
+            });
+        }
+        let replacement = HoldReplacement {
+            previous,
+            target,
+            nonce,
+            timed: next.is_some(),
+        };
+        let mut holds = state.holds.clone();
+        holds.retain(|hold| hold.target.path != replacement.target.path);
+        holds.extend(next);
+        if !replacement.matches_snapshot(&holds) {
+            return Err(WardenError::LedgerUnavailable {
+                ledger: "holds",
+                reason: "replacement hold is outside the previous path",
+            });
+        }
+        self.persist(&holds, Some(&replacement))?;
+        *state = HoldState {
+            holds,
+            replacement: Some(replacement),
+            unsaved: false,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn pending_replacement(&self) -> WardenResult<Option<HoldReplacement>> {
+        Ok(self.lock()?.replacement.clone())
+    }
+
+    pub(crate) fn finish_replacement(&self, keep_successor: bool) -> WardenResult<()> {
+        let mut state = self.lock()?;
+        let Some(replacement) = &state.replacement else {
+            return Ok(());
+        };
+        let mut holds = state.holds.clone();
+        if !keep_successor {
+            holds.retain(|hold| hold.target.path != replacement.target.path);
+            holds.push(replacement.previous.clone());
+        }
+        self.persist(&holds, None)?;
+        *state = HoldState {
+            holds,
+            replacement: None,
+            unsaved: false,
+        };
+        Ok(())
     }
 
     /// Arms (or replaces) the hold for `entry.target.path`.
@@ -188,7 +282,7 @@ impl HoldStore {
             });
         }
         next.push(entry);
-        self.persist(&next)?;
+        self.persist(&next, state.replacement.as_ref())?;
         // Geschrieben ist der ganze Stand, auch ein vorher ungesicherter.
         state.holds = next;
         state.unsaved = false;
@@ -218,7 +312,7 @@ impl HoldStore {
             .filter(|hold| hold.target.path != *path)
             .cloned()
             .collect();
-        self.persist(&next)?;
+        self.persist(&next, state.replacement.as_ref())?;
         state.holds = next;
         state.unsaved = false;
         Ok(true)
@@ -329,16 +423,21 @@ impl HoldStore {
 
     // Schreibt den Stand im Speicher und merkt sich, ob er damit gesichert ist.
     fn sync(&self, state: &mut HoldState) -> WardenResult<()> {
-        let written = self.persist(&state.holds);
+        let written = self.persist(&state.holds, state.replacement.as_ref());
         state.unsaved = written.is_err();
         written
     }
 
     // Schreibt den Schnappschuss atomar.
-    fn persist(&self, holds: &[HoldEntry]) -> WardenResult<()> {
+    fn persist(
+        &self,
+        holds: &[HoldEntry],
+        replacement: Option<&HoldReplacement>,
+    ) -> WardenResult<()> {
         let file = HoldFile {
             version: HOLDS_FORMAT_VERSION,
             holds: holds.to_vec(),
+            replacement: replacement.cloned(),
         };
         let bytes = serde_json::to_vec(&file).map_err(WardenError::Encode)?;
         fsutil::replace_file_atomically(&self.dir, HOLDS_FILE, &bytes)?;

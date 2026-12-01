@@ -64,7 +64,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{WardenError, WardenResult};
 use crate::fsutil;
 use crate::hex;
-use crate::holds::HoldEntry;
+use crate::holds::{HoldEntry, HoldReplacement};
 
 /// Dateiname des Aktions-Ledgers im StateDirectory.
 pub const ACTION_LEDGER_FILE: &str = "actions.v2.log";
@@ -97,6 +97,8 @@ pub enum LedgerEvent {
     /// cgroup keine nicht freigegebene Eindämmung aus diesem Boot führt; es
     /// wurde nichts aufgetaut.
     HoldDropped,
+    /// The exact containment already records release. The timer did not thaw it.
+    HoldSettled,
     /// Der Hold-Timer hat das Auftauen nach
     /// [`crate::warden::MAX_HOLD_THAW_ATTEMPTS`] Fehlversuchen aufgegeben;
     /// die cgroup bleibt eingefroren, bis ein signierter Thaw sie freigibt.
@@ -151,6 +153,11 @@ pub struct DisplacedHold {
     target: CgroupTarget,
     finding_id: FindingId,
     nonce: String,
+}
+
+pub(crate) enum HoldDisplacement {
+    ReleasedContainment,
+    EndedTimer,
 }
 
 pub(crate) enum HoldReleaseEvidence {
@@ -247,6 +254,8 @@ struct LedgerState {
     next_seq: u64,
     locked: bool,
     freeze_receipts: VecDeque<LedgerEntry>,
+    #[cfg(test)]
+    fail_terminal: Option<File>,
 }
 
 /// Das Aktions-Ledger im StateDirectory.
@@ -307,6 +316,8 @@ impl ActionLedger {
                 next_seq: verified.next_seq,
                 locked: false,
                 freeze_receipts: freeze_receipts.into(),
+                #[cfg(test)]
+                fail_terminal: None,
             }),
         })
     }
@@ -341,6 +352,12 @@ impl ActionLedger {
         let json = serde_json::to_string(&record).map_err(WardenError::Encode)?;
         let hash = chain_hash(&state.head, json.as_bytes());
         let line = format!("{} {json}\n", hex::encode(&hash));
+        #[cfg(test)]
+        if entry.event != LedgerEvent::Attempt
+            && let Some(read_only) = state.fail_terminal.take()
+        {
+            state.file = read_only;
+        }
         if let Err(error) = fsutil::append_durably(&mut state.file, line.as_bytes()) {
             state.locked = true;
             return Err(WardenError::Io(error));
@@ -354,6 +371,15 @@ impl ActionLedger {
             state.freeze_receipts.push_back(entry.clone());
         }
         Ok(seq)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_terminal_in_test(&self, read_only: File) -> WardenResult<()> {
+        self.state
+            .lock()
+            .map_err(|_| WardenError::StatePoisoned)?
+            .fail_terminal = Some(read_only);
+        Ok(())
     }
 
     /// Reads an exact bounded receipt. The index contains only fsynced terminal ledger rows
@@ -443,19 +469,53 @@ impl ActionLedger {
         Ok(evidence)
     }
 
-    /// Checks for a successful, separately authorized action that ended the old timer.
-    pub(crate) fn exact_hold_displaced(
+    /// Finds the durable disposal of an exact old timer and any cleanup it still requires.
+    pub(crate) fn exact_hold_displacement(
         &self,
         target: &CgroupTarget,
         finding: &FindingId,
         freeze_nonce: &str,
+    ) -> WardenResult<Option<HoldDisplacement>> {
+        let state = self.state.lock().map_err(|_| WardenError::StatePoisoned)?;
+        Ok(state.freeze_receipts.iter().rev().find_map(|entry| {
+            if entry.event == LedgerEvent::HoldSettled
+                && entry.target == *target
+                && matches!(&entry.origin, LedgerOrigin::HoldTimer { finding_id, nonce }
+                    if finding_id == finding && nonce == freeze_nonce)
+            {
+                return Some(HoldDisplacement::ReleasedContainment);
+            }
+            if entry_matches_displaced_hold(entry, target, finding, freeze_nonce) {
+                if entry.target == *target
+                    && matches!(entry.action, WardenAction::ThawCgroup { .. })
+                {
+                    return Some(HoldDisplacement::ReleasedContainment);
+                }
+                return Some(HoldDisplacement::EndedTimer);
+            }
+            None
+        }))
+    }
+
+    /// Recovers a staged replacement only from its own durable execution outcome.
+    pub(crate) fn completed_hold_replacement(
+        &self,
+        pending: &HoldReplacement,
     ) -> WardenResult<bool> {
         let state = self.state.lock().map_err(|_| WardenError::StatePoisoned)?;
+        if state.locked {
+            return Err(WardenError::LedgerUnavailable {
+                ledger: "action",
+                reason: "replacement outcome uncertain after a write error",
+            });
+        }
+        let old = &pending.previous;
         Ok(state.freeze_receipts.iter().any(|entry| {
-            entry.event == LedgerEvent::Executed
-                && entry.displaced_hold.as_ref().is_some_and(|old| {
-                    old.target == *target && old.finding_id == *finding && old.nonce == freeze_nonce
-                })
+            entry_matches_displaced_hold(entry, &old.target, &old.finding_id, &old.nonce)
+                && entry.target == pending.target
+                && matches!(entry.action, WardenAction::FreezeCgroup { .. })
+                && matches!(&entry.origin, LedgerOrigin::Authorization { nonce, .. }
+                    if nonce == &pending.nonce)
         }))
     }
 
@@ -507,6 +567,18 @@ fn unique_terminal<'a>(
     matches.next().is_none().then_some(candidate)
 }
 
+fn entry_matches_displaced_hold(
+    entry: &LedgerEntry,
+    target: &CgroupTarget,
+    finding: &FindingId,
+    nonce: &str,
+) -> bool {
+    entry.event == LedgerEvent::Executed
+        && entry.displaced_hold.as_ref().is_some_and(|old| {
+            old.target == *target && old.finding_id == *finding && old.nonce == nonce
+        })
+}
+
 fn containment_terminal(entry: &LedgerEntry) -> bool {
     if entry.event == LedgerEvent::Executed && entry.displaced_hold.is_some() {
         return true;
@@ -522,7 +594,7 @@ fn containment_terminal(entry: &LedgerEntry) -> bool {
         (WardenAction::ThawCgroup { .. }, LedgerOrigin::HoldTimer { .. }) => {
             matches!(
                 entry.event,
-                LedgerEvent::Executed | LedgerEvent::HoldDropped
+                LedgerEvent::Executed | LedgerEvent::HoldDropped | LedgerEvent::HoldSettled
             )
         }
         _ => false,
