@@ -2,27 +2,20 @@
 
 use std::{
     future::Future,
-    io,
     num::NonZeroU64,
-    pin::Pin,
     sync::{Arc, OnceLock, Weak},
-    task::{Context, Poll},
     time::Duration,
 };
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::watch,
-    task::JoinHandle,
-};
-use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
+use tokio::{sync::watch, task::JoinHandle};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{LaunchNetwork, OnionServer, OnionServerConfig, OnionServiceStatus};
 use crate::{
     AcceptedOnionStream, BootstrapProgress, OnionError, OnionLocator, OnionPlane, OnionPublication,
     OnionServiceId, OnionStream, RelaySocketProtector,
     client::vpn::{ArtiProtectedClient, dial_protected_role_peer},
-    rotation::LocatorGeneration,
+    rotation::LocatorGeneration, scope_onion_stream,
 };
 
 pub(super) const WITHDRAWAL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -291,74 +284,7 @@ impl ProtectedOnionRoleClient {
             result = dial_protected_role_peer(&client, target, timeout, scope) => result?,
         };
         self.mounted()?;
-        Ok(Box::pin(RoleStream::new(stream, self.lifetime())))
-    }
-}
-
-// Read and write may have different wakers after the transport splits the
-// stream. Each direction registers independently with the same retirement.
-struct RoleStream {
-    io: OnionStream,
-    lifetime: CancellationToken,
-    read_retired: Pin<Box<WaitForCancellationFutureOwned>>,
-    write_retired: Pin<Box<WaitForCancellationFutureOwned>>,
-}
-
-impl RoleStream {
-    fn new(io: OnionStream, lifetime: &CancellationToken) -> Self {
-        Self {
-            io,
-            lifetime: lifetime.clone(),
-            read_retired: Box::pin(lifetime.clone().cancelled_owned()),
-            write_retired: Box::pin(lifetime.clone().cancelled_owned()),
-        }
-    }
-
-    fn check(
-        lifetime: &CancellationToken,
-        retired: Pin<&mut WaitForCancellationFutureOwned>,
-        cx: &mut Context<'_>,
-    ) -> io::Result<()> {
-        if lifetime.is_cancelled() || retired.poll(cx).is_ready() {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        Ok(())
-    }
-}
-
-impl AsyncRead for RoleStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        Self::check(&this.lifetime, this.read_retired.as_mut(), cx)?;
-        this.io.as_mut().poll_read(cx, bytes)
-    }
-}
-
-impl AsyncWrite for RoleStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        Self::check(&this.lifetime, this.write_retired.as_mut(), cx)?;
-        this.io.as_mut().poll_write(cx, bytes)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        Self::check(&this.lifetime, this.write_retired.as_mut(), cx)?;
-        this.io.as_mut().poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        Self::check(&this.lifetime, this.write_retired.as_mut(), cx)?;
-        this.io.as_mut().poll_shutdown(cx)
+        Ok(scope_onion_stream(stream, self.lifetime()))
     }
 }
 

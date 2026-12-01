@@ -216,7 +216,7 @@ impl Dialer {
     ) -> Result<OptionalOnionRoute, ConnectFailure> {
         #[cfg(all(feature = "android-vpn", unix))]
         let protected = {
-            let route = crate::android_vpn_jni::hub_route(anchor.onion.as_ref().ok_or_else(missing_onion)?)
+            let route = crate::android_vpn_jni::hub_route(anchor)
                 .map_err(|_| onion_unavailable())?;
             if epoch.owner.as_ref().is_some_and(ConnectCancellation::is_cancelled) {
                 self.advance_network(epoch);
@@ -553,18 +553,33 @@ impl Dialer {
             .as_ref()
             .ok_or_else(|| "this server profile has no .onion route".to_owned())?;
         #[cfg(all(feature = "android-vpn", unix))]
-        if crate::android_vpn_jni::hub_is_held() {
-            lock(&self.inner.tor).take();
-            if let Some(client) = crate::android_vpn_jni::hub_client(locator)? {
-                return client.dial_hub(locator, ONION_DIAL_TIMEOUT).await.map_err(|error| error.to_string());
-            }
-            return Err("VPN route is changing".into());
+        {
+            let route = crate::android_vpn_jni::hub_route(profile)?;
+            let dial = async {
+                if let Some(client) = route.client.as_ref() {
+                    lock(&self.inner.tor).take();
+                    client.dial_hub(locator, ONION_DIAL_TIMEOUT).await.map_err(|error| error.to_string())
+                } else {
+                    self.tor_client()?
+                        .dial_with_bootstrap_budget(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            };
+            let stream = tokio::select! {
+                biased;
+                () = route.lifetime.cancelled() => return Err("VPN session route changed".into()),
+                result = dial => result?,
+            };
+            Ok(harw_onion::scope_onion_stream(stream, &route.lifetime))
         }
-        let client = self.tor_client()?;
-        client
-            .dial_with_bootstrap_budget(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
-            .await
-            .map_err(|error| error.to_string())
+        #[cfg(not(all(feature = "android-vpn", unix)))]
+        {
+            self.tor_client()?
+                .dial_with_bootstrap_budget(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
+                .await
+                .map_err(|error| error.to_string())
+        }
     }
 
     /// Prepare both explicitly selected status destinations on one existing

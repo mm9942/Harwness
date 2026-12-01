@@ -14,12 +14,12 @@ description = "Tor onion transport for the harw node listener and the phone: emb
 default = []
 # Onion dialer only (phone and clients). No key storage, no service side.
 client = ["dep:arti-client", "dep:tor-rtcompat", "dep:rustls", "dep:futures"]
-vpn-client = ["client", "dep:async-trait", "dep:tokio-util", "tokio/net"]
+vpn-client = ["client", "dep:async-trait", "dep:tokio-util", "tokio-util/rt", "tokio/net"]
 # Ordinary service transport. Mobile publishers use the protected entry point.
 service = ["client", "tokio/rt-multi-thread", "arti-client/onion-service-service", "arti-client/keymgr", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", "dep:safelog"]
 
 # A supervised role publisher with exact relay-network retirement.
-protected-service = ["service", "vpn-client", "tokio-util/rt"]
+protected-service = ["service", "vpn-client"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }

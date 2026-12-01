@@ -195,6 +195,7 @@ internal class DeviceStore(private val context: Context) {
             runCatching { identityFile.deleteChecked() }.exceptionOrNull(),
             runCatching { deleteWrappingKey() }.exceptionOrNull(),
             runCatching { profileFile.deleteChecked() }.exceptionOrNull(),
+            runCatching { VpnSettingsStore(context).clearPolicy() }.exceptionOrNull(),
             runCatching { clearDodAnswer() }.exceptionOrNull(),
             runCatching { siwcHostFile.deleteChecked() }.exceptionOrNull(),
             runCatching { siwcRegistrationFile.deleteChecked() }.exceptionOrNull(),

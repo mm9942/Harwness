@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import uniffi.harw_mobile_ffi.ServerProfile
 
 internal enum class VpnPhase(val text: Int) {
     Off(R.string.vpn_off),
@@ -84,7 +85,7 @@ internal class HarwVpnService : VpnService() {
 
     private var destroyed = false
     private var foreground = false
-    private data class Selection(val key: String, val onion: String, val settings: ResolvedVpnSettings)
+    private data class Selection(val key: String, val settings: ResolvedVpnSettings)
 
     private var desired: Selection? = null
     private var applied: Selection? = null
@@ -92,6 +93,7 @@ internal class HarwVpnService : VpnService() {
     private var hubClaimed = false
     private var handoff: Job? = null
     private var hubPrepared: String? = null
+    private var chatVisit: SessionProfileVisit? = null
     private var tun: ParcelFileDescriptor? = null
     @Volatile private var worker: Long = 0
     private var stoppingWorker = false
@@ -148,7 +150,8 @@ internal class HarwVpnService : VpnService() {
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         jobs.launch {
-            connection.state.map { it.profile to it.setupPending }.distinctUntilChanged().collect { refreshProfile() }
+            connection.state.map { Triple(it.profile, it.setupPending, it.forgetRequired) }
+                .distinctUntilChanged().collect { refreshProfile() }
         }
     }
 
@@ -167,12 +170,13 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun refreshProfile() {
-        if (!foreground || connection.state.value.setupPending) return
-        val profile = connection.state.value.profile
-        val key = profile?.routePreferenceKey()
+        val state = connection.state.value
+        if (!foreground || state.setupPending) return
+        val profile = state.profile
+        val key = if (state.forgetRequired) null else
+            store.policyKey(profile?.takeUnless { it.onion.isNullOrBlank() }?.routePreferenceKey())
         val settings = key?.let(store::read)
-        val onion = profile?.onion
-        if (key == null || settings?.enabled != true || onion.isNullOrBlank()) {
+        if (key == null || settings?.enabled != true) {
             desired = null
             stopWorker()
             if (isAlwaysOn) publish(VpnPhase.Blocked)
@@ -188,7 +192,7 @@ internal class HarwVpnService : VpnService() {
             publish(VpnPhase.Blocked)
             return
         }
-        val selection = Selection(key, onion, resolved)
+        val selection = Selection(key, resolved)
         if (desired != selection) {
             tunRecovery?.cancel()
             tunRecovery = null
@@ -197,7 +201,7 @@ internal class HarwVpnService : VpnService() {
         desired = selection
         if (tunRecovery != null || tunRetries.exhausted) return
         if (worker != 0L && applied != desired && !stoppingWorker) restartWorker()
-        if (!claimHub()) {
+        if ((!hubClaimed && !store.retainPolicy(key)) || !claimHub()) {
             publish(VpnPhase.Blocked)
             return
         }
@@ -215,6 +219,7 @@ internal class HarwVpnService : VpnService() {
             val namespace = store.reserveDnsNamespace() ?: return false
             check(nativeSetHubGate(hubToken, true, namespace))
             hubOwner = hubToken
+            chatOwner = this
             hubClaimed = true
         }.isSuccess
     }
@@ -235,6 +240,7 @@ internal class HarwVpnService : VpnService() {
         if (!hubClaimed) return
         nativeSetHubGate(hubToken, false, 0)
         if (hubOwner == hubToken) hubOwner = 0
+        if (chatOwner === this) chatOwner = null
         hubClaimed = false
     }
 
@@ -272,7 +278,8 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun advance() {
-        if (destroyed || worker != 0L || tunRecovery != null || tunRetries.exhausted) return
+        val current = connection.state.value
+        if (destroyed || current.setupPending || worker != 0L || tunRecovery != null || tunRetries.exhausted) return
         val next = desired ?: return
         if (hubPrepared != next.key) return
         if (applied != next) {
@@ -300,11 +307,18 @@ internal class HarwVpnService : VpnService() {
         workerReadyAt = null
         val configDirectory = File(filesDir, "vpn-arti")
         val descriptor = tun ?: return
+        val profile = current.profile?.takeIf {
+            current.canSetUp && current.phase != uniffi.harw_mobile_ffi.ConnectionPhase.REVOKED &&
+                current.profileVisit() != null && !it.onion.isNullOrBlank()
+        }
+        chatVisit = current.profileVisit().takeIf { profile != null }
         worker = runCatching {
             System.loadLibrary("harw_mobile_ffi")
             nativeStartWithDns(
                 descriptor.fd, configDirectory.absolutePath, next.settings.mode,
-                next.settings.nativeRules(), random.nextLong(), hubToken, next.onion, next.settings.dnsEndpoint,
+                next.settings.nativeRules(), random.nextLong(), hubToken,
+                profile?.onion.orEmpty(), profile?.serverNodeId.orEmpty(), profile?.serverPublicKeyHex.orEmpty(),
+                next.settings.dnsEndpoint,
             )
         }.getOrDefault(0)
         if (worker == 0L) relayNetwork = null
@@ -361,13 +375,14 @@ internal class HarwVpnService : VpnService() {
                 2 -> if (!stoppingWorker) {
                     workerReadyAt = SystemClock.elapsedRealtime()
                     publish(VpnPhase.TorReady)
-                    connection.connect()
+                    chatVisit?.let { connection.connect(expected = it) }
                     HarwConnectionService.observeVpnHub(this)
                 }
                 5 -> if (!stoppingWorker) publish(VpnPhase.Retrying)
                 NATIVE_STOPPED, NATIVE_TUN_FAILED, NATIVE_TOR_FAILED -> {
                     val restart = stoppingWorker
                     worker = 0
+                    chatVisit = null
                     stoppingWorker = false
                     relayNetwork = null
                     if (code == NATIVE_TUN_FAILED) applied = null
@@ -422,7 +437,7 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun disableProfile() {
-        connection.state.value.profile?.routePreferenceKey()?.let { key ->
+        store.policyKey(connection.state.value.profile?.routePreferenceKey())?.let { key ->
             store.write(key, store.read(key).copy(enabled = false))
         }
     }
@@ -456,8 +471,14 @@ internal class HarwVpnService : VpnService() {
         seed: Long,
         hubToken: Long,
         onion: String,
+        node: String,
+        publicKey: String,
         dnsEndpoint: String,
     ): Long
+    private external fun nativeChatRouteEpoch(token: Long, worker: Long): Long
+    private external fun nativeRetargetChat(
+        token: Long, worker: Long, epoch: Long, onion: String, node: String, key: String,
+    ): Boolean
     private external fun nativeSetHubGate(token: Long, enabled: Boolean, namespace: Int): Boolean
     private external fun nativeStop(id: Long)
 
@@ -469,7 +490,33 @@ internal class HarwVpnService : VpnService() {
         private const val NOTIFICATION = 5421
         private const val STOP = "dev.harw.mobile.VPN_STOP"
         private var hubOwner = 0L
+        private var chatOwner: HarwVpnService? = null
         fun ownsHub(): Boolean = hubOwner != 0L
+
+        fun needsChatRoute(visit: SessionProfileVisit?): Boolean =
+            ownsHub() && (visit == null || chatOwner?.chatVisit != visit)
+
+        fun captureChatRoute(expected: SessionProfileVisit?, destination: ServerProfile?): ChatRouteChange? {
+            if (!ownsHub()) return null
+            val owner = checkNotNull(chatOwner) { "Harw VPN changed. Review the session source again." }
+            check(destination == null || !destination.onion.isNullOrBlank()) { "Harw VPN needs an exact session Onion." }
+            val worker = owner.worker
+            val epoch = owner.nativeChatRouteEpoch(owner.hubToken, worker)
+            check(!owner.destroyed && !owner.stoppingWorker && worker != 0L && epoch > 0L) {
+                "Harw VPN is waiting for its protected route. Review the session source again when it is ready."
+            }
+            return ChatRouteChange(owner, worker, epoch, expected, destination)
+        }
+
+        fun withdrawChatRoute(expected: SessionProfileVisit?) {
+            val owner = chatOwner ?: return
+            if (expected == null || owner.chatVisit != expected || owner.destroyed || owner.stoppingWorker) return
+            val worker = owner.worker
+            val epoch = owner.nativeChatRouteEpoch(owner.hubToken, worker)
+            if (epoch > 0L && owner.nativeRetargetChat(owner.hubToken, worker, epoch, "", "", "")) {
+                owner.chatVisit = null
+            }
+        }
 
         private val mutablePhase = MutableStateFlow(VpnPhase.Off)
         val phase = mutablePhase.asStateFlow()
@@ -482,6 +529,28 @@ internal class HarwVpnService : VpnService() {
 
         fun stop(context: Context) {
             ContextCompat.startForegroundService(context, Intent(context, HarwVpnService::class.java).setAction(STOP))
+        }
+    }
+
+    class ChatRouteChange internal constructor(
+        private val owner: HarwVpnService,
+        private val worker: Long,
+        private val epoch: Long,
+        private val previous: SessionProfileVisit?,
+        private val expectedDestination: ServerProfile?,
+    ) {
+        fun commit(next: SessionProfileVisit?, destination: ServerProfile?): Boolean {
+            if (chatOwner !== owner || owner.destroyed || owner.stoppingWorker || owner.worker != worker ||
+                owner.connection.state.value.selectedProfileVisit() != previous || destination != expectedDestination ||
+                (next == null) != (destination == null)
+            ) return false
+            if (!owner.nativeRetargetChat(
+                    owner.hubToken, worker, epoch, destination?.onion.orEmpty(),
+                    destination?.serverNodeId.orEmpty(), destination?.serverPublicKeyHex.orEmpty(),
+                )
+            ) return false
+            owner.chatVisit = next
+            return true
         }
     }
 }

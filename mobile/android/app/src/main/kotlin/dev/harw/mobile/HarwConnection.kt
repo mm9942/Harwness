@@ -183,8 +183,9 @@ internal data class WorkspaceState(
     val canForget: Boolean get() = canSetUp && !hasConnection && !stopping && hasSavedSetup
     val workerProfile: Boolean get() = profileCatalog.active?.worker != null
     val profileReady: Boolean get() = profile != null && (!workerProfile || workerProfileReviewed)
-    fun profileVisit(): SessionProfileVisit? =
-        profileCatalog.activeId?.takeIf { profileReady }?.let { SessionProfileVisit(it, sessionResetEpoch) }
+    fun selectedProfileVisit(): SessionProfileVisit? =
+        profileCatalog.activeId?.let { SessionProfileVisit(it, sessionResetEpoch) }
+    fun profileVisit(): SessionProfileVisit? = selectedProfileVisit().takeIf { profileReady }
     val hasConnection: Boolean
         get() = !stopping && phase in setOf(
             ConnectionPhase.CONNECTING, ConnectionPhase.CONNECTED, ConnectionPhase.RECONNECTING,
@@ -571,10 +572,12 @@ internal class HarwConnection(private val context: Context, private val localBac
         val row = catalog.rows.firstOrNull { it.worker == null && it.document == document }
             ?: SavedSessionProfile(UUID.randomUUID().toString(), document)
         val next = catalog.remember(row).select(catalog.activeId, row)
-        if (catalog.active != row) fenceSessionProfile(profile)
+        val switching = catalog.active != row
+        val retarget = switching || HarwVpnService.needsChatRoute(state.value.profileVisit())
+        val vpn = if (retarget) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), profile) else null
+        if (switching) fenceSessionProfile()
         val saved = persistProfileCatalog(catalog, next)
-        publishProfileCatalog(saved.catalog, saved.profile)
-        saved.error?.let { throw it }
+        publishChangedSource(saved, retarget, vpn)
         change { it.copy(setupNotice = notice) }
     }
 
@@ -599,7 +602,10 @@ internal class HarwConnection(private val context: Context, private val localBac
             }
             verifyWorker()
             val next = before.remember(row).select(before.activeId, row)
-            if (before.active != row) fenceSessionProfile(profile)
+            val switching = before.active != row
+            val retarget = switching || !state.value.profileReady || HarwVpnService.needsChatRoute(state.value.profileVisit())
+            val vpn = if (retarget) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), profile) else null
+            if (switching) fenceSessionProfile()
             verifyWorker()
             val saved = persistProfileCatalog(before, next)
             var failure = saved.error
@@ -611,8 +617,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                     failure = error
                 }
             }
-            publishProfileCatalog(saved.catalog, saved.profile, workerReviewed = failure == null && row.worker != null)
-            failure?.let { throw it }
+            publishChangedSource(saved, retarget, vpn, workerReviewed = row.worker != null, error = failure)
             change { it.copy(setupNotice = "Session source selected.") }
         }
         return true
@@ -623,11 +628,12 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (localBackend || !current.canSetUp || current.stopping || current.profileCatalog != expected) return
         setup("Forget session profile") {
             val next = expected.forget(expected.activeId, row)
-            if (expected.active == row) fenceSessionProfile(null)
+            val switching = expected.active == row
+            val vpn = if (switching) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), null) else null
+            if (switching) fenceSessionProfile()
             val saved = persistProfileCatalog(expected, next)
             val retainedReview = saved.catalog.active == expected.active && state.value.workerProfileReviewed
-            publishProfileCatalog(saved.catalog, saved.profile, workerReviewed = retainedReview)
-            saved.error?.let { throw it }
+            publishChangedSource(saved, switching, vpn, workerReviewed = retainedReview)
             change { it.copy(setupNotice = "Saved session profile removed.") }
         }
     }
@@ -674,25 +680,58 @@ internal class HarwConnection(private val context: Context, private val localBac
         hasSavedSetup: Boolean = state.value.hasSavedSetup || catalog.rows.isNotEmpty(),
         resetVisit: Boolean = true,
     ) {
-        change { old ->
-            val replaced = old.profileCatalog.active != catalog.active || old.profile != profile
-            val base = if (replaced && resetVisit) {
-                old.clearSessions().copy(phase = ConnectionPhase.DISCONNECTED, detail = null, tor = null)
-            } else old
-            base.copy(
-                profile = profile,
-                profileCatalog = catalog,
-                workerProfileReviewed = workerReviewed,
-                routePreference = if (catalog.active?.worker != null) RoutePreference.ONION else loadRoutePreference(profile),
-                hasSavedSetup = hasSavedSetup,
-            )
-        }
+        change { it.withProfileCatalog(catalog, profile, workerReviewed, hasSavedSetup, resetVisit) }
     }
 
-    private suspend fun fenceSessionProfile(destination: ServerProfile?) {
-        check(!HarwVpnService.ownsHub() ||
-            state.value.profile?.routePreferenceKey() == destination?.routePreferenceKey()
-        ) { "Harw VPN currently owns the selected route. Changing it would retire the protected network." }
+    private fun WorkspaceState.withProfileCatalog(
+        catalog: SessionProfileCatalog,
+        profile: ServerProfile?,
+        workerReviewed: Boolean,
+        hasSavedSetup: Boolean,
+        resetVisit: Boolean,
+    ): WorkspaceState {
+        val replaced = profileCatalog.active != catalog.active || this.profile != profile
+        val base = if (replaced && resetVisit) {
+            clearSessions().copy(phase = ConnectionPhase.DISCONNECTED, detail = null, tor = null)
+        } else this
+        return base.copy(
+            profile = profile,
+            profileCatalog = catalog,
+            workerProfileReviewed = workerReviewed,
+            routePreference = if (catalog.active?.worker != null) RoutePreference.ONION else loadRoutePreference(profile),
+            hasSavedSetup = hasSavedSetup,
+        )
+    }
+
+    private fun publishChangedSource(
+        saved: ProfileWrite,
+        retarget: Boolean,
+        vpn: HarwVpnService.ChatRouteChange?,
+        workerReviewed: Boolean = false,
+        error: Exception? = saved.error,
+    ) {
+        val current = state.value
+        val next = current.withProfileCatalog(
+            saved.catalog, saved.profile, workerReviewed,
+            current.hasSavedSetup || saved.catalog.rows.isNotEmpty(), resetVisit = true,
+        )
+        val routeChanged = if (error == null && retarget) {
+            if (vpn == null) HarwVpnService.ownsHub()
+            else !vpn.commit(next.selectedProfileVisit(), next.profile)
+        } else false
+        val failure = error ?: if (routeChanged) IllegalStateException(
+            "The protected VPN route changed. Review the saved session source again.",
+        ) else null
+        change {
+            next.copy(
+                workerProfileReviewed = workerReviewed && failure == null,
+                cleanupError = if (routeChanged && !next.workerProfile) failure?.message else next.cleanupError,
+            )
+        }
+        failure?.let { throw it }
+    }
+
+    private suspend fun fenceSessionProfile() {
         if (state.value.hasConnection) {
             disconnect()
             state.first { !it.stopping }
@@ -3251,7 +3290,10 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun invalidate() {
         unwatchNetwork()
         if (state.value.phase == ConnectionPhase.REVOKED) return
-        if (!localBackend) CloudFileHandoff.withdrawAll(context)
+        if (!localBackend) {
+            HarwVpnService.withdrawChatRoute(state.value.profileVisit())
+            CloudFileHandoff.withdrawAll(context)
+        }
         clearSessionActions()
         clearArchiveAccess()
         change { it.invalidated() }

@@ -2,6 +2,7 @@ use std::{
     io,
     os::fd::BorrowedFd,
     sync::atomic::{AtomicUsize, Ordering},
+    task::Poll,
 };
 
 use super::*;
@@ -196,9 +197,11 @@ async fn retirement_wakes_both_existing_read_and_write_without_relay_activity() 
         sync::oneshot,
     };
 
-    let lifetime = CancellationToken::new();
+    let physical = CancellationToken::new();
+    let lifetime = physical.child_token();
+    let independent = physical.child_token();
     let (io, _peer) = tokio::io::duplex(1);
-    let (mut reader, mut writer) = tokio::io::split(RoleStream::new(Box::pin(io), &lifetime));
+    let (mut reader, mut writer) = tokio::io::split(scope_onion_stream(Box::pin(io), &lifetime));
     // Saturate the write direction and leave the remote side entirely idle.
     writer.write_all(b"x").await?;
 
@@ -235,6 +238,11 @@ async fn retirement_wakes_both_existing_read_and_write_without_relay_activity() 
         let result = tokio::time::timeout(Duration::from_secs(1), operation).await??;
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotConnected));
     }
+    let (sibling, mut peer) = tokio::io::duplex(1);
+    let mut sibling = scope_onion_stream(Box::pin(sibling), &independent);
+    sibling.write_all(b"y").await?;
+    assert_eq!(peer.read_u8().await?, b'y');
+    assert!(!physical.is_cancelled());
     Ok(())
 }
 
