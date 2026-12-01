@@ -101,6 +101,13 @@ impl Gateway {
     }
 
     fn access(&self) -> Result<OperatorCommandAccess, Refusal> {
+        self.access_with(Arc::new(|| true))
+    }
+
+    fn access_with(
+        &self,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<OperatorCommandAccess, Refusal> {
         self.service.admit(
             OperatorCommandIdentity {
                 tenant: self.owner.tenant.clone(),
@@ -109,7 +116,7 @@ impl Gateway {
                 key_fingerprint: self.owner.key_fingerprint,
                 node: self.owner.node.clone(),
             },
-            Arc::new(|| true),
+            current,
         )
     }
 
@@ -291,22 +298,24 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
     let access = gateway.access().expect("fixture authorization");
     let (_, run) = gateway.seed_pending(command_receipt(&gateway.specification()))?;
     let profile = &gateway.service.profiles["maintenance"];
-    let writes = std::cell::Cell::new(0);
-    let send = || {
-        writes.set(writes.get() + 1);
-        Ok(())
-    };
+    use std::{io::Write as _, os::unix::net::UnixStream};
+    let (writer, mut launcher) = UnixStream::pair()?;
+    launcher.set_nonblocking(true)?;
+    let stage = || (&writer).write_all(&[local::COMMIT]);
+    let release = || (&writer).write_all(&[local::RELEASE]);
     assert_eq!(
-        access.authority.authorize_gate(&run, profile, 1, send),
+        access.authority.authorize_gate(&run, profile, 1, stage),
         Ok(())
     );
-    assert_eq!(writes.get(), 1);
+    let mut decision = [0];
+    launcher.read_exact(&mut decision)?;
+    assert_eq!(decision, [local::COMMIT]);
     run.inner
         .lock()
         .map_err(|_| io::Error::other("fixture state unavailable"))?
         .stop = Some(CommandState::Cancelled);
     assert_eq!(
-        access.authority.authorize_gate(&run, profile, 1, send),
+        access.authority.authorize_gate(&run, profile, 1, release),
         Err(Refusal::Busy)
     );
     run.inner
@@ -318,10 +327,16 @@ fn revocation_and_cancellation_fence_the_final_exec_release() -> io::Result<()> 
         .grants
         .replace(2, vec![Gateway::grant(&gateway.owner)])?;
     assert_eq!(
-        access.authority.authorize_gate(&run, profile, 1, send),
+        access.authority.authorize_gate(&run, profile, 1, release),
         Err(Refusal::Denied)
     );
-    assert_eq!(writes.get(), 1);
+    assert_eq!(
+        launcher
+            .read(&mut decision)
+            .expect_err("no RELEASE was sent")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
     Ok(())
 }
 
@@ -606,5 +621,103 @@ fn detached_command_authority_retains_no_socket_admission_permit() -> io::Result
             .is_empty()
     );
     assert_eq!(lease_authority.revision("maintenance"), Ok(1));
+    Ok(())
+}
+
+#[test]
+fn known_command_metadata_and_cancel_recheck_revocation_after_waiting_for_the_run_lock()
+-> io::Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    for operation in ["status", "cancel", "duplicate"] {
+        let gateway = Gateway::new()?;
+        let specification = gateway.specification();
+        let receipt = command_receipt(&specification);
+        let (key, run) = gateway.seed_pending(receipt.clone())?;
+        gateway
+            .service
+            .table
+            .lock()
+            .map_err(|_| io::Error::other("fixture state unavailable"))?
+            .active
+            .insert(key.clone(), Arc::clone(&run));
+        let locked = run
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("fixture state unavailable"))?;
+        let authorized = Arc::new(AtomicBool::new(true));
+        let remaining_checks = Arc::new(AtomicUsize::new(0));
+        let (ready, waiting) = mpsc::channel();
+        let access = gateway
+            .access_with(Arc::new({
+                let authorized = Arc::clone(&authorized);
+                let remaining_checks = Arc::clone(&remaining_checks);
+                move || {
+                    let current = authorized.load(Ordering::Acquire);
+                    if remaining_checks.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |checks| checks.checked_sub(1),
+                    ) == Ok(1)
+                    {
+                        let _ = ready.send(());
+                    }
+                    current
+                }
+            }))
+            .expect("initially authorized");
+        // Submit checks the spec first and checks the existing record before blocking.
+        remaining_checks.store(
+            if operation == "duplicate" { 2 } else { 1 },
+            Ordering::Release,
+        );
+        let lookup = std::thread::spawn(move || match operation {
+            "status" => access.status(&receipt),
+            "cancel" => access.cancel(&receipt),
+            _ => access
+                .submit(specification, receipt)
+                .map(|result| result.status),
+        });
+        let observed = waiting.recv_timeout(Duration::from_secs(2));
+        authorized.store(false, Ordering::Release);
+        drop(locked);
+        observed.expect("operation reached its pre-lock authorizer");
+        assert_eq!(
+            lookup.join().expect("lookup completed"),
+            Err(Refusal::Denied),
+            "{operation}"
+        );
+        let data = run
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("fixture state unavailable"))?;
+        assert_eq!(data.stop, None);
+        assert_eq!(
+            gateway
+                .service
+                .journal
+                .get::<Record>(&key)?
+                .expect("durable original record")
+                .status
+                .state,
+            CommandState::Pending
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn command_profiles_require_distinct_launcher_accounts_even_with_distinct_sockets() -> io::Result<()>
+{
+    let gateway = Gateway::new()?;
+    let original = gateway.service.profiles["maintenance"].clone();
+    let mut other = original.clone();
+    other.info.id = "another".into();
+    other.info.account = "some_other_account_label".into();
+    other.socket = other.socket.with_file_name("another-launcher.sock");
+    assert!(indexed_profiles(vec![original.clone(), other.clone()], 5555).is_err());
+    other.launcher_uid += 1;
+    assert_eq!(indexed_profiles(vec![original, other], 5555)?.len(), 2);
     Ok(())
 }

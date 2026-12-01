@@ -114,21 +114,7 @@ impl OperatorCommandService {
                 "invalid operator command gateway identity or profiles",
             ));
         }
-        let mut profiles = BTreeMap::new();
-        let mut sockets = BTreeSet::new();
-        for profile in config.profiles {
-            if !profile.info.is_valid()
-                || !profile.socket.is_absolute()
-                || profile.launcher_uid == 0
-                || profile.launcher_uid == uid
-                || !sockets.insert(profile.socket.clone())
-                || profiles.insert(profile.info.id.clone(), profile).is_some()
-            {
-                return Err(io::Error::other(
-                    "invalid or duplicate operator command profile",
-                ));
-            }
-        }
+        let profiles = indexed_profiles(config.profiles, uid)?;
         let grants = TerminalGrantTable::from_command_file(config.grant_file)?;
         let journal = State::open(config.state_dir, config.state_dir_identity)?;
         let receipts = recover(&journal, &profiles, &config.node)?;
@@ -212,6 +198,30 @@ impl OperatorCommandService {
             }),
         })
     }
+}
+
+fn indexed_profiles(
+    configured: Vec<Profile>,
+    gateway_uid: u32,
+) -> io::Result<BTreeMap<String, Profile>> {
+    let mut profiles = BTreeMap::new();
+    let mut sockets = BTreeSet::new();
+    let mut launcher_uids = BTreeSet::new();
+    for profile in configured {
+        if !profile.info.is_valid()
+            || !profile.socket.is_absolute()
+            || profile.launcher_uid == 0
+            || profile.launcher_uid == gateway_uid
+            || !sockets.insert(profile.socket.clone())
+            || !launcher_uids.insert(profile.launcher_uid)
+            || profiles.insert(profile.info.id.clone(), profile).is_some()
+        {
+            return Err(io::Error::other(
+                "invalid or duplicate operator command profile",
+            ));
+        }
+    }
+    Ok(profiles)
 }
 
 struct SocketPermit {
@@ -342,7 +352,9 @@ impl CommandAuthority {
         {
             self.check_record(&receipt, &record)?;
             let status = if let Some(job) = table.active.get(&key) {
-                job.status()?
+                let data = job.inner.lock().map_err(|_| Refusal::Unavailable)?;
+                self.check_record(&receipt, &data.record)?;
+                data.snapshot()
             } else {
                 record.status
             };
@@ -458,6 +470,7 @@ impl CommandAuthority {
         self.check_record(receipt, &record)?;
         if let Some(run) = table.active.get(&key) {
             let mut data = run.inner.lock().map_err(|_| Refusal::Unavailable)?;
+            self.check_record(receipt, &data.record)?;
             if cancel && !data.record.status.state.is_final() {
                 data.stop.get_or_insert(CommandState::Cancelled);
                 data.record.status.state = CommandState::Cancelling;
