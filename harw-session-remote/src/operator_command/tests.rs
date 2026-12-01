@@ -147,3 +147,47 @@ async fn independent_output_offsets_must_agree_with_the_final_receipt() {
         Err(CommandError::OutcomeUnknown)
     ));
 }
+
+#[tokio::test]
+async fn cancellation_error_does_not_claim_that_a_started_cancel_was_refused() {
+    let (node, mut connection, mut peer) = setup().await;
+    let receipt = intent(node).receipt().clone();
+    let committed = std::sync::atomic::AtomicBool::new(false);
+    let (result, ()) = tokio::join!(connection.cancel(&receipt), async {
+        assert!(
+            matches!(read_request(&mut peer).await, Client::Cancel { receipt: wire } if wire == receipt)
+        );
+        // The real broker sets its live stop flag before persisting the
+        // cancelling receipt. Failure of that write can return Unavailable
+        // while the command worker is already stopping the process.
+        committed.store(true, std::sync::atomic::Ordering::Release);
+        send_control(
+            &mut peer,
+            Server::Error {
+                code: Refusal::Unavailable,
+            },
+        )
+        .await;
+    });
+    assert!(committed.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(result, Err(CommandError::OutcomeUnknown));
+}
+
+#[tokio::test]
+async fn read_only_status_error_remains_a_retryable_query_failure() {
+    let (node, mut connection, mut peer) = setup().await;
+    let receipt = intent(node).receipt().clone();
+    let (result, ()) = tokio::join!(connection.status(&receipt), async {
+        assert!(
+            matches!(read_request(&mut peer).await, Client::Status { receipt: wire } if wire == receipt)
+        );
+        send_control(
+            &mut peer,
+            Server::Error {
+                code: Refusal::Unavailable,
+            },
+        )
+        .await;
+    });
+    assert_eq!(result, Err(CommandError::Refused(Refusal::Unavailable)));
+}

@@ -223,7 +223,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             Server::Status { status } if status.is_valid() && &status.receipt == receipt => {
                 Ok(status)
             }
-            Server::Error { code } => Err(CommandError::Refused(code)),
+            // The broker can set its live cancellation flag before a later
+            // journal write fails. A generic refusal cannot establish that
+            // a submitted cancellation had no effect.
+            Server::Error { code } => Err(ambiguous(CommandError::Refused(code))),
             _ => Err(ambiguous(CommandError::Protocol)),
         }
     }
