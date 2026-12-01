@@ -71,6 +71,22 @@ pub struct RunnerContext {
     pub configured_transport: Option<harw_runtime::deployment::TransportProfile>,
 }
 
+fn sdk_transport_profile(
+    profile: harw_runtime::deployment::TransportProfile,
+) -> harwness_sdk::TransportProfile {
+    use harw_runtime::deployment::TransportProfile as Runtime;
+    use harwness_sdk::TransportProfile as Sdk;
+    match profile {
+        Runtime::Offline => Sdk::Offline,
+        Runtime::Client => Sdk::Client,
+        Runtime::AgentOutbound => Sdk::AgentOutbound,
+        Runtime::AgentPeer => Sdk::AgentPeer,
+        Runtime::ClientGateway => Sdk::ClientGateway,
+        Runtime::DualPlane => Sdk::DualPlane,
+        Runtime::LocalBroker => Sdk::LocalBroker,
+    }
+}
+
 impl RunnerContext {
     /// The root agent's IR (the bundle's own copy, same value as
     /// `self.agent.root_ir()`).
@@ -118,7 +134,7 @@ impl RunnerContext {
         })?;
         let mut builder = Harwness::builder()
             .embedded(self.agent.clone())
-            .embedded_transport(self.configured_transport)
+            .embedded_transport(self.configured_transport.map(sdk_transport_profile))
             .cwd(cwd);
         if self.root_ir().binary.child_execution == ChildExecution::Job {
             builder = builder.child_backend(self.job_child_backend()?);

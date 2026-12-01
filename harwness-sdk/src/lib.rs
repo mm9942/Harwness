@@ -51,6 +51,7 @@
 mod adapter;
 mod approval;
 mod builder;
+mod deployment;
 mod error;
 mod event;
 mod harwness;
@@ -86,9 +87,9 @@ pub use approval::{
     FnApproval, approval_fn,
 };
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
+pub use deployment::{DeploymentProfile, TransportProfile};
 pub use error::{Result, SdkError};
 pub use event::{EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};
-pub use harw_runtime::deployment::{DeploymentProfile, TransportProfile};
 pub use harwness::Harwness;
 pub use ids::SessionId;
 pub use media::{Image, MAX_IMAGES_PER_MESSAGE};

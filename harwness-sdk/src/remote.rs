@@ -96,7 +96,7 @@ fn session_error(error: PortError) -> SdkError {
 /// Baut eine [`RemoteHarwness`]; siehe [`RemoteHarwness::builder`].
 pub struct RemoteBuilder {
     target: Option<RemoteTarget>,
-    transport: Option<harw_runtime::deployment::TransportManifest>,
+    transport: Option<crate::TransportProfile>,
     label: String,
     approvals: Arc<dyn ApprovalHandler>,
     compact: bool,
@@ -132,13 +132,13 @@ impl std::fmt::Debug for RemoteBuilder {
 #[cfg(test)]
 mod transport_profile_tests {
     use super::*;
-    use harw_runtime::deployment::{TransportManifest, TransportProfile};
+    use crate::TransportProfile;
 
     #[tokio::test]
     async fn a_bundled_client_profile_refuses_unix_before_dial() {
         let result = RemoteHarwness::builder()
             .socket("/unused-harw-socket")
-            .require_transport(TransportManifest::new(TransportProfile::Client))
+            .require_transport(TransportProfile::Client)
             .connect()
             .await;
         assert!(matches!(result, Err(SdkError::Config { detail })
@@ -151,11 +151,8 @@ impl RemoteBuilder {
     /// requirement. The builder still needs an independently configured
     /// target and trusted peer pins.
     #[must_use]
-    pub fn require_transport(
-        mut self,
-        manifest: harw_runtime::deployment::TransportManifest,
-    ) -> Self {
-        self.transport = Some(manifest);
+    pub fn require_transport(mut self, profile: crate::TransportProfile) -> Self {
+        self.transport = Some(profile);
         self
     }
 
@@ -234,12 +231,12 @@ impl RemoteBuilder {
         let target = self
             .target
             .ok_or_else(|| SdkError::invalid("socket", "a connection route must be set"))?;
-        if let Some(manifest) = self.transport {
-            if manifest.profile != harw_runtime::deployment::TransportProfile::Client {
+        if let Some(profile) = self.transport {
+            if profile != crate::TransportProfile::Client {
                 return Err(SdkError::Config {
                     detail: format!(
                         "embedded transport profile {} is unsupported by the remote SDK client",
-                        manifest.profile
+                        profile.as_str()
                     ),
                 });
             }
