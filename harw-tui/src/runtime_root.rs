@@ -603,30 +603,61 @@ impl std::fmt::Debug for TuiRunOptions {
 /// # }
 /// ```
 pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result<(), TuiError> {
-    run_tui_inner(
-        assembly,
-        options,
-        #[cfg(all(unix, feature = "onion-terminal"))]
-        None,
-    )
+    run_tui_with_sources(assembly, options, TuiClientSources::default())
+}
+
+/// Optional human client capabilities composed by the application.
+#[derive(Default)]
+pub struct TuiClientSources {
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    terminal: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    commands: Option<Arc<dyn crate::app::pinned_command::CommandSourceFactory>>,
+}
+
+impl TuiClientSources {
+    /// Installs the independently pinned terminal source.
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    #[must_use]
+    pub fn with_terminals(
+        mut self,
+        factory: Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>,
+    ) -> Self {
+        self.terminal = Some(factory);
+        self
+    }
+
+    /// Installs the independently pinned human command source.
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    #[must_use]
+    pub fn with_operator_commands(
+        mut self,
+        factory: Arc<dyn crate::app::pinned_command::CommandSourceFactory>,
+    ) -> Self {
+        self.commands = Some(factory);
+        self
+    }
 }
 
 /// Runs the ordinary chat TUI with independent, source-bound remote terminals.
-/// The CLI supplies the pinned Onion source factory.
 #[cfg(all(unix, feature = "onion-terminal"))]
 pub fn run_tui_with_terminals(
     assembly: Arc<RuntimeAssembly>,
     options: TuiRunOptions,
     factory: Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>,
 ) -> Result<(), TuiError> {
-    run_tui_inner(assembly, options, Some(factory))
+    run_tui_with_sources(
+        assembly,
+        options,
+        TuiClientSources::default().with_terminals(factory),
+    )
 }
 
-fn run_tui_inner(
+/// Runs the chat TUI with application-owned sources for optional capabilities.
+pub fn run_tui_with_sources(
     assembly: Arc<RuntimeAssembly>,
     options: TuiRunOptions,
-    #[cfg(all(unix, feature = "onion-terminal"))]
-    terminal_factory: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
+    sources: TuiClientSources,
 ) -> Result<(), TuiError> {
     let TuiRunOptions {
         wiring,
@@ -640,17 +671,22 @@ fn run_tui_inner(
         .build()
         .map_err(TuiError::from)?;
 
-    #[cfg(all(unix, feature = "onion-terminal"))]
-    let terminal_network = terminal_factory
-        .as_ref()
-        .map(|_| {
+    #[cfg(all(unix, any(feature = "onion-terminal", feature = "onion-operator-command")))]
+    let network = {
+        let enabled = false;
+        #[cfg(feature = "onion-terminal")]
+        let enabled = enabled || sources.terminal.is_some();
+        #[cfg(feature = "onion-operator-command")]
+        let enabled = enabled || sources.commands.is_some();
+        enabled.then(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
-        })
-        .transpose()
-        .map_err(TuiError::from)?;
+        }).transpose().map_err(TuiError::from)?
+    };
+    #[cfg(not(all(unix, any(feature = "onion-terminal", feature = "onion-operator-command"))))]
+    let _ = sources;
 
     let RootRuntime {
         mut session,
@@ -790,8 +826,8 @@ fn run_tui_inner(
         let (frame_req, frame_rx) = frame_channel();
         tokio::spawn(frame_scheduler(frame_rx, tui_tx.clone()));
         #[cfg(all(unix, feature = "onion-terminal"))]
-        let terminal_capture = terminal_factory
-            .zip(terminal_network.as_ref())
+        let terminal_capture = sources.terminal
+            .zip(network.as_ref())
             .map(|(factory, network)| {
                 let workspace = crate::app::remote_terminal::Workspace::new(
                     factory,
@@ -803,6 +839,15 @@ fn run_tui_inner(
                 push_system_text(&mut app, "Alt+T opens remote terminal windows.");
                 capture
             });
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        if let Some((factory, network)) = sources.commands.zip(network.as_ref()) {
+            app.command_workspace = Some(crate::app::pinned_command::Workspace::new(
+                factory,
+                network.handle().clone(),
+                Some(frame_req.clone()),
+            ));
+            push_system_text(&mut app, "/command lists the available operator command actions.");
+        }
         let _reader = spawn_input_reader(
             tui_tx,
             hard_kill.clone(),
@@ -909,7 +954,16 @@ fn run_tui_inner(
                             );
                             #[cfg(all(unix, feature = "onion-terminal"))]
                             let workspace = app.terminal_workspace.take();
+                            #[cfg(all(unix, feature = "onion-operator-command"))]
+                            let commands = app.command_workspace.take().map(|mut workspace| {
+                                workspace.hide();
+                                workspace
+                            });
                             app = next_runtime.app;
+                            #[cfg(all(unix, feature = "onion-operator-command"))]
+                            {
+                                app.command_workspace = commands;
+                            }
                             #[cfg(all(unix, feature = "onion-terminal"))]
                             {
                                 app.terminal_workspace = workspace;
@@ -977,6 +1031,8 @@ fn run_tui_inner(
         }
         drop(workspace);
     }
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    drop(app.command_workspace.take());
     // `guard` stellt das Terminal zurück, auch im Fehlerfall.
     drop(guard);
     // Runde 5, Teil K: laufende Hintergrund-Agenten enden mit der TUI.

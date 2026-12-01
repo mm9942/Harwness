@@ -132,8 +132,8 @@ pub use registry::{
 };
 pub use relative_time::relative_time;
 pub use runtime_root::{
-    FixedAgentUiRestrictions, TuiAssemblyFactory, TuiResume, TuiRunOptions, TuiSessionWiring,
-    run_tui,
+    FixedAgentUiRestrictions, TuiAssemblyFactory, TuiClientSources, TuiResume, TuiRunOptions,
+    TuiSessionWiring, run_tui, run_tui_with_sources,
 };
 #[cfg(all(unix, feature = "onion-terminal"))]
 pub use runtime_root::run_tui_with_terminals;

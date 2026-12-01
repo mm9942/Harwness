@@ -33,7 +33,7 @@ onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-n
 onion-terminal-client = ["harw-session-remote/onion", "harw-session-remote/terminal", "harw-tui/onion-terminal"]
 # Fixed human commands over the pinned client-plane service.
 onion-operator-command = ["onion", "onion-operator-command-client", "dep:harw-terminal", "harw-node-listener/onion-operator-command"]
-onion-operator-command-client = ["dep:harwness-sdk", "harwness-sdk/operator-command"]
+onion-operator-command-client = ["dep:harwness-sdk", "harwness-sdk/operator-command", "harw-tui/onion-operator-command"]
 # Optional exact Root-Hub placement and owner process proof. Default-off at startup.
 direct-owner-placement = [
     "dep:harw-cloud-gateway",

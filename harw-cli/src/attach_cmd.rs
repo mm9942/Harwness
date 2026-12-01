@@ -87,7 +87,7 @@ pub(crate) fn state_dir(
 }
 
 /// Resolve an alias without losing the authenticated node identity.
-fn target_from_record(record: &HostAlias) -> Result<Target, String> {
+pub(crate) fn target_from_record(record: &HostAlias) -> Result<Target, String> {
     validate_record(record).map_err(|e| format!("Host-Alias `{}`: {e}", record.alias))?;
     if let Some(path) = record.endpoint.strip_prefix("unix:") {
         return Ok(Target::Unix(PathBuf::from(path)));
@@ -159,17 +159,21 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+pub(crate) fn alias_store() -> Result<AliasStore, String> {
+    let dir = state_dir(
+        env("HARW_STATE_DIR").as_deref(),
+        env("XDG_STATE_HOME").as_deref(),
+        env("HOME").as_deref(),
+    )?;
+    Ok(AliasStore::new(&dir))
+}
+
 pub(crate) fn resolve_target(args: &AttachArgs) -> Result<Target, String> {
     if let Some(socket) = &args.socket {
         return Ok(Target::Unix(socket.clone()));
     }
     if let Some(alias) = &args.host {
-        let dir = state_dir(
-            env("HARW_STATE_DIR").as_deref(),
-            env("XDG_STATE_HOME").as_deref(),
-            env("HOME").as_deref(),
-        )?;
-        let record = AliasStore::new(&dir)
+        let record = alias_store()?
             .get(alias)
             .map_err(|e| format!("Host-Alias `{alias}`: {e}"))?
             .ok_or_else(|| format!("Host-Alias `{alias}` ist unbekannt"))?;
@@ -218,6 +222,8 @@ fn run_target(
         .map_err(|e| format!("Runtime konnte nicht gestartet werden: {e}"))?;
     runtime.block_on(async move {
         let options = ConnectOptions::new("harw attach");
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        let command_home = crate::home::resolve_home(home_override.clone()).ok();
         let port: Arc<dyn SessionPort> = Arc::new(target.connect(home_override, options).await?);
         let session = match &args.session {
             Some(query) => Some(
@@ -227,6 +233,13 @@ fn run_target(
             ),
             None => None,
         };
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        if let Some(home) = command_home {
+            let sources = Arc::new(crate::operator_command_cmd::WorkspaceSources::new(home));
+            return harw_tui::attach::run_attach_with_commands(port, session, sources)
+                .await
+                .map_err(|error| error.to_string());
+        }
         run_attach(port, session).await.map_err(|e| e.to_string())
     })
 }

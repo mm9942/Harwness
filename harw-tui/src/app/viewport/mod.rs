@@ -112,6 +112,12 @@ pub(super) fn render_viewport_scoped(
         None => {}
     }
 
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    let area = match app.command_workspace.as_ref() {
+        Some(workspace) if !chat_modal_active(app) => workspace.draw(frame, area),
+        _ => area,
+    };
+
     // Eingabehöhe wächst mit der Zeilenanzahl, begrenzt auf 3–10 — außer eine
     // Freigabefrage ist offen (Plan Schritt 3): dann ersetzt das
     // [`ApprovalDialog`]-Panel den Composer, und seine eigene
@@ -194,11 +200,13 @@ pub(super) fn render_viewport_scoped(
     );
     // PL-97 C2: Fenster, Warteschlange und Seitenpanels (`app/render.rs`);
     // danach folgen Statuszeile, Verlauf und Composer.
+    let top_rows = area.y.saturating_sub(frame.area().y);
     let body = render::compose_body(
         frame,
         app,
         queue_lines,
         render::BodyRows {
+            top_rows,
             status_rows,
             input_height,
             history_min,

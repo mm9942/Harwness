@@ -145,6 +145,8 @@ impl ChatApp {
             overlay: None,
             #[cfg(all(unix, feature = "onion-terminal"))]
             terminal_workspace: None,
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            command_workspace: None,
             export_entries: Vec::new(),
             session_title: None,
             title_job_context: None,
