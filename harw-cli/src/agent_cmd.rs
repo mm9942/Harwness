@@ -227,6 +227,7 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
             output,
             target_triple,
             harw_src,
+            transport_profile,
         } => AgentCommand::Build(BuildArgs {
             target: agent,
             interfaces: if interface.is_empty() {
@@ -240,6 +241,7 @@ pub(crate) fn compiler_command(action: AgentAction) -> Result<AgentCommand, Stri
             output,
             target_triple,
             harw_src,
+            transport_profile,
         }),
         AgentAction::Inspect { target } => AgentCommand::Inspect { target },
         AgentAction::Graph {

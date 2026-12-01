@@ -253,6 +253,41 @@ pub fn child_agent_launch(
     })
 }
 
+/// Prepares a broker worker with verified no-network confinement. The
+/// legacy child route has a different trust model and is never a fallback.
+///
+/// # Errors
+/// A dedicated workspace or a Bubblewrap backend is unavailable.
+#[cfg(target_os = "linux")]
+pub fn isolated_worker_launch(
+    manager: &crate::JobManager,
+    mut job: PreparedJob,
+    workspace_root: &Path,
+) -> Result<PreparedLaunch, String> {
+    let root = workspace_root
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if !root.is_dir() || root == Path::new("/") {
+        return Err("isolated worker requires a dedicated workspace".to_owned());
+    }
+    let profile = SandboxProfileName::NoNetwork;
+    let backend = manager
+        .workspace_backend(profile)
+        .filter(|backend| backend.uses_bwrap())
+        .ok_or("isolated worker requires Bubblewrap network confinement")?;
+    job.command.current_dir(&root);
+    job.executed_on_host = false;
+    Ok(PreparedLaunch {
+        job,
+        warnings: Vec::new(),
+        sandboxed: Some(SandboxedLaunch::new(
+            WorkspaceSandbox::new(root, profile, SandboxRequirement::Required),
+            ResourceRequest::default(),
+            backend,
+        )),
+    })
+}
+
 /// Startet `/bin/sh -c <command>` direkt auf dem Host in eigener
 /// Prozessgruppe — **nur für Tests**, ohne Freigabe und ohne Sandbox.
 #[cfg(test)]

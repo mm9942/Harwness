@@ -6,6 +6,7 @@
 //! allowlist (`harw_tool_container::engine_environment`): variables that
 //! redirect an engine to another socket or credential file never reach it.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use harw_config::ContainerToolsSection;
@@ -19,9 +20,10 @@ use harw_tool_container_run::{ContainerToolConfig, ContainerToolProvider, Podman
 /// entry is invalid (the tools are then withheld, never half-configured).
 pub fn provider_from_config(
     section: &ContainerToolsSection,
+    home: &Path,
 ) -> Result<ContainerToolProvider, String> {
     let env = engine_environment(&|key| std::env::var(key).ok(), section.connection.is_some());
-    let engine = Arc::new(PodmanEngine::new(env));
+    let engine = Arc::new(PodmanEngine::new(env).with_lifecycle_dir(home.join("container-runs")));
     let config = ContainerToolConfig::from_entries(
         &section.engine,
         section.connection.as_deref(),
@@ -44,7 +46,7 @@ mod tests {
             images: vec![format!("rust=docker.io/library/rust@sha256:{HEX}")],
             ..ContainerToolsSection::default()
         };
-        assert!(provider_from_config(&section).is_ok());
+        assert!(provider_from_config(&section, Path::new("/test-home")).is_ok());
     }
 
     #[test]
@@ -54,12 +56,15 @@ mod tests {
             images: vec!["rust=docker.io/library/rust:latest".to_owned()],
             ..ContainerToolsSection::default()
         };
-        assert!(provider_from_config(&tagged).is_err(), "tags are refused");
+        assert!(
+            provider_from_config(&tagged, Path::new("/test-home")).is_err(),
+            "tags are refused"
+        );
         let wrong_engine = ContainerToolsSection {
             enabled: true,
             engine: "/usr/bin/docker".to_owned(),
             ..ContainerToolsSection::default()
         };
-        assert!(provider_from_config(&wrong_engine).is_err());
+        assert!(provider_from_config(&wrong_engine, Path::new("/test-home")).is_err());
     }
 }

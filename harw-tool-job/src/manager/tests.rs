@@ -315,6 +315,121 @@ async fn test_start_with_origin_records_call_id_and_tool() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workload_ipc_binding_is_exact_single_use_and_revoked_with_the_job() -> TestResult {
+    let env = Env::new()?;
+    let prepared = env.prepare_piped(&["/bin/cat"]).await?;
+    let piped = env
+        .manager
+        .start_piped_with_origin(
+            request("agent-child-demo", "parent-session", &["ancestor-session"]),
+            prepared,
+            DEFAULT_MAX_PIPED_LINE_BYTES,
+            JobOrigin::agent_child("child-session-7"),
+        )
+        .await
+        .map_err(ctx("start broker candidate"))?;
+    let id = piped.job_id.clone();
+    assert!(
+        env.manager
+            .bind_worker_ipc(&id, "ancestor-session", "child-session-7")
+            .is_none()
+    );
+    assert!(
+        env.manager
+            .bind_worker_ipc(&id, "parent-session", "child-session-8")
+            .is_none()
+    );
+    let pid = piped
+        .status
+        .meta
+        .pid
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or(TestError::Missing("worker pid"))?;
+    assert!(
+        env.manager
+            .bind_isolated_worker_ipc(&id, "parent-session", "child-session-7", pid)
+            .is_none()
+    );
+    let binding = env
+        .manager
+        .bind_worker_ipc(&id, "parent-session", "child-session-7")
+        .ok_or(TestError::Missing("live worker binding"))?;
+    assert_eq!(binding.job_id(), &id);
+    assert_eq!(binding.source(), piped.status.meta.harw_instance);
+    assert_eq!(Some(binding.pid().get()), piped.status.meta.pid);
+    assert!(
+        env.manager
+            .bind_worker_ipc(&id, "parent-session", "child-session-7")
+            .is_none()
+    );
+    drop(piped.stdin);
+    tokio::time::timeout(LIMIT, binding.revoked())
+        .await
+        .map_err(ctx("worker binding revoked after exit"))?;
+    assert!(!binding.is_live());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn worker_ipc_revocation_wakes_immediately_while_child_ignores_term() -> TestResult {
+    use std::{
+        future::Future as _,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let env = Env::new()?;
+    let prepared = env
+        .prepare_piped(&["/bin/sh", "-c", "trap '' TERM; echo ready; read _"])
+        .await?;
+    let mut piped = env
+        .manager
+        .start_piped_with_origin(
+            request("worker", "owner", &[]),
+            prepared,
+            DEFAULT_MAX_PIPED_LINE_BYTES,
+            JobOrigin::agent_child("child"),
+        )
+        .await
+        .map_err(ctx("start worker"))?;
+    let ready = tokio::time::timeout(LIMIT, piped.stdout_lines.recv())
+        .await
+        .map_err(ctx("worker ready"))?
+        .ok_or(TestError::Missing("worker readiness"))?
+        .map_err(ctx("worker stdout"))?;
+    assert_eq!(ready, "ready");
+
+    let binding = env
+        .manager
+        .bind_worker_ipc(&piped.job_id, "owner", "child")
+        .ok_or(TestError::Missing("worker binding"))?;
+    let mut revoked = pin!(binding.revoked());
+    let mut stop = pin!(
+        env.manager
+            .stop(&piped.job_id, Caller::Agent("owner"), JobSignal::Term)
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(revoked.as_mut().poll(&mut cx), Poll::Pending);
+    let stop_pending = stop.as_mut().poll(&mut cx).is_pending();
+    let revoked_now = revoked.as_mut().poll(&mut cx).is_ready();
+    let process_alive = test_process_alive(binding.pid().get(), None);
+
+    env.manager
+        .stop(&piped.job_id, Caller::Agent("owner"), JobSignal::Kill)
+        .await
+        .map_err(ctx("stop fixture"))?;
+    assert!(stop_pending);
+    assert!(process_alive);
+    assert!(
+        revoked_now,
+        "the existing waiter must wake before process exit"
+    );
+    Ok(())
+}
+
 /// W20-A: a piped start with [`JobOrigin::agent_child`] (the job child
 /// backend's path) records `AgentChild` in `meta.json` and in `Started`;
 /// the R18 tool fields stay empty.

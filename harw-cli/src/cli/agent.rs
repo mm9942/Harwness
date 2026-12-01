@@ -73,6 +73,9 @@ pub enum AgentAction {
         /// Installationsvermerk von `make install`).
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         harw_src: Option<PathBuf>,
+        /// Auswahl des eingebetteten Transports durch den Betreiber.
+        #[arg(long, value_name = "PROFIL")]
+        transport_profile: Option<harw_agent_artifact::TransportProfile>,
     },
     /// Zeigt Manifest, Hashes, Schnittstellen, Skills, Kinder und Modelle
     /// eines Binaries, Artefakts oder installierten Agenten.

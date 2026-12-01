@@ -54,6 +54,38 @@ pub fn offline_echo_enabled(env_set: bool, flag: bool, debug: bool) -> bool {
     flag || (env_set && debug)
 }
 
+pub(crate) enum ChildBrokerDeployment {
+    Disabled,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    Enabled(crate::brokered_child::WorkerMode),
+}
+
+/// Resolves deployment policy before any job-backed child can start.
+pub(crate) fn configured_child_broker(
+    agent: &EmbeddedAgent,
+) -> Result<ChildBrokerDeployment, RunnerError> {
+    let child_execution = agent.root_ir().binary.child_execution;
+    match std::env::var("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE").as_deref() {
+        Err(std::env::VarError::NotPresent) => Ok(ChildBrokerDeployment::Disabled),
+        Ok("local-broker") if child_execution != ChildExecution::Job => Err(RunnerError::Usage(
+            "local-broker child transport requires job execution".to_owned(),
+        )),
+        Ok("local-broker") => {
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            return crate::brokered_child::WorkerMode::from_deployment(&agent.digest().to_string())
+                .map(ChildBrokerDeployment::Enabled)
+                .map_err(|error| RunnerError::Usage(error.to_string()));
+            #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+            Err(RunnerError::Usage(
+                "local-broker child transport is unavailable".to_owned(),
+            ))
+        }
+        _ => Err(RunnerError::Usage(
+            "unknown embedded child transport configuration".to_owned(),
+        )),
+    }
+}
+
 /// One runner invocation: the verified bundle, the embedded agent built
 /// from it (with rights already narrowed by the command line), and the
 /// parsed arguments.
@@ -67,6 +99,29 @@ pub struct RunnerContext {
     pub agent: Arc<EmbeddedAgent>,
     /// The parsed command line.
     pub args: RunnerArgs,
+    /// Operator-configured transport, checked before dispatch.
+    pub configured_transport: Option<harw_runtime::deployment::TransportProfile>,
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "eop-local-broker")),
+        allow(dead_code)
+    )]
+    pub(crate) brokered_children: ChildBrokerDeployment,
+}
+
+fn sdk_transport_profile(
+    profile: harw_runtime::deployment::TransportProfile,
+) -> harwness_sdk::TransportProfile {
+    use harw_runtime::deployment::TransportProfile as Runtime;
+    use harwness_sdk::TransportProfile as Sdk;
+    match profile {
+        Runtime::Offline => Sdk::Offline,
+        Runtime::Client => Sdk::Client,
+        Runtime::AgentOutbound => Sdk::AgentOutbound,
+        Runtime::AgentPeer => Sdk::AgentPeer,
+        Runtime::ClientGateway => Sdk::ClientGateway,
+        Runtime::DualPlane => Sdk::DualPlane,
+        Runtime::LocalBroker => Sdk::LocalBroker,
+    }
 }
 
 impl RunnerContext {
@@ -114,7 +169,10 @@ impl RunnerContext {
             context: "read the current working directory",
             source,
         })?;
-        let mut builder = Harwness::builder().embedded(self.agent.clone()).cwd(cwd);
+        let mut builder = Harwness::builder()
+            .embedded(self.agent.clone())
+            .embedded_transport(self.configured_transport.map(sdk_transport_profile))
+            .cwd(cwd);
         if self.root_ir().binary.child_execution == ChildExecution::Job {
             builder = builder.child_backend(self.job_child_backend()?);
         }
@@ -194,6 +252,16 @@ impl RunnerContext {
             Some(root) => backend.with_workspace_root(root),
             None => backend,
         };
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        if let ChildBrokerDeployment::Enabled(mode) = &self.brokered_children {
+            return Ok(Arc::new(backend.with_brokered_worker(
+                crate::brokered_child::BrokeredWorker {
+                    mode: mode.clone(),
+                    offline_echo: self.args.offline_echo,
+                    bundle_digest: self.agent.digest().to_string(),
+                },
+            )));
+        }
         Ok(Arc::new(backend))
     }
 }

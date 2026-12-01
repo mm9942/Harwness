@@ -46,6 +46,8 @@
 
 pub mod admission;
 pub mod args;
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+mod brokered_child;
 mod child;
 mod child_protocol;
 pub mod context;
@@ -308,6 +310,17 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         tracing::warn!(item = %finding.item, "admitted degraded: {finding}");
     }
 
+    let configured_transport =
+        match harw_runtime::deployment::admit_deployed_local_transport(agent.transport()) {
+            Ok(configured) => configured,
+            Err(error) => return report_error(&RunnerError::Transport(error)),
+        };
+
+    let brokered_children = match context::configured_child_broker(&agent) {
+        Ok(enabled) => enabled,
+        Err(error) => return report_error(&error),
+    };
+
     // No banner in `--child` mode (see `banner_wanted`): the interface is
     // not chosen there, so the check is `args.child` alone.
     if let Some(child_id) = args.child.clone() {
@@ -315,6 +328,8 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
             bundle,
             agent,
             args,
+            configured_transport,
+            brokered_children,
         };
         return child::run_child(ctx, &child_id);
     }
@@ -334,6 +349,8 @@ fn run(load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>) -> ExitCo
         bundle,
         agent,
         args,
+        configured_transport,
+        brokered_children,
     };
     dispatch(interface, ctx)
 }

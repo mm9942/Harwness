@@ -429,6 +429,8 @@ mod tests {
                     .chain(Interface::ALL.iter().map(|i| i.as_str().to_owned()))
                     .collect(),
                 child_protocol: None,
+                transport_manifest_versions: Vec::new(),
+                transport_profiles: Vec::new(),
             })
         }
     }

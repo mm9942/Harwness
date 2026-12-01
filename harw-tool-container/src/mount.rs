@@ -12,6 +12,92 @@ use crate::error::ContainerPolicyError;
 use crate::hostpath::HostPath;
 use crate::validate::{check_abs_path, check_name};
 
+#[cfg(target_os = "linux")]
+use std::{
+    fs::{self, Permissions},
+    io,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        net::UnixListener,
+    },
+    path::Path,
+};
+
+#[cfg(target_os = "linux")]
+/// The only in-container path for the admitted worker's broker.
+pub const WORKER_BROKER_DST: &str = "/opt/harw-worker-broker.sock";
+
+/// The inode of a socket made for one worker. This can only be obtained
+/// with a new listener inside the owner's private staging directory.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerBrokerSocket {
+    source: String,
+    device: u64,
+    inode: u64,
+    parent_device: u64,
+    parent_inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerBrokerSocket {
+    /// Binds the socket in a dedicated local directory with mode `0700`.
+    /// The caller retains the staging directory and listener through cleanup.
+    ///
+    /// # Errors
+    /// The staging directory or new socket cannot be verified.
+    pub fn bind(staging: &Path) -> io::Result<(Self, UnixListener)> {
+        let parent = fs::symlink_metadata(staging)?;
+        if !parent.is_dir() || parent.mode() & 0o777 != 0o700 || staging.canonicalize()? != staging
+        {
+            return Err(io::Error::other(
+                "broker staging must be a canonical private directory",
+            ));
+        }
+        if fs::read_dir(staging)?.next().is_some() {
+            return Err(io::Error::other("broker staging is not empty"));
+        }
+        let path = staging.join("broker.sock");
+        let source = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("broker path is not UTF-8"))?
+            .to_owned();
+        check_abs_path(&source).map_err(io::Error::other)?;
+        let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        let socket = fs::symlink_metadata(&path)?;
+        let mount = Self {
+            source,
+            device: socket.dev(),
+            inode: socket.ino(),
+            parent_device: parent.dev(),
+            parent_inode: parent.ino(),
+        };
+        mount.revalidate().map_err(io::Error::other)?;
+        Ok((mount, listener))
+    }
+
+    fn revalidate(&self) -> Result<(), ContainerPolicyError> {
+        let source = Path::new(&self.source);
+        let refused = || ContainerPolicyError::InvalidMount("worker broker socket changed");
+        let parent_path = source.parent().ok_or_else(refused)?;
+        let parent = fs::symlink_metadata(parent_path).map_err(|_| refused())?;
+        let socket = fs::symlink_metadata(source).map_err(|_| refused())?;
+        if !parent.is_dir()
+            || (parent.dev(), parent.ino()) != (self.parent_device, self.parent_inode)
+            || parent.mode() & 0o777 != 0o700
+            || socket.uid() != parent.uid()
+            || !socket.file_type().is_socket()
+            || socket.mode() & 0o777 != 0o600
+            || (socket.dev(), socket.ino()) != (self.device, self.inode)
+            || parent_path.canonicalize().ok().as_deref() != Some(parent_path)
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+}
+
 /// Roots below which a container destination is allowed.
 const DST_ROOTS: [&str; 5] = ["/workspace", "/cache", "/mnt", "/data", "/opt"];
 
@@ -41,6 +127,8 @@ pub struct ExpectedMount {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     Bind(HostPath),
+    #[cfg(target_os = "linux")]
+    WorkerBroker(WorkerBrokerSocket),
     Volume(String),
 }
 
@@ -96,10 +184,19 @@ impl Mount {
         })
     }
 
-    /// `true` for a bind of a host directory.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn worker_broker(socket: &WorkerBrokerSocket) -> Self {
+        Self {
+            kind: Kind::WorkerBroker(socket.clone()),
+            dst: WORKER_BROKER_DST.to_owned(),
+            read_only: true,
+        }
+    }
+
+    /// `true` for a local bind mount.
     #[must_use]
     pub fn is_bind(&self) -> bool {
-        matches!(self.kind, Kind::Bind(_))
+        !matches!(self.kind, Kind::Volume(_))
     }
 
     /// Checks that a bind source still names the directory that was checked
@@ -110,6 +207,8 @@ impl Mount {
     pub fn revalidate(&self) -> Result<(), ContainerPolicyError> {
         match &self.kind {
             Kind::Bind(path) => path.revalidate(),
+            #[cfg(target_os = "linux")]
+            Kind::WorkerBroker(socket) => socket.revalidate(),
             Kind::Volume(_) => Ok(()),
         }
     }
@@ -119,6 +218,8 @@ impl Mount {
     pub fn expectation(&self) -> ExpectedMount {
         let (kind, source) = match &self.kind {
             Kind::Bind(path) => (MountKind::Bind, path.as_str()),
+            #[cfg(target_os = "linux")]
+            Kind::WorkerBroker(socket) => (MountKind::Bind, socket.source.as_str()),
             Kind::Volume(name) => (MountKind::Volume, name.as_str()),
         };
         ExpectedMount {
@@ -146,13 +247,15 @@ impl Mount {
     pub fn to_arg(&self) -> String {
         let (kind, src) = match &self.kind {
             Kind::Bind(s) => ("bind", s.as_str()),
+            #[cfg(target_os = "linux")]
+            Kind::WorkerBroker(socket) => ("bind", socket.source.as_str()),
             Kind::Volume(n) => ("volume", n.as_str()),
         };
         let ro = if self.read_only { ",ro" } else { "" };
         // A bind is non-recursive: a mount nested below the source (a
         // docker socket directory mounted into the workspace, say) is not
         // carried into the container.
-        let flat = if matches!(self.kind, Kind::Bind(_)) {
+        let flat = if self.is_bind() {
             ",bind-nonrecursive"
         } else {
             ""

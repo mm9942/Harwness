@@ -151,6 +151,26 @@ impl NodeTransportClient {
         Self::finish(connected).await
     }
 
+    #[cfg(all(target_os = "linux", feature = "workload-ipc"))]
+    pub(crate) async fn secure_workload(
+        io: tokio::net::UnixStream,
+        local: &LocalNode,
+        expected_peer: &harw_types::NodeId,
+        verifier: &crate::PinnedPeers,
+        timeout: Duration,
+    ) -> Result<(
+        AuthenticatedPeer,
+        tokio_rustls::client::TlsStream<tokio::net::UnixStream>,
+    ), TransportError> {
+        let connected = tokio::time::timeout(
+            timeout,
+            Self::secure(io, local, expected_peer, verifier, &HandshakePolicy::DEFAULT),
+        )
+        .await
+        .map_err(|_| TransportError::HandshakeTimeout)??;
+        Ok((connected.peer, connected.stream))
+    }
+
     async fn secure<I>(
         io: I,
         local: &LocalNode,

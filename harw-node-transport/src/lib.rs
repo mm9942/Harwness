@@ -33,6 +33,8 @@ pub mod tls;
 pub mod upgrade;
 pub mod uplink;
 mod wire;
+#[cfg(all(target_os = "linux", feature = "workload-ipc"))]
+pub mod workload_ipc;
 
 #[cfg(test)]
 mod test_support;

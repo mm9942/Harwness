@@ -843,6 +843,8 @@ struct EntryState {
     /// `meta.stop_requested`: ein Neustart beendet jeden Stop, ein
     /// verwaister Vermerk in `meta.json` sperrt die Meldung also nie.
     stopping: bool,
+    #[cfg(target_os = "linux")]
+    worker_ipc_bound: bool,
 }
 
 /// Ein Job im Register.
@@ -883,6 +885,8 @@ impl JobEntry {
                 milestones: 0,
                 monitored,
                 stopping: false,
+                #[cfg(target_os = "linux")]
+                worker_ipc_bound: false,
             }),
             persist_lock: Mutex::new(()),
             #[cfg(test)]
@@ -1194,6 +1198,87 @@ pub const MIN_RUNNING_JOBS: usize = 1;
 /// Größte Obergrenze laufender Prozess-Jobs (wie `[jobs] max_running`).
 pub const MAX_RUNNING_JOBS: usize = 256;
 
+/// Single-use binding to the PID of a live JobManager-owned agent child.
+/// The job monitor retains the pidfd, owns stop and publishes revocation.
+#[cfg(target_os = "linux")]
+pub struct WorkerProcessBinding {
+    entry: Arc<JobEntry>,
+    id: JobId,
+    source: String,
+    pid: std::num::NonZeroU32,
+    leader: std::num::NonZeroU32,
+    sandbox_peer: Option<crate::procfs::IsolatedWorkerPeer>,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerProcessBinding {
+    /// The production job record, scoped to this JobManager.
+    #[must_use]
+    pub fn job_id(&self) -> &JobId {
+        &self.id
+    }
+
+    /// The manager incarnation persisted in the job's start record.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The exact worker leader in the job owner's PID namespace.
+    #[must_use]
+    pub fn pid(&self) -> std::num::NonZeroU32 {
+        self.pid
+    }
+
+    /// Checks the current job state and the original retained pidfd.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.while_live(|| ()).is_some()
+    }
+
+    /// Performs one nonblocking transport poll under the stop transition
+    /// lock. The callback must not re-enter the job manager or run application
+    /// code. An operation that was not live at admission is never polled.
+    pub fn while_live<T>(&self, poll_transport: impl FnOnce() -> T) -> Option<T> {
+        let state = lock(&self.entry.state);
+        let live = state.monitored
+            && state.meta.state == JobState::Running
+            && !state.stopping
+            && !state.meta.stop_requested
+            && self
+                .entry
+                .leader
+                .as_ref()
+                .and_then(OwnLeader::live_pidfd_pid)
+                == Some(self.leader)
+            && self
+                .sandbox_peer
+                .as_ref()
+                .is_none_or(crate::procfs::IsolatedWorkerPeer::is_live);
+        live.then(poll_transport)
+    }
+
+    /// Resolves when the job ceases to be monitored or stops.
+    pub async fn revoked(&self) {
+        let mut changes = self.entry.changes.subscribe();
+        while self.is_live() {
+            tokio::select! {
+                result = changes.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                () = async {
+                    match &self.sandbox_peer {
+                        Some(peer) => peer.exited().await,
+                        None => std::future::pending().await,
+                    }
+                } => return,
+            }
+        }
+    }
+}
+
 /// Verwaltet die Prozess-Jobs einer harw-Sitzung.
 pub struct JobManager {
     config: JobManagerConfig,
@@ -1431,6 +1516,84 @@ impl JobManager {
             Some(entry) if caller.may_control(&lock(&entry.state).meta.owner) => Ok(entry),
             _ => Err(JobError::NotFound(id.to_string())),
         }
+    }
+
+    /// Binds one encrypted worker connection to the exact live child
+    /// started by the requesting parent. Ancestors and reconstructed jobs
+    /// do not inherit this per-attempt power.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn bind_worker_ipc(
+        &self,
+        id: &JobId,
+        parent_session: &str,
+        child_session: &str,
+    ) -> Option<WorkerProcessBinding> {
+        self.bind_ipc_attempt(id, parent_session, child_session, None)
+    }
+
+    /// Binds the actual kernel-reported peer behind a native sandbox to its
+    /// job. A strict launcher must enforce denied network egress. This
+    /// additionally proves the distinct network namespace and exact cgroup.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn bind_isolated_worker_ipc(
+        &self,
+        id: &JobId,
+        parent_session: &str,
+        child_session: &str,
+        peer_pid: std::num::NonZeroU32,
+    ) -> Option<WorkerProcessBinding> {
+        self.bind_ipc_attempt(id, parent_session, child_session, Some(peer_pid))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bind_ipc_attempt(
+        &self,
+        id: &JobId,
+        parent_session: &str,
+        child_session: &str,
+        peer_pid: Option<std::num::NonZeroU32>,
+    ) -> Option<WorkerProcessBinding> {
+        let entry = self.entry(id, Caller::Agent(parent_session)).ok()?;
+        let mut state = lock(&entry.state);
+        let exact_origin = matches!(
+            state.meta.origin.as_ref(),
+            Some(ManagedJobOrigin::AgentChild { child_session_id }) if child_session_id == child_session
+        );
+        if state.worker_ipc_bound
+            || !state.monitored
+            || state.meta.state != JobState::Running
+            || state.stopping
+            || state.meta.stop_requested
+            || state.meta.harw_instance != self.instance
+            || state.meta.owner.session != parent_session
+            || !exact_origin
+        {
+            return None;
+        }
+        let leader = entry.leader.as_ref()?.live_pidfd_pid()?;
+        if state.meta.pid != Some(leader.get()) {
+            return None;
+        }
+        let sandbox_peer = match peer_pid {
+            Some(pid) if !state.meta.executed_on_host => {
+                let cgroup = state.meta.job_cgroup_path()?;
+                Some(crate::procfs::IsolatedWorkerPeer::bind(pid, cgroup)?)
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        state.worker_ipc_bound = true;
+        drop(state);
+        Some(WorkerProcessBinding {
+            entry,
+            id: id.clone(),
+            source: self.instance.clone(),
+            pid: peer_pid.unwrap_or(leader),
+            leader,
+            sandbox_peer,
+        })
     }
 
     /// Aktuelle Obergrenze gleichzeitig laufender Jobs (`[jobs] max_running`
@@ -2685,10 +2848,20 @@ impl JobManager {
     /// Sendet `signal` an die Gruppe von `entry`, wartet die Gnadenfrist ab
     /// und eskaliert zu SIGKILL (Kern von [`JobManager::stop`]).
     async fn deliver_stop(&self, entry: &Arc<JobEntry>, signal: JobSignal) {
-        let (meta, monitored) = {
-            let state = lock(&entry.state);
-            (state.meta.clone(), state.monitored)
+        let (meta, monitored, publish_stop) = {
+            let mut state = lock(&entry.state);
+            let publish = state.monitored
+                && !state.meta.state.is_terminal()
+                && state.meta.pid.is_some()
+                && !state.meta.stop_requested;
+            if publish {
+                state.meta.stop_requested = true;
+            }
+            (state.meta.clone(), state.monitored, publish)
         };
+        if publish_stop {
+            entry.bump();
+        }
         let Some(pid) = meta.pid else {
             return;
         };
@@ -2699,7 +2872,6 @@ impl JobManager {
         };
 
         if monitored && !meta.state.is_terminal() {
-            lock(&entry.state).meta.stop_requested = true;
             entry.persist();
             if let Err(err) = signal_entry(entry, &meta, signal) {
                 debug!(job_id = %meta.job_id, error = %err, "job stop: signal failed");

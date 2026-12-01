@@ -12,8 +12,19 @@ rust-version.workspace = true
 default = ["browser"]
 browser = ["harw-registry-defaults/browser"]
 cloud-workload-placement = ["dep:harw-placement-model"]
+# Embedded transport availability. Runtime enablement and admission are separate.
+eop-client = ["dep:harw-session-remote", "harw-session-remote/onion"]
+eop-agent-outbound = ["dep:harw-session-remote", "harw-session-remote/onion"]
+eop-agent-peer = ["eop-agent-outbound", "dep:harw-onion", "harw-onion/service"]
+eop-client-gateway = ["eop-client", "dep:harw-onion", "harw-onion/service"]
+eop-dual-plane = ["eop-agent-peer", "eop-client-gateway"]
+eop-local-broker = ["dep:harw-node-transport", "harw-node-transport/workload-ipc", "harw-tool-container-run/eop-worker", "tokio/net"]
+
 
 [dependencies]
+harw-node-transport = { path = "../harw-node-transport", optional = true }
+harw-onion = { path = "../harw-onion", optional = true }
+harw-session-remote = { path = "../harw-session-remote", optional = true }
 # Native image inspection uses the production tool executor/context boundary.
 harw-tools = { path = "../harw-tools" }
 harw-media = { path = "../harw-media" }

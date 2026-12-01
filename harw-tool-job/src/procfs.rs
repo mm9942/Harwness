@@ -262,6 +262,16 @@ impl OwnLeader {
         (leader, identity)
     }
 
+    /// The exact supervised leader, proven with the pidfd retained at launch.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn live_pidfd_pid(&self) -> Option<std::num::NonZeroU32> {
+        let process = self.process.as_ref()?;
+        if process.has_exited().ok()? {
+            return None;
+        }
+        std::num::NonZeroU32::new(process.pid())
+    }
+
     /// Ob der Führer beendet ist (ein Zombie zählt als beendet).
     #[cfg(target_os = "linux")]
     #[must_use]
@@ -632,4 +642,60 @@ mod tests {
         assert!(!leader.stragglers_remain());
         Ok(())
     }
+}
+
+/// Kernel proof for a worker running behind a sandbox supervisor.
+#[cfg(target_os = "linux")]
+pub(crate) struct IsolatedWorkerPeer {
+    process: LinuxProcess,
+    readiness: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    start_ticks: u64,
+    cgroup: String,
+    network: (u64, u64),
+}
+
+#[cfg(target_os = "linux")]
+impl IsolatedWorkerPeer {
+    pub(crate) fn bind(pid: std::num::NonZeroU32, cgroup: &str) -> Option<Self> {
+        let process = LinuxProcess::open(pid.get()).ok()?;
+        let observed = snapshot(pid.get()).ok()?;
+        let _runtime = tokio::runtime::Handle::try_current().ok()?;
+        let readiness = tokio::io::unix::AsyncFd::new(process.readiness_fd().ok()?).ok()?;
+        let network = network_namespace(pid.get())?;
+        if network == network_namespace(std::process::id())? {
+            return None;
+        }
+        let peer = Self {
+            process,
+            readiness,
+            start_ticks: observed.start_time_ticks,
+            cgroup: cgroup.to_owned(),
+            network,
+        };
+        peer.is_live().then_some(peer)
+    }
+
+    pub(crate) async fn exited(&self) {
+        let _ready = self.readiness.readable().await;
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        if self.process.has_exited().ok() != Some(false) {
+            return false;
+        }
+        snapshot(self.process.pid()).is_ok_and(|observed| {
+            !observed.state.has_terminated()
+                && observed.start_time_ticks == self.start_ticks
+                && observed.cgroup_v2_path.as_deref() == Some(self.cgroup.as_str())
+                && network_namespace(self.process.pid()) == Some(self.network)
+                && self.process.has_exited().ok() == Some(false)
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn network_namespace(pid: u32) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::metadata(format!("/proc/{pid}/ns/net")).ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }

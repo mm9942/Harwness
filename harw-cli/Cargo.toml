@@ -56,6 +56,14 @@ owner-placement-hub-onion = ["owner-placement-hub", "onion", "harw-cloud-gateway
 # gebautes jemalloc abstürzen. Ohne Feature gilt der System-Allokator.
 jemalloc = ["dep:tikv-jemallocator"]
 
+# Explicit embedded transport profiles used by generated native crates.
+eop-client = ["harw-runtime/eop-client", "dep:harw-onion", "harw-onion/client", "harw-session-remote/onion"]
+eop-agent-outbound = ["harw-runtime/eop-agent-outbound"]
+eop-agent-peer = ["harw-runtime/eop-agent-peer", "onion"]
+eop-client-gateway = ["harw-runtime/eop-client-gateway", "onion"]
+eop-dual-plane = ["harw-runtime/eop-dual-plane", "onion"]
+eop-local-broker = ["harw-runtime/eop-local-broker"]
+
 [dependencies]
 bytes = "1"
 http = "1"

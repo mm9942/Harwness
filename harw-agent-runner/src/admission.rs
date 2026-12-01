@@ -462,16 +462,42 @@ pub fn render_text(
 /// script can test a host without starting the agent.
 ///
 /// # Errors
-/// Whatever `load` and [`crate::verify::root_ir`] return.
+/// Invalid artifacts and the same bundle validation errors as actual startup.
 pub fn run_requirements(
     load: impl FnOnce() -> Result<(Artifact, Bundle), RunnerError>,
     json: bool,
     allow_degraded: bool,
 ) -> Result<ExitCode, RunnerError> {
-    let (_artifact, bundle) = load()?;
-    let ir = crate::verify::root_ir(&bundle)?;
+    let (artifact, bundle) = load()?;
+    let agent = harw_runtime::EmbeddedAgent::from_bundle(bundle, &artifact)
+        .map_err(RunnerError::Runtime)?;
+    let ir = agent.root_ir();
     let host = HostReport::probe();
-    let verdict = Verdict::evaluate(&ir.requirements, &host, allow_degraded);
+    let mut verdict = Verdict::evaluate(&ir.requirements, &host, allow_degraded);
+    let transport = agent.transport();
+    if let Err(error) = harw_runtime::deployment::admit_deployed_local_transport(transport) {
+        verdict.admitted = false;
+        verdict.missing.push(AdmissionFinding {
+            item: "embedded_transport".to_owned(),
+            required: transport.map_or_else(
+                || "operator-configured profile".to_owned(),
+                |manifest| manifest.profile.to_string(),
+            ),
+            available: "unavailable".to_owned(),
+            overridable: false,
+            message: error.to_string(),
+        });
+    }
+    if let Err(error) = crate::context::configured_child_broker(&agent) {
+        verdict.admitted = false;
+        verdict.missing.push(AdmissionFinding {
+            item: "embedded_child_transport".to_owned(),
+            required: "operator-configured child transport".to_owned(),
+            available: "unavailable".to_owned(),
+            overridable: false,
+            message: error.to_string(),
+        });
+    }
     if json {
         let agent = ir.id.to_string();
         println!(

@@ -180,6 +180,12 @@ pub struct RunnerCapabilities {
     /// Child-process protocol.
     #[serde(default)]
     pub child_protocol: Option<String>,
+    /// Embedded transport manifest versions recognized by this runner.
+    #[serde(default)]
+    pub transport_manifest_versions: Vec<u16>,
+    /// Transport profiles compiled into this runner; never evidence of readiness.
+    #[serde(default)]
+    pub transport_profiles: Vec<String>,
 }
 
 impl RunnerCapabilities {
@@ -244,6 +250,26 @@ impl RunnerCapabilities {
             ));
         }
         problems
+    }
+
+    /// Checks the additional contract required by a profiled bundle.
+    #[must_use]
+    pub fn transport_problem(
+        &self,
+        manifest: harw_agent_artifact::TransportManifest,
+    ) -> Option<String> {
+        if !self
+            .transport_manifest_versions
+            .contains(&harw_agent_artifact::TRANSPORT_MANIFEST_VERSION)
+        {
+            return Some("it does not read the embedded transport manifest v1".to_owned());
+        }
+        let profile = manifest.profile.as_str();
+        (!self
+            .transport_profiles
+            .iter()
+            .any(|compiled| compiled == profile))
+        .then(|| format!("it lacks the compiled transport profile {profile}"))
     }
 
     /// A note when the runner's version differs from harw's.

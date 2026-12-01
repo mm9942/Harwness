@@ -114,7 +114,34 @@ tool-sudo = []
 tool-sys = []
 tool-web = []
 
+# Explicit embedded transport profiles used by generated native crates.
+eop-client = ["harw-runtime/eop-client"]
+eop-agent-outbound = ["harw-runtime/eop-agent-outbound"]
+eop-agent-peer = ["harw-runtime/eop-agent-peer"]
+eop-client-gateway = ["harw-runtime/eop-client-gateway"]
+eop-dual-plane = ["harw-runtime/eop-dual-plane"]
+eop-local-broker = [
+    "harw-runtime/eop-local-broker",
+    "dep:harw-node-transport",
+    "harw-node-transport/workload-ipc",
+    "dep:harw-tool-container",
+    "dep:harw-tool-container-run",
+    "harw-tool-container-run/eop-worker",
+    "dep:aws-lc-rs",
+    "dep:hex",
+    "dep:rustix",
+    "dep:tempfile",
+    "tokio/fs",
+]
+
 [dependencies]
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
+hex = { version = "0.4.3", optional = true }
+harw-tool-container = { path = "../harw-tool-container", optional = true }
+harw-tool-container-run = { path = "../harw-tool-container-run", optional = true }
+harw-node-transport = { path = "../harw-node-transport", optional = true }
+rustix = { workspace = true, features = ["process"], optional = true }
+tempfile = { workspace = true, optional = true }
 # The artifact container: `EmbeddedArtifact::from_current_exe`, `Bundle`.
 harw-agent-artifact = { path = "../harw-agent-artifact" }
 # `AgentIr`, `Permissions` — typed access to the embedded manifest.

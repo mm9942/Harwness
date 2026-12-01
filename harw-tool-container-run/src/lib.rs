@@ -28,6 +28,7 @@
 
 pub mod engine;
 pub mod inspect;
+mod lifecycle;
 pub mod tools;
 
 pub use engine::{ContainerEngine, EngineError, EngineRun, PodmanEngine, RunOutput};
