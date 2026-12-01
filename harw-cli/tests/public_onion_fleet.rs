@@ -554,13 +554,13 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
 fn run_fixture<F>(
     root: &Path,
     start: impl FnOnce(PathBuf, Arc<RunningSites>) -> F,
-) -> impl Future<Output = TestResult>
+) -> Pin<Box<dyn Future<Output = TestResult>>>
 where
     F: Future<Output = TestResult> + 'static,
 {
     let running = Arc::new(RunningSites::default());
     let scenario = Box::pin(start(root.to_path_buf(), running.clone()));
-    drive_fixture(running, scenario)
+    Box::pin(drive_fixture(running, scenario))
 }
 
 async fn drive_fixture(
