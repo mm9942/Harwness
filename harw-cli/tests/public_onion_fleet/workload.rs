@@ -1,21 +1,20 @@
 use std::os::unix::fs::DirBuilderExt;
 
+use harw_core::{ModelError, ModelFuture, ModelProvider, ModelRequest, ModelResponse};
+use harw_local_host::{LocalCoreFactory, ToolSurface, open_durable_stores, runtime_spec};
 use harw_node_listener::{DeviceRecord, DeviceRegistry, NodeListener, RegistryIdentityMapper};
 use harw_node_transport::{NodeTransportServer, ServerOptions};
-use harw_protocol::TurnEvent;
-use harw_protocol::items::{AssistantMessageItem, ContentPart, TurnItem};
-use harw_session_host::approvals::MemoryApprovals;
-use harw_session_host::driver::{
-    CancelSignal, DriverEvent, DriverFuture, EventSink, ExecutionAdmission, Setting, TurnDriver,
-    TurnInput, TurnOutcome,
-};
+use harw_protocol::items::{ContentPart, TurnItem};
+use harw_runtime::EntryKind;
+use harw_session_driver::{CoreDriverConfig, CoreTurnDriver};
 use harw_session_host::membership::{UserMembershipResolver, VerifiedUserMembership};
 use harw_session_host::replay::{StoreTranscripts, TranscriptSource};
 use harw_session_host::{ClientIdentity, HostConfig, HostError, SessionHost};
-use harw_session_store::{RecordKind, TranscriptRecord, TranscriptStore};
+use harw_session_store::{RecordKind, TranscriptStore};
 use harw_session_ws::WsLimits;
 use harw_types::{
-    DeviceId, ItemId, NodeId, PermissionTier, SessionId, TenantId, ThreadId, ThreadRef, TurnId,
+    ApprovalActor, DeviceId, IngressSurface, NodeId, PermissionTier, Principal, PrincipalKind,
+    SessionId, TenantId,
 };
 use harwness_sdk::fleet::FleetWorkerProfile;
 use tokio::sync::Notify;
@@ -24,6 +23,7 @@ use super::*;
 
 pub(super) const HOLD_PROMPT: &str = "keep this admitted work on its original worker";
 const WORKSPACE_BUDGET: Duration = Duration::from_secs(30);
+const MODEL: &str = "deterministic-fleet-fixture";
 
 struct MemberBinding {
     binding: VerifiedUserMembership,
@@ -53,86 +53,86 @@ impl UserMembershipResolver for MemberBinding {
 struct ParkedTurn {
     started: Notify,
     release: Notify,
-    persisted: Notify,
 }
 
-struct Driver {
+struct EchoProvider {
     worker: String,
-    transcripts: PathBuf,
     gate: Arc<ParkedTurn>,
 }
 
-impl TurnDriver for Driver {
-    fn prepare_execution(&self, _: &SessionId, _: ExecutionAdmission) -> DriverFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn create_session(&self, _: &SessionId, _: Option<&str>) -> DriverFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn run_turn(
-        &self,
-        input: TurnInput,
-        mut cancel: CancelSignal,
-        sink: Arc<dyn EventSink>,
-    ) -> DriverFuture<'_, TurnOutcome> {
+impl ModelProvider for EchoProvider {
+    fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
         Box::pin(async move {
-            let turn = TurnId::from_str("fixture-turn");
-            sink.emit(DriverEvent::Turn(TurnEvent::TurnStarted {
-                turn_id: turn.clone(),
-                thread_id: ThreadId::from_str("fixture-thread"),
-            }));
-            let parked = input.text == HOLD_PROMPT;
-            if parked {
+            let text = request
+                .history
+                .last_user_text()
+                .ok_or(ModelError::EmptyResponse)?;
+            if text == HOLD_PROMPT {
                 self.gate.started.notify_one();
-                tokio::select! {
-                    () = self.gate.release.notified() => {}
-                    _ = cancel.changed() => return Ok(TurnOutcome::Interrupted),
-                }
+                self.gate.release.notified().await;
             }
-            let head = StoreTranscripts::new(TranscriptStore::new(&self.transcripts))
-                .head(&input.session_id)?;
-            let item = TurnItem::AssistantMessage(AssistantMessageItem {
-                id: ItemId::from_str(format!("fixture-answer-{head}")),
-                content: vec![ContentPart::Text {
-                    text: format!("{} processed {}", self.worker, input.text),
-                }],
-                phase: Some(harw_types::MessagePhase::FinalAnswer),
-            });
-            let item_json = serde_json::to_value(&item)
-                .map_err(|error| HostError::Protocol(error.to_string()))?;
-            TranscriptStore::new(&self.transcripts).append(&TranscriptRecord::new(
-                input.session_id,
-                ThreadRef::from_str("fixture-thread"),
-                head,
-                jiff::Timestamp::now(),
-                RecordKind::Item,
-                item_json,
-            ))?;
-            sink.emit(DriverEvent::DurableAdvanced);
-            sink.emit(DriverEvent::Turn(TurnEvent::ItemAdded {
-                turn_id: turn.clone(),
-                item,
-            }));
-            sink.emit(DriverEvent::Turn(TurnEvent::TurnCompleted {
-                turn_id: turn,
-                usage: None,
-            }));
-            if parked {
-                self.gate.persisted.notify_one();
-            }
-            Ok(TurnOutcome::Completed)
+            Ok(ModelResponse::text(format!(
+                "{} processed {text}",
+                self.worker
+            )))
         })
     }
 
-    fn apply_setting(&self, _: &SessionId, _: Setting) -> DriverFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn pinned_model_id(&self) -> Option<String> {
+        Some(MODEL.into())
     }
+}
 
-    fn model_name(&self, _: &SessionId) -> Option<String> {
-        Some("deterministic-fixture".into())
-    }
+fn production_session_host(
+    state: &Path,
+    transcripts: &Path,
+    worker: &str,
+    gate: Arc<ParkedTurn>,
+) -> TestResult<SessionHost> {
+    let home = state.join("runtime-home");
+    let workspace = state.join("workspace");
+    std::fs::DirBuilder::new().mode(0o700).create(&workspace)?;
+    std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n")?;
+    let profile = harw_home::ensure_home(&home)?.profile_dir;
+    let config_file = profile.join("config.toml");
+    let prior = std::fs::read_to_string(&config_file)?;
+    std::fs::write(config_file, format!("default_model = \"{MODEL}\"\n{prior}"))?;
+    std::fs::write(
+        profile.join(format!("models/{MODEL}.toml")),
+        format!("id = \"{MODEL}\"\nprovider = \"{MODEL}\"\ncontext_window = 200000\n"),
+    )?;
+    let principal = Principal::trusted_ingress(
+        PrincipalKind::Human,
+        "fixture-runtime-owner",
+        IngressSurface::Gateway,
+        PermissionTier::Operator,
+    );
+    let spec = runtime_spec(EntryKind::SessionHost, &home, &workspace, principal);
+    let factory = Arc::new(
+        LocalCoreFactory::new(
+            Arc::new(EchoProvider {
+                worker: worker.into(),
+                gate,
+            }),
+            transcripts,
+            spec,
+            ApprovalActor::Operator {
+                id: "fixture-runtime-owner".into(),
+            },
+        )
+        .with_tool_surface(ToolSurface::default()),
+    );
+    let driver = Arc::new(CoreTurnDriver::with_factory(
+        CoreDriverConfig::new(transcripts.to_path_buf()),
+        factory,
+    )?);
+    let stores = open_durable_stores(transcripts, state)?;
+    Ok(SessionHost::open(
+        HostConfig::new(state.to_path_buf()),
+        driver,
+        stores.transcripts,
+        stores.approvals,
+    )?)
 }
 
 pub(super) struct Workload {
@@ -165,15 +165,11 @@ impl Workload {
         let session = site.profile_at(&locator.to_string())?;
         let worker = FleetWorkerProfile::new(session.clone(), &site.binding.onion)?;
         let gate = Arc::new(ParkedTurn::default());
-        let host = Arc::new(SessionHost::open(
-            HostConfig::new(state.clone()),
-            Arc::new(Driver {
-                worker: site.binding.node.clone(),
-                transcripts: transcripts.clone(),
-                gate: gate.clone(),
-            }),
-            Arc::new(StoreTranscripts::new(TranscriptStore::new(&transcripts))),
-            Arc::new(MemoryApprovals::new()),
+        let host = Arc::new(production_session_host(
+            &state,
+            &transcripts,
+            &site.binding.node,
+            gate.clone(),
         )?);
         let owner = &trust.owner;
         let binding = VerifiedUserMembership {
@@ -254,19 +250,50 @@ impl Workload {
         Ok(())
     }
 
-    pub(super) async fn release(&self) -> TestResult {
+    pub(super) async fn release(
+        &self,
+        worker: &RemoteHarwness,
+        id: &harwness_sdk::SessionId,
+    ) -> TestResult {
         self.gate.release.notify_one();
-        tokio::time::timeout(WORKSPACE_BUDGET, self.gate.persisted.notified()).await?;
+        tokio::time::timeout(WORKSPACE_BUDGET, async {
+            loop {
+                if worker
+                    .sessions()
+                    .await?
+                    .iter()
+                    .any(|session| &session.id == id && session.state == "idle")
+                {
+                    return Ok::<(), harwness_sdk::SdkError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await??;
         Ok(())
     }
 
-    pub(super) fn transcript(
-        &self,
-        id: &harwness_sdk::SessionId,
-    ) -> TestResult<Vec<TranscriptRecord>> {
+    pub(super) fn head(&self, id: &harwness_sdk::SessionId) -> TestResult<u64> {
         let id = SessionId::try_from_str(id.as_str())?;
         let source = StoreTranscripts::new(TranscriptStore::new(&self.transcripts));
-        Ok(source.read_from(&id, 0, 10)?)
+        Ok(source.head(&id)?)
+    }
+
+    pub(super) fn has_answer(&self, id: &harwness_sdk::SessionId, exact: &str) -> TestResult<bool> {
+        let id = SessionId::try_from_str(id.as_str())?;
+        let source = StoreTranscripts::new(TranscriptStore::new(&self.transcripts));
+        Ok(source.read_from(&id, 0, 128)?.into_iter().any(|record| {
+            if record.kind != RecordKind::Item {
+                return false;
+            }
+            match serde_json::from_value::<TurnItem>(record.payload) {
+                Ok(TurnItem::AssistantMessage(message)) => message
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, ContentPart::Text { text } if text == exact)),
+                _ => false,
+            }
+        }))
     }
 }
 

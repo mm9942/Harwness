@@ -671,10 +671,11 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
             .collect::<Vec<_>>(),
         [Some(1), Some(1)]
     );
-    let first_session = RemoteHarwness::builder()
+    let first_sessions = RemoteHarwness::builder()
         .onion(&ctx, &first_workload.session)
         .connect()
-        .await?
+        .await?;
+    let first_session = first_sessions
         .create_session(Some("worker-one durable session"))
         .await?;
     let mut second_session = RemoteHarwness::builder()
@@ -704,7 +705,7 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
         workload::HOLD_PROMPT.into(),
         FleetTranscriptHead {
             generation: 0,
-            durable: 0,
+            durable: first_workload.head(first_session.id())?,
         },
     )?;
     let turn_receipt = turn.receipt().clone();
@@ -729,17 +730,13 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
     let receipt = FleetHandoverReceipt::parse(&std::fs::read_to_string(&saved)?)?;
     let reopened = new_context()?.fleet(&a_profile, Some(FLEET))?;
     assert_eq!(reopened.handover_outcome(&receipt).await?, committed);
-    assert!(first_workload.transcript(first_session.id())?.is_empty());
+    let answer = format!("worker-one processed {}", workload::HOLD_PROMPT);
+    assert!(!first_workload.has_answer(first_session.id(), &answer)?);
     adopt_both(&after, &operation, 2).await?;
-    first_workload.release().await?;
-    let original_work = first_workload.transcript(first_session.id())?;
-    assert_eq!(original_work.len(), 1);
-    assert!(
-        original_work[0]
-            .payload
-            .to_string()
-            .contains(&format!("worker-one processed {}", workload::HOLD_PROMPT))
-    );
+    first_workload
+        .release(&first_sessions, first_session.id())
+        .await?;
+    assert!(first_workload.has_answer(first_session.id(), &answer)?);
     let recovered_context = new_context()?;
     let original_receipts = recovered_context.fleet_receipts();
     assert_eq!(
@@ -816,7 +813,7 @@ async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
             &first_workload.session,
             &one.binding.onion,
             first_session.id(),
-            1,
+            first_workload.head(first_session.id())?,
         )
         .await?;
     let live_a = reopened.snapshot().await?;
