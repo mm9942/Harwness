@@ -46,6 +46,7 @@ async fn protected_stop_reports_the_native_join_verdict() -> TestResult {
             OnionPlane::Client,
             locator.clone(),
             LocatorGeneration::FIRST,
+            None,
             Some(scope.clone()),
         )?;
         let (_send, status) = watch::channel(ProtectedPublisherStatus::Publishing);
