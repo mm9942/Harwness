@@ -352,13 +352,21 @@ impl Session {
         if text.trim().is_empty() && images.is_empty() {
             return Err(SdkError::invalid("text", "must not be empty"));
         }
+        let token = self.assembly.admit_turn().map_err(SdkError::from_runtime)?;
+        if token.is_cancelled() {
+            return Err(SdkError::Turn {
+                detail: "the mounted worker attempt has ended".to_owned(),
+            });
+        }
         let refs = self.media.ingest(&images)?;
         // Reste eines früheren (etwa abgebrochenen) Turns gehören nicht in
         // diesen Bericht.
         let _stale = self.drain();
 
         let usage_before = self.root.total_usage().clone();
-        let token = CancelToken::new();
+        self.assembly
+            .check_embedded_transport()
+            .map_err(SdkError::from_runtime)?;
         self.cancel.arm(token.clone());
         let input = TurnInput::user(text)
             .with_images(refs)

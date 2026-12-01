@@ -214,6 +214,32 @@ fn retired() -> io::Error {
     )
 }
 
+impl WorkerIpcChannel {
+    /// Confirms startup on this broker's exact live attempt. The caller has
+    /// already bound the artifact and child to the operator's launch input.
+    ///
+    /// # Errors
+    /// The owner retired or cannot deliver the authenticated admission.
+    pub async fn admit_mounted_worker(
+        &mut self,
+        bundle: harw_agent_artifact::ArtifactDigest,
+        child: &str,
+    ) -> io::Result<()> {
+        super::worker_mount::read_mount_request(self).await?;
+        self.admit_operation()?;
+        let (broker, worker) = self
+            .operation
+            .process
+            .identities()
+            .map_err(io::Error::other)?;
+        let lease = self
+            .operation
+            .expires_at
+            .saturating_duration_since(Instant::now());
+        super::worker_mount::write_mount_grant(self, broker, worker, bundle, child, lease).await
+    }
+}
+
 impl<I: AsyncRead + Unpin> AsyncRead for WorkerIpcChannel<I> {
     fn poll_read(
         self: Pin<&mut Self>,

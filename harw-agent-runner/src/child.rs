@@ -46,12 +46,16 @@
 
 #[cfg(test)]
 use std::collections::BTreeSet;
+use std::future::{Future as _, poll_fn};
+use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use harw_agent_dsl::ir_v2::{Budget, Permissions};
 use harw_runtime::embedded::{EffectiveRights, RightsFlags};
+use harw_types::cancel::{CancelReason, CancelToken};
 #[cfg(test)]
 use harwness_sdk::Harwness;
 use harwness_sdk::{
@@ -101,16 +105,7 @@ pub fn run_child(ctx: RunnerContext, agent_id: &str) -> ExitCode {
 async fn run_child_transport(ctx: RunnerContext, agent_id: String) -> ExitCode {
     #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
     if ctx.args.child_protocol.as_deref() == Some(crate::brokered_child::BOOTSTRAP_PROTOCOL) {
-        return match crate::brokered_child::child_stream().await {
-            Ok(stream) => {
-                let (read, write) = tokio::io::split(stream);
-                run_child_async(ctx, agent_id, read, write, true).await
-            }
-            Err(error) => {
-                eprintln!("harw-agent-runner: worker broker setup: {error}");
-                ExitCode::FAILURE
-            }
-        };
+        return run_brokered_worker(ctx, agent_id).await;
     }
     if ctx.args.child_protocol.as_deref() != Some("stdio") {
         eprintln!("harw-agent-runner: unsupported child transport");
@@ -122,8 +117,64 @@ async fn run_child_transport(ctx: RunnerContext, agent_id: String) -> ExitCode {
         tokio::io::stdin(),
         tokio::io::stdout(),
         false,
+        None,
     )
     .await
+}
+
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+async fn run_brokered_worker(mut ctx: RunnerContext, agent_id: String) -> ExitCode {
+    use harw_runtime::deployment::{TransportProfile, worker_mount::MountedWorkerIpc};
+
+    let required = ctx.configured_transport == Some(TransportProfile::LocalBroker);
+    let result = async {
+        if required {
+            harw_node_transport::workload_ipc::verify_worker_isolation()?;
+        }
+        crate::brokered_child::child_stream().await
+    }
+    .await;
+    let refused = |error: &dyn std::fmt::Display| {
+        eprintln!("harw-agent-runner: worker broker setup: {error}");
+        ExitCode::FAILURE
+    };
+    let stream = match result {
+        Ok(stream) => stream,
+        Err(error) => return refused(&error),
+    };
+    if required {
+        let link = match stream.into_isolated_owner_link() {
+            Ok(link) => link,
+            Err(error) => return refused(&error),
+        };
+        let mounted = match MountedWorkerIpc::receive(
+            link,
+            *ctx.agent.digest(),
+            &agent_id,
+            crate::brokered_child::SETUP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(mounted) => mounted,
+            Err(error) => return refused(&error),
+        };
+        let agent = match ctx
+            .agent
+            .as_ref()
+            .clone()
+            .with_worker_mount(mounted.evidence())
+        {
+            Ok(agent) => agent,
+            Err(error) => return refused(&error),
+        };
+        ctx.agent = Arc::new(agent);
+        let cancellation = mounted.cancellation();
+        let (read, write) = tokio::io::split(mounted);
+        run_child_async(ctx, agent_id, read, write, true, Some(cancellation)).await
+    } else {
+        let (read, write) = tokio::io::split(stream);
+        run_child_async(ctx, agent_id, read, write, true, None).await
+    }
 }
 
 async fn run_child_async(
@@ -132,6 +183,7 @@ async fn run_child_async(
     input: impl AsyncRead + Unpin + Send + 'static,
     output: impl AsyncWrite + Unpin + Send + 'static,
     wait_for_handoff: bool,
+    mount_cancellation: Option<CancelToken>,
 ) -> ExitCode {
     let Some(child_ir) = ctx.agent.agent_ir(&agent_id).cloned() else {
         eprintln!("harw-agent-runner: unknown child agent id '{agent_id}' in this bundle");
@@ -250,96 +302,121 @@ async fn run_child_async(
     // this can only narrow further.
     ctx.agent = Arc::new(selected.with_rights(rights));
     let approvals = Arc::new(RelayApprovals::new(outbound_tx.clone()));
-    let harwness = match ctx.builder().and_then(|builder| {
-        let builder = builder.mode(mode).approval_handler_arc(approvals.clone());
-        let builder = if auto_approve {
-            builder.approval_policy(ApprovalPolicy::FullAccess)
-        } else {
-            builder
-        };
-        builder.build().map_err(crate::error::RunnerError::from)
-    }) {
-        Ok(harwness) => harwness,
-        Err(error) => {
-            // `approvals` holds a sender too; the writer only ends once
-            // every sender is gone.
-            drop(approvals);
-            return fail_with(
-                outbound_tx,
-                writer,
-                format!("failed to build the child session: {error}"),
-            )
-            .await;
-        }
-    };
-    let opened = match continue_from.as_deref() {
-        Some(token) => match token.parse::<harwness_sdk::SessionId>() {
-            Ok(id) => harwness.resume(&id).await,
-            Err(error) => Err(error),
-        },
-        None => harwness.session(),
-    };
-    let mut session = match opened {
-        Ok(session) => session,
-        Err(error) => {
-            drop(harwness);
-            drop(approvals);
-            let what = if continue_from.is_some() {
-                "resume"
-            } else {
-                "start"
-            };
-            return fail_with(
-                outbound_tx,
-                writer,
-                format!("failed to {what} the child session: {error}"),
-            )
-            .await;
-        }
-    };
-
-    let mut events = session.events();
-    let event_forwarder = {
-        let outbound_tx = outbound_tx.clone();
-        tokio::spawn(async move {
-            while let Some(event) = events.next().await {
-                if outbound_tx
-                    .send(ChildToParent::Event {
-                        sdk_event: translate_event(&event),
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-    };
-
-    let turn_text = if let Some(context) = &context {
-        format!("{task}\n\n{context}")
-    } else {
-        task
-    };
-    let cancel_handle = session.cancel_handle();
-    // Reuses the same `stdin` the handshake loop read from — a second,
-    // independent reader over the same fd would race it for bytes.
     let (turn_done, done) = oneshot::channel();
+    let (reader_started, started) = oneshot::channel();
+    let (legacy_cancel, legacy_ready) = oneshot::channel();
+    let mounted = mount_cancellation.is_some();
+    // The mounted reader owns the input during construction as well as the
+    // turn. Its first poll consumes any already buffered Cancel or EOF before
+    // allowing construction to start.
     let reader = {
         let outbound = outbound_tx.clone();
+        let approvals = Arc::clone(&approvals);
         tokio::spawn(async move {
-            let broken = tokio::select! {
-                biased;
-                broken = run_reader(&mut stdin, approvals, cancel_handle, outbound) => broken,
-                _ = done => false,
+            let cancellation = match mount_cancellation {
+                Some(token) => ChildCancellation::Mounted(token),
+                None => match legacy_ready.await {
+                    Ok(handle) => ChildCancellation::Legacy(handle),
+                    Err(_) => return (false, stdin),
+                },
             };
+            let broken = supervise_controls(
+                &mut stdin,
+                approvals,
+                cancellation,
+                outbound,
+                reader_started,
+                done,
+            )
+            .await;
             (broken, stdin)
         })
     };
 
-    let result = session.send(turn_text).await;
-    event_forwarder.abort();
+    let result = async {
+        if mounted {
+            started
+                .await
+                .map_err(|_| "worker control reader failed before startup".to_owned())?;
+        }
+        let build = move || {
+            ctx.builder()
+                .and_then(|builder| {
+                    let builder = builder.mode(mode).approval_handler_arc(approvals);
+                    let builder = if auto_approve {
+                        builder.approval_policy(ApprovalPolicy::FullAccess)
+                    } else {
+                        builder
+                    };
+                    builder.build().map_err(crate::error::RunnerError::from)
+                })
+                .map_err(|error| format!("failed to build the child session: {error}"))
+        };
+        let (harwness, mut session) = if mounted {
+            if continue_from.is_some() {
+                return Err("isolated worker has no persistent continuation store".to_owned());
+            }
+            // SDK/runtime constructors can block. Control I/O must continue
+            // independently, including on a current-thread async executor.
+            tokio::task::spawn_blocking(move || {
+                let harwness = build()?;
+                let session = harwness
+                    .session()
+                    .map_err(|error| format!("failed to start the child session: {error}"))?;
+                Ok::<_, String>((harwness, session))
+            })
+            .await
+            .map_err(|error| format!("worker construction failed: {error}"))??
+        } else {
+            let harwness = build()?;
+            let opened = match continue_from.as_deref() {
+                Some(token) => match token.parse::<harwness_sdk::SessionId>() {
+                    Ok(id) => harwness.resume(&id).await,
+                    Err(error) => Err(error),
+                },
+                None => harwness.session(),
+            };
+            let session = opened.map_err(|error| {
+                let action = if continue_from.is_some() {
+                    "resume"
+                } else {
+                    "start"
+                };
+                format!("failed to {action} the child session: {error}")
+            })?;
+            let _ = legacy_cancel.send(session.cancel_handle());
+            (harwness, session)
+        };
+
+        let mut events = session.events();
+        let event_forwarder = {
+            let outbound = outbound_tx.clone();
+            tokio::spawn(async move {
+                while let Some(event) = events.next().await {
+                    if outbound
+                        .send(ChildToParent::Event {
+                            sdk_event: translate_event(&event),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        let turn_text = match context {
+            Some(context) => format!("{task}\n\n{context}"),
+            None => task,
+        };
+        let result = session.send(turn_text).await;
+        event_forwarder.abort();
+        let _ = event_forwarder.await;
+        drop(session);
+        drop(harwness);
+        Ok::<_, String>(result)
+    }
+    .await;
     let _ = turn_done.send(());
-    let _ = event_forwarder.await;
     // The reader has relinquished the stream without losing buffered bytes.
     let Ok((protocol_broken, mut stdin)) = reader.await else {
         return fail_with(
@@ -349,8 +426,6 @@ async fn run_child_async(
         )
         .await;
     };
-    drop(session);
-    drop(harwness);
     if protocol_broken {
         drop(outbound_tx);
         let _ = writer.await;
@@ -358,8 +433,9 @@ async fn run_child_async(
     }
 
     let frame = match result {
-        Ok(report) => translate_turn_report(&report),
-        Err(error) => ChildToParent::Result {
+        Ok(Ok(report)) => translate_turn_report(&report),
+        Err(error) => return fail_with(outbound_tx, writer, error).await,
+        Ok(Err(error)) => ChildToParent::Result {
             status: ChildResultStatus::Failed,
             text: Some(error.to_string()),
             usage: ChildUsage::default(),
@@ -392,6 +468,43 @@ async fn fail_with(
     ExitCode::FAILURE
 }
 
+enum ChildCancellation {
+    Mounted(CancelToken),
+    Legacy(harwness_sdk::CancelHandle),
+}
+
+impl ChildCancellation {
+    fn cancel(&self, reason: CancelReason) {
+        match self {
+            Self::Mounted(token) => token.cancel(reason),
+            Self::Legacy(handle) => {
+                handle.cancel();
+            }
+        }
+    }
+}
+
+async fn supervise_controls(
+    stdin: &mut StdinFrames<impl AsyncRead + Unpin>,
+    approvals: Arc<RelayApprovals>,
+    cancellation: ChildCancellation,
+    outbound: mpsc::UnboundedSender<ChildToParent>,
+    started: oneshot::Sender<()>,
+    done: oneshot::Receiver<()>,
+) -> bool {
+    let mut read = pin!(run_reader(stdin, approvals, cancellation, outbound));
+    let initial_poll = poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+    let _ = started.send(());
+    match initial_poll {
+        Poll::Ready(broken) => broken,
+        Poll::Pending => tokio::select! {
+            biased;
+            broken = read => broken,
+            _ = done => false,
+        },
+    }
+}
+
 /// Drains the rest of `stdin` for `Answer`/`Cancel` frames that arrive while
 /// the turn runs, resolving pending approvals and cancelling the session.
 ///
@@ -402,7 +515,7 @@ async fn fail_with(
 async fn run_reader(
     stdin: &mut StdinFrames<impl AsyncRead + Unpin>,
     approvals: Arc<RelayApprovals>,
-    cancel: harwness_sdk::CancelHandle,
+    cancel: ChildCancellation,
     outbound: mpsc::UnboundedSender<ChildToParent>,
 ) -> bool {
     loop {
@@ -413,7 +526,7 @@ async fn run_reader(
                     continue;
                 }
                 Ok(ParentToChild::Cancel) => {
-                    cancel.cancel();
+                    cancel.cancel(CancelReason::Parent);
                     return false;
                 }
                 Ok(_) | Err(_) => {
@@ -421,13 +534,13 @@ async fn run_reader(
                 }
             },
             Ok(None) | Err(FrameReadError::Io(_)) => {
-                cancel.cancel();
+                cancel.cancel(CancelReason::LeaseLost);
                 return false;
             }
             Err(error) => format!("{error}; child cancelled"),
         };
         let _ = outbound.send(ChildToParent::Error { message });
-        cancel.cancel();
+        cancel.cancel(CancelReason::LeaseLost);
         return true;
     }
 }
@@ -801,6 +914,63 @@ mod tests {
             .build()?
             .session()?;
         Ok(session)
+    }
+
+    #[tokio::test]
+    async fn worker_reader_latches_queued_cancel_before_first_send() -> TestResult {
+        use harw_types::cancel::CancelToken;
+        let (read, mut owner) = tokio::io::duplex(256);
+        owner
+            .write_all(encode_line(&ParentToChild::Cancel)?.as_bytes())
+            .await?;
+        let token = CancelToken::new();
+        let (outbound, _) = mpsc::unbounded_channel();
+        let approvals = Arc::new(RelayApprovals::new(outbound.clone()));
+        let mut frames = FrameReader::new(BufReader::new(read));
+        let (ready, opened) = oneshot::channel();
+        let (_finish, done) = oneshot::channel();
+        let cancellation = ChildCancellation::Mounted(token.clone());
+        supervise_controls(&mut frames, approvals, cancellation, outbound, ready, done).await;
+        opened.await?;
+        assert!(
+            token.is_cancelled(),
+            "cancel must latch before building the session"
+        );
+        assert!(
+            token.child().is_cancelled(),
+            "the first turn inherits a retired attempt"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_reader_retires_while_construction_is_blocked() -> TestResult {
+        use harw_types::cancel::CancelToken;
+        let (read, owner) = tokio::io::duplex(256);
+        let token = CancelToken::new();
+        let (outbound, _) = mpsc::unbounded_channel();
+        let approvals = Arc::new(RelayApprovals::new(outbound.clone()));
+        let (ready, opened) = oneshot::channel();
+        let (_finish, done) = oneshot::channel();
+        let cancellation = ChildCancellation::Mounted(token.clone());
+        let reader = tokio::spawn(async move {
+            let mut frames = FrameReader::new(BufReader::new(read));
+            supervise_controls(&mut frames, approvals, cancellation, outbound, ready, done).await
+        });
+        opened.await?;
+        let (building, started) = oneshot::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let construction = tokio::task::spawn_blocking(move || {
+            let _ = building.send(());
+            stalled.recv_timeout(std::time::Duration::from_secs(2))
+        });
+        started.await?;
+        drop(owner);
+        tokio::time::timeout(std::time::Duration::from_secs(1), token.cancelled()).await?;
+        release.send(())?;
+        construction.await??;
+        assert!(!reader.await?);
+        Ok(())
     }
 
     #[tokio::test]

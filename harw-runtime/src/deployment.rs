@@ -26,6 +26,8 @@ pub mod cloud_compile_handoff;
 pub mod cloud_placement;
 #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
 pub mod worker_ipc;
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+pub mod worker_mount;
 
 /// Ein montierbarer Dienst, grob nach Autoritätsklasse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -325,6 +327,24 @@ pub fn admit_local_embedded_transport(
     configured: Option<TransportProfile>,
 ) -> RuntimeResult<()> {
     require_local_mount(selected_transport(manifest, configured)?)
+}
+
+/// Verifies an embedded artifact and its actual bound mount at a factory.
+///
+/// # Errors
+/// The profile is unavailable or has no live evidence for this artifact.
+pub fn admit_embedded_agent_transport(
+    agent: Option<&crate::EmbeddedAgent>,
+    configured: Option<TransportProfile>,
+) -> RuntimeResult<()> {
+    let selected = selected_transport(agent.and_then(crate::EmbeddedAgent::transport), configured)?;
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if selected == Some(TransportProfile::LocalBroker)
+        && agent.is_some_and(crate::EmbeddedAgent::has_worker_mount)
+    {
+        return Ok(());
+    }
+    require_local_mount(selected)
 }
 
 #[cfg(test)]

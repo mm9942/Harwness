@@ -10,7 +10,7 @@ description = "Layer A remote node transport: mutually authenticated node channe
 
 [features]
 # Independently provisioned, Linux-only worker IPC.
-workload-ipc = []
+workload-ipc = ["dep:rustix"]
 
 # Every external crate below is already in the workspace `Cargo.lock` at
 # exactly the version named here; this crate adds no package and no new C
@@ -50,6 +50,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = "2"
 tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "time", "io-util", "sync", "macros"] }

@@ -569,6 +569,62 @@ fn requirements_and_startup_refuse_unknown_child_transport() -> TestResult {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+#[test]
+fn required_worker_checks_isolation_instead_of_dispatching_a_local_session() -> TestResult {
+    use harw_agent_artifact::TransportProfile;
+    let name = "brokerleaf";
+    let definition = worker_definition(name);
+    let (_source, env) = home_with(&[(name, &definition)])?;
+    let mut compiler = Compiler::new(
+        env,
+        CompilerOptions {
+            transport_profile: Some(TransportProfile::LocalBroker),
+            ..CompilerOptions::default()
+        },
+    )?;
+    let artifact = compiler
+        .compile_input(&AgentInput::Name(name.to_owned()))?
+        .artifact;
+    let out = tempfile::tempdir()?;
+    let exe = build_agent_binary(out.path(), name, &artifact)?;
+    let mut command = Command::new(exe);
+    command.env("HARW_EMBEDDED_TRANSPORT_PROFILE", "local-broker");
+    let isolated = run_command_with_timeout(
+        command.args([
+            "--child",
+            "acme.agent.brokerleaf@1",
+            "--child-protocol",
+            "local-broker-v1",
+            "--offline-echo",
+        ]),
+        out.path(),
+        SHORT_TIMEOUT,
+    )?;
+    assert_ne!(isolated.code, Some(0));
+    assert!(
+        isolated.stderr.contains("worker kernel isolation"),
+        "{}",
+        isolated.stderr
+    );
+    assert!(isolated.stdout.is_empty());
+    let mut command = Command::new(out.path().join(name));
+    command.env("HARW_EMBEDDED_TRANSPORT_PROFILE", "local-broker");
+    let direct = run_command_with_timeout(
+        command.args(["--offline-echo", "test"]),
+        out.path(),
+        SHORT_TIMEOUT,
+    )?;
+    assert_ne!(direct.code, Some(0));
+    assert!(
+        direct.stderr.contains("no authenticated mount"),
+        "{}",
+        direct.stderr
+    );
+    assert!(direct.stdout.is_empty());
+    Ok(())
+}
+
 #[test]
 fn requirements_rejects_the_same_inconsistent_artifacts_as_startup() -> TestResult {
     use harw_agent_artifact::{AgentInput as BundleAgent, ArtifactBuilder, Bundle, BundleBuilder};

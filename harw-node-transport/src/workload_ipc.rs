@@ -52,6 +52,9 @@ pub enum WorkloadIpcError {
     /// The two sides must carry independent ephemeral identities.
     #[error("workload IPC endpoint identities must be distinct")]
     Pin,
+    /// Worker process did not prove the required local isolation.
+    #[error("worker kernel isolation or private bootstrap is unavailable")]
+    Isolation,
     /// The configured deadline is outside the IPC policy bounds.
     #[error("invalid workload IPC handshake deadline")]
     Deadline,
@@ -182,6 +185,7 @@ impl WorkloadIpcIdentity {
         )?;
         let (peer, io) = server.accept_workload(io).await?;
         Ok(WorkloadIpc {
+            local: self.pin.node_id,
             peer,
             kernel_peer: Some(expected),
             io,
@@ -210,6 +214,7 @@ impl WorkloadIpcIdentity {
             NodeTransportClient::secure_workload(io, &self.local, &pin.node_id, &pins, timeout)
                 .await?;
         Ok(WorkloadIpc {
+            local: self.pin.node_id,
             peer,
             kernel_peer: credentials
                 .pid()
@@ -239,6 +244,7 @@ impl WorkloadIpcIdentity {
             NodeTransportClient::secure_workload(io, &self.local, &pin.node_id, &pins, timeout)
                 .await?;
         Ok(WorkloadIpc {
+            local: self.pin.node_id,
             peer,
             kernel_peer: Some(expected),
             io,
@@ -249,12 +255,19 @@ impl WorkloadIpcIdentity {
 /// An admitted encrypted stream with its observed kernel and runtime peer.
 /// The caller still owns job lifetime, revocation and application framing.
 pub struct WorkloadIpc<I> {
+    local: NodeId,
     peer: AuthenticatedPeer,
     kernel_peer: Option<KernelPeer>,
     io: I,
 }
 
 impl<I> WorkloadIpc<I> {
+    /// Local ephemeral identity on this exact connection.
+    #[must_use]
+    pub fn local_node_id(&self) -> &NodeId {
+        &self.local
+    }
+
     /// Runtime identity authenticated on this stream.
     #[must_use]
     pub fn peer(&self) -> &AuthenticatedPeer {
@@ -265,6 +278,103 @@ impl<I> WorkloadIpc<I> {
     #[must_use]
     pub fn kernel_peer(&self) -> Option<KernelPeer> {
         self.kernel_peer
+    }
+}
+
+/// Verifies the worker's kernel context before reading its protected pipe.
+/// A namespace-local UID zero can map to a nonroot operator outside it.
+///
+/// # Errors
+/// The process has no narrow rootless UID mapping, pipe, or readonly cwd.
+pub fn verify_worker_isolation() -> Result<(), WorkloadIpcError> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
+    let euid = rustix::process::geteuid().as_raw();
+    let mapped = uid_map.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(len))) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return None;
+        };
+        let offset = euid.checked_sub(inside)?;
+        (offset < len && len < u32::MAX)
+            .then(|| outside.checked_add(offset))
+            .flatten()
+    });
+    let stdin = std::fs::metadata("/proc/self/fd/0")?;
+    let restricted = rustix::fs::statvfs(".")
+        .map(|stat| stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY));
+    if mapped.is_none_or(|uid| uid == 0 || uid == u32::MAX)
+        || !stdin.file_type().is_fifo()
+        || restricted != Ok(true)
+    {
+        return Err(WorkloadIpcError::Isolation);
+    }
+    Ok(())
+}
+
+/// The pinned workload link inside an isolated worker, with the broker's
+/// credentials observed by the kernel on that same Unix socket.
+pub struct IsolatedWorkloadIpcClient(WorkloadIpcClient);
+
+impl WorkloadIpcClient {
+    /// Requires that the owner is outside the worker PID namespace and that
+    /// its mapped UID matches the isolated worker's provisioned account.
+    ///
+    /// # Errors
+    /// The kernel context or exact socket credentials cannot be verified.
+    pub fn into_isolated_owner_link(self) -> Result<IsolatedWorkloadIpcClient, WorkloadIpcError> {
+        verify_worker_isolation()?;
+        let credentials = self.io.get_ref().0.peer_cred()?;
+        if credentials.pid().is_some_and(|pid| pid != 0)
+            || credentials.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err(WorkloadIpcError::Isolation);
+        }
+        Ok(IsolatedWorkloadIpcClient(self))
+    }
+}
+
+impl IsolatedWorkloadIpcClient {
+    /// Local ephemeral identity on the kernel-checked link.
+    #[must_use]
+    pub fn local_node_id(&self) -> &NodeId {
+        self.0.local_node_id()
+    }
+
+    /// Exact broker identity authenticated on the kernel-checked link.
+    #[must_use]
+    pub fn peer(&self) -> &AuthenticatedPeer {
+        self.0.peer()
+    }
+}
+
+impl AsyncRead for IsolatedWorkloadIpcClient {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for IsolatedWorkloadIpcClient {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
 
