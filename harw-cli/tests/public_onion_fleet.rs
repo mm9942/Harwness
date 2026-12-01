@@ -25,18 +25,23 @@ use harw_node_transport::{
 use harw_onion::{OnionClient, OnionClientConfig, OnionError, OnionServer, OnionServerConfig};
 use harwness_sdk::fleet::{
     FleetClient, FleetCoordinator, FleetError, FleetHandover, FleetHandoverOutcome,
-    FleetHandoverReceipt, FleetOperationId, FleetSnapshot,
+    FleetHandoverReceipt, FleetOperationId, FleetSnapshot, FleetTranscriptHead, FleetTurnOutcome,
 };
 use harwness_sdk::prelude::BoxFuture;
-use harwness_sdk::{ConnectionProfile, NodeContext, NodeCredentials, SigningError};
-use tokio::sync::oneshot;
+use harwness_sdk::{ConnectionProfile, NodeContext, NodeCredentials, RemoteHarwness, SigningError};
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[path = "public_onion_fleet/workload.rs"]
+mod workload;
+
 const FLEET: &str = "public-onion-fleet";
 const WORKER_EPOCH: NonZeroU64 = NonZeroU64::MIN;
 const PUBLICATION_BUDGET: Duration = Duration::from_secs(360);
+const SCENARIO_BUDGET: Duration = Duration::from_secs(1200);
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
 
 struct TestNode {
     local: LocalNode,
@@ -171,6 +176,10 @@ impl Site {
     }
 
     fn profile(&self) -> TestResult<ConnectionProfile> {
+        self.profile_at(&self.binding.onion)
+    }
+
+    fn profile_at(&self, onion: &str) -> TestResult<ConnectionProfile> {
         let key = self
             .node
             .local
@@ -185,7 +194,7 @@ impl Site {
                 "label": &self.binding.node,
                 "server_node_id": &self.binding.node,
                 "server_public_key_hex": key,
-                "onion": &self.binding.onion,
+                "onion": onion,
             })
             .to_string(),
         )?)
@@ -270,9 +279,8 @@ struct RunningSite {
 }
 
 impl RunningSite {
-    fn fleet(site: &Site, runtime: FleetRuntime, verifier: Arc<dyn NodeVerifier>) -> Self {
+    fn fleet(site: &Site, runtime: Arc<FleetRuntime>, verifier: Arc<dyn NodeVerifier>) -> Self {
         let (stop, retire) = oneshot::channel();
-        let runtime = Arc::new(runtime);
         let config = site.config.clone();
         let task = tokio::spawn(async move {
             serve_fleet_onion(runtime, config, verifier, async {
@@ -286,14 +294,66 @@ impl RunningSite {
         }
     }
 
-    async fn stop(mut self) -> TestResult {
+    fn request_stop(&mut self) {
         if let Some(retire) = self.stop.take() {
             let _ = retire.send(());
         }
-        if let Some(task) = self.task.take() {
-            task.await??;
+    }
+
+    async fn stop(&mut self) -> TestResult {
+        self.request_stop();
+        let result: TestResult = if let Some(task) = self.task.as_mut() {
+            match tokio::time::timeout(SHUTDOWN_BUDGET, &mut *task).await {
+                Ok(result) => result
+                    .map_err(Into::into)
+                    .and_then(|result| result.map_err(Into::into)),
+                Err(error) => {
+                    task.abort();
+                    let _ = task.await;
+                    Err(error.into())
+                }
+            }
+        } else {
+            Ok(())
+        };
+        self.task = None;
+        result
+    }
+}
+
+#[derive(Default)]
+struct RunningSites(Mutex<Vec<(String, RunningSite)>>);
+
+impl RunningSites {
+    async fn add(&self, name: &str, start: impl FnOnce() -> RunningSite) {
+        self.0.lock().await.push((name.into(), start()));
+    }
+
+    async fn stop(&self, name: &str) -> TestResult {
+        let mut sites = self.0.lock().await;
+        let index = sites
+            .iter()
+            .position(|(label, _)| label == name)
+            .ok_or("no running site with this name")?;
+        let result = sites[index].1.stop().await;
+        sites.remove(index);
+        result
+    }
+
+    async fn stop_all(&self) -> TestResult {
+        let mut sites = std::mem::take(&mut *self.0.lock().await);
+        for (_, site) in &mut sites {
+            site.request_stop();
         }
-        Ok(())
+        let mut failure = None;
+        for (name, mut site) in sites {
+            if let Err(error) = site.stop().await
+                && failure.is_none()
+            {
+                failure = Some(format!("stopping {name} failed: {error}"));
+            }
+        }
+        failure.map_or(Ok(()), |error| Err(error.into()))
     }
 }
 
@@ -305,8 +365,8 @@ impl Drop for RunningSite {
     }
 }
 
-async fn wait_for_publication(tor: &OnionClient, site: &Site) -> TestResult {
-    let locator = site.binding.onion.parse()?;
+async fn wait_for_publication(tor: &OnionClient, label: &str, onion: &str) -> TestResult {
+    let locator = onion.parse()?;
     tokio::time::timeout(PUBLICATION_BUDGET, async {
         loop {
             if tor.dial(&locator, Duration::from_secs(15)).await.is_ok() {
@@ -316,13 +376,7 @@ async fn wait_for_publication(tor: &OnionClient, site: &Site) -> TestResult {
         }
     })
     .await
-    .map_err(|_| {
-        format!(
-            "Onion publication did not become reachable for {}",
-            site.binding.node
-        )
-        .into()
-    })
+    .map_err(|_| format!("Onion publication did not become reachable for {label}").into())
 }
 
 fn hub_runtime(
@@ -331,28 +385,28 @@ fn hub_runtime(
     tor: Arc<OnionClient>,
     predecessor: Option<HubBinding>,
     signer: Arc<SurrenderKey>,
-) -> TestResult<FleetRuntime> {
+) -> TestResult<Arc<FleetRuntime>> {
     let store = HubStore::open(&site.journal, FLEET, &site.binding)?;
-    Ok(FleetRuntime::hub(
+    Ok(Arc::new(FleetRuntime::hub(
         store,
         FleetDialer::new(site.node.local.clone(), tor),
         trust,
         predecessor,
         signer,
-    )?)
+    )?))
 }
 
 fn worker_runtime(
     site: &Site,
     trust: Arc<ProvisionedTrust>,
     tor: Arc<OnionClient>,
-) -> TestResult<FleetRuntime> {
+) -> TestResult<Arc<FleetRuntime>> {
     let store = WorkerStore::open(&site.journal, FLEET, &site.binding)?;
-    Ok(FleetRuntime::worker(
+    Ok(Arc::new(FleetRuntime::worker(
         store,
         FleetDialer::new(site.node.local.clone(), tor),
         trust,
-    )?)
+    )?))
 }
 
 async fn grant(
@@ -457,10 +511,26 @@ async fn adopt_both(
     Ok(())
 }
 
-#[ignore = "requires live Tor publication and rendezvous for four private test identities"]
+#[ignore = "requires live Tor publication and rendezvous for independent test roles and session services"]
 #[tokio::test(flavor = "multi_thread")]
 async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -> TestResult {
     let root = tempfile::tempdir()?;
+    let running = Arc::new(RunningSites::default());
+    let mut scenario = tokio::spawn(run_scenario(root.path().to_path_buf(), running.clone()));
+    let result: TestResult = match tokio::time::timeout(SCENARIO_BUDGET, &mut scenario).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(error.into()),
+        Err(error) => {
+            scenario.abort();
+            let _ = scenario.await;
+            Err(error.into())
+        }
+    };
+    let shutdown = running.stop_all().await;
+    result.and(shutdown)
+}
+
+async fn run_scenario(root: PathBuf, running: Arc<RunningSites>) -> TestResult {
     let owner = TestNode::new("fleet-owner")?;
     let member = Member {
         tenant: "fleet-tenant".into(),
@@ -470,10 +540,10 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
         fingerprint: owner.fingerprint()?,
         issued_revision: 1,
     };
-    let a = Site::new(root.path(), "hub-a", Role::HubCandidate)?;
-    let b = Site::new(root.path(), "hub-b", Role::HubCandidate)?;
-    let one = Site::new(root.path(), "worker-one", Role::Worker)?;
-    let two = Site::new(root.path(), "worker-two", Role::Worker)?;
+    let a = Site::new(&root, "hub-a", Role::HubCandidate)?;
+    let b = Site::new(&root, "hub-b", Role::HubCandidate)?;
+    let one = Site::new(&root, "worker-one", Role::Worker)?;
+    let two = Site::new(&root, "worker-two", Role::Worker)?;
 
     let lose_confirmation = Arc::new(AtomicBool::new(false));
     let a_key = SurrenderKey::new(lose_confirmation.clone())?;
@@ -500,8 +570,8 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
     }
     let verifier = Arc::new(TranscriptWrappedVerifier::new(pins));
     let tor = Arc::new(OnionClient::launch(&OnionClientConfig::new(
-        root.path().join("dialer-state"),
-        root.path().join("dialer-cache"),
+        root.join("dialer-state"),
+        root.join("dialer-cache"),
     ))?);
     let a_start = HubBinding {
         endpoint: a.binding.clone(),
@@ -528,31 +598,55 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
             )?,
         )?;
     }
-    let a_running = RunningSite::fleet(
-        &a,
-        hub_runtime(&a, trust.clone(), tor.clone(), None, a_key.clone())?,
-        verifier.clone(),
-    );
-    let b_running = RunningSite::fleet(
-        &b,
-        hub_runtime(&b, trust.clone(), tor.clone(), Some(a_start), b_key)?,
-        verifier.clone(),
-    );
-    let one_running = RunningSite::fleet(
+    let a_runtime = hub_runtime(&a, trust.clone(), tor.clone(), None, a_key.clone())?;
+    let b_runtime = hub_runtime(&b, trust.clone(), tor.clone(), Some(a_start), b_key)?;
+    let one_runtime = worker_runtime(&one, trust.clone(), tor.clone())?;
+    let two_runtime = worker_runtime(&two, trust.clone(), tor.clone())?;
+    let first_workload = workload::Workload::publish(
+        &root,
         &one,
-        worker_runtime(&one, trust.clone(), tor.clone())?,
+        &one_runtime,
+        trust.clone(),
         verifier.clone(),
-    );
-    let two_running = RunningSite::fleet(
+        &running,
+    )
+    .await?;
+    let second_workload = workload::Workload::publish(
+        &root,
         &two,
-        worker_runtime(&two, trust.clone(), tor.clone())?,
+        &two_runtime,
+        trust.clone(),
         verifier.clone(),
-    );
+        &running,
+    )
+    .await?;
+    for (site, runtime) in [
+        (&a, a_runtime),
+        (&b, b_runtime),
+        (&one, one_runtime),
+        (&two, two_runtime),
+    ] {
+        running
+            .add(&site.binding.node, || {
+                RunningSite::fleet(site, runtime, verifier.clone())
+            })
+            .await;
+    }
+    let one_session = first_workload
+        .session
+        .onion_address()
+        .ok_or("Worker One session route missing")?;
+    let two_session = second_workload
+        .session
+        .onion_address()
+        .ok_or("Worker Two session route missing")?;
     tokio::try_join!(
-        wait_for_publication(&tor, &a),
-        wait_for_publication(&tor, &b),
-        wait_for_publication(&tor, &one),
-        wait_for_publication(&tor, &two),
+        wait_for_publication(&tor, &a.binding.node, &a.binding.onion),
+        wait_for_publication(&tor, &b.binding.node, &b.binding.onion),
+        wait_for_publication(&tor, &one.binding.node, &one.binding.onion),
+        wait_for_publication(&tor, &two.binding.node, &two.binding.onion),
+        wait_for_publication(&tor, "worker-one sessions", &one_session),
+        wait_for_publication(&tor, "worker-two sessions", &two_session),
     )?;
     let dialer = FleetDialer::new(owner.local.clone(), tor.clone());
     let mut revision = 1;
@@ -563,7 +657,12 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
 
     let a_profile = a.profile()?;
     let b_profile = b.profile()?;
-    let profiles = [a_profile.clone(), b_profile.clone()];
+    let profiles = [
+        a_profile.clone(),
+        b_profile.clone(),
+        first_workload.session.clone(),
+        second_workload.session.clone(),
+    ];
     let new_context = || -> TestResult<NodeContext> {
         Ok(NodeContext::new(owner.credentials()?, &profiles)?
             .with_existing_onion_client(tor.clone()))
@@ -580,8 +679,48 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
             .collect::<Vec<_>>(),
         [Some(1), Some(1)]
     );
+    let first_session = RemoteHarwness::builder()
+        .onion(&ctx, &first_workload.session)
+        .connect()
+        .await?
+        .create_session(Some("worker-one durable session"))
+        .await?;
+    let mut second_session = RemoteHarwness::builder()
+        .onion(&ctx, &second_workload.session)
+        .turn_timeout(Duration::from_secs(30))
+        .connect()
+        .await?
+        .create_session(Some("worker-two durable session"))
+        .await?;
+    let first_ref = first_session.session_ref();
+    let second_ref = second_session.session_ref();
+    assert_eq!(first_ref.source().node_id(), Some("worker-one"));
+    assert_eq!(second_ref.source().node_id(), Some("worker-two"));
+    let baseline_work = second_session.send("before hub transfer").await?;
+    assert_eq!(
+        baseline_work.text.as_deref(),
+        Some("worker-two processed before hub transfer")
+    );
+
+    let worker_one = before.select_worker(&snapshot, &first_workload.worker)?;
+    let placement = before
+        .resolve_hosted_turn(&worker_one, first_session.id())
+        .await?;
+    let mut turn = before.prepare_hosted_turn(
+        &placement,
+        FleetOperationId::new("durable-work-during-handover")?,
+        workload::HOLD_PROMPT.into(),
+        FleetTranscriptHead {
+            generation: 0,
+            durable: 0,
+        },
+    )?;
+    let turn_receipt = turn.receipt().clone();
+    let accepted = FleetTurnOutcome::Accepted { position: 0 };
+    assert_eq!(before.submit_hosted_turn(&mut turn).await?, accepted);
+    first_workload.parked().await?;
     let mut operation = prepare(&before, &snapshot, &a, &b, &member, "move-to-b")?;
-    let saved = root.path().join("original-handover-receipt.json");
+    let saved = root.join("original-handover-receipt.json");
     std::fs::write(&saved, operation.receipt().token()?)?;
     fence_and_surrender(&before, &mut operation).await?;
     assert_eq!(
@@ -598,28 +737,73 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
     let receipt = FleetHandoverReceipt::parse(&std::fs::read_to_string(&saved)?)?;
     let reopened = new_context()?.fleet(&a_profile, Some(FLEET))?;
     assert_eq!(reopened.handover_outcome(&receipt).await?, committed);
+    assert!(first_workload.transcript(first_session.id())?.is_empty());
     adopt_both(&after, &operation, 2).await?;
+    first_workload.release().await?;
+    let original_work = first_workload.transcript(first_session.id())?;
+    assert_eq!(original_work.len(), 1);
+    assert!(
+        original_work[0]
+            .payload
+            .to_string()
+            .contains(&format!("worker-one processed {}", workload::HOLD_PROMPT))
+    );
+    let recovered_context = new_context()?;
+    let original_receipts = recovered_context.fleet_receipts();
+    assert_eq!(
+        original_receipts
+            .hosted_turn(&first_workload.session, &turn_receipt)
+            .await?,
+        accepted,
+    );
+    assert!(
+        original_receipts
+            .hosted_turn(&second_workload.session, &turn_receipt)
+            .await
+            .is_err()
+    );
+    assert!(
+        after
+            .resolve_hosted_turn(&worker_one, first_session.id())
+            .await
+            .is_err()
+    );
+    let reopened_worker = RemoteHarwness::builder()
+        .onion(&recovered_context, &first_workload.session)
+        .connect()
+        .await?;
+    assert_eq!(
+        reopened_worker.attach_ref(&first_ref).await?.session_ref(),
+        first_ref
+    );
+    let more_work = second_session.send("after hub transfer").await?;
+    assert_eq!(
+        more_work.text.as_deref(),
+        Some("worker-two processed after hub transfer")
+    );
+    assert_eq!(more_work.remote_session(), Some(&second_ref));
 
     // Reopen the original role from disk with its new canonical predecessor.
     // The restarted publication and role transport retain the same exact pin.
-    a_running.stop().await?;
+    running.stop(&a.binding.node).await?;
     let current = after.snapshot().await?;
-    let a_return = RunningSite::fleet(
+    let a_runtime = hub_runtime(
         &a,
-        hub_runtime(
-            &a,
-            trust.clone(),
-            tor.clone(),
-            Some(HubBinding {
-                endpoint: b.binding.clone(),
-                generation: 2,
-                revision: current.membership_revision(),
-            }),
-            a_key,
-        )?,
-        verifier,
-    );
-    wait_for_publication(&tor, &a).await?;
+        trust.clone(),
+        tor.clone(),
+        Some(HubBinding {
+            endpoint: b.binding.clone(),
+            generation: 2,
+            revision: current.membership_revision(),
+        }),
+        a_key,
+    )?;
+    running
+        .add(&a.binding.node, || {
+            RunningSite::fleet(&a, a_runtime, verifier)
+        })
+        .await;
+    wait_for_publication(&tor, &a.binding.node, &a.binding.onion).await?;
     assert_eq!(reopened.handover_outcome(&receipt).await?, committed);
     let mut returning = prepare(&after, &current, &b, &a, &member, "move-back-to-a")?;
     fence_and_surrender(&after, &mut returning).await?;
@@ -640,11 +824,5 @@ async fn public_onion_fleet_recovers_commits_and_moves_back_with_two_workers() -
         reopened.handover_outcome(&receipt).await,
         Err(FleetError::Denied)
     );
-    tokio::try_join!(
-        a_return.stop(),
-        b_running.stop(),
-        one_running.stop(),
-        two_running.stop()
-    )?;
     Ok(())
 }
