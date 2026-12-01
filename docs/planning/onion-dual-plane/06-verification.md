@@ -19,4 +19,4 @@ Run cargo fmt --all -- --check; cargo test --locked -p harw-onion --no-default-f
 
 Rotation adds a three-publisher maximum, authenticated candidate probes, signed continuity, durable receipts, stale/retired generation refusal and crash-injection gates in 09-rotation-integration.md. Source-implemented is not verified. Do not execute legacy onion-rotate for rollout.
 
-E2EE EE-00..11: detailed design added; inventory incomplete; draft wire shape implementation tracked in 14-e2ee-delivery-gates.md; no live encryption path added.
+E2EE EE-00..11: detailed design added; inventory incomplete; EE-01 pure header shape and six tests source-implemented/unverified in harw-protocol/src/e2ee.rs; EE-02..11 planned; no live encryption path added.
