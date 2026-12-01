@@ -527,7 +527,8 @@ impl ContextProvider for WorkbenchContextProvider {
     }
 
     fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
-        Some(&[ContextOutput::legacy(WORKBENCH_CONTEXT_NAMESPACE)])
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy(WORKBENCH_CONTEXT_NAMESPACE)];
+        Some(OUTPUTS)
     }
 
     fn context_revision(&self, request: &ContextReadRequest<'_>) -> ContextSourceRevision {

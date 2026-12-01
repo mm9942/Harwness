@@ -5961,10 +5961,11 @@ impl ContextProvider for MemoryFactsContextProvider {
     }
 
     fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
-        Some(&[
+        const OUTPUTS: &[ContextOutput] = &[
             ContextOutput::legacy("memory.facts.preferences"),
             ContextOutput::legacy("memory.files.known"),
-        ])
+        ];
+        Some(OUTPUTS)
     }
 
     fn read_context<'a>(

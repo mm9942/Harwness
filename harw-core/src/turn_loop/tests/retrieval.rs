@@ -39,7 +39,8 @@ impl ContextProvider for VersionedContext {
     }
 
     fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
-        Some(&[ContextOutput::legacy(LABEL)])
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy(LABEL)];
+        Some(OUTPUTS)
     }
 
     fn context_revision(&self, _: &ContextReadRequest<'_>) -> ContextSourceRevision {

@@ -61,7 +61,8 @@ impl ContextProvider for PinnedPlanContextProvider {
     }
 
     fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
-        Some(&[ContextOutput::legacy(PINNED_PLAN_NAMESPACE)])
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy(PINNED_PLAN_NAMESPACE)];
+        Some(OUTPUTS)
     }
 
     fn context_revision(&self, _request: &ContextReadRequest<'_>) -> ContextSourceRevision {
