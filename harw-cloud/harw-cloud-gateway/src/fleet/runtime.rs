@@ -186,6 +186,10 @@ impl FleetRuntime {
         }
     }
 
+    pub(super) fn has_current_worker_authority(&self) -> bool {
+        matches!(&self.authority, Authority::Worker(_)) && self.trust.role_is_current()
+    }
+
     fn fleet(&self) -> &str {
         match &self.authority {
             Authority::Hub { store, .. } => store.fleet(),

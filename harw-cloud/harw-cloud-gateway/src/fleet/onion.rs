@@ -97,7 +97,7 @@ pub fn start_hosted_worker_control(
     verifier: Arc<dyn NodeVerifier>,
     limits: OnionAggregateLimits,
 ) -> std::result::Result<OnionSupervisor, OnionError> {
-    if runtime.local().role != Role::Worker {
+    if !runtime.has_current_worker_authority() {
         return Err(OnionError::Identity(
             "Fleet control publisher requires a Worker role",
         ));

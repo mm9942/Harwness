@@ -23,7 +23,7 @@ impl ManagedOnionRollover {
                 generation,
                 lifetime,
                 _permit,
-            } = self.dedicated(b"terminal", deadline, cancellation).await?;
+            } = Box::pin(self.dedicated(b"terminal", deadline, cancellation)).await?;
             let connection =
                 super::super::finish_terminal(client, peer, Some(generation), cancellation).await?;
             require_live(&lifetime)?;
@@ -45,9 +45,7 @@ impl ManagedOnionRollover {
                 generation,
                 lifetime,
                 _permit,
-            } = self
-                .dedicated(b"operator-command", deadline, cancellation)
-                .await?;
+            } = Box::pin(self.dedicated(b"operator-command", deadline, cancellation)).await?;
             let connection =
                 super::super::finish_operator_command(client, peer, Some(generation), cancellation)
                     .await?;
