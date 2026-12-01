@@ -73,6 +73,18 @@ impl ProtectedOnionNetwork {
     pub fn is_current(&self) -> bool {
         !self.lifetime.is_cancelled()
     }
+
+    /// Gives one role independent withdrawal of its exact network generation.
+    /// Retiring the physical generation still retires all of its role leases.
+    pub fn role_lease(&self) -> (ProtectedOnionNetworkOwner, Self) {
+        let lifetime = self.lifetime.child_token();
+        let lease = Self {
+            generation: self.generation,
+            protector: Arc::clone(&self.protector),
+            lifetime: lifetime.clone(),
+        };
+        (ProtectedOnionNetworkOwner(lifetime), lease)
+    }
 }
 
 /// A pending publisher and outbound role bound to the same physical lease
@@ -164,8 +176,11 @@ impl ProtectedOnionRole {
         )
         .await?;
         if !server.publication().is_live() {
-            stop_within_budget(server).await;
-            return Err(OnionError::RelayNetworkRetired);
+            return Err(if stop_within_budget(server).await {
+                OnionError::RelayNetworkRetired
+            } else {
+                OnionError::TeardownUnconfirmed
+            });
         }
         let publication = server.publication().clone();
         let network_generation = network.generation();
@@ -413,9 +428,7 @@ impl ProtectedOnionPublisher {
         self.scope.cancel();
         if let Some(task) = &mut self.task {
             if !matches!(task.await, Ok(true)) {
-                return Err(OnionError::Service(
-                    "protected publisher teardown unconfirmed".into(),
-                ));
+                return Err(OnionError::TeardownUnconfirmed);
             }
         }
         self.task.take();
@@ -485,9 +498,10 @@ async fn supervise(
 }
 
 async fn stop_within_budget(server: OnionServer) -> bool {
-    tokio::time::timeout(WITHDRAWAL_TIMEOUT, server.stop_and_join())
-        .await
-        .is_ok()
+    matches!(
+        tokio::time::timeout(WITHDRAWAL_TIMEOUT, server.join_shutdown()).await,
+        Ok(true)
+    )
 }
 
 #[cfg(test)]

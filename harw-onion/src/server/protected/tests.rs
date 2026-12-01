@@ -18,6 +18,54 @@ impl RelaySocketProtector for CountProtection {
     }
 }
 
+#[test]
+fn withdrawing_one_role_lease_preserves_its_physical_generation_and_siblings() {
+    let (physical_owner, physical) =
+        ProtectedOnionNetworkOwner::new(NonZeroU64::MIN, Arc::new(CountProtection::default()));
+    let (first_owner, first) = physical.role_lease();
+    let (_second_owner, second) = physical.role_lease();
+    assert_eq!(first.generation(), second.generation());
+    first_owner.retire();
+    assert!(!first.is_current());
+    assert!(physical.is_current());
+    assert!(second.is_current());
+    physical_owner.retire();
+    assert!(!second.is_current());
+}
+
+#[tokio::test]
+async fn protected_stop_reports_the_native_join_verdict() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let config = OnionServerConfig::new(dir.path().join("state"), dir.path().join("cache"));
+    let locator = OnionServer::provision_identity(&config)?;
+    for confirmed in [false, true] {
+        let scope = CancellationToken::new();
+        let (_publication_owner, publication) = crate::publication::PublicationOwner::new_scoped(
+            OnionServiceId::new("test-role")?,
+            OnionPlane::Client,
+            locator.clone(),
+            LocatorGeneration::FIRST,
+            Some(scope.clone()),
+        )?;
+        let (_send, status) = watch::channel(ProtectedPublisherStatus::Publishing);
+        let publisher = ProtectedOnionPublisher {
+            publication,
+            network_generation: NonZeroU64::MIN,
+            status,
+            scope: scope.clone(),
+            task: Some(tokio::spawn(async move { confirmed })),
+        };
+        let outcome = publisher.stop_and_join().await;
+        if confirmed {
+            outcome?;
+        } else {
+            assert!(matches!(outcome, Err(OnionError::TeardownUnconfirmed)));
+        }
+        assert!(scope.is_cancelled());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn wrong_saved_identity_fails_before_protected_relay_bootstrap() -> TestResult {
     let dir = tempfile::tempdir()?;

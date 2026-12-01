@@ -119,10 +119,14 @@ impl OnionServerConfig {
 struct PublisherRuntime(Option<tokio::runtime::Runtime>);
 
 impl PublisherRuntime {
-    async fn stop_and_join(&mut self) {
+    async fn stop_and_join(&mut self) -> bool {
         if let Some(runtime) = self.0.take() {
             // Runtime::drop waits for Arti's tasks and the state/cache leases.
-            let _ = tokio::task::spawn_blocking(move || drop(runtime)).await;
+            tokio::task::spawn_blocking(move || drop(runtime))
+                .await
+                .is_ok()
+        } else {
+            true
         }
     }
 }
@@ -246,6 +250,25 @@ impl LaunchNetwork {
             #[cfg(all(unix, feature = "protected-service"))]
             Self::Protected { .. } => Some(protected::WITHDRAWAL_TIMEOUT),
         }
+    }
+
+    async fn failed_launch(
+        &self,
+        error: OnionError,
+        cleanup: impl Future<Output = bool>,
+    ) -> OnionError {
+        if let Some(budget) = self.shutdown_budget() {
+            if !matches!(tokio::time::timeout(budget, cleanup).await, Ok(true)) {
+                tracing::warn!(
+                    stage = ?error.stage(),
+                    "protected publisher startup cleanup unconfirmed"
+                );
+                return OnionError::TeardownUnconfirmed;
+            }
+        } else {
+            cleanup.await;
+        }
+        error
     }
 
     #[cfg(all(unix, feature = "protected-service"))]
@@ -384,7 +407,16 @@ impl OnionServer {
         let mut runtime = PublisherRuntime(Some(runtime));
         let client = {
             let _entered = handle.enter();
-            network.client(&config)?
+            network.client(&config)
+        };
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                if network.shutdown_budget().is_none() {
+                    return Err(error);
+                }
+                return Err(network.failed_launch(error, runtime.stop_and_join()).await);
+            }
         };
 
         let mut tasks = TaskGuard::default();
@@ -425,39 +457,54 @@ impl OnionServer {
                     }
                     tasks.stop_and_join().await;
                     drop(client);
-                    runtime.stop_and_join().await;
+                    runtime.stop_and_join().await
                 };
-                if let Some(budget) = network.shutdown_budget() {
-                    if tokio::time::timeout(budget, cleanup).await.is_err() {
-                        tracing::warn!(stage = ?error.stage(), "protected publisher startup cleanup unconfirmed");
-                    }
-                } else {
-                    cleanup.await;
-                }
-                return Err(error);
+                return Err(network.failed_launch(error, cleanup).await);
             }
         };
-        let hsid = service
-            .onion_address()
-            .ok_or_else(|| OnionError::Service("onion service has no address".to_owned()))?;
-        let locator =
-            OnionLocator::new(&hsid.display_unredacted().to_string(), config.virtual_port)?;
-        if let Some(expected) = &config.expected_locator {
-            identity::require_match(expected, &locator)?;
-        }
+        let setup = (|| {
+            let hsid = service
+                .onion_address()
+                .ok_or_else(|| OnionError::Service("onion service has no address".to_owned()))?;
+            let locator =
+                OnionLocator::new(&hsid.display_unredacted().to_string(), config.virtual_port)?;
+            if let Some(expected) = &config.expected_locator {
+                identity::require_match(expected, &locator)?;
+            }
 
-        let (publication_owner, publication) = PublicationOwner::new_scoped(
-            id, plane, locator, locator_generation,
+            let (publication_owner, publication) = PublicationOwner::new_scoped(
+                id,
+                plane,
+                locator,
+                locator_generation,
+                #[cfg(all(unix, feature = "protected-service"))]
+                network.lifetime(),
+            )?;
             #[cfg(all(unix, feature = "protected-service"))]
-            network.lifetime(),
-        )?;
-        #[cfg(all(unix, feature = "protected-service"))]
-        if let LaunchNetwork::Protected { outbound, .. } = &network {
-            let PublisherClient::Protected(client) = &client else {
-                return Err(OnionError::RelayNetworkUnavailable);
-            };
-            outbound.attach(client, &publication)?;
-        }
+            if let LaunchNetwork::Protected { outbound, .. } = &network {
+                let PublisherClient::Protected(client) = &client else {
+                    return Err(OnionError::RelayNetworkUnavailable);
+                };
+                outbound.attach(client, &publication)?;
+            }
+            Ok((publication_owner, publication))
+        })();
+        let (publication_owner, publication) = match setup {
+            Ok(publication) => publication,
+            Err(error) => {
+                if network.shutdown_budget().is_none() {
+                    return Err(error);
+                }
+                let cleanup = async move {
+                    drop(rend_requests);
+                    drop(service);
+                    tasks.stop_and_join().await;
+                    drop(client);
+                    runtime.stop_and_join().await
+                };
+                return Err(network.failed_launch(error, cleanup).await);
+            }
+        };
         let stream_slots = stream_slots(config.limits, reservation.as_deref());
         let live_streams = Arc::new(AtomicUsize::new(0));
         let ctx = Arc::new(AcceptCtx {
@@ -539,7 +586,11 @@ impl OnionServer {
     }
 
     /// Retire admission, close the accept loop and join this publisher runtime.
-    pub async fn stop_and_join(mut self) {
+    pub async fn stop_and_join(self) {
+        self.join_shutdown().await;
+    }
+
+    async fn join_shutdown(mut self) -> bool {
         self.publication_owner.retire();
         self.tasks.abort_all();
         if let Some(accept) = self.accept.as_mut() {
@@ -547,7 +598,7 @@ impl OnionServer {
             self.accept.take();
         }
         self.tasks.stop_and_join().await;
-        self.runtime.stop_and_join().await;
+        self.runtime.stop_and_join().await
     }
 
     /// Stops the service (same as dropping it).

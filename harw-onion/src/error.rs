@@ -78,6 +78,9 @@ pub enum OnionError {
     /// The exact protection and physical binding route was retired.
     #[error("the protected Onion relay network changed")]
     RelayNetworkRetired,
+    /// The role retired admission, but its publisher cleanup could not be verified.
+    #[error("protected Onion publisher teardown unconfirmed")]
+    TeardownUnconfirmed,
     /// The onion service failed.
     #[error("onion service: {0}")]
     Service(String),
@@ -102,7 +105,9 @@ impl OnionError {
             Self::Bootstrap(_) | Self::BootstrapTimeout(_) => OnionStage::Bootstrap,
             Self::Outdated => OnionStage::Compatibility,
             Self::Identity(_) => OnionStage::Identity,
-            Self::Service(_) | Self::ServiceCancelled => OnionStage::Service,
+            Self::Service(_) | Self::ServiceCancelled | Self::TeardownUnconfirmed => {
+                OnionStage::Service
+            }
             Self::Connect(_) | Self::ConnectTimeout(_) => OnionStage::Dial,
         }
     }

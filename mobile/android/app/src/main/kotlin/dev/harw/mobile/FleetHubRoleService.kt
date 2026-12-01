@@ -15,10 +15,10 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -27,10 +27,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.harw_mobile_ffi.MobileFleetHubCustody
 import uniffi.harw_mobile_ffi.MobileFleetHubOwner
+import uniffi.harw_mobile_ffi.MobileFleetHubOwnerException
 import uniffi.harw_mobile_ffi.MobileFleetHubPhase
 import uniffi.harw_mobile_ffi.MobileFleetHubReview
 import uniffi.harw_mobile_ffi.MobileFleetHubReviewKind
+import uniffi.harw_mobile_ffi.MobileFleetHubStart
 import uniffi.harw_mobile_ffi.MobileFleetHubStatus
 
 internal data class FleetRoleUiState(
@@ -46,10 +49,13 @@ internal data class FleetRoleUiState(
 /** Main-thread Android lifecycle owner. No source, action or credential is accepted from an Intent. */
 internal object FleetRoleSession {
     private val gate = FleetRoleLaunchGate()
+    // Own the role through native cleanup even if Android destroys its Service.
+    private val publicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutable = MutableStateFlow(FleetRoleUiState())
     val state = mutable.asStateFlow()
     private var selected: FleetRoleLaunchGate.Ticket? = null
     private var mounted: Mounted? = null
+    private var startControl: MobileFleetHubStart? = null
 
     private data class Mounted(val ticket: FleetRoleLaunchGate.Ticket, val owner: MobileFleetHubOwner, val scope: CoroutineScope)
 
@@ -69,7 +75,21 @@ internal object FleetRoleSession {
 
     fun claim(id: String?) = gate.claim(id)
 
-    fun active(ticket: FleetRoleLaunchGate.Ticket) = gate.owns(ticket) && !mutable.value.stopping
+    fun active(ticket: FleetRoleLaunchGate.Ticket) = gate.active(ticket)
+
+    fun ownPublication(work: suspend () -> Unit) {
+        publicationScope.launch { work() }
+    }
+
+    fun beginNativeStart(ticket: FleetRoleLaunchGate.Ticket, control: MobileFleetHubStart): Boolean {
+        if (!gate.beginNativeStart(ticket)) return false
+        startControl = control
+        return true
+    }
+
+    fun nativeStartReturned(ticket: FleetRoleLaunchGate.Ticket, owner: Boolean) {
+        check(gate.nativeStartReturned(ticket, owner))
+    }
 
     fun bind(ticket: FleetRoleLaunchGate.Ticket, owner: MobileFleetHubOwner, scope: CoroutineScope): Boolean {
         if (!active(ticket)) return false
@@ -95,16 +115,38 @@ internal object FleetRoleSession {
 
     fun stop(id: String? = selected?.id) {
         val ticket = selected ?: return
-        if (id != ticket.id || !gate.owns(ticket)) return
-        mutable.value = mutable.value.copy(stopping = true, status = null, review = null)
-        mounted?.takeIf { it.ticket === ticket }?.owner?.stopPublication()
+        if (id != ticket.id || !gate.requestStop(ticket)) return
+        mutable.value = mutable.value.copy(stopping = true, busy = false, status = null, review = null)
+        startControl?.cancel()
     }
 
-    fun finish(ticket: FleetRoleLaunchGate.Ticket, ended: MobileFleetHubPhase?, error: String?) {
-        if (!gate.retire(ticket.id)) return
+    fun finish(
+        ticket: FleetRoleLaunchGate.Ticket,
+        ended: MobileFleetHubPhase?,
+        error: String?,
+        completion: FleetRoleLaunchGate.Completion = FleetRoleLaunchGate.Completion.NO_NATIVE_OWNER,
+    ) {
+        if (!gate.finish(ticket, completion)) return
+        releasePublicationReferences()
         selected = null
-        mounted = null
         mutable.value = FleetRoleUiState(ended = ended, error = error)
+    }
+
+    fun teardownUnconfirmed(ticket: FleetRoleLaunchGate.Ticket) {
+        if (!gate.markUnconfirmed(ticket)) return
+        startControl?.cancel()
+        releasePublicationReferences()
+        mutable.value = FleetRoleUiState(
+            serviceRequested = true,
+            stopping = true,
+            ended = MobileFleetHubPhase.TEARDOWN_UNCONFIRMED,
+        )
+    }
+
+    private fun releasePublicationReferences() {
+        mounted = null
+        startControl?.destroy()
+        startControl = null
     }
 
     fun dismissReview() { mutable.value = mutable.value.copy(review = null) }
@@ -152,10 +194,11 @@ internal object FleetRoleSession {
 }
 
 internal class FleetHubRoleService : Service() {
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var ticket: FleetRoleLaunchGate.Ticket? = null
-    private var networks: FleetPublisherNetworks? = null
-    private val owner = AtomicReference<MobileFleetHubOwner?>()
+    private var serviceScope: CoroutineScope? = null
+    private var destroyed = false
+    private var foreground = false
+    private var latestStart = 0
     private lateinit var notifications: NotificationManager
 
     override fun onCreate() {
@@ -165,6 +208,7 @@ internal class FleetHubRoleService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStart = startId
         if (intent?.action == Stop) {
             FleetRoleSession.stop(intent.getStringExtra(Ticket))
             if (ticket == null) stopSelfResult(startId)
@@ -173,7 +217,7 @@ internal class FleetHubRoleService : Service() {
         if (ticket != null) return START_NOT_STICKY
         val accepted = if (intent?.action == Start) FleetRoleSession.claim(intent.getStringExtra(Ticket)) else null
         if (accepted == null || !FleetRoleSession.active(accepted)) {
-            accepted?.let { FleetRoleSession.finish(it, MobileFleetHubPhase.PUBLICATION_STOPPED, null) }
+            accepted?.let { FleetRoleSession.finish(it, null, null) }
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -181,74 +225,142 @@ internal class FleetHubRoleService : Service() {
         try {
             val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
             ServiceCompat.startForeground(this, NotificationId, notification(accepted, "Starting protected publication"), type)
+            foreground = true
         } catch (_: Exception) {
             FleetRoleSession.finish(accepted, null, "Android denied Fleet foreground service startup.")
-            stopSelf()
+            closeForeground(accepted)
             return START_NOT_STICKY
         }
-        serviceScope.launch { supervise(accepted) }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        serviceScope = scope
+        FleetRoleSession.ownPublication { supervise(accepted, scope) }
         return START_NOT_STICKY
     }
 
-    private suspend fun supervise(accepted: FleetRoleLaunchGate.Ticket) {
+    private suspend fun supervise(accepted: FleetRoleLaunchGate.Ticket, scope: CoroutineScope) {
+        var networks: FleetPublisherNetworks? = null
+        var custody: MobileFleetHubCustody? = null
+        var native: MobileFleetHubOwner? = null
+        var nativeAttempted = false
         var terminalStage: MobileFleetHubPhase? = null
         var detail: String? = null
         try {
-            networks = FleetPublisherNetworks(this).also { it.refresh() }
-            val core = (application as HarwApplication).connection.fleetCore()
+            val app = application as HarwApplication
+            val core = app.connection.fleetCore()
             if (!FleetRoleSession.active(accepted)) return
-            val native = withContext(Dispatchers.IO) {
-                core.startFleetHubRole(core.androidFleetHubKeyCustody(this@FleetHubRoleService), noBackupFilesDir.path, accepted.origin)
-                    .also {
-                        owner.set(it)
-                        if (!serviceScope.isActive) owner.getAndSet(null)?.stopPublication()
-                    }
-            }
-            if (!FleetRoleSession.bind(accepted, native, serviceScope)) {
-                native.stopPublication()
+            val keys = withContext(Dispatchers.IO) { core.androidFleetHubKeyCustody(app) }
+            custody = keys
+            if (!FleetRoleSession.active(accepted)) return
+            networks = FleetPublisherNetworks(app)
+            networks.refresh()
+            val control = MobileFleetHubStart()
+            if (!FleetRoleSession.beginNativeStart(accepted, control)) {
+                control.destroy()
                 return
             }
-            val display = serviceScope.launch {
-                while (isActive) {
-                    val status = try {
-                        withContext(Dispatchers.IO) { native.status() }
-                    } catch (error: CancellationException) {
-                        throw error
+            nativeAttempted = true
+            val owner = try {
+                // The JNI call may block. Do not lose its returned owner on
+                // dispatcher handoff after a withdrawal or destruction.
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) {
+                        core.startFleetHubRole(
+                            keys, app.noBackupFilesDir.path, accepted.origin, control,
+                        )
+                    }
+                }
+            } catch (error: MobileFleetHubOwnerException) {
+                FleetRoleSession.nativeStartReturned(accepted, owner = false)
+                nativeAttempted = false
+                throw error
+            }
+            native = owner
+            FleetRoleSession.nativeStartReturned(accepted, owner = true)
+            if (FleetRoleSession.bind(accepted, owner, scope)) {
+                observe(accepted, owner, scope)
+            } else {
+                owner.stopPublication()
+            }
+            terminalStage = owner.awaitStopped()
+        } catch (error: CancellationException) {
+            FleetRoleSession.stop(accepted.id)
+            throw error
+        } catch (error: Exception) {
+            if (FleetRoleSession.active(accepted)) {
+                detail = error.message ?: "The protected Fleet service is unavailable."
+            }
+        } finally {
+            scope.cancel()
+            val held = native
+            if (held != null && terminalStage == null) {
+                held.stopPublication()
+                terminalStage = withContext(NonCancellable) {
+                    try {
+                        held.awaitStopped()
                     } catch (_: Exception) {
                         null
                     }
-                    if (FleetRoleSession.active(accepted)) {
-                        if (status == null) FleetRoleSession.clearStatus(accepted) else FleetRoleSession.update(accepted, status)
-                        val detail = status?.let { fleetHubPhaseLabel(it.phase) } ?: "Checking current Fleet authority"
-                        notifications.notify(NotificationId, notification(accepted, detail))
-                    }
-                    delay(1_000L)
                 }
             }
-            try {
-                terminalStage = native.awaitStopped()
-            } finally {
-                display.cancel()
-            }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            detail = error.message ?: "The protected Fleet service is unavailable."
-        } finally {
-            owner.getAndSet(null)?.stopPublication()
             networks?.close()
-            networks = null
-            FleetRoleSession.finish(accepted, terminalStage, detail)
-            stopSelf()
+            held?.destroy()
+            custody?.destroy()
+            closeForeground(accepted)
+            when {
+                !nativeAttempted -> FleetRoleSession.finish(accepted, null, detail)
+                terminalStage == null || terminalStage == MobileFleetHubPhase.TEARDOWN_UNCONFIRMED ->
+                    FleetRoleSession.teardownUnconfirmed(accepted)
+                else -> FleetRoleSession.finish(
+                    accepted, terminalStage, detail, FleetRoleLaunchGate.Completion.NATIVE_JOINED,
+                )
+            }
         }
     }
 
+    private fun observe(
+        accepted: FleetRoleLaunchGate.Ticket,
+        native: MobileFleetHubOwner,
+        scope: CoroutineScope,
+    ) {
+        scope.launch {
+            while (isActive) {
+                val status = try {
+                    withContext(Dispatchers.IO) { native.status() }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    null
+                }
+                if (FleetRoleSession.active(accepted)) {
+                    if (status == null) FleetRoleSession.clearStatus(accepted) else FleetRoleSession.update(accepted, status)
+                    val detail = status?.let { fleetHubPhaseLabel(it.phase) } ?: "Checking current Fleet authority"
+                    notifications.notify(NotificationId, notification(accepted, detail))
+                }
+                delay(1_000L)
+            }
+        }
+    }
+
+    private fun closeForeground(accepted: FleetRoleLaunchGate.Ticket) {
+        if (ticket !== accepted) return
+        ticket = null
+        serviceScope = null
+        if (destroyed) return
+        if (foreground) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foreground = false
+        }
+        stopSelfResult(latestStart)
+    }
+
     override fun onDestroy() {
-        owner.getAndSet(null)?.stopPublication()
-        networks?.close()
-        networks = null
-        serviceScope.cancel()
-        ticket?.let { FleetRoleSession.finish(it, MobileFleetHubPhase.PUBLICATION_STOPPED, null) }
+        destroyed = true
+        ticket?.let { FleetRoleSession.stop(it.id) }
+        serviceScope?.cancel()
+        if (foreground) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foreground = false
+        }
         super.onDestroy()
     }
 

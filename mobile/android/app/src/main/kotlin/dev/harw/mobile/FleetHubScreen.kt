@@ -59,6 +59,7 @@ internal fun fleetHubPhaseLabel(phase: MobileFleetHubPhase): String = when (phas
     MobileFleetHubPhase.REVOKED -> "The pinned source did not confirm current authority"
     MobileFleetHubPhase.NETWORK_CHANGED -> "The original protected network retired"
     MobileFleetHubPhase.PUBLICATION_STOPPED -> "Fleet publication stopped"
+    MobileFleetHubPhase.TEARDOWN_UNCONFIRMED -> "Fleet publication teardown unconfirmed"
     MobileFleetHubPhase.FAILED -> "Protected publication unavailable"
 }
 
@@ -178,7 +179,9 @@ internal fun FleetHubScreen(activity: Activity, app: HarwApplication, onBack: ()
             val status = service.status
             val phase = status?.phase ?: service.ended
             phase?.let { Text(fleetHubPhaseLabel(it)) }
-            if (service.stopping) Text("Stopping this Fleet publication")
+            if (service.stopping && phase != MobileFleetHubPhase.TEARDOWN_UNCONFIRMED) {
+                Text("Stopping this Fleet publication")
+            }
             if (service.serviceRequested && phase == null && !service.stopping) Text("Starting Fleet foreground service")
             if (phase == MobileFleetHubPhase.AWAITING_EXTERNAL_GRANT) {
                 Text("The predecessor verified the phone's Fleet manager identity and independently configured candidate pins. Candidate grant and hub handover require separate confirmations.")

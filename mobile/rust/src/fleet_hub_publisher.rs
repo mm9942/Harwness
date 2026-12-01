@@ -30,7 +30,7 @@ pub use local_identity::{MobileFleetHubCandidate, MobileFleetLocalIdentityError}
 pub use owner::{
     MobileFleetHubOrigin, MobileFleetHubOwner, MobileFleetHubOwnerError, MobileFleetHubPhase,
     MobileFleetHubReview, MobileFleetHubReviewKind, MobileFleetHubSavedReceipts,
-    MobileFleetHubStatus, MobileFleetHubWorker, validate_fleet_hub_origin,
+    MobileFleetHubStart, MobileFleetHubStatus, MobileFleetHubWorker, validate_fleet_hub_origin,
 };
 
 /// The app's fixed role identity and its saved Onion service. This does not

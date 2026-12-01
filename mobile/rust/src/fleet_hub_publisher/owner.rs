@@ -16,7 +16,10 @@ use harw_cloud_gateway::fleet::{
     },
 };
 use harw_node_transport::{LocalNode, NodeIdentity, node_key_fingerprint};
-use harw_onion::{ProtectedOnionPublisher, ProtectedPublisherStatus, rotation::LocatorGeneration};
+use harw_onion::{
+    OnionError, ProtectedOnionNetworkOwner, ProtectedOnionPublisher, ProtectedPublisherStatus,
+    rotation::LocatorGeneration,
+};
 use harw_types::NodeId;
 use serde::Deserialize;
 use tokio::{runtime::Runtime, sync::watch};
@@ -24,7 +27,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{MobileCore, MobileFleetHubCandidate, MobileFleetHubCustody, MobileFleetHubKeyPin};
 
-use super::{BoundAndroidFleetPublisher, network};
+use super::{AndroidFleetPublisherError, BoundAndroidFleetPublisher, network};
 pub(super) mod authority;
 mod receipt;
 
@@ -187,6 +190,7 @@ pub enum MobileFleetHubPhase {
     NetworkChanged,
     PublicationStopped,
     Failed,
+    TeardownUnconfirmed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
@@ -247,6 +251,23 @@ pub struct MobileFleetHubReview {
 pub struct MobileFleetHubOwner {
     run: Arc<Run>,
     runtime: &'static Runtime,
+}
+
+/// An exact foreground attempt's withdrawal control, available before JNI
+/// enters synchronous custody and journal setup.
+#[derive(uniffi::Object)]
+pub struct MobileFleetHubStart(CancellationToken);
+
+#[uniffi::export]
+impl MobileFleetHubStart {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(CancellationToken::new()))
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
 }
 
 struct Run {
@@ -332,12 +353,14 @@ impl MobileCore {
         custody: Arc<MobileFleetHubCustody>,
         no_backup: String,
         document: String,
+        start: Arc<MobileFleetHubStart>,
     ) -> Result<Arc<MobileFleetHubOwner>> {
         MobileFleetHubOwner::start(
             self.fleet_phone_node(),
             custody,
             PathBuf::from(no_backup),
             Source::parse(&document)?,
+            start.0.clone(),
         )
     }
 }
@@ -348,7 +371,11 @@ impl MobileFleetHubOwner {
         custody: Arc<MobileFleetHubCustody>,
         root: PathBuf,
         source: Source,
+        stop: CancellationToken,
     ) -> Result<Arc<Self>> {
+        if stop.is_cancelled() {
+            return Err(Error::Unavailable);
+        }
         let runtime = runtime()?;
         static SLOT: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
         let slot = SLOT
@@ -371,7 +398,9 @@ impl MobileFleetHubOwner {
         {
             return Err(Error::InvalidOrigin);
         }
-        let network = network::current().map_err(|_| Error::NetworkChanged)?;
+        let (network_owner, network) = network::current()
+            .map_err(|_| Error::NetworkChanged)?
+            .role_lease();
         let bound = BoundAndroidFleetPublisher::bind(
             custody.clone(),
             &local,
@@ -392,7 +421,9 @@ impl MobileFleetHubOwner {
         if let Some(record) = receipt.enrollment()? {
             receipt::check_enrollment_scope(&record, &source, &local, &phone.identity)?;
         }
-        let stop = CancellationToken::new();
+        if stop.is_cancelled() {
+            return Err(Error::Unavailable);
+        }
         let trust = Trust::new(
             source.clone(),
             local.clone(),
@@ -419,11 +450,17 @@ impl MobileFleetHubOwner {
         });
         let worker = run.clone();
         runtime.spawn(async move {
-            let _slot = slot;
-            let phase = supervise(worker.clone(), bound, runtime_store, phone).await;
+            let phase = supervise(worker.clone(), bound, runtime_store, phone, network_owner).await;
             worker.trust.revoke();
             if let Ok(mut mounted) = worker.mount.lock() {
                 mounted.take();
+            }
+            if phase == MobileFleetHubPhase::TeardownUnconfirmed {
+                // Reusing this process slot would let an unverified former
+                // publisher overlap the next role.
+                slot.forget();
+            } else {
+                drop(slot);
             }
             completed_tx.send_replace(Some(phase));
         });
@@ -490,6 +527,8 @@ impl MobileFleetHubOwner {
         self.run.trust.revoke();
     }
 
+    /// Await the role supervisor's terminal result. TeardownUnconfirmed
+    /// keeps the process role slot fenced.
     pub async fn await_stopped(&self) -> Result<MobileFleetHubPhase> {
         let mut watch = self.run.completed.clone();
         let phase = *watch
@@ -935,33 +974,57 @@ async fn supervise(
     bound: BoundAndroidFleetPublisher,
     store: HubStore,
     phone: LocalNode,
+    network_owner: ProtectedOnionNetworkOwner,
 ) -> MobileFleetHubPhase {
     use MobileFleetHubPhase as Phase;
+    if run.stop.is_cancelled() {
+        return Phase::PublicationStopped;
+    }
+    let launch = bound.launch_owned(
+        store,
+        run.trust.clone(),
+        run.source.previous.clone(),
+        phone,
+        run.source.identity.clone(),
+    );
+    tokio::pin!(launch);
     let mounted = tokio::select! {
         biased;
-        () = run.stop.cancelled() => return Phase::PublicationStopped,
-        result = bound.launch_owned(store, run.trust.clone(), run.source.previous.clone(), phone, run.source.identity.clone()) => result,
+        () = run.stop.cancelled() => {
+            network_owner.retire();
+            // Drive the same launch through its cleanup. Dropping this
+            // future would lose the join result for partially started Arti.
+            launch.await
+        }
+        result = &mut launch => result,
     };
-    let Ok((publisher, client)) = mounted else {
-        return if run.trust.network_current() {
-            Phase::Failed
-        } else {
-            Phase::NetworkChanged
-        };
+    let (publisher, client) = match mounted {
+        Ok(mounted) => mounted,
+        Err(AndroidFleetPublisherError::Onion(OnionError::TeardownUnconfirmed)) => {
+            return Phase::TeardownUnconfirmed;
+        }
+        Err(_) if run.stop.is_cancelled() => return Phase::PublicationStopped,
+        Err(_) if !run.trust.network_current() => return Phase::NetworkChanged,
+        Err(_) => return Phase::Failed,
     };
     let client = Arc::new(client);
-    if let Ok(mut mount) = run.mount.lock() {
+    let registered = if let Ok(mut mount) = run.mount.lock() {
         *mount = Some(Mounted {
             client: client.clone(),
             health: publisher.status(),
         });
+        true
     } else {
-        return Phase::Failed;
-    }
-    let phase = observe_publication(&run, &publisher, &client).await;
+        false
+    };
+    let phase = if registered {
+        observe_publication(&run, &publisher, &client).await
+    } else {
+        Phase::Failed
+    };
     run.trust.revoke();
     if publisher.stop_and_join().await.is_err() {
-        Phase::Failed
+        Phase::TeardownUnconfirmed
     } else {
         phase
     }
