@@ -33,3 +33,7 @@ Sol-6.2 lanes now cover server/local operator, terminal SDK/CLI/TUI clients and 
 ## User-added PR178
 
 PR178 is also explicitly in scope as of2026-12-01. Pinned eac466f9 has2 commits/13 files on f19d155c; root has reviewed the source/documents, and an isolated Sol-6.2 transport lane is implementing DON/OCH foundations. AIP messaging/remote work, embedded compiler/runner profiles, provisioning/container broker and actual platform acceptance remain required. See the appended programme in the completion plan. Completion of a single generic isolation API is not completion of178 or177.
+
+The next user-requested live refresh fetched b430a10d (five commits), ahead of the d726574d metadata snapshot returned moments earlier. The added ENC, ROT and EE00–11 plans and pure locator/generation source are included in scope. Root read all new documents07–14; the transport lane is incorporating the source. Durable signed rollover, common route-pin persistence, actual endpoint credentials/opaque stream/sealed delivery, encrypted IPC and their platform/recovery acceptance remain required, not implemented by the draft shape. Both PRs returned no inline review threads; neither that result nor the Sonar badge establishes completion.
+
+Latest user-notified refresh:530c0bda (six commits,24 files), adding the pure bounded HWE1 header and six tests. Root reviewed the actual shape; no authenticated endpoint or complete E2EE path is present in that commit. Transport integration now targets530. PR177 remains f19d155c.
