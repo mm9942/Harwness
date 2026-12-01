@@ -23,6 +23,8 @@ pub mod identity;
 pub mod internal;
 #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
 mod operator_command;
+#[cfg(all(target_os = "linux", any(feature = "onion-terminal", feature = "onion-operator-command")))]
+mod owner_execution;
 pub mod revoke;
 #[cfg(feature = "onion-rollover")]
 pub mod rollover;

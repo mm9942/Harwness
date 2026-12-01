@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::broker::{TerminalGrantTable, TerminalIdentity, load_trusted};
 use crate::state::{self, State};
-use crate::ExecutionScope;
+use crate::{ExecutionScope, OwnerExecutionGate};
 
 pub(crate) mod local;
 
@@ -179,6 +179,24 @@ impl OperatorCommandService {
         identity: OperatorCommandIdentity,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<OperatorCommandAccess, Refusal> {
+        self.admit_scoped(identity, current, None)
+    }
+
+    pub fn admit_with_owner_gate(
+        self: &Arc<Self>,
+        identity: OperatorCommandIdentity,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        release_gate: Arc<OwnerExecutionGate>,
+    ) -> Result<OperatorCommandAccess, Refusal> {
+        self.admit_scoped(identity, current, Some(release_gate))
+    }
+
+    fn admit_scoped(
+        self: &Arc<Self>,
+        identity: OperatorCommandIdentity,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        release_gate: Option<Arc<OwnerExecutionGate>>,
+    ) -> Result<OperatorCommandAccess, Refusal> {
         let identity = TerminalIdentity {
             tenant: identity.tenant,
             device: identity.device,
@@ -215,6 +233,7 @@ impl OperatorCommandService {
                 service: Arc::clone(self),
                 identity,
                 current,
+                release_gate,
             },
             _permit: Arc::new(SocketPermit {
                 service: Arc::clone(self),
@@ -334,6 +353,7 @@ struct CommandAuthority {
     service: Arc<OperatorCommandService>,
     identity: TerminalIdentity,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
+    release_gate: Option<Arc<OwnerExecutionGate>>,
 }
 
 impl CommandAuthority {
@@ -376,6 +396,9 @@ impl CommandAuthority {
         receipt: Receipt,
         ingress_current: &dyn Fn() -> bool,
     ) -> Result<OperatorCommandSubmission, Refusal> {
+        if self.service.requires_owner() && self.release_gate.is_none() {
+            return Err(Refusal::Denied);
+        }
         if spec.node != self.identity.node
             || !receipt.is_valid()
             || spec.digest()? != receipt.digest
@@ -687,7 +710,7 @@ impl CommandAuthority {
                 .unwrap_or(CommandState::Refused)
         };
         if persist_recovery
-            .and_then(|()| self.authorize_gate(run, profile, revision, || prepared.stage_exec()))
+            .and_then(|()| self.authorize_gate(run, profile, revision, false, || prepared.stage_exec()))
             .is_err()
         {
             return finish(denial(), prepared.abort().is_ok());
@@ -696,7 +719,7 @@ impl CommandAuthority {
             Ok(staged) => staged,
             Err(_) => return finish(denial(), try_recover(profile, &recovery)),
         };
-        match self.authorize_gate(run, profile, revision, || staged.release()) {
+        match self.authorize_gate(run, profile, revision, true, || staged.release()) {
             Ok(()) => {}
             Err(Refusal::Denied | Refusal::Busy) => {
                 return finish(denial(), staged.abort().is_ok());
@@ -799,6 +822,7 @@ impl CommandAuthority {
         run: &OperatorCommandRun,
         profile: &Profile,
         revision: u64,
+        releasing: bool,
         send: impl FnOnce() -> io::Result<()>,
     ) -> Result<(), Refusal> {
         use harw_protocol::terminal::TerminalErrorCode as PolicyRefusal;
@@ -806,19 +830,31 @@ impl CommandAuthority {
         if data.stop.is_some() {
             return Err(Refusal::Busy);
         }
-        self.service
-            .grants
-            .commit_at_revision(
+        let grants = &self.service.grants;
+        let send = || send().map_err(|_| PolicyRefusal::Unavailable);
+        let result = if releasing && self.service.requires_owner() {
+            let gate = self.release_gate.as_deref().ok_or(Refusal::Denied)?;
+            grants.commit_owner_at_revision(
+                &self.identity,
+                &profile.info.id,
+                revision,
+                gate,
+                || self.service.check_journal().is_ok(),
+                send,
+            )
+        } else {
+            grants.commit_at_revision(
                 &self.identity,
                 &profile.info.id,
                 revision,
                 || (self.current)() && self.service.check_journal().is_ok(),
-                || send().map_err(|_| PolicyRefusal::Unavailable),
+                send,
             )
-            .map_err(|error| match error {
-                PolicyRefusal::Denied => Refusal::Denied,
-                _ => Refusal::Unavailable,
-            })
+        };
+        result.map_err(|error| match error {
+            PolicyRefusal::Denied => Refusal::Denied,
+            _ => Refusal::Unavailable,
+        })
     }
 
     fn stop_state(

@@ -279,13 +279,13 @@ impl Cgroups {
         // validation or the original process reap will fail later.
         let group = verify_cgroup(&self.root, &name, record, same_boot)?;
         if let Some(group) = &group {
-            if record.complete {
+            if record.complete || self.scope == ExecutionScope::OwnerHost && record.leaf_empty {
                 if populated(group)? {
                     if self.scope == ExecutionScope::Isolated {
                         kill(group)?;
                     }
                     return Err(io::Error::other(
-                        "completed terminal cgroup was repopulated",
+                        "retired terminal cgroup was repopulated",
                     ));
                 }
             } else {
@@ -511,6 +511,13 @@ impl OwnedCgroup<'_> {
     }
 
     pub(super) fn terminate(&mut self) -> io::Result<()> {
+        if self.parent.scope == ExecutionScope::OwnerHost && self.record.leaf_empty {
+            return if populated(&self.group)? {
+                Err(io::Error::other("retired terminal cgroup was repopulated"))
+            } else {
+                Ok(())
+            };
+        }
         // Live cleanup kills through the original descriptor even if a trusted
         // host administrator moved the named leaf meanwhile.
         kill(&self.group)?;
@@ -807,7 +814,7 @@ fn recovery_record(groups: &Cgroups, id: &str, reap_pending: bool) -> io::Result
 
 #[cfg(test)]
 #[test]
-fn owner_host_recovery_refuses_to_kill_a_repopulated_completed_group() -> io::Result<()> {
+fn owner_host_recovery_refuses_to_kill_a_repopulated_empty_record() -> io::Result<()> {
     let directory = tempfile::tempdir()?;
     let mut groups = recovery_fixture(directory.path())?;
     let id = "abcdefabcdefabcdefabcdefabcdefab";
@@ -816,13 +823,16 @@ fn owner_host_recovery_refuses_to_kill_a_repopulated_completed_group() -> io::Re
     record.scope = ExecutionScope::OwnerHost;
     record.workspace_root = None;
     record.workspace = None;
-    record.complete = true;
+    record.leaf_empty = true;
     groups.scope = ExecutionScope::OwnerHost;
     groups.workspace_root = None;
-    groups.state.put(id, &record)?;
     std::fs::write(group.join("cgroup.events"), b"populated 1\n")?;
-    assert!(groups.retry_cleanup(id).is_err());
-    assert_eq!(std::fs::read(group.join("cgroup.kill"))?, b"0");
+    for complete in [false, true] {
+        record.complete = complete;
+        groups.state.put(id, &record)?;
+        assert!(groups.retry_cleanup(id).is_err());
+        assert_eq!(std::fs::read(group.join("cgroup.kill"))?, b"0");
+    }
     Ok(())
 }
 

@@ -1,7 +1,6 @@
 //! The terminal route has its own Onion admission and WebSocket limits.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -110,12 +109,24 @@ impl TerminalRoute {
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
         let carrier = scope.clone();
+        let host = Arc::clone(&handler.host);
+        let current_host = Arc::clone(&host);
+        let (release_gate, owner_connection) = if requires_owner {
+            let (gate, connection) = crate::owner_execution::gate(
+                Arc::clone(&host), port.identity().clone(), Arc::clone(&mapper),
+                scope.clone(), closed.clone(), |mapper, identity| mapper.terminal_identity_current(identity),
+            );
+            (Some(gate), Some(connection))
+        } else {
+            (None, None)
+        };
         // The mapper rereads enrollment and matches the original tier and key.
         let current = Arc::new(move || {
             !*revoked.borrow()
                 && carrier.current()
                 && port.identity_is_current()
-                && (!requires_owner || port.identity().principal.tier() == PermissionTier::Owner)
+                && (!requires_owner || (port.identity().principal.tier() == PermissionTier::Owner
+                    && !current_host.is_draining()))
                 && mapper.terminal_identity_current(port.identity())
         });
         let terminal_identity = TerminalIdentity {
@@ -127,7 +138,11 @@ impl TerminalRoute {
         };
         let service = self.service;
         let (access, slot) = match blocking(move || {
-            let access = service.access(terminal_identity, current)?;
+            let access = if let Some(gate) = release_gate {
+                service.access_with_owner_gate(terminal_identity, current, gate)?
+            } else {
+                service.access(terminal_identity, current)?
+            };
             let slot = access.reserve_socket()?;
             Ok((access, slot))
         })
@@ -140,7 +155,6 @@ impl TerminalRoute {
         if !scope.current() || handler.host.is_draining() || !onion.is_client() {
             return status(StatusCode::SERVICE_UNAVAILABLE, "");
         }
-        let host = handler.host.clone();
         #[cfg(feature = "onion-rollover")]
         let publication = scope.clone();
         let config = WebSocketConfig::default()
@@ -156,6 +170,7 @@ impl TerminalRoute {
             TERMINAL_WS_SUBPROTOCOL,
             move |socket| async move {
                 let _guard = guard;
+                let _owner_connection = owner_connection;
                 let available = || scope.current() && !host.is_draining() && onion.is_client();
                 tokio::select! {
                     biased;
@@ -287,7 +302,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                             ).await else { return };
                             result
                         }
-                        Ok(control) => dispatch(access.clone(), &mut attached, control, None).await,
+                        Ok(control) => dispatch(access.clone(), &mut attached, control).await,
                         Err(_) => Err(Refusal::Invalid),
                     },
                     Message::Binary(bytes) => input(&attached, &bytes).await,
@@ -330,14 +345,6 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-struct OpenIngress(Arc<AtomicBool>);
-
-impl Drop for OpenIngress {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 async fn open_while_current<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     closed: &mut watch::Receiver<bool>,
@@ -347,8 +354,7 @@ async fn open_while_current<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Option<Result<Server, Refusal>> {
     // Keep observing the upgraded transport while the launch is staged.
     // A confirmed shell then follows the ordinary detach and reattach path.
-    let ingress = OpenIngress(Arc::new(AtomicBool::new(true)));
-    let opened = dispatch(access, attached, control, Some(Arc::clone(&ingress.0)));
+    let opened = dispatch(access, attached, control);
     tokio::pin!(opened);
     loop {
         tokio::select! {
@@ -371,7 +377,6 @@ async fn dispatch(
     access: TerminalAccess,
     attached: &mut Option<Attachment>,
     control: Client,
-    ingress: Option<Arc<AtomicBool>>,
 ) -> Result<Server, Refusal> {
     match control {
         Client::Hello { .. } => Err(Refusal::Invalid),
@@ -386,11 +391,8 @@ async fn dispatch(
             if attached.is_some() {
                 return Err(Refusal::Busy);
             }
-            let (terminal, session) = blocking(move || {
-                access.open_on_ingress(&request_id, &profile, size, &|| {
-                    ingress.as_ref().is_none_or(|live| live.load(Ordering::Acquire))
-                })
-            }).await?;
+            let (terminal, session) =
+                blocking(move || access.open(&request_id, &profile, size)).await?;
             let Some(terminal) = terminal else {
                 return Ok(Server::Status { session });
             };

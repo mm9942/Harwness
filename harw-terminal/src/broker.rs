@@ -182,6 +182,28 @@ pub struct TerminalGrantTable {
     policy: Mutex<GrantPublication>,
 }
 
+type LocalDecision = dyn Fn(&mut dyn FnMut() -> Result<(), Refusal>) -> Result<(), Refusal>
+    + Send + Sync;
+
+/// Ordered local authority for releasing a staged Owner host process.
+/// Authorization encloses the grant refresh. The final gate encloses the
+/// single nonblocking release write and must not wait on external services.
+pub struct OwnerExecutionGate {
+    authorize: Box<LocalDecision>,
+    release: Box<LocalDecision>,
+}
+
+impl OwnerExecutionGate {
+    pub fn new(
+        authorize: impl Fn(&mut dyn FnMut() -> Result<(), Refusal>) -> Result<(), Refusal>
+            + Send + Sync + 'static,
+        release: impl Fn(&mut dyn FnMut() -> Result<(), Refusal>) -> Result<(), Refusal>
+            + Send + Sync + 'static,
+    ) -> Self {
+        Self { authorize: Box::new(authorize), release: Box::new(release) }
+    }
+}
+
 impl TerminalGrantTable {
     pub fn new(revision: u64, grants: Vec<TerminalGrant>) -> io::Result<Self> {
         let policy = GrantPolicy {
@@ -261,6 +283,17 @@ impl TerminalGrantTable {
         current: impl FnOnce() -> bool,
         commit: impl FnOnce() -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
+        self.commit_at_revision_checked(identity, profile, expected, current, |_| commit())
+    }
+
+    fn commit_at_revision_checked<T>(
+        &self,
+        identity: &TerminalIdentity,
+        profile: &str,
+        expected: u64,
+        current: impl FnOnce() -> bool,
+        commit: impl FnOnce(&dyn Fn() -> bool) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
         let mut policy = self.policy.lock().map_err(|_| Refusal::Denied)?;
         let watch = if let Some(path) = &self.file {
             let (next, watch) = GrantPublication::observe(path).map_err(|_| Refusal::Denied)?;
@@ -276,14 +309,43 @@ impl TerminalGrantTable {
         if !current()
             || self.revision_of(&mut policy, identity, profile) != Some(expected)
             || policy.file != observed
-            || watch.is_some_and(|watch| !watch.unchanged())
+            || watch.as_ref().is_some_and(|watch| !watch.unchanged())
         {
             return Err(Refusal::Denied);
         }
         // The same monotonically published file fenced the enrollment check.
         // The second snapshot follows all blocking authorization callbacks.
-        // Only the nonblocking send follows it, under the in-memory policy lock.
-        commit()
+        // A later registration gate can recheck expiry and the same watch
+        // without blocking immediately before its nonblocking release write.
+        commit(&|| {
+            policy.policy.revision_for(identity, profile) == Some(expected)
+                && watch.as_ref().is_none_or(state::PublicationWatch::unchanged)
+        })
+    }
+
+    pub(crate) fn commit_owner_at_revision(
+        &self,
+        identity: &TerminalIdentity,
+        profile: &str,
+        expected: u64,
+        gate: &OwnerExecutionGate,
+        current: impl FnOnce() -> bool,
+        release: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let mut current = Some(current);
+        let mut release = Some(release);
+        (gate.authorize)(&mut || {
+            let current = current.take().ok_or(Refusal::Denied)?;
+            self.commit_at_revision_checked(identity, profile, expected, current, |authorized| {
+                (gate.release)(&mut || {
+                    if !authorized() {
+                        return Err(Refusal::Denied);
+                    }
+                    let release = release.take().ok_or(Refusal::Denied)?;
+                    release()
+                })
+            })
+        })
     }
 
     fn refresh(&self, current: &mut GrantPublication) -> Option<()> {
@@ -670,6 +732,24 @@ impl TerminalService {
         identity: TerminalIdentity,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<TerminalAccess, Refusal> {
+        self.access_scoped(identity, current, None)
+    }
+
+    pub fn access_with_owner_gate(
+        self: &Arc<Self>,
+        identity: TerminalIdentity,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        release_gate: Arc<OwnerExecutionGate>,
+    ) -> Result<TerminalAccess, Refusal> {
+        self.access_scoped(identity, current, Some(release_gate))
+    }
+
+    fn access_scoped(
+        self: &Arc<Self>,
+        identity: TerminalIdentity,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        release_gate: Option<Arc<OwnerExecutionGate>>,
+    ) -> Result<TerminalAccess, Refusal> {
         if identity.node != self.node
             || identity.key_fingerprint == [0; 32]
             || !current()
@@ -681,6 +761,7 @@ impl TerminalService {
             broker: Arc::clone(self),
             identity,
             current,
+            release_gate,
         };
         if self.requires_owner() && !access.eligible() {
             return Err(Refusal::Denied);
@@ -843,6 +924,7 @@ pub struct TerminalAccess {
     broker: Arc<TerminalService>,
     identity: TerminalIdentity,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
+    release_gate: Option<Arc<OwnerExecutionGate>>,
 }
 
 impl TerminalAccess {
@@ -956,6 +1038,11 @@ impl TerminalAccess {
         let size = size.validate().map_err(|_| Refusal::Invalid)?;
         let revision = self.revision(profile)?;
         let profile = self.broker.profiles.get(profile).ok_or(Refusal::Denied)?;
+        let release_gate = if self.requires_owner() {
+            Some(self.release_gate.as_deref().ok_or(Refusal::Denied)?)
+        } else {
+            None
+        };
         let mut sessions = self
             .broker
             .sessions
@@ -1069,12 +1156,13 @@ impl TerminalAccess {
         let started = match result {
             Ok(()) => (|| {
                 let staged = prepared.staged().map_err(|_| Refusal::Unavailable)?;
-                if self.broker.requires_owner() {
-                    self.broker.grants.commit_at_revision(
+                if let Some(gate) = release_gate {
+                    self.broker.grants.commit_owner_at_revision(
                         &self.identity,
                         &profile.id,
                         revision,
-                        current,
+                        gate,
+                        || self.broker.state.check_path().is_ok() && ingress_current(),
                         || staged.release().map_err(|_| Refusal::Unavailable),
                     )?;
                 }
