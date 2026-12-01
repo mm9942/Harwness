@@ -78,3 +78,20 @@ Track these additive upstream requirements using their existing IDs. They share 
 | V01 | Pending | Exact merged graph, provider fixtures, measured comparisons and platform parity |
 
 M6 per-device FCM remains gated by explicit consent and relay/deployment review; the shared update topic carries no security evidence. M7 multi-node views depend on original fleet source isolation. M8 defense outcome presentation depends on independent Escalator/Warden. Do not equate phone unlock, routing answers or model output with defense authorization. Source-level Sonar CODE_SMELL work (9 server, 6 mobile, 2 instruction/architecture) is tracked alongside functional corrections.
+
+## Added PR178: dual planes and embedded profiles
+
+On 2026-12-01 the user explicitly requested full implementation of PR178 alongside177. It remains one active goal; no177 package is dropped. Live GitHub pin is eac466f9bb5e007bbeef5476e4e120af469ebe2f, two commits on f19d155c,13 changed files, draft with no comments/review threads when checked. Root read both commits and all eight new planning documents in docs/planning/onion-dual-plane. The small generic-isolation source patch is not a completed dual-plane or compiler/runtime implementation.
+
+| Required programme | Ownership / concrete next work | State |
+| --- | --- | --- |
+| DON01 | pr178_dual_plane_sol: integrate generic local scope without losing reviewed Terminal isolation; neutral stream cannot counterfeit Files/Terminal/plane provenance; actual launch-bound sealed publication | In progress |
+| DON02 | Same transport lane: independent service/runtime/key/storage identity, aggregate reservation, expected locator, protected backup/restore, stop/join/restart and aliases | In progress |
+| DON03 | Same lane plus R1: separately provisioned/pinned internal probe, explicit service/plane policy and real instance/agent admission; client device is not internal authority | In progress |
+| OCH01–03 | Common acquisition/admission/recovery manager with trusted full key, independent class streams, bounded counts/bytes/lifetimes and network generation; actual Files/DoD/Terminal/Jobs/Tools/Assistant/Library migration | Required, transport foundation in progress |
+| AIP01–03 | Probe then bounded direct parent/child messaging and independently admitted remote jobs/artifacts/attempts, existing ChildBackend/Comms/job authority and durable reconciliation | Required, R1 interface coordinated; further implementation open |
+| EOP01–02 | Deployment/transport profile ceiling through compiler feature derivation, versioned manifest/digest, RunnerCapabilities and SDK composition; default offline graphs and old artifacts preserved | Required, not implemented |
+| EOP provisioning/container | Operator/job-owned single-flight boot/provision/ready/drain, per-job scoped IPC broker by default, network-none/read-only/no capabilities containers, separately authorized network profiles, external artifact authenticity | Required, not implemented |
+| PR178 acceptance | Exact composed tests, two actual Tor identities/provenance/independent restart, Linux enforcement and physical protected Android, measured latency/resource baselines | Open |
+
+Parallel PR177 C1 human commands remain client plane with separate grant. R1/R2 genuine agent authority and internal ToolHost must use internal service provenance plus independently admitted instance/job/lineage, never the existing client Onion's enrolled device. Transport provenance establishes origin only; domain grants remain independent. No Comnet, Warden authority, direct fallback, shared writable Arti state, automatic workload execution from a compiled profile, or production enablement is introduced by this plan. The user authorized implementation choices and continuation; explicit deployment/publication gates remain.

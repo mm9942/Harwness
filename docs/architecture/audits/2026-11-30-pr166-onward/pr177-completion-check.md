@@ -29,3 +29,7 @@ C01–C03 have initial source implementations, with runtime/provider verificatio
 M1–M5 remain partial and under correction, including isolated optional DoD transport, native scope fencing, navigation, durable ambiguous-answer recovery and complete replay/paging. Pure JVM fixtures are useful evidence; stub-assisted typechecks do not establish generated UniFFI or an Android product build. M6 per-device FCM remains gated by explicit consent and relay/deployment review. M7 depends on source-isolated multi-node integration. M8 depends on independently verified defense outcomes; the phone never signs Warden authority in this release.
 
 Sol-6.2 lanes now cover server/local operator, terminal SDK/CLI/TUI clients and independent terminal review; the mobile implementation is integrated with native paired-check evidence. No new signed release APK, OTA publication or production enablement has been completed for this PR. A signed candidate may be built for acceptance once implementation is coherent; publication requires the release gates.
+
+## User-added PR178
+
+PR178 is also explicitly in scope as of2026-12-01. Pinned eac466f9 has2 commits/13 files on f19d155c; root has reviewed the source/documents, and an isolated Sol-6.2 transport lane is implementing DON/OCH foundations. AIP messaging/remote work, embedded compiler/runner profiles, provisioning/container broker and actual platform acceptance remain required. See the appended programme in the completion plan. Completion of a single generic isolation API is not completion of178 or177.
