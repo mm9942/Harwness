@@ -9,16 +9,15 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 use harw_authority::{Permission, PermissionSet, WorkspaceRegistration, WorkspaceRegistry};
-use harw_protocol::ToolApproval;
 use harw_tools::{
     AdditionalProperties, FunctionToolSpec, JsonSchema, JsonSchemaType, ToolCall,
-    ToolExecutionContext, ToolExecutor, ToolExecutorFuture, ToolName, ToolOutput, ToolSpec,
-    ToolsError,
+    ToolExecutionContext, ToolExecutorFuture, ToolName, ToolOutput, ToolSpec, ToolsError,
 };
 use harw_types::{NodeId, TenantId, WorkspaceId, cancel::CancelToken};
 use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, openat2};
 use serde_json::{Value, json};
 
+use crate::tool_host::{StandaloneReadOnlyExecutor, StandaloneToolAuthority};
 use crate::{
     HostError, ToolHost, ToolRegistration, WorkspaceGatewaySandbox, WorkspaceSandboxConfig,
 };
@@ -117,15 +116,24 @@ fn export_entry(root: &File, relative: &Path) -> io::Result<File> {
     )?))
 }
 
+fn check_effect(current: &impl Fn() -> bool) -> io::Result<()> {
+    if current() {
+        Ok(())
+    } else {
+        Err(io::Error::other("readonly export authority retired"))
+    }
+}
+
 /// Re-open the exact pinned inode for reading. Check type before any open
 /// that could read from a device. Reject all multiply linked regular files.
-fn data_fd(entry: &File, directory: bool) -> io::Result<File> {
+fn data_fd(entry: &File, directory: bool, current: &impl Fn() -> bool) -> io::Result<File> {
     let metadata = entry.metadata()?;
     if directory && !metadata.is_dir()
         || !directory && (!metadata.is_file() || metadata.nlink() != 1)
     {
         return Err(io::Error::other("unsupported readonly entry"));
     }
+    check_effect(current)?;
     let opened = File::open(format!("/proc/self/fd/{}", entry.as_raw_fd()))?;
     let checked = opened.metadata()?;
     if checked.dev() != metadata.dev()
@@ -137,24 +145,36 @@ fn data_fd(entry: &File, directory: bool) -> io::Result<File> {
     Ok(opened)
 }
 
-fn read_export(entry: &File) -> io::Result<Value> {
-    let fd = data_fd(entry, false)?;
+fn read_export(entry: &File, current: &impl Fn() -> bool) -> io::Result<Value> {
+    let fd = data_fd(entry, false, current)?;
+    let mut limited = fd.take((MAX_FILE_BYTES + 1) as u64);
     let mut bytes = Vec::new();
-    fd.take((MAX_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    let mut chunk = [0; 4096];
+    loop {
+        check_effect(current)?;
+        let count = limited.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    check_effect(current)?;
     let truncated = bytes.len() > MAX_FILE_BYTES;
     bytes.truncate(MAX_FILE_BYTES);
     Ok(json!({ "text": String::from_utf8_lossy(&bytes), "truncated": truncated }))
 }
 
-fn list_export(directory: &File, cancel: Option<&CancelToken>) -> io::Result<Value> {
-    let fd = data_fd(directory, true)?;
+fn list_export(directory: &File, current: &impl Fn() -> bool) -> io::Result<Value> {
+    let fd = data_fd(directory, true, current)?;
     let mut names = BTreeSet::new();
     let mut truncated = false;
-    for (index, item) in Dir::read_from(&fd)?.enumerate() {
-        if cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(io::Error::other("tool call cancelled"));
-        }
+    check_effect(current)?;
+    let mut items = Dir::read_from(&fd)?.enumerate();
+    loop {
+        check_effect(current)?;
+        let Some((index, item)) = items.next() else {
+            break;
+        };
         if index >= MAX_SCANNED_ENTRIES || names.len() >= MAX_ENTRIES {
             truncated = true;
             break;
@@ -166,6 +186,7 @@ fn list_export(directory: &File, cancel: Option<&CancelToken>) -> io::Result<Val
         if name.starts_with('.') || name.chars().any(|c| c.is_control()) {
             continue;
         }
+        check_effect(current)?;
         let Ok(child) = export_entry(directory, Path::new(name)) else {
             continue;
         };
@@ -176,6 +197,7 @@ fn list_export(directory: &File, cancel: Option<&CancelToken>) -> io::Result<Val
             names.insert(name.to_owned());
         }
     }
+    check_effect(current)?;
     Ok(json!({ "entries": names, "truncated": truncated }))
 }
 
@@ -214,9 +236,7 @@ impl ExportTool {
             parameters,
             strict: true,
         });
-        ToolRegistration::new(spec, Arc::new(ExportExecutor { tool: self, roots }))
-            .approval(ToolApproval::Never)
-            .parallel_safe(true)
+        ToolRegistration::standalone_readonly(spec, Arc::new(ExportExecutor { tool: self, roots }))
     }
 }
 
@@ -225,11 +245,12 @@ struct ExportExecutor {
     roots: Arc<Roots>,
 }
 
-impl ToolExecutor for ExportExecutor {
+impl StandaloneReadOnlyExecutor for ExportExecutor {
     fn execute<'a>(
         &'a self,
         context: &'a ToolExecutionContext,
         call: &'a ToolCall,
+        authority: StandaloneToolAuthority,
     ) -> ToolExecutorFuture<'a> {
         Box::pin(async move {
             if !context
@@ -256,16 +277,18 @@ impl ToolExecutor for ExportExecutor {
             let lifetime = context.lifetime_guard().cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let _lifetime = lifetime;
-                if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                    return Err(io::Error::other("tool call cancelled"));
-                }
+                let current = || {
+                    !cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+                        && authority.is_current()
+                };
+                check_effect(&current)?;
                 let root = roots
                     .get(&key)
                     .ok_or_else(|| io::Error::other("export unavailable"))?;
                 let entry = export_entry(root, Path::new(&path))?;
                 match tool {
-                    ExportTool::Read => read_export(&entry),
-                    ExportTool::List => list_export(&entry, cancel.as_ref()),
+                    ExportTool::Read => read_export(&entry, &current),
+                    ExportTool::List => list_export(&entry, &current),
                 }
             })
             .await;

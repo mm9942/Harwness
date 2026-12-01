@@ -30,6 +30,10 @@ struct ScopedGateway {
 }
 
 impl AgentToolPort for ScopedGateway {
+    fn require_current(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
     fn hello_agent_tools(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
         Box::pin(async { Err(PortError::Protocol("fixture already negotiated".into())) })
     }
@@ -172,6 +176,13 @@ async fn mixed_registry_keeps_local_read_and_never_falls_back_after_revocation()
         harw_core::turn_loop::collect_tools(&session).map_err(ctx("admitted mixed tools"))?;
     assert!(specs.iter().any(|tool| tool.name() == "fs.read"));
     assert!(specs.iter().any(|tool| tool.name() == remote_name.as_str()));
+    session.set_active_model(Some(ModelId::from("unsupported")));
+    assert!(harw_core::turn_loop::find_executor(&session, &remote_name).is_none());
+    assert!(harw_core::turn_loop::find_executor(&session, &ToolName::new("fs.read")).is_some());
+    session.set_active_model(None);
+    session.set_active_provider(Some(ProviderId::from("wrong-provider")));
+    assert!(harw_core::turn_loop::find_executor(&session, &remote_name).is_none());
+    session.set_active_provider(None);
     let selected = harw_core::turn_loop::find_executor(&session, &remote_name)
         .ok_or(TestError::Missing("scoped executor"))?;
     let call = ToolCall {
@@ -185,11 +196,10 @@ async fn mixed_registry_keeps_local_read_and_never_falls_back_after_revocation()
     assert!(matches!(placed.output, Ok(ToolOutput::Error { .. })));
     assert!(placed.placement.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    session.set_active_model(Some(ModelId::from("unsupported")));
-    assert!(harw_core::turn_loop::find_executor(&session, &remote_name).is_none());
-    assert!(harw_core::turn_loop::find_executor(&session, &ToolName::new("fs.read")).is_some());
-    session.set_active_model(None);
-    session.set_active_provider(Some(ProviderId::from("wrong-provider")));
+    let after =
+        harw_core::turn_loop::collect_tools(&session).map_err(ctx("retired mixed tools"))?;
+    assert!(after.iter().any(|tool| tool.name() == "fs.read"));
+    assert!(!after.iter().any(|tool| tool.name() == remote_name.as_str()));
     assert!(harw_core::turn_loop::find_executor(&session, &remote_name).is_none());
     Ok(())
 }

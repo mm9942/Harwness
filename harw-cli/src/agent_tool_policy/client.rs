@@ -126,7 +126,8 @@ pub(super) fn run(
             None => {
                 println!(
                     "{}",
-                    serde_json::to_string(bound.catalog()).map_err(|error| error.to_string())?
+                    serde_json::to_string(bound.catalog().map_err(|error| error.to_string())?)
+                        .map_err(|error| error.to_string())?
                 );
                 Ok(())
             }

@@ -1,5 +1,6 @@
 use std::convert::Infallible;
-use std::future::{Ready, ready};
+use std::future::{Future, Ready, ready};
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use harw_node_transport::{node_key_fingerprint, owner_process_channel_binding_of};
@@ -9,12 +10,13 @@ use harw_protocol::agent_tools::{
 use harw_protocol::session_wire::{CreateParams, ToolCallParams, ToolCallResultFrame, error_codes};
 use harw_protocol::{ClientCaps, ResultTrust, ToolCallResult};
 use harw_session_host::ToolGrant;
-use harw_session_host::remote_agents::{AgentEnrollment, RemoteAgents, read_only};
+use harw_session_host::remote_agents::{AgentEnrollment, BoundAgentTools, RemoteAgents, read_only};
+use harw_session_ws::codec::CloseReason;
+use harw_session_ws::conn::{ConnectionAdmission, serve_admitted_connection_until};
 use harw_session_ws::dispatch::Ports;
 use harw_types::{ContentDigest, ToolCallId, TurnId, WorkspaceId};
 use http::{Request, Response, StatusCode};
 use serde_json::{Value, json};
-use tokio::sync::watch;
 
 use super::*;
 
@@ -25,6 +27,29 @@ const PROOF: [u8; 32] = [41; 32];
 #[derive(Clone)]
 struct LocalFixture {
     agents: Arc<RemoteAgents>,
+}
+
+struct LocalToolAdmission(Arc<BoundAgentTools>);
+
+impl ConnectionAdmission for LocalToolAdmission {
+    fn admit_request(&self) -> Result<(), CloseReason> {
+        self.0.current().then_some(()).ok_or(CloseReason::Revoked)
+    }
+
+    fn admit_reply(&self) -> Result<(), CloseReason> {
+        self.admit_request()
+    }
+
+    fn retired(&self) -> Pin<Box<dyn Future<Output = CloseReason> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                if let Err(reason) = self.admit_request() {
+                    return reason;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    }
 }
 
 impl tower_service::Service<Request<Incoming>> for LocalFixture {
@@ -61,12 +86,20 @@ impl tower_service::Service<Request<Incoming>> for LocalFixture {
                         return;
                     };
                     let port = Arc::new(port);
-                    let (_keep, watch) = watch::channel(false);
-                    harw_session_ws::serve_connection_with(
+                    serve_admitted_connection_until(
                         socket,
                         Ports::agent_only(port.session_port(), port.clone()),
                         limits,
-                        watch,
+                        Arc::new(LocalToolAdmission(port.clone())),
+                        |method| {
+                            matches!(
+                                method,
+                                METHOD_SESSION_HELLO
+                                    | agent_tools::LIST
+                                    | agent_tools::CALL
+                                    | agent_tools::CANCEL
+                            )
+                        },
                     )
                     .await;
                     port.retire();
@@ -307,11 +340,8 @@ async fn enrolled_runtime_proves_node_key_and_reaches_only_bound_readonly_method
         ToolCallResult::success(json!({"text":"mounted through R18", "truncated": false}))
     );
     host.revoke_agent("agent:scoped-agent")?;
-    let refused = rpc(&mut ws, "revoked", agent_tools::LIST, Value::Null).await?;
-    assert_eq!(
-        refused.error.ok_or("revoked agent remained admitted")?.code,
-        error_codes::REVOKED
-    );
-    ws.close(None).await?;
+    let received = tokio::time::timeout(Duration::from_secs(5), ws.next()).await?;
+    assert!(matches!(received, Some(Ok(Message::Close(Some(frame))))
+        if u16::from(frame.code) == CloseReason::Revoked.code()));
     Ok(())
 }

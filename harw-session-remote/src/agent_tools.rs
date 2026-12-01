@@ -129,6 +129,10 @@ impl Drop for AgentToolConnection {
 }
 
 impl AgentToolPort for AgentToolConnection {
+    fn require_current(&self) -> Result<(), PortError> {
+        self.wire.require_live()
+    }
+
     fn hello_agent_tools(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
         Box::pin(async {
             Err(PortError::Protocol(

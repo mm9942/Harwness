@@ -10,7 +10,7 @@ use harw_tools::executor::{
     ToolExecutor, ToolExecutorFuture,
 };
 use harw_tools::{ToolCall, ToolOutput, ToolsError};
-use harw_types::SessionId;
+use harw_types::{SessionId, ToolCallId};
 
 /// Leitet die Aufrufe **eines** Werkzeugs als `tool.call` an das Gateway.
 ///
@@ -27,6 +27,7 @@ pub struct RemoteToolExecutor {
     session: SessionId,
     tool: String,
     model_name: String,
+    scoped: bool,
     node: Option<String>,
 }
 
@@ -50,13 +51,15 @@ impl RemoteToolExecutor {
             port,
             session,
             model_name: tool.clone(),
+            scoped: false,
             tool,
             node,
         }
     }
 
-    pub(crate) fn for_model_name(mut self, name: &str) -> Self {
+    pub(crate) fn for_scoped_model_name(mut self, name: &str) -> Self {
         self.model_name = name.to_owned();
+        self.scoped = true;
         self
     }
 
@@ -88,10 +91,15 @@ impl RemoteToolExecutor {
                 placement: None,
             };
         }
+        let wire_id = if self.scoped {
+            ToolCallId::new()
+        } else {
+            call.id.clone()
+        };
         let params = ToolCallParams {
             session_id: self.session.clone(),
             turn_id: context.turn_id().clone(),
-            call_id: call.id.clone(),
+            call_id: wire_id.clone(),
             tool_name: self.tool.clone(),
             arguments: call.arguments.clone(),
             parent_call_id: None,
@@ -100,7 +108,7 @@ impl RemoteToolExecutor {
             Arc::clone(&self.port),
             ToolCancelParams {
                 session_id: self.session.clone(),
-                call_id: call.id.clone(),
+                call_id: wire_id.clone(),
             },
         );
         let answer = match context.cancel() {
@@ -127,7 +135,7 @@ impl RemoteToolExecutor {
         // Der Aufruf ist beendet (Ergebnis oder Ablehnung): nichts abzubrechen.
         let _finished = guard.disarm();
         match answer {
-            Ok(frame) => frame_output(call, frame),
+            Ok(frame) => frame_output(call, &wire_id, frame),
             Err(error) => unplaced(ToolOutput::error(refusal_message(&self.tool, &error))),
         }
     }
@@ -188,10 +196,14 @@ pub fn refusal_message(tool: &str, error: &PortError) -> String {
 }
 
 /// Bildet eine Ergebnis-Frame auf Ausgabe und Platzierung ab.
-fn frame_output(call: &ToolCall, frame: ToolCallResultFrame) -> PlacedToolOutput {
+fn frame_output(
+    call: &ToolCall,
+    wire_id: &ToolCallId,
+    frame: ToolCallResultFrame,
+) -> PlacedToolOutput {
     // Eine Frame für einen anderen Aufruf ist eine Protokollverletzung des
     // Gateways; ihr Ergebnis gehört nicht zu diesem Aufruf.
-    if frame.call_id != call.id {
+    if &frame.call_id != wire_id {
         return unplaced(ToolOutput::error(format!(
             "gateway answered tool '{}' with a result for another call; the result was discarded",
             call.name

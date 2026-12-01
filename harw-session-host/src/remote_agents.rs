@@ -21,7 +21,7 @@ use harw_types::{
     PrincipalKind, SessionId, TenantId, ToolCallId, TrustZone, WorkspaceId,
 };
 
-use crate::host::ScopedToolPolicy;
+use crate::tool_host::StandaloneToolAuthority;
 use crate::{
     AgentCredential, ClientIdentity, ConnectionId, HostConnection, HostError, SessionHost,
     ToolGrant,
@@ -88,11 +88,10 @@ impl RemoteAgents {
                 || !keys.insert(row.caller_key)
                 || !proofs.insert(row.runtime_proof)
                 || row.tools.to_names().is_empty()
-                || !row
-                    .tools
-                    .to_names()
-                    .iter()
-                    .all(|tool| matches!(tool.as_str(), "fs.read" | "fs.list"))
+                || !row.tools.to_names().iter().all(|tool| {
+                    matches!(tool.as_str(), "fs.read" | "fs.list")
+                        && host.tool_host().serves_on_route(tool, true)
+                })
             {
                 return Err(HostError::Denied(
                     "invalid or duplicate local agent enrollment".into(),
@@ -165,6 +164,7 @@ impl RemoteAgents {
             .agents()
             .resolve(&issued.credential)
             .ok_or(HostError::Revoked)?;
+        let grant_revision = self.host.agents().state(&issued.id)?.revision;
         let connection = ConnectionId::next();
         let identity = ClientIdentity {
             principal: Principal::trusted_ingress(
@@ -187,13 +187,21 @@ impl RemoteAgents {
             connection,
             agent: Some(resolved.principal),
         };
-        let port = Arc::new(self.host.connect(identity)?);
-        Ok(BoundAgentTools {
+        let port = Arc::new(self.host.connect_tool_agent(identity)?);
+        let authority = AgentAdmission {
             directory: self.clone(),
             caller: caller.clone(),
             port,
-            negotiated: AtomicBool::new(false),
+            grant_revision,
+            retired: Arc::new(AtomicBool::new(false)),
             transport: None,
+        };
+        if !authority.current() {
+            return Err(HostError::Revoked);
+        }
+        Ok(BoundAgentTools {
+            authority,
+            negotiated: AtomicBool::new(false),
             calls: Mutex::new(HashMap::new()),
         })
     }
@@ -210,13 +218,61 @@ impl RemoteAgents {
     }
 }
 
-pub struct BoundAgentTools {
+#[derive(Clone)]
+struct AgentAdmission {
     directory: Arc<RemoteAgents>,
     caller: NodeId,
     port: Arc<HostConnection>,
-    negotiated: AtomicBool,
+    grant_revision: u64,
+    retired: Arc<AtomicBool>,
     transport: Option<(InternalToolPublication, Arc<dyn Fn() -> bool + Send + Sync>)>,
+}
+
+impl AgentAdmission {
+    fn current(&self) -> bool {
+        if self.retired.load(Ordering::Acquire)
+            || self.directory.host.is_draining()
+            || !self.port.identity_is_current()
+            || self
+                .transport
+                .as_ref()
+                .is_some_and(|(_, current)| !current())
+            || !self.directory.current_for(&self.caller)
+        {
+            return false;
+        }
+        let Some(issued) = self.directory.agents.get(&self.caller) else {
+            return false;
+        };
+        let row = &issued.enrollment;
+        self.directory
+            .host
+            .agents()
+            .state(&issued.id)
+            .is_ok_and(|state| {
+                !state.revoked
+                    && state.standalone_lease
+                    && state.tenant.as_ref() == Some(&row.tenant)
+                    && state.revision == self.grant_revision
+            })
+            && self
+                .directory
+                .host
+                .require_agent_tool_workspace(&row.session, &row.tenant, &row.workspace)
+                .is_ok()
+    }
+}
+
+pub struct BoundAgentTools {
+    authority: AgentAdmission,
+    negotiated: AtomicBool,
     calls: Mutex<HashMap<ToolCallId, CallAdmission>>,
+}
+
+impl Drop for BoundAgentTools {
+    fn drop(&mut self) {
+        self.retire();
+    }
 }
 
 const MAX_CALL_IDS: usize = 1024;
@@ -234,24 +290,25 @@ impl BoundAgentTools {
         publication: InternalToolPublication,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
-        self.transport = Some((publication, current));
+        self.authority.transport = Some((publication, current));
         self
     }
 
     pub fn session_port(&self) -> Arc<dyn SessionPort> {
-        self.port.clone()
+        self.authority.port.clone()
     }
 
     pub fn current(&self) -> bool {
-        self.port.identity_is_current()
-            && self.directory.current_for(&self.caller)
-            && self.transport.as_ref().is_none_or(|(_, current)| current())
+        self.authority.current()
     }
 
     pub fn retire(&self) {
-        self.directory
-            .host
-            .revoke_connection(self.port.identity().connection);
+        if !self.authority.retired.swap(true, Ordering::AcqRel) {
+            self.authority.directory.host.tool_host().cancel_connection(
+                self.authority.port.identity().connection,
+                "agent tool connection retired",
+            );
+        }
     }
 
     fn check(&self) -> Result<(), PortError> {
@@ -308,32 +365,29 @@ impl BoundAgentTools {
     async fn scoped_tools(&self) -> Result<ScopedTools, PortError> {
         self.check()?;
         let issued = self
+            .authority
             .directory
             .agents
-            .get(&self.caller)
+            .get(&self.authority.caller)
             .ok_or(PortError::Revoked)?;
         let row = &issued.enrollment;
-        let host = &self.directory.host;
-        host.require_agent_tool_workspace(&row.session, &row.tenant, &row.workspace)?;
-        let state = host.agents().state(&issued.id)?;
-        if state.revoked || state.tenant.as_ref() != Some(&row.tenant) {
-            return Err(PortError::Revoked);
-        }
+        let host = &self.authority.directory.host;
         let tools = self
+            .authority
             .port
             .list_tools(ToolListParams {
                 session_id: row.session.clone(),
             })
             .await?
             .tools;
-        if host.agents().state(&issued.id)?.revision != state.revision || !self.current() {
+        if !self.current() {
             return Err(PortError::Revoked);
         }
         let descriptors = digest(&tools).map_err(encoding_error)?;
         Ok(ScopedTools {
             scope: ToolScope {
-                node: self.directory.node.clone(),
-                node_key: self.directory.node_key,
+                node: self.authority.directory.node.clone(),
+                node_key: self.authority.directory.node_key,
                 caller: row.caller.clone(),
                 caller_key: row.caller_key,
                 agent: issued.id.clone(),
@@ -342,13 +396,14 @@ impl BoundAgentTools {
                 session: row.session.clone(),
                 workspace: row.workspace.clone(),
                 host_epoch: host.epoch(),
-                connection: self.port.identity().connection.0,
+                connection: self.authority.port.identity().connection.0,
                 publication: self
+                    .authority
                     .transport
                     .as_ref()
                     .map(|(publication, _)| publication.clone()),
-                policy: self.directory.policy,
-                grant_revision: state.revision,
+                policy: self.authority.directory.policy,
+                grant_revision: self.authority.grant_revision,
                 descriptors,
             },
             tools,
@@ -361,6 +416,10 @@ fn encoding_error(_: serde_json::Error) -> PortError {
 }
 
 impl AgentToolPort for BoundAgentTools {
+    fn require_current(&self) -> Result<(), PortError> {
+        self.current().then_some(()).ok_or(PortError::Revoked)
+    }
+
     fn hello_agent_tools(&self, mut params: HelloParams) -> PortFuture<'_, HelloAck> {
         Box::pin(async move {
             if !self.current() {
@@ -377,7 +436,7 @@ impl AgentToolPort for BoundAgentTools {
             }
             params.features.clear();
             params.requested_caps = Some(ClientCaps::TOOL_CALL);
-            let mut hello = self.port.hello(params).await?;
+            let mut hello = self.authority.port.hello(params).await?;
             hello.features.push(FEATURE.into());
             self.negotiated.store(true, Ordering::Release);
             Ok(hello)
@@ -403,21 +462,23 @@ impl AgentToolPort for BoundAgentTools {
                 ));
             }
             let cancelled = self.reserve_call(&params.call.call_id)?;
+            let admission = self.authority.clone();
+            let call_cancelled = cancelled.clone();
+            let authority = StandaloneToolAuthority::new(move || {
+                !call_cancelled.load(Ordering::Acquire) && admission.current()
+            });
             let result = self
+                .authority
                 .port
-                .call_tool_at_revision(
-                    params.call,
-                    Some(ScopedToolPolicy {
-                        revision: scoped.scope.grant_revision,
-                        cancelled: &cancelled,
-                        current: &|| self.current(),
-                    }),
-                )
-                .await?;
-            if self.scoped_tools().await?.scope != scoped.scope {
+                .call_tool_with_authority(params.call, Some(authority))
+                .await;
+            if !self.current() {
                 return Err(PortError::Revoked);
             }
-            Ok(result)
+            if cancelled.load(Ordering::Acquire) {
+                return Err(PortError::Denied("agent tool call cancelled".into()));
+            }
+            Ok(result?)
         })
     }
 
@@ -425,15 +486,16 @@ impl AgentToolPort for BoundAgentTools {
         Box::pin(async move {
             self.check()?;
             if self
+                .authority
                 .directory
                 .agents
-                .get(&self.caller)
+                .get(&self.authority.caller)
                 .is_none_or(|agent| params.session_id != agent.enrollment.session)
             {
                 return Err(PortError::NotFound);
             }
             self.record_cancel(&params.call_id)?;
-            self.port.cancel_scoped_tool(&params)?;
+            self.authority.port.cancel_scoped_tool(&params)?;
             Ok(())
         })
     }

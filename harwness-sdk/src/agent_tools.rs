@@ -144,14 +144,16 @@ impl AgentToolSession {
     /// The authenticated destination selected by this session.
     #[must_use]
     pub fn gateway_node(&self) -> &str {
-        self.0.catalog().scope.node.as_str()
+        self.0.scope().node.as_str()
     }
 
-    /// The scoped catalog admitted when the connection was opened.
-    #[must_use]
-    pub fn catalog(&self) -> Vec<AgentToolDescriptor> {
-        self.0
+    /// The catalog confirmed on the live authenticated connection.
+    /// A closed channel or expired confirmation returns a revoked error.
+    pub fn catalog(&self) -> Result<Vec<AgentToolDescriptor>> {
+        Ok(self
+            .0
             .catalog()
+            .map_err(port_error)?
             .tools
             .iter()
             .filter_map(|tool| {
@@ -161,7 +163,7 @@ impl AgentToolSession {
                     input_schema: tool.input_schema.clone(),
                 })
             })
-            .collect()
+            .collect())
     }
 
     /// Prepare one request against the listed tool and this exact destination.
@@ -170,6 +172,7 @@ impl AgentToolSession {
         if !self
             .0
             .catalog()
+            .map_err(port_error)?
             .tools
             .iter()
             .any(|entry| entry.name == tool.name())
@@ -180,7 +183,7 @@ impl AgentToolSession {
             ));
         }
         let call = ToolCallParams {
-            session_id: self.0.catalog().scope.session.clone(),
+            session_id: self.0.scope().session.clone(),
             turn_id: TurnId::new(),
             call_id: ToolCallId::new(),
             tool_name: tool.name().into(),

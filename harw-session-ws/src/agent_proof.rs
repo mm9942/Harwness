@@ -78,4 +78,46 @@ mod tests {
         assert!(receive_runtime_proof(&mut server).await.is_none());
         Ok(())
     }
+
+    #[cfg(feature = "private-payload-logs")]
+    #[tokio::test]
+    async fn private_runtime_proof_does_not_reach_trace_logger()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Capture(std::sync::Mutex<String>);
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, entry: &log::Record<'_>) {
+                use std::fmt::Write as _;
+                if let Ok(mut log) = self.0.lock() {
+                    let _ = writeln!(log, "{}", entry.args());
+                }
+            }
+            fn flush(&self) {}
+        }
+        static CAPTURE: Capture = Capture(std::sync::Mutex::new(String::new()));
+        log::set_logger(&CAPTURE).map_err(|_| "test logger already installed")?;
+        log::set_max_level(log::LevelFilter::Trace);
+
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let proof = *b"synthetic-agent-runtime-proof!!!";
+        assert!(send_runtime_proof(&mut client, &proof).await);
+        assert_eq!(
+            receive_runtime_proof(&mut server).await.as_deref(),
+            Some(&proof)
+        );
+        let captured = CAPTURE.0.lock().map_err(|_| "test logger poisoned")?;
+        let normalized = captured.to_ascii_lowercase().replace([' ', ',', '\n'], "");
+        let hex: String = proof
+            .into_iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(!captured.contains("synthetic-agent-runtime-proof"));
+        assert!(!normalized.contains(&hex));
+        assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Info);
+        Ok(())
+    }
 }

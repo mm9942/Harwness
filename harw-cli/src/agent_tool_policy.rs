@@ -265,8 +265,7 @@ fn persist(remote: &Path, policy: &mut Policy) -> Result<(), String> {
 
 fn validate_readonly_names(tools: &[String]) -> Result<(), String> {
     if tools.is_empty()
-        || row
-            .tools
+        || tools
             .iter()
             .any(|tool| !matches!(tool.as_str(), "fs.read" | "fs.list"))
         || tools.iter().collect::<BTreeSet<_>>().len() != tools.len()

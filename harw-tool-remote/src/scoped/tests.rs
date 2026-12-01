@@ -1,4 +1,9 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use harw_tools::{ToolCall, ToolOutput, ToolsError};
 
 use harw_extension_api::ToolProvider;
 use harw_protocol::agent_tools::RuntimeInstanceId;
@@ -17,15 +22,47 @@ struct Gateway {
     calls: AtomicUsize,
     catalog: ScopedTools,
     trust: ResultTrust,
+    calls_seen: Mutex<HashSet<ToolCallId>>,
+    cancels: Mutex<Vec<ToolCallId>>,
+    closed: AtomicBool,
+    newer_grant: AtomicBool,
+    stalled: AtomicBool,
+}
+
+impl Gateway {
+    fn new(catalog: ScopedTools, trust: ResultTrust) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            catalog,
+            trust,
+            calls_seen: Mutex::default(),
+            cancels: Mutex::default(),
+            closed: AtomicBool::new(false),
+            newer_grant: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
+        }
+    }
 }
 
 impl AgentToolPort for Gateway {
+    fn require_current(&self) -> Result<(), PortError> {
+        (!self.closed.load(Ordering::Acquire))
+            .then_some(())
+            .ok_or(PortError::Revoked)
+    }
+
     fn hello_agent_tools(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
         Box::pin(async { Err(PortError::Protocol("fixture already negotiated".into())) })
     }
 
     fn list_scoped_tools(&self) -> PortFuture<'_, ScopedTools> {
-        Box::pin(async { Ok(self.catalog.clone()) })
+        Box::pin(async {
+            let mut catalog = self.catalog.clone();
+            if self.newer_grant.load(Ordering::Acquire) {
+                catalog.scope.grant_revision += 1;
+            }
+            Ok(catalog)
+        })
     }
 
     fn call_bound_tool(&self, params: BoundToolCall) -> PortFuture<'_, ToolCallResultFrame> {
@@ -37,7 +74,18 @@ impl AgentToolPort for Gateway {
             {
                 return Err(PortError::Denied("wrong source or descriptor".into()));
             }
+            let unique = self
+                .calls_seen
+                .lock()
+                .map_err(|_| PortError::Protocol("fixture calls poisoned".into()))?
+                .insert(params.call.call_id.clone());
+            if !unique {
+                return Err(PortError::Denied("replayed wire call ID".into()));
+            }
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.stalled.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
             Ok(ToolCallResultFrame {
                 call_id: params.call.call_id,
                 result: ToolCallResult::success(json!("selected")),
@@ -48,8 +96,14 @@ impl AgentToolPort for Gateway {
         })
     }
 
-    fn cancel_bound_tool(&self, _: ToolCancelParams) -> PortFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn cancel_bound_tool(&self, params: ToolCancelParams) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            self.cancels
+                .lock()
+                .map_err(|_| PortError::Protocol("fixture cancels poisoned".into()))?
+                .push(params.call_id);
+            Ok(())
+        })
     }
 }
 
@@ -101,11 +155,7 @@ fn catalog() -> Result<(ScopedToolTarget, ScopedTools), Box<dyn std::error::Erro
 #[tokio::test]
 async fn selects_scoped_alias_and_exact_schema() -> TestResult {
     let (target, catalog) = catalog()?;
-    let wire = Arc::new(Gateway {
-        calls: AtomicUsize::new(0),
-        catalog,
-        trust: ResultTrust::Untrusted,
-    });
+    let wire = Arc::new(Gateway::new(catalog, ResultTrust::Untrusted));
     let scoped = Arc::new(ScopedToolClient::connect(wire.clone(), &target).await?);
     let provider = RemoteToolProvider::from_scoped_client(scoped.clone(), "home2")?;
     let names = provider.tool_names();
@@ -182,30 +232,20 @@ async fn refuses_foreign_scope_forged_catalogs_and_elevated_provenance() -> Test
             }
             _ => unreachable!(),
         }
-        let wire = Arc::new(Gateway {
-            calls: AtomicUsize::new(0),
-            catalog: changed,
-            trust: ResultTrust::Untrusted,
-        });
+        let wire = Arc::new(Gateway::new(changed, ResultTrust::Untrusted));
         assert!(
             ScopedToolClient::connect(wire, &target).await.is_err(),
             "accepted {variant}"
         );
     }
-    let mut forged = catalog.clone();
-    forged.tools[0].input_schema["properties"]["host"] = json!({"type":"string"});
-    forged.scope.descriptors = digest(&forged.tools)?;
-    let wire = Arc::new(Gateway {
-        calls: AtomicUsize::new(0),
-        catalog: forged,
-        trust: ResultTrust::Untrusted,
-    });
-    assert!(ScopedToolClient::connect(wire, &target).await.is_err());
-    let wire = Arc::new(Gateway {
-        calls: AtomicUsize::new(0),
-        catalog,
-        trust: ResultTrust::Runtime,
-    });
+    for property in ["host", "description"] {
+        let mut forged = catalog.clone();
+        forged.tools[0].input_schema["properties"][property] = json!({"type":"string"});
+        forged.scope.descriptors = digest(&forged.tools)?;
+        let wire = Arc::new(Gateway::new(forged, ResultTrust::Untrusted));
+        assert!(ScopedToolClient::connect(wire, &target).await.is_err());
+    }
+    let wire = Arc::new(Gateway::new(catalog, ResultTrust::Runtime));
     let scoped = ScopedToolClient::connect(wire, &target).await?;
     assert!(matches!(
         scoped
@@ -220,5 +260,147 @@ async fn refuses_foreign_scope_forged_catalogs_and_elevated_provenance() -> Test
             .await,
         Err(PortError::Protocol(_))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn locally_authored_schema_rejects_all_remote_model_prose() -> TestResult {
+    let (target, mut catalog) = catalog()?;
+    catalog.tools[0].description = "foreign function instructions".into();
+    catalog.tools[0].input_schema["description"] = json!("foreign schema instructions");
+    catalog.tools[0].input_schema["properties"]["path"]["description"] =
+        json!("foreign path instructions");
+    catalog.scope.descriptors = digest(&catalog.tools)?;
+    let wire = Arc::new(Gateway::new(catalog, ResultTrust::Untrusted));
+    let client = Arc::new(ScopedToolClient::connect(wire, &target).await?);
+    let provider = RemoteToolProvider::from_scoped_client(client, "private")?;
+    let specs = provider.tools();
+    let spec = specs.first().ok_or("missing readonly tool")?;
+    let model = provider
+        .model_tool_spec(&ToolName::new(spec.name()))
+        .ok_or("missing authored readonly tool")?;
+    for view in [spec, &model] {
+        let wire = serde_json::to_string(view)?;
+        assert!(!wire.contains("foreign"), "remote prose reached the model");
+        let harw_tools::ToolSpec::Function(function) = view;
+        assert!(function.strict);
+        assert!(is_readonly_path_schema(&function.parameters));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_or_changed_scope_disappears_and_cannot_be_remounted() -> TestResult {
+    let (target, catalog) = catalog()?;
+    let wire = Arc::new(Gateway::new(catalog.clone(), ResultTrust::Untrusted));
+    let client = Arc::new(ScopedToolClient::connect(wire.clone(), &target).await?);
+    let provider = RemoteToolProvider::from_scoped_client(client.clone(), "private")?;
+    let name = ToolName::new(
+        provider
+            .tool_names()
+            .first()
+            .ok_or("no scoped tool")?
+            .to_string(),
+    );
+    assert!(provider.executor(&name).is_some());
+    wire.newer_grant.store(true, Ordering::Release);
+    assert!(matches!(
+        client
+            .list_tools(ToolListParams {
+                session_id: target.session.clone(),
+            })
+            .await,
+        Err(PortError::Revoked)
+    ));
+    wire.newer_grant.store(false, Ordering::Release);
+    assert!(provider.tools().is_empty());
+    assert!(provider.model_tool_spec(&name).is_none());
+    assert!(provider.executor(&name).is_none());
+    assert!(RemoteToolProvider::from_scoped_client(client, "private").is_err());
+
+    let wire = Arc::new(Gateway::new(catalog, ResultTrust::Untrusted));
+    let client = Arc::new(ScopedToolClient::connect(wire.clone(), &target).await?);
+    let provider = RemoteToolProvider::from_scoped_client(client, "private")?;
+    wire.closed.store(true, Ordering::Release);
+    assert!(provider.tools().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missed_confirmation_deadline_permanently_hides_the_catalog() -> TestResult {
+    let (target, catalog) = catalog()?;
+    let wire = Arc::new(Gateway::new(catalog, ResultTrust::Untrusted));
+    let client = Arc::new(ScopedToolClient::connect(wire, &target).await?);
+    let provider = RemoteToolProvider::from_scoped_client(client.clone(), "private")?;
+    *client
+        .state
+        .confirmed_until
+        .lock()
+        .map_err(|_| "fixture deadline poisoned")? = tokio::time::Instant::now();
+    assert!(matches!(client.catalog(), Err(PortError::Revoked)));
+    assert!(provider.tools().is_empty());
+    assert!(matches!(
+        client
+            .list_tools(ToolListParams {
+                session_id: target.session,
+            })
+            .await,
+        Err(PortError::Revoked)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reused_model_id_gets_new_wire_ids_and_cancel_matches_only_its_call() -> TestResult {
+    let (target, catalog) = catalog()?;
+    let wire = Arc::new(Gateway::new(catalog, ResultTrust::Untrusted));
+    let client = Arc::new(ScopedToolClient::connect(wire.clone(), &target).await?);
+    let provider = RemoteToolProvider::from_scoped_client(client, "private")?;
+    let name = ToolName::new(
+        provider
+            .tool_names()
+            .first()
+            .ok_or("no scoped tool")?
+            .to_string(),
+    );
+    let executor = provider.executor(&name).ok_or("no scoped executor")?;
+    let context = crate::tests::make_ctx("scoped-wire-call-ids")?;
+    let call = ToolCall {
+        id: "call_text_0".try_into()?,
+        name,
+        arguments: json!({"path":"readme"}),
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            executor.execute(&context, &call).await?,
+            ToolOutput::Text { .. }
+        ));
+    }
+    assert_eq!(wire.calls.load(Ordering::Acquire), 2);
+
+    wire.stalled.store(true, Ordering::Release);
+    let cancel = harw_types::cancel::CancelToken::new();
+    let context = context.with_cancel(cancel.clone());
+    let execution = executor.execute(&context, &call);
+    tokio::pin!(execution);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut execution)
+            .await
+            .is_err()
+    );
+    cancel.cancel(harw_types::cancel::CancelReason::User);
+    assert!(matches!(execution.await, Err(ToolsError::Cancelled)));
+    let seen = wire
+        .calls_seen
+        .lock()
+        .map_err(|_| "fixture calls poisoned")?;
+    let cancelled = wire
+        .cancels
+        .lock()
+        .map_err(|_| "fixture cancels poisoned")?;
+    assert_eq!(seen.len(), 3);
+    assert!(!seen.contains(&call.id));
+    assert_eq!(cancelled.len(), 1);
+    assert!(seen.contains(&cancelled[0]));
     Ok(())
 }

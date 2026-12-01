@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_node_transport::UpgradedIo;
-use harw_protocol::agent_tools::InternalToolPublication;
+use harw_protocol::agent_tools::{self, InternalToolPublication};
 use harw_session_host::remote_agents::{BoundAgentTools, RemoteAgents};
 use harw_session_ws::agent_proof::receive_runtime_proof;
-use harw_session_ws::dispatch::Ports;
-use harw_session_ws::{WebSocketStream, WsLimits, serve_connection_with};
-use tokio::sync::watch;
+use harw_session_ws::codec::CloseReason;
+use harw_session_ws::conn::{ConnectionAdmission, serve_admitted_connection_until};
+use harw_session_ws::dispatch::{Ports, is_hello};
+use harw_session_ws::{WebSocketStream, WsLimits};
 
 use crate::internal::{InternalPeerAdmission, InternalRemoteToolsHandler};
 
@@ -43,7 +44,7 @@ impl InternalRemoteToolsHandler for RemoteToolsHandler {
             let publication = admission.publication().clone();
             let proof = tokio::select! {
                 biased;
-                () = publication.retired() => return,
+                _ = admission.retired() => return,
                 proof = receive_runtime_proof(&mut socket) => proof,
             };
             let Some(proof) = proof else { return };
@@ -63,35 +64,67 @@ impl InternalRemoteToolsHandler for RemoteToolsHandler {
                 generation: publication.generation(),
                 locator_generation: publication.locator_generation().get(),
             };
+            let transport = witness.clone();
             let port = Arc::new(
-                port.bind_internal_transport(binding, Arc::new(move || witness.is_live())),
+                port.bind_internal_transport(binding, Arc::new(move || transport.is_live())),
             );
             let _retire_on_drop = RetireOnDrop(port.clone());
-            let (retire, closed) = watch::channel(false);
-            let serve = serve_connection_with(
+            let authority = Arc::new(RemoteToolsAdmission {
+                transport: witness,
+                tools: port.clone(),
+            });
+            serve_admitted_connection_until(
                 socket,
-                Ports::agent_only(port.session_port(), port.clone()),
+                Ports::agent_only(port.session_port(), port),
                 WsLimits::default(),
-                closed,
-            );
-            let check = async {
+                authority,
+                |method| {
+                    is_hello(method)
+                        || matches!(
+                            method,
+                            agent_tools::LIST | agent_tools::CALL | agent_tools::CANCEL
+                        )
+                },
+            )
+            .await;
+        })
+    }
+}
+
+struct RemoteToolsAdmission {
+    transport: Arc<InternalPeerAdmission>,
+    tools: Arc<BoundAgentTools>,
+}
+
+impl ConnectionAdmission for RemoteToolsAdmission {
+    fn admit_request(&self) -> Result<(), CloseReason> {
+        self.tools
+            .current()
+            .then_some(())
+            .ok_or(CloseReason::Revoked)
+    }
+
+    fn admit_reply(&self) -> Result<(), CloseReason> {
+        self.admit_request()
+    }
+
+    fn retired(&self) -> Pin<Box<dyn Future<Output = CloseReason> + Send + '_>> {
+        Box::pin(async move {
+            let find_retirement = async {
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tick.tick().await;
-                    if !port.current() {
-                        break;
+                    if let Err(reason) = self.admit_request() {
+                        return reason;
                     }
                 }
             };
-            tokio::pin!(serve);
             tokio::select! {
-                _ = &mut serve => return,
-                () = publication.retired() => {},
-                () = check => {},
+                biased;
+                reason = self.transport.retired() => reason,
+                reason = find_retirement => reason,
             }
-            port.retire();
-            let _ = retire.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
         })
     }
 }

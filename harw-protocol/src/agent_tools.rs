@@ -122,6 +122,10 @@ pub fn digest<T: Serialize + ?Sized>(value: &T) -> Result<ContentDigest, serde_j
 }
 
 pub trait AgentToolPort: Send + Sync {
+    /// Local liveness of this exact authenticated channel. Listing additionally
+    /// confirms the server's current scoped grant over the channel.
+    fn require_current(&self) -> Result<(), crate::session_port::PortError>;
+
     fn hello_agent_tools(&self, params: HelloParams) -> PortFuture<'_, HelloAck>;
     fn list_scoped_tools(&self) -> PortFuture<'_, ScopedTools>;
     fn call_bound_tool(&self, params: BoundToolCall) -> PortFuture<'_, ToolCallResultFrame>;

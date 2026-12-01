@@ -39,7 +39,7 @@ use harw_protocol::{
 };
 use harw_tools::{
     AdditionalProperties, JsonSchema, JsonSchemaType, ToolCall, ToolExecutionContext, ToolExecutor,
-    ToolName, ToolOutput, ToolSpec, ToolsError,
+    ToolExecutorFuture, ToolName, ToolOutput, ToolSpec, ToolsError,
 };
 use harw_types::cancel::{CancelReason, CancelToken};
 use harw_types::{
@@ -191,10 +191,39 @@ pub const fn asks_human(approval: ToolApproval) -> bool {
 // Registry
 // ---------------------------------------------------------------------------
 
+/// Live scoped authority owned by the standalone admission route. The
+/// export keeps this witness through the blocking filesystem boundary.
+#[derive(Clone)]
+pub(crate) struct StandaloneToolAuthority(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl StandaloneToolAuthority {
+    pub(crate) fn new(current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(current))
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        (self.0)()
+    }
+}
+
+pub(crate) trait StandaloneReadOnlyExecutor: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        context: &'a ToolExecutionContext,
+        call: &'a ToolCall,
+        authority: StandaloneToolAuthority,
+    ) -> ToolExecutorFuture<'a>;
+}
+
+enum GatewayExecutor {
+    Ordinary(Arc<dyn ToolExecutor>),
+    StandaloneReadOnly(Arc<dyn StandaloneReadOnlyExecutor>),
+}
+
 /// One tool offered by the gateway tool host.
 pub struct ToolRegistration {
     spec: ToolSpec,
-    executor: Arc<dyn ToolExecutor>,
+    executor: GatewayExecutor,
     approval: ToolApproval,
     parallel_safe: bool,
     host_only: bool,
@@ -218,9 +247,22 @@ impl ToolRegistration {
     pub fn new(spec: ToolSpec, executor: Arc<dyn ToolExecutor>) -> Self {
         Self {
             spec,
-            executor,
+            executor: GatewayExecutor::Ordinary(executor),
             approval: ToolApproval::Always,
             parallel_safe: false,
+            host_only: false,
+        }
+    }
+
+    pub(crate) fn standalone_readonly(
+        spec: ToolSpec,
+        executor: Arc<dyn StandaloneReadOnlyExecutor>,
+    ) -> Self {
+        Self {
+            spec,
+            executor: GatewayExecutor::StandaloneReadOnly(executor),
+            approval: ToolApproval::Never,
+            parallel_safe: true,
             host_only: false,
         }
     }
@@ -251,7 +293,7 @@ impl ToolRegistration {
 struct ToolEntry {
     descriptor: ToolDescriptor,
     schema: JsonSchema,
-    executor: Arc<dyn ToolExecutor>,
+    executor: GatewayExecutor,
     host_only: bool,
 }
 
@@ -495,6 +537,12 @@ impl ToolHost {
         self.tools.contains_key(tool)
     }
 
+    pub(crate) fn serves_on_route(&self, tool: &str, standalone: bool) -> bool {
+        self.tools.get(tool).is_some_and(|entry| {
+            matches!(entry.executor, GatewayExecutor::StandaloneReadOnly(_)) == standalone
+        })
+    }
+
     /// Number of served tools.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -522,12 +570,21 @@ impl ToolHost {
             .collect()
     }
 
-    /// Exactly the served tools within `grant` (`tool.list`).
+    /// Exactly the ordinary gateway tools within `grant` (`tool.list`).
     #[must_use]
     pub fn descriptors_for(&self, grant: &ToolGrant) -> Vec<ToolDescriptor> {
+        self.descriptors_on_route(grant, false)
+    }
+
+    pub(crate) fn descriptors_on_route(
+        &self,
+        grant: &ToolGrant,
+        standalone: bool,
+    ) -> Vec<ToolDescriptor> {
         self.tools
             .values()
-            .filter(|entry| grant.contains(&entry.descriptor.name))
+            .filter(|entry| grant.contains(&entry.descriptor.name)
+                && matches!(entry.executor, GatewayExecutor::StandaloneReadOnly(_)) == standalone)
             .map(|entry| entry.descriptor.clone())
             .collect()
     }
@@ -668,28 +725,33 @@ impl ToolHost {
     pub(crate) async fn run(
         &self,
         call: AdmittedCall<'_>,
-        events: &dyn ToolEvents,
+        events: Option<&dyn ToolEvents>,
+        authority: Option<StandaloneToolAuthority>,
     ) -> ToolCallResultFrame {
-        events.turn_event(TurnEvent::ToolCallRequested {
-            turn_id: call.params.turn_id.clone(),
-            call_id: call.params.call_id.clone(),
-            tool_name: call.params.tool_name.clone(),
-            arguments: call.params.arguments.clone(),
-        });
-        let (result, trust) = self.execute(&call, events).await;
+        if let Some(events) = events {
+            events.turn_event(TurnEvent::ToolCallRequested {
+                turn_id: call.params.turn_id.clone(),
+                call_id: call.params.call_id.clone(),
+                tool_name: call.params.tool_name.clone(),
+                arguments: call.params.arguments.clone(),
+            });
+        }
+        let (result, trust) = self.execute(&call, events, authority).await;
         let duration_ms = u64::try_from(call.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let placement = self.placement();
         let call_id = call.params.call_id.clone();
         let turn_id = call.params.turn_id.clone();
         // Release the call id before the completion becomes visible.
         drop(call);
-        events.turn_event(TurnEvent::ToolCallCompleted {
-            turn_id,
-            call_id: call_id.clone(),
-            result: result.clone(),
-            duration_ms,
-            placement: Some(placement.clone()),
-        });
+        if let Some(events) = events {
+            events.turn_event(TurnEvent::ToolCallCompleted {
+                turn_id,
+                call_id: call_id.clone(),
+                result: result.clone(),
+                duration_ms,
+                placement: Some(placement.clone()),
+            });
+        }
         ToolCallResultFrame {
             call_id,
             result,
@@ -702,7 +764,8 @@ impl ToolHost {
     async fn execute(
         &self,
         call: &AdmittedCall<'_>,
-        events: &dyn ToolEvents,
+        events: Option<&dyn ToolEvents>,
+        authority: Option<StandaloneToolAuthority>,
     ) -> (ToolCallResult, ResultTrust) {
         let params = &call.params;
         let Some(entry) = self.tools.get(&params.tool_name) else {
@@ -715,10 +778,13 @@ impl ToolHost {
                 params.tool_name
             ));
         }
-        if asks_human(entry.descriptor.approval)
-            && let Err(reason) = self.approve(call, events).await
-        {
-            return runtime_error(reason);
+        if asks_human(entry.descriptor.approval) {
+            let Some(events) = events else {
+                return runtime_error("private readonly calls cannot request approval");
+            };
+            if let Err(reason) = self.approve(call, events).await {
+                return runtime_error(reason);
+            }
         }
         let context = ToolExecutionContext::new(
             params.session_id.clone(),
@@ -731,10 +797,17 @@ impl ToolHost {
             name: ToolName::new(params.tool_name.clone()),
             arguments: params.arguments.clone(),
         };
+        let execution = match (&entry.executor, authority) {
+            (GatewayExecutor::Ordinary(executor), None) => executor.execute(&context, &invocation),
+            (GatewayExecutor::StandaloneReadOnly(executor), Some(authority)) => {
+                executor.execute(&context, &invocation, authority)
+            }
+            _ => return runtime_error("private readonly tool authority required"),
+        };
         tokio::select! {
             biased;
             () = call.cancel.cancelled() => runtime_error(cancelled(&call.why)),
-            outcome = entry.executor.execute(&context, &invocation) => match outcome {
+            outcome = execution => match outcome {
                 Ok(ToolOutput::Text { content }) => {
                     (ToolCallResult::success(Value::String(content)), ResultTrust::Untrusted)
                 }

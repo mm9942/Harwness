@@ -1091,8 +1091,17 @@ async fn tool_call_into_a_foreign_session_of_the_same_tenant_is_refused() -> Tes
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn issued_agent_reads_only_its_exact_readonly_export_and_current_grant() -> TestResult {
+#[test]
+fn issued_agent_reads_only_its_exact_readonly_export_and_current_grant() -> TestResult {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(check_issued_agent_export())
+}
+
+#[cfg(target_os = "linux")]
+async fn check_issued_agent_export() -> TestResult {
     use harw_protocol::agent_tools::{
         AgentToolPort, BoundToolCall, FEATURE, RuntimeBinding, RuntimeInstanceId,
     };
@@ -1146,7 +1155,13 @@ async fn issued_agent_reads_only_its_exact_readonly_export_and_current_grant() -
     let current_session = session.clone();
     let active = Arc::new(AtomicBool::new(true));
     let current = active.clone();
+    let caller_thread = std::thread::current().id();
+    let worker_checked = Arc::new(AtomicBool::new(false));
+    let checked = worker_checked.clone();
     let supervisor = Arc::new(move |attempt: &RuntimeBinding, session: &SessionId| {
+        if std::thread::current().id() != caller_thread {
+            checked.store(true, Ordering::Release);
+        }
         attempt == &current_runtime
             && session == &current_session
             && current.load(Ordering::Acquire)
@@ -1209,7 +1224,12 @@ async fn issued_agent_reads_only_its_exact_readonly_export_and_current_grant() -
             )
             .is_err()
     );
-    let port = enrollment.admit(&caller, *caller_key.as_bytes(), &proof)?;
+    let mut observer = attach(&owner, &session).await?;
+    let mut unrelated = attach(&owner, &other).await?;
+    for stream in [&mut observer, &mut unrelated] {
+        while let Ok(Ok(Some(_))) = tokio::time::timeout(Duration::from_millis(20), stream.next()).await {}
+    }
+    let port = Arc::new(enrollment.admit(&caller, *caller_key.as_bytes(), &proof)?);
     let hello = HelloParams {
         client_label: "runtime".into(),
         wire_minor: 2,
@@ -1281,6 +1301,12 @@ async fn issued_agent_reads_only_its_exact_readonly_export_and_current_grant() -
         result.result,
         ToolCallResult::success(json!({"text":"scoped file", "truncated": false}))
     );
+    assert!(tokio::time::timeout(Duration::from_millis(20), observer.next())
+        .await.is_err(), "standalone payload/IDs were published to an ordinary session");
+    other_socket.retire();
+    assert!(tokio::time::timeout(Duration::from_millis(20), unrelated.next())
+        .await.is_err(), "standalone disconnect changed an unrelated session");
+    assert!(port.current(), "retirement affected another admitted connection");
     assert!(matches!(
         port.call_bound_tool(valid).await,
         Err(PortError::Denied(_))
@@ -1321,13 +1347,34 @@ async fn issued_agent_reads_only_its_exact_readonly_export_and_current_grant() -
             .is_err()
     );
     let stale = BoundToolCall::new(&scoped.scope, call(&session, "stale", "fs.read")?)?;
+    worker_checked.store(false, Ordering::Release);
+    // Hold the only blocking worker until the real export call is queued.
+    let (release_worker, wait_release) = std::sync::mpsc::channel();
+    let (worker_busy, wait_busy) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _ = worker_busy.send(());
+        let _ = wait_release.recv();
+    });
+    wait_busy.await?;
+    let calling = port.clone();
+    let queued = tokio::spawn(async move { calling.call_bound_tool(stale).await });
+    wait_in_flight(&host, 1).await?;
     host.agents()
         .narrow("agent:caller-agent", &ToolGrant::from_names(["fs.read"]))?;
-    assert!(matches!(
-        port.call_bound_tool(stale).await,
-        Err(PortError::Denied(_))
-    ));
-    assert!(port.list_scoped_tools().await?.tools.is_empty());
+    release_worker.send(())?;
+    worker.await?;
+    assert!(matches!(queued.await?, Err(PortError::Revoked)));
+    assert!(worker_checked.load(Ordering::Acquire),
+        "the queued filesystem work started without checking its current authority");
+    assert!(matches!(port.list_scoped_tools().await, Err(PortError::Revoked)));
+    let narrowed = enrollment.admit(&caller, *caller_key.as_bytes(), &proof)?;
+    narrowed.hello_agent_tools(HelloParams {
+        client_label: "runtime".into(),
+        wire_minor: 2,
+        features: vec![FEATURE.into()],
+        requested_caps: Some(ClientCaps::TOOL_CALL),
+    }).await?;
+    assert!(narrowed.list_scoped_tools().await?.tools.is_empty());
     active.store(false, Ordering::Release);
     assert!(matches!(
         port.list_scoped_tools().await,

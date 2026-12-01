@@ -1,7 +1,11 @@
 //! A target and an immutable authorized catalog on an authenticated R18 port.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use harw_protocol::agent_tools::{
     AgentToolPort, BoundToolCall, InternalToolPublication, RuntimeBinding, ScopedTools, ToolScope,
@@ -34,8 +38,58 @@ pub struct ScopedToolTarget {
 /// The client-side R18 adapter. Every dispatch carries the same listed scope
 /// and descriptor digest, and the authentic server revalidates it.
 pub struct ScopedToolClient {
+    state: Arc<ScopeState>,
+}
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const SCOPE_FRESHNESS: Duration = Duration::from_secs(3);
+
+struct ScopeState {
     port: Arc<dyn AgentToolPort>,
     listed: ScopedTools,
+    confirmed_until: Mutex<Instant>,
+    retired: AtomicBool,
+}
+
+impl ScopeState {
+    fn require_current(&self) -> Result<(), PortError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(PortError::Revoked);
+        }
+        let fresh = self
+            .confirmed_until
+            .lock()
+            .is_ok_and(|deadline| Instant::now() < *deadline);
+        if !fresh || self.port.require_current().is_err() {
+            self.retired.store(true, Ordering::Release);
+            return Err(PortError::Revoked);
+        }
+        (!self.retired.load(Ordering::Acquire))
+            .then_some(())
+            .ok_or(PortError::Revoked)
+    }
+
+    async fn refresh(&self) -> Result<(), PortError> {
+        self.require_current()?;
+        let started = Instant::now();
+        let reply = self.port.list_scoped_tools().await;
+        if !reply.is_ok_and(|listed| listed == self.listed) {
+            self.retired.store(true, Ordering::Release);
+            return Err(PortError::Revoked);
+        }
+        self.require_current()?;
+        let mut deadline = self
+            .confirmed_until
+            .lock()
+            .map_err(|_| PortError::Revoked)?;
+        let confirmed_until = started + SCOPE_FRESHNESS;
+        if Instant::now() >= *deadline || Instant::now() >= confirmed_until {
+            self.retired.store(true, Ordering::Release);
+            return Err(PortError::Revoked);
+        }
+        *deadline = (*deadline).max(confirmed_until);
+        Ok(())
+    }
 }
 
 impl ScopedToolClient {
@@ -43,7 +97,13 @@ impl ScopedToolClient {
         port: Arc<dyn AgentToolPort>,
         target: &ScopedToolTarget,
     ) -> Result<Self, PortError> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            PortError::Transport("agent tool catalog requires a Tokio runtime".into())
+        })?;
+        port.require_current()?;
+        let started = Instant::now();
         let listed = port.list_scoped_tools().await?;
+        port.require_current()?;
         let scope = &listed.scope;
         if scope.node != target.node
             || scope.node_key.as_bytes() != &target.node_key
@@ -80,18 +140,44 @@ impl ScopedToolClient {
                 "unsupported or ambiguous scoped tool catalog".into(),
             ));
         }
-        Ok(Self { port, listed })
+        let state = Arc::new(ScopeState {
+            port,
+            listed,
+            confirmed_until: Mutex::new(started + SCOPE_FRESHNESS),
+            retired: AtomicBool::new(false),
+        });
+        state.require_current()?;
+        let source = Arc::downgrade(&state);
+        drop(runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(REFRESH_INTERVAL).await;
+                let Some(state) = source.upgrade() else { break };
+                if state.refresh().await.is_err() {
+                    break;
+                }
+            }
+        }));
+        Ok(Self { state })
     }
 
-    pub fn catalog(&self) -> &ScopedTools {
-        &self.listed
+    /// The exact destination selected at connection time.
+    pub fn scope(&self) -> &ToolScope {
+        &self.state.listed.scope
+    }
+
+    /// A snapshot while the original authenticated grant is current. The base
+    /// generation is immutable. A closed channel, failed refresh or missed
+    /// confirmation deadline retires the handle permanently.
+    pub fn catalog(&self) -> Result<&ScopedTools, PortError> {
+        self.state.require_current()?;
+        Ok(&self.state.listed)
     }
 
     fn accepts(&self, session: &SessionId) -> Result<(), PortError> {
-        if session != &self.listed.scope.session {
+        if session != &self.scope().session {
             return Err(PortError::NotFound);
         }
-        Ok(())
+        self.state.require_current()
     }
 }
 
@@ -142,8 +228,9 @@ impl ToolPort for ScopedToolClient {
     fn list_tools(&self, params: ToolListParams) -> PortFuture<'_, ToolListResult> {
         Box::pin(async move {
             self.accepts(&params.session_id)?;
+            self.state.refresh().await?;
             Ok(ToolListResult {
-                tools: self.listed.tools.clone(),
+                tools: self.state.listed.tools.clone(),
             })
         })
     }
@@ -153,6 +240,7 @@ impl ToolPort for ScopedToolClient {
             self.accepts(&params.session_id)?;
             if params.parent_call_id.is_some()
                 || !self
+                    .state
                     .listed
                     .tools
                     .iter()
@@ -164,10 +252,15 @@ impl ToolPort for ScopedToolClient {
             }
             let id = params.call_id.clone();
             let request =
-                BoundToolCall::new(&self.listed.scope, params).map_err(invalid_catalog)?;
-            let frame = self.port.call_bound_tool(request).await?;
+                BoundToolCall::new(&self.state.listed.scope, params).map_err(invalid_catalog)?;
+            let response = self.state.port.call_bound_tool(request).await;
+            if matches!(response, Err(PortError::Revoked)) {
+                self.state.retired.store(true, Ordering::Release);
+            }
+            self.state.require_current()?;
+            let frame = response?;
             if frame.call_id != id
-                || frame.placement != expected_placement(&self.listed.scope)
+                || frame.placement != expected_placement(&self.state.listed.scope)
                 || frame.result.is_success() && frame.trust != ResultTrust::Untrusted
             {
                 return Err(PortError::Protocol(
@@ -180,8 +273,11 @@ impl ToolPort for ScopedToolClient {
 
     fn cancel_tool(&self, params: ToolCancelParams) -> PortFuture<'_, ()> {
         Box::pin(async move {
-            self.accepts(&params.session_id)?;
-            self.port.cancel_bound_tool(params).await
+            if params.session_id != self.scope().session {
+                return Err(PortError::NotFound);
+            }
+            self.state.port.require_current()?;
+            self.state.port.cancel_bound_tool(params).await
         })
     }
 }

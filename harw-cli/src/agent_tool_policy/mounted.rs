@@ -111,20 +111,21 @@ impl MountedLeases {
         if !devices.rejected.is_empty() {
             return Err("human device registry is ambiguous".into());
         }
-        let now_s = unix_seconds()?;
         let now = Instant::now();
+        let wall_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock is before the epoch")?;
         let mut keys = BTreeSet::new();
         let mut callers = HashSet::new();
         let mut leases = Vec::new();
         for row in policy.agents {
-            let Some(remaining) = row
-                .expires_unix_s
-                .checked_sub(now_s)
-                .filter(|time| *time > 0)
+            let Some(remaining) = Duration::from_secs(row.expires_unix_s)
+                .checked_sub(wall_now)
+                .filter(|time| !time.is_zero())
             else {
                 continue;
             };
-            if remaining > 3600 {
+            if remaining > Duration::from_secs(3600) {
                 return Err("agent lease expiry is outside the authorized window".into());
             }
             let key = valid_key(&row.public_key_hex)?;
@@ -168,7 +169,7 @@ impl MountedLeases {
                 enrollment,
                 expires_unix_s: row.expires_unix_s,
                 deadline: now
-                    .checked_add(Duration::from_secs(remaining))
+                    .checked_add(remaining)
                     .ok_or("runtime lease monotonic expiry overflow")?,
             });
         }
