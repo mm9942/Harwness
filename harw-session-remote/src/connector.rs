@@ -103,6 +103,7 @@ pub struct ConnectFailure {
 }
 
 impl ConnectFailure {
+    /// A closed connection attempt with a stable stage and classification.
     pub fn new(stage: ConnectStage, kind: ConnectFailureKind) -> Self {
         Self {
             stage,
@@ -131,17 +132,6 @@ impl ConnectFailure {
     #[must_use]
     pub const fn kind(&self) -> ConnectFailureKind {
         self.kind
-    }
-
-    /// Map an already-selected transport adapter into the shared recovery policy.
-    pub fn from_remote_or_transport(error: crate::RemoteError) -> Self {
-        let kind = match error {
-            crate::RemoteError::SourceIdentity => ConnectFailureKind::PinMismatch,
-            crate::RemoteError::Protocol(_) => ConnectFailureKind::Protocol,
-            crate::RemoteError::Connect(_) => ConnectFailureKind::Unavailable,
-            _ => ConnectFailureKind::Configuration,
-        };
-        Self::caused_by(ConnectStage::Upgrade, kind, error)
     }
 
     /// Classify a typed Onion failure for channel acquisition and recovery.
