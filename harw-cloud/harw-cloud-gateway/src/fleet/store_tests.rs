@@ -154,3 +154,136 @@ fn publication_after_path_replacement_updates_only_the_locked_directory() {
             .is_ok()
     );
 }
+
+#[cfg(feature = "hub-fleet-onion")]
+#[test]
+fn worker_probe_and_membership_transaction_require_the_same_tenant_at_generation_two() {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    use crate::fleet::runtime::worker_probe_reply;
+    use crate::fleet::wire::{Probe, ProbeReply};
+
+    let scratch = Scratch::new();
+    let manager = admin("tenant");
+    let first = binding("old", 5);
+    let next = binding("hub", 4);
+    let worker = binding("worker", 6);
+    let epoch = NonZeroU64::new(11).unwrap();
+    let mut old = HubJournal::genesis("fleet".into(), first.clone(), manager.clone()).unwrap();
+    old.apply_membership(
+        &manager,
+        1,
+        "grant-candidate",
+        [1; 32],
+        MembershipChange::Grant(RoleGrant {
+            role: Role::HubCandidate,
+            host: manager.clone(),
+            endpoint: next.clone(),
+            worker_epoch: None,
+        }),
+    )
+    .unwrap();
+    let mut successor = HubJournal::candidate("fleet".into(), next.clone()).unwrap();
+    let expected = old.active().unwrap().clone();
+    let preparation = successor
+        .prepare_local(&expected, &manager, "prepared", [2; 32])
+        .unwrap();
+    old.reserve(
+        &manager,
+        TransferRequest {
+            id: "move".into(),
+            digest: [3; 32],
+            expected,
+            preparation,
+        },
+    )
+    .unwrap();
+    let stage = successor
+        .stage(&first, old.checkpoint().unwrap(), [4; 32], [5; 32])
+        .unwrap();
+    let decision = old.surrender(&next, stage, [4; 32], [5; 32]).unwrap();
+    let artifact = old
+        .record_surrender_proof(
+            &manager,
+            &decision,
+            SurrenderProof {
+                key_version: NonZeroU32::new(1).unwrap(),
+                signature: vec![6; 4627],
+            },
+        )
+        .unwrap();
+    let receipt = successor.commit(&first, &artifact, |_| Ok(())).unwrap();
+    assert_eq!(receipt.current.generation, 2);
+    let hub = HubStore::provision(&scratch.0.join("coordinator"), successor).unwrap();
+    let worker_store = |tenant: &str| {
+        WorkerStore::provision(
+            &scratch.0.join(tenant),
+            WorkerJournal::enrolled(
+                "fleet".into(),
+                tenant.into(),
+                worker.clone(),
+                receipt.current.clone(),
+                epoch,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let probe = Probe {
+        fleet: "fleet".into(),
+        tenant: manager.tenant.clone(),
+        nonce: [8; 32],
+    };
+    let probe = serde_json::from_slice::<Probe>(&serde_json::to_vec(&probe).unwrap()).unwrap();
+    let foreign = worker_store("foreign");
+    assert_eq!(
+        foreign.read(|state| worker_probe_reply(state, &next, probe.clone(), Some(epoch))),
+        Err(FleetError::Denied)
+    );
+
+    let apply = |reply: ProbeReply| {
+        hub.update(|state| {
+            let revision = state.apply_membership(
+                &manager,
+                2,
+                "grant-worker",
+                [9; 32],
+                MembershipChange::Grant(RoleGrant {
+                    role: Role::Worker,
+                    host: manager.clone(),
+                    endpoint: worker.clone(),
+                    worker_epoch: Some(epoch),
+                }),
+            )?;
+            let enrolled = reply.enrolled_hub.ok_or(FleetError::Denied)?;
+            state.record_enrollment(&reply.endpoint, &enrolled)?;
+            Ok(revision)
+        })
+    };
+    let foreign_probe = Probe {
+        tenant: "foreign".into(),
+        ..probe.clone()
+    };
+    let foreign_reply = foreign
+        .read(|state| worker_probe_reply(state, &next, foreign_probe, Some(epoch)))
+        .unwrap();
+    assert_eq!(apply(foreign_reply), Err(FleetError::Denied));
+    assert_eq!(
+        hub.read(|state| Ok(state.snapshot(&manager)?.revision)),
+        Ok(2)
+    );
+    assert_eq!(
+        hub.read(|state| state.membership_retry(&manager, "grant-worker", [9; 32])),
+        Ok(None)
+    );
+    let correct = worker_store("tenant");
+    let reply = correct
+        .read(|state| worker_probe_reply(state, &next, probe, Some(epoch)))
+        .unwrap();
+    let reply = serde_json::from_slice::<ProbeReply>(&serde_json::to_vec(&reply).unwrap()).unwrap();
+    assert_eq!(apply(reply), Ok(3));
+    assert_eq!(
+        hub.read(|state| Ok(state.worker_adopted(&worker))),
+        Ok(true)
+    );
+}

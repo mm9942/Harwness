@@ -2,6 +2,7 @@
 //! Worker execution remains owned by the local SessionHost/job runtime.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -365,6 +366,7 @@ impl FleetRuntime {
         let probe = if let Some(grant) = &work {
             let probe = Probe {
                 fleet: self.fleet().into(),
+                tenant: grant.host.tenant.clone(),
                 nonce: nonce()?,
             };
             let response: ProbeReply = self
@@ -373,8 +375,6 @@ impl FleetRuntime {
             if response.probe != probe
                 || response.endpoint != grant.endpoint
                 || response.role != grant.role
-                || (grant.role == Role::HubCandidate
-                    && trust.surrender_verifier(&grant.endpoint).is_none())
                 || (grant.role == Role::Worker && response.enrolled_hub.is_none())
             {
                 return Err(FleetError::Denied);
@@ -776,11 +776,10 @@ impl FleetRuntime {
                     self.with_hub(move |store, trust| {
                         store.update(|state| {
                             ingress.require_peer(trust, Role::HubCandidate, &peer)?;
-                            state.validate_staged_policy(|snapshot| {
-                                validate_snapshot(trust, snapshot).is_ok()
-                            })?;
                             verify_surrender(trust, &artifact)?;
-                            state.commit(&peer, &artifact)
+                            state.commit(&peer, &artifact, |snapshot| {
+                                validate_snapshot(trust, snapshot)
+                            })
                         })
                     })
                     .await,
@@ -805,36 +804,27 @@ impl FleetRuntime {
             return Err(FleetError::Denied);
         }
         let endpoint = self.local().clone();
-        let (role, enrolled_hub) = match &self.authority {
+        match &self.authority {
             Authority::Hub {
                 predecessor: Some(predecessor),
                 ..
-            } if predecessor.endpoint == peer => (Role::HubCandidate, None),
-            Authority::Hub { .. } => return Err(FleetError::Denied),
+            } if predecessor.endpoint == peer => Ok(ProbeReply {
+                probe,
+                endpoint,
+                role: Role::HubCandidate,
+                enrolled_hub: None,
+            }),
+            Authority::Hub { .. } => Err(FleetError::Denied),
             Authority::Worker(_) => {
-                let enrolled = self
-                    .with_worker(move |store, trust| {
-                        store.read(|state| {
-                            ingress.require_peer(trust, Role::HubCandidate, &peer)?;
-                            let enrolled = state.enrollment()?;
-                            if enrolled.hub.endpoint != peer
-                                || trust.worker_epoch(state.local()) != Some(enrolled.epoch)
-                            {
-                                return Err(FleetError::Denied);
-                            }
-                            Ok(enrolled)
-                        })
+                self.with_worker(move |store, trust| {
+                    store.read(|state| {
+                        ingress.require_peer(trust, Role::HubCandidate, &peer)?;
+                        worker_probe_reply(state, &peer, probe, trust.worker_epoch(state.local()))
                     })
-                    .await?;
-                (Role::Worker, Some(enrolled))
+                })
+                .await
             }
-        };
-        Ok(ProbeReply {
-            probe,
-            endpoint,
-            role,
-            enrolled_hub,
-        })
+        }
     }
 
     async fn prepare(
@@ -989,6 +979,29 @@ impl FleetRuntime {
             contact.insert(peer.clone(), Instant::now());
         }
     }
+}
+
+pub(super) fn worker_probe_reply(
+    state: &WorkerJournal,
+    peer: &PeerBinding,
+    probe: Probe,
+    live_epoch: Option<NonZeroU64>,
+) -> Result<ProbeReply> {
+    let enrolled = state.enrollment()?;
+    if probe.fleet != state.fleet()
+        || probe.tenant != enrolled.tenant
+        || probe.nonce == [0; 32]
+        || &enrolled.hub.endpoint != peer
+        || live_epoch != Some(enrolled.epoch)
+    {
+        return Err(FleetError::Denied);
+    }
+    Ok(ProbeReply {
+        probe,
+        endpoint: state.local().clone(),
+        role: Role::Worker,
+        enrolled_hub: Some(enrolled),
+    })
 }
 
 fn validate_snapshot(trust: &dyn FleetTrust, snapshot: &FleetSnapshot) -> Result<()> {

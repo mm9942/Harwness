@@ -364,6 +364,7 @@ pub struct AdoptionAck {
 #[cfg_attr(feature = "hub-fleet", serde(deny_unknown_fields))]
 pub struct WorkerEnrollment {
     pub hub: HubBinding,
+    pub tenant: String,
     pub epoch: NonZeroU64,
 }
 
@@ -1205,22 +1206,13 @@ impl HubJournal {
         Ok(decision)
     }
 
-    pub fn validate_staged_policy(
-        &self,
-        permitted: impl FnOnce(&FleetSnapshot) -> bool,
-    ) -> Result<()> {
-        match &self.phase {
-            HubPhase::Staged { checkpoint, .. } if permitted(&checkpoint.snapshot) => Ok(()),
-            HubPhase::Staged { .. } => Err(FleetError::Denied),
-            HubPhase::Active { .. } => Ok(()),
-            _ => Err(FleetError::Stale),
-        }
-    }
-
+    /// Return an exact historical receipt before consulting policy for a new
+    /// import. The caller verifies the artifact and predecessor channel.
     pub fn commit(
         &mut self,
         sender: &PeerBinding,
         artifact: &SurrenderArtifact,
+        validate_import: impl FnOnce(&FleetSnapshot) -> Result<()>,
     ) -> Result<CommitReceipt> {
         let decision = &artifact.decision;
         if !artifact.proof.valid()
@@ -1255,6 +1247,7 @@ impl HubJournal {
         {
             return Err(FleetError::Conflict);
         }
+        validate_import(&checkpoint.snapshot)?;
         let mut state = checkpoint.snapshot.clone();
         let current = HubBinding {
             endpoint: self.local.clone(),
@@ -1358,9 +1351,12 @@ impl HubJournal {
         worker: &PeerBinding,
         enrolled: &WorkerEnrollment,
     ) -> Result<()> {
-        if !self
-            .current_role(Role::Worker, worker)
-            .is_some_and(|grant| grant.matches_worker_epoch(Some(enrolled.epoch)))
+        let state = self.state.as_ref().ok_or(FleetError::Unavailable)?;
+        if enrolled.tenant != state.manager.tenant
+            || !state.grant(Role::Worker, worker).is_some_and(|grant| {
+                grant.host.tenant == enrolled.tenant
+                    && grant.matches_worker_epoch(Some(enrolled.epoch))
+            })
         {
             return Err(FleetError::Denied);
         }
@@ -1673,6 +1669,7 @@ impl WorkerJournal {
     pub fn enrollment(&self) -> Result<WorkerEnrollment> {
         Ok(WorkerEnrollment {
             hub: self.active_hub()?.clone(),
+            tenant: self.tenant.clone(),
             epoch: self.epoch,
         })
     }

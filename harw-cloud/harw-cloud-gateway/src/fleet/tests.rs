@@ -266,16 +266,29 @@ fn stage_and_surrender_require_exact_checkpoint_and_predecessor() {
         .record_surrender_proof(&admin("tenant"), &decision, proof())
         .unwrap();
     assert_eq!(
-        fleet.candidate.commit(&fleet.candidate_peer, &artifact),
+        fleet
+            .candidate
+            .commit(&fleet.candidate_peer, &artifact, |_| Ok(())),
         Err(FleetError::Denied)
     );
+    assert_eq!(
+        fleet
+            .candidate
+            .commit(&intent.previous.endpoint, &artifact, |_| Err(
+                FleetError::Denied
+            )),
+        Err(FleetError::Denied)
+    );
+    assert_eq!(fleet.candidate.active(), Err(FleetError::Unavailable));
     let receipt = fleet
         .candidate
-        .commit(&intent.previous.endpoint, &artifact)
+        .commit(&intent.previous.endpoint, &artifact, |_| Ok(()))
         .unwrap();
     assert_eq!(receipt.current.generation, 2);
     assert_eq!(
-        fleet.candidate.commit(&intent.previous.endpoint, &artifact),
+        fleet
+            .candidate
+            .commit(&intent.previous.endpoint, &artifact, |_| Ok(())),
         Ok(receipt.clone())
     );
     assert_eq!(
@@ -355,7 +368,7 @@ fn accepted_worker_effect_survives_fence_and_adoption_but_old_control_stops() {
         .unwrap();
     let receipt = fleet
         .candidate
-        .commit(&scope.hub.endpoint, &artifact)
+        .commit(&scope.hub.endpoint, &artifact, |_| Ok(()))
         .unwrap();
     assert!(!fleet.candidate.worker_adopted(&fleet.worker_peer));
     assert_eq!(
@@ -485,7 +498,7 @@ fn commit_prepared(fleet: &mut Fleet) -> CommitReceipt {
         .unwrap();
     fleet
         .candidate
-        .commit(&intent.previous.endpoint, &artifact)
+        .commit(&intent.previous.endpoint, &artifact, |_| Ok(()))
         .unwrap()
 }
 
@@ -733,7 +746,7 @@ fn a_pre_fenced_worker_can_adopt_from_the_committed_portable_receipt() {
     );
     let receipt = fleet
         .candidate
-        .commit(&intent.previous.endpoint, &artifact)
+        .commit(&intent.previous.endpoint, &artifact, |_| Ok(()))
         .unwrap();
     let worker = &fleet.worker_peer;
     drop(fleet.old);
@@ -822,4 +835,105 @@ fn a_retired_pin_requires_a_new_grant_at_its_later_activation() {
         .unwrap();
     assert!(fleet.candidate.valid());
     assert!(fleet.candidate.worker_adopted(&endpoint));
+}
+
+#[test]
+fn lost_commit_response_replays_during_the_next_fence_and_surrender() {
+    let mut fleet = fleet();
+    let first = commit_prepared(&mut fleet);
+    let (assignment, _) = fleet
+        .candidate
+        .adoption_assignment(&fleet.worker_peer, &first)
+        .unwrap();
+    let adoption = fleet
+        .worker
+        .adopt(&fleet.candidate_peer, &first, &assignment, |_| Ok([8; 32]))
+        .unwrap();
+    fleet
+        .candidate
+        .record_adoption(&fleet.worker_peer, &adoption)
+        .unwrap();
+    assert!(matches!(
+        fleet.old.outcome(&admin("tenant"), "move"),
+        Ok(TransferOutcome::Surrendered(_))
+    ));
+    let next = return_to_old(&mut fleet);
+    let intent = fleet.candidate.reserve(&admin("tenant"), next).unwrap();
+    let predecessor = first.surrender.decision.previous.endpoint.clone();
+    let previous_commit = |hub: &mut HubJournal| {
+        hub.commit(&predecessor, &first.surrender, |_| {
+            panic!("a historical reply must skip import policy")
+        })
+    };
+    let fencing = fleet.candidate.clone();
+    let mut changed = first.surrender.clone();
+    changed.decision.stage.checkpoint_digest[0] ^= 1;
+    assert!(matches!(
+        fleet.candidate.commit(&predecessor, &changed, |_| panic!(
+            "a conflicting replay cannot import"
+        )),
+        Err(FleetError::Conflict)
+    ));
+    assert!(matches!(
+        fleet
+            .candidate
+            .commit(&fleet.candidate_peer, &first.surrender, |_| panic!(
+                "an unrelated peer cannot import"
+            )),
+        Err(FleetError::Denied)
+    ));
+    assert!(matches!(previous_commit(&mut fleet.candidate), Ok(receipt) if receipt == first));
+    assert_eq!(fleet.candidate, fencing);
+    let ack = fleet
+        .worker
+        .pre_fence(&fleet.candidate_peer, &intent)
+        .unwrap();
+    fleet
+        .candidate
+        .record_fence(&fleet.worker_peer, ack)
+        .unwrap();
+    let checkpoint = fleet.candidate.checkpoint().unwrap();
+    let stage = fleet
+        .old
+        .stage(&fleet.candidate_peer, checkpoint, [6; 32], [8; 32])
+        .unwrap();
+    fleet
+        .candidate
+        .surrender(&predecessor, stage, [6; 32], [8; 32])
+        .unwrap();
+    let surrendered = fleet.candidate.clone();
+    assert!(matches!(previous_commit(&mut fleet.candidate), Ok(receipt) if receipt == first));
+    assert_eq!(fleet.candidate, surrendered);
+}
+
+#[test]
+fn a_foreign_worker_tenant_cannot_acknowledge_the_exact_current_fleet_grant() {
+    let mut fleet = fleet();
+    let receipt = commit_prepared(&mut fleet);
+    let endpoint = peer("different-tenant-worker", 22);
+    let foreign = WorkerJournal::enrolled(
+        "fleet".into(),
+        "another-tenant".into(),
+        endpoint.clone(),
+        receipt.current,
+        epoch(),
+    )
+    .unwrap();
+    fleet
+        .candidate
+        .apply_membership(
+            &admin("tenant"),
+            3,
+            "foreign-worker",
+            [6; 32],
+            MembershipChange::Grant(grant(Role::Worker, &endpoint)),
+        )
+        .unwrap();
+    assert_eq!(
+        fleet
+            .candidate
+            .record_enrollment(&endpoint, &foreign.enrollment().unwrap()),
+        Err(FleetError::Denied)
+    );
+    assert!(!fleet.candidate.worker_adopted(&endpoint));
 }

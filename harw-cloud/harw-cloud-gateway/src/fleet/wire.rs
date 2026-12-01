@@ -75,6 +75,7 @@ pub struct FleetStatus {
 #[serde(deny_unknown_fields)]
 pub(super) struct Probe {
     pub fleet: String,
+    pub tenant: String,
     pub nonce: [u8; 32],
 }
 
