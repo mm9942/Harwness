@@ -1052,7 +1052,11 @@ mod tests {
         let tmp = fixture()?;
         let anchor = open_dir_anchor_nofollow(tmp.path())?;
         #[cfg(target_os = "linux")]
-        assert!(rustix::fs::fcntl_getfl(&anchor)?.contains(OFlags::PATH));
+        assert!(
+            rustix::fs::fcntl_getfl(&anchor)
+                .map_err(ctx("path-only anchor flags"))?
+                .contains(OFlags::PATH)
+        );
         let file = open_beneath(
             anchor.as_fd(),
             Path::new("dir/inner.txt"),
