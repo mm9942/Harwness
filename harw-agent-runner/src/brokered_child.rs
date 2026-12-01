@@ -272,6 +272,7 @@ async fn run_attempt(
     let parent = worker_staging_parent(&manager.config().state_dir, workspace, uid)?;
     let staging = tempfile::Builder::new()
         .prefix("attempt-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
     let root = staging.path();
     let executable = staging.path().join("runner");
@@ -403,6 +404,7 @@ async fn run_container_attempt(
     let parent = worker_staging_parent(&manager.config().state_dir, workspace, uid)?;
     let staging = tempfile::Builder::new()
         .prefix("attempt-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
     let (root, endpoint, listener) = container_mounts(staging.path())?;
     listener.set_nonblocking(true)?;
@@ -730,7 +732,9 @@ mod tests {
         let project = tempfile::tempdir()?;
         let _foreign_socket =
             std::os::unix::net::UnixListener::bind(project.path().join("foreign.sock"))?;
-        let staging = tempfile::tempdir()?;
+        let staging = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let (workspace, _, _broker) = container_mounts(staging.path())?;
         let root = Path::new(workspace.as_str());
         assert_eq!(root, staging.path().join("workspace"));

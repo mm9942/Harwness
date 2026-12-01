@@ -464,12 +464,15 @@ mod tests {
     use harw_tool_container::{
         HostPath, ImageRef, Profile, RunConfig, RunRequest, WorkerBrokerSocket,
     };
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn running_worker_inspect_binds_pid_container_image_source_and_child()
     -> Result<(), Box<dyn std::error::Error>> {
         let home = tempfile::tempdir()?;
-        let staging = tempfile::tempdir()?;
+        let staging = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let (socket, _listener) = WorkerBrokerSocket::bind(staging.path())?;
         let path = home.path().to_str().ok_or("test path")?;
         let workspace = HostPath::canonicalize(path)?;
