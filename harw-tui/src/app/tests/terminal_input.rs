@@ -23,6 +23,27 @@ impl remote_terminal::TerminalConnectionFactory for UnusedTerminalSource {
     > {
         Box::pin(async { Err("the routing fixture opens no remote socket".into()) })
     }
+
+    fn open_receipts(
+        &self,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<remote_terminal::SavedTerminalOpen>, String>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Err("the routing fixture opens no receipt store".into()) })
+    }
+
+    fn recover_open<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<remote_terminal::TerminalOpenLookup, String>> + Send + 'a>,
+    > {
+        Box::pin(async { Err("the routing fixture cannot recover a terminal".into()) })
+    }
 }
 
 fn install_workspace(app: &mut ChatApp) -> remote_terminal::Capture {

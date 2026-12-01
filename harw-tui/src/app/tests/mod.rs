@@ -1775,14 +1775,16 @@ fn absent_executable_policy_preserves_full_tui_session_visibility() -> TestResul
 }
 
 #[test]
-fn rate_limit_retry_does_not_append_the_user_message_again() -> TestResult {
-    let retry = rate_limit_retry_input();
-
-    assert!(
-        retry.user_text.is_none(),
-        "core already persisted the failed turn's user message"
+fn exhausted_rate_limit_notice_keeps_retry_after_beyond_the_old_120s_cap() {
+    let language = harw_config::UiLanguage::English;
+    assert_eq!(
+        rate_limit_notice(language, Some(1_500)),
+        "Rate limit reached. Try again after at least 1500s."
     );
-    Ok(())
+    assert_eq!(
+        rate_limit_notice(language, None),
+        "Rate limit reached. Try again later."
+    );
 }
 
 fn test_operations() -> Vec<Arc<dyn harw_operations::Operation>> {
