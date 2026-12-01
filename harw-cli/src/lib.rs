@@ -48,6 +48,8 @@ mod auto_build;
 mod chat;
 mod cli;
 mod cloud_policy_cmd;
+#[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+mod fleet_cmd;
 mod completions;
 mod connect;
 mod cycle_cmd;
@@ -1128,7 +1130,9 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Tailscale { action }) => tailscale_cmd::run(action),
         Some(Command::Device { action }) => device_cmd::run(&global, action),
         Some(Command::Node { action }) => node_cmd::run(&global, action),
-        Some(Command::Cloud { action }) => cloud_policy_cmd::run(&global, action),
+        Some(Command::Cloud { action: cli::CloudAction::Policy { action } }) => cloud_policy_cmd::run(&global, action),
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        Some(Command::Cloud { action: cli::CloudAction::Fleet { action } }) => fleet_cmd::run(home_override, action),
         Some(Command::Admin { action }) => admin::run(&global, action),
         Some(Command::Update {
             check,

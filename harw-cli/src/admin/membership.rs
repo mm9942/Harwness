@@ -398,6 +398,77 @@ impl UserMembershipResolver for Registry {
     }
 }
 
+#[cfg(feature = "direct-owner-placement")]
+impl Registry {
+    fn verified_service_member(&self, node: &NodeId, verified_key_fingerprint: [u8; 32])
+        -> Option<(VerifiedUserMembership, DeviceRecord)>
+    {
+        if verified_key_fingerprint == [0; 32] || !safe_id(node.as_str()) {
+            return None;
+        }
+        self.require_pinned_path().ok()?;
+        let _reader = self.read_lock().ok()??;
+        let scan = DeviceRegistry::new(&self.path).scan_bounded(MAX_POLICY_BYTES).ok()?;
+        if !scan.rejected.is_empty() {
+            return None;
+        }
+        let mut rows = scan.records.iter().filter(|row| &row.node_id == node);
+        let enrolled = rows.next()?;
+        if enrolled.revoked || rows.next().is_some() {
+            return None;
+        }
+        let admitted = self.current_device(&enrolled.device).ok()?;
+        if &admitted.node != node
+            || admitted.tenant != enrolled.tenant
+            || admitted.fingerprint != verified_key_fingerprint
+        {
+            return None;
+        }
+        let state = self.load().ok()?;
+        let mut active = state.bindings.iter()
+            .filter(|row| row.device == admitted && row.revoked_revision.is_none());
+        let binding = active.next()?;
+        let (current, record) = self.current_policy(&admitted.device).ok()?;
+        if active.next().is_some() || current != admitted {
+            return None;
+        }
+        Some((VerifiedUserMembership {
+            user_id: binding.user.clone(),
+            tenant: admitted.tenant,
+            device: admitted.device,
+            node: admitted.node,
+            key_fingerprint: admitted.fingerprint,
+            issued_revision: binding.issued_revision,
+        }, record))
+    }
+
+    #[cfg(feature = "onion-fleet")]
+    pub(crate) fn fleet_owner(&self, node: &NodeId, fingerprint: [u8; 32])
+        -> Option<harw_cloud_gateway::fleet::Member>
+    {
+        let (member, record) = self.verified_service_member(node, fingerprint)?;
+        if record.tier != harw_types::PermissionTier::Owner {
+            return None;
+        }
+        Some(harw_cloud_gateway::fleet::Member {
+            tenant: member.tenant.as_str().into(),
+            user: member.user_id,
+            device: member.device.as_str().into(),
+            node: member.node.as_str().into(),
+            fingerprint: member.key_fingerprint,
+            issued_revision: member.issued_revision,
+        })
+    }
+
+    #[cfg(feature = "onion-fleet")]
+    pub(crate) fn fleet_owner_for_device(&self, device: &DeviceId)
+        -> Option<harw_cloud_gateway::fleet::Member>
+    {
+        let binding = self.current_device(device).ok()?;
+        self.fleet_owner(&binding.node, binding.fingerprint).filter(|member| member.device == device.as_str())
+    }
+}
+
 /// Hub observe admission uses the existing profile's live, exact membership
 /// authority. Session permission is deliberately left to the separate pinned
 /// policy; this callback proves neither a session right nor a handshake.
@@ -411,38 +482,11 @@ impl harw_cloud_gateway::owner_session_grants::DirectObserveMembershipSource for
         use std::num::NonZeroU64;
         use harw_cloud_gateway::owner_session_grants::DirectObserveMembership;
 
-        if verified_key_fingerprint == [0; 32] || !safe_id(caller.node_id.as_str()) {
-            return None;
-        }
-        self.require_pinned_path().ok()?;
-        let _reader = self.read_lock().ok()??;
-        let scan = DeviceRegistry::new(&self.path).scan_bounded(MAX_POLICY_BYTES).ok()?;
-        if !scan.rejected.is_empty() {
-            return None;
-        }
-        let mut rows = scan.records.iter().filter(|row| row.node_id == caller.node_id);
-        let enrolled = rows.next()?;
-        if enrolled.revoked || rows.next().is_some() {
-            return None;
-        }
-        let admitted = self.current_device(&enrolled.device).ok()?;
-        if admitted.node != caller.node_id
-            || admitted.tenant != enrolled.tenant
-            || admitted.fingerprint != verified_key_fingerprint
-        {
-            return None;
-        }
-        let state = self.load().ok()?;
-        let mut active = state.bindings.iter()
-            .filter(|row| row.device == admitted && row.revoked_revision.is_none());
-        let binding = active.next()?;
-        if active.next().is_some() || self.current_device(&admitted.device).ok()? != admitted {
-            return None;
-        }
+        let (binding, _) = self.verified_service_member(&caller.node_id, verified_key_fingerprint)?;
         Some(DirectObserveMembership {
-            tenant: admitted.tenant.as_str().to_owned(),
-            device: admitted.device.as_str().to_owned(),
-            authenticated_node: admitted.node.as_str().to_owned(),
+            tenant: binding.tenant.as_str().to_owned(),
+            device: binding.device.as_str().to_owned(),
+            authenticated_node: binding.node.as_str().to_owned(),
             key_fingerprint: verified_key_fingerprint,
             issued_revision: NonZeroU64::new(binding.issued_revision)?,
         })

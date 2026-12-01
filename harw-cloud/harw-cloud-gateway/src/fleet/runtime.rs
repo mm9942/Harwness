@@ -1,0 +1,1058 @@
+//! Coordination routes import only the metadata owned by the fleet journal.
+//! Worker execution remains owned by the local SessionHost/job runtime.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::digest::{Context, SHA256};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use harw_node_transport::{NodeBody, OwnerProcessChannelBinding, node_key_fingerprint};
+use harw_onion::AcceptedOnionIngress;
+use http::{Request, Response};
+use http_body_util::BodyExt;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::sync::Semaphore;
+
+use super::onion::{canonical_locator, decode, encode, refusal, reply};
+use super::store::MAX_BYTES;
+use super::wire::*;
+use super::*;
+
+const CONTROL_LIMIT: usize = 16 * 1024;
+const EVIDENCE_LIMIT: usize = 32 * 1024;
+const CONTACT_LIMIT: Duration = Duration::from_secs(60);
+const MAX_INFLIGHT: usize = 16;
+
+pub struct FleetRuntime {
+    pub(super) dialer: FleetDialer,
+    trust: Arc<dyn FleetTrust>,
+    authority: Authority,
+    contact: Mutex<BTreeMap<PeerBinding, Instant>>,
+    capacity: Semaphore,
+}
+
+enum Authority {
+    Hub {
+        store: Arc<HubStore>,
+        predecessor: Option<HubBinding>,
+        signer: Arc<dyn SurrenderSigner>,
+    },
+    Worker(Arc<WorkerStore>),
+}
+
+#[derive(Clone)]
+struct Ingress {
+    channel: OwnerProcessChannelBinding,
+    onion: Arc<AcceptedOnionIngress>,
+}
+
+impl Ingress {
+    fn live(&self) -> bool {
+        self.onion.is_client() && !self.channel.is_dialer() && self.channel.is_live()
+    }
+
+    fn owner(&self, trust: &dyn FleetTrust, member: &Member) -> Result<()> {
+        if !self.live() || !trust.owner_is_current(member) {
+            return Err(FleetError::Denied);
+        }
+        Ok(())
+    }
+
+    fn peer(&self, trust: &dyn FleetTrust, role: Role) -> Option<PeerBinding> {
+        if !self.live() {
+            return None;
+        }
+        trust.service(
+            self.channel.peer().node_id.as_str(),
+            self.channel.verified_peer_key_fingerprint()?,
+            role,
+        )
+    }
+
+    fn require_peer(
+        &self,
+        trust: &dyn FleetTrust,
+        role: Role,
+        expected: &PeerBinding,
+    ) -> Result<()> {
+        if self.peer(trust, role).as_ref() != Some(expected) {
+            return Err(FleetError::Denied);
+        }
+        Ok(())
+    }
+}
+
+impl FleetRuntime {
+    /// A standby/retired hub accepts preparation only from the actual current
+    /// predecessor previously configured and independently pinned on this host.
+    pub fn hub(
+        store: HubStore,
+        dialer: FleetDialer,
+        trust: Arc<dyn FleetTrust>,
+        predecessor: Option<HubBinding>,
+        signer: Arc<dyn SurrenderSigner>,
+    ) -> Result<Self> {
+        if !trust
+            .surrender_verifier(store.local())
+            .is_some_and(|pin| pin.version() == signer.key_version())
+        {
+            return Err(FleetError::Denied);
+        }
+        if let Some(expected) = &predecessor {
+            canonical_locator(&expected.endpoint)?;
+            if expected.generation == 0
+                || expected.revision == 0
+                || expected.endpoint == *store.local()
+                || trust
+                    .service_identity(&expected.endpoint, Role::HubCandidate)
+                    .is_none()
+                || trust.surrender_verifier(&expected.endpoint).is_none()
+            {
+                return Err(FleetError::Denied);
+            }
+        }
+        Self::new(
+            Authority::Hub {
+                store: Arc::new(store),
+                predecessor,
+                signer,
+            },
+            dialer,
+            trust,
+        )
+    }
+
+    pub fn worker(
+        store: WorkerStore,
+        dialer: FleetDialer,
+        trust: Arc<dyn FleetTrust>,
+    ) -> Result<Self> {
+        Self::new(Authority::Worker(Arc::new(store)), dialer, trust)
+    }
+
+    fn new(authority: Authority, dialer: FleetDialer, trust: Arc<dyn FleetTrust>) -> Result<Self> {
+        let runtime = Self {
+            dialer,
+            trust,
+            authority,
+            contact: Mutex::new(BTreeMap::new()),
+            capacity: Semaphore::new(MAX_INFLIGHT),
+        };
+        let peer = runtime.local();
+        canonical_locator(peer)?;
+        if runtime.dialer.local.node_id().as_str() != peer.node
+            || node_key_fingerprint(&runtime.dialer.local.identity.public_key)
+                != Some(peer.fingerprint)
+        {
+            return Err(FleetError::Denied);
+        }
+        Ok(runtime)
+    }
+
+    pub(super) fn local(&self) -> &PeerBinding {
+        match &self.authority {
+            Authority::Hub { store, .. } => store.local(),
+            Authority::Worker(store) => store.local(),
+        }
+    }
+
+    fn fleet(&self) -> &str {
+        match &self.authority {
+            Authority::Hub { store, .. } => store.fleet(),
+            Authority::Worker(store) => store.fleet(),
+        }
+    }
+
+    pub(super) async fn route<B>(
+        self: &Arc<Self>,
+        request: Request<B>,
+        channel: OwnerProcessChannelBinding,
+        onion: Arc<AcceptedOnionIngress>,
+    ) -> Response<NodeBody>
+    where
+        B: BodyExt + Send + Unpin + 'static,
+        B::Data: AsRef<[u8]> + Send,
+    {
+        let Ok(_permit) = self.capacity.try_acquire() else {
+            return reply::<()>(Err(FleetError::Unavailable));
+        };
+        let ingress = Ingress { channel, onion };
+        let path = request.uri().path().to_owned();
+        let response = match path.as_str() {
+            STATUS_PATH | MEMBERSHIP_PATH | BEGIN_PATH | ADVANCE_PATH | OUTCOME_PATH => {
+                if !matches!(self.authority, Authority::Hub { .. }) {
+                    return refusal();
+                }
+                let trust = self.trust.clone();
+                let channel = ingress.channel.clone();
+                let Ok(Some(actor)) =
+                    tokio::task::spawn_blocking(move || trust.current_owner(&channel)).await
+                else {
+                    return refusal();
+                };
+                if !ingress.live() || !actor.valid() {
+                    return refusal();
+                }
+                self.from_owner(&path, request.into_body(), ingress.clone(), actor)
+                    .await
+            }
+            PROBE_PATH | PREPARE_PATH | FENCE_PATH | STAGE_PATH | COMMIT_PATH | ADOPT_PATH => {
+                let Some(peer) = self
+                    .authenticate_service(&ingress, Role::HubCandidate)
+                    .await
+                else {
+                    return refusal();
+                };
+                self.from_hub(&path, request.into_body(), ingress.clone(), peer)
+                    .await
+            }
+            ASSIGNMENT_PATH => {
+                let Some(peer) = self.authenticate_service(&ingress, Role::Worker).await else {
+                    return refusal();
+                };
+                self.from_worker(&path, request.into_body(), ingress.clone(), peer)
+                    .await
+            }
+            _ => return refusal(),
+        };
+        if ingress.live() { response } else { refusal() }
+    }
+
+    async fn authenticate_service(&self, ingress: &Ingress, role: Role) -> Option<PeerBinding> {
+        let trust = self.trust.clone();
+        let ingress = ingress.clone();
+        tokio::task::spawn_blocking(move || ingress.peer(trust.as_ref(), role))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn from_owner<B>(
+        self: &Arc<Self>,
+        path: &str,
+        body: B,
+        ingress: Ingress,
+        actor: Member,
+    ) -> Response<NodeBody>
+    where
+        B: BodyExt + Unpin,
+        B::Data: AsRef<[u8]>,
+    {
+        match path {
+            STATUS_PATH => {
+                if let Err(error) = decode::<(), _>(body, CONTROL_LIMIT).await {
+                    return reply::<()>(Err(error));
+                }
+                reply(self.status(ingress, actor).await)
+            }
+            MEMBERSHIP_PATH => match decode(body, CONTROL_LIMIT).await {
+                Ok(request) => reply(self.membership(ingress, actor, request).await),
+                Err(error) => reply::<()>(Err(error)),
+            },
+            BEGIN_PATH => match decode(body, CONTROL_LIMIT).await {
+                Ok(request) => reply(self.begin(ingress, actor, request).await),
+                Err(error) => reply::<()>(Err(error)),
+            },
+            ADVANCE_PATH | OUTCOME_PATH => {
+                match decode::<OutcomeRequest, _>(body, CONTROL_LIMIT).await {
+                    Ok(request) if super::machine::valid_id(&request.id) => {
+                        if path == ADVANCE_PATH {
+                            reply(self.advance(ingress, actor, request).await)
+                        } else {
+                            reply(self.read_outcome(ingress, actor, request.id).await)
+                        }
+                    }
+                    Ok(_) => reply::<()>(Err(FleetError::Invalid)),
+                    Err(error) => reply::<()>(Err(error)),
+                }
+            }
+            _ => refusal(),
+        }
+    }
+
+    async fn status(self: &Arc<Self>, ingress: Ingress, actor: Member) -> Result<FleetStatus> {
+        let runtime = self.clone();
+        self.with_hub(move |store, trust| {
+            store.read(|state| {
+                ingress.owner(trust, &actor)?;
+                let snapshot = state.snapshot(&actor)?;
+                let coordinator = match state.active() {
+                    Ok(current) => CoordinatorStatus::Active(current.clone()),
+                    Err(FleetError::Frozen) => CoordinatorStatus::Fencing,
+                    Err(FleetError::Withdrawn) => CoordinatorStatus::Withdrawn,
+                    _ => CoordinatorStatus::Standby,
+                };
+                let mut candidates = Vec::new();
+                let mut workers = Vec::new();
+                let contact = runtime
+                    .contact
+                    .lock()
+                    .map_err(|_| FleetError::Unavailable)?;
+                for membership in &snapshot.grants {
+                    let endpoint = &membership.grant.endpoint;
+                    match membership.grant.role {
+                        Role::HubCandidate => candidates.push(membership.clone()),
+                        Role::Worker => workers.push(WorkerStatus {
+                            membership: membership.clone(),
+                            adopted_generation: match &coordinator {
+                                CoordinatorStatus::Active(hub)
+                                    if state.worker_adopted(endpoint) =>
+                                {
+                                    Some(hub.generation)
+                                }
+                                _ => None,
+                            },
+                            contact_age_seconds: contact
+                                .get(endpoint)
+                                .map(Instant::elapsed)
+                                .filter(|age| *age <= CONTACT_LIMIT)
+                                .map(|age| age.as_secs()),
+                        }),
+                    }
+                }
+                Ok(FleetStatus {
+                    fleet: snapshot.fleet.clone(),
+                    local_service: state.local().clone(),
+                    coordinator,
+                    membership_revision: snapshot.revision,
+                    candidates,
+                    workers,
+                })
+            })
+        })
+        .await
+    }
+
+    async fn membership(
+        self: &Arc<Self>,
+        ingress: Ingress,
+        actor: Member,
+        request: MembershipRequest,
+    ) -> Result<u64> {
+        let digest = hash(b"membership", &request)?;
+        let prior = self
+            .with_hub({
+                let (ingress, actor, id) = (ingress.clone(), actor.clone(), request.id.clone());
+                move |store, trust| {
+                    store.read(|state| {
+                        ingress.owner(trust, &actor)?;
+                        let retry = state.membership_retry(&actor, &id, digest)?;
+                        let binding = if retry.is_none() {
+                            Some(state.active()?.clone())
+                        } else {
+                            None
+                        };
+                        Ok((retry, binding))
+                    })
+                }
+            })
+            .await?;
+        if let Some(revision) = prior.0 {
+            return Ok(revision);
+        }
+        let current = prior.1.ok_or(FleetError::Unavailable)?;
+        if current.revision != request.expected_revision {
+            return Err(FleetError::Stale);
+        }
+        let work = match &request.change {
+            MembershipChange::Grant(grant) | MembershipChange::Rotate { grant, .. } => {
+                Some(grant.clone())
+            }
+            MembershipChange::Revoke(..) => None,
+        };
+        let probe = if let Some(grant) = &work {
+            let probe = Probe {
+                fleet: self.fleet().into(),
+                tenant: grant.host.tenant.clone(),
+                nonce: nonce()?,
+            };
+            let response: ProbeReply = self
+                .call(&grant.endpoint, grant.role, PROBE_PATH, &probe)
+                .await?;
+            if response.probe != probe
+                || response.endpoint != grant.endpoint
+                || response.role != grant.role
+                || (grant.role == Role::Worker && response.enrolled_hub.is_none())
+            {
+                return Err(FleetError::Denied);
+            }
+            Some(response)
+        } else {
+            None
+        };
+        let revision = self
+            .with_hub(move |store, trust| {
+                store.update(|state| {
+                    ingress.owner(trust, &actor)?;
+                    if let Some(revision) = state.membership_retry(&actor, &request.id, digest)? {
+                        return Ok(revision);
+                    }
+                    if let Some(grant) = &work {
+                        validate_grant(trust, grant)?;
+                    }
+                    let revision = state.apply_membership(
+                        &actor,
+                        request.expected_revision,
+                        &request.id,
+                        digest,
+                        request.change,
+                    )?;
+                    if let Some(ProbeReply {
+                        role: Role::Worker,
+                        enrolled_hub: Some(enrolled),
+                        endpoint,
+                        ..
+                    }) = &probe
+                    {
+                        state.record_enrollment(endpoint, enrolled)?;
+                    }
+                    Ok(revision)
+                })
+            })
+            .await?;
+        Ok(revision)
+    }
+
+    async fn begin(
+        self: &Arc<Self>,
+        ingress: Ingress,
+        actor: Member,
+        request: BeginRequest,
+    ) -> Result<TransferOutcome> {
+        let digest = hash(b"handover", &request)?;
+        let retry = self
+            .with_hub({
+                let (ingress, actor, request) = (ingress.clone(), actor.clone(), request.clone());
+                move |store, trust| {
+                    store.read(|state| {
+                        ingress.owner(trust, &actor)?;
+                        if let Some(retry) = state.transfer_retry(&actor, &request.id, digest)? {
+                            return Ok(Some(retry));
+                        }
+                        if state.active()? != &request.preparation.previous {
+                            return Err(FleetError::Stale);
+                        }
+                        let grant = state
+                            .current_role(Role::HubCandidate, &request.preparation.endpoint)
+                            .ok_or(FleetError::Denied)?;
+                        if grant.host != actor
+                            || request.preparation.actor != actor
+                            || request.preparation.fleet != state.fleet()
+                        {
+                            return Err(FleetError::Denied);
+                        }
+                        validate_grant(trust, grant)?;
+                        Ok(None)
+                    })
+                }
+            })
+            .await?;
+        if let Some(outcome) = retry {
+            return Ok(outcome);
+        }
+        let prepared: PreparedCandidate = self
+            .call(
+                &request.preparation.endpoint,
+                Role::HubCandidate,
+                PREPARE_PATH,
+                &request.preparation,
+            )
+            .await?;
+        if prepared != request.preparation {
+            return Err(FleetError::Denied);
+        }
+        self.with_hub(move |store, trust| {
+            store.update(|state| {
+                ingress.owner(trust, &actor)?;
+                if let Some(retry) = state.transfer_retry(&actor, &request.id, digest)? {
+                    return Ok(retry);
+                }
+                validate_grant(
+                    trust,
+                    state
+                        .current_role(Role::HubCandidate, &request.preparation.endpoint)
+                        .ok_or(FleetError::Denied)?,
+                )?;
+                let intent = state.reserve(
+                    &actor,
+                    TransferRequest {
+                        id: request.id,
+                        digest,
+                        expected: request.preparation.previous,
+                        preparation: prepared,
+                    },
+                )?;
+                Ok(TransferOutcome::Pending((&intent).into()))
+            })
+        })
+        .await
+    }
+
+    async fn read_outcome(
+        self: &Arc<Self>,
+        ingress: Ingress,
+        actor: Member,
+        operation: String,
+    ) -> Result<TransferOutcome> {
+        self.with_hub(move |store, trust| {
+            store.read(|state| {
+                ingress.owner(trust, &actor)?;
+                state.outcome(&actor, &operation)
+            })
+        })
+        .await
+    }
+
+    async fn advance(
+        self: &Arc<Self>,
+        ingress: Ingress,
+        actor: Member,
+        request: OutcomeRequest,
+    ) -> Result<TransferOutcome> {
+        let outcome = self
+            .read_outcome(ingress.clone(), actor.clone(), request.id.clone())
+            .await?;
+        match &outcome {
+            TransferOutcome::Unknown => Ok(outcome),
+            TransferOutcome::Pending(_) => {
+                self.advance_fencing(ingress, actor, request, outcome).await
+            }
+            TransferOutcome::Surrendered(decision) => {
+                let artifact = self.release_surrender(&ingress, &actor, decision).await?;
+                let receipt: CommitReceipt = self
+                    .call(
+                        &decision.candidate,
+                        Role::HubCandidate,
+                        COMMIT_PATH,
+                        &artifact,
+                    )
+                    .await?;
+                let candidate = decision.candidate.clone();
+                self.with_hub(move |store, trust| {
+                    store.update(|state| {
+                        ingress.owner(trust, &actor)?;
+                        state.record_commit(&actor, &candidate, receipt.clone())?;
+                        Ok(TransferOutcome::Committed(receipt))
+                    })
+                })
+                .await
+            }
+            TransferOutcome::Committed(receipt) => {
+                if &receipt.current.endpoint == self.local() {
+                    self.advance_adoption(ingress, actor, receipt.clone())
+                        .await?;
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    async fn release_surrender(
+        &self,
+        ingress: &Ingress,
+        actor: &Member,
+        decision: &SurrenderDecision,
+    ) -> Result<SurrenderArtifact> {
+        let current = self
+            .with_hub({
+                let (ingress, actor, id) = (
+                    ingress.clone(),
+                    actor.clone(),
+                    decision.stage.transition.operation.clone(),
+                );
+                move |store, trust| {
+                    store.read(|state| {
+                        ingress.owner(trust, &actor)?;
+                        state.surrender_artifact(&actor, &id)
+                    })
+                }
+            })
+            .await?;
+        if let Some(artifact) = current {
+            return Ok(artifact);
+        }
+        let Authority::Hub { signer, .. } = &self.authority else {
+            return Err(FleetError::Denied);
+        };
+        let key_version = signer.key_version();
+        let transcript = SurrenderTranscript::new(decision, key_version)?;
+        let signature = signer.sign(&transcript).await?;
+        let artifact = SurrenderArtifact {
+            decision: decision.clone(),
+            proof: SurrenderProof {
+                key_version,
+                signature,
+            },
+        };
+        let (ingress, actor) = (ingress.clone(), actor.clone());
+        self.with_hub(move |store, trust| {
+            store.update(|state| {
+                ingress.owner(trust, &actor)?;
+                verify_surrender(trust, &artifact)?;
+                state.record_surrender_proof(&actor, &artifact.decision, artifact.proof)
+            })
+        })
+        .await
+    }
+
+    async fn advance_fencing(
+        self: &Arc<Self>,
+        ingress: Ingress,
+        actor: Member,
+        request: OutcomeRequest,
+        outcome: TransferOutcome,
+    ) -> Result<TransferOutcome> {
+        let fence = self
+            .with_hub({
+                let (ingress, actor) = (ingress.clone(), actor.clone());
+                move |store, trust| {
+                    store.read(|state| {
+                        ingress.owner(trust, &actor)?;
+                        state.next_fence(&actor, &request.id)
+                    })
+                }
+            })
+            .await?;
+        if let Some((worker, intent)) = fence {
+            let ack: FenceAck = self
+                .call(&worker, Role::Worker, FENCE_PATH, &intent)
+                .await
+                .map_err(|error| {
+                    if error == FleetError::Unavailable {
+                        FleetError::AwaitingWorkerFence
+                    } else {
+                        error
+                    }
+                })?;
+            self.observe(&worker);
+            return self
+                .with_hub(move |store, trust| {
+                    store.update(|state| {
+                        ingress.owner(trust, &actor)?;
+                        state.record_fence(&worker, ack)?;
+                        Ok(outcome)
+                    })
+                })
+                .await;
+        }
+        let checkpoint = self
+            .with_hub({
+                let (ingress, actor) = (ingress.clone(), actor.clone());
+                move |store, trust| {
+                    store.read(|state| {
+                        ingress.owner(trust, &actor)?;
+                        let checkpoint = state.checkpoint()?;
+                        validate_snapshot(trust, &checkpoint.snapshot)?;
+                        Ok(checkpoint)
+                    })
+                }
+            })
+            .await?;
+        let candidate = checkpoint.intent.preparation.endpoint.clone();
+        let stage: StageAck = self
+            .call(&candidate, Role::HubCandidate, STAGE_PATH, &checkpoint)
+            .await?;
+        let checkpoint_digest = hash(b"checkpoint", &checkpoint)?;
+        let worker_obligations_digest =
+            hash(b"worker-obligations", &checkpoint.intent.obligations)?;
+        self.with_hub(move |store, trust| {
+            store.update(|state| {
+                ingress.owner(trust, &actor)?;
+                validate_snapshot(trust, &checkpoint.snapshot)?;
+                state
+                    .surrender(
+                        &candidate,
+                        stage,
+                        checkpoint_digest,
+                        worker_obligations_digest,
+                    )
+                    .map(TransferOutcome::Surrendered)
+            })
+        })
+        .await
+    }
+
+    async fn advance_adoption(
+        self: &Arc<Self>,
+        ingress: Ingress,
+        actor: Member,
+        receipt: CommitReceipt,
+    ) -> Result<()> {
+        let worker = self
+            .with_hub({
+                let (ingress, actor, receipt) = (ingress.clone(), actor.clone(), receipt.clone());
+                move |store, trust| {
+                    store.read(|state| {
+                        ingress.owner(trust, &actor)?;
+                        state.next_adoption(&actor, &receipt)
+                    })
+                }
+            })
+            .await?;
+        if let Some(worker) = worker {
+            let ack: AdoptionAck = self
+                .call(&worker, Role::Worker, ADOPT_PATH, &receipt)
+                .await
+                .map_err(|error| {
+                    if error == FleetError::Unavailable {
+                        FleetError::AwaitingWorkerAdoption
+                    } else {
+                        error
+                    }
+                })?;
+            self.observe(&worker);
+            self.with_hub(move |store, trust| {
+                store.update(|state| {
+                    ingress.owner(trust, &actor)?;
+                    if !ack.worker.retire {
+                        validate_grant(
+                            trust,
+                            state
+                                .current_role(Role::Worker, &worker)
+                                .ok_or(FleetError::Denied)?,
+                        )?;
+                    }
+                    state.record_adoption(&worker, &ack)
+                })
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn from_hub<B>(
+        self: &Arc<Self>,
+        path: &str,
+        body: B,
+        ingress: Ingress,
+        peer: PeerBinding,
+    ) -> Response<NodeBody>
+    where
+        B: BodyExt + Unpin,
+        B::Data: AsRef<[u8]>,
+    {
+        match path {
+            PROBE_PATH => match decode(body, CONTROL_LIMIT).await {
+                Ok(probe) => reply(self.probe(ingress, peer, probe).await),
+                Err(e) => reply::<()>(Err(e)),
+            },
+            PREPARE_PATH => match decode(body, CONTROL_LIMIT).await {
+                Ok(request) => reply(self.prepare(ingress, peer, request).await),
+                Err(e) => reply::<()>(Err(e)),
+            },
+            FENCE_PATH => match decode::<HandoverIntent, _>(body, MAX_BYTES).await {
+                Ok(intent) => reply(
+                    self.with_worker(move |store, trust| {
+                        store.update(|state| {
+                            ingress.require_peer(trust, Role::HubCandidate, &peer)?;
+                            state.pre_fence(&peer, &intent)
+                        })
+                    })
+                    .await,
+                ),
+                Err(e) => reply::<()>(Err(e)),
+            },
+            STAGE_PATH => match decode::<Checkpoint, _>(body, MAX_BYTES).await {
+                Ok(checkpoint) => reply(
+                    self.with_hub(move |store, trust| {
+                        store.update(|state| {
+                            ingress.require_peer(trust, Role::HubCandidate, &peer)?;
+                            validate_snapshot(trust, &checkpoint.snapshot)?;
+                            let digest = hash(b"checkpoint", &checkpoint)?;
+                            let obligations =
+                                hash(b"worker-obligations", &checkpoint.intent.obligations)?;
+                            state.stage(&peer, checkpoint, digest, obligations)
+                        })
+                    })
+                    .await,
+                ),
+                Err(e) => reply::<()>(Err(e)),
+            },
+            COMMIT_PATH => match decode::<SurrenderArtifact, _>(body, EVIDENCE_LIMIT).await {
+                Ok(artifact) => reply(
+                    self.with_hub(move |store, trust| {
+                        store.update(|state| {
+                            ingress.require_peer(trust, Role::HubCandidate, &peer)?;
+                            verify_surrender(trust, &artifact)?;
+                            state.commit(&peer, &artifact, |snapshot| {
+                                validate_snapshot(trust, snapshot)
+                            })
+                        })
+                    })
+                    .await,
+                ),
+                Err(e) => reply::<()>(Err(e)),
+            },
+            ADOPT_PATH => match decode(body, EVIDENCE_LIMIT).await {
+                Ok(receipt) => reply(self.adopt(ingress, peer, receipt).await),
+                Err(e) => reply::<()>(Err(e)),
+            },
+            _ => refusal(),
+        }
+    }
+
+    async fn probe(
+        self: &Arc<Self>,
+        ingress: Ingress,
+        peer: PeerBinding,
+        probe: Probe,
+    ) -> Result<ProbeReply> {
+        if probe.fleet != self.fleet() || probe.nonce == [0; 32] {
+            return Err(FleetError::Denied);
+        }
+        let endpoint = self.local().clone();
+        match &self.authority {
+            Authority::Hub {
+                predecessor: Some(predecessor),
+                ..
+            } if predecessor.endpoint == peer => Ok(ProbeReply {
+                probe,
+                endpoint,
+                role: Role::HubCandidate,
+                enrolled_hub: None,
+            }),
+            Authority::Hub { .. } => Err(FleetError::Denied),
+            Authority::Worker(_) => {
+                self.with_worker(move |store, trust| {
+                    store.read(|state| {
+                        ingress.require_peer(trust, Role::HubCandidate, &peer)?;
+                        worker_probe_reply(state, &peer, probe, trust.worker_epoch(state.local()))
+                    })
+                })
+                .await
+            }
+        }
+    }
+
+    async fn prepare(
+        self: &Arc<Self>,
+        ingress: Ingress,
+        peer: PeerBinding,
+        request: PreparedCandidate,
+    ) -> Result<PreparedCandidate> {
+        let Authority::Hub {
+            predecessor: Some(previous),
+            ..
+        } = &self.authority
+        else {
+            return Err(FleetError::Denied);
+        };
+        if previous.endpoint != peer
+            || request.previous.endpoint != peer
+            || previous.generation != request.previous.generation
+            || previous.revision > request.previous.revision
+        {
+            return Err(FleetError::Denied);
+        }
+        self.with_hub(move |store, trust| {
+            store.read(|state| {
+                ingress.require_peer(trust, Role::HubCandidate, &peer)?;
+                if !trust.owner_is_current(&request.actor) {
+                    return Err(FleetError::Denied);
+                }
+                state.confirm_preparation(&request)
+            })
+        })
+        .await
+    }
+
+    async fn adopt(
+        self: &Arc<Self>,
+        ingress: Ingress,
+        candidate: PeerBinding,
+        receipt: CommitReceipt,
+    ) -> Result<AdoptionAck> {
+        if receipt.current.endpoint != candidate || !matches!(self.authority, Authority::Worker(_))
+        {
+            return Err(FleetError::Denied);
+        }
+        let assignment: WorkerAssignment = self
+            .call(&candidate, Role::HubCandidate, ASSIGNMENT_PATH, &receipt)
+            .await?;
+        self.with_worker(move |store, trust| {
+            store.update(|state| {
+                ingress.require_peer(trust, Role::HubCandidate, &candidate)?;
+                verify_surrender(trust, &receipt.surrender)?;
+                if let Some(grant) = &assignment.grant {
+                    if &grant.endpoint != state.local()
+                        || assignment.obligation.retire
+                        || grant.worker_epoch != Some(assignment.obligation.epoch)
+                    {
+                        return Err(FleetError::Denied);
+                    }
+                    validate_grant(trust, grant)?;
+                } else if !assignment.obligation.retire {
+                    return Err(FleetError::Denied);
+                }
+                state.adopt(
+                    &candidate,
+                    &receipt,
+                    &assignment.obligation,
+                    |obligations| hash(b"worker-obligations", obligations),
+                )
+            })
+        })
+        .await
+    }
+
+    async fn from_worker<B>(
+        self: &Arc<Self>,
+        path: &str,
+        body: B,
+        ingress: Ingress,
+        peer: PeerBinding,
+    ) -> Response<NodeBody>
+    where
+        B: BodyExt + Unpin,
+        B::Data: AsRef<[u8]>,
+    {
+        match path {
+            ASSIGNMENT_PATH => match decode::<CommitReceipt, _>(body, EVIDENCE_LIMIT).await {
+                Ok(receipt) => reply(
+                    self.with_hub(move |store, trust| {
+                        store.read(|state| {
+                            ingress.require_peer(trust, Role::Worker, &peer)?;
+                            let (obligation, grant) = state.adoption_assignment(&peer, &receipt)?;
+                            if let Some(grant) = &grant {
+                                validate_grant(trust, grant)?;
+                            }
+                            Ok(WorkerAssignment { obligation, grant })
+                        })
+                    })
+                    .await,
+                ),
+                Err(e) => reply::<()>(Err(e)),
+            },
+            _ => refusal(),
+        }
+    }
+
+    async fn with_hub<T, F>(&self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&HubStore, &dyn FleetTrust) -> Result<T> + Send + 'static,
+    {
+        let Authority::Hub { store, .. } = &self.authority else {
+            return Err(FleetError::Denied);
+        };
+        let (store, trust) = (store.clone(), self.trust.clone());
+        tokio::task::spawn_blocking(move || work(&store, trust.as_ref()))
+            .await
+            .map_err(|_| FleetError::Unavailable)?
+    }
+
+    async fn with_worker<T, F>(&self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&WorkerStore, &dyn FleetTrust) -> Result<T> + Send + 'static,
+    {
+        let Authority::Worker(store) = &self.authority else {
+            return Err(FleetError::Denied);
+        };
+        let (store, trust) = (store.clone(), self.trust.clone());
+        tokio::task::spawn_blocking(move || work(&store, trust.as_ref()))
+            .await
+            .map_err(|_| FleetError::Unavailable)?
+    }
+
+    async fn call<I: Serialize + ?Sized, O: DeserializeOwned>(
+        &self,
+        target: &PeerBinding,
+        role: Role,
+        path: &'static str,
+        input: &I,
+    ) -> Result<O> {
+        let (trust, binding) = (self.trust.clone(), target.clone());
+        let remote = tokio::task::spawn_blocking(move || trust.service_identity(&binding, role))
+            .await
+            .map_err(|_| FleetError::Unavailable)?
+            .ok_or(FleetError::Denied)?;
+        self.dialer.call(target, &remote, path, input).await
+    }
+
+    fn observe(&self, peer: &PeerBinding) {
+        if let Ok(mut contact) = self.contact.lock() {
+            contact.retain(|_, seen| seen.elapsed() <= CONTACT_LIMIT);
+            contact.insert(peer.clone(), Instant::now());
+        }
+    }
+}
+
+pub(super) fn worker_probe_reply(
+    state: &WorkerJournal,
+    peer: &PeerBinding,
+    probe: Probe,
+    live_epoch: Option<NonZeroU64>,
+) -> Result<ProbeReply> {
+    let enrolled = state.enrollment()?;
+    if probe.fleet != state.fleet()
+        || probe.tenant != enrolled.tenant
+        || probe.nonce == [0; 32]
+        || &enrolled.hub.endpoint != peer
+        || live_epoch != Some(enrolled.epoch)
+    {
+        return Err(FleetError::Denied);
+    }
+    Ok(ProbeReply {
+        probe,
+        endpoint: state.local().clone(),
+        role: Role::Worker,
+        enrolled_hub: Some(enrolled),
+    })
+}
+
+fn validate_snapshot(trust: &dyn FleetTrust, snapshot: &FleetSnapshot) -> Result<()> {
+    if !trust.owner_is_current(&snapshot.manager) {
+        return Err(FleetError::Denied);
+    }
+    for membership in snapshot.grants.iter().filter(|row| row.revoked.is_none()) {
+        validate_grant(trust, &membership.grant)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_grant(trust: &dyn FleetTrust, grant: &RoleGrant) -> Result<()> {
+    canonical_locator(&grant.endpoint)?;
+    if !trust.member_is_current(&grant.host)
+        || trust
+            .service_identity(&grant.endpoint, grant.role)
+            .is_none()
+        || (grant.role == Role::HubCandidate && trust.surrender_verifier(&grant.endpoint).is_none())
+        || (grant.role == Role::Worker
+            && !grant.matches_worker_epoch(trust.worker_epoch(&grant.endpoint)))
+    {
+        return Err(FleetError::Denied);
+    }
+    Ok(())
+}
+
+fn verify_surrender(trust: &dyn FleetTrust, artifact: &SurrenderArtifact) -> Result<()> {
+    trust
+        .surrender_verifier(&artifact.decision.previous.endpoint)
+        .ok_or(FleetError::Denied)?
+        .verify(artifact)
+}
+
+fn hash<T: Serialize + ?Sized>(kind: &[u8], value: &T) -> Result<Digest> {
+    let mut context = Context::new(&SHA256);
+    context.update(b"harw-fleet/v1\0");
+    context.update(kind);
+    context.update(b"\0");
+    context.update(&encode(value)?);
+    context
+        .finish()
+        .as_ref()
+        .try_into()
+        .map_err(|_| FleetError::Invalid)
+}
+
+fn nonce() -> Result<Digest> {
+    let mut nonce = [0; 32];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| FleetError::Unavailable)?;
+    Ok(nonce)
+}
