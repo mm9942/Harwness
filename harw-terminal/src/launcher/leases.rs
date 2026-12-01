@@ -64,11 +64,11 @@ impl Leases {
     }
 
     /// Execute the final image release while the reservation is locked against RECOVER.
-    pub(super) fn release(
+    pub(super) fn release<T>(
         &mut self,
         id: &str,
-        release: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
+        release: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
         let reserved = self
             .active
             .get_mut(id)
@@ -76,9 +76,9 @@ impl Leases {
             .ok_or_else(|| {
                 io::Error::other("terminal reservation was cancelled before image release")
             })?;
-        release()?;
+        let result = release()?;
         reserved.phase = Phase::Released;
-        Ok(())
+        Ok(result)
     }
 
     pub(super) fn cancel_active(&mut self, id: &str) -> bool {

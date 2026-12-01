@@ -690,6 +690,19 @@ impl CommandAuthority {
                 }
                 Ok::<_, io::Error>(())
             })();
+            if polled.is_ok()
+                && stdout_eof
+                && stderr_eof
+                && let Some(completion) = outcome.take()
+            {
+                let state = match completion.cause {
+                    local::CompletionCause::Observed => {
+                        stopping.map_or(CommandState::Exited, |(reason, _)| reason)
+                    }
+                    local::CompletionCause::TimedOut => CommandState::TimedOut,
+                };
+                return (state, Some(completion.outcome), true);
+            }
             if polled.is_err()
                 || stopping.is_some_and(|(_, deadline)| now >= deadline)
                 || now >= expires + Duration::from_secs(4)
@@ -699,13 +712,6 @@ impl CommandAuthority {
                     CommandState::OutcomeUnknown,
                     try_recover(profile, &recovery),
                 );
-            }
-            if let Some(outcome) = outcome.clone()
-                && stdout_eof
-                && stderr_eof
-            {
-                let state = stopping.map_or(CommandState::Exited, |(reason, _)| reason);
-                return (state, Some(outcome), true);
             }
             std::thread::sleep(TURN);
         }

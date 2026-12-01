@@ -17,7 +17,7 @@ use rustix::net::{
 
 use crate::{local, state};
 
-pub(crate) const MAGIC: &[u8; 3] = b"HC1";
+pub(crate) const MAGIC: &[u8; 3] = b"HC2";
 pub(crate) const PROBE: u8 = b'P';
 pub(crate) const PREPARE: u8 = b'Q';
 pub(crate) const READY: u8 = b'Y';
@@ -27,8 +27,32 @@ pub(crate) const RELEASE: u8 = b'L';
 pub(crate) const STOP: u8 = b'X';
 pub(crate) const RECOVER: u8 = b'R';
 pub(crate) const PIPES: u8 = b'B';
-pub(crate) const EXIT: u8 = b'E';
+const EXIT: u8 = b'E';
+const DEADLINE_EXIT: u8 = b'D';
 pub(crate) const MAX_RUNTIME: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CompletionCause {
+    Observed,
+    TimedOut,
+}
+
+pub(crate) struct Completion {
+    pub(crate) cause: CompletionCause,
+    pub(crate) outcome: ExitOutcome,
+}
+
+pub(crate) fn send_completion(
+    socket: &UnixStream,
+    cause: CompletionCause,
+    outcome: ExitOutcome,
+) -> io::Result<()> {
+    let marker = match cause {
+        CompletionCause::Observed => EXIT,
+        CompletionCause::TimedOut => DEADLINE_EXIT,
+    };
+    local::send_marked_outcome(socket, marker, outcome)
+}
 
 pub(crate) struct Prepared {
     pub(crate) id: String,
@@ -173,31 +197,38 @@ impl Lease {
         }
     }
 
-    pub(crate) fn outcome(&mut self) -> io::Result<Option<ExitOutcome>> {
+    pub(crate) fn outcome(&mut self) -> io::Result<Option<Completion>> {
         match self.socket.read(&mut self.status[self.received..]) {
             Ok(0) => Err(io::Error::other("operator command cleanup outcome unknown")),
             Ok(size) => {
                 self.received += size;
-                if self.status[0] != EXIT {
-                    return Err(io::Error::other(
-                        "operator command launcher refused cleanup",
-                    ));
-                }
+                let cause = match self.status[0] {
+                    EXIT => CompletionCause::Observed,
+                    DEADLINE_EXIT => CompletionCause::TimedOut,
+                    _ => {
+                        return Err(io::Error::other(
+                            "operator command launcher refused cleanup",
+                        ));
+                    }
+                };
                 if self.received < self.status.len() {
                     return Ok(None);
                 }
                 let code =
                     i32::from_be_bytes(self.status[2..].try_into().map_err(io::Error::other)?);
-                match self.status[1] {
-                    0 => Ok(Some(ExitOutcome::Exited(code))),
-                    1 => Ok(Some(ExitOutcome::Signaled {
+                let outcome = match self.status[1] {
+                    0 => ExitOutcome::Exited(code),
+                    1 => ExitOutcome::Signaled {
                         signal: code,
                         core_dumped: false,
-                    })),
-                    _ => Err(io::Error::other(
-                        "operator command launcher cannot identify the outcome",
-                    )),
-                }
+                    },
+                    _ => {
+                        return Err(io::Error::other(
+                            "operator command launcher cannot identify the outcome",
+                        ));
+                    }
+                };
+                Ok(Some(Completion { cause, outcome }))
             }
             Err(error)
                 if matches!(
@@ -277,6 +308,29 @@ fn receive_pipes(socket: &UnixStream) -> io::Result<(File, File)> {
 mod tests {
     use super::*;
     use rustix::fs::fcntl_setfl;
+
+    #[test]
+    fn timed_out_exit_keeps_the_launcher_reason_and_process_signal() -> io::Result<()> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let (stdout, _out_writer) = io::pipe()?;
+        let (stderr, _err_writer) = io::pipe()?;
+        let mut lease = Lease {
+            socket: receiver,
+            stdout: OwnedFd::from(stdout).into(),
+            stderr: OwnedFd::from(stderr).into(),
+            status: [0; 6],
+            received: 0,
+        };
+        let signal = ExitOutcome::Signaled {
+            signal: 9,
+            core_dumped: false,
+        };
+        send_completion(&sender, CompletionCause::TimedOut, signal.clone())?;
+        let completion = lease.outcome()?.expect("complete six-byte exit frame");
+        assert_eq!(completion.cause, CompletionCause::TimedOut);
+        assert_eq!(completion.outcome, signal);
+        Ok(())
+    }
 
     #[test]
     fn descriptor_handoff_preserves_separate_streams_and_refuses_aliases() -> io::Result<()> {

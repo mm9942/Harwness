@@ -226,13 +226,21 @@ impl Lease {
     }
 }
 
-pub(crate) fn send_outcome(mut socket: &UnixStream, outcome: ExitOutcome) -> io::Result<()> {
+pub(crate) fn send_outcome(socket: &UnixStream, outcome: ExitOutcome) -> io::Result<()> {
+    send_marked_outcome(socket, EXIT, outcome)
+}
+
+pub(crate) fn send_marked_outcome(
+    mut socket: &UnixStream,
+    marker: u8,
+    outcome: ExitOutcome,
+) -> io::Result<()> {
     let (kind, code) = match outcome {
         ExitOutcome::Exited(code) => (0, code),
         ExitOutcome::Signaled { signal, .. } => (1, signal),
         _ => (2, 0),
     };
-    let mut response = [EXIT, kind, 0, 0, 0, 0];
+    let mut response = [marker, kind, 0, 0, 0, 0];
     response[2..].copy_from_slice(&code.to_be_bytes());
     socket.write_all(&response)
 }

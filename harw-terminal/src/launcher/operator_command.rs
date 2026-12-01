@@ -330,35 +330,85 @@ impl Launcher {
             ));
         }
 
-        self.leases.lock().map_err(other)?.release(id, || {
+        let deadline = self.leases.lock().map_err(other)?.release(id, || {
             self.cgroups.check_state_path()?;
             if socket_cancelled_before_release(socket)? {
                 return Err(io::Error::other(
                     "operator command lease ended before release",
                 ));
             }
-            trace.release()
+            // Measure execution time from before releasing the verified image.
+            // Sending STARTED and waiting for cleanup cannot extend its lifetime.
+            let deadline = Instant::now() + command::MAX_RUNTIME;
+            trace.release()?;
+            Ok(deadline)
         })?;
         drop(stdout);
         drop(stderr);
         socket.write_all(&[command::STARTED])?;
-        let deadline = Instant::now() + command::MAX_RUNTIME + Duration::from_secs(2);
-        let mut watched = [
-            PollFd::new(socket, PollFlags::IN | PollFlags::RDHUP),
-            PollFd::new(&readiness, PollFlags::IN),
-        ];
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let timeout = remaining.try_into().map_err(other)?;
-            match poll(&mut watched, Some(&timeout)) {
-                Err(rustix::io::Errno::INTR) if !remaining.is_zero() => continue,
-                result => {
-                    result?;
-                    break;
+        let cause = wait_for_completion(socket, &readiness, deadline)?;
+        let outcome = process.finish()?;
+        command::send_completion(socket, cause, outcome)
+    }
+}
+
+fn wait_for_completion(
+    socket: &UnixStream,
+    readiness: &OwnedFd,
+    deadline: Instant,
+) -> io::Result<command::CompletionCause> {
+    use command::CompletionCause;
+    let mut watched = [
+        PollFd::new(socket, PollFlags::IN | PollFlags::RDHUP),
+        PollFd::new(readiness, PollFlags::IN),
+    ];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = remaining.try_into().map_err(other)?;
+        match poll(&mut watched, Some(&timeout)) {
+            Err(rustix::io::Errno::INTR) => {
+                if remaining.is_zero() {
+                    return Ok(CompletionCause::TimedOut);
                 }
             }
+            Ok(_) if watched[1].revents().contains(PollFlags::IN) => {
+                return Ok(CompletionCause::Observed);
+            }
+            Ok(_) if Instant::now() >= deadline => return Ok(CompletionCause::TimedOut),
+            Ok(0) => {}
+            Ok(_) => return Ok(CompletionCause::Observed),
+            Err(error) => return Err(error.into()),
         }
-        let outcome = process.finish()?;
-        local::send_outcome(socket, outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_deadline_expires_without_a_gateway_stop_message() -> io::Result<()> {
+        let (_gateway, launcher) = UnixStream::pair()?;
+        let (reader, _writer) = io::pipe()?;
+        let readiness = OwnedFd::from(reader);
+        let deadline = Instant::now() + Duration::from_millis(10);
+        assert_eq!(
+            wait_for_completion(&launcher, &readiness, deadline)?,
+            command::CompletionCause::TimedOut
+        );
+        assert!(Instant::now() >= deadline);
+        Ok(())
+    }
+
+    #[test]
+    fn already_observed_process_exit_preserves_its_normal_cause() -> io::Result<()> {
+        let (_gateway, launcher) = UnixStream::pair()?;
+        let (reader, mut writer) = io::pipe()?;
+        writer.write_all(b"ready")?;
+        assert_eq!(
+            wait_for_completion(&launcher, &OwnedFd::from(reader), Instant::now())?,
+            command::CompletionCause::Observed
+        );
+        Ok(())
     }
 }
