@@ -114,8 +114,8 @@ fn run_in_private_netns() -> TestResult {
     assert!(delivered(&inside_tx, &outside_rx, b"before-out")?);
     assert!(delivered(&outside_tx, &inside_rx, b"before-in")?);
 
-    nft.isolate(&rule)?;
-    nft.isolate(&rule)?;
+    nft.isolate_verified(&rule)?;
+    nft.isolate_verified(&rule)?;
     assert!(
         !delivered(&inside_tx, &outside_rx, b"isolated-out")?,
         "the output chain must drop packets of the cgroup's sockets"
@@ -129,8 +129,8 @@ fn run_in_private_netns() -> TestResult {
         "sockets outside the cgroup keep their network"
     );
 
-    nft.release(&rule)?;
-    nft.release(&rule)?;
+    nft.release_verified(&rule)?;
+    nft.release_verified(&rule)?;
     nft.release_chains(&suffix)?;
     assert!(delivered(&inside_tx, &outside_rx, b"released-out")?);
     assert!(delivered(&outside_tx, &inside_rx, b"released-in")?);

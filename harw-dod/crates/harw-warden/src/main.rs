@@ -425,7 +425,7 @@ fn run(cli: Cli) -> Result<(), WardenBinError> {
         keys,
         config.policy,
         state,
-    );
+    )?;
 
     landlock::enforce_runtime_scope(
         &cli.cgroup_root,

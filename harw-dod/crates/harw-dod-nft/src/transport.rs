@@ -63,6 +63,7 @@
 
 use crate::batch::{Batch, isolate_batch, release_all_batch, release_chains_batch};
 use crate::error::{NftError, NftResult};
+use crate::readback::{Expected, Query};
 use crate::reply::{Intent, Outcome, ReplyTracker, parse_datagram};
 use crate::rule::{CgroupRule, validate_chain_suffix};
 
@@ -198,6 +199,111 @@ impl<T: Transport> Session<T> {
         self.collect(&batch, intent, &mut buf)
     }
 
+    pub(crate) fn isolate_verified(&mut self, rule: &CgroupRule) -> NftResult<()> {
+        if self.isolation_present(rule)? {
+            return Ok(());
+        }
+        let mutation = self.apply(Operation::Isolate(rule));
+        match (mutation, self.isolation_present(rule)) {
+            (Ok(_), Ok(true)) => Ok(()),
+            (Err(error), Ok(false)) => Err(error),
+            (Err(error), Ok(true)) => {
+                // Both chains were absent before the attempt and now exactly
+                // match this target. Roll back only this verified pair.
+                self.release_verified(rule)?;
+                Err(error)
+            }
+            (_, Ok(false)) => Err(readback_error(
+                "isolation not present after acknowledged write",
+            )),
+            (_, Err(_)) => Err(readback_error("isolation readback inconclusive")),
+        }
+    }
+
+    pub(crate) fn release_verified(&mut self, rule: &CgroupRule) -> NftResult<()> {
+        if !self.isolation_present(rule)? {
+            return Ok(());
+        }
+        let mutation = self.apply(Operation::Release(rule.chain_suffix()));
+        match (mutation, self.isolation_present(rule)) {
+            (Ok(_), Ok(false)) => Ok(()),
+            (Err(error), Ok(_)) => Err(error),
+            _ => Err(readback_error("isolation release readback inconclusive")),
+        }
+    }
+
+    fn isolation_present(&mut self, rule: &CgroupRule) -> NftResult<bool> {
+        use crate::uapi::{NF_INET_LOCAL_IN, NF_INET_LOCAL_OUT};
+        let Some(table_generation) = self.readback("", Expected::Table)? else {
+            return Ok(false);
+        };
+        let chains = [
+            (rule.output_chain(), NF_INET_LOCAL_OUT),
+            (rule.input_chain(), NF_INET_LOCAL_IN),
+        ];
+        let (output, input) = (
+            self.readback(&chains[0].0, Expected::Chain { hook: chains[0].1 })?,
+            self.readback(&chains[1].0, Expected::Chain { hook: chains[1].1 })?,
+        );
+        let generation = match (output, input) {
+            (None, None) => return Ok(false),
+            (Some(output), Some(input))
+                if output == table_generation && input == table_generation =>
+            {
+                output
+            }
+            _ => return Err(readback_error("partial or changed isolation chain pair")),
+        };
+        for (chain, _) in chains {
+            let rule = self.readback(
+                &chain,
+                Expected::Rule {
+                    kernel_id: rule.kernel_id(),
+                    level: rule.level(),
+                },
+            )?;
+            if rule != Some(generation) {
+                return Err(readback_error("missing or changed isolation rule"));
+            }
+        }
+        Ok(true)
+    }
+
+    fn readback(&mut self, chain: &str, expected: Expected) -> NftResult<Option<u16>> {
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1);
+        let mut query = Query::new(seq, chain, expected)?;
+        let mut buf = vec![0_u8; RECV_BUFFER_LEN];
+        self.drain(&mut buf)?;
+        self.transport.send(&query.request()?)?;
+        for _ in 0..MAX_EXTRA_DATAGRAMS {
+            match self.transport.recv(&mut buf, RecvMode::Wait)? {
+                Received::Datagram {
+                    sender: Some(KERNEL_PORT_ID),
+                    len,
+                    full_len,
+                } => {
+                    let bytes = buf
+                        .get(..len)
+                        .filter(|_| full_len == len)
+                        .ok_or_else(|| readback_error("oversized readback datagram"))?;
+                    if let Some(present) = query.accept(bytes)? {
+                        if !present {
+                            return Ok(None);
+                        }
+                        return query
+                            .generation()
+                            .map(Some)
+                            .ok_or_else(|| readback_error("missing netfilter generation"));
+                    }
+                }
+                Received::Nothing => break,
+                Received::Datagram { .. } | Received::Interrupted => {}
+            }
+        }
+        Err(NftError::NoReply)
+    }
+
     // Räumt verspätete Antworten früherer Operationen ab (ohne Warten).
     // Ein `ENOBUFS` hier betrifft ebenfalls eine frühere Operation.
     fn drain(&mut self, buf: &mut [u8]) -> NftResult<()> {
@@ -253,4 +359,8 @@ impl<T: Transport> Session<T> {
         }
         tracker.decide()
     }
+}
+
+const fn readback_error(reason: &'static str) -> NftError {
+    NftError::MalformedReply { reason }
 }

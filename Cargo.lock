@@ -6158,6 +6158,7 @@ version = "0.10.0"
 dependencies = [
  "clap",
  "harw-completions",
+ "harw-dod-nft",
  "harw-dod-warden",
  "harw-dod-warden-proto",
  "harw-macros",

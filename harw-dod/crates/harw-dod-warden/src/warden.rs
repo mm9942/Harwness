@@ -928,7 +928,7 @@ impl Warden {
         if matches!(self.observer.kernel_id(cgroup), Ok(observed) if observed == target.kernel_id) {
             return true;
         }
-        if self.isolator.release_isolation(cgroup).is_err() {
+        if self.isolator.release_target(target).is_err() {
             self.audit.record(AuditEvent::Unavailable {
                 action: verified.action().clone(),
                 reason: "isolation of a replaced target could not be undone",
@@ -1224,9 +1224,9 @@ impl Warden {
             WardenAction::FreezeCgroup { .. } => self.contain_and_freeze(verified, containment),
             // Auftauen hebt nur den Freeze auf, nie eine Netz-Isolation.
             WardenAction::ThawCgroup { .. } => self.release_freeze(target),
-            WardenAction::IsolateNetwork { cgroup } => self.isolator.isolate(cgroup),
+            WardenAction::IsolateNetwork { .. } => self.isolator.isolate_target(target),
             // Aufheben der Isolation lässt einen Freeze unberührt.
-            WardenAction::LiftIsolation { cgroup } => self.isolator.release_isolation(cgroup),
+            WardenAction::LiftIsolation { .. } => self.isolator.release_target(target),
             WardenAction::KillProcessTree { .. } => self.killer.kill(target),
             // Stillgelegt (PL-100 WP 3.1); `verify` lehnt die Variante vorher
             // mit `RetiredAction` ab, der Ausführer verweigert sie trotzdem.

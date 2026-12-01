@@ -282,6 +282,27 @@ impl NftNetlink {
         self.apply(Operation::Release(chain_suffix))
     }
 
+    /// Atomically isolate exactly this kernel target and confirm both rules.
+    /// A failed transaction with a verified new effect is rolled back.
+    pub fn isolate_verified(&self, target: &CgroupRule) -> NftResult<()> {
+        self.session
+            .lock()
+            .map_err(|_| crate::NftError::MalformedReply {
+                reason: "netfilter session state poisoned",
+            })?
+            .isolate_verified(target)
+    }
+
+    /// Remove only a verified exact target and prove both named chains absent.
+    pub fn release_verified(&self, target: &CgroupRule) -> NftResult<()> {
+        self.session
+            .lock()
+            .map_err(|_| crate::NftError::MalformedReply {
+                reason: "netfilter session state poisoned",
+            })?
+            .release_verified(target)
+    }
+
     /// Entfernt die ganze eigene Tabelle und damit jede Isolation.
     ///
     /// # Returns
