@@ -545,9 +545,9 @@ fn chain_plans(
     cgroup: Option<ChainCgroup<'_>>,
     resource_limits: EnforcementState,
 ) -> Result<ChainPlans, RuntimeError> {
-    let scoped = scoped_policy(spec, workspace_root)?;
+    let mut scoped = scoped_policy(spec, workspace_root)?;
     let private_program = bwrap.read_only_workspace_program();
-    let policy = match scoped.as_ref().filter(|_| private_program) {
+    let mut policy = match scoped.as_ref().filter(|_| private_program) {
         Some(scoped)
             if scoped.writes.is_empty()
                 && spec.sandbox_profile == SandboxProfileName::NoNetwork =>
@@ -562,6 +562,20 @@ fn chain_plans(
         }
         _ => policy_for(spec.sandbox_profile, workspace_root),
     };
+    if let Some(files) = bwrap.pinned_platform_files() {
+        let Some(scoped) = scoped.as_mut().filter(|scope| {
+            spec.sandbox_profile == SandboxProfileName::NoNetwork
+                && scope.writes.len() == 1
+                && scope.writes[0] == workspace_root.join("output")
+                && cgroup.is_some()
+        }) else {
+            return Err(RuntimeError::Sandbox {
+                detail: "an offline compiler requires a delegated cgroup and the exact output write scope".to_owned(),
+            });
+        };
+        narrow_compile_filesystem(&mut policy, workspace_root, files)?;
+        narrow_compile_filesystem(&mut scoped.policy, workspace_root, files)?;
+    }
     let plan = bwrap
         .plan_with_trampoline(spec, &policy, workspace_root, mount)
         .map_err(bwrap_error)?;
@@ -627,6 +641,44 @@ fn chain_plans(
         unmapped,
         withheld: plan.withheld_paths().to_vec(),
     })
+}
+
+#[cfg(feature = "bwrap")]
+fn narrow_compile_filesystem(
+    policy: &mut SandboxPolicy,
+    workspace: &Path,
+    platform_files: &[PathBuf],
+) -> Result<(), RuntimeError> {
+    for path in platform_files {
+        let library_tree = ["/usr/lib", "/usr/lib64", "/lib", "/lib64", "/lib32"]
+            .into_iter()
+            .any(|tree| path.starts_with(tree) && path != Path::new(tree));
+        if !library_tree
+            || path
+                .symlink_metadata()
+                .ok()
+                .is_none_or(|metadata| !metadata.is_file())
+        {
+            return Err(RuntimeError::Sandbox {
+                detail: "an offline compiler platform file must be a regular library or loader"
+                    .to_owned(),
+            });
+        }
+    }
+    let filesystem = &mut policy.filesystem;
+    filesystem
+        .read_only
+        .retain(|path| path.starts_with(workspace));
+    filesystem.read_only.push(PathBuf::from("/dev/urandom"));
+    filesystem.read_write.retain(|path| {
+        path.starts_with(workspace)
+            || ["/tmp", "/dev/null", "/dev/zero"]
+                .iter()
+                .any(|allowed| path == Path::new(allowed))
+    });
+    filesystem.exec.retain(|path| path.starts_with(workspace));
+    filesystem.exec.extend_from_slice(platform_files);
+    Ok(())
 }
 
 /// The generic readonly map does not confer execute access. The protected
@@ -3649,7 +3701,7 @@ mod chain_tests {
     };
     use harw_types::WorkId;
 
-    use super::scope_tests::{context, entries, scene, scoped};
+    use super::scope_tests::{context, entries, scene, scoped, scoped_as};
     use super::{
         AfterExit, ChainCgroup, LeftoverRegistry, LinuxExecutor, LinuxExecutorOptions,
         LinuxSandboxBackend, OUTER_PLAN_FILE, RuntimeError, chain_plans,
@@ -4282,6 +4334,62 @@ mod chain_tests {
         assert!(access(&src).is_some_and(|rule| rule.write));
         assert_eq!(policy.network, harw_job_linux::NetworkPolicy::Allow);
         chain.inner.validate().map_err(ctx("inner plan"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn offline_compile_chain_requires_exact_output_and_withholds_ambient_files() -> TestResult {
+        let scene = scene()?;
+        let output = scene.path("output");
+        std::fs::create_dir(&output).map_err(ctx("bounded output"))?;
+        let mount = TrampolineMount {
+            exec_path: PathBuf::from(TRAMPOLINE),
+            attempt_dir: scene.plans.join("a1"),
+        };
+        let bwrap = bwrap()
+            .with_pinned_platform_files(Vec::new())
+            .with_tmpfs_size(std::num::NonZeroU64::MIN);
+        let spec = scoped_as(
+            SandboxProfileName::NoNetwork,
+            "/source/toolchain/bin/cargo",
+            &[output.clone()],
+        )?;
+        assert!(chain_plans(&bwrap, &mount, &spec, &scene.workspace, None, S::Enforced).is_err());
+        let cgroup = super::ChainCgroup {
+            root: Path::new("/sys/fs/cgroup/harw-fixture"),
+            name: "compile-attempt",
+            proc_path: "/harw-fixture/compile-attempt",
+            pids_cover: true,
+        };
+        let plans = chain_plans(
+            &bwrap,
+            &mount,
+            &spec,
+            &scene.workspace,
+            Some(cgroup),
+            S::Enforced,
+        )
+        .map_err(ctx("strict offline compile plan"))?;
+        let policy = inner_policy(&plans)?;
+        assert_eq!(policy.filesystem.exec, vec![scene.workspace.clone()]);
+        assert!(policy.filesystem.read_write.contains(&output));
+        for path in policy
+            .filesystem
+            .read_only
+            .iter()
+            .chain(&policy.filesystem.exec)
+        {
+            assert!(
+                !["/etc", "/home", "/root", "/run", "/usr/bin"]
+                    .iter()
+                    .any(|tree| path.starts_with(tree))
+            );
+        }
+        assert!(!has_triple(
+            &plans.outer.args,
+            ["--ro-bind", "/etc", "/etc"]
+        ));
+        assert!(plans.outer.args.iter().any(|arg| arg == "--unshare-net"));
         Ok(())
     }
 

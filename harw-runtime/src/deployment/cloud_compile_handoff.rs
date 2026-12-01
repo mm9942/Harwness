@@ -33,8 +33,10 @@ use super::cloud_placement::{
 };
 
 mod bundle_plan;
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "linux", feature = "cloud-compile-owner")))]
 mod materialize;
+#[cfg(all(target_os = "linux", feature = "cloud-compile-owner"))]
+pub mod owner;
 
 pub use bundle_plan::{CompileBundlePlan, CompileFileMode, CompilePlannedFile};
 use bundle_plan::BundleRole;
@@ -224,6 +226,8 @@ pub struct CompileRegistration {
     intent: OwnerCompileIntent,
     approval_payload: Value,
     job_input: JobSpecEnvelope,
+    #[cfg(all(target_os = "linux", feature = "cloud-compile-owner"))]
+    binary: Option<owner::CargoBinary>,
 }
 
 /// Exact in-process snapshot from one owner-local store. There is deliberately
@@ -296,6 +300,8 @@ impl CompileRegistration {
             intent,
             approval_payload: payload,
             job_input,
+            #[cfg(all(target_os = "linux", feature = "cloud-compile-owner"))]
+            binary: None,
         })
     }
 
@@ -405,7 +411,16 @@ impl CompileRegistration {
             return Err(CompilePreflightError::InputPin);
         }
         let now = timestamp(placement.now)?;
-        if bound_payload(intent, owner, placement)? != self.approval_payload {
+        #[cfg(all(target_os = "linux", feature = "cloud-compile-owner"))]
+        let policy_digest = placement.policy.digest();
+        let current = bound_payload(intent, owner, placement)?;
+        #[cfg(all(target_os = "linux", feature = "cloud-compile-owner"))]
+        let current = if let Some(binary) = &self.binary {
+            binary.bound_approval(current, policy_digest)
+        } else {
+            current
+        };
+        if current != self.approval_payload {
             return Err(CompilePreflightError::Placement);
         }
 

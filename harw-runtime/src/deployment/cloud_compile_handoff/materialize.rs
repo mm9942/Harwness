@@ -15,9 +15,9 @@ use harw_job_core::AttemptId;
 
 use super::{CompileBundlePlan, CompileFileMode, PinnedCompileInputs, bundle_plan::MAX_DEPTH};
 
-const SOURCE: &str = "source";
-const TOOLCHAIN: &str = "toolchain";
-const OUTPUT: &str = "output";
+pub(super) const SOURCE: &str = "source";
+pub(super) const TOOLCHAIN: &str = "toolchain";
+pub(super) const OUTPUT: &str = "output";
 const MAX_TREE_WALK_TIME: Duration = Duration::from_secs(30);
 
 /// A fresh workspace for one durably claimed attempt. File operations stay
@@ -72,7 +72,7 @@ impl MaterializedCompile {
         self.verify_location()
     }
 
-    fn verify_location(&self) -> io::Result<()> {
+    pub(super) fn verify_location(&self) -> io::Result<()> {
         let (Some(parent_path), Some(name)) = (self.path.parent(), self.path.file_name()) else {
             return Err(invalid_tree());
         };
@@ -96,9 +96,66 @@ impl MaterializedCompile {
         }
         Ok(())
     }
+
+    pub(super) fn reopen(parent_path: &Path, attempt: &AttemptId) -> io::Result<Self> {
+        let parent = open_private_root(parent_path)?;
+        let root = open_dir_at(parent.as_fd(), Path::new(attempt.as_str()))?;
+        let source = open_dir_at(root.as_fd(), Path::new(SOURCE))?;
+        let toolchain = open_dir_at(root.as_fd(), Path::new(TOOLCHAIN))?;
+        let output = open_dir_at(root.as_fd(), Path::new(OUTPUT))?;
+        let stage = Self {
+            path: parent_path.join(attempt.as_str()),
+            parent,
+            root,
+            source,
+            toolchain,
+            output,
+        };
+        stage.verify_location()?;
+        Ok(stage)
+    }
+
+    pub(super) fn read_artifact(&self, relative: &Path, max: u64) -> io::Result<Vec<u8>> {
+        self.verify_location()?;
+        let parent = relative.parent().ok_or_else(invalid_tree)?;
+        let name = Path::new(relative.file_name().ok_or_else(invalid_tree)?);
+        let dir = open_beneath(self.output.as_fd(), parent, OpenMode::read_only())?;
+        if harw_fsutil::entry_type_at(dir.as_fd(), name)? != Some(EntryType::File) {
+            return Err(invalid_tree());
+        }
+        let file = open_beneath(dir.as_fd(), name, OpenMode::read_only())?;
+        let owner = self.output.metadata()?;
+        let before = file.metadata()?;
+        let accepted = |meta: &std::fs::Metadata| {
+            meta.is_file()
+                && meta.uid() == owner.uid()
+                && meta.dev() == owner.dev()
+                && meta.nlink() == 1
+                && (0 < meta.len() && meta.len() <= max)
+                && meta.mode() & 0o7022 == 0
+                && meta.mode() & 0o100 != 0
+        };
+        if !accepted(&before) {
+            return Err(invalid_tree());
+        }
+        let mut bytes = Vec::new();
+        (&file).take(before.len() + 1).read_to_end(&mut bytes)?;
+        let after = file.metadata()?;
+        if !accepted(&after)
+            || after.len() != bytes.len() as u64
+            || before.len() != after.len()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+            || !same_file_at(dir.as_fd(), name, &file)?
+        {
+            return Err(invalid_tree());
+        }
+        self.verify_location()?;
+        Ok(bytes)
+    }
 }
 
-fn open_private_root(path: &Path) -> io::Result<File> {
+pub(super) fn open_private_root(path: &Path) -> io::Result<File> {
     let relative = path.strip_prefix("/").map_err(|_| invalid_tree())?;
     let system = open_dir_nofollow(Path::new("/"))?;
     let root = open_beneath(system.as_fd(), relative, OpenMode::read_only())?;
@@ -387,5 +444,30 @@ mod tests {
         fs::rename(&parent, &moved).unwrap();
         symlink(&moved, &parent).unwrap();
         assert!(stage.verify(&inputs).is_err());
+    }
+
+    #[test]
+    fn compile_attempt_reads_only_a_bounded_original_output() {
+        let root = root();
+        let inputs = inputs();
+        let id = AttemptId::new("compile-attempt").unwrap();
+        let stage = MaterializedCompile::create(root.path(), &id, &inputs).unwrap();
+        let output = stage.path().join(OUTPUT).join("target");
+        fs::create_dir(&output).unwrap();
+        let artifact = output.join("fixture");
+        fs::write(&artifact, b"\x7fELF fixture").unwrap();
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o755)).unwrap();
+        let reopened = MaterializedCompile::reopen(root.path(), &id).unwrap();
+        let path = Path::new("target/fixture");
+        assert_eq!(
+            reopened.read_artifact(path, 16).unwrap(),
+            b"\x7fELF fixture"
+        );
+        assert!(reopened.read_artifact(path, 4).is_err());
+        fs::hard_link(&artifact, output.join("other")).unwrap();
+        assert!(reopened.read_artifact(path, 16).is_err());
+        fs::remove_file(artifact).unwrap();
+        symlink(output.join("other"), output.join("fixture")).unwrap();
+        assert!(reopened.read_artifact(path, 16).is_err());
     }
 }

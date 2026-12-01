@@ -599,6 +599,46 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
         &self.inner.executor
     }
 
+    /// Reads a terminal result when the original attempt sidecar and the
+    /// fenced job completion agree. Capture bytes are only live; this read
+    /// returns the durable lifecycle, exit and sandbox report.
+    pub fn finalized_attempt(
+        &self,
+        job: &WorkId,
+        attempt: &AttemptId,
+    ) -> Result<Option<JobResult>, RuntimeError> {
+        let stored = self
+            .inner
+            .store
+            .load_job(job)
+            .map_err(RuntimeError::from_store)?;
+        let Some(completion) = stored.completion else {
+            return Ok(None);
+        };
+        if stored.scope != self.inner.config.scope || stored.lease.is_some() {
+            return Ok(None);
+        }
+        let Some(bytes) = self
+            .inner
+            .store
+            .read_attempt(attempt.as_str())
+            .map_err(RuntimeError::from_store)?
+        else {
+            return Ok(None);
+        };
+        let record = AttemptRecord::<E::Identity>::from_bytes(attempt.as_str(), &bytes)?;
+        if &record.job_id != job
+            || &record.attempt_id != attempt
+            || record.runner_id != self.inner.config.runner_id
+            || record.epoch != stored.lease_epoch
+            || !record.is_terminal()
+            || job_outcome(&record) != completion.outcome
+        {
+            return Ok(None);
+        }
+        Ok(Some(result_of(&record, Output::default())))
+    }
+
     /// Requests cancellation of an active job of this coordinator. Returns
     /// whether the job was active here.
     pub fn cancel(&self, job: &WorkId) -> bool {
@@ -820,6 +860,43 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
             }
         }
         Ok(recovered)
+    }
+
+    /// Reconcile one locally reviewed process record, without probing any of
+    /// the other jobs that happen to name the same runner. The complete
+    /// snapshot and configured process scope must still agree before probe.
+    pub async fn recover_reviewed_existing(
+        &self,
+        expected: StoredJob,
+    ) -> Result<Option<RecoveredJob>, RuntimeError> {
+        let config = &self.inner.config;
+        if expected.scope != config.scope
+            || expected.job.kind != JobKind::Custom("process".to_owned())
+        {
+            return Err(RuntimeError::InvalidConfig {
+                detail: "recovery is outside the configured process scope".to_owned(),
+            });
+        }
+        let id = expected.job.id.clone();
+        if expected.job.state != JobState::Running
+            || !expected
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.holder == config.runner_id.as_str())
+            || self
+                .inner
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(id.as_str())
+        {
+            return Ok(None);
+        }
+        let current = blocking(&self.inner.store, move |store| store.load_job(&id)).await?;
+        if current != expected {
+            return Ok(None);
+        }
+        self.recover_one(&config.runner_id, current).await.map(Some)
     }
 
     #[cfg(test)]
