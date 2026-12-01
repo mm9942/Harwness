@@ -13,17 +13,26 @@ use harw_session_remote::terminal::{
 use harw_session_remote::{
     ConnectCancellation, ConnectionProfile, OnionClientConfig, OnionConnector,
 };
-use harw_tui::app::remote_terminal::{self, TerminalConnectionFactory, TerminalSource};
+use harw_tui::app::remote_terminal::{
+    self, SavedTerminalOpen, TerminalConnectionFactory, TerminalOpenLookup, TerminalOpenRequest,
+    TerminalSource,
+};
 use tokio::sync::OnceCell;
 
-use crate::attach_cmd::{NodeRoute, Target, load_node_identity, resolve_target};
+use crate::attach_cmd::{NodeCustodyConfig, NodeRoute, Target, load_node_identity, resolve_target};
 use crate::cli::{AttachArgs, TerminalAction, TerminalArgs};
+
+mod open_receipts;
+
+use open_receipts::{Binding, Caller, Record, Store, store_error};
 
 struct TerminalEnrollment {
     home: PathBuf,
     local_profile: String,
     pin_directory: PathBuf,
     pins: String,
+    custody: NodeCustodyConfig,
+    caller: Caller,
     connector: OnionConnector,
 }
 
@@ -32,7 +41,16 @@ impl TerminalEnrollment {
         let pin_directory =
             crate::session_serve_remote::remote_state_dir_for_profile(&home, &local_profile)?;
         let pins = read_pins(&pin_directory)?;
+        let custody = NodeCustodyConfig::load(&home, &local_profile)?;
         let local = load_node_identity(&home, &local_profile).await?;
+        if local.node_id() != &custody.node {
+            return Err("Terminal enrollment changed during selection.".into());
+        }
+        let caller = caller(
+            &local_profile,
+            local.node_id().as_str(),
+            &local.identity.public_key,
+        );
         let (peers, _) = crate::session_listener::parse_peers(&pins);
         let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
         let tor_root = pin_directory.join("terminal-tor-client");
@@ -49,24 +67,55 @@ impl TerminalEnrollment {
             local_profile,
             pin_directory,
             pins,
+            custody,
+            caller,
             connector,
         })
     }
 
-    fn require_same_identity(&self) -> Result<(), String> {
+    fn check_enrollment(&self) -> Result<NodeCustodyConfig, String> {
+        let current = NodeCustodyConfig::load(&self.home, &self.local_profile)?;
         if harw_home::active_profile_name(&self.home) != self.local_profile
+            || !current.same_custody(&self.custody)
             || read_pins(&self.pin_directory)? != self.pins
         {
             return Err(
                 "enrolled profile or peer pins changed during the terminal operation".into(),
             );
         }
+        Ok(current)
+    }
+
+    async fn require_same_identity(&self) -> Result<(), String> {
+        let current = self.check_enrollment()?;
+        let key = current.public_key(&current.authhub()?).await?;
+        let _ = self.check_enrollment()?;
+        if caller(&self.local_profile, current.node.as_str(), &key) != self.caller {
+            return Err("The enrolled caller key changed during the terminal operation.".into());
+        }
         Ok(())
     }
 }
 
+fn caller(profile: &str, node: &str, key: &[u8]) -> Caller {
+    Caller {
+        profile: profile.to_owned(),
+        node: node.to_owned(),
+        pin: blake3::hash(key).to_hex().to_string(),
+    }
+}
+
+fn alias_target(alias: &str) -> Result<(String, String, String), String> {
+    require_onion(resolve_target(&AttachArgs {
+        host: Some(alias.into()),
+        socket: None,
+        session: None,
+    })?)
+}
+
 struct TerminalTarget {
     profile: ConnectionProfile,
+    binding: Binding,
     enrollment: Arc<TerminalEnrollment>,
 }
 
@@ -85,10 +134,10 @@ impl TerminalTarget {
         let profile = ConnectionProfile::from_json(
             &serde_json::json!({
                 "version": 1,
-                "label": alias,
-                "server_node_id": expected_node,
+                "label": &alias,
+                "server_node_id": &expected_node,
                 "server_public_key_hex": pin,
-                "onion": endpoint,
+                "onion": &endpoint,
             })
             .to_string(),
         )
@@ -96,14 +145,44 @@ impl TerminalTarget {
         if node_key_fingerprint(profile.public_key()).is_none() {
             return Err("selected host has an invalid pinned key".into());
         }
+        let binding = Binding {
+            alias,
+            endpoint: blake3::hash(endpoint.as_bytes()).to_hex().to_string(),
+            node: expected_node,
+            pin: blake3::hash(profile.public_key()).to_hex().to_string(),
+            caller: enrollment.caller.clone(),
+        };
         Ok(Self {
             profile,
+            binding,
             enrollment,
         })
     }
 
+    fn require_current_route(&self) -> Result<(), String> {
+        let (alias, endpoint, node) = alias_target(&self.binding.alias)?;
+        if alias != self.binding.alias
+            || node != self.binding.node
+            || blake3::hash(endpoint.as_bytes()).to_hex().as_str() != self.binding.endpoint
+        {
+            return Err("The original terminal alias or route changed.".into());
+        }
+        Ok(())
+    }
+
+    fn store(&self, create: bool) -> Result<Store, String> {
+        Store::open(
+            &self.enrollment.home,
+            &self.enrollment.local_profile,
+            create,
+        )
+        .map_err(store_error)?
+        .ok_or_else(|| "No terminal Open request is saved for this profile.".into())
+    }
+
     async fn connect(&self) -> Result<TerminalConnection, String> {
-        self.enrollment.require_same_identity()?;
+        self.enrollment.require_same_identity().await?;
+        self.require_current_route()?;
         let connection = Box::pin(
             self.enrollment
                 .connector
@@ -111,7 +190,8 @@ impl TerminalTarget {
         )
         .await
         .map_err(|error| format!("{}: {error}", self.profile.label()))?;
-        self.enrollment.require_same_identity()?;
+        self.enrollment.require_same_identity().await?;
+        self.require_current_route()?;
         Ok(connection)
     }
 }
@@ -121,6 +201,55 @@ impl TerminalSource for TerminalTarget {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<TerminalConnection, String>> + Send + '_>> {
         Box::pin(TerminalTarget::connect(self))
+    }
+
+    fn save_open<'a>(
+        &'a self,
+        request: &'a TerminalOpenRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.enrollment.require_same_identity().await?;
+            self.require_current_route()?;
+            self.store(true)?
+                .reserve(&Record::new(self.binding.clone(), request))
+                .map_err(store_error)
+        })
+    }
+
+    fn confirm_open(&self, request_id: &str) -> Result<(), String> {
+        self.store(false)?.confirm(request_id, &self.binding)
+    }
+
+    fn lookup_open<'a>(
+        &'a self,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<TerminalOpenLookup, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let receipt = self.store(false)?.get(request_id).map_err(store_error)?;
+            receipt.require_binding(&self.binding)?;
+            let mut connection = self.connect().await?;
+            if !receipt.permits_profile(connection.profiles()) {
+                return Err("The saved profile and account are not currently granted on the original worker.".into());
+            }
+            let snapshot = listed(&mut connection)
+                .await?
+                .into_iter()
+                .find(|row| receipt.matches_snapshot(row));
+            self.enrollment.require_same_identity().await?;
+            self.require_current_route()?;
+            let mut projection = receipt.projection();
+            let warning = if snapshot.is_some() {
+                projection.confirmed = true;
+                self.confirm_open(request_id).err()
+            } else {
+                None
+            };
+            Ok(TerminalOpenLookup {
+                receipt: projection,
+                snapshot,
+                warning,
+            })
+        })
     }
 }
 
@@ -142,11 +271,7 @@ impl WorkspaceSources {
     }
 
     async fn target(&self, alias: &str) -> Result<TerminalTarget, String> {
-        let target = require_onion(resolve_target(&AttachArgs {
-            host: Some(alias.into()),
-            socket: None,
-            session: None,
-        })?)?;
+        let target = alias_target(alias)?;
         if harw_home::active_profile_name(&self.home) != self.local_profile {
             return Err("the active enrollment changed after this terminal client started".into());
         }
@@ -160,6 +285,35 @@ impl WorkspaceSources {
             .await?;
         TerminalTarget::new(target, enrollment.clone())
     }
+
+    async fn current_caller(&self) -> Result<Caller, String> {
+        if harw_home::active_profile_name(&self.home) != self.local_profile {
+            return Err("The active enrollment changed after this terminal client started.".into());
+        }
+        let custody = NodeCustodyConfig::load(&self.home, &self.local_profile)?;
+        let key = custody.public_key(&custody.authhub()?).await?;
+        if harw_home::active_profile_name(&self.home) != self.local_profile
+            || !NodeCustodyConfig::load(&self.home, &self.local_profile)?.same_custody(&custody)
+        {
+            return Err("The active enrollment changed during terminal receipt selection.".into());
+        }
+        Ok(caller(&self.local_profile, custody.node.as_str(), &key))
+    }
+
+    fn receipt_store(&self) -> Result<Option<Store>, String> {
+        Store::open(&self.home, &self.local_profile, false).map_err(store_error)
+    }
+
+    fn saved_request(&self, id: &str) -> Result<Option<Record>, String> {
+        let Some(store) = self.receipt_store()? else {
+            return Ok(None);
+        };
+        match store.get(id) {
+            Ok(receipt) => Ok(Some(receipt)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(store_error(error)),
+        }
+    }
 }
 
 impl TerminalConnectionFactory for WorkspaceSources {
@@ -171,6 +325,43 @@ impl TerminalConnectionFactory for WorkspaceSources {
             self.target(alias)
                 .await
                 .map(|target| Box::new(target) as Box<dyn TerminalSource>)
+        })
+    }
+
+    fn open_receipts(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SavedTerminalOpen>, String>> + Send + '_>> {
+        Box::pin(async move {
+            let current = self.current_caller().await?;
+            let Some(store) = self.receipt_store()? else {
+                return Ok(Vec::new());
+            };
+            let records = store.records().map_err(store_error)?;
+            Ok(records
+                .iter()
+                .filter(|row| row.binding.caller == current)
+                .map(Record::projection)
+                .collect())
+        })
+    }
+
+    fn recover_open<'a>(
+        &'a self,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<TerminalOpenLookup, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let current = self.current_caller().await?;
+            let receipt = self
+                .saved_request(request_id)?
+                .ok_or("No terminal Open request with that ID is saved for this profile.")?;
+            if receipt.binding.caller != current {
+                return Err("The saved request belongs to a different enrolled caller.".into());
+            }
+            // Resolve only the saved alias, and refuse any changed route or pin
+            // before connecting. A new enrollment cannot adopt an old request.
+            let target = self.target(&receipt.binding.alias).await?;
+            receipt.require_binding(&target.binding)?;
+            target.lookup_open(request_id).await
         })
     }
 }
@@ -204,7 +395,18 @@ pub(crate) fn run(args: &TerminalArgs, home_override: Option<PathBuf>) -> Result
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let target = WorkspaceSources::new(home).target(&args.host).await?;
+        let sources = WorkspaceSources::new(home);
+        let target = sources.target(&args.host).await?;
+        if let TerminalAction::List {
+            request_id: Some(id),
+        } = &args.action
+            && let Some(receipt) = sources.saved_request(id)?
+        {
+            receipt.require_binding(&target.binding)?;
+            let found = target.lookup_open(id).await?;
+            show_saved_lookup(&target, found);
+            return Ok(());
+        }
         let mut connection = target.connect().await?;
         match &args.action {
             TerminalAction::List { request_id } => {
@@ -313,47 +515,87 @@ async fn open(
         intent.request_id(),
     )
     .map_err(|error| format!("could not publish terminal Open request ID: {error}"))?;
+    let request = TerminalOpenRequest {
+        request_id: intent.request_id().to_owned(),
+        account: connection
+            .profiles()
+            .iter()
+            .find(|approved| approved.id == profile)
+            .ok_or("Terminal grant refused for the selected execution profile.")?
+            .account
+            .clone(),
+        profile: profile.to_owned(),
+        size,
+    };
+    target.save_open(&request).await?;
     let event = match connection.begin_open(&mut intent).await {
         Ok(()) => connection.next_event().await,
         Err(error) => Err(error),
     };
     match event {
         Ok(TerminalEvent::Opened(session)) => {
+            confirm_printing_warning(target, &request.request_id);
             interactive(target, &mut connection, session, 0).await
         }
         Ok(TerminalEvent::OpenReceipt(session)) => {
+            confirm_printing_warning(target, &request.request_id);
             print_session(target, &session);
             Ok(())
         }
-        Ok(TerminalEvent::Refused(code)) => Err(code.to_string()),
-        Ok(_) => Err("unexpected terminal open reply".into()),
         Err(error @ TerminalError::OutcomeUnknown(_)) => {
             drop(connection);
-            let request_id = intent.request_id();
-            Ok(match target.connect().await {
-                Ok(mut fresh) => match listed(&mut fresh).await {
-                    Ok(sessions) => match intent.reconcile(&sessions) {
-                        Some(session) => print_session(target, session),
-                        None => {
-                            return Err(format!(
-                                "{error} (Open request {request_id}; receipt absent from bounded List)"
-                            ));
-                        }
-                    },
-                    Err(reconcile) => {
-                        return Err(format!(
-                            "{error} (Open request {request_id}; List: {reconcile})"
-                        ));
-                    }
-                },
-                Err(reconcile) => {
-                    return Err(format!(
-                        "{error} (Open request {request_id}; reconciliation: {reconcile})"
-                    ));
-                }
-            })
+            let found = target
+                .lookup_open(&request.request_id)
+                .await
+                .map_err(|lookup| {
+                    format!(
+                        "{error}. Request {} is saved. Lookup failed ({lookup}).",
+                        request.request_id
+                    )
+                })?;
+            let observed = found.snapshot.is_some();
+            show_saved_lookup(target, found);
+            if observed {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{error}. Open request {} remains unresolved.",
+                    request.request_id
+                ))
+            }
         }
-        Err(error) => Err(error.to_string()),
+        outcome => {
+            let error = match outcome {
+                Ok(TerminalEvent::Refused(code)) => code.to_string(),
+                Ok(_) => "Unexpected terminal Open reply".to_owned(),
+                Err(error) => display_error(error),
+            };
+            Err(format!(
+                "{error}. Open request {} is saved for recovery.",
+                request.request_id
+            ))
+        }
+    }
+}
+
+fn confirm_printing_warning(target: &TerminalTarget, id: &str) {
+    if let Err(error) = target.confirm_open(id) {
+        eprintln!("Open {id}: local receipt confirmation could not be saved ({error}).");
+    }
+}
+
+fn show_saved_lookup(target: &TerminalTarget, found: TerminalOpenLookup) {
+    if let Some(session) = found.snapshot {
+        print_session(target, &session);
+    } else {
+        println!(
+            "{}: no visible receipt for {}; the bounded List is inconclusive",
+            target.profile.label(),
+            found.receipt.request.request_id
+        );
+    }
+    if let Some(warning) = found.warning {
+        eprintln!("Local receipt confirmation could not be saved ({warning}).");
     }
 }
 

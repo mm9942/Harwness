@@ -1,10 +1,10 @@
 //! An independently driven terminal socket for one workspace window.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use harw_session_remote::terminal::{
-    OpenIntent, TerminalConnection, TerminalError, TerminalEvent, TerminalProfileInfo,
-    TerminalSize, TerminalSnapshot,
+    OpenIntent, TerminalError, TerminalEvent, TerminalProfileInfo, TerminalSize, TerminalSnapshot,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -12,7 +12,10 @@ use crate::frame_requester::FrameRequester;
 
 use super::capture::{Capture, QueuedAction};
 use super::opening::Opening;
-use super::{Operation, Start, TerminalConnectionFactory, TerminalSource};
+use super::{
+    Operation, SavedTerminalOpen, Start, TerminalConnectionFactory, TerminalOpenLookup,
+    TerminalOpenRequest,
+};
 
 pub(super) enum Update {
     Opening(Opening),
@@ -26,7 +29,11 @@ pub(super) enum Update {
         account: String,
         max_input: usize,
     },
-    Receipt(TerminalSnapshot),
+    Report {
+        text: String,
+        status: String,
+    },
+    ReceiptWarning(String),
     Event(TerminalEvent),
     InputDiscarded,
     End(String),
@@ -66,9 +73,37 @@ impl Worker {
         start: Start,
         size: TerminalSize,
     ) -> Result<(), String> {
+        let operation = match start.operation {
+            Operation::Receipts => {
+                let receipts = factory.open_receipts().await?;
+                let text = if receipts.is_empty() {
+                    "No saved Open requests for this enrolled caller.".into()
+                } else {
+                    receipts
+                        .iter()
+                        .map(receipt_text)
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                };
+                return self
+                    .emit(Update::Report {
+                        text,
+                        status: "Saved Open requests · ↑/↓ to scroll · recover REQUEST from F2"
+                            .into(),
+                    })
+                    .await;
+            }
+            Operation::Recover(request_id) => {
+                return self
+                    .show_lookup(factory.recover_open(&request_id).await?)
+                    .await;
+            }
+            operation => operation,
+        };
         let source = factory.select(&start.alias).await?;
         let mut connection = source.connect().await?;
-        let snapshot = match start.operation {
+        let mut receipt_warning = None;
+        let snapshot = match operation {
             Operation::Profiles => {
                 return self
                     .emit(Update::Profiles {
@@ -88,39 +123,85 @@ impl Worker {
                     .ok_or("terminal grant refused for the selected execution profile")?
                     .account
                     .clone();
-                let (displayed, observed) = oneshot::channel();
-                self.emit(Update::Opening(Opening {
-                    request: intent.request_id().to_owned(),
-                    node: connection.authenticated_node().to_string(),
+                let request = TerminalOpenRequest {
+                    request_id: intent.request_id().to_owned(),
                     profile,
                     account,
                     size,
+                };
+                let node = connection.authenticated_node().to_string();
+                let (displayed, observed) = oneshot::channel();
+                self.emit(Update::Opening(Opening {
+                    request: request.request_id.clone(),
+                    node: node.clone(),
+                    profile: request.profile.clone(),
+                    account: request.account.clone(),
+                    size: request.size,
                     displayed: Some(displayed),
                 }))
                 .await?;
-                // Publish the exact request and source in the active terminal
-                // window before Open can mutate the remote broker.
                 tokio::time::timeout(std::time::Duration::from_secs(30), observed)
                     .await
                     .map_err(|_| "Open was not submitted because its request was not displayed")?
                     .map_err(|_| "the terminal window closed before submission")?;
-                let result = match connection.begin_open(&mut intent).await {
-                    Ok(()) => connection.next_event().await,
-                    Err(error) => Err(error),
-                };
-                match result {
-                    Ok(TerminalEvent::Opened(snapshot)) => snapshot,
-                    Ok(TerminalEvent::OpenReceipt(snapshot)) => {
-                        return self.emit(Update::Receipt(snapshot)).await;
+                let result = with_durable_receipt(source.save_open(&request), async {
+                    match connection.begin_open(&mut intent).await {
+                        Ok(()) => connection.next_event().await,
+                        Err(error) => Err(error),
                     }
-                    Ok(TerminalEvent::Refused(code)) => return Err(code.to_string()),
-                    Ok(_) => return Err("unexpected terminal open reply".into()),
-                    Err(error @ TerminalError::OutcomeUnknown(_)) => {
-                        drop(connection);
-                        return self.reconcile(source.as_ref(), &intent, error).await;
-                    }
-                    Err(error) => return Err(error.to_string()),
-                }
+                })
+                .await?;
+                let snapshot =
+                    match result {
+                        Ok(TerminalEvent::Opened(snapshot)) => snapshot,
+                        Ok(TerminalEvent::OpenReceipt(snapshot)) => {
+                            let warning = source.confirm_open(&request.request_id).err();
+                            return self
+                                .show_lookup(TerminalOpenLookup {
+                                    receipt: SavedTerminalOpen {
+                                        alias: start.alias,
+                                        node,
+                                        confirmed: true,
+                                        request,
+                                    },
+                                    snapshot: Some(snapshot),
+                                    warning,
+                                })
+                                .await;
+                        }
+                        Ok(TerminalEvent::Refused(code)) => {
+                            return Err(format!(
+                                "{code}. Open request {} is saved for recovery.",
+                                request.request_id
+                            ));
+                        }
+                        Ok(_) => {
+                            return Err(format!(
+                                "Unexpected Open reply. Request {} is saved for recovery.",
+                                request.request_id
+                            ));
+                        }
+                        Err(error @ TerminalError::OutcomeUnknown(_)) => {
+                            drop(connection);
+                            let found = source.lookup_open(&request.request_id).await.map_err(
+                                |lookup| {
+                                    format!(
+                                        "{error}. Request {} is saved. Lookup failed ({lookup}).",
+                                        request.request_id
+                                    )
+                                },
+                            )?;
+                            return self.show_lookup(found).await;
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "{error}. Open request {} is saved for recovery.",
+                                request.request_id
+                            ));
+                        }
+                    };
+                receipt_warning = source.confirm_open(&request.request_id).err();
+                snapshot
             }
             Operation::Attach { handle, offset } => {
                 connection
@@ -137,6 +218,9 @@ impl Worker {
                     _ => return Err("unexpected terminal attach reply".into()),
                 }
             }
+            Operation::Receipts | Operation::Recover(_) => {
+                return Err("invalid terminal action".into());
+            }
         };
         let account = connection
             .profiles()
@@ -152,6 +236,12 @@ impl Worker {
             account,
         })
         .await?;
+        if let Some(error) = receipt_warning {
+            self.emit(Update::ReceiptWarning(format!(
+                "Local receipt settlement failed. {error}"
+            )))
+            .await?;
+        }
         loop {
             tokio::select! {
                 action = self.actions.recv(), if !connection.has_pending() => {
@@ -172,32 +262,82 @@ impl Worker {
         }
     }
 
-    async fn reconcile(
-        &self,
-        source: &dyn TerminalSource,
-        intent: &OpenIntent,
-        cause: TerminalError,
-    ) -> Result<(), String> {
-        let lookup = async {
-            let mut connection: TerminalConnection = source.connect().await?;
-            connection
-                .begin_list()
-                .await
-                .map_err(|error| error.to_string())?;
-            match connection
-                .next_event()
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                TerminalEvent::Listed(sessions) => Ok(intent.reconcile(&sessions).cloned()),
-                TerminalEvent::Refused(code) => Err(code.to_string()),
-                _ => Err("unexpected receipt list reply".into()),
+    async fn show_lookup(&self, lookup: TerminalOpenLookup) -> Result<(), String> {
+        let TerminalOpenLookup {
+            receipt,
+            snapshot,
+            warning,
+        } = lookup;
+        let mut text = receipt_text(&receipt);
+        let status = match snapshot {
+            Some(snapshot) => {
+                text.push_str(&format!(
+                    "\n\nTerminal {}:{} · {:?}",
+                    snapshot.handle.id, snapshot.handle.epoch, snapshot.state,
+                ));
+                "Original worker returned a matching Open receipt".into()
+            }
+            None => {
+                text.push_str("\n\nNo matching receipt appears in the worker's bounded List. The lookup is inconclusive.");
+                "No receipt found".into()
             }
         };
-        match lookup.await {
-            Ok(Some(snapshot)) => self.emit(Update::Receipt(snapshot)).await,
-            Ok(None) => Err(format!("{cause}. No receipt in the bounded terminal list")),
-            Err(error) => Err(format!("{cause}. Receipt lookup failed ({error})")),
+        if let Some(warning) = warning {
+            text.push_str("\n\nLocal receipt confirmation could not be saved. ");
+            text.push_str(&crate::sanitize::sanitize_inline(&warning));
         }
+        self.emit(Update::Report { text, status }).await
+    }
+}
+
+fn receipt_text(receipt: &SavedTerminalOpen) -> String {
+    let request = &receipt.request;
+    let clean = crate::sanitize::sanitize_inline;
+    let state = if receipt.confirmed {
+        "confirmed"
+    } else {
+        "outcome unconfirmed"
+    };
+    format!(
+        "Open {} · {state}\n{} ({}) · {} / {} · {} rows x {} cols",
+        clean(&request.request_id),
+        clean(&receipt.alias),
+        clean(&receipt.node),
+        clean(&request.profile),
+        clean(&request.account),
+        request.size.rows,
+        request.size.cols,
+    )
+}
+
+// Do not poll the Open dispatch before the exact request is durable.
+async fn with_durable_receipt<T>(
+    persist: impl Future<Output = Result<(), String>>,
+    dispatch: impl Future<Output = T>,
+) -> Result<T, String> {
+    persist.await?;
+    Ok(dispatch.await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn storage_failure_prevents_open_dispatch() {
+        let attempts = Cell::new(0);
+        let error =
+            with_durable_receipt(async { Err("receipt store unavailable".into()) }, async {
+                attempts.set(attempts.get() + 1)
+            })
+            .await;
+        assert!(error.is_err());
+        assert_eq!(attempts.get(), 0);
+        let result =
+            with_durable_receipt(async { Ok(()) }, async { attempts.set(attempts.get() + 1) })
+                .await;
+        assert!(result.is_ok());
+        assert_eq!(attempts.get(), 1);
     }
 }

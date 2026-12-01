@@ -27,7 +27,10 @@ mod screen;
 mod workspace;
 
 pub(crate) use workspace::{Capture, ChatInputGeneration, Workspace, toggle_key};
-pub use workspace::{TerminalConnectionFactory, TerminalSource};
+pub use workspace::{
+    SavedTerminalOpen, TerminalConnectionFactory, TerminalOpenLookup, TerminalOpenRequest,
+    TerminalSource,
+};
 
 /// The session status and local input certainty when the surface closes normally.
 pub struct TerminalViewOutcome {

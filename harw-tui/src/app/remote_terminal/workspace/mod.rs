@@ -33,6 +33,31 @@ const MAX_WINDOWS: usize = 4;
 const UPDATE_CAPACITY: usize = 8;
 const MAX_FORM_BYTES: usize = 256;
 
+/// Metadata from one typed Open intent and its negotiated execution profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalOpenRequest {
+    pub request_id: String,
+    pub profile: String,
+    pub account: String,
+    pub size: TerminalSize,
+}
+
+/// The display projection of a locally saved terminal Open request.
+#[derive(Clone, Debug)]
+pub struct SavedTerminalOpen {
+    pub alias: String,
+    pub node: String,
+    pub request: TerminalOpenRequest,
+    pub confirmed: bool,
+}
+
+/// Metadata from an original-source List after checking the saved binding.
+pub struct TerminalOpenLookup {
+    pub receipt: SavedTerminalOpen,
+    pub snapshot: Option<TerminalSnapshot>,
+    pub warning: Option<String>,
+}
+
 /// Picks the enrolled target behind an explicitly selected host alias.
 pub trait TerminalConnectionFactory: Send + Sync + 'static {
     /// Resolve a source once. Reconciliation reuses it without resolving the alias again.
@@ -40,6 +65,17 @@ pub trait TerminalConnectionFactory: Send + Sync + 'static {
         &'a self,
         alias: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Box<dyn TerminalSource>, String>> + Send + 'a>>;
+
+    /// Read saved request metadata for the active enrolled caller.
+    fn open_receipts(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SavedTerminalOpen>, String>> + Send + '_>>;
+
+    /// Recover using the saved original alias. A request ID cannot choose another route.
+    fn recover_open<'a>(
+        &'a self,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<TerminalOpenLookup, String>> + Send + 'a>>;
 }
 
 /// A terminal source bound to its original node, locator, pin and enrolled signer.
@@ -48,6 +84,21 @@ pub trait TerminalSource: Send + Sync {
     fn connect(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<TerminalConnection, String>> + Send + '_>>;
+
+    /// Durably record the exact original request before its first network write.
+    fn save_open<'a>(
+        &'a self,
+        request: &'a TerminalOpenRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Record positive evidence from a validated Open or List reply.
+    fn confirm_open(&self, request_id: &str) -> Result<(), String>;
+
+    /// Query the original terminal-only connection for a stored Open.
+    fn lookup_open<'a>(
+        &'a self,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<TerminalOpenLookup, String>> + Send + 'a>>;
 }
 
 pub(crate) fn toggle_key(key: &KeyEvent) -> bool {
@@ -62,6 +113,8 @@ struct Start {
 enum Operation {
     Profiles,
     Open(String),
+    Receipts,
+    Recover(String),
     Attach { handle: TerminalHandle, offset: u64 },
 }
 
@@ -69,6 +122,10 @@ impl Start {
     fn parse(raw: &str) -> Option<Self> {
         let fields: Vec<_> = raw.split_ascii_whitespace().collect();
         let (alias, operation) = match fields.as_slice() {
+            ["receipts"] => ("Saved receipts", Operation::Receipts),
+            ["recover", request] if valid_request_id(request) => {
+                ("Open recovery", Operation::Recover((*request).into()))
+            }
             ["profiles", alias] => (*alias, Operation::Profiles),
             ["open", alias, profile] => (*alias, Operation::Open((*profile).into())),
             ["attach", alias, handle] => (*alias, parse_attach(handle, "0")?),
@@ -83,10 +140,20 @@ impl Start {
 
     fn initial_offset(&self) -> u64 {
         match &self.operation {
-            Operation::Profiles | Operation::Open(_) => 0,
+            Operation::Profiles
+            | Operation::Open(_)
+            | Operation::Receipts
+            | Operation::Recover(_) => 0,
             Operation::Attach { offset, .. } => *offset,
         }
     }
+}
+
+fn valid_request_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn parse_attach(handle: &str, offset: &str) -> Option<Operation> {
@@ -111,6 +178,8 @@ struct Window {
     open_receipt: Option<Opening>,
     status: String,
     profiles: Option<(String, Vec<TerminalProfileInfo>)>,
+    report: Option<String>,
+    report_scroll: u16,
     finished: bool,
     actions: mpsc::Sender<QueuedAction>,
     updates: mpsc::Receiver<Update>,
@@ -126,6 +195,11 @@ impl Window {
 
     fn apply(&mut self, update: Update, size: TerminalSize) {
         match update {
+            Update::Report { text, status } => {
+                self.open_receipt = None;
+                self.report = Some(text);
+                self.finish(status);
+            }
             Update::Opening(receipt) => {
                 self.open_receipt = Some(receipt);
                 self.status = "Opening remote terminal…".into();
@@ -150,7 +224,11 @@ impl Window {
                 ));
                 self.handle = Some(snapshot.handle);
             }
-            Update::Receipt(snapshot) => self.finish_snapshot(snapshot, false),
+            Update::ReceiptWarning(warning) => {
+                if let Some(surface) = self.surface.as_mut() {
+                    surface.notice = warning;
+                }
+            }
             Update::Event(event) => {
                 let Some(surface) = self.surface.as_mut() else {
                     return;
@@ -415,6 +493,14 @@ impl Workspace {
                 }
                 self.notice = "";
                 self.reselect();
+            } else if window.report.is_some()
+                && let Event::Key(key) = event
+            {
+                match key.code {
+                    KeyCode::Up => window.report_scroll = window.report_scroll.saturating_sub(1),
+                    KeyCode::Down => window.report_scroll = window.report_scroll.saturating_add(1),
+                    _ => {}
+                }
             }
         } else if let Some(surface) = window.surface.as_mut() {
             surface.on_local(event);
@@ -491,6 +577,11 @@ impl Workspace {
             updates: worker_updates,
             wake: self.wake.clone(),
         };
+        let status = match start.operation {
+            Operation::Receipts => "Reading saved terminal Open requests…",
+            Operation::Recover(_) => "Checking the original pinned worker…",
+            _ => "Connecting to pinned Onion host…",
+        };
         let alias = start.alias.clone();
         let initial_offset = start.initial_offset();
         let task = self
@@ -504,8 +595,10 @@ impl Workspace {
             pending: None,
             handle: None,
             open_receipt: None,
-            status: "Connecting to pinned Onion host…".into(),
+            status: status.into(),
             profiles: None,
+            report: None,
+            report_scroll: 0,
             finished: false,
             actions,
             updates,
@@ -551,6 +644,8 @@ impl Workspace {
 profiles ALIAS
 open ALIAS PROFILE
 attach ALIAS ID:EPOCH [OFFSET]
+receipts
+recover REQUEST
 
 > {form}
 
@@ -562,6 +657,17 @@ Esc Cancel",
         } else if let Some(window) = self.windows.get(self.selected) {
             if let Some(surface) = window.surface.as_ref() {
                 surface.draw_in(frame, content);
+            } else if let Some(report) = window.report.as_ref() {
+                let body = opening_body(frame.area());
+                let paragraph =
+                    Paragraph::new(report.as_str()).wrap(ratatui::widgets::Wrap { trim: false });
+                let max_scroll = paragraph
+                    .line_count(body.width.max(1))
+                    .saturating_sub(usize::from(body.height));
+                let scroll = window
+                    .report_scroll
+                    .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+                frame.render_widget(paragraph.scroll((scroll, 0)), body);
             } else if let Some(open) = window.open_receipt.as_ref() {
                 let area = opening_body(frame.area());
                 let receipt = open.paragraph(&window.alias);
@@ -660,5 +766,21 @@ mod tests {
         assert!(
             matches!(Start::parse("attach lab 11111111111111111111111111111111:2 80"), Some(Start { operation: Operation::Attach { handle, offset: 80 }, .. }) if handle.epoch == 2)
         );
+    }
+
+    #[test]
+    fn terminal_recovery_accepts_only_the_saved_request_id() {
+        let id = "11aa11aa11aa11aa11aa11aa11aa11aa";
+        assert!(matches!(
+            Start::parse("receipts"),
+            Some(Start {
+                operation: Operation::Receipts,
+                ..
+            })
+        ));
+        assert!(matches!(Start::parse(&format!("recover {id}")),
+            Some(Start { operation: Operation::Recover(saved), .. }) if saved == id));
+        assert!(Start::parse(&format!("recover other-worker {id}")).is_none());
+        assert!(Start::parse("recover ../pending").is_none());
     }
 }

@@ -208,6 +208,35 @@ mod tests {
         {
             Box::pin(async { Err("the reader fixture opens no remote socket".into()) })
         }
+
+        fn open_receipts(
+            &self,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            Vec<crate::app::remote_terminal::SavedTerminalOpen>,
+                            String,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Err("the reader fixture opens no receipt store".into()) })
+        }
+
+        fn recover_open<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<crate::app::remote_terminal::TerminalOpenLookup, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Err("the reader fixture cannot recover a terminal".into()) })
+        }
     }
 
     #[tokio::test]
