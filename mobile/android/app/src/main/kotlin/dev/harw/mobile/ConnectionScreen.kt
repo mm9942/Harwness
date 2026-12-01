@@ -256,7 +256,7 @@ internal fun ConnectionScreen(
                             )
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 for ((choice, label) in ROUTE_CHOICES) {
-                                    val enabled = routeChoiceEnabled(choice, saved) &&
+                                    val enabled = !state.workerProfile && routeChoiceEnabled(choice, saved) &&
                                         state.canSetUp && !state.hasConnection && !state.stopping
                                     val select: () -> Unit = {
                                         if (choice != state.routePreference) {
@@ -270,6 +270,9 @@ internal fun ConnectionScreen(
                                         OutlinedButton(enabled = enabled, onClick = select) { Text(stringResource(label)) }
                                     }
                                 }
+                            }
+                            if (state.workerProfile && !state.profileReady) {
+                                Text("Prüfe den gespeicherten Worker in den Fleet-Einstellungen, um ihn zu verbinden.")
                             }
                         }
                         run {
@@ -300,7 +303,7 @@ internal fun ConnectionScreen(
                             } else {
                                 Button(
                                     onClick = onConnect,
-                                    enabled = state.canSetUp && routeChoiceEnabled(state.routePreference, saved),
+                                    enabled = state.canSetUp && state.profileReady && routeChoiceEnabled(state.routePreference, saved),
                                 ) {
                                     Text(when (state.phase) {
                                         ConnectionPhase.FAILED -> "Erneut versuchen"

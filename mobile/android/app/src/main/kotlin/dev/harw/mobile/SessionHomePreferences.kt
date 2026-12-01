@@ -24,9 +24,9 @@ internal fun sessionHomeScope(state: WorkspaceState): SessionHomeScope? {
     return if (state.local) {
         SessionHomeScope(SessionHomeBackend.Local, "device_default")
     } else {
-        val profile = state.profile ?: return null
+        val source = state.sessionSourceKey() ?: return null
         val device = state.deviceNodeId ?: return null
-        val identity = "${profile.windowKey()}\n$device"
+        val identity = "$source\n$device"
         val digest = MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray())
         SessionHomeScope(SessionHomeBackend.Cloud, Base64.getUrlEncoder().withoutPadding().encodeToString(digest))
     }

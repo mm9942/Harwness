@@ -35,6 +35,9 @@ import uniffi.harw_mobile_ffi.MobileFleetHubReview
 import uniffi.harw_mobile_ffi.MobileFleetHubReviewKind
 import uniffi.harw_mobile_ffi.MobileFleetHubStart
 import uniffi.harw_mobile_ffi.MobileFleetHubStatus
+import uniffi.harw_mobile_ffi.MobileFleetHubWorker
+import uniffi.harw_mobile_ffi.MobileFleetWorkerProof
+import uniffi.harw_mobile_ffi.ServerProfile
 
 internal data class FleetRoleUiState(
     val serviceRequested: Boolean = false,
@@ -45,6 +48,13 @@ internal data class FleetRoleUiState(
     val ended: MobileFleetHubPhase? = null,
     val error: String? = null,
 )
+
+internal data class FleetWorkerReview(val ticket: FleetRoleLaunchGate.Ticket, val proof: MobileFleetWorkerProof) {
+    val binding: FleetWorkerBinding get() = with(proof) {
+        FleetWorkerBinding(origin.fleet, origin.node, origin.pin, origin.onion, origin.generation,
+            worker.node, worker.pin, worker.onion)
+    }
+}
 
 /** Main-thread Android lifecycle owner. No source, action or credential is accepted from an Intent. */
 internal object FleetRoleSession {
@@ -89,6 +99,14 @@ internal object FleetRoleSession {
 
     fun nativeStartReturned(ticket: FleetRoleLaunchGate.Ticket, owner: Boolean) {
         check(gate.nativeStartReturned(ticket, owner))
+    }
+
+    suspend fun reviewWorker(worker: MobileFleetHubWorker, profile: ServerProfile): FleetWorkerReview {
+        val running = checkNotNull(mounted) { "Start the pinned Fleet publication to check Worker authority." }
+        check(active(running.ticket))
+        val proof = withContext(Dispatchers.IO) { running.owner.reviewWorkerSession(worker, profile) }
+        check(mounted === running && active(running.ticket)) { "The Fleet role changed. Review the Worker again." }
+        return FleetWorkerReview(running.ticket, proof)
     }
 
     fun bind(ticket: FleetRoleLaunchGate.Ticket, owner: MobileFleetHubOwner, scope: CoroutineScope): Boolean {

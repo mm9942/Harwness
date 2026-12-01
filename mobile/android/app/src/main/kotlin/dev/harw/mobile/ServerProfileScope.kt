@@ -17,6 +17,19 @@ internal fun ServerProfile.windowKey(): String {
     return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
 }
 
+/** Fleet visits retain the independently pinned session route and the reviewed control identity. */
+internal fun WorkspaceState.sessionSourceKey(): String? {
+    val selected = profile ?: return null
+    val worker = profileCatalog.active?.worker ?: return selected.windowKey()
+    val identity = listOf(
+        "harw:fleet-session-source:v1", selected.routePreferenceKey(), worker.fleet,
+        worker.originNode, worker.originPin, worker.originOnion, worker.originGeneration.toString(),
+        worker.node, worker.pin, worker.controlOnion,
+    ).joinToString("\n")
+    val digest = MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray())
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+}
+
 internal fun ServerProfile.dodSourceKey(): String {
     val identity = "harw:dod-source:v1\n${windowKey()}\n${onion.orEmpty()}"
     val digest = MessageDigest.getInstance("SHA-256").digest(identity.encodeToByteArray())

@@ -25,11 +25,13 @@ use serde::Deserialize;
 use tokio::{runtime::Runtime, sync::watch};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-use crate::{MobileCore, MobileFleetHubCandidate, MobileFleetHubCustody, MobileFleetHubKeyPin};
+use crate::{MobileCore, MobileFleetHubCandidate, MobileFleetHubCustody, MobileFleetHubKeyPin, ServerProfile};
 
 use super::{AndroidFleetPublisherError, BoundAndroidFleetPublisher, network};
 pub(super) mod authority;
 mod receipt;
+mod worker_selection;
+pub use worker_selection::{MobileFleetWorkerProof, validate_fleet_worker_session_profile};
 
 use MobileFleetHubOwnerError as Error;
 use authority::{AUTHORITY_BUDGET, Trust};
@@ -58,6 +60,8 @@ pub enum MobileFleetHubOwnerError {
     OutcomeUnknown,
     #[error("The confirmed Fleet review changed or is already used")]
     StaleReview,
+    #[error("Use this Worker's independently issued profile with its full node key and a distinct session Onion")]
+    InvalidWorkerProfile,
     #[error("The Fleet publisher is unavailable")]
     Unavailable,
 }
@@ -483,6 +487,14 @@ impl MobileFleetHubOwner {
         self.run.status()
     }
 
+    pub fn review_worker_session(
+        &self,
+        expected: MobileFleetHubWorker,
+        profile: ServerProfile,
+    ) -> Result<MobileFleetWorkerProof> {
+        self.run.worker_proof(&expected, &profile)
+    }
+
     pub async fn prepare_candidate_enrollment(&self) -> Result<MobileFleetHubReview> {
         let run = self.run.clone();
         self.operation(async move { run.prepare_enrollment() })
@@ -581,32 +593,28 @@ impl Run {
         if let Some(view) = &view {
             origin.revision = view.original.revision;
         }
-        let workers = view
-            .as_ref()
-            .map(|view| {
-                view.status
-                    .workers
-                    .iter()
+        let workers = match (view.as_ref(), local.as_ref()) {
+            (Some(view), Some((local, _))) => self.store.read(|journal| {
+                if journal.active()? != local {
+                    return Err(FleetError::Stale);
+                }
+                Ok(journal.snapshot(&view.owner)?.grants.iter()
+                    .filter(|row| row.grant.role == Role::Worker)
                     .map(|row| {
-                        let binding = &row.membership.grant.endpoint;
-                        let adopted_generation = if let Some((local, _)) = &local {
-                            self.store
-                                .read(|journal| Ok(journal.worker_adopted(binding)))
-                                .ok()
-                                .filter(|adopted| *adopted)
-                                .map(|_| local.generation)
-                        } else {
-                            row.adopted_generation
-                        };
+                        let binding = &row.grant.endpoint;
                         worker(
                             binding,
-                            row.membership.revoked.is_some(),
-                            adopted_generation,
+                            row.revoked.is_some(),
+                            journal.worker_adopted(binding).then_some(local.generation),
                         )
                     })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+                    .collect::<Vec<_>>())
+            }).unwrap_or_default(),
+            (Some(view), None) => view.status.workers.iter().map(|row| worker(
+                &row.membership.grant.endpoint, row.membership.revoked.is_some(), row.adopted_generation,
+            )).collect(),
+            _ => Vec::new(),
+        };
         let completed = *self.completed.borrow();
         let phase = if let Some(completed) = completed {
             completed

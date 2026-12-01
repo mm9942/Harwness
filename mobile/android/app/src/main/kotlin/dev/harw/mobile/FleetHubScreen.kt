@@ -64,7 +64,12 @@ internal fun fleetHubPhaseLabel(phase: MobileFleetHubPhase): String = when (phas
 }
 
 @Composable
-internal fun FleetHubScreen(activity: Activity, app: HarwApplication, onBack: () -> Unit) {
+internal fun FleetHubScreen(
+    activity: Activity,
+    app: HarwApplication,
+    onBack: () -> Unit,
+    onSessionSourceSelected: (SessionProfileVisit) -> Unit,
+) {
     val context = LocalContext.current
     val store = remember(app) { DeviceStore(app) }
     val service by FleetRoleSession.state.collectAsState()
@@ -216,8 +221,8 @@ internal fun FleetHubScreen(activity: Activity, app: HarwApplication, onBack: ()
             val workers = status?.workers.orEmpty()
             if (workers.isNotEmpty()) {
                 Text("Execution workers", style = MaterialTheme.typography.titleMedium)
-                for (worker in workers) FleetPublicDetails(worker.lines())
             }
+            FleetSessionProfiles(app.connection, workers, onSessionSourceSelected)
             (service.error ?: actionError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }
@@ -240,7 +245,7 @@ internal fun FleetHubScreen(activity: Activity, app: HarwApplication, onBack: ()
 }
 
 @Composable
-private fun FleetPublicDetails(lines: List<String>) {
+internal fun FleetPublicDetails(lines: List<String>) {
     SelectionContainer {
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
             for (line in lines) Text(line, style = MaterialTheme.typography.bodyMedium)
@@ -251,12 +256,12 @@ private fun FleetPublicDetails(lines: List<String>) {
 private fun MobileFleetHubOrigin.lines() = listOf(fleet, node, pin, onion,
     "Hub generation $generation · membership revision $revision", "Surrender key v$surrenderVersion · $surrenderPin")
 
-private fun MobileFleetHubWorker.lines() = listOf(node, pin, onion,
+internal fun MobileFleetHubWorker.lines() = listOf(node, pin, onion,
     if (revoked) "Membership revoked" else adoptedGeneration?.let { "Adopted generation $it" } ?: "Adoption unconfirmed")
 
 /** Each exact page must finish drawing before Next or the one-use confirmation. */
 @Composable
-private fun FleetReviewDialog(
+internal fun FleetReviewDialog(
     title: String, pages: List<List<String>>, confirm: String, onDismiss: () -> Unit, onConfirm: () -> Unit,
 ) {
     var page by remember(pages) { mutableIntStateOf(0) }

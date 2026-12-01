@@ -21,6 +21,8 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal class DeviceStore(private val context: Context) {
     private val identityFile = AtomicFile(File(context.noBackupFilesDir, "identity.aes"))
+    // Replace the legacy document at its original path so there is no stale
+    // selector to fall back to after the catalog has been written.
     private val profileFile = AtomicFile(File(context.noBackupFilesDir, "server-profile.json"))
     private val fleetOriginFile = AtomicFile(File(context.noBackupFilesDir, "fleet-origin-v1.json"))
     private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
@@ -69,10 +71,13 @@ internal class DeviceStore(private val context: Context) {
         filePins.writeAtomically(bytes, durableDirectory = true)
     }
 
-    fun readProfile(): String? = profileFile.readIfPresent(::readProfileDocument)
+    fun readSessionProfiles(): SessionProfileCatalog = profileFile.readIfPresent { input ->
+        SessionProfileCatalog.decode(readBoundedStateBytes(input))
+    } ?: SessionProfileCatalog()
 
-    fun saveProfile(json: String) {
-        profileFile.writeAtomically(json.toByteArray(Charsets.UTF_8))
+    fun saveSessionProfiles(expected: SessionProfileCatalog, next: SessionProfileCatalog) {
+        check(readSessionProfiles() == expected) { "The selected session profile changed. Review it again." }
+        profileFile.writeAtomically(next.encode(), durableDirectory = true)
     }
 
     fun readFleetOrigin(): String? = fleetOriginFile.readIfPresent(::readProfileDocument)
@@ -167,7 +172,10 @@ internal class DeviceStore(private val context: Context) {
         gatewaySiwcFile.writeAtomically(bytes, durableDirectory = true)
     }
 
-    private fun readBoundedStateDocument(input: InputStream): String {
+    private fun readBoundedStateDocument(input: InputStream): String =
+        readBoundedStateBytes(input).decodeToString(throwOnInvalidSequence = true)
+
+    private fun readBoundedStateBytes(input: InputStream): ByteArray {
         val bytes = java.io.ByteArrayOutputStream()
         val chunk = ByteArray(8 * 1024)
         while (true) {
@@ -176,7 +184,7 @@ internal class DeviceStore(private val context: Context) {
             require(bytes.size() + count <= MaxStateDocumentBytes)
             bytes.write(chunk, 0, count)
         }
-        return bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
+        return bytes.toByteArray()
     }
 
     fun purgeSetup() {

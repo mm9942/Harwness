@@ -167,7 +167,7 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun refreshProfile() {
-        if (!foreground) return
+        if (!foreground || connection.state.value.setupPending) return
         val profile = connection.state.value.profile
         val key = profile?.routePreferenceKey()
         val settings = key?.let(store::read)

@@ -133,7 +133,8 @@ pub use fleet_hub_publisher::{
     AndroidFleetPublisherError, BoundAndroidFleetPublisher, MobileFleetHubCandidate,
     MobileFleetHubOrigin, MobileFleetHubOwner, MobileFleetHubOwnerError, MobileFleetHubPhase,
     MobileFleetHubReview, MobileFleetHubReviewKind, MobileFleetHubSavedReceipts, MobileFleetHubStart,
-    MobileFleetHubStatus, MobileFleetHubWorker, MobileFleetLocalIdentityError, validate_fleet_hub_origin,
+    MobileFleetHubStatus, MobileFleetHubWorker, MobileFleetLocalIdentityError, MobileFleetWorkerProof,
+    validate_fleet_hub_origin, validate_fleet_worker_session_profile,
 };
 pub use hybrid::{
     ApiVisionChoice, ApiVisionObservation, ApiVisionStatus, HybridVisionChoice,

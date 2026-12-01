@@ -21,9 +21,13 @@ import uniffi.harw_mobile_ffi.ServerProfile
 internal const val MaxChatFiles = 16
 internal const val MaxChatFileBytes = 256L * 1024 * 1024
 
-internal data class ChatFileOwner(val local: Boolean, val profile: ServerProfile?, val device: String?) {
+internal data class ChatFileOwner(
+    val local: Boolean, val profile: ServerProfile?, val device: String?, val visit: SessionProfileVisit? = null,
+) {
     companion object {
-        fun of(state: WorkspaceState) = ChatFileOwner(state.local, state.profile.takeUnless { state.local }, state.deviceNodeId)
+        fun of(state: WorkspaceState) = ChatFileOwner(
+            state.local, state.profile.takeUnless { state.local }, state.deviceNodeId, state.profileVisit(),
+        )
     }
 }
 

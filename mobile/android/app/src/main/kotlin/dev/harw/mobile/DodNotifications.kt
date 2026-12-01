@@ -21,7 +21,8 @@ private const val DodTagPrefix = "dod-alert:"
 
 internal fun dodAlertScope(state: WorkspaceState): DodAlertScope? {
     if (!state.online || state.local || state.setupPending || state.forgetRequired || state.forgetting) return null
-    val profile = state.profile?.dodSourceKey() ?: return null
+    val profile = if (state.workerProfile) state.sessionSourceKey() else state.profile?.dodSourceKey()
+    if (profile == null) return null
     val device = state.deviceNodeId ?: return null
     val generation = state.generation ?: return null
     val link = state.dodLinkGeneration ?: return null

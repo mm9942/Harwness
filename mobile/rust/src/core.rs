@@ -1853,9 +1853,8 @@ impl MobileCore {
                 let same_profile = state
                     .profile
                     .as_ref()
-                    .is_some_and(|old| old.same_authority(&profile));
+                    .is_some_and(|old| old.same_route_authority(&profile));
                 if same_profile && !explicit_reconnect && state.active().is_ok()
-                    && state.profile.as_ref().is_some_and(|previous| previous.same_route_authority(&profile))
                     && state.route.is_some_and(|route| routes.contains(&route))
                 {
                     #[cfg(feature = "onion")]
