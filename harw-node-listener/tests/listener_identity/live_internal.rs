@@ -210,7 +210,13 @@ async fn actual_internal_upgrade_owner_drop_retires_held_work() -> TestResult {
         },
     )?;
     let result = check_retirement(
-        &publisher, &connector, &profile, &server, &agent, key, entered, stop,
+        &publisher,
+        &connector,
+        &profile,
+        &server,
+        &agent,
+        key,
+        (entered, stop),
     )
     .await;
     publisher.stop_and_join().await;
