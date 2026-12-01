@@ -1,0 +1,17 @@
+[Unit]
+Description=Harw Owner root terminal launcher
+BindsTo=harw-owner-execution-cgroups.service
+After=harw-owner-execution-cgroups.service
+
+[Service]
+Type=exec
+User=root
+Group=root
+RuntimeDirectory=harw-owner-terminal
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=@RELEASE@/harw-terminal-launcher --config /etc/harw-owner-profile/terminal-launcher.json
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

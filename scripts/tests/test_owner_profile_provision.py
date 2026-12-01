@@ -34,7 +34,7 @@ class OwnerIdentityTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "--check-identity"],
                 input=json.dumps({
-                    "registry": "/root/.harw/session-host/remote/node-devices.conf",
+                    "registry": "/root/.harw/profiles/default/session-host/remote/node-devices.conf",
                     "devices": devices,
                     "rejected_lines": list(rejected),
                 }),
@@ -62,6 +62,7 @@ class OwnerIdentityTests(unittest.TestCase):
             "non-owner": [enrolled(tier="operator")],
             "shortened pin": [enrolled(cloud_files_fingerprint=PIN[:16])],
             "malformed pin": [enrolled(cloud_files_fingerprint="z" * 64)],
+            "zero pin": [enrolled(cloud_files_fingerprint="0" * 64)],
             "missing pin": [enrolled(cloud_files_fingerprint=None)],
         }.items():
             with self.subTest(case=case):
@@ -75,3 +76,8 @@ class OwnerIdentityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("Owner identity refused", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_unrelated_rejected_registry_row_leaves_exact_owner_eligible(self):
+        result = self.preflight([enrolled()], [{"line": 2, "text": "unrelated-node|broken"}])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(PIN, result.stdout)
