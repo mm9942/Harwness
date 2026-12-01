@@ -1324,11 +1324,7 @@ fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<()
     };
     let grant = DodReadGrant::parse(&raw).ok_or("invalid HARW_DOD_MOBILE_READ_GRANT")?;
     let owner = config.dod_watch.clone();
-    let readiness = owner.as_ref().map(|owner| {
-        let owner = Arc::clone(owner);
-        let ready: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || owner.ready());
-        ready
-    });
+    let inbox_mounted = owner.is_some();
     let answer = match (owner.as_ref(), std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT")) {
         (Some(owner), Ok(raw)) => {
             let grant = DodReadGrant::parse(&raw).ok_or("invalid HARW_DOD_MOBILE_ANSWER_GRANT")?;
@@ -1346,7 +1342,7 @@ fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<()
     let home = config.home.clone();
     host.install_dod_owner(grant, Arc::new(move |request, options| {
         mobile_dod_snapshot(&home, request, options, owner.as_deref())
-    }), readiness, answer).map_err(|error| format!("DoD read service: {error}"))
+    }), inbox_mounted, answer).map_err(|error| format!("DoD read service: {error}"))
 }
 
 /// Project the existing bounded DoD reader into a dedicated phone DTO.

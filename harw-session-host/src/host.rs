@@ -2067,7 +2067,9 @@ impl HostConnection {
         if !requested.iter().any(|name| name == features::DOD_READ_V1) { return false; }
         if matches!(feature, features::DOD_FEED_V1 | features::DOD_VERDICTS_V1) { return true; }
         let Some(service) = self.host.dod_read.get() else { return false; };
-        if !service.inbox.as_ref().is_some_and(|ready| ready()) { return false; }
+        // Hello describes the mounted authority. Source freshness changes
+        // during a connection and is evaluated by the owner for each answer.
+        if !service.inbox_mounted { return false; }
         if feature == features::DOD_INBOX_V1 { return true; }
         if !requested.iter().any(|name| name == features::DOD_INBOX_V1) { return false; }
         feature == features::DOD_INBOX_PAGES_V1
@@ -5306,20 +5308,20 @@ impl SessionHost {
     /// Install one explicitly scoped read provider; never grants execution.
     pub fn install_dod_read(&self, grant: crate::dod_read::DodReadGrant,
         read: crate::dod_read::DodReadProvider) -> Result<(), HostError> {
-        self.install_dod_owner(grant, read, None, None)
+        self.install_dod_owner(grant, read, false, None)
     }
 
     /// Optional inbox and independent answer grant. Read-only and older
     /// clients remain unchanged. A different identity needs its own read
     /// grant; one startup grant cannot silently widen to another tenant.
     pub fn install_dod_owner(&self, grant: crate::dod_read::DodReadGrant,
-        read: crate::dod_read::DodReadProvider, inbox: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        read: crate::dod_read::DodReadProvider, inbox_mounted: bool,
         answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>) -> Result<(), HostError> {
-        if answer.as_ref().is_some_and(|(other, _)| inbox.is_none() || other != &grant) {
+        if answer.as_ref().is_some_and(|(other, _)| !inbox_mounted || other != &grant) {
             return Err(HostError::Denied("DoD answer grant does not match read identity".into()));
         }
         let answer = answer.map(|(grant, answer)| crate::dod_read::DodAnswerService { grant, answer });
-        self.inner.dod_read.set(crate::dod_read::DodReadService { grant, read, inbox, answer })
+        self.inner.dod_read.set(crate::dod_read::DodReadService { grant, read, inbox_mounted, answer })
             .map_err(|_| HostError::Denied("DoD read already installed".into()))
     }
 }

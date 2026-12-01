@@ -2129,6 +2129,7 @@ mod tests {
             ..wire::SnapshotRequest::default()
         };
         let visible = restored.inbox_query(101, &query, true, Some(ACTOR))?;
+        assert!(!visible.source_current);
         assert_eq!(
             visible
                 .receipt

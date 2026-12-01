@@ -127,7 +127,7 @@ pub(crate) struct DodAnswerService {
 pub(crate) struct DodReadService {
     pub grant: DodReadGrant,
     pub read: DodReadProvider,
-    pub inbox: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub inbox_mounted: bool,
     pub answer: Option<DodAnswerService>,
 }
 
