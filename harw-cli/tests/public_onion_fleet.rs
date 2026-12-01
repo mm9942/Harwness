@@ -560,6 +560,11 @@ fn run_fixture<F>(
 where
     F: Future<Output = TestResult> + 'static,
 {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("harw_session_host::host=warn")
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
     let running = Arc::new(RunningSites::default());
     let scenario = Box::pin(start(root.to_path_buf(), running.clone()));
     Box::pin(drive_fixture(running, scenario))
@@ -820,11 +825,18 @@ async fn run_scenario_with_compile(
         .await?;
     assert!(other_tenant.sessions().await?.is_empty());
     assert!(other_tenant.attach_ref(&first_ref).await.is_err());
-    let baseline_work = second_session.send("before hub transfer").await?;
-    assert_eq!(
-        baseline_work.text.as_deref(),
-        Some("worker-two processed before hub transfer")
-    );
+    let baseline_answer = "worker-two processed before hub transfer";
+    let baseline_work = second_session
+        .send("before hub transfer")
+        .await
+        .map_err(|error| {
+            let head = second_workload.head(second_ref.id());
+            let answer = second_workload.has_answer(second_ref.id(), baseline_answer);
+            std::io::Error::other(format!(
+                "Worker Two baseline turn before hub transfer failed: {error}; local transcript head={head:?}, expected answer recorded={answer:?}"
+            ))
+        })?;
+    assert_eq!(baseline_work.text.as_deref(), Some(baseline_answer));
 
     let worker_one = before.select_worker(&snapshot, &first_workload.worker)?;
     #[cfg(feature = "onion-fleet-compile")]
