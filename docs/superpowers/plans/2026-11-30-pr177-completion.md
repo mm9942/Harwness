@@ -78,3 +78,43 @@ Track these additive upstream requirements using their existing IDs. They share 
 | V01 | Pending | Exact merged graph, provider fixtures, measured comparisons and platform parity |
 
 M6 per-device FCM remains gated by explicit consent and relay/deployment review; the shared update topic carries no security evidence. M7 multi-node views depend on original fleet source isolation. M8 defense outcome presentation depends on independent Escalator/Warden. Do not equate phone unlock, routing answers or model output with defense authorization. Source-level Sonar CODE_SMELL work (9 server, 6 mobile, 2 instruction/architecture) is tracked alongside functional corrections.
+
+## Added PR178: dual planes and embedded profiles
+
+On 2026-12-01 the user explicitly requested full implementation of PR178 alongside177. It remains one active goal; no177 package is dropped. Live GitHub pin is eac466f9bb5e007bbeef5476e4e120af469ebe2f, two commits on f19d155c,13 changed files, draft with no comments/review threads when checked. Root read both commits and all eight new planning documents in docs/planning/onion-dual-plane. The small generic-isolation source patch is not a completed dual-plane or compiler/runtime implementation.
+
+| Required programme | Ownership / concrete next work | State |
+| --- | --- | --- |
+| DON01 | pr178_dual_plane_sol: integrate generic local scope without losing reviewed Terminal isolation; neutral stream cannot counterfeit Files/Terminal/plane provenance; actual launch-bound sealed publication | In progress |
+| DON02 | Same transport lane: independent service/runtime/key/storage identity, aggregate reservation, expected locator, protected backup/restore, stop/join/restart and aliases | In progress |
+| DON03 | Same lane plus R1: separately provisioned/pinned internal probe, explicit service/plane policy and real instance/agent admission; client device is not internal authority | In progress |
+| OCH01–03 | Common acquisition/admission/recovery manager with trusted full key, independent class streams, bounded counts/bytes/lifetimes and network generation; actual Files/DoD/Terminal/Jobs/Tools/Assistant/Library migration | Required, transport foundation in progress |
+| AIP01–03 | Probe then bounded direct parent/child messaging and independently admitted remote jobs/artifacts/attempts, existing ChildBackend/Comms/job authority and durable reconciliation | Required, R1 interface coordinated; further implementation open |
+| EOP01–02 | Deployment/transport profile ceiling through compiler feature derivation, versioned manifest/digest, RunnerCapabilities and SDK composition; default offline graphs and old artifacts preserved | Required, not implemented |
+| EOP provisioning/container | Operator/job-owned single-flight boot/provision/ready/drain, per-job scoped IPC broker by default, network-none/read-only/no capabilities containers, separately authorized network profiles, external artifact authenticity | Required, not implemented |
+| PR178 acceptance | Exact composed tests, two actual Tor identities/provenance/independent restart, Linux enforcement and physical protected Android, measured latency/resource baselines | Open |
+
+Parallel PR177 C1 human commands remain client plane with separate grant. R1/R2 genuine agent authority and internal ToolHost must use internal service provenance plus independently admitted instance/job/lineage, never the existing client Onion's enrolled device. Transport provenance establishes origin only; domain grants remain independent. No Comnet, Warden authority, direct fallback, shared writable Arti state, automatic workload execution from a compiled profile, or production enablement is introduced by this plan. The user authorized implementation choices and continuation; explicit deployment/publication gates remain.
+
+## PR178 refresh: encryption and locator rotation
+
+The user's next refresh on2026-12-01 found PR178 advancing during inspection. GitHub metadata first reported d726574d (four commits); the subsequent pull-head fetch obtained b430a10de64f6c366594d2ed371d47d2dcd82e1d (five commits). Preserve the immutable fetched tree, rather than calling the older API snapshot current. PR177 remains f19d155c. No inline review threads were returned for either PR; the Sonar summary is not functional acceptance.
+
+The three added commits are0d8da101 (ENC and rotation plans), d726574d (pure locator/generation constraints) and b430a10d (E2EE architecture and delivery gates). Root read documents07–14. All requirements below are additive; the source rotation shape alone enables no rotation, forwarding or E2EE capability.
+
+| Package | Concrete delivery | State |
+| --- | --- | --- |
+| ENC01–03 / EE00–03 | Actual machine-readable connect/listen/upgrade/egress/IPC inventory; typed observed transport admission and authenticated endpoint/service/plane negotiation; independently scoped signing/KEM credential purposes and pinned issuer resolution | Required; inventory and composition work open |
+| ROT01–03 | Integrate bounded monotone locator source; durable per-service active/candidate/high-water/tombstones, one global candidate reservation, actual independent probe and joined stop/recovery | Pure source upstream; durable controller/probe acceptance open |
+| ROT04–05 | Bounded canonical purpose-signed offer/commit/abort, trusted locator authority introduction/recovery, immutable durable decision and independently authorized device/peer receipts | Required; no node-handshake signing oracle |
+| ROT06–09 | Common atomic route-pin owner across SDK/CLI/TUI/Android and Files views; pending/committed generations, late-result fencing, operation-specific reconciliation, encrypted service-key backups and explicit scheduling | Required; legacy pins remain trusted until verified migration |
+| EE04–05 | Optional independently admitted opaque inner hybrid TLS stream and single-recipient signed HPKE control envelope, exact runtime/tenant/work/attempt/recipient binding and reviewed vectors | Required; no generic tunnel or handwritten record cipher |
+| EE06–08 | Bounded persistent ciphertext mailbox and distinct recipient/domain receipts; direct/inner object transfer first, separately reviewed durable object construction; job-owned encrypted scoped IPC | Required; no queued terminal input, blind approvals or duplicated scheduler |
+| EE09–10 / ROT07 | Independent locator, endpoint-credential, traffic, owner-attempt and object epochs; fresh handshake after replacement and exact channel cursor/receipt reconciliation in all clients | Required; never replay effects or restore retired trust |
+| ENC10 / EE11 / ROT10 | Negative/fuzz/interop/crash/rollback cases, exact composed architecture gates, actual dual-plane Tor and Android handover, measured latency/resource/power and independent review | Open; publication and security claims remain gated |
+
+The transport lane integrates the newest source and binds actual publisher provenance. Further ROT/ENC/E2EE implementation is separate work with the same canonical owners, not implicit authority from a locator, profile, model, ciphertext route or existing Owner role. Direct endpoint TLS remains the direct mode; only an intermediary path needs an additional endpoint layer. Keep candidate locator generation distinct from process-local publication generation and from every cryptographic/authority epoch.
+
+The user also requested more parallel agents. This environment has four concurrent slots including the parent; keep three Sol-6.2 child lanes active and immediately schedule the next disjoint package when a lane finishes. Cargo remains serialized without log tailing or periodic status queries. Do not duplicate source ownership to simulate more concurrency.
+
+A further user-notified refresh pins530c0bda9a365e1bcaef6aa211656a522ecd0c0f (six commits,24 files). This adds the dependency-free149-byte HWE1 sealed-control header and six source tests in `harw-protocol/src/e2ee.rs`. Root reviewed its actual bounds/encoding and delegated upstream integration through530 to the transport lane. EE01 is a draft untrusted wire shape, not endpoint trust, cryptography, replay admission or an enabled feature. All EE02–11, ENC, ROT and prior programme requirements stay open until implemented and verified.

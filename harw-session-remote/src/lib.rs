@@ -24,6 +24,8 @@ pub mod conn;
 mod connector;
 #[cfg(feature = "onion")]
 pub mod internal;
+#[cfg(feature = "operator-command")]
+pub mod operator_command;
 mod owner_status;
 pub mod port;
 mod profile;
@@ -40,6 +42,8 @@ pub use conn::{
 pub use conn::{
     connect_node_dod_channel_over, connect_node_files_channel_over, connect_node_onion_over,
 };
+#[cfg(feature = "operator-command")]
+pub use connector::connect_operator_command_over;
 #[cfg(feature = "terminal")]
 pub use connector::connect_terminal_over;
 pub use connector::{

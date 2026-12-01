@@ -79,13 +79,17 @@ mod tests {
             "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
         let chat = ServiceIsolation(locator.clone(), IsolationScope::SESSION);
         let files = ServiceIsolation(locator.clone(), IsolationScope::FILES);
-        let terminal = ServiceIsolation(locator, IsolationScope::TERMINAL);
+        let terminal = ServiceIsolation(locator.clone(), IsolationScope::TERMINAL);
+        let command = ServiceIsolation(locator, IsolationScope::OPERATOR_COMMAND);
         assert!(files.compatible_same_type(&files));
         assert!(!chat.compatible_same_type(&files));
         assert!(files.join_same_type(&chat).is_none());
         assert!(!files.compatible_same_type(&terminal));
         assert!(!chat.compatible_same_type(&terminal));
         assert!(terminal.join_same_type(&terminal).is_some());
+        assert!(!command.compatible_same_type(&chat));
+        assert!(!command.compatible_same_type(&files));
+        assert!(!command.compatible_same_type(&terminal));
         Ok(())
     }
 }

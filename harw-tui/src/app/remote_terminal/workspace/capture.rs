@@ -11,6 +11,8 @@ use tokio::sync::mpsc;
 
 use crate::frame_requester::FrameRequester;
 
+use super::Action;
+
 pub(super) const CAPACITY: usize = 32;
 
 pub(super) struct RoutedEvent {
@@ -61,6 +63,29 @@ impl Capture {
     }
 }
 
+/// The workspace queues one action per terminal. Only input is scoped to
+/// focus. Resize and explicit detach have their own socket state checks.
+pub(super) struct QueuedAction {
+    action: Action,
+    focus: Option<u64>,
+}
+
+impl QueuedAction {
+    pub(super) fn new(action: Action, focus: u64) -> Self {
+        let focus = matches!(&action, Action::Input(_)).then_some(focus);
+        Self { action, focus }
+    }
+
+    pub(super) fn take_current(self, capture: &Capture) -> Option<Action> {
+        if self.focus.is_some_and(|generation| {
+            generation == 0 || capture.focus.load(Ordering::Acquire) != generation
+        }) {
+            return None;
+        }
+        Some(self.action)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +111,31 @@ mod tests {
             .map(|message| (message.focus, message.event));
         assert_eq!(first, Some((10, interrupt)));
         assert_eq!(second, Some((11, Event::Paste("focused".into()))));
+    }
+
+    #[test]
+    fn action_waiting_in_worker_queue_cannot_write_after_focus_changes() {
+        let (wake, _) = crate::frame_requester::frame_channel();
+        let (capture, _) = Capture::channel(wake);
+        let (actions, mut queued) = mpsc::channel(2);
+        capture.select(10);
+        assert!(
+            actions
+                .try_send(QueuedAction::new(Action::Input(b"old focus".to_vec()), 10))
+                .is_ok()
+        );
+        capture.select(11);
+        let stale = queued.try_recv().expect("delayed input");
+        assert!(stale.take_current(&capture).is_none());
+        assert!(
+            actions
+                .try_send(QueuedAction::new(Action::Input(b"new focus".to_vec()), 11))
+                .is_ok()
+        );
+        let current = queued.try_recv().expect("new input");
+        assert!(
+            matches!(current.take_current(&capture), Some(Action::Input(bytes)) if bytes == b"new focus")
+        );
     }
 
     #[test]

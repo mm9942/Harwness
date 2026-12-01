@@ -1,6 +1,7 @@
 //! ChatApp's private terminal workspace and source-bound windows.
 
 mod capture;
+mod opening;
 mod worker;
 
 use std::future::Future;
@@ -22,8 +23,9 @@ use tokio::{runtime::Handle, sync::mpsc, task::JoinHandle};
 use crate::frame_requester::FrameRequester;
 
 use super::{Action, Pending, Surface};
-use capture::RoutedEvent;
-use worker::{Opening, Update, Worker};
+use capture::{QueuedAction, RoutedEvent};
+use opening::{Opening, opening_body};
+use worker::{Update, Worker};
 
 pub(crate) use capture::Capture;
 
@@ -110,7 +112,7 @@ struct Window {
     status: String,
     profiles: Option<(String, Vec<TerminalProfileInfo>)>,
     finished: bool,
-    actions: mpsc::Sender<Action>,
+    actions: mpsc::Sender<QueuedAction>,
     updates: mpsc::Receiver<Update>,
     task: JoinHandle<()>,
 }
@@ -161,6 +163,11 @@ impl Window {
                     Err(error) => self.finish(error),
                 }
             }
+            Update::InputDiscarded => {
+                if matches!(self.pending, Some(Pending::Input { .. })) {
+                    self.pending = None;
+                }
+            }
             Update::End(error) => self.finish(error),
         }
     }
@@ -186,7 +193,8 @@ impl Window {
         self.task.abort();
     }
 
-    fn pump(&mut self, size: TerminalSize, active: bool) {
+    fn pump(&mut self, size: TerminalSize, focus: Option<u64>) {
+        let active = focus.is_some();
         for _ in 0..UPDATE_CAPACITY {
             match self.updates.try_recv() {
                 Ok(update) => self.apply(update, size),
@@ -209,6 +217,7 @@ impl Window {
             return;
         }
         if let Some((pending, action)) = surface.next_action() {
+            let action = QueuedAction::new(action, focus.unwrap_or_default());
             if self.actions.try_send(action).is_ok() {
                 self.pending = Some(pending);
             } else {
@@ -298,9 +307,6 @@ impl Workspace {
     }
 
     fn reselect(&mut self) {
-        if let Some(window) = self.windows.get_mut(self.selected) {
-            window.blur();
-        }
         let Some(next_focus) = self.focus.checked_add(1) else {
             self.visible = false;
             self.capture.select(0);
@@ -309,6 +315,9 @@ impl Workspace {
         self.focus = next_focus;
         self.capture
             .select(if self.visible { self.focus } else { 0 });
+        if let Some(window) = self.windows.get_mut(self.selected) {
+            window.blur();
+        }
     }
 
     /// Processes bounded window updates and accepts input only for the current focus.
@@ -324,7 +333,7 @@ impl Workspace {
         }
         for (index, window) in self.windows.iter_mut().enumerate() {
             let active = self.visible && self.form.is_none() && index == self.selected;
-            window.pump(size, active);
+            window.pump(size, active.then_some(self.focus));
         }
     }
 
@@ -385,7 +394,7 @@ impl Workspace {
         if self.windows.len() < 2 {
             return;
         }
-        self.windows[self.selected].blur();
+        let previous = self.selected;
         self.selected = if next {
             (self.selected + 1) % self.windows.len()
         } else {
@@ -393,6 +402,7 @@ impl Workspace {
         };
         self.notice = "";
         self.reselect();
+        self.windows[previous].blur();
     }
 
     fn edit(&mut self, event: Event) {
@@ -446,6 +456,7 @@ impl Workspace {
         let (worker_updates, updates) = mpsc::channel(UPDATE_CAPACITY);
         let worker = Worker {
             actions: worker_actions,
+            capture: self.capture.clone(),
             updates: worker_updates,
             wake: self.wake.clone(),
         };
@@ -520,6 +531,15 @@ Esc Cancel",
         } else if let Some(window) = self.windows.get(self.selected) {
             if let Some(surface) = window.surface.as_ref() {
                 surface.draw_in(frame, content);
+            } else if let Some(open) = window.open_receipt.as_ref() {
+                let area = opening_body(frame.area());
+                let receipt = open.paragraph(&window.alias);
+                let paragraph = if Opening::fits(&receipt, area) {
+                    receipt
+                } else {
+                    Paragraph::new("Enlarge the terminal to display the Open receipt.")
+                };
+                frame.render_widget(paragraph, area);
             } else {
                 let lines = if let Some((node, profiles)) = window.profiles.as_ref() {
                     let mut lines = vec![format!("{} / {node}", window.alias), String::new()];
@@ -531,11 +551,6 @@ Esc Cancel",
                     lines.join(
                         "
 ",
-                    )
-                } else if let Some(open) = window.open_receipt.as_ref() {
-                    format!(
-                        "{} / {} · {}@{}\nOpen request {}",
-                        window.alias, open.node, open.account, open.profile, open.request
                     )
                 } else {
                     crate::sanitize::sanitize_inline(&window.alias)
@@ -566,7 +581,7 @@ Esc Cancel",
         }
     }
 
-    pub(crate) fn did_render(&mut self) {
+    pub(crate) fn did_render(&mut self, area: Rect) {
         if self.visible
             && self.form.is_none()
             && let Some(window) = self.windows.get_mut(self.selected)
@@ -579,10 +594,11 @@ Esc Cancel",
                     self.wake.schedule_frame();
                 }
             }
-            if let Some(open) = window.open_receipt.as_mut()
-                && let Some(displayed) = open.displayed.take()
+            if !window.finished
+                && window.surface.is_none()
+                && let Some(open) = window.open_receipt.as_mut()
             {
-                let _ = displayed.send(());
+                open.observed_after_draw(&window.alias, area);
             }
         }
     }

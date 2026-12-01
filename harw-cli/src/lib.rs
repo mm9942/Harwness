@@ -36,6 +36,8 @@ mod agent_cmd;
 mod attach_cmd;
 #[cfg(all(unix, feature = "onion-terminal-client"))]
 mod terminal_cmd;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+mod operator_command_cmd;
 mod auth;
 mod auth_migrate;
 mod device_cmd;
@@ -659,6 +661,16 @@ pub fn main_entry() -> ExitCode {
         // prüft `harw update --check` losgelöst im Hintergrund.
         update_cmd::on_start(cli.global.home.clone());
     }
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    if let Some(Command::OperatorCommand(args)) = &cli.command {
+        return match operator_command_cmd::run(args, cli.global.home.clone()) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("harw: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let code = match dispatch(cli) {
         Ok(()) => 0,
         Err(error) => {
@@ -728,6 +740,8 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Attach(_) => "attach",
             #[cfg(all(unix, feature = "onion-terminal-client"))]
             Command::Terminal(_) => "terminal",
+            #[cfg(all(unix, feature = "onion-operator-command-client"))]
+            Command::OperatorCommand(_) => "command",
             Command::Config { .. } => "config",
             Command::Provider { .. } => "provider",
             Command::Model { .. } => "model",
@@ -973,6 +987,11 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Attach(args)) => attach_cmd::run(&args, home_override),
         #[cfg(all(unix, feature = "onion-terminal-client"))]
         Some(Command::Terminal(args)) => terminal_cmd::run(&args, home_override),
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        Some(Command::OperatorCommand(args)) => {
+            let code = operator_command_cmd::run(&args, home_override)?;
+            if code == 0 { Ok(()) } else { Err(format!("operator command exited with status {code}")) }
+        }
         Some(Command::Init) => cmd_init(home_override),
         Some(Command::Onboard) => {
             let home = home::resolve_home(home_override)?;
@@ -1193,6 +1212,8 @@ fn run_startup_migrations(
     let layers = match command {
         #[cfg(all(unix, feature = "onion-terminal-client"))]
         Some(Command::Terminal(_)) => return Ok(()),
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        Some(Command::OperatorCommand(_)) => return Ok(()),
         // The dedicated Hub does not read or migrate ordinary application config.
         #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
         Some(Command::Gateway {

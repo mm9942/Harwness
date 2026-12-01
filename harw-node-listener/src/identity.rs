@@ -59,6 +59,9 @@ pub trait IdentityMapper: Send + Sync {
     /// This does not issue terminal grants.
     fn terminal_identity_current(&self, _identity: &ClientIdentity) -> bool { false }
 
+    /// Recheck current human enrollment and pin policy for the command route.
+    fn operator_command_identity_current(&self, _identity: &ClientIdentity) -> bool { false }
+
     /// Recheck a previously authenticated file recipient against the current
     /// enrollment and pin policy before releasing catalog metadata or bytes.
     fn files_current(&self, _identity: &ClientIdentity) -> bool { false }
@@ -520,6 +523,11 @@ impl RegistryIdentityMapper {
 
     /// Revalidate the exact enrolled identity, including any tier change.
     pub fn enrolled_terminal_identity(&self, identity: &ClientIdentity) -> bool {
+        self.enrolled_human_identity(identity)
+    }
+
+    /// Check the exact current enrolled identity without granting a route capability.
+    pub fn enrolled_human_identity(&self, identity: &ClientIdentity) -> bool {
         let Some(node) = identity.authenticated_node.as_ref() else { return false };
         self.resolve(node, identity.connection).is_ok_and(|current|
             current.device == identity.device && current.tenant == identity.tenant

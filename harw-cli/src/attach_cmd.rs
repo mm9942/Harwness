@@ -277,7 +277,9 @@ async fn connect_node_target(
 }
 
 /// Use the AuthHub credential of the profile selected for this connection.
-pub(crate) async fn load_node_identity(home: &Path, profile: &str) -> Result<LocalNode, String> {
+pub(crate) async fn load_enrolled_node_custody(home: &Path, profile: &str)
+    -> Result<(NodeId, Vec<u8>, Arc<crate::session_listener::HubSign>), String>
+{
     let cwd = std::env::current_dir().map_err(|e| format!("Arbeitsverzeichnis: {e}"))?;
     let config = load_node_config(home, profile, &cwd)?;
     let node = config
@@ -299,7 +301,12 @@ pub(crate) async fn load_node_identity(home: &Path, profile: &str) -> Result<Loc
         .await
         .map_err(|_| "AuthHub node identity public key nicht lesbar".to_owned())?
         .into_vec();
-    let signer = AuthHubNodeSigner::new(Arc::new(crate::session_listener::HubSign(client)), &node)
+    Ok((node, public_key, Arc::new(crate::session_listener::HubSign(client))))
+}
+
+pub(crate) async fn load_node_identity(home: &Path, profile: &str) -> Result<LocalNode, String> {
+    let (node, public_key, custody) = load_enrolled_node_custody(home, profile).await?;
+    let signer = AuthHubNodeSigner::new(custody, &node)
         .and_then(|signer| signer.with_self_check(public_key.clone()))
         .map_err(|e| format!("node signer: {e}"))?;
     Ok(LocalNode::new(
