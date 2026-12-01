@@ -1732,9 +1732,14 @@ impl WorkerJournal {
         self.epoch
     }
 
-    #[cfg(feature = "hub-fleet-hosted-turns")]
+    #[cfg(any(feature = "hub-fleet-hosted-turns", feature = "hub-fleet-compile"))]
     pub(super) fn tenant(&self) -> &str {
         &self.tenant
+    }
+
+    #[cfg(feature = "hub-fleet-compile")]
+    pub(super) fn compile_role_current(&self) -> bool {
+        !self.retired
     }
 
     pub fn enrollment(&self) -> Result<WorkerEnrollment> {

@@ -19,6 +19,10 @@ pub(super) const CANDIDATE_AUTHORITY_PATH: &str = "/v1/fleet/candidate-authority
 pub const HOSTED_TURN_PLACEMENT_PATH: &str = "/v1/fleet/placement/hosted-turn";
 pub const HOSTED_TURN_RESERVE_PATH: &str = "/v1/fleet/workload/hosted-turn/reserve";
 pub const PROCESS_RESERVE_PATH: &str = "/v1/fleet/workload/fixed-process/reserve";
+pub const COMPILE_START_PATH: &str = "/v1/fleet/workload/compile/start";
+pub const COMPILE_LOOKUP_PATH: &str = "/v1/fleet/workload/compile/lookup";
+#[cfg(feature = "hub-fleet-compile")]
+pub(super) const COMPILE_ADMIT_PATH: &str = "/v1/fleet/service/compile/admit";
 #[cfg(feature = "hub-fleet-hosted-turns")]
 pub(super) const PROCESS_OFFER_PATH: &str = "/v1/fleet/service/fixed-process/offer";
 #[cfg(feature = "hub-fleet-hosted-turns")]
@@ -42,6 +46,62 @@ pub(super) const ASSIGNMENT_PATH: &str = "/v1/fleet/service/assignment";
 pub(super) const HOSTED_TURN_OBSERVE_PATH: &str = "/v1/fleet/service/hosted-turn/observe";
 #[cfg(feature = "hub-fleet-hosted-turns")]
 pub(super) const HOSTED_TURN_LOOKUP_PATH: &str = "/v1/fleet/service/hosted-turn/lookup";
+
+/// One preexisting worker-local approval. The wire surface supplies no
+/// checkout path, artifact name, process command, options or local principal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompileSelector {
+    pub fleet: String,
+    pub worker: PeerBinding,
+    pub worker_epoch: std::num::NonZeroU64,
+    pub registration: String,
+    pub approval: Digest,
+}
+
+impl CompileSelector {
+    pub fn valid(&self) -> bool {
+        super::machine::valid_id(&self.fleet)
+            && self.worker.valid()
+            && super::machine::valid_id(&self.registration)
+            && self.approval != [0; 32]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompileStartRequest {
+    pub selector: CompileSelector,
+    pub hub: HubBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompileAttempt {
+    pub work: String,
+    pub attempt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompileArtifactSummary {
+    pub original: CompileAttempt,
+    pub source: Digest,
+    pub toolchain: Digest,
+    pub sha256: Digest,
+    pub bytes: u64,
+    pub target: String,
+    pub binary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompileOutcome {
+    Pending(CompileAttempt),
+    Artifact(CompileArtifactSummary),
+    Failed(CompileAttempt),
+    OutcomeUnknown,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

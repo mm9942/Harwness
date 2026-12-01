@@ -36,6 +36,9 @@ mod reservation_leases;
 #[cfg(feature = "hub-fleet-hosted-turns")]
 #[path = "process_runtime.rs"]
 mod process_runtime;
+#[cfg(feature = "hub-fleet-compile")]
+#[path = "compile_runtime.rs"]
+pub(super) mod compile_runtime;
 
 pub struct FleetRuntime {
     pub(super) dialer: FleetDialer,
@@ -49,6 +52,8 @@ pub struct FleetRuntime {
     reservation_leases: Arc<reservation_leases::ReservationLeases>,
     #[cfg(feature = "hub-fleet-hosted-turns")]
     process_offers: std::sync::OnceLock<Arc<process_runtime::LiveOffers>>,
+    #[cfg(feature = "hub-fleet-compile")]
+    compile_owner: std::sync::OnceLock<Arc<dyn compile_runtime::FleetCompileOwner>>,
 }
 
 enum Authority {
@@ -167,6 +172,8 @@ impl FleetRuntime {
             reservation_leases: Arc::new(reservation_leases::ReservationLeases::default()),
             #[cfg(feature = "hub-fleet-hosted-turns")]
             process_offers: std::sync::OnceLock::new(),
+            #[cfg(feature = "hub-fleet-compile")]
+            compile_owner: std::sync::OnceLock::new(),
         };
         let peer = runtime.local();
         canonical_locator(peer)?;
@@ -219,6 +226,11 @@ impl FleetRuntime {
         let path = request.uri().path().to_owned();
         if path != PROBE_PATH && !self.trust.role_is_current() {
             return refusal();
+        }
+        #[cfg(feature = "hub-fleet-compile")]
+        if matches!(path.as_str(), COMPILE_START_PATH | COMPILE_ADMIT_PATH | COMPILE_LOOKUP_PATH) {
+            let response = self.route_compile(&path, request.into_body(), ingress.clone()).await;
+            return if ingress.live() { response } else { refusal() };
         }
         #[cfg(feature = "hub-fleet-hosted-turns")]
         if matches!(path.as_str(), PROCESS_RESERVE_PATH | PROCESS_OFFER_PATH | PROCESS_LOOKUP_PATH) {
