@@ -92,6 +92,8 @@
 //! assert_eq!(app.cells_len(), 1);
 //! ```
 
+#[cfg(feature = "onion-cloud-files")]
+mod hosted_files;
 mod input;
 mod terminal;
 #[cfg(all(unix, feature = "onion-terminal"))]
@@ -731,6 +733,8 @@ enum Overlay {
     View(Box<dyn OverlayView>),
     #[cfg(feature = "onion-dod")]
     HostedDod(Box<hosted_dod::HostedDod>),
+    #[cfg(feature = "onion-cloud-files")]
+    HostedFiles(Box<hosted_files::HostedFiles>),
     /// Plan R9, Teil F: Beenden mit laufenden Hintergrund-Jobs — „Jobs
     /// stoppen“ / „Weiterlaufen lassen“ / „Abbrechen“
     /// ([`jobs_glue::before_quit`]).

@@ -14,6 +14,11 @@ mod dod;
 #[cfg(feature = "onion-dod")]
 pub use dod::{DodFuture, HostedDodSource};
 
+#[cfg(feature = "onion-cloud-files")]
+mod files;
+#[cfg(feature = "onion-cloud-files")]
+pub use files::{FilesFuture, HostedFilesSource, valid_cloud_download_name};
+
 /// Redial only the authenticated source selected by the caller. A permanent
 /// identity or enrollment change is returned as `Denied` or `Revoked`.
 pub trait HostedConnector: Send + Sync {
@@ -50,6 +55,12 @@ pub trait HostedConnector: Send + Sync {
     #[cfg(feature = "onion-dod")]
     fn dod(self: Arc<Self>) -> DodFuture<'static, Arc<dyn HostedDodSource>> {
         Box::pin(async { Err("DoD is unavailable for this source.".into()) })
+    }
+
+    /// Select separate Cloud Files access through this exact pinned source.
+    #[cfg(feature = "onion-cloud-files")]
+    fn files(self: Arc<Self>) -> FilesFuture<'static, Arc<dyn HostedFilesSource>> {
+        Box::pin(async { Err("Cloud Files is unavailable for this source.".into()) })
     }
 
     /// Open a new connection to the same pinned source and complete hello.

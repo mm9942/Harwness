@@ -26,11 +26,13 @@ path = "src/main.rs"
 default = []
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
-onion = ["onion-dod-client", "dep:harw-tool-remote", "harw-session-remote/onion", "harw-node-listener/onion-files", "harw-node-listener/onion-internal", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
+onion = ["onion-dod-client", "onion-files-client", "dep:harw-tool-remote", "harw-session-remote/onion", "harw-node-listener/onion-files", "harw-node-listener/onion-internal", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
 # The authenticated Onion terminal additionally needs an explicit fixed launcher policy.
 onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
 # Terminal client over a separate pinned Tor circuit, without gateway ingress.
 onion-terminal-client = ["harw-session-remote/onion", "harw-session-remote/terminal", "harw-tui/onion-terminal"]
+# Dedicated read-only Files on the pinned attachment's retained Onion connector.
+onion-files-client = ["dep:harwness-sdk", "harwness-sdk/cloud-files-shared-carrier", "harw-tui/onion-cloud-files", "harw-session-remote/onion"]
 # Separate DoD client stream on the hosted attachment's existing Arti connector.
 onion-dod-client = ["dep:harwness-sdk", "harwness-sdk/dod-shared-carrier", "harw-tui/onion-dod", "harw-session-remote/onion"]
 # Fixed human commands over the pinned client-plane service.

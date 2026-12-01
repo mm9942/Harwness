@@ -51,6 +51,8 @@
 mod adapter;
 mod approval;
 mod builder;
+#[cfg(feature = "cloud-files")]
+mod cloud_files;
 mod deployment;
 #[cfg(feature = "onion")]
 mod dod;
@@ -99,6 +101,12 @@ pub use approval::{
     FnApproval, approval_fn,
 };
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
+#[cfg(feature = "cloud-files")]
+pub use cloud_files::{
+    CloudDirectory, CloudFileBlock, CloudFileDownload, CloudFileEntry, CloudFileExport,
+    CloudFilesClient, CloudFilesCursor, CloudFilesError, CloudFilesPage, CloudFilesVisit,
+    MAX_CLOUD_FILE_BYTES,
+};
 pub use deployment::{DeploymentProfile, TransportProfile};
 #[cfg(feature = "onion")]
 pub use dod::{

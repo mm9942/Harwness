@@ -209,6 +209,22 @@ impl NodeContext {
         Ok(crate::DodClient::new(profile.clone(), self.clone()))
     }
 
+    /// Select a pinned Onion publisher for independently granted Cloud Files.
+    ///
+    /// # Errors
+    /// The profile must declare an Onion locator and match the current context pin.
+    #[cfg(feature = "cloud-files")]
+    pub fn cloud_files(&self, profile: &ConnectionProfile) -> Result<crate::CloudFilesClient> {
+        if profile.0.onion().is_none() {
+            return Err(SdkError::RemoteConnect(RemoteConnectError::new(
+                RemoteConnectStage::Configuration, RemoteConnectErrorKind::MissingRoute,
+            )));
+        }
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0).map_err(RemoteConnectError::from_remote)?;
+        Ok(crate::CloudFilesClient::new(profile.clone(), self.clone()))
+    }
+
     #[cfg(feature = "onion")]
     pub(crate) async fn onion_connector(&self) -> Result<&OnionConnector> {
         let runtime = self.onion.as_ref().ok_or_else(|| {

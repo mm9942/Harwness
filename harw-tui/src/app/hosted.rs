@@ -17,7 +17,7 @@ use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /new [title], /status, /usage, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /new [title], /status, /usage, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
 
 fn source_label(source: &dyn HostedConnector) -> String {
     format!(
@@ -36,9 +36,9 @@ pub(crate) async fn run(
     let label = source_label(source.as_ref());
     let mut driver = Driver::start(source.clone(), initial);
     let mut view = View::new(label, driver.initial_visit.clone());
-    #[cfg(feature = "onion-dod")]
+    #[cfg(any(feature = "onion-dod", feature = "onion-cloud-files"))]
     {
-        view.dod_source = Some(source);
+        view.pinned_source = Some(source);
     }
     let mut app = ChatApp::hosted(SessionId::new(), view.title());
     app.push_line(Role::System, HOSTED_HELP);
@@ -154,8 +154,8 @@ struct View {
     switching: bool,
     input_after: Option<Instant>,
     workers: Vec<Arc<dyn HostedConnector>>,
-    #[cfg(feature = "onion-dod")]
-    dod_source: Option<Arc<dyn HostedConnector>>,
+    #[cfg(any(feature = "onion-dod", feature = "onion-cloud-files"))]
+    pinned_source: Option<Arc<dyn HostedConnector>>,
     retired_aux: VecDeque<String>,
     connection: &'static str,
     sessions: Vec<(SessionRef, SessionSummary)>,
@@ -182,8 +182,8 @@ impl View {
             switching: false,
             input_after: None,
             workers: Vec::new(),
-            #[cfg(feature = "onion-dod")]
-            dod_source: None,
+            #[cfg(any(feature = "onion-dod", feature = "onion-cloud-files"))]
+            pinned_source: None,
             retired_aux: VecDeque::new(),
             connection: "connecting",
             sessions: Vec::new(),
@@ -233,8 +233,7 @@ impl View {
         match event {
             DriverEvent::Connection(state) => {
                 self.connection = state;
-                #[cfg(feature = "onion-dod")]
-                if state == "access revoked" && dod_open(app) {
+                if state == "access revoked" && auxiliary_pane_open(app) {
                     app.overlay = None;
                 }
                 if state != "connected" {
@@ -248,7 +247,7 @@ impl View {
                 Self::notice(app, &text);
             }
             DriverEvent::Sources(sessions) if !self.switching => self.open_picker(app, sessions),
-            DriverEvent::Workers(workers) if !self.switching && !dod_open(app) => {
+            DriverEvent::Workers(workers) if !self.switching && !auxiliary_pane_open(app) => {
                 self.open_workers(app, workers)
             }
             DriverEvent::Switched(visit, source) => self.switched(app, visit, source),
@@ -306,8 +305,7 @@ impl View {
             if same {
                 std::mem::swap(&mut next.input, &mut app.input);
             }
-            #[cfg(feature = "onion-dod")]
-            if dod_open(app) {
+            if auxiliary_pane_open(app) {
                 next.overlay = app.overlay.take();
             }
             #[cfg(all(unix, feature = "onion-terminal"))]
@@ -441,9 +439,9 @@ impl View {
     fn switched(&mut self, app: &mut ChatApp, visit: Visit, source: Arc<dyn HostedConnector>) {
         let notes = std::mem::take(&mut self.retired_aux);
         *self = Self::new(source_label(source.as_ref()), visit);
-        #[cfg(feature = "onion-dod")]
+        #[cfg(any(feature = "onion-dod", feature = "onion-cloud-files"))]
         {
-            self.dod_source = Some(source);
+            self.pinned_source = Some(source);
         }
         self.retired_aux = notes;
         #[allow(unused_mut)]
@@ -467,7 +465,7 @@ impl View {
 
     fn open_picker(&mut self, app: &mut ChatApp, sessions: Vec<(SessionRef, SessionSummary)>) {
         self.sessions = sessions;
-        if !self.workers.is_empty() || dod_open(app) {
+        if !self.workers.is_empty() || auxiliary_pane_open(app) {
             return;
         }
         if self.sessions.is_empty() {
@@ -679,7 +677,7 @@ impl View {
         driver: &Driver,
     ) -> bool {
         self.expire_quit_arm(app);
-        #[cfg(not(feature = "onion-dod"))]
+        #[cfg(not(any(feature = "onion-dod", feature = "onion-cloud-files")))]
         let _ = input_time;
         if let Some(redraw) = scroll_routing::route_scroll_input(app, &event) {
             return redraw;
@@ -691,7 +689,7 @@ impl View {
                 let ctrl_d = key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('d' | 'D'));
                 if ctrl_c
-                    && !dod_open(app)
+                    && !auxiliary_pane_open(app)
                     && app.pending_quit.is_none()
                     && self.request_interrupt(app, driver)
                 {
@@ -709,6 +707,17 @@ impl View {
                 if !ctrl_c
                     && !ctrl_d
                     && let Some(Overlay::HostedDod(view)) = app.overlay.as_mut()
+                {
+                    if view.key(key, input_time) {
+                        app.overlay = None;
+                    }
+                    app.pending_quit = None;
+                    return true;
+                }
+                #[cfg(feature = "onion-cloud-files")]
+                if !ctrl_c
+                    && !ctrl_d
+                    && let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut()
                 {
                     if view.key(key, input_time) {
                         app.overlay = None;
@@ -738,6 +747,10 @@ impl View {
             TuiEvent::Resize(_, _) => {
                 #[cfg(feature = "onion-dod")]
                 if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
+                    view.invalidate_draw();
+                }
+                #[cfg(feature = "onion-cloud-files")]
+                if let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut() {
                     view.invalidate_draw();
                 }
                 self.approval_shown = None;
@@ -788,7 +801,7 @@ impl View {
                 #[cfg(feature = "onion-dod")]
                 if arg.is_none()
                     && app.pending_approval_dialog.is_none()
-                    && let Some(source) = self.dod_source.clone()
+                    && let Some(source) = self.pinned_source.clone()
                 {
                     app.overlay = Some(Overlay::HostedDod(Box::new(
                         super::hosted_dod::HostedDod::open(source),
@@ -796,6 +809,23 @@ impl View {
                     return false;
                 }
                 Self::notice(app, "Use /dod on an enrolled Onion worker with DoD access.");
+                return false;
+            }
+            "/files" => {
+                #[cfg(feature = "onion-cloud-files")]
+                if arg.is_none()
+                    && app.pending_approval_dialog.is_none()
+                    && let Some(source) = self.pinned_source.clone()
+                {
+                    app.overlay = Some(Overlay::HostedFiles(Box::new(
+                        super::hosted_files::HostedFiles::open(source),
+                    )));
+                    return false;
+                }
+                Self::notice(
+                    app,
+                    "Use /files on an enrolled Onion worker with Cloud Files access.",
+                );
                 return false;
             }
             "/sessions" => Action::Discover,
@@ -1037,6 +1067,10 @@ impl View {
         if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
             view.did_draw();
         }
+        #[cfg(feature = "onion-cloud-files")]
+        if let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut() {
+            view.did_draw();
+        }
         if !self.switching {
             self.input_after.get_or_insert_with(Instant::now);
         }
@@ -1117,6 +1151,10 @@ impl View {
         if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
             redraw |= view.poll();
         }
+        #[cfg(feature = "onion-cloud-files")]
+        if let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut() {
+            redraw |= view.poll();
+        }
         let before = self.approvals.len();
         if self
             .approvals
@@ -1136,9 +1174,13 @@ impl View {
     }
 }
 
-fn dod_open(app: &ChatApp) -> bool {
+fn auxiliary_pane_open(app: &ChatApp) -> bool {
     #[cfg(feature = "onion-dod")]
     if matches!(app.overlay, Some(Overlay::HostedDod(_))) {
+        return true;
+    }
+    #[cfg(feature = "onion-cloud-files")]
+    if matches!(app.overlay, Some(Overlay::HostedFiles(_))) {
         return true;
     }
     let _ = app;
