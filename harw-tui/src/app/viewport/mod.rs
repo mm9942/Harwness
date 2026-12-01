@@ -128,6 +128,12 @@ pub(super) fn render_viewport_scoped(
             view.render(frame);
             return;
         }
+        #[cfg(all(unix, feature = "onion-fleet"))]
+        Some(Overlay::HostedFleet(view)) => {
+            frame.render_widget(Clear, area);
+            view.render(frame);
+            return;
+        }
         Some(Overlay::View(view)) => {
             frame.render_widget(Clear, area);
             view.render(area, frame.buffer_mut(), theme);

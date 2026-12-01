@@ -17,7 +17,7 @@ use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /new [title], /status, /usage, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /new [title], /status, /usage, /model [id], /mode <mode>, /effort <level>, /commands, /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
 
 fn source_label(source: &dyn HostedConnector) -> String {
     format!(
@@ -36,7 +36,11 @@ pub(crate) async fn run(
     let label = source_label(source.as_ref());
     let mut driver = Driver::start(source.clone(), initial);
     let mut view = View::new(label, driver.initial_visit.clone());
-    #[cfg(any(feature = "onion-dod", feature = "onion-cloud-files"))]
+    #[cfg(any(
+        feature = "onion-dod",
+        feature = "onion-cloud-files",
+        all(unix, feature = "onion-fleet")
+    ))]
     {
         view.pinned_source = Some(source);
     }
@@ -126,7 +130,7 @@ pub(crate) async fn run(
                     wake.schedule_frame();
                 }
                 _ = tick.tick() => {
-                    if view.tick(&mut app, &mut spinner) { wake.schedule_frame(); }
+                    if view.tick(&mut app, &mut spinner, &driver) { wake.schedule_frame(); }
                 }
             }
         }
@@ -154,7 +158,11 @@ struct View {
     switching: bool,
     input_after: Option<Instant>,
     workers: Vec<Arc<dyn HostedConnector>>,
-    #[cfg(any(feature = "onion-dod", feature = "onion-cloud-files"))]
+    #[cfg(any(
+        feature = "onion-dod",
+        feature = "onion-cloud-files",
+        all(unix, feature = "onion-fleet")
+    ))]
     pinned_source: Option<Arc<dyn HostedConnector>>,
     retired_aux: VecDeque<String>,
     connection: &'static str,
@@ -182,7 +190,11 @@ impl View {
             switching: false,
             input_after: None,
             workers: Vec::new(),
-            #[cfg(any(feature = "onion-dod", feature = "onion-cloud-files"))]
+            #[cfg(any(
+                feature = "onion-dod",
+                feature = "onion-cloud-files",
+                all(unix, feature = "onion-fleet")
+            ))]
             pinned_source: None,
             retired_aux: VecDeque::new(),
             connection: "connecting",
@@ -401,14 +413,25 @@ impl View {
         app.overlay = None;
         if let PickerAction::Open(alias) = choice
             && let Some(source) = workers.into_iter().find(|source| source.alias() == alias)
-            && self.send(app, driver, Action::Switch(source))
         {
+            self.begin_worker_switch(app, driver, source);
+        }
+        true
+    }
+
+    fn begin_worker_switch(
+        &mut self,
+        app: &mut ChatApp,
+        driver: &Driver,
+        source: Arc<dyn HostedConnector>,
+    ) {
+        if self.send(app, driver, Action::Switch(source)) {
+            app.overlay = None;
             self.switching = true;
             self.input_after = None;
             self.retire_input(app);
             Self::notice(app, "Switching pinned worker…");
         }
-        true
     }
 
     fn retire_input(&mut self, app: &mut ChatApp) {
@@ -439,7 +462,11 @@ impl View {
     fn switched(&mut self, app: &mut ChatApp, visit: Visit, source: Arc<dyn HostedConnector>) {
         let notes = std::mem::take(&mut self.retired_aux);
         *self = Self::new(source_label(source.as_ref()), visit);
-        #[cfg(any(feature = "onion-dod", feature = "onion-cloud-files"))]
+        #[cfg(any(
+            feature = "onion-dod",
+            feature = "onion-cloud-files",
+            all(unix, feature = "onion-fleet")
+        ))]
         {
             self.pinned_source = Some(source);
         }
@@ -677,7 +704,11 @@ impl View {
         driver: &Driver,
     ) -> bool {
         self.expire_quit_arm(app);
-        #[cfg(not(any(feature = "onion-dod", feature = "onion-cloud-files")))]
+        #[cfg(not(any(
+            feature = "onion-dod",
+            feature = "onion-cloud-files",
+            all(unix, feature = "onion-fleet")
+        )))]
         let _ = input_time;
         if let Some(redraw) = scroll_routing::route_scroll_input(app, &event) {
             return redraw;
@@ -725,6 +756,17 @@ impl View {
                     app.pending_quit = None;
                     return true;
                 }
+                #[cfg(all(unix, feature = "onion-fleet"))]
+                if !ctrl_c
+                    && !ctrl_d
+                    && let Some(Overlay::HostedFleet(view)) = app.overlay.as_mut()
+                {
+                    if view.key(key, input_time) {
+                        app.overlay = None;
+                    }
+                    app.pending_quit = None;
+                    return true;
+                }
                 if !ctrl_c && !ctrl_d && self.worker_key(app, key, driver) {
                     return true;
                 }
@@ -751,6 +793,10 @@ impl View {
                 }
                 #[cfg(feature = "onion-cloud-files")]
                 if let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut() {
+                    view.invalidate_draw();
+                }
+                #[cfg(all(unix, feature = "onion-fleet"))]
+                if let Some(Overlay::HostedFleet(view)) = app.overlay.as_mut() {
                     view.invalidate_draw();
                 }
                 self.approval_shown = None;
@@ -825,6 +871,23 @@ impl View {
                 Self::notice(
                     app,
                     "Use /files on an enrolled Onion worker with Cloud Files access.",
+                );
+                return false;
+            }
+            "/fleet" => {
+                #[cfg(all(unix, feature = "onion-fleet"))]
+                if arg.is_none()
+                    && app.pending_approval_dialog.is_none()
+                    && let Some(source) = self.pinned_source.clone()
+                {
+                    app.overlay = Some(Overlay::HostedFleet(Box::new(
+                        super::hosted_fleet::HostedFleet::open(source),
+                    )));
+                    return false;
+                }
+                Self::notice(
+                    app,
+                    "Use /fleet with a configured, independently enrolled Fleet owner.",
                 );
                 return false;
             }
@@ -1071,6 +1134,10 @@ impl View {
         if let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut() {
             view.did_draw();
         }
+        #[cfg(all(unix, feature = "onion-fleet"))]
+        if let Some(Overlay::HostedFleet(view)) = app.overlay.as_mut() {
+            view.did_draw();
+        }
         if !self.switching {
             self.input_after.get_or_insert_with(Instant::now);
         }
@@ -1145,7 +1212,8 @@ impl View {
         }
     }
 
-    fn tick(&mut self, app: &mut ChatApp, spinner: &mut Spinner) -> bool {
+    fn tick(&mut self, app: &mut ChatApp, spinner: &mut Spinner, driver: &Driver) -> bool {
+        let _ = driver;
         let mut redraw = false;
         #[cfg(feature = "onion-dod")]
         if let Some(Overlay::HostedDod(view)) = app.overlay.as_mut() {
@@ -1154,6 +1222,14 @@ impl View {
         #[cfg(feature = "onion-cloud-files")]
         if let Some(Overlay::HostedFiles(view)) = app.overlay.as_mut() {
             redraw |= view.poll();
+        }
+        #[cfg(all(unix, feature = "onion-fleet"))]
+        if let Some(Overlay::HostedFleet(view)) = app.overlay.as_mut() {
+            let update = view.poll();
+            redraw |= update.redraw;
+            if let Some(source) = update.switch {
+                self.begin_worker_switch(app, driver, source);
+            }
         }
         let before = self.approvals.len();
         if self
@@ -1181,6 +1257,10 @@ fn auxiliary_pane_open(app: &ChatApp) -> bool {
     }
     #[cfg(feature = "onion-cloud-files")]
     if matches!(app.overlay, Some(Overlay::HostedFiles(_))) {
+        return true;
+    }
+    #[cfg(all(unix, feature = "onion-fleet"))]
+    if matches!(app.overlay, Some(Overlay::HostedFleet(_))) {
         return true;
     }
     let _ = app;

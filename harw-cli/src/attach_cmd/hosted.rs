@@ -21,6 +21,8 @@ use super::{
 mod dod;
 #[cfg(all(unix, feature = "onion-files-client"))]
 mod files;
+#[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+mod fleet;
 mod receipts;
 
 pub(super) struct PinnedSource {
@@ -314,6 +316,13 @@ impl HostedConnector for PinnedSource {
         self: Arc<Self>,
     ) -> harw_tui::hosted::FilesFuture<'static, Arc<dyn harw_tui::hosted::HostedFilesSource>> {
         Box::pin(async move { files::Source::from_pinned(self).await })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+    fn fleet(
+        self: Arc<Self>,
+    ) -> harw_tui::hosted::FleetFuture<'static, Arc<dyn harw_tui::hosted::HostedFleetSource>> {
+        Box::pin(async move { fleet::Source::from_pinned(self).await })
     }
 
     fn connect(&self) -> PortFuture<'_, Arc<dyn SessionPort>> {

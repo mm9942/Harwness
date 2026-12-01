@@ -19,6 +19,14 @@ mod files;
 #[cfg(feature = "onion-cloud-files")]
 pub use files::{FilesFuture, HostedFilesSource, valid_cloud_download_name};
 
+#[cfg(all(unix, feature = "onion-fleet"))]
+mod fleet;
+#[cfg(all(unix, feature = "onion-fleet"))]
+pub use fleet::{
+    FleetFuture, FleetPage, FleetPeerView, FleetPrepared, FleetReceiptRow, FleetWorkerView,
+    HostedFleetSource, PreparedFleetAction,
+};
+
 /// Redial only the authenticated source selected by the caller. A permanent
 /// identity or enrollment change is returned as `Denied` or `Revoked`.
 pub trait HostedConnector: Send + Sync {
@@ -61,6 +69,12 @@ pub trait HostedConnector: Send + Sync {
     #[cfg(feature = "onion-cloud-files")]
     fn files(self: Arc<Self>) -> FilesFuture<'static, Arc<dyn HostedFilesSource>> {
         Box::pin(async { Err("Cloud Files is unavailable for this source.".into()) })
+    }
+
+    /// Select independently admitted Fleet controls for the local enrollment.
+    #[cfg(all(unix, feature = "onion-fleet"))]
+    fn fleet(self: Arc<Self>) -> FleetFuture<'static, Arc<dyn HostedFleetSource>> {
+        Box::pin(async { Err("Fleet controls are unavailable for this source.".into()) })
     }
 
     /// Open a new connection to the same pinned source and complete hello.

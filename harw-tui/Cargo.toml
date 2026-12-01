@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+onion-fleet = ["dep:harwness-sdk", "harwness-sdk/fleet"]
 onion-cloud-files = ["dep:harwness-sdk", "harwness-sdk/cloud-files"]
 onion-dod = ["dep:harwness-sdk", "harwness-sdk/onion"]
 onion-operator-command = ["dep:harwness-sdk", "harwness-sdk/operator-command", "tokio/rt-multi-thread"]

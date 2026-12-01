@@ -94,6 +94,8 @@
 
 #[cfg(feature = "onion-cloud-files")]
 mod hosted_files;
+#[cfg(all(unix, feature = "onion-fleet"))]
+mod hosted_fleet;
 mod input;
 mod terminal;
 #[cfg(all(unix, feature = "onion-terminal"))]
@@ -736,6 +738,8 @@ enum Overlay {
     HostedDod(Box<hosted_dod::HostedDod>),
     #[cfg(feature = "onion-cloud-files")]
     HostedFiles(Box<hosted_files::HostedFiles>),
+    #[cfg(all(unix, feature = "onion-fleet"))]
+    HostedFleet(Box<hosted_fleet::HostedFleet>),
     /// Plan R9, Teil F: Beenden mit laufenden Hintergrund-Jobs — „Jobs
     /// stoppen“ / „Weiterlaufen lassen“ / „Abbrechen“
     /// ([`jobs_glue::before_quit`]).
