@@ -8,8 +8,9 @@ use crate::session_wire::{
     HelloAck, HelloParams, ToolCallParams, ToolCallResultFrame, ToolCancelParams, ToolDescriptor,
 };
 
-pub const PATH: &str = "/harw/agent-internal/v1/tools";
-pub const SUBPROTOCOL: &str = "harw.agent-tools.v1";
+pub use crate::channel::{
+    INTERNAL_REMOTE_TOOLS_PATH as PATH, INTERNAL_REMOTE_TOOLS_SUBPROTOCOL as SUBPROTOCOL,
+};
 pub const FEATURE: &str = "agent_tools_v1";
 pub const LIST: &str = "agent.tools.list";
 pub const CALL: &str = "agent.tools.call";
@@ -52,6 +53,7 @@ pub enum RuntimeBinding {
 pub struct InternalToolPublication {
     pub service: String,
     pub generation: u64,
+    pub locator_generation: u64,
 }
 
 /// The authenticated destination's current binding. The server independently

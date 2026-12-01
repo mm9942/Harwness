@@ -201,6 +201,12 @@ impl AgentInternalIntake {
         self.local.key
     }
 
+    /// Recheck that the exact independent transport pin is installed and current.
+    #[must_use]
+    pub fn admits_peer_pin(&self, node: &NodeId, fingerprint: [u8; 32]) -> bool {
+        self.peers.admits(node, fingerprint)
+    }
+
     /// Called only by trusted composition after the independent runtime
     /// admission owner and its fixed authorized adapter have been installed.
     #[must_use]

@@ -21,6 +21,7 @@ use harw_types::{
     PrincipalKind, SessionId, TenantId, ToolCallId, TrustZone, WorkspaceId,
 };
 
+use crate::host::ScopedToolPolicy;
 use crate::{
     AgentCredential, ClientIdentity, ConnectionId, HostConnection, HostError, SessionHost,
     ToolGrant,
@@ -40,8 +41,8 @@ pub struct AgentEnrollment {
     pub tools: ToolGrant,
 }
 
-/// Trusted supervisor view of the exact root agent attempt. It must come
-/// from the local factory that admitted this runtime/work, never the caller.
+/// Trusted local authority for the exact standalone root-agent session lease.
+/// The gateway's Owner policy supplies this check.
 pub type RuntimeIsCurrent = dyn Fn(&RuntimeBinding, &SessionId) -> bool + Send + Sync;
 
 struct IssuedAgent {
@@ -136,6 +137,12 @@ impl RemoteAgents {
 
     pub fn destination(&self) -> &NodeId {
         &self.node
+    }
+
+    /// The mount and the accepted transport must prove this exact local service identity.
+    #[must_use]
+    pub fn matches_destination(&self, node: &NodeId, fingerprint: [u8; 32]) -> bool {
+        node == &self.node && self.node_key.as_bytes() == &fingerprint
     }
 
     /// Only call at an authenticated ingress after comparing the channel's
@@ -398,7 +405,14 @@ impl AgentToolPort for BoundAgentTools {
             let cancelled = self.reserve_call(&params.call.call_id)?;
             let result = self
                 .port
-                .call_tool_at_revision(params.call, Some((scoped.scope.grant_revision, &cancelled)))
+                .call_tool_at_revision(
+                    params.call,
+                    Some(ScopedToolPolicy {
+                        revision: scoped.scope.grant_revision,
+                        cancelled: &cancelled,
+                        current: &|| self.current(),
+                    }),
+                )
                 .await?;
             if self.scoped_tools().await?.scope != scoped.scope {
                 return Err(PortError::Revoked);

@@ -204,7 +204,7 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
     })
 }
 
-fn load_node_config(
+pub(crate) fn load_node_config(
     home: &Path,
     profile: &str,
     cwd: &Path,

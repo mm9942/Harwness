@@ -167,10 +167,12 @@ impl PreparedService {
         self.intake.local_key_fingerprint()
     }
 
-    #[allow(
-        dead_code,
-        reason = "the independently admitted runtime application owns this mount"
-    )]
+    #[cfg(target_os = "linux")]
+    pub(crate) fn admits_peer_pin(&self, node: &NodeId, fingerprint: [u8; 32]) -> bool {
+        self.intake.admits_peer_pin(node, fingerprint)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_remote_tools(
         mut self,
         route: Arc<dyn harw_node_listener::internal::InternalRemoteToolsHandler>,

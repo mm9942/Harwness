@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "onion-internal")]
+pub mod agent_tools;
 pub mod identity;
 #[cfg(feature = "onion-internal")]
 pub mod internal;

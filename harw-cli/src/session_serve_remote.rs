@@ -201,6 +201,8 @@ const NO_APPROVER: &str = "remote:no-approver";
 /// Where the remote ingress keeps its state and what it may do.
 #[derive(Debug, Clone)]
 pub struct RemoteServeConfig {
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) agent_tools: Option<crate::agent_tool_policy::mounted::MountedLeases>,
     /// `<profile>/session-host` (the remote ingress uses `<state_dir>/remote`).
     pub state_dir: PathBuf,
     /// The harw home hosted sessions assemble from.
@@ -401,6 +403,8 @@ impl RemoteServeConfig {
     #[must_use]
     pub fn new(state_dir: &Path, home: &Path, cwd: &Path) -> Self {
         Self {
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            agent_tools: None,
             state_dir: state_dir.to_path_buf(),
             home: home.to_path_buf(),
             cwd: cwd.to_path_buf(),
@@ -1090,19 +1094,25 @@ async fn start_remote_composed(
         .map_err(|error| format!("remote approvals: {error}"))?;
     let services = DaemonServices::new(driver, Arc::new(transcripts), Arc::new(approvals));
     let manage = share.is_some();
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let tool_host = config.agent_tools.as_ref().map(|leases| leases.tool_host())
+        .transpose()?.unwrap_or_else(ToolHost::disabled);
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let tool_host = ToolHost::disabled();
     let host = match share {
-        None => SessionHost::open(
+        None => SessionHost::open_with_tools(
             HostConfig::new(host_dir),
             services.driver,
             services.transcripts,
             services.approvals,
+            tool_host,
         ),
         Some(shared) => SessionHost::open_with_profile(
             HostConfig::new(host_dir),
             services.driver,
             services.transcripts,
             services.approvals,
-            ToolHost::disabled(),
+            tool_host,
             ProfileShare {
                 settings: shared.settings,
                 index: shared.index,

@@ -808,6 +808,7 @@ impl SessionHost {
         let state = slot.lock()?;
         if state.record.tenant.as_ref() != Some(tenant)
             || state.record.workspace.as_deref() != Some(workspace.as_str())
+            || state.record.state.is_terminal()
         {
             return Err(HostError::NotFound);
         }
@@ -1947,6 +1948,12 @@ impl Drop for HostConnection {
             assistant.cancel_connection(self.identity.connection);
         }
     }
+}
+
+pub(crate) struct ScopedToolPolicy<'a> {
+    pub(crate) revision: u64,
+    pub(crate) cancelled: &'a std::sync::atomic::AtomicBool,
+    pub(crate) current: &'a (dyn Fn() -> bool + Sync),
 }
 
 /// A `tool.*` call that passed admission steps 1-6.
@@ -4069,7 +4076,7 @@ impl HostConnection {
     pub(crate) async fn call_tool_at_revision(
         &self,
         params: ToolCallParams,
-        binding: Option<(u64, &std::sync::atomic::AtomicBool)>,
+        binding: Option<ScopedToolPolicy<'_>>,
     ) -> Result<ToolCallResultFrame, HostError> {
         let admission = self.tool_admission(&params.session_id, Some(&params.tool_name))?;
         // Step 7.
@@ -4090,7 +4097,7 @@ impl HostConnection {
             .tools
             .sandbox_for(&scope, &admission.principal.id)?;
         // Step 9.
-        let scope_call = binding.map(|(_, cancelled)| (params.session_id.clone(), params.call_id.clone(), cancelled));
+        let scope_call = binding.as_ref().map(|binding| (params.session_id.clone(), params.call_id.clone(), binding.cancelled));
         let call = self.host.tools.reserve(
             params,
             sandbox,
@@ -4102,10 +4109,13 @@ impl HostConnection {
         if self.host.is_revoked(&self.identity) {
             return Err(HostError::Revoked);
         }
-        if let Some((revision, _)) = binding
-            && self.host.tools.agents().state(&admission.principal.id)?.revision != revision
-        {
-            return Err(HostError::Denied("agent tool grant changed".into()));
+        if let Some(binding) = binding {
+            if !(binding.current)() {
+                return Err(HostError::Revoked);
+            }
+            if self.host.tools.agents().state(&admission.principal.id)?.revision != binding.revision {
+                return Err(HostError::Denied("agent tool grant changed".into()));
+            }
         }
         if let Some((session, id, cancelled)) = scope_call && cancelled.load(Ordering::Acquire) {
             self.host.tools.cancel_scoped_call(&session, &id, self.identity.connection);

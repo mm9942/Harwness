@@ -45,6 +45,8 @@ use crate::output::Printer;
 /// er folgt dabei einem Symlink.
 pub fn run(g: &GlobalArgs, a: AgentAction) -> Result<(), String> {
     match a {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        AgentAction::Tools { action } => crate::agent_tool_policy::run(g, action),
         AgentAction::UiaNew => {
             Printer::new(g.output()).require_text("harw agent uia-new")?;
             crate::uia_bootstrap::run_new_uia_command(g.home.clone())?;

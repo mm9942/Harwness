@@ -18,6 +18,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "onion")]
+pub mod agent_tools;
 pub mod alias;
 pub mod conn;
 mod connector;

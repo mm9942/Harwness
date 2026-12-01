@@ -500,6 +500,19 @@ pub async fn start_from_config(
     } else {
         None
     };
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if crate::agent_tool_policy::mounted::enable_requested()? {
+        if private_remote_writer {
+            return Err("readonly agent tools require the ordinary hosted session owner".into());
+        }
+        let prepared = internal.as_ref().ok_or("agent tools need the independently pinned internal Onion publisher")?;
+        let key = blake3::Hash::from_bytes(prepared.local_key_fingerprint()).to_hex();
+        let key = key.as_str().parse::<harw_types::ContentDigest>().map_err(|_| "invalid internal processor key fingerprint")?;
+        config.agent_tools = crate::agent_tool_policy::mounted::MountedLeases::load(
+            &remote_dir, prepared.local_node_id().clone(), key, &local.identity,
+            |node, fingerprint| prepared.admits_peer_pin(node, fingerprint),
+        )?;
+    }
     let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
     let listener = if let Some(addr) = plan.addr {
         Some(TcpListener::bind(addr).await.map_err(|error| format!("session listener bind {addr}: {error}"))?)
@@ -507,6 +520,16 @@ pub async fn start_from_config(
         None
     };
     let mut ingress = start_remote_ingress(&config, model, local, verifier, listener).await?;
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let internal = if let (true, Some(leases)) = (internal.is_some(), config.agent_tools.as_ref()) {
+        let directory = match leases.bind(Arc::new(ingress.host.clone())) {
+            Ok(directory) => directory,
+            Err(error) => { ingress.shutdown().await; return Err(error); }
+        };
+        let handler = Arc::new(harw_node_listener::agent_tools::RemoteToolsHandler::new(directory));
+        internal.map(|prepared| prepared.with_remote_tools(handler))
+    } else { internal };
+
     #[cfg(all(unix, feature = "onion"))]
     {
         let dir = plan.onion_dir.clone().unwrap_or_else(|| state_dir.join(ONION_DIR));
