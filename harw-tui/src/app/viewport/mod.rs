@@ -20,10 +20,11 @@ pub(super) fn draw_viewport(
     #[cfg(all(unix, feature = "onion-terminal"))]
     if let Some(workspace) = app.terminal_workspace.as_ref() {
         let size = guard.terminal().size().map_err(TuiError::from)?;
-        workspace.borrow_mut().pump(remote_terminal::content_size(
-            size.width,
-            size.height.saturating_sub(1),
-        ));
+        let mut workspace = workspace.borrow_mut();
+        if chat_modal_active(app) {
+            workspace.yield_to_chat_modal();
+        }
+        workspace.pump(remote_terminal::content_size(size.width, size.height.saturating_sub(1)));
     }
     if app.full_redraw.take() {
         guard.terminal().clear().map_err(TuiError::from)?;

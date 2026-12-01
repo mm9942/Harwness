@@ -295,7 +295,7 @@ use crate::session_controller::TuiSessionController;
 use crate::session_picker::{PickerAction, SessionEntry, SessionPicker};
 use crate::spinner::Spinner;
 use crate::style;
-use crate::tui_event::TuiEvent;
+use crate::tui_event::{QueuedTuiEvent, TuiEvent};
 
 /// Taktrate der Spinner-Animation während ein Turn läuft.
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
@@ -2760,6 +2760,47 @@ pub(crate) struct QuitArm {
     at: Instant,
 }
 
+#[cfg(all(unix, feature = "onion-terminal"))]
+fn chat_modal_active(app: &ChatApp) -> bool {
+    app.overlay.is_some()
+        || app.sudo.is_open()
+        || app.plan_ui.is_open()
+        || app.pending_approval_dialog.is_some()
+        || app.pending_host_permit.is_some()
+        || child_approvals::is_open(app)
+}
+
+fn deferred_chat_input_allowed(app: &ChatApp) -> bool {
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref() {
+        return workspace.borrow().accepts_chat(None) && !chat_modal_active(app);
+    }
+    let _ = app;
+    true
+}
+
+/// Applies the TTY owner's focus before chat scroll, prompts, or composer.
+/// A consumed event carries whether the viewport needs a redraw.
+fn route_workspace_input(app: &mut ChatApp, input: QueuedTuiEvent) -> Result<TuiEvent, bool> {
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref()
+        && !matches!(&input.event, TuiEvent::Draw)
+    {
+        let modal = chat_modal_active(app);
+        let mut workspace = workspace.borrow_mut();
+        if !workspace.accepts_chat(input.generation) {
+            return Err(modal && workspace.visible());
+        }
+        if !modal && matches!(&input.event, TuiEvent::Key(key) if remote_terminal::toggle_key(key)) {
+            app.pending_quit = None;
+            workspace.toggle();
+            return Err(true);
+        }
+    }
+    let _ = app;
+    Ok(input.event)
+}
+
 /// Betreibt den asynchronen `tokio::select!`-Event-Loop bis zum Verlassen.
 ///
 /// # Beschreibung
@@ -2828,7 +2869,7 @@ pub(crate) async fn run_loop(
     gateway: &mut dyn crate::gateway::ChatGateway,
     event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
-    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedTuiEvent>,
     harw_tx: &HarwEventSender,
     harw_rx: &mut tokio::sync::mpsc::UnboundedReceiver<HarwEvent>,
     frame_req: &FrameRequester,
@@ -2972,29 +3013,25 @@ pub(crate) async fn run_loop(
             // Host-Arbeitsphase (Restlaufzeit, höchstens alle 30 s).
             let host_lease_wake = app.host_lease_poll_delay();
             tokio::select! {
-                maybe_tev = async { match app.deferred_input.pop_front() { Some(event) => Some(event), None => tui_rx.recv().await } } => {
-                    let Some(tev) = maybe_tev else { return Ok(TuiRunOutcome::Quit) };
-                    #[cfg(all(unix, feature = "onion-terminal"))]
-                    if let Some(workspace) = app.terminal_workspace.as_ref() {
-                        if workspace.borrow().visible() && !matches!(&tev, TuiEvent::Draw) {
-                            // Terminal input is delivered privately by the reader. A
-                            // queued chat key from before the focus change expires here.
-                            frame_req.schedule_frame();
-                            continue;
-                        }
-                        if matches!(&tev, TuiEvent::Key(key) if remote_terminal::toggle_key(key))
-                            && !app.sudo.is_open()
-                            && app.pending_approval_dialog.is_none()
-                            && app.pending_host_permit_dialog.is_none()
-                            && app.plan_ui.desired_height(80, app.theme).is_none()
-                        {
-                            app.pending_quit = None;
-                            workspace.borrow_mut().toggle();
-                            frame_req.schedule_frame();
-                            continue;
-                        }
+                maybe_tev = async {
+                    if deferred_chat_input_allowed(app)
+                        && let Some(event) = app.deferred_input.pop_front()
+                    {
+                        Some(event.into())
+                    } else {
+                        tui_rx.recv().await
                     }
-
+                } => {
+                    let Some(input) = maybe_tev else { return Ok(TuiRunOutcome::Quit) };
+                    let tev = match route_workspace_input(app, input) {
+                        Ok(event) => event,
+                        Err(redraw) => {
+                            if redraw {
+                                frame_req.schedule_frame();
+                            }
+                            continue;
+                        }
+                    };
 
                     // Abgelaufenen Beenden-Hinweis verwerfen.
                     if let Some(arm) = app.pending_quit
@@ -3698,12 +3735,12 @@ fn is_goal_check_command(raw: &str) -> bool {
 /// Läuft als eigener Tokio-Task auf dem `current_thread`-Runtime.
 pub(crate) async fn frame_scheduler(
     mut frame_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
-    tui_tx: tokio::sync::mpsc::UnboundedSender<TuiEvent>,
+    tui_tx: tokio::sync::mpsc::UnboundedSender<QueuedTuiEvent>,
 ) {
     while frame_rx.recv().await.is_some() {
         // Koaleszenz: alle bereits anstehenden Anfragen verwerfen.
         while frame_rx.try_recv().is_ok() {}
-        if tui_tx.send(TuiEvent::Draw).is_err() {
+        if tui_tx.send(TuiEvent::Draw.into()).is_err() {
             break;
         }
         tokio::time::sleep(MIN_FRAME_INTERVAL).await;
@@ -3753,7 +3790,7 @@ async fn run_turn_streaming(
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
-    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedTuiEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
     turn_state: &mut TurnEventState,
 ) -> Result<(), TuiError> {
@@ -4008,7 +4045,7 @@ async fn drive_turn_animated(
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
-    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedTuiEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
     turn_state: &mut TurnEventState,
 ) -> Result<Option<String>, TuiError> {
@@ -4102,6 +4139,15 @@ async fn drive_turn_animated(
                         }
                     }
                     event = tui_rx.recv(), if input_open => {
+                        let event = match event.map(|input| route_workspace_input(app, input)).transpose() {
+                            Ok(event) => event,
+                            Err(redraw) => {
+                                if redraw {
+                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                }
+                                continue;
+                            }
+                        };
                         // Mausrad nach Position und `scroll_panel_up/down`
                         // vor allen Fenstern (Scrollen entscheidet nichts).
                         if let Some(scroll_event) = event.as_ref()
@@ -5196,7 +5242,7 @@ async fn drive_pauses_to_completion(
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
-    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedTuiEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
     turn_state: &mut TurnEventState,
 ) -> Result<(), TuiError> {
@@ -5362,6 +5408,15 @@ async fn drive_pauses_to_completion(
                 }
             }
             maybe_event = tui_rx.recv(), if input_open => {
+                let maybe_event = match maybe_event.map(|input| route_workspace_input(app, input)).transpose() {
+                    Ok(event) => event,
+                    Err(redraw) => {
+                        if redraw {
+                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        }
+                        continue;
+                    }
+                };
                 // Mausrad nach Position und `scroll_panel_up/down` vor allen
                 // Fenstern (Scrollen entscheidet nichts).
                 if let Some(scroll_event) = maybe_event.as_ref()

@@ -104,7 +104,7 @@ use crate::host_permit_dialog::HostPermitPromptReceiver;
 use crate::input_reader::spawn_input_reader;
 use crate::session_controller::TuiSessionController;
 use crate::session_picker::SessionEntry;
-use crate::tui_event::TuiEvent;
+use crate::tui_event::QueuedTuiEvent;
 
 /// Erzeugt die einmalige Begrüßung einer TUI-Sitzung aus lokalem Kontext.
 ///
@@ -785,7 +785,7 @@ fn run_tui_inner(
     }
 
     let result = runtime.block_on(async {
-        let (tui_tx, mut tui_rx) = tokio::sync::mpsc::unbounded_channel::<TuiEvent>();
+        let (tui_tx, mut tui_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedTuiEvent>();
         let (harw_tx, mut harw_rx) = harw_event_channel();
         let (frame_req, frame_rx) = frame_channel();
         tokio::spawn(frame_scheduler(frame_rx, tui_tx.clone()));

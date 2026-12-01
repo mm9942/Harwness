@@ -16,8 +16,8 @@
 //! - [`from_crossterm`] — Konvertierungsfunktion
 //!
 //! # Nebenläufigkeit
-//! `TuiEvent` ist `Send + Sync` (alle Felder sind es). Der Typ wird über einen
-//! `tokio::sync::mpsc::UnboundedSender<TuiEvent>` an den Event-Loop übergeben.
+//! `TuiEvent` ist `Send + Sync`. Die Eingabe-Warteschlange behält zusätzlich
+//! den Fokus des TTY-Lesers zum Zeitpunkt der Eingabe.
 //!
 //! # Fehler
 //! Dieses Modul erzeugt keine eigenen Fehler.
@@ -88,6 +88,23 @@ pub(crate) enum TuiEvent {
     /// `mpsc::UnboundedSender<()>` ausgelöst und dann vom Event-Stream-Task
     /// als `TuiEvent::Draw` weitergeleitet.
     Draw,
+}
+
+/// A frame request or a TTY event stamped at the input boundary.
+pub(crate) struct QueuedTuiEvent {
+    pub(crate) event: TuiEvent,
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    pub(crate) generation: Option<crate::app::remote_terminal::ChatInputGeneration>,
+}
+
+impl From<TuiEvent> for QueuedTuiEvent {
+    fn from(event: TuiEvent) -> Self {
+        Self {
+            event,
+            #[cfg(all(unix, feature = "onion-terminal"))]
+            generation: None,
+        }
+    }
 }
 
 /// Bildet ein [`crossterm::event::Event`] auf ein [`TuiEvent`] ab.

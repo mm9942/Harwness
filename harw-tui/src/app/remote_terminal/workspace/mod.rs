@@ -27,7 +27,7 @@ use capture::{QueuedAction, RoutedEvent};
 use opening::{Opening, opening_body};
 use worker::{Update, Worker};
 
-pub(crate) use capture::Capture;
+pub(crate) use capture::{Capture, ChatInputGeneration};
 
 const MAX_WINDOWS: usize = 4;
 const UPDATE_CAPACITY: usize = 8;
@@ -298,6 +298,16 @@ impl Workspace {
         self.visible
     }
 
+    pub(crate) fn accepts_chat(&self, generation: Option<ChatInputGeneration>) -> bool {
+        self.capture.accepts_chat(generation)
+    }
+
+    pub(crate) fn yield_to_chat_modal(&mut self) {
+        if self.visible {
+            self.toggle();
+        }
+    }
+
     pub(crate) fn toggle(&mut self) {
         self.visible = !self.visible;
         if self.visible && self.windows.is_empty() {
@@ -307,14 +317,13 @@ impl Workspace {
     }
 
     fn reselect(&mut self) {
-        let Some(next_focus) = self.focus.checked_add(1) else {
+        self.focus = self.focus.saturating_add(1);
+        if self.focus > capture::MAX_GENERATION {
             self.visible = false;
-            self.capture.select(0);
+            self.capture.wait_for_draw(capture::MAX_GENERATION);
             return;
-        };
-        self.focus = next_focus;
-        self.capture
-            .select(if self.visible { self.focus } else { 0 });
+        }
+        self.capture.wait_for_draw(self.focus);
         if let Some(window) = self.windows.get_mut(self.selected) {
             window.blur();
         }
@@ -601,12 +610,15 @@ Esc Cancel",
                 open.observed_after_draw(&window.alias, area);
             }
         }
+        if self.focus <= capture::MAX_GENERATION {
+            self.capture.did_draw(self.focus, self.visible);
+        }
     }
 }
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        self.capture.select(0);
+        self.capture.wait_for_draw(self.focus.min(capture::MAX_GENERATION));
     }
 }
 

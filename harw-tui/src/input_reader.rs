@@ -4,7 +4,7 @@
 //! Dieses Modul besitzt genau einen Baustein: [`spawn_input_reader`]. Es startet
 //! einen dedizierten OS-Thread, der `crossterm::event::read()` blockierend
 //! aufruft, jedes Roh-Ereignis über [`crate::tui_event::from_crossterm`] in ein
-//! [`TuiEvent`] übersetzt und in einen `tokio::sync::mpsc`-Kanal einspeist. So
+//! [`crate::tui_event::TuiEvent`] übersetzt und in einen `tokio::sync::mpsc`-Kanal einspeist. So
 //! bleibt der async `tokio::select!`-Loop frei von blockierender I/O.
 //!
 //! # Schlüsseltypen
@@ -22,7 +22,7 @@
 //!
 //! # Nebenläufigkeit
 //! Der Reader läuft auf einem eigenen `std::thread`. Er hält einen
-//! `UnboundedSender<TuiEvent>`; sobald der Empfänger (im Event-Loop) abgegeben
+//! `UnboundedSender<QueuedTuiEvent>`; sobald der Empfänger (im Event-Loop) abgegeben
 //! wird, schlägt das nächste `send` fehl und der Thread beendet sich. Ein noch
 //! im `read()` blockierter Thread endet erst mit dem nächsten Terminal-Ereignis
 //! (oder dem Prozess-Ende) — das ist für einen sauberen TUI-Exit unkritisch.
@@ -48,7 +48,7 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::hard_kill::{CtrlCDetector, DOUBLE_PRESS_WINDOW, HardKill, screen_event};
-use crate::tui_event::{TuiEvent, from_crossterm};
+use crate::tui_event::{QueuedTuiEvent, from_crossterm};
 
 /// Startet den blockierenden Eingabe-Leser-Thread.
 ///
@@ -56,12 +56,12 @@ use crate::tui_event::{TuiEvent, from_crossterm};
 /// Spawnt einen OS-Thread, der in einer Endlosschleife `crossterm::event::read()`
 /// aufruft. Jedes gelesene Ereignis wird via [`from_crossterm`] gefiltert:
 /// relevante Ereignisse (Key-Press/Repeat, Maus, Paste, Resize) werden als
-/// [`TuiEvent`] über `tx` gesendet; ignorierte Ereignisse (Key-Release, Fokus)
+/// [`crate::tui_event::TuiEvent`] über `tx` gesendet; ignorierte Ereignisse (Key-Release, Fokus)
 /// werden verworfen. Die Schleife endet, sobald `read()` einen Fehler liefert oder das
 /// `send` fehlschlägt (Empfänger abgegeben).
 ///
 /// # Argumente
-/// - `tx` (`UnboundedSender<TuiEvent>`): Sende-Ende des Eingabe-Kanals; Ownership
+/// - `tx`: Sende-Ende des Eingabe-Kanals; Ownership
 ///   wird an den Thread übergeben.
 /// - `hard_kill` (`HardKill`): der Not-Aus, den ein Doppel-Ctrl+C auslöst.
 ///
@@ -83,34 +83,48 @@ use crate::tui_event::{TuiEvent, from_crossterm};
 /// let _handle = spawn_input_reader(tx, HardKill::live());
 /// ```
 pub(crate) fn spawn_input_reader(
-    tx: UnboundedSender<TuiEvent>,
+    tx: UnboundedSender<QueuedTuiEvent>,
     hard_kill: HardKill,
-    #[cfg(all(unix, feature = "onion-terminal"))]
-    terminal: Option<crate::app::remote_terminal::Capture>,
+    #[cfg(all(unix, feature = "onion-terminal"))] terminal: Option<
+        crate::app::remote_terminal::Capture,
+    >,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut detector = CtrlCDetector::new(DOUBLE_PRESS_WINDOW);
+        #[cfg(all(unix, feature = "onion-terminal"))]
+        let mut last_chat_generation = None;
         // `while let Ok(..)`: ein Lese-Fehler (z. B. geschlossenes stdin)
         // beendet die Schleife automatisch.
         while let Ok(event) = crossterm::event::read() {
             #[cfg(all(unix, feature = "onion-terminal"))]
-            let event = if let Some(route) = terminal.as_ref() {
-                let Some(event) = route.route(event) else {
+            let (event, generation) = if let Some(route) = terminal.as_ref() {
+                let Some((event, generation)) = route.route(event) else {
                     // The focused remote tty owns Ctrl-C and Ctrl-D as bytes.
                     detector = CtrlCDetector::new(DOUBLE_PRESS_WINDOW);
+                    last_chat_generation = None;
                     continue;
                 };
-                event
+                if last_chat_generation != Some(generation) {
+                    detector = CtrlCDetector::new(DOUBLE_PRESS_WINDOW);
+                    last_chat_generation = Some(generation);
+                }
+                (event, Some(generation))
             } else {
-                event
+                (event, None)
             };
 
             // Zuerst der Not-Aus, dann erst die Weitergabe: er darf nie hinter
             // einer vollen Warteschlange oder einem schluckenden Dialog stehen.
             screen_event(&mut detector, &hard_kill, &event, Instant::now());
             if let Some(tui_event) = from_crossterm(event) {
+                let input = QueuedTuiEvent::from(tui_event);
+                #[cfg(all(unix, feature = "onion-terminal"))]
+                let input = QueuedTuiEvent {
+                    generation,
+                    ..input
+                };
                 // Fehlgeschlagenes Senden bedeutet: Empfänger ist weg → Loop beendet.
-                if tx.send(tui_event).is_err() {
+                if tx.send(input).is_err() {
                     break;
                 }
             }

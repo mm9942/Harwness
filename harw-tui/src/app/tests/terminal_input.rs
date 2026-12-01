@@ -41,11 +41,16 @@ fn toggle_event() -> Event {
     Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT))
 }
 
-fn chat_input(capture: &remote_terminal::Capture, input: Event) -> TestResult<TuiEvent> {
-    capture
+fn chat_input(capture: &remote_terminal::Capture, input: Event) -> TestResult<QueuedTuiEvent> {
+    let (event, generation) = capture
         .route(input)
-        .and_then(crate::tui_event::from_crossterm)
-        .ok_or(TestError::Missing("captured chat input"))
+        .ok_or(TestError::Missing("captured chat input"))?;
+    let event = crate::tui_event::from_crossterm(event)
+        .ok_or(TestError::Missing("supported chat input"))?;
+    Ok(QueuedTuiEvent {
+        event,
+        generation: Some(generation),
+    })
 }
 
 fn workspace(app: &ChatApp) -> TestResult<&RefCell<remote_terminal::Workspace>> {
@@ -86,7 +91,7 @@ async fn check_busy_input(
         &remote_terminal::Capture,
         &mut TerminalGuard,
         &Spinner,
-    ) -> TestResult<Vec<TuiEvent>>,
+    ) -> TestResult<Vec<QueuedTuiEvent>>,
     terminal_visible: bool,
 ) -> TestResult {
     let capture = install_workspace(&mut app);
@@ -105,9 +110,7 @@ async fn check_busy_input(
     );
     let (input_tx, mut input_rx) = mpsc::unbounded_channel();
     for input in inputs {
-        input_tx
-            .send(input.into())
-            .map_err(ctx("queue captured input"))?;
+        input_tx.send(input).map_err(ctx("queue captured input"))?;
     }
     let (_permit_tx, mut permits) = mpsc::unbounded_channel();
     let (_turn_tx, mut turns) = mpsc::unbounded_channel();
@@ -227,12 +230,8 @@ async fn paused_modal_cannot_receive_input_captured_before_terminal_focus() -> T
     assert!(matches!(outcome, TurnOutcome::AwaitingApproval { .. }));
     let mut gateway = crate::gateway::LocalGateway::new(session, Box::new(store), Box::new(model));
     let (input_tx, mut input_rx) = mpsc::unbounded_channel();
-    input_tx
-        .send(paste.into())
-        .map_err(ctx("queue stale paste"))?;
-    input_tx
-        .send(enter.into())
-        .map_err(ctx("queue stale enter"))?;
+    input_tx.send(paste).map_err(ctx("queue stale paste"))?;
+    input_tx.send(enter).map_err(ctx("queue stale enter"))?;
     let (_permit_tx, mut permits) = mpsc::unbounded_channel();
     let (_turn_tx, mut turns) = mpsc::unbounded_channel();
     let mut state = TurnEventState::default();
