@@ -215,7 +215,7 @@ pub(crate) async fn run(
     }
 }
 
-fn native_staging_parent(
+fn worker_staging_parent(
     state_dir: &Path,
     workspace: &Path,
     uid: u32,
@@ -236,7 +236,7 @@ fn native_staging_parent(
             "worker staging requires an owner-controlled state directory",
         ));
     }
-    let parent = state_dir.join("native-workers");
+    let parent = state_dir.join("isolated-workers");
     match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -269,7 +269,7 @@ async fn run_attempt(
         ));
     }
     let workspace = workspace.ok_or_else(|| error("worker needs a dedicated workspace"))?;
-    let parent = native_staging_parent(&manager.config().state_dir, workspace, uid)?;
+    let parent = worker_staging_parent(&manager.config().state_dir, workspace, uid)?;
     let staging = tempfile::Builder::new()
         .prefix("attempt-")
         .tempdir_in(parent)?;
@@ -399,12 +399,12 @@ async fn run_container_attempt(
     if uid == 0 {
         return Err(error("rootful worker launch is refused"));
     }
-    let root = workspace
-        .and_then(Path::to_str)
-        .ok_or_else(|| error("worker needs a dedicated workspace"))?;
-    let root = HostPath::canonicalize(root)?;
-    let staging = tempfile::Builder::new().prefix("harw-broker-").tempdir()?;
-    let (endpoint, listener) = WorkerBrokerSocket::bind(staging.path())?;
+    let workspace = workspace.ok_or_else(|| error("worker needs a dedicated workspace"))?;
+    let parent = worker_staging_parent(&manager.config().state_dir, workspace, uid)?;
+    let staging = tempfile::Builder::new()
+        .prefix("attempt-")
+        .tempdir_in(parent)?;
+    let (root, endpoint, listener) = container_mounts(staging.path())?;
     listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(listener)?;
     let run_id = format!("r{}", harw_types::WorkId::new().as_str());
@@ -446,6 +446,25 @@ async fn run_container_attempt(
     };
     worker.finish().await?;
     result
+}
+
+fn container_mounts(
+    staging: &Path,
+) -> Result<
+    (
+        HostPath,
+        WorkerBrokerSocket,
+        std::os::unix::net::UnixListener,
+    ),
+    SetupError,
+> {
+    let (endpoint, listener) = WorkerBrokerSocket::bind(staging)?;
+    let workspace = staging.join("workspace");
+    std::fs::DirBuilder::new().mode(0o700).create(&workspace)?;
+    let workspace = workspace
+        .to_str()
+        .ok_or_else(|| error("worker workspace path is not UTF-8"))?;
+    Ok((HostPath::canonicalize(workspace)?, endpoint, listener))
 }
 
 fn attempt_limit(spec: &ChildRunSpec) -> Duration {
@@ -701,8 +720,22 @@ mod tests {
         let state = project.path().join("state");
         std::fs::create_dir(&state)?;
         let uid = rustix::process::geteuid().as_raw();
-        assert!(native_staging_parent(&state, project.path(), uid).is_err());
-        assert!(!state.join("native-workers").exists());
+        assert!(worker_staging_parent(&state, project.path(), uid).is_err());
+        assert!(!state.join("isolated-workers").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn container_worker_workspace_contains_only_private_scratch() -> Result<(), SetupError> {
+        let project = tempfile::tempdir()?;
+        let _foreign_socket =
+            std::os::unix::net::UnixListener::bind(project.path().join("foreign.sock"))?;
+        let staging = tempfile::tempdir()?;
+        let (workspace, _, _broker) = container_mounts(staging.path())?;
+        let root = Path::new(workspace.as_str());
+        assert_eq!(root, staging.path().join("workspace"));
+        assert_eq!(std::fs::read_dir(root)?.count(), 0);
+        assert!(!root.starts_with(project.path()));
         Ok(())
     }
 

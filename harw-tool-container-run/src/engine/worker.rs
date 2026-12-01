@@ -295,6 +295,23 @@ fn unverified(reason: &'static str) -> EngineError {
     EngineError::Unverified(reason.to_owned())
 }
 
+fn staging_owns_mounts(plan: &ContainerPlan, staging: &std::path::Path) -> bool {
+    use harw_tool_container::{MountKind, WORKER_BROKER_DST, WORKSPACE_DST};
+    let mounts = &plan.expected().mounts;
+    let owned = |name, destination| {
+        let path = staging.join(name);
+        mounts.iter().any(|mount| {
+            mount.kind == MountKind::Bind
+                && mount.read_only
+                && mount.destination == destination
+                && path.to_str() == Some(mount.source.as_str())
+        })
+    };
+    mounts.len() == 2
+        && owned("broker.sock", WORKER_BROKER_DST)
+        && owned("workspace", WORKSPACE_DST)
+}
+
 impl PodmanEngine {
     /// Starts one already-admitted worker through the existing rootless
     /// container lifecycle owner. The owner survives the boot caller's drop.
@@ -313,12 +330,10 @@ impl PodmanEngine {
         {
             return Err(unverified("worker requires a local rootless broker plan"));
         }
-        let socket = staging.path().join("broker.sock");
-        if !plan.expected().mounts.iter().any(|mount| {
-            mount.destination == harw_tool_container::WORKER_BROKER_DST
-                && socket.to_str() == Some(mount.source.as_str())
-        }) {
-            return Err(unverified("worker staging does not own the planned socket"));
+        if !staging_owns_mounts(&plan, staging.path()) {
+            return Err(unverified(
+                "worker staging does not own both planned mounts",
+            ));
         }
         let engine = self.clone().with_command_port(self.port()?);
         let cancel = caller.child();
