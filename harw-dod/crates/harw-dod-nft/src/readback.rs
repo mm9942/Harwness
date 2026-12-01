@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::batch::TABLE_NAME;
+use crate::batch::{IsolationMarker, NFTA_RULE_USERDATA, OWNER_TAG, TABLE_NAME};
 use crate::error::{NftError, NftResult};
 use crate::reply::parse_datagram;
 use crate::uapi::*;
@@ -11,6 +11,9 @@ use crate::wire::{MessageHeader, NlWriter};
 const NFT_MSG_GETTABLE: u16 = 1;
 const NFT_MSG_GETCHAIN: u16 = 4;
 const NFT_MSG_GETRULE: u16 = 7;
+const NFT_MSG_NEWGEN: u16 = 15;
+const NFT_MSG_GETGEN: u16 = 16;
+const NFTA_GEN_ID: u16 = 1;
 const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_DUMP_INTR: u16 = 0x10;
 const NLMSG_DONE: u16 = 3;
@@ -18,6 +21,7 @@ const NFGENMSG_LEN: usize = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Expected {
+    Generation,
     Table,
     Chain { hook: u32 },
     Rule { kernel_id: u64, level: u32 },
@@ -26,6 +30,7 @@ pub(crate) enum Expected {
 impl Expected {
     fn request(self) -> u16 {
         nft(match self {
+            Self::Generation => NFT_MSG_GETGEN,
             Self::Table => NFT_MSG_GETTABLE,
             Self::Chain { .. } => NFT_MSG_GETCHAIN,
             Self::Rule { .. } => NFT_MSG_GETRULE,
@@ -34,6 +39,7 @@ impl Expected {
 
     fn reply(self) -> u16 {
         nft(match self {
+            Self::Generation => NFT_MSG_NEWGEN,
             Self::Table => NFT_MSG_NEWTABLE,
             Self::Chain { .. } => NFT_MSG_NEWCHAIN,
             Self::Rule { .. } => NFT_MSG_NEWRULE,
@@ -46,13 +52,14 @@ pub(crate) struct Query<'a> {
     chain: &'a str,
     expected: Expected,
     seen: bool,
-    generation: Option<u16>,
+    generation: Option<u32>,
+    marker: Option<IsolationMarker>,
     completed: Option<bool>,
 }
 
 impl<'a> Query<'a> {
     pub(crate) fn new(seq: u32, chain: &'a str, expected: Expected) -> NftResult<Self> {
-        if !matches!(expected, Expected::Table)
+        if matches!(expected, Expected::Chain { .. } | Expected::Rule { .. })
             && (chain.is_empty() || chain.len() >= NFT_CHAIN_MAXNAMELEN)
         {
             return Err(malformed("invalid chain readback name"));
@@ -63,17 +70,30 @@ impl<'a> Query<'a> {
             expected,
             seen: false,
             generation: None,
+            marker: None,
             completed: None,
         })
     }
 
-    pub(crate) fn generation(&self) -> Option<u16> {
+    pub(crate) fn generation(&self) -> Option<u32> {
         self.generation
+    }
+
+    pub(crate) fn marker(&self) -> Option<IsolationMarker> {
+        self.marker
+    }
+
+    fn family(&self) -> u8 {
+        if matches!(self.expected, Expected::Generation) {
+            NFPROTO_UNSPEC
+        } else {
+            NFPROTO_INET
+        }
     }
 
     pub(crate) fn request(&self) -> NftResult<Vec<u8>> {
         let flags = match self.expected {
-            Expected::Table | Expected::Chain { .. } => NLM_F_ACK,
+            Expected::Generation | Expected::Table | Expected::Chain { .. } => NLM_F_ACK,
             Expected::Rule { .. } => NLM_F_DUMP,
         };
         let mut writer = NlWriter::with_limit(512);
@@ -81,10 +101,11 @@ impl<'a> Query<'a> {
             msg_type: self.expected.request(),
             flags: NLM_F_REQUEST | flags,
             seq: self.seq,
-            family: NFPROTO_INET,
+            family: self.family(),
             res_id: 0,
         })?;
         match self.expected {
+            Expected::Generation => (),
             Expected::Table => writer.attr_cstr(NFTA_TABLE_NAME, TABLE_NAME)?,
             Expected::Chain { .. } => {
                 writer.attr_cstr(NFTA_CHAIN_TABLE, TABLE_NAME)?;
@@ -124,7 +145,7 @@ impl<'a> Query<'a> {
                     return Err(malformed("unrelated readback ACK"));
                 }
                 match (self.expected, ack.errno, self.seen) {
-                    (Expected::Table | Expected::Chain { .. }, 0, true) => {
+                    (Expected::Generation | Expected::Table | Expected::Chain { .. }, 0, true) => {
                         self.completed = Some(true);
                     }
                     (Expected::Table | Expected::Chain { .. }, ENOENT, false) => {
@@ -147,15 +168,37 @@ impl<'a> Query<'a> {
                     .split_first_chunk::<NFGENMSG_LEN>()
                     .ok_or_else(|| malformed("short nftables readback family"))?;
                 let [family, version, g0, g1] = *nfgen;
-                if family != NFPROTO_INET || version != NFNETLINK_V0 {
+                if family != self.family() || version != NFNETLINK_V0 {
                     return Err(malformed("foreign nftables family"));
                 }
-                self.generation = Some(u16::from_be_bytes([g0, g1]));
+                let low = u32::from(u16::from_be_bytes([g0, g1]));
+                self.generation = Some(low);
                 match self.expected {
+                    Expected::Generation => {
+                        let mut attrs = Attrs::new(data)?;
+                        let full = attrs
+                            .take(NFTA_GEN_ID)?
+                            .try_into()
+                            .map(u32::from_be_bytes)
+                            .map_err(|_| malformed("invalid nftables generation size"))?;
+                        if full == 0 || full & 0xffff != low {
+                            return Err(malformed("inconsistent nftables generation"));
+                        }
+                        attrs.optional(2, 4)?; // kernel's diagnostic process ID
+                        if attrs
+                            .0
+                            .remove(&3)
+                            .is_some_and(|name| name.len() > 16 || name.last() != Some(&0))
+                        {
+                            return Err(malformed("invalid generation process name"));
+                        }
+                        attrs.exact()?;
+                        self.generation = Some(full);
+                    }
                     Expected::Table => validate_table(data)?,
                     Expected::Chain { hook } => validate_chain(data, self.chain, hook)?,
                     Expected::Rule { kernel_id, level } => {
-                        validate_rule(data, self.chain, kernel_id, level)?;
+                        self.marker = validate_rule(data, self.chain, kernel_id, level)?;
                     }
                 }
                 self.seen = true;
@@ -317,12 +360,26 @@ fn validate_chain(raw: &[u8], chain: &str, hook: u32) -> NftResult<()> {
     chain_attrs.exact()
 }
 
-fn validate_rule(raw: &[u8], chain: &str, kernel_id: u64, level: u32) -> NftResult<()> {
+fn validate_rule(
+    raw: &[u8],
+    chain: &str,
+    kernel_id: u64,
+    level: u32,
+) -> NftResult<Option<IsolationMarker>> {
     let mut rule = Attrs::new(raw)?;
     rule.text(NFTA_RULE_TABLE, TABLE_NAME)?;
     rule.text(NFTA_RULE_CHAIN, chain)?;
     rule.optional(3, 8)?; // handle
     rule.optional(8, 0)?; // alignment pad
+    let marker = rule
+        .0
+        .remove(&NFTA_RULE_USERDATA)
+        .map(|data| {
+            data.strip_prefix(OWNER_TAG)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| malformed("rule owned by a different writer"))
+        })
+        .transpose()?;
     let list = attributes(rule.take(NFTA_RULE_EXPRESSIONS)?)?;
     rule.exact()?;
     let [
@@ -359,7 +416,8 @@ fn validate_rule(raw: &[u8], chain: &str, kernel_id: u64, level: u32) -> NftResu
     verdict.be32(NFTA_VERDICT_CODE, NF_DROP)?;
     verdict.exact()?;
     data.exact()?;
-    immediate.exact()
+    immediate.exact()?;
+    Ok(marker)
 }
 
 fn expression<'a>(raw: &'a [u8], name: &str) -> NftResult<Attrs<'a>> {

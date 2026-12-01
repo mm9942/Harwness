@@ -57,12 +57,10 @@ use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::error::NftResult;
+use crate::error::{NftError, NftResult};
 use crate::rule::CgroupRule;
 use crate::transport::{Operation, Session};
 
-#[cfg(not(target_os = "linux"))]
-use crate::error::NftError;
 #[cfg(not(target_os = "linux"))]
 use crate::transport::{Received, RecvMode, Transport};
 
@@ -283,14 +281,28 @@ impl NftNetlink {
     }
 
     /// Atomically isolate exactly this kernel target and confirm both rules.
-    /// A failed transaction with a verified new effect is rolled back.
+    /// Rollback requires the exact submitted per-attempt marker and an atomic generation guard.
+    #[cfg(target_os = "linux")]
     pub fn isolate_verified(&self, target: &CgroupRule) -> NftResult<()> {
+        let mut marker = crate::batch::IsolationMarker::default();
+        let filled =
+            rustix::rand::getrandom(&mut marker[..], rustix::rand::GetRandomFlags::empty())
+                .map_err(|_| NftError::EntropyUnavailable)?;
+        if filled != marker.len() {
+            return Err(NftError::EntropyUnavailable);
+        }
         self.session
             .lock()
             .map_err(|_| crate::NftError::MalformedReply {
                 reason: "netfilter session state poisoned",
             })?
-            .isolate_verified(target)
+            .isolate_verified(target, &marker)
+    }
+
+    /// Native verified isolation requires Linux.
+    #[cfg(not(target_os = "linux"))]
+    pub fn isolate_verified(&self, _target: &CgroupRule) -> NftResult<()> {
+        Err(NftError::Unsupported)
     }
 
     /// Remove only a verified exact target and prove both named chains absent.

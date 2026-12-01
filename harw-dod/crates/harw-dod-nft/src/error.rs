@@ -138,6 +138,8 @@ pub enum NftError {
     /// fehlt). `EOPNOTSUPP` gegen eine Objektnachricht ist
     /// [`Self::Rejected`].
     Unsupported,
+    /// The kernel could not provide a complete per-transaction ownership marker.
+    EntropyUnavailable,
 
     /// Ein Socket-Aufruf scheiterte.
     Socket {
@@ -224,6 +226,7 @@ impl NftError {
                 io::ErrorKind::InvalidInput
             }
             Self::Unsupported => io::ErrorKind::Unsupported,
+            Self::EntropyUnavailable => io::ErrorKind::Other,
             Self::Socket { errno, .. } => socket_errno_kind(*errno),
             Self::PermissionDenied => io::ErrorKind::PermissionDenied,
             Self::NotFound => io::ErrorKind::NotFound,
@@ -256,6 +259,7 @@ impl fmt::Display for NftError {
             Self::InvalidChainSuffix { reason } => write!(f, "chain suffix is invalid: {reason}"),
             Self::Encoding { reason } => write!(f, "nf_tables batch encoding failed: {reason}"),
             Self::Unsupported => f.write_str("nf_tables is not available on this system"),
+            Self::EntropyUnavailable => f.write_str("cannot create an nftables ownership marker"),
             Self::Socket { op, errno } => {
                 write!(f, "netlink socket {op} failed with errno {errno}")
             }

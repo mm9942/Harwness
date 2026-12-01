@@ -110,6 +110,7 @@ fn ack(seq: u32, kind: u16, errno: i32) -> Vec<u8> {
 struct Script {
     responses: std::collections::VecDeque<(u16, Vec<Vec<u8>>)>,
     pending: std::collections::VecDeque<Vec<u8>>,
+    guards: std::collections::VecDeque<(u32, bool)>,
 }
 
 impl crate::transport::Transport for Script {
@@ -118,7 +119,20 @@ impl crate::transport::Transport for Script {
             .responses
             .pop_front()
             .ok_or_else(|| malformed("unexpected fixture send"))?;
-        assert_eq!(message(data)?.0.kind, expected);
+        let (header, payload, _) = message(data)?;
+        assert_eq!(header.kind, expected);
+        if expected == NFNL_MSG_BATCH_BEGIN {
+            let (generation, rejected_send) = self
+                .guards
+                .pop_front()
+                .ok_or_else(|| malformed("unexpected mutation"))?;
+            let mut attrs = Attrs::new(&payload[NFGENMSG_LEN..])?;
+            attrs.be32(crate::batch::NFNL_BATCH_GENID, generation)?;
+            attrs.exact()?;
+            if rejected_send {
+                return Err(NftError::PartialSend);
+            }
+        }
         self.pending.extend(replies);
         Ok(())
     }
@@ -149,6 +163,50 @@ fn object_response(bytes: &[u8], seq: u32, generation: u16) -> Vec<u8> {
     reply
 }
 
+fn generation_response(sequence: u32, generation: u32) -> NftResult<(u16, Vec<Vec<u8>>)> {
+    let request = nft(16); // NFT_MSG_GETGEN
+    let mut writer = NlWriter::with_limit(128);
+    let response = writer.begin_message(MessageHeader {
+        msg_type: nft(15), // NFT_MSG_NEWGEN
+        flags: 0,
+        seq: sequence,
+        family: NFPROTO_UNSPEC,
+        res_id: generation as u16,
+    })?;
+    writer.attr_be32(1, generation)?; // NFTA_GEN_ID
+    writer.end_message(response)?;
+    Ok((
+        request,
+        vec![writer.into_bytes(), ack(sequence, request, 0)],
+    ))
+}
+
+#[test]
+fn full_generation_change_with_unchanged_low_bits_prevents_mutation() -> NftResult<()> {
+    use crate::transport::Session;
+    let rule = CgroupRule::new(0x8080, 3, "aa")?;
+    let script = Script {
+        responses: [
+            generation_response(1, 21)?,
+            (
+                nft(NFT_MSG_GETTABLE),
+                vec![ack(2, nft(NFT_MSG_GETTABLE), ENOENT)],
+            ),
+            generation_response(3, 21 + (1 << 16))?,
+        ]
+        .into(),
+        pending: Default::default(),
+        guards: Default::default(),
+    };
+    let mut session = Session::new(script, 1);
+    assert_eq!(
+        session.isolate_verified(&rule, &[1; 16]),
+        Err(malformed("ruleset changed during nftables readback"))
+    );
+    assert!(session.transport().responses.is_empty());
+    Ok(())
+}
+
 #[test]
 fn partial_pair_stops_before_any_isolation_mutation() -> NftResult<()> {
     use crate::transport::Session;
@@ -177,109 +235,168 @@ fn partial_pair_stops_before_any_isolation_mutation() -> NftResult<()> {
     };
     let script = Script {
         responses: [
-            read(1, nft(NFT_MSG_GETTABLE), table),
-            read(2, nft(NFT_MSG_GETCHAIN), chain),
+            generation_response(1, 21)?,
+            read(2, nft(NFT_MSG_GETTABLE), table),
+            read(3, nft(NFT_MSG_GETCHAIN), chain),
             (
                 nft(NFT_MSG_GETCHAIN),
-                vec![ack(3, nft(NFT_MSG_GETCHAIN), ENOENT)],
+                vec![ack(4, nft(NFT_MSG_GETCHAIN), ENOENT)],
             ),
         ]
         .into(),
         pending: Default::default(),
+        guards: Default::default(),
     };
     let mut session = Session::new(script, 1);
     let error = session
-        .isolate_verified(&rule)
+        .isolate_verified(&rule, &[1; 16])
         .expect_err("partial chain pair must stop");
     assert_eq!(error, malformed("partial or changed isolation chain pair"));
     assert!(session.transport().responses.is_empty());
     Ok(())
 }
 
-#[test]
-fn lost_ack_rolls_back_only_the_exact_new_pair() -> NftResult<()> {
-    use crate::transport::Session;
-
-    let rule = CgroupRule::new(0x8080, 3, "aa")?;
-    let encoded = isolate_batch(&rule, 100)?;
+fn readback_snapshot(
+    rule: &CgroupRule,
+    marker: &[u8; 16],
+    start: u32,
+    generation: u32,
+) -> NftResult<Vec<(u16, Vec<Vec<u8>>)>> {
+    let encoded = crate::batch::isolate_at(rule, 100, Some((generation, marker)))?;
     let mut batch = encoded.as_bytes();
-    let mut table = None;
-    let mut chains = Vec::new();
-    let mut rules = Vec::new();
+    let mut objects = Vec::new();
     while !batch.is_empty() {
         let (header, bytes, remaining) = message(batch)?;
-        let raw = &batch[..NLMSG_HDRLEN + bytes.len()];
-        match header.kind {
-            kind if kind == nft(NFT_MSG_NEWTABLE) => table = Some(raw),
-            kind if kind == nft(NFT_MSG_NEWCHAIN) => chains.push(raw),
-            kind if kind == nft(NFT_MSG_NEWRULE) => rules.push(raw),
-            _ => {}
+        let request = match header.kind {
+            kind if kind == nft(NFT_MSG_NEWTABLE) => Some(NFT_MSG_GETTABLE),
+            kind if kind == nft(NFT_MSG_NEWCHAIN) => Some(NFT_MSG_GETCHAIN),
+            kind if kind == nft(NFT_MSG_NEWRULE) => Some(NFT_MSG_GETRULE),
+            _ => None,
+        };
+        if let Some(request) = request {
+            objects.push((request, &batch[..NLMSG_HDRLEN + bytes.len()]));
         }
         batch = remaining;
     }
-    let table = table.ok_or_else(|| malformed("fixture table missing"))?;
-    let object = |seq, request, raw| {
-        (
-            request,
-            vec![object_response(raw, seq, 2), ack(seq, request, 0)],
-        )
-    };
-    let rule_reply = |seq, raw| {
-        let mut done = object_response(raw, seq, 2);
-        done.truncate(NLMSG_HDRLEN + 4);
-        done[..4].copy_from_slice(&20_u32.to_ne_bytes());
-        done[4..6].copy_from_slice(&NLMSG_DONE.to_ne_bytes());
-        done[16..20].fill(0);
-        (
-            nft(NFT_MSG_GETRULE),
-            vec![object_response(raw, seq, 2), done],
-        )
-    };
-    let snapshot = |base| {
-        [
-            object(base, nft(NFT_MSG_GETTABLE), table),
-            object(base + 1, nft(NFT_MSG_GETCHAIN), chains[0]),
-            object(base + 2, nft(NFT_MSG_GETCHAIN), chains[1]),
-            rule_reply(base + 3, rules[0]),
-            rule_reply(base + 4, rules[1]),
-        ]
-    };
-    let absent = |seq| {
-        (
-            nft(NFT_MSG_GETTABLE),
-            vec![ack(seq, nft(NFT_MSG_GETTABLE), ENOENT)],
-        )
-    };
-    let script = Script {
-        responses: std::iter::once(absent(1))
-            .chain(std::iter::once((NFNL_MSG_BATCH_BEGIN, Vec::new())))
-            .chain(snapshot(11))
-            .chain(snapshot(16))
-            .chain(std::iter::once((NFNL_MSG_BATCH_BEGIN, release_acks(21))))
-            .chain(std::iter::once(absent(30)))
-            .collect(),
-        pending: Default::default(),
-    };
-    let mut session = Session::new(script, 1);
-    assert_eq!(session.isolate_verified(&rule), Err(NftError::NoReply));
-    assert!(session.transport().responses.is_empty());
-    Ok(())
+    objects.sort_by_key(|(kind, _)| *kind);
+    let mut responses = vec![generation_response(start, generation)?];
+    for (sequence, (kind, raw)) in (start + 1..).zip(objects) {
+        let low = generation as u16;
+        let reply = object_response(raw, sequence, low);
+        let complete = if kind == NFT_MSG_GETRULE {
+            let mut done = object_response(raw, sequence, low);
+            done.truncate(NLMSG_HDRLEN + 4);
+            done[..4].copy_from_slice(&20_u32.to_ne_bytes());
+            done[4..6].copy_from_slice(&NLMSG_DONE.to_ne_bytes());
+            done[16..20].fill(0);
+            done
+        } else {
+            ack(sequence, nft(kind), 0)
+        };
+        responses.push((nft(kind), vec![reply, complete]));
+    }
+    responses.push(generation_response(start + 6, generation)?);
+    Ok(responses)
 }
 
-fn release_acks(first: u32) -> Vec<Vec<u8>> {
-    [
+fn absent_snapshot(start: u32, generation: u32) -> NftResult<[(u16, Vec<Vec<u8>>); 3]> {
+    let kind = nft(NFT_MSG_GETTABLE);
+    Ok([
+        generation_response(start, generation)?,
+        (kind, vec![ack(start + 1, kind, ENOENT)]),
+        generation_response(start + 2, generation)?,
+    ])
+}
+
+#[test]
+fn lost_ack_rolls_back_only_the_exact_new_pair_with_a_generation_guard() -> NftResult<()> {
+    use crate::transport::Session;
+    let rule = CgroupRule::new(0x8080, 3, "aa")?;
+    let marker = [4; 16];
+    let before = 0x1234_5678;
+    let after = before + 1;
+    let mut responses: std::collections::VecDeque<_> = absent_snapshot(1, before)?.into();
+    responses.push_back((NFNL_MSG_BATCH_BEGIN, vec![]));
+    responses.extend(readback_snapshot(&rule, &marker, 13, after)?);
+    let release = [
         NFNL_MSG_BATCH_BEGIN,
-        nft(NFT_MSG_NEWTABLE),
-        nft(NFT_MSG_NEWCHAIN),
         nft(NFT_MSG_DELRULE),
         nft(NFT_MSG_DELCHAIN),
-        nft(NFT_MSG_NEWCHAIN),
         nft(NFT_MSG_DELRULE),
         nft(NFT_MSG_DELCHAIN),
         NFNL_MSG_BATCH_END,
     ]
     .into_iter()
-    .zip(first..)
+    .zip(20..)
     .map(|(kind, seq)| ack(seq, kind, 0))
-    .collect()
+    .collect();
+    responses.push_back((NFNL_MSG_BATCH_BEGIN, release));
+    responses.extend(absent_snapshot(26, after + 1)?);
+    let script = Script {
+        responses,
+        guards: [(before, false), (after, false)].into(),
+        pending: Default::default(),
+    };
+    let mut session = Session::new(script, 1);
+    assert_eq!(
+        session.isolate_verified(&rule, &marker),
+        Err(NftError::NoReply)
+    );
+    assert!(session.transport().responses.is_empty());
+    assert!(session.transport().guards.is_empty());
+    Ok(())
+}
+
+#[test]
+fn failed_send_and_same_name_foreign_pair_never_trigger_rollback() -> NftResult<()> {
+    use crate::transport::Session;
+    let rule = CgroupRule::new(0x8080, 3, "aa")?;
+    let marker = [4; 16];
+    let before = 0x1234_5678;
+    for rejected_send in [true, false] {
+        let mut responses: std::collections::VecDeque<_> = absent_snapshot(1, before)?.into();
+        responses.push_back((NFNL_MSG_BATCH_BEGIN, vec![]));
+        if !rejected_send {
+            responses.extend(readback_snapshot(&rule, &[9; 16], 13, before + 1)?);
+        }
+        let script = Script {
+            responses,
+            guards: [(before, rejected_send)].into(),
+            pending: Default::default(),
+        };
+        let mut session = Session::new(script, 1);
+        let expected = if rejected_send {
+            NftError::PartialSend
+        } else {
+            malformed("isolation transaction ownership inconclusive")
+        };
+        assert_eq!(session.isolate_verified(&rule, &marker), Err(expected));
+        assert!(session.transport().responses.is_empty());
+        assert!(session.transport().guards.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn release_generation_conflict_never_retries_a_same_name_replacement() -> NftResult<()> {
+    use crate::transport::Session;
+    let rule = CgroupRule::new(0x8080, 3, "aa")?;
+    let before = 0x1234_5678;
+    let mut responses: std::collections::VecDeque<_> =
+        readback_snapshot(&rule, &[4; 16], 1, before)?.into();
+    responses.push_back((NFNL_MSG_BATCH_BEGIN, vec![ack(8, NFNL_MSG_BATCH_BEGIN, 85)]));
+    responses.extend(readback_snapshot(&rule, &[9; 16], 14, before + 1)?);
+    let script = Script {
+        responses,
+        guards: [(before, false)].into(),
+        pending: Default::default(),
+    };
+    let mut session = Session::new(script, 1);
+    assert_eq!(
+        session.release_verified(&rule),
+        Err(malformed("isolation release readback inconclusive"))
+    );
+    assert!(session.transport().responses.is_empty());
+    assert!(session.transport().guards.is_empty());
+    Ok(())
 }
