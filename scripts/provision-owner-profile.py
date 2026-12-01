@@ -57,6 +57,9 @@ CONFIG_FILES = (
 STATE_DIRS = ("terminal-gateway", "terminal-launcher", "commands-gateway", "commands-launcher")
 DESTINATIONS = (*[CONFIG / name for name in CONFIG_FILES],
                 *[SYSTEM_UNITS / name for name in UNITS], GATEWAY, SENTINEL, GATEWAY_DROPIN)
+POLICY_MAX_BYTES = 1024 * 1024
+# `harw device` and the session listener trim Rust's Unicode White_Space set.
+RUST_WHITESPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
 class Refused(ValueError):
@@ -78,12 +81,8 @@ def owner_pin(report):
     rejected = report.get("rejected_lines")
     if not isinstance(devices, list) or not all(isinstance(row, dict) for row in devices):
         raise Refused("Owner identity refused: missing device list")
-    if not isinstance(rejected, list):
-        raise Refused("Owner identity refused: missing registry diagnostics")
-    for row in rejected:
-        raw = row.get("text") if isinstance(row, dict) else None
-        if not isinstance(raw, str) or PHONE in [part.strip() for part in raw.split("|", 2)[:2]]:
-            raise Refused("Owner identity refused: malformed phone registry row")
+    if rejected != []:
+        raise Refused("Owner identity refused: malformed registry rows or missing diagnostics")
     matches = [row for row in devices if PHONE in (row.get("device"), row.get("node_id"))]
     if len(matches) != 1:
         raise Refused("Owner identity refused: phone device or node is unknown or ambiguous")
@@ -94,6 +93,8 @@ def owner_pin(report):
     pin = row.get("cloud_files_fingerprint")
     if not is_hex(pin, 64) or pin == "0" * 64:
         raise Refused("Owner identity refused: no complete vetted public-key fingerprint")
+    if any(other is not row and other.get("cloud_files_fingerprint") == pin for other in devices):
+        raise Refused("Owner identity refused: phone key is also pinned to another device")
     return pin
 
 
@@ -136,17 +137,38 @@ def fingerprint_stamp(metadata):
     return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_ctime_ns
 
 
+def check_peer_pins(raw):
+    """Apply the gateway's bounded UTF-8 pin-table admission before deriving a grant."""
+    if len(raw) > POLICY_MAX_BYTES:
+        raise Refused("Owner identity refused: peer pins exceed the gateway read limit")
+    try:
+        peer_text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise Refused("Owner identity refused: peer pins are not valid UTF-8") from error
+    keys = {}
+    for line in peer_text.split("\n"):
+        line = line.strip(RUST_WHITESPACE)
+        if not line or line.startswith("#"):
+            continue
+        node, _, key = line.partition("|")
+        node = node.strip(RUST_WHITESPACE)
+        key = key.strip(RUST_WHITESPACE)
+        if not node or node in keys or re.fullmatch(r"[0-9a-fA-F]{3904}", key) is None:
+            raise Refused("Owner identity refused: malformed or ambiguous peer pins")
+        keys[node] = key.lower()
+    if PHONE not in keys:
+        raise Refused("Owner identity refused: expected exactly one ML-DSA-65 phone pin")
+    if any(node != PHONE and key == keys[PHONE] for node, key in keys.items()):
+        raise Refused("Owner identity refused: phone key is also pinned to another peer node")
+
+
 def live_pin():
     with (read_protected(GATEWAY, executable=True),
           read_protected(REGISTRY) as (_, registry),
           read_protected(PEERS) as (peers, peer_file)):
-        candidates = []
-        for line in peers:
-            node, _, key = line.strip().partition(b"|")
-            if node.strip() == PHONE.encode():
-                candidates.append(key.strip())
-        if len(candidates) != 1 or re.fullmatch(rb"[0-9a-fA-F]{3904}", candidates[0]) is None:
-            raise Refused("Owner identity refused: expected exactly one ML-DSA-65 phone pin")
+        if registry.st_size > POLICY_MAX_BYTES:
+            raise Refused("Owner identity refused: registry exceeds the gateway read limit")
+        check_peer_pins(peers.read(POLICY_MAX_BYTES + 1))
         report = subprocess.run(
             [str(GATEWAY), "--home", str(HOME), "--profile", "default", "device", "list", "--json"],
             env={"HOME": "/root", "PATH": "/usr/bin:/bin"}, cwd=HOME,

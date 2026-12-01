@@ -31,7 +31,7 @@ If the matching Sentinel was verified and installed from an earlier source revis
 
 ## Prepare and install
 
-From the reviewed checkout, use explicit grant expiry and increasing revision values. The default prepare operation reads the live installed CLI's device-list JSON and the protected pin file, verifies the candidate digests and prints the files it would install. Directory identities and the DoD owner UID appear as `null` in the preview and resolve from the provisioned paths and account at install. The tool refuses unknown, ambiguous, revoked or non-Owner identities before preparing files. It also checks for one valid phone pin and uses the CLI's full `cloud_files_fingerprint`.
+From the reviewed checkout, use explicit grant expiry and increasing revision values. The default prepare operation reads the live installed CLI's device-list JSON and the protected pin file, verifies the candidate digests and prints the files it would install. Directory identities and the DoD owner UID appear as `null` in the preview and resolve from the provisioned paths and account at install. The tool refuses malformed registry rows or malformed and duplicate-node pin rows because the gateway refuses those policies. It also refuses unknown, ambiguous, revoked or non-Owner phone identities, checks that the phone key is unique to its node, and uses the CLI's full `cloud_files_fingerprint`.
 
 ```sh
 owner_manifest=/root/harw-verification/owner-profile-candidates/provenance.json
