@@ -299,7 +299,7 @@ impl<S: NodeSigner> TranscriptWrappedSigner<S> {
         }
     }
 
-    /// Fixture signer for the service-purpose transcript profile.
+    /// Local signer for the separate service-purpose transcript profile.
     pub const fn for_service(inner: S) -> Self {
         Self {
             inner,

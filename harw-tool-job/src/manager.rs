@@ -770,6 +770,14 @@ async fn start_on_runtime(
         return Err("no job runtime is installed; jobs start only through it".to_owned());
     };
     let request = command_request(prepared, sandboxed, dir, piped);
+    if let harw_command::CommandSandbox::Workspace(workspace) = &request.sandbox
+        && workspace.requires_job_cgroup
+        && !port
+            .workspace_backend_with_job_cgroup(workspace.profile)
+            .is_some_and(|backend| backend == harw_command::BackendKind::BwrapTrampoline)
+    {
+        return Err("isolated worker requires Bubblewrap and a delegated job cgroup".to_owned());
+    }
     port.start(request).await
 }
 
@@ -1430,6 +1438,14 @@ impl JobManager {
         self.port().and_then(|port| port.workspace_backend(profile))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn workspace_backend_with_job_cgroup(
+        &self,
+        profile: harw_command::SandboxProfileName,
+    ) -> Option<harw_command::BackendKind> {
+        self.port()?.workspace_backend_with_job_cgroup(profile)
+    }
+
     /// Kennung dieser harw-Instanz (steht in `meta.json`).
     #[must_use]
     pub fn instance(&self) -> &str {
@@ -1577,7 +1593,7 @@ impl JobManager {
             return None;
         }
         let sandbox_peer = match peer_pid {
-            Some(pid) if !state.meta.executed_on_host => {
+            Some(pid) if pid != leader && !state.meta.executed_on_host => {
                 let cgroup = state.meta.job_cgroup_path()?;
                 Some(crate::procfs::IsolatedWorkerPeer::bind(pid, cgroup)?)
             }

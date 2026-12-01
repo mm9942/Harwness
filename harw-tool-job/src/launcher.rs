@@ -272,16 +272,24 @@ pub fn isolated_worker_launch(
     }
     let profile = SandboxProfileName::NoNetwork;
     let backend = manager
-        .workspace_backend(profile)
-        .filter(|backend| backend.uses_bwrap())
-        .ok_or("isolated worker requires Bubblewrap network confinement")?;
+        .workspace_backend_with_job_cgroup(profile)
+        .filter(|backend| *backend == harw_command::BackendKind::BwrapTrampoline)
+        .ok_or(
+            "isolated worker requires Bubblewrap with write confinement and a delegated cgroup",
+        )?;
     job.command.current_dir(&root);
     job.executed_on_host = false;
+    let mut sandbox = WorkspaceSandbox::new(root, profile, SandboxRequirement::Required);
+    sandbox.requires_job_cgroup = true;
+    sandbox.write_scope = Some(
+        harw_command::JobWriteScope::new(Vec::<std::path::PathBuf>::new())
+            .map_err(|error| error.to_string())?,
+    );
     Ok(PreparedLaunch {
         job,
         warnings: Vec::new(),
         sandboxed: Some(SandboxedLaunch::new(
-            WorkspaceSandbox::new(root, profile, SandboxRequirement::Required),
+            sandbox,
             ResourceRequest::default(),
             backend,
         )),

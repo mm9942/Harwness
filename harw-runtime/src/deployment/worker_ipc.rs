@@ -138,6 +138,30 @@ impl WorkerIpcOperation {
         self.process.while_live(|| ()).ok_or_else(retired)
     }
 
+    /// Persists an admitted worker protocol's ready milestone in container custody.
+    ///
+    /// # Errors
+    /// The attempt has retired or its receipt could not be written.
+    pub fn record_protocol_ready(&self) -> io::Result<()> {
+        self.admit()?;
+        if let OwnedWorker::Container(worker) = &self.process {
+            worker.record_authenticated().map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    /// Persists handoff after the broker accepts a valid terminal worker frame.
+    ///
+    /// # Errors
+    /// The attempt has retired or its receipt could not be written.
+    pub fn record_protocol_handoff(&self) -> io::Result<()> {
+        self.admit()?;
+        if let OwnedWorker::Container(worker) = &self.process {
+            worker.record_handoff().map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     fn check_deadline(&self) -> io::Result<()> {
         if self.cancel.is_cancelled() || Instant::now() >= self.expires_at {
             return Err(retired());
@@ -315,11 +339,6 @@ impl AdmittedWorkerIpc {
         {
             return Err(refused("workload IPC authorization ended during setup"));
         }
-        if let OwnedWorker::Container(worker) = &process {
-            worker
-                .record_authenticated()
-                .map_err(|error| refused(error.to_string()))?;
-        }
         Ok(Self {
             channel: WorkerIpcChannel {
                 transport,
@@ -369,14 +388,7 @@ impl AdmittedWorkerIpc {
             () = cancel.cancelled() => Err(refused("workload IPC cancelled")),
             () = process.revoked() => Err(refused("workload IPC job no longer runs")),
             () = tokio::time::sleep_until(expires_at) => Err(refused("workload IPC expired")),
-            result = async { handler(&mut channel, state).await } => {
-                let result = result.map_err(|error| refused(error.to_string()))?;
-                if let OwnedWorker::Container(worker) = &process {
-                    channel.admit_operation().map_err(|error| refused(error.to_string()))?;
-                    worker.record_handoff().map_err(|error| refused(error.to_string()))?;
-                }
-                Ok(result)
-            },
+            result = async { handler(&mut channel, state).await } => result.map_err(|error| refused(error.to_string())),
         }
     }
 }

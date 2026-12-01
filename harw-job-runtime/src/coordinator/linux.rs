@@ -545,12 +545,17 @@ fn chain_plans(
     cgroup: Option<ChainCgroup<'_>>,
     resource_limits: EnforcementState,
 ) -> Result<ChainPlans, RuntimeError> {
-    // A write scope narrows the workspace inside the namespace, through
-    // Landlock: bwrap binds the workspace as a whole (it cannot bind a
-    // read-write path below a read-only workspace), so the namespace layer
-    // gets the profile policy and the inner policy the scoped one.
+    // A nonempty scope narrows the writable bind with Landlock rules.
+    // An empty scope can also make the workspace bind read-only because
+    // it has no writable paths beneath it.
     let scoped = scoped_policy(spec, workspace_root)?;
-    let policy = policy_for(spec.sandbox_profile, workspace_root);
+    let policy = scoped
+        .as_ref()
+        .filter(|scoped| scoped.writes.is_empty())
+        .map_or_else(
+            || policy_for(spec.sandbox_profile, workspace_root),
+            |scoped| scoped.policy.clone(),
+        );
     let plan = bwrap
         .plan_with_trampoline(spec, &policy, workspace_root, mount)
         .map_err(bwrap_error)?;
@@ -4111,6 +4116,31 @@ mod chain_tests {
             .sandbox
             .as_ref()
             .ok_or(TestError::Missing("inner sandbox"))
+    }
+
+    #[test]
+    fn empty_write_scope_mounts_worker_artifacts_read_only() -> TestResult {
+        let scene = scene()?;
+        let mount = TrampolineMount {
+            exec_path: PathBuf::from(TRAMPOLINE),
+            attempt_dir: scene.plans.join("a1"),
+        };
+        let spec = scoped("true", &[])?;
+        let chain = chain_plans(&bwrap(), &mount, &spec, &scene.workspace, None, S::Enforced)
+            .map_err(ctx("chain plans"))?;
+        let workspace = scene.workspace.to_string_lossy();
+        assert!(has_triple(
+            &chain.outer.args,
+            ["--ro-bind", &workspace, &workspace]
+        ));
+        assert!(!has_triple(
+            &chain.outer.args,
+            ["--bind", &workspace, &workspace]
+        ));
+        let policy = inner_policy(&chain)?;
+        assert!(policy.filesystem.exec.contains(&scene.workspace));
+        assert!(!policy.filesystem.read_write.contains(&scene.workspace));
+        Ok(())
     }
 
     #[test]

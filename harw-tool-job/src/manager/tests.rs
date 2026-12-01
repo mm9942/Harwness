@@ -430,6 +430,68 @@ async fn worker_ipc_revocation_wakes_immediately_while_child_ignores_term() -> T
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn isolated_worker_refuses_bwrap_without_delegation_before_start() -> TestResult {
+    use harw_command::{
+        BackendKind, CommandPort, CommandRequest, RunFuture, SandboxProfileName, StartFuture,
+    };
+
+    #[derive(Debug, Default)]
+    struct NoDelegation {
+        start_calls: AtomicUsize,
+    }
+
+    impl CommandPort for NoDelegation {
+        fn run(&self, _: CommandRequest, _: harw_types::cancel::CancelToken) -> RunFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+
+        fn start(&self, _: CommandRequest) -> StartFuture<'_> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("fixture intercepts any attempted process start".to_owned()) })
+        }
+
+        fn workspace_backend(&self, _: SandboxProfileName) -> Option<BackendKind> {
+            Some(BackendKind::BwrapTrampoline)
+        }
+    }
+
+    let home = tempfile::tempdir().map_err(ctx("fixture home"))?;
+    let workspace = tempfile::tempdir().map_err(ctx("fixture workspace"))?;
+    let port = Arc::new(NoDelegation::default());
+    let manager = JobManager::with_command_port(
+        JobManagerConfig::new(home.path()),
+        Arc::new(crate::NoopNotifier),
+        port.clone(),
+    )
+    .map_err(ctx("job manager"))?;
+    let prepared = PreparedJob {
+        command: tokio::process::Command::new("/bin/true"),
+        executed_on_host: true,
+        env_cleared: true,
+    };
+    let error = match crate::launcher::isolated_worker_launch(&manager, prepared, workspace.path())
+    {
+        Ok(launch) => {
+            let _result = manager
+                .start_piped_launch_with_origin(
+                    request("worker", "owner", &[]),
+                    launch,
+                    DEFAULT_MAX_PIPED_LINE_BYTES,
+                    JobOrigin::agent_child("child"),
+                )
+                .await;
+            None
+        }
+        Err(error) => Some(error),
+    };
+    assert_eq!(port.start_calls.load(Ordering::SeqCst), 0);
+    assert!(error.is_some_and(|error| error.contains("delegated cgroup")));
+    assert!(manager.list(Caller::Agent("owner")).is_empty());
+    Ok(())
+}
+
 /// W20-A: a piped start with [`JobOrigin::agent_child`] (the job child
 /// backend's path) records `AgentChild` in `meta.json` and in `Started`;
 /// the R18 tool fields stay empty.

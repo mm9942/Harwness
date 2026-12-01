@@ -18,7 +18,7 @@ use tokio::net::UnixStream;
 use crate::{
     AuthenticatedPeer, LocalNode, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, NodeIdentity,
     NodeSigner, NodeTransportClient, NodeTransportServer, PinnedPeers, ServerOptions, SignFuture,
-    SignerError, TransportError,
+    SignerError, TranscriptWrappedSigner, TranscriptWrappedVerifier, TransportError,
 };
 
 const MAX_HANDSHAKE: Duration = Duration::from_secs(8);
@@ -110,7 +110,7 @@ impl WorkloadIpcIdentity {
                 public_key: public_key.to_vec(),
                 key_ref: "ephemeral-workload-ipc".to_owned(),
             },
-            Arc::new(WorkloadSigner(key)),
+            Arc::new(TranscriptWrappedSigner::for_service(WorkloadSigner(key))),
         );
         Ok(Self {
             local,
@@ -133,7 +133,7 @@ impl WorkloadIpcIdentity {
         expected: KernelPeer,
         pin: &WorkloadIpcPin,
         timeout: Duration,
-    ) -> Result<PinnedPeers, WorkloadIpcError> {
+    ) -> Result<TranscriptWrappedVerifier<PinnedPeers>, WorkloadIpcError> {
         if timeout.is_zero() || timeout > MAX_HANDSHAKE {
             return Err(WorkloadIpcError::Deadline);
         }
@@ -145,14 +145,17 @@ impl WorkloadIpcIdentity {
         self.pinned_peer(pin)
     }
 
-    fn pinned_peer(&self, pin: &WorkloadIpcPin) -> Result<PinnedPeers, WorkloadIpcError> {
+    fn pinned_peer(
+        &self,
+        pin: &WorkloadIpcPin,
+    ) -> Result<TranscriptWrappedVerifier<PinnedPeers>, WorkloadIpcError> {
         if self.pin.node_id == pin.node_id || self.pin.public_key == pin.public_key {
             return Err(WorkloadIpcError::Pin);
         }
         let mut pins = PinnedPeers::new();
         pins.pin(pin.node_id.clone(), pin.public_key.to_vec())
             .map_err(|_| WorkloadIpcError::Pin)?;
-        Ok(pins)
+        Ok(TranscriptWrappedVerifier::for_service(pins))
     }
 
     /// Admits the exact provisioned worker to the broker over its Unix socket.
@@ -305,6 +308,25 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn workload_key_proof_binds_service_transcript_purpose() -> TestResult {
+        use crate::NodeVerifier as _;
+        let node = NodeId::try_from_str("workload-purpose-test")?;
+        let identity = WorkloadIpcIdentity::generate(node.clone())?;
+        let raw = [crate::handshake::TRANSCRIPT_DOMAIN, b"purpose-fixture"].concat();
+        let signature = identity.local.signer.sign(&raw).await?;
+        let mut pins = PinnedPeers::new();
+        pins.pin(node.clone(), identity.pin().public_key.to_vec())?;
+        assert!(pins.verify(&node, &raw, &signature).is_err());
+        assert!(
+            TranscriptWrappedVerifier::new(pins.clone())
+                .verify(&node, &raw, &signature)
+                .is_err()
+        );
+        TranscriptWrappedVerifier::for_service(pins).verify(&node, &raw, &signature)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn encrypted_workload_ipc_checks_peer_process_and_ephemeral_pin() -> TestResult {
