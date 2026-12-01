@@ -182,14 +182,19 @@ async fn drive_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // A task can observe a transient admission denial which never resolves
-    // the external retirement future. The first such denial ends this carrier.
-    let (denial_tx, mut denials) = mpsc::channel(1);
+    // A task can observe a transient denial without resolving the external
+    // retirement future. Latch it for the driver and its other detached tasks.
+    let (denial_tx, mut denials) = watch::channel(None);
     let mut shutdown = std::pin::pin!(async {
         tokio::select! {
             biased;
             reason = shutdown => reason,
-            Some(reason) = denials.recv() => reason,
+            reason = async {
+                let Ok(reason) = denials.wait_for(Option::is_some).await else {
+                    return CloseReason::Draining;
+                };
+                reason.unwrap_or(CloseReason::Draining)
+            } => reason,
         }
     });
     let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
@@ -404,7 +409,7 @@ fn admit_request(
     limits: &WsLimits,
     in_flight: &Arc<Semaphore>,
     done_tx: &mpsc::Sender<Finished>,
-    denial_tx: &mpsc::Sender<CloseReason>,
+    denial_tx: &watch::Sender<Option<CloseReason>>,
     in_flight_ids: &mut HashSet<String>,
     hello_pending: &mut Option<String>,
     hello_done: bool,
@@ -460,9 +465,8 @@ fn admit_request(
     let admission = admission.cloned();
     tokio::spawn(async move {
         if let Some(scope) = &admission
-            && let Err(reason) = scope.admit_request()
+            && !admit_detached(&denial_tx, || scope.admit_request())
         {
-            let _ = denial_tx.try_send(reason);
             return;
         }
         // After the operation enters its domain owner, it keeps that owner's
@@ -470,9 +474,8 @@ fn admit_request(
         let dispatched = dispatch_ports(&ports, granted, request).await;
         let Ok(delivery) = done_tx.reserve().await else { return };
         if let Some(scope) = &admission
-            && let Err(reason) = scope.admit_reply()
+            && !admit_detached(&denial_tx, || scope.admit_reply())
         {
-            let _ = denial_tx.try_send(reason);
             return;
         }
         // Detach of an unknown session still answers; the writer ignores it.
@@ -483,6 +486,28 @@ fn admit_request(
         drop(permit);
     });
     None
+}
+
+fn admit_detached(
+    retirement: &watch::Sender<Option<CloseReason>>,
+    check: impl FnOnce() -> Result<(), CloseReason>,
+) -> bool {
+    if retirement.borrow().is_some() {
+        return false;
+    }
+    match check() {
+        Ok(()) => retirement.borrow().is_none(),
+        Err(reason) => {
+            retirement.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(reason);
+                true
+            });
+            false
+        }
+    }
 }
 
 /// Forward frames of one attachment into the shared outbound channel. Each
