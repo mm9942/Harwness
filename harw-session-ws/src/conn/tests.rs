@@ -51,6 +51,7 @@ struct FakePort {
     sources: Mutex<Vec<mpsc::Receiver<FrameEnvelope>>>,
     release: Arc<Notify>,
     hello_caps: ClientCaps,
+    hellos: AtomicUsize,
     creates: AtomicUsize,
     file_pulls: AtomicUsize,
 }
@@ -69,6 +70,7 @@ fn summary(session_id: SessionId) -> SessionSummary {
 
 impl SessionPort for FakePort {
     fn hello(&self, params: HelloParams) -> PortFuture<'_, HelloAck> {
+        self.hellos.fetch_add(1, Ordering::Release);
         Box::pin(async move {
             Ok(HelloAck {
                 wire_minor: params.wire_minor,
@@ -181,6 +183,7 @@ async fn harness(limits: WsLimits, attachments: usize, capacity: usize) -> Harne
         sources: Mutex::new(receivers),
         release: Arc::clone(&release),
         hello_caps: ClientCaps::OPERATE,
+        hellos: AtomicUsize::new(0),
         creates: AtomicUsize::new(0),
         file_pulls: AtomicUsize::new(0),
     });
@@ -605,6 +608,7 @@ async fn r18_methods_follow_the_caps_granted_at_hello() -> TestResult {
             sources: Mutex::new(Vec::new()),
             release: Arc::new(Notify::new()),
             hello_caps: caps,
+            hellos: AtomicUsize::new(0),
             creates: AtomicUsize::new(0),
             file_pulls: AtomicUsize::new(0),
         });
@@ -692,6 +696,7 @@ async fn queued_dispatch_checks_exact_admission_before_first_effect() -> TestRes
         sources: Mutex::new(Vec::new()),
         release: Arc::new(Notify::new()),
         hello_caps: ClientCaps::OPERATE,
+        hellos: AtomicUsize::new(0),
         creates: AtomicUsize::new(0),
         file_pulls: AtomicUsize::new(0),
     });
@@ -780,26 +785,40 @@ async fn transient_denial_of_queued_hello_ends_the_driver_and_its_request_ids() 
         sources: Mutex::new(Vec::new()),
         release: Arc::new(Notify::new()),
         hello_caps: ClientCaps::OPERATE,
+        hellos: AtomicUsize::new(0),
         creates: AtomicUsize::new(0),
         file_pulls: AtomicUsize::new(0),
     });
     let server = tokio::spawn(super::serve_admitted_connection_until(
-        server, Ports::session_only(port), WsLimits::default(), gate.clone(),
+        server,
+        Ports::session_only(port),
+        WsLimits::default(),
+        gate.clone(),
         move |_| {
             initial_handoff.disabled.store(true, Ordering::Release);
             true
         },
     ));
-    client.send(request("same-id", METHOD_SESSION_HELLO, serde_json::json!({
-        "client_label": "transient denial fixture", "wire_minor": 1, "features": [],
-    }))?).await?;
-    let message = tokio::time::timeout(Duration::from_secs(2), client.next()).await?
+    client
+        .send(request(
+            "same-id",
+            METHOD_SESSION_HELLO,
+            serde_json::json!({
+                "client_label": "transient denial fixture", "wire_minor": 1, "features": [],
+            }),
+        )?)
+        .await?;
+    let message = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await?
         .ok_or("driver abandoned the hello without ending the carrier")??;
     assert!(matches!(message, Message::Close(Some(frame))
         if u16::from(frame.code) == CloseReason::Draining.code()));
     assert_eq!(gate.denials.load(Ordering::Acquire), 1);
     assert!(!gate.disabled.load(Ordering::Acquire));
-    assert!(matches!(server.await?, ConnectionEnd::Closed(CloseReason::Draining)));
+    assert!(matches!(
+        server.await?,
+        ConnectionEnd::Closed(CloseReason::Draining)
+    ));
     Ok(())
 }
 
@@ -811,6 +830,7 @@ async fn first_detached_denial_fences_all_other_queued_effects() -> TestResult {
         sources: Mutex::new(Vec::new()),
         release: Arc::new(Notify::new()),
         hello_caps: ClientCaps::OPERATE,
+        hellos: AtomicUsize::new(0),
         creates: AtomicUsize::new(0),
         file_pulls: AtomicUsize::new(0),
     });
@@ -828,8 +848,17 @@ async fn first_detached_denial_fences_all_other_queued_effects() -> TestResult {
                 method: harw_protocol::methods::METHOD_SESSION_CREATE.into(),
                 params: serde_json::to_value(CreateParams::default())?,
             },
-            &ports, ClientCaps::OPERATE, &WsLimits::default(), &in_flight, &done_tx,
-            &denial_tx, &mut ids, &mut None, true, 0, Some(&admission),
+            &ports,
+            ClientCaps::OPERATE,
+            &WsLimits::default(),
+            &in_flight,
+            &done_tx,
+            &denial_tx,
+            &mut ids,
+            &mut None,
+            true,
+            0,
+            Some(&admission),
         );
         assert!(outcome.is_none());
     }
@@ -840,7 +869,8 @@ async fn first_detached_denial_fences_all_other_queued_effects() -> TestResult {
     // the denial and restores the external enabled bit. No driver consumes
     // retirement until after both tasks have had a chance to dispatch.
     gate.disabled.store(true, Ordering::Release);
-    let _finished = tokio::time::timeout(Duration::from_secs(2), in_flight.acquire_many(2)).await??;
+    let _finished =
+        tokio::time::timeout(Duration::from_secs(2), in_flight.acquire_many(2)).await??;
     assert!(!gate.disabled.load(Ordering::Acquire));
     assert_eq!(gate.denials.load(Ordering::Acquire), 1);
     assert_eq!(*denials.borrow(), Some(CloseReason::Draining));
@@ -859,6 +889,7 @@ async fn transient_denial_after_reply_reservation_discards_all_waiting_replies()
         sources: Mutex::new(Vec::new()),
         release: Arc::new(Notify::new()),
         hello_caps: ClientCaps::OPERATE,
+        hellos: AtomicUsize::new(0),
         creates: AtomicUsize::new(0),
         file_pulls: AtomicUsize::new(0),
     });
@@ -867,16 +898,28 @@ async fn transient_denial_after_reply_reservation_discards_all_waiting_replies()
     let (done_tx, mut done_rx) = mpsc::channel(1);
     let (denial_tx, denials) = watch::channel(None);
     let mut ids = std::collections::HashSet::new();
-    done_tx.send(super::Finished {
-        request_id: "already-buffered".into(),
-        dispatched: Dispatched::Response(crate::codec::ok_response("already-buffered".into(), serde_json::Value::Null)),
-    }).await.map_err(|_| "fixture response queue closed")?;
+    done_tx
+        .send(super::Finished {
+            request_id: "already-buffered".into(),
+            dispatched: Dispatched::Response(crate::codec::ok_response(
+                "already-buffered".into(),
+                serde_json::Value::Null,
+            )),
+        })
+        .await
+        .map_err(|_| "fixture response queue closed")?;
 
     for (id, method, params) in [
-        ("pull", harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK,
-            serde_json::json!({"ticket": "fixture-ticket", "offset": 0})),
-        ("create", harw_protocol::methods::METHOD_SESSION_CREATE,
-            serde_json::to_value(CreateParams::default())?),
+        (
+            "pull",
+            harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK,
+            serde_json::json!({"ticket": "fixture-ticket", "offset": 0}),
+        ),
+        (
+            "create",
+            harw_protocol::methods::METHOD_SESSION_CREATE,
+            serde_json::to_value(CreateParams::default())?,
+        ),
     ] {
         let outcome = super::admit_request(
             RequestEnvelope {
@@ -886,8 +929,17 @@ async fn transient_denial_after_reply_reservation_discards_all_waiting_replies()
                 method: method.into(),
                 params,
             },
-            &ports, ClientCaps::OPERATE, &WsLimits::default(), &in_flight, &done_tx,
-            &denial_tx, &mut ids, &mut None, true, 0, Some(&admission),
+            &ports,
+            ClientCaps::OPERATE,
+            &WsLimits::default(),
+            &in_flight,
+            &done_tx,
+            &denial_tx,
+            &mut ids,
+            &mut None,
+            true,
+            0,
+            Some(&admission),
         );
         assert!(outcome.is_none());
         tokio::time::timeout(Duration::from_secs(2), gate.checked.notified()).await?;
@@ -902,11 +954,15 @@ async fn transient_denial_after_reply_reservation_discards_all_waiting_replies()
     assert!(matches!(done_rx.recv().await, Some(done) if done.request_id == "already-buffered"));
     // Both deliveries have a chance to take the queue slot. Only the first
     // observes the disabled bit, which is restored before the next admission.
-    let _finished = tokio::time::timeout(Duration::from_secs(2), in_flight.acquire_many(2)).await??;
+    let _finished =
+        tokio::time::timeout(Duration::from_secs(2), in_flight.acquire_many(2)).await??;
     assert!(!gate.disabled.load(Ordering::Acquire));
     assert_eq!(gate.denials.load(Ordering::Acquire), 1);
     assert_eq!(*denials.borrow(), Some(CloseReason::Draining));
-    assert!(done_rx.try_recv().is_err(), "no private result may enter the writer queue");
+    assert!(
+        done_rx.try_recv().is_err(),
+        "no private result may enter the writer queue"
+    );
     Ok(())
 }
 
@@ -945,4 +1001,136 @@ async fn retirement_stops_a_private_reply_already_blocked_on_io() -> TestResult 
     drop(server);
     assert!(!matches!(client.next().await, Some(Ok(Message::Text(_)))));
     Ok(())
+}
+
+/// A temporary synchronous denial restores the next authority check, while
+/// the carrier's permanent retirement future deliberately remains pending.
+struct DriverDenial {
+    deny_reply: bool,
+    requests: AtomicUsize,
+    all_tasks_dropped: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl super::ConnectionAdmission for DriverDenial {
+    fn admit_request(&self) -> Result<(), CloseReason> {
+        let previous = self.requests.fetch_add(1, Ordering::AcqRel);
+        if !self.deny_reply && previous == 1 {
+            Err(CloseReason::Draining)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn admit_reply(&self) -> Result<(), CloseReason> {
+        if self.deny_reply {
+            Err(CloseReason::Draining)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn retired(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CloseReason> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+impl Drop for DriverDenial {
+    fn drop(&mut self) {
+        if let Some(done) = self.all_tasks_dropped.take() {
+            let _ = done.send(());
+        }
+    }
+}
+
+async fn driver_denial_fences_queued_hello(deny_reply: bool) -> TestResult {
+    use std::future::{Future as _, poll_fn};
+    use std::task::Poll;
+
+    // Both inbound requests fit before the server starts; its close frame
+    // cannot flush into the separately bounded, unread one-byte output.
+    let (client_write, server_read) = tokio::io::duplex(8192);
+    let (server_write, client_read) = tokio::io::duplex(1);
+    let mut client = WebSocketStream::from_raw_socket(
+        tokio::io::join(client_read, client_write),
+        Role::Client,
+        None,
+    )
+    .await;
+    let server = WebSocketStream::from_raw_socket(
+        tokio::io::join(server_read, server_write),
+        Role::Server,
+        None,
+    )
+    .await;
+    client
+        .send(request(
+            "queued-hello",
+            METHOD_SESSION_HELLO,
+            serde_json::json!({
+                "client_label": "driver denial fixture", "wire_minor": 1, "features": [],
+            }),
+        )?)
+        .await?;
+    client
+        .send(request(
+            "denied-by-driver",
+            "fixture.denied",
+            serde_json::Value::Null,
+        )?)
+        .await?;
+    let port = Arc::new(FakePort {
+        sources: Mutex::new(Vec::new()),
+        release: Arc::new(Notify::new()),
+        hello_caps: ClientCaps::OPERATE,
+        hellos: AtomicUsize::new(0),
+        creates: AtomicUsize::new(0),
+        file_pulls: AtomicUsize::new(0),
+    });
+    let (tasks_dropped, dropped) = tokio::sync::oneshot::channel();
+    {
+        let mut driver = std::pin::pin!(super::serve_admitted_connection_until(
+            server,
+            Ports::session_only(port.clone()),
+            WsLimits::default(),
+            Arc::new(DriverDenial {
+                deny_reply,
+                requests: AtomicUsize::new(0),
+                all_tasks_dropped: Some(tasks_dropped),
+            }),
+            |method| method == METHOD_SESSION_HELLO,
+        ));
+        // Polling the actual driver once queues hello, then observes the
+        // second request's synchronous denial before detached dispatch runs.
+        let first = poll_fn(|cx| Poll::Ready(driver.as_mut().poll(cx))).await;
+        if deny_reply {
+            assert!(matches!(
+                first,
+                Poll::Ready(ConnectionEnd::Closed(CloseReason::Draining))
+            ));
+        } else {
+            assert!(first.is_pending(), "the close frame must be backpressured");
+        }
+        assert_eq!(port.hellos.load(Ordering::Acquire), 0);
+    }
+    // No scheduling sleeps: the final admission owner drops only after the
+    // detached task has either dispatched or observed sticky retirement.
+    tokio::time::timeout(Duration::from_secs(2), dropped).await??;
+    assert_eq!(
+        port.hellos.load(Ordering::Acquire),
+        0,
+        "a queued domain effect started after the driver denied this carrier"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn driver_request_denial_fences_effects_while_close_is_blocked() -> TestResult {
+    driver_denial_fences_queued_hello(false).await
+}
+
+#[tokio::test]
+async fn driver_reply_denial_fences_effects_after_writer_exits() -> TestResult {
+    driver_denial_fences_queued_hello(true).await
 }
