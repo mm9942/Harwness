@@ -17,7 +17,9 @@
 //! - Sperrliste: `.env*`, `*.pem`, `*.key`, `id_*` sowie alles unter `.git/`
 //!   (geprüft auf dem getippten *und* dem aufgelösten Pfad, damit ein
 //!   harmlos benannter Symlink auf `.env` nicht durchrutscht).
-//! - Binärdateien (NUL-Byte) und ungültiges UTF-8 werden abgelehnt.
+//! - Schnappschüsse lesen relativ zum geöffneten Projektverzeichnis, ohne
+//!   beim Öffnen Symlinks zu folgen. Reguläre Dateien mit mehreren Hardlinks
+//!   werden abgelehnt, ebenso Binärdateien und ungültiges UTF-8.
 //! - Größen- und Anzahlgrenzen aus [`MentionLimits`].
 //!
 //! Alle Ablehnungen tragen einen deutschen Grund und landen in
@@ -186,6 +188,20 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
         }
     };
 
+    let root_dir = match open_snapshot_root(&canonical_root) {
+        Ok(dir) => dir,
+        Err(error) => {
+            for token in tokens {
+                if looks_like_path(token) {
+                    out.rejected.push((
+                        token.to_owned(),
+                        format!("Projektwurzel nicht sicher zu öffnen: {error}"),
+                    ));
+                }
+            }
+            return out;
+        }
+    };
     let mut total_bytes = 0usize;
     let mut snapshots = Vec::new();
     for token in tokens {
@@ -210,7 +226,8 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
             ));
             continue;
         }
-        let content = match read_text_capped(&resolved.canonical, limits.max_file_bytes) {
+        let content = match snapshot_text(&root_dir, &resolved.relative_path, limits.max_file_bytes)
+        {
             Ok(content) => content,
             Err(reason) => {
                 out.rejected.push((token.to_owned(), reason));
@@ -315,6 +332,7 @@ pub(crate) fn scan_mention_candidates(root: &Path, cap: usize) -> Vec<String> {
 /// Erfolgreich aufgelöste Datei.
 struct ResolvedFile {
     canonical: PathBuf,
+    relative_path: PathBuf,
     /// Pfad relativ zur kanonischen Wurzel, `/`-getrennt.
     relative: String,
 }
@@ -394,6 +412,7 @@ fn resolve_file(token: &str, canonical_root: &Path) -> Result<ResolvedFile, Reso
     if !metadata.is_file() {
         return Err(ResolveError::NotRegularFile);
     }
+    let relative_path = relative.to_path_buf();
     let relative = relative
         .components()
         .filter_map(|component| match component {
@@ -404,6 +423,7 @@ fn resolve_file(token: &str, canonical_root: &Path) -> Result<ResolvedFile, Reso
         .join("/");
     Ok(ResolvedFile {
         canonical,
+        relative_path,
         relative,
     })
 }
@@ -433,9 +453,56 @@ fn is_denied_name(name: &str) -> bool {
         || lower.starts_with("id_")
 }
 
-/// Liest höchstens `max_bytes + 1` Bytes und prüft Größe, NUL-Bytes und UTF-8.
-fn read_text_capped(path: &Path, max_bytes: usize) -> Result<String, String> {
-    let file = fs::File::open(path).map_err(|error| format!("nicht lesbar: {error}"))?;
+#[cfg(unix)]
+fn open_snapshot_root(canonical_root: &Path) -> std::io::Result<fs::File> {
+    use harw_fsutil::{OpenMode, open_beneath, open_dir_nofollow};
+    let system_root = Path::new("/");
+    let relative = canonical_root.strip_prefix(system_root).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "ungültige Projektwurzel")
+    })?;
+    let system_dir = open_dir_nofollow(system_root)?;
+    let relative = if relative.as_os_str().is_empty() { Path::new(".") } else { relative };
+    let root = open_beneath(&system_dir, relative, OpenMode::read_only())?;
+    if !root.metadata()?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput, "Projektwurzel ist kein Verzeichnis",
+        ));
+    }
+    Ok(root)
+}
+
+#[cfg(not(unix))]
+fn open_snapshot_root(_canonical_root: &Path) -> std::io::Result<fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "sichere Dateianhänge werden auf dieser Plattform nicht unterstützt",
+    ))
+}
+
+#[cfg(unix)]
+fn open_snapshot_file(root: &fs::File, relative: &Path) -> std::io::Result<fs::File> {
+    use harw_fsutil::{OpenMode, open_beneath};
+    use std::os::unix::fs::MetadataExt;
+    let file = open_beneath(root, relative, OpenMode::read_only())?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "keine reguläre Datei mit genau einem Hardlink",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_snapshot_file(_root: &fs::File, _relative: &Path) -> std::io::Result<fs::File> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Liest höchstens `max_bytes + 1` Bytes vom tatsächlich geöffneten Deskriptor.
+fn snapshot_text(root: &fs::File, relative: &Path, max_bytes: usize) -> Result<String, String> {
+    let file = open_snapshot_file(root, relative)
+        .map_err(|error| format!("nicht sicher lesbar: {error}"))?;
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);

@@ -633,6 +633,7 @@ pub struct Assembly<S> {
     // final nach `FragmentLabel`, damit die Ausgabe unabhängig von der
     // Reihenfolge ist, in der die Stufen sie entdeckt haben.
     omissions: Vec<(FragmentLabel, OmissionReason)>,
+    omitted_facts: Vec<crate::context_ledger_hook::OmittedFragment>,
     // Nur ab `Budgeted` aussagekräftig; `0` in `Gathered`/`Admitted`.
     spent: CostEstimate,
     _state: PhantomData<S>,
@@ -703,6 +704,7 @@ impl Assembly<Gathered> {
                 .map(|fragment| (with_cost_floor(fragment), false))
                 .collect(),
             omissions: Vec::new(),
+            omitted_facts: Vec::new(),
             spent: CostEstimate(0),
             _state: PhantomData,
         }
@@ -783,11 +785,16 @@ impl Assembly<Gathered> {
         ceiling: &ContextCeiling,
     ) -> Result<Assembly<Admitted>, ContextAssemblyError> {
         let mut omissions = self.omissions;
+        let mut omitted_facts = self.omitted_facts;
 
         // Stufe 1: `exclude` gewinnt fail-closed vor `must_include`.
         let mut survivors: Vec<Fragment> = Vec::new();
         for (fragment, _) in self.entries {
             if is_excluded(&fragment) {
+                omitted_facts.push(crate::context_ledger_hook::OmittedFragment::new(
+                    &fragment,
+                    OmissionReason::ExcludedByProgram,
+                ));
                 omissions.push((fragment.label, OmissionReason::ExcludedByProgram));
             } else {
                 survivors.push(fragment);
@@ -817,6 +824,10 @@ impl Assembly<Gathered> {
             let mut group = group.into_iter();
             if let Some(winner) = group.next() {
                 for loser in group {
+                    omitted_facts.push(crate::context_ledger_hook::OmittedFragment::new(
+                        &loser,
+                        OmissionReason::Superseded,
+                    ));
                     omissions.push((loser.label, OmissionReason::Superseded));
                 }
                 deduped.push(winner);
@@ -836,6 +847,10 @@ impl Assembly<Gathered> {
                             violation,
                         });
                     }
+                    omitted_facts.push(crate::context_ledger_hook::OmittedFragment::new(
+                        &fragment,
+                        OmissionReason::BelowCeiling,
+                    ));
                     omissions.push((fragment.label, OmissionReason::BelowCeiling));
                 }
             }
@@ -844,6 +859,7 @@ impl Assembly<Gathered> {
         Ok(Assembly {
             entries: admitted,
             omissions,
+            omitted_facts,
             spent: CostEstimate(0),
             _state: PhantomData,
         })
@@ -930,6 +946,7 @@ impl Assembly<Admitted> {
         let mut total_spent: u32 = 0;
         let mut included: Vec<(Fragment, bool)> = Vec::new();
         let mut omissions = self.omissions;
+        let mut omitted_facts = self.omitted_facts;
 
         for (fragment, is_must_include) in entries {
             let cost = fragment.cost.0;
@@ -970,6 +987,10 @@ impl Assembly<Admitted> {
                     remaining,
                 });
             } else {
+                omitted_facts.push(crate::context_ledger_hook::OmittedFragment::new(
+                    &fragment,
+                    OmissionReason::OverBudget,
+                ));
                 omissions.push((fragment.label, OmissionReason::OverBudget));
             }
         }
@@ -977,6 +998,7 @@ impl Assembly<Admitted> {
         Ok(Assembly {
             entries: included,
             omissions,
+            omitted_facts,
             spent: CostEstimate(total_spent),
             _state: PhantomData,
         })
@@ -1027,6 +1049,12 @@ impl Assembly<Budgeted> {
     /// ```
     #[must_use]
     pub fn render(self) -> ContextAssemblyV2 {
+        self.render_with_omitted_facts().0
+    }
+
+    pub(crate) fn render_with_omitted_facts(
+        self,
+    ) -> (ContextAssemblyV2, Vec<crate::context_ledger_hook::OmittedFragment>) {
         let mut by_section: BTreeMap<SectionName, Vec<Fragment>> = BTreeMap::new();
         for (fragment, _) in self.entries {
             by_section
@@ -1042,11 +1070,14 @@ impl Assembly<Budgeted> {
         let mut omissions = self.omissions;
         omissions.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
 
-        ContextAssemblyV2 {
-            sections,
-            omissions,
-            spent: self.spent,
-        }
+        (
+            ContextAssemblyV2 {
+                sections,
+                omissions,
+                spent: self.spent,
+            },
+            self.omitted_facts,
+        )
     }
 }
 

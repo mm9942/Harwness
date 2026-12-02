@@ -62,6 +62,31 @@ impl FragmentFacts {
     }
 }
 
+/// Exact, in-memory omission attribution. Neither a fragment body nor its
+/// digest is ever persisted in the request ledger.
+pub(crate) struct OmittedFragment {
+    facts: FragmentFacts,
+    reason: harw_context::OmissionReason,
+}
+
+impl OmittedFragment {
+    pub(crate) fn new(fragment: &Fragment, reason: harw_context::OmissionReason) -> Self {
+        Self {
+            facts: FragmentFacts::from_fragment(fragment),
+            reason,
+        }
+    }
+}
+
+pub(crate) fn omission_reason_slug(reason: &harw_context::OmissionReason) -> &'static str {
+    match reason {
+        harw_context::OmissionReason::OverBudget => "over-budget",
+        harw_context::OmissionReason::BelowCeiling => "below-ceiling",
+        harw_context::OmissionReason::ExcludedByProgram => "excluded-by-program",
+        harw_context::OmissionReason::Superseded => "superseded",
+    }
+}
+
 /// Merkt sich die Fakten der gesammelten Fragmente, bevor die Montage sie
 /// verbraucht.
 pub(crate) fn snapshot(fragments: &[Fragment]) -> Vec<FragmentFacts> {
@@ -76,6 +101,7 @@ pub(crate) fn entries_for_turn(
     facts: &[FragmentFacts],
     assembly: &ContextAssembly,
     selected: Option<&[FragmentFacts]>,
+    exact_omissions: Option<&[OmittedFragment]>,
 ) -> Vec<LedgerEntry> {
     let omitted: HashSet<&str> = assembly
         .omitted_fragment_labels
@@ -83,6 +109,7 @@ pub(crate) fn entries_for_turn(
         .map(String::as_str)
         .collect();
     let mut remaining = selected.map(|facts| facts.iter().collect::<Vec<_>>());
+    let mut omitted_remaining = exact_omissions.map(|facts| facts.iter().collect::<Vec<_>>());
     facts
         .iter()
         .map(|fact| {
@@ -106,11 +133,19 @@ pub(crate) fn entries_for_turn(
             entry.bytes = Some(fact.bytes);
             entry.tokens = Some(admitted.map_or(fact.tokens, |f| f.tokens));
             if is_omitted {
-                let reason = assembly
-                    .omission_reasons
-                    .iter()
-                    .find(|(label, _)| label == &fact.label)
-                    .map_or("omitted-by-assembly", |(_, reason)| reason.as_str());
+                let reason = match &mut omitted_remaining {
+                    Some(available) => available
+                        .iter()
+                        .position(|omitted| omitted.facts.same_identity(fact))
+                        .map_or("omitted-by-assembly", |i| {
+                            omission_reason_slug(&available.remove(i).reason)
+                        }),
+                    None => assembly
+                        .omission_reasons
+                        .iter()
+                        .find(|(label, _)| label == &fact.label)
+                        .map_or("omitted-by-assembly", |(_, reason)| reason.as_str()),
+                };
                 entry.reason = Some(reason.to_owned());
             }
             entry
@@ -126,8 +161,9 @@ pub(crate) fn record_turn(
     facts: &[FragmentFacts],
     assembly: &ContextAssembly,
     selected: Option<&[FragmentFacts]>,
+    exact_omissions: Option<&[OmittedFragment]>,
 ) {
-    let entries = entries_for_turn(session_id, turn_id, facts, assembly, selected);
+    let entries = entries_for_turn(session_id, turn_id, facts, assembly, selected, exact_omissions);
     if !entries.is_empty() {
         sink.record(&entries);
     }
@@ -162,7 +198,7 @@ mod tests {
             ..ContextAssembly::default()
         };
         let ledger = MemoryLedger::new();
-        record_turn(&ledger, "s", "t", &[facts("a"), facts("b")], &assembly, None);
+        record_turn(&ledger, "s", "t", &[facts("a"), facts("b")], &assembly, None, None);
         let all = ledger.entries();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].kind, LedgerKind::Offered);
@@ -184,7 +220,7 @@ mod tests {
             omission_reasons: vec![("shared".to_owned(), "superseded".to_owned())],
             ..ContextAssembly::default()
         };
-        let entries = entries_for_turn("s", "t", &[first, second], &assembly, Some(&[admitted]));
+        let entries = entries_for_turn("s", "t", &[first, second], &assembly, Some(&[admitted]), None);
         assert_eq!(entries[0].kind, LedgerKind::Omitted);
         assert_eq!(entries[1].kind, LedgerKind::Offered);
         assert_eq!(entries[1].tokens, Some(50));
@@ -193,7 +229,7 @@ mod tests {
     #[test]
     fn an_empty_turn_writes_nothing() {
         let ledger = MemoryLedger::new();
-        record_turn(&ledger, "s", "t", &[], &ContextAssembly::default(), None);
+        record_turn(&ledger, "s", "t", &[], &ContextAssembly::default(), None, None);
         assert!(ledger.entries().is_empty());
     }
 }
