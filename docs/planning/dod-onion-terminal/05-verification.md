@@ -4,7 +4,7 @@
 |---|---|---|
 | A0 baseline pinned | done | a6da2591, stacked base, dev unchanged |
 | D1 F6 | source patch + tests written | cargo test -p harw-sentinel listener_history and listener_state; actual results pending |
-| T1 bounded frame primitives | source patch + tests written | cargo test -p harw-protocol terminal; no endpoint/feature negotiation |
+| T1 terminal wire contract | source committed, unverified | Reuse the APK branch's existing versioned control and block codec; no endpoint or feature advertisement on this branch |
 | D1 F7 | source patch + tests written | bounded runtime layout watch; CI/real host pending |
 | D1 F8 | source patch + tests written | resolved target/build TCB allowlist and native dependency hull; full gate pending |
 | D1 other findings/D2 | planned | review F1/F3, fixtures, real host |
