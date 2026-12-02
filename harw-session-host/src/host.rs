@@ -1950,6 +1950,13 @@ impl HostConnection {
         &self.identity
     }
 
+    /// Recheck this admitted identity against connection and device revocation.
+    /// Separate application routes must also apply their own grants.
+    #[must_use]
+    pub fn identity_is_current(&self) -> bool {
+        !self.host.is_revoked(&self.identity)
+    }
+
     /// Caps granted at hello; hello is required before anything else.
     fn granted(&self) -> Result<ClientCaps, HostError> {
         if self.host.is_revoked(&self.identity) {

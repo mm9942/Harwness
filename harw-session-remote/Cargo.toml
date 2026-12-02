@@ -9,10 +9,11 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-onion-files = ["dep:harw-onion"]
+onion-files = []
+onion = ["onion-files", "harw-onion/client"]
 
 [dependencies]
-harw-onion = { path = "../harw-onion", optional = true }
+harw-onion = { path = "../harw-onion" }
 harw-protocol = { path = "../harw-protocol" }
 harw-types = { path = "../harw-types" }
 # Transport adapter (ring A): upgrade/codec/limits and the WebSocketStream
@@ -22,7 +23,9 @@ harw-node-transport = { path = "../harw-node-transport" }
 harw-fsutil = { path = "../harw-fsutil" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+hex = "0.4.3"
 tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
@@ -35,6 +38,8 @@ thiserror = "2"
 tracing = { workspace = true }
 
 [dev-dependencies]
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+tower-service = "0.3"
 # Client tests run against the real host through the real server transport.
 harw-session-host = { path = "../harw-session-host" }
 tempfile = { workspace = true }
