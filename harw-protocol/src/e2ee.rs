@@ -4,6 +4,8 @@
 
 use core::fmt;
 
+use harw_types::ContentDigest;
+
 /// Draft header version. This is not a negotiated feature.
 pub const SEALED_CONTROL_VERSION: u16 = 1;
 /// Existing Harw hybrid HPKE profile candidate, not an IANA KEM identifier.
@@ -21,6 +23,7 @@ pub const MAX_SEALED_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_SEALED_CONTROL_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 
 const MAGIC: [u8; 4] = *b"HWE1";
+const SIGNATURE_DOMAIN: &[u8] = b"harw:sealed-control:signature:blake3-256:v1\0";
 
 /// Claimed plane, to be compared to an independently admitted context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +250,13 @@ impl<'a> SealedControlFrame<'a> {
         self.envelope
     }
 
+    /// Reconstruct the exact input to the dedicated sender signature.
+    /// This does not resolve a credential or verify that the signature is valid.
+    #[must_use]
+    pub fn signature_transcript(&self) -> Vec<u8> {
+        signature_transcript(self.header_bytes, self.header.envelope_len, self.envelope)
+    }
+
     /// Signature bytes; checking length is not signature verification.
     #[must_use]
     pub const fn signature(&self) -> &[u8; SEALED_CONTROL_SIGNATURE_BYTES] {
@@ -261,6 +271,33 @@ impl fmt::Debug for SealedControlFrame<'_> {
             .field("envelope_len", &self.envelope.len())
             .finish_non_exhaustive()
     }
+}
+
+/// Build the identical signature input before assembling the outer frame.
+///
+/// The caller supplies the finished, encoded HPKE envelope, including its
+/// encapsulation, ciphertext and tag. Use the same canonical header as the
+/// HPKE AAD. This function does not perform encapsulation or signing.
+pub fn sealed_control_signature_transcript(
+    header: &SealedControlHeader,
+    envelope: &[u8],
+) -> Result<Vec<u8>, SealedControlShapeError> {
+    let len = header.envelope_len;
+    let encoded = header.encode()?;
+    if usize::try_from(len).ok() != Some(envelope.len()) {
+        return Err(SealedControlShapeError::InvalidEnvelopeLength);
+    }
+    Ok(signature_transcript(&encoded, len, envelope))
+}
+
+fn signature_transcript(header: &[u8], len: u32, envelope: &[u8]) -> Vec<u8> {
+    let digest = ContentDigest::of(envelope);
+    let mut transcript = Vec::with_capacity(SIGNATURE_DOMAIN.len() + SEALED_CONTROL_HEADER_BYTES + 4 + 32);
+    transcript.extend_from_slice(SIGNATURE_DOMAIN);
+    transcript.extend_from_slice(header);
+    transcript.extend_from_slice(&len.to_be_bytes());
+    transcript.extend_from_slice(digest.as_bytes());
+    transcript
 }
 
 fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], SealedControlShapeError> {
@@ -287,6 +324,24 @@ mod tests {
             sequence: 0,
             envelope_len: 1024,
         }
+    }
+
+    #[test]
+    fn signature_transcript_binds_header_and_all_envelope_bytes() -> Result<(), SealedControlShapeError> {
+        let header = header();
+        let envelope = vec![1; 1024];
+        let base = sealed_control_signature_transcript(&header, &envelope)?;
+        let frame = SealedControlFrame::encode(&header, &envelope, &[0; SEALED_CONTROL_SIGNATURE_BYTES])?;
+        assert_eq!(base, SealedControlFrame::decode(&frame)?.signature_transcript());
+        let mut changed_header = header.clone();
+        changed_header.message_id = [5; 16];
+        assert_ne!(base, sealed_control_signature_transcript(&changed_header, &envelope)?);
+        assert_ne!(base, sealed_control_signature_transcript(&header, &vec![2; 1024])?);
+        assert_eq!(
+            sealed_control_signature_transcript(&header, &[]),
+            Err(SealedControlShapeError::InvalidEnvelopeLength),
+        );
+        Ok(())
     }
 
     #[test]
