@@ -28,7 +28,10 @@ use std::fmt;
 use std::str::FromStr;
 mod error;
 mod scope;
+mod publication;
 pub mod rotation;
+
+pub use publication::{OnionPlane, OnionPublication, OnionServiceId};
 
 pub use scope::IsolationScope;
 
@@ -46,7 +49,7 @@ pub use client::vpn::{ProtectedOnionClient, RelaySocketProtector};
 #[cfg(feature = "service")]
 pub use server::{
     AcceptLimits, DEFAULT_NICKNAME, OnionServer, OnionServerConfig, OnionServiceStatus,
-    OnionSupervisor,
+    IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, OnionSupervisor, PublisherBudget,
 };
 
 /// Virtual port an onion service listens on unless configured otherwise.
@@ -229,34 +232,6 @@ pub struct DialedOnionStream(OnionStream);
 impl DialedOnionStream {
     #[must_use]
     pub fn into_io(self) -> OnionStream { self.0 }
-}
-
-/// Process-local identity of one launched Onion publisher.
-///
-/// Equality is by publication instance, not locator: a supervised restart
-/// with the same Onion key creates a new instance. This is not peer
-/// authentication, durable rotation state or proof of descriptor publication.
-#[derive(Clone)]
-pub struct OnionPublication(std::sync::Arc<OnionLocator>);
-
-impl OnionPublication {
-    /// Compare two handles without exposing identifier material.
-    #[must_use]
-    pub fn same_instance(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    /// The actual local locator returned by the corresponding Arti launch.
-    #[must_use]
-    pub fn locator(&self) -> &OnionLocator {
-        self.0.as_ref()
-    }
-}
-
-impl std::fmt::Debug for OnionPublication {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OnionPublication").finish_non_exhaustive()
-    }
 }
 
 /// Delivered by the embedded Onion service after accepting a rendezvous.

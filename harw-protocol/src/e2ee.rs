@@ -8,11 +8,14 @@ use core::fmt;
 pub const SEALED_CONTROL_VERSION: u16 = 1;
 /// Existing Harw hybrid HPKE profile candidate, not an IANA KEM identifier.
 pub const SEALED_CONTROL_PROFILE: u16 = 0x0201;
-/// Exact canonical header length; the final envelope codec is still pending.
+/// Exact canonical header length.
 pub const SEALED_CONTROL_HEADER_BYTES: usize = 149;
 /// Conservative inner-envelope bound, leaving room for signature/framing.
-/// The final codec must independently enforce a 64 KiB whole-wire limit.
 pub const MAX_SEALED_CONTROL_INNER_BYTES: u32 = 60 * 1024;
+/// Initial profile uses the fixed FIPS 204 ML-DSA-65 signature size.
+pub const SEALED_CONTROL_SIGNATURE_BYTES: usize = 3309;
+/// Reject larger inputs before decoding any header or copying ciphertext.
+pub const MAX_SEALED_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// Maximum structural lifetime for a control envelope; domain policy can
 /// require a much shorter duration and independently enforce lease expiry.
 pub const MAX_SEALED_CONTROL_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
@@ -54,6 +57,7 @@ pub enum SealedControlShapeError {
     ZeroSelector,
     InvalidLifetime,
     InvalidEnvelopeLength,
+    InvalidSignatureLength,
 }
 
 /// Claimed metadata for a sealed single-recipient control message.
@@ -164,6 +168,98 @@ impl SealedControlHeader {
         }
         header.validate_shape()?;
         Ok(header)
+    }
+}
+
+/// Bounded, unauthenticated control-frame view.
+///
+/// Wire layout is canonical header, exactly `envelope_len` HPKE bytes, then
+/// one fixed-size ML-DSA-65 signature. The header has no transport authority.
+/// A receiver must resolve and verify the pinned sender signature, exact
+/// deployment context, and replay state before any decapsulation or delivery.
+pub struct SealedControlFrame<'a> {
+    header: SealedControlHeader,
+    header_bytes: &'a [u8; SEALED_CONTROL_HEADER_BYTES],
+    envelope: &'a [u8],
+    signature: &'a [u8; SEALED_CONTROL_SIGNATURE_BYTES],
+}
+
+impl<'a> SealedControlFrame<'a> {
+    /// Decode the untrusted envelope without allocating or accepting a suffix.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, SealedControlShapeError> {
+        if bytes.len() > MAX_SEALED_CONTROL_FRAME_BYTES {
+            return Err(SealedControlShapeError::WrongLength);
+        }
+        let (header_bytes, tail) = bytes
+            .split_first_chunk::<SEALED_CONTROL_HEADER_BYTES>()
+            .ok_or(SealedControlShapeError::WrongLength)?;
+        let header = SealedControlHeader::decode(header_bytes)?;
+        let envelope_len = usize::try_from(header.envelope_len)
+            .map_err(|_| SealedControlShapeError::InvalidEnvelopeLength)?;
+        let (envelope, signature) = tail
+            .split_at_checked(envelope_len)
+            .ok_or(SealedControlShapeError::InvalidEnvelopeLength)?;
+        let signature = signature
+            .try_into()
+            .map_err(|_| SealedControlShapeError::InvalidSignatureLength)?;
+        Ok(Self { header, header_bytes, envelope, signature })
+    }
+
+    /// Encode exact framing for a caller-supplied cryptographic envelope.
+    /// This does not sign it or assert that it uses the intended HPKE suite.
+    pub fn encode(
+        header: &SealedControlHeader,
+        envelope: &[u8],
+        signature: &[u8; SEALED_CONTROL_SIGNATURE_BYTES],
+    ) -> Result<Vec<u8>, SealedControlShapeError> {
+        let header_bytes = header.encode()?;
+        if usize::try_from(header.envelope_len).ok() != Some(envelope.len()) {
+            return Err(SealedControlShapeError::InvalidEnvelopeLength);
+        }
+        let len = header_bytes
+            .len()
+            .checked_add(envelope.len())
+            .and_then(|len| len.checked_add(signature.len()))
+            .filter(|&len| len <= MAX_SEALED_CONTROL_FRAME_BYTES)
+            .ok_or(SealedControlShapeError::WrongLength)?;
+        let mut frame = Vec::with_capacity(len);
+        frame.extend_from_slice(&header_bytes);
+        frame.extend_from_slice(envelope);
+        frame.extend_from_slice(signature);
+        Ok(frame)
+    }
+
+    /// Claimed metadata, not trusted credentials.
+    #[must_use]
+    pub const fn header(&self) -> &SealedControlHeader {
+        &self.header
+    }
+
+    /// Exact initial wire bytes for the selected signature and AAD context.
+    #[must_use]
+    pub const fn header_bytes(&self) -> &[u8; SEALED_CONTROL_HEADER_BYTES] {
+        self.header_bytes
+    }
+
+    /// Unauthenticated bytes of the encoded inner envelope.
+    #[must_use]
+    pub const fn envelope(&self) -> &[u8] {
+        self.envelope
+    }
+
+    /// Signature bytes; checking length is not signature verification.
+    #[must_use]
+    pub const fn signature(&self) -> &[u8; SEALED_CONTROL_SIGNATURE_BYTES] {
+        self.signature
+    }
+}
+
+impl fmt::Debug for SealedControlFrame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedControlFrame")
+            .field("plane", &self.header.plane)
+            .field("envelope_len", &self.envelope.len())
+            .finish_non_exhaustive()
     }
 }
 

@@ -309,6 +309,12 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 Ok(box_response(status(StatusCode::SERVICE_UNAVAILABLE, "listener disabled")))
             });
         }
+        #[cfg(feature = "onion-files")]
+        if self.onion.as_ref().is_some_and(|ingress| !ingress.publication().is_live()) {
+            return Box::pin(async {
+                Ok(box_response(status(StatusCode::FORBIDDEN, "")))
+            });
+        }
         if request.uri().path() == OWNER_PROOF_PATH {
             let proof = self.owner_observe_proof.clone();
             let lifetime = Arc::clone(&self.proof_lifetime);
@@ -575,6 +581,10 @@ impl StreamIntake {
         &self, stream: harw_onion::AcceptedOnionStream, timeout: std::time::Duration,
     ) -> Result<(), ListenerError> {
         let (io, ingress) = stream.into_parts();
+        let publication = ingress.publication();
+        if publication.plane() != harw_onion::OnionPlane::Client || !publication.is_live() {
+            return Err(ListenerError::UnknownPeer);
+        }
         let mut intake = self.clone();
         intake.service.onion = Some(Arc::new(ingress));
         intake.serve(io, timeout).await

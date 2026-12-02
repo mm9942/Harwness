@@ -12,7 +12,7 @@ mod isolation_plan;
 mod supervisor;
 
 pub use health::OnionServiceStatus;
-pub use isolation_plan::{IsolatedOnionPair, IsolatedOnionPlan, PublisherBudget};
+pub use isolation_plan::{IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, PublisherBudget};
 pub use supervisor::OnionSupervisor;
 
 use std::future::Future;
@@ -28,9 +28,11 @@ use tor_hsservice::{HsNickname, OnionServiceConfig, RunningOnionService};
 use tracing::info;
 
 use crate::client::runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
+use crate::publication::PublicationOwner;
+use crate::rotation::LocatorGeneration;
 use crate::{
     AcceptedOnionIngress, AcceptedOnionStream, BootstrapProgress, DEFAULT_VIRTUAL_PORT, OnionError,
-    OnionLocator, OnionPublication, OnionStream,
+    OnionLocator, OnionPlane, OnionPublication, OnionServiceId, OnionStream,
 };
 use accept::{AcceptCtx, accept_loop};
 
@@ -123,6 +125,7 @@ impl Drop for PublisherRuntime {
 /// onion service and the Tor client.
 pub struct OnionServer {
     publication: OnionPublication,
+    publication_owner: PublicationOwner,
     // Field order is drop order: tasks first, then the service, then the client.
     tasks: TaskGuard,
     status: watch::Receiver<OnionServiceStatus>,
@@ -150,12 +153,43 @@ impl OnionServer {
         H: Fn(crate::AcceptedOnionStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::launch_bound(config, progress, move |stream, publication| {
-            handler(AcceptedOnionStream(
-                stream,
-                AcceptedOnionIngress(publication.clone()),
-            ))
-        })
+        Self::launch_for(
+            config,
+            progress,
+            OnionServiceId::legacy(),
+            OnionPlane::Client,
+            LocatorGeneration::FIRST,
+            handler,
+        )
+        .await
+    }
+
+    pub(super) async fn launch_for<P, H, F>(
+        config: OnionServerConfig,
+        progress: P,
+        service_id: OnionServiceId,
+        plane: OnionPlane,
+        locator_generation: LocatorGeneration,
+        handler: H,
+    ) -> Result<Self, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Send + 'static,
+        H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self::launch_bound(
+            config,
+            progress,
+            service_id,
+            plane,
+            locator_generation,
+            move |stream, publication| {
+                handler(AcceptedOnionStream(
+                    stream,
+                    AcceptedOnionIngress(publication.clone()),
+                ))
+            },
+        )
         .await
     }
 
@@ -182,12 +216,23 @@ impl OnionServer {
         H: Fn(OnionStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::launch_bound(config, on_progress, move |stream, _| handler(stream)).await
+        Self::launch_bound(
+            config,
+            on_progress,
+            OnionServiceId::legacy(),
+            OnionPlane::Client,
+            LocatorGeneration::FIRST,
+            move |stream, _| handler(stream),
+        )
+        .await
     }
 
     async fn launch_bound<P, H, F>(
         config: OnionServerConfig,
         on_progress: P,
+        service_id: OnionServiceId,
+        plane: OnionPlane,
+        locator_generation: LocatorGeneration,
         handler: H,
     ) -> Result<Self, OnionError>
     where
@@ -246,7 +291,8 @@ impl OnionServer {
 
         let stream_capacity = config.limits.max_streams.min(Semaphore::MAX_PERMITS);
         let stream_slots = Arc::new(Semaphore::new(stream_capacity));
-        let publication = OnionPublication(Arc::new(locator));
+        let (publication_owner, publication) =
+            PublicationOwner::new(service_id, plane, locator, locator_generation)?;
         let accepted_by = publication.clone();
         let ctx = Arc::new(AcceptCtx {
             handler: move |stream| handler(stream, &accepted_by),
@@ -268,6 +314,7 @@ impl OnionServer {
         );
         Ok(Self {
             publication,
+            publication_owner,
             tasks,
             status,
             stream_slots,
@@ -322,6 +369,7 @@ impl OnionServer {
     }
 
     async fn stop_and_join(mut self) {
+        self.publication_owner.retire();
         self.tasks.abort_all();
         for task in self.tasks.0.drain(..) {
             let _ = task.await;
@@ -339,6 +387,7 @@ impl Drop for OnionServer {
         // Aborting the accept loop drops its `JoinSet`s, which aborts every
         // circuit task and every handler task; the service and the client are
         // dropped right after this, in field order.
+        self.publication_owner.retire();
         self.tasks.abort_all();
     }
 }

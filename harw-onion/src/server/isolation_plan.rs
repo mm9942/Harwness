@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{OnionServer, OnionServerConfig, OnionSupervisor, service_config};
-use crate::{AcceptedOnionStream, BootstrapProgress, OnionError};
+use crate::rotation::LocatorGeneration;
+use crate::{AcceptedOnionStream, BootstrapProgress, OnionError, OnionPlane, OnionServiceId};
 
 /// Aggregate application-level admission ceilings, shared by both publishers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,8 +25,19 @@ pub struct PublisherBudget {
 /// distinct, expected service identities and operator-owned private state.
 #[derive(Debug)]
 pub struct IsolatedOnionPlan {
-    client: OnionServerConfig,
-    internal: OnionServerConfig,
+    client: IsolatedOnionSpec,
+    internal: IsolatedOnionSpec,
+}
+
+/// Trusted per-service deployment input, not a transport claim.
+#[derive(Clone, Debug)]
+pub struct IsolatedOnionSpec {
+    /// Stable service identifier.
+    pub id: OnionServiceId,
+    /// Durable generation of the independently pinned locator.
+    pub locator_generation: LocatorGeneration,
+    /// Publisher settings including its expected locator.
+    pub publisher: OnionServerConfig,
 }
 
 impl IsolatedOnionPlan {
@@ -40,12 +52,17 @@ impl IsolatedOnionPlan {
     /// Rejects absent or overlapping directories, unpinned or shared
     /// service identities, invalid limits, and reservations over the budget.
     pub fn prepare(
-        mut client: OnionServerConfig,
-        mut internal: OnionServerConfig,
+        mut client_spec: IsolatedOnionSpec,
+        mut internal_spec: IsolatedOnionSpec,
         budget: PublisherBudget,
     ) -> Result<Self, OnionError> {
-        validate_service(&client)?;
-        validate_service(&internal)?;
+        if client_spec.id == internal_spec.id {
+            return Err(invalid("publisher service ID overlap"));
+        }
+        let client = &mut client_spec.publisher;
+        let internal = &mut internal_spec.publisher;
+        validate_service(client)?;
+        validate_service(internal)?;
         let client_pin = client.expected_locator.as_ref()
             .ok_or_else(|| invalid("client publisher requires a pin"))?;
         let internal_pin = internal.expected_locator.as_ref()
@@ -79,7 +96,7 @@ impl IsolatedOnionPlan {
                 return Err(invalid("publisher directories overlap"));
             }
         }
-        Ok(Self { client, internal })
+        Ok(Self { client: client_spec, internal: internal_spec })
     }
 
     /// Starts both independent publishers, then enables handler dispatch.
@@ -106,13 +123,19 @@ impl IsolatedOnionPlan {
         let client = gated(client, accepting.clone());
         let internal = gated(internal, accepting.clone());
         let (client_server, internal_server) = tokio::try_join!(
-            OnionServer::launch_verified(self.client.clone(), progress.clone(), client.clone()),
-            OnionServer::launch_verified(self.internal.clone(), progress.clone(), internal.clone()),
+            OnionServer::launch_for(
+                self.client.publisher.clone(), progress.clone(), self.client.id.clone(),
+                OnionPlane::Client, self.client.locator_generation, client.clone(),
+            ),
+            OnionServer::launch_for(
+                self.internal.publisher.clone(), progress.clone(), self.internal.id.clone(),
+                OnionPlane::Internal, self.internal.locator_generation, internal.clone(),
+            ),
         )?;
         let client =
-            OnionSupervisor::start_verified(client_server, self.client, progress.clone(), client);
+            OnionSupervisor::start_verified(client_server, self.client.publisher, progress.clone(), client);
         let internal =
-            OnionSupervisor::start_verified(internal_server, self.internal, progress, internal);
+            OnionSupervisor::start_verified(internal_server, self.internal.publisher, progress, internal);
         accepting.store(true, Ordering::Release);
         Ok(IsolatedOnionPair {
             accepting,
@@ -123,13 +146,13 @@ impl IsolatedOnionPlan {
 
     /// The client-facing publisher's prepared local configuration.
     #[must_use]
-    pub const fn client(&self) -> &OnionServerConfig {
+    pub const fn client(&self) -> &IsolatedOnionSpec {
         &self.client
     }
 
     /// The internal publisher's prepared local configuration.
     #[must_use]
-    pub const fn internal(&self) -> &OnionServerConfig {
+    pub const fn internal(&self) -> &IsolatedOnionSpec {
         &self.internal
     }
 }

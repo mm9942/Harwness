@@ -30,7 +30,14 @@ impl OnionSupervisor {
         H: Fn(crate::AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::supervise(server, config, progress, handler, OnionServer::launch_verified)
+        let service = server.publication().service_id().clone();
+        let plane = server.publication().plane();
+        let locator_generation = server.publication().locator_generation();
+        Self::supervise(server, config, progress, handler, move |config, progress, handler| {
+            OnionServer::launch_for(
+                config, progress, service.clone(), plane, locator_generation, handler,
+            )
+        })
     }
 
     /// Supervises an already-started service. A replacement must load the
