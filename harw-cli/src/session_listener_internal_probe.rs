@@ -2,7 +2,7 @@
 
 use std::fs::{File, Metadata};
 use std::io::Read as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -104,33 +104,37 @@ struct Peer {
 struct ConfigPin {
     path: PathBuf,
     file: File,
+    revision: FileRevision,
 }
 
 impl ConfigPin {
     fn open(path: &Path) -> Result<Self, String> {
         let file = open_config(path)?;
-        Ok(Self { path: path.to_owned(), file })
+        let revision = file_revision(&file.metadata()
+            .map_err(|_| "internal probe settings unavailable")?);
+        Ok(Self { path: path.to_owned(), file, revision })
     }
 
     fn current(&self) -> bool {
         let Ok(current) = open_config(&self.path).and_then(|file| file.metadata()
             .map_err(|_| "internal probe settings unavailable".to_owned()))
         else { return false; };
-        let Ok(pinned) = self.file.metadata() else { return false; };
-        // Compare both the file identity and the time/size observed at
-        // startup; a changed file revokes admission until restart.
-        file_revision(&current) == file_revision(&pinned)
+        // Compare against the immutable startup revision, not another live
+        // metadata read of the same inode, which would miss in-place edits.
+        file_revision(&current) == self.revision
     }
 }
 
-fn file_revision(m: &Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
+type FileRevision = (u64, u64, u64, i64, i64, i64, i64);
+
+fn file_revision(m: &Metadata) -> FileRevision {
     (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
 }
 
 fn open_config(path: &Path) -> Result<File, String> {
     let relative = path.strip_prefix("/").map_err(|_| "internal probe config must be absolute")?;
     let root = open_dir_nofollow(Path::new("/")).map_err(|_| "internal probe settings unavailable")?;
-    let file = open_beneath(&root, relative, OpenMode::read_only())
+    let file = open_beneath(root.as_fd(), relative, OpenMode::read_only())
         .map_err(|_| "internal probe settings unavailable")?;
     ensure_private_regular(&file).map_err(|_| "internal probe config must be owner-only")?;
     let meta = file.metadata().map_err(|_| "internal probe settings unavailable")?;
@@ -143,7 +147,7 @@ fn open_config(path: &Path) -> Result<File, String> {
 fn owned_directory(path: &Path) -> Result<(), String> {
     let relative = path.strip_prefix("/").map_err(|_| "internal probe directory must be absolute")?;
     let root = open_dir_nofollow(Path::new("/")).map_err(|_| "internal probe directory unavailable")?;
-    let dir = open_beneath(&root, relative, OpenMode::read_only())
+    let dir = open_beneath(root.as_fd(), relative, OpenMode::read_only())
         .map_err(|_| "internal probe directory unavailable")?;
     ensure_owned_directory(&dir).map_err(|_| "internal probe directory owner refused")?;
     let meta = dir.metadata().map_err(|_| "internal probe directory unavailable")?;
@@ -165,15 +169,10 @@ pub(super) async fn prepare(
     client: &NodeIdentity,
 ) -> Result<Prepared, String> {
     let pin = ConfigPin::open(path)?;
-    let revision = pin.file.metadata().map_err(|_| "internal probe config unavailable")?;
     let mut raw = Vec::new();
     (&pin.file).take(MAX_CONFIG + 1).read_to_end(&mut raw)
         .map_err(|_| "internal probe config unavailable")?;
-    let pinned_revision = file_revision(&revision);
-    if raw.len() as u64 > MAX_CONFIG
-        || !pin.current()
-        || pin.file.metadata().map(|m| file_revision(&m)).ok() != Some(pinned_revision)
-    {
+    if raw.len() as u64 > MAX_CONFIG || !pin.current() {
         return Err("internal probe config changed while reading".into());
     }
     let settings: Settings = toml::from_str(std::str::from_utf8(&raw)
@@ -215,9 +214,7 @@ pub(super) async fn prepare(
     let intake = InternalProbeIntake::new(
         service.clone(), LocatorVersion::new(generation, locator), identity,
         Arc::new(HubSign(hub)), client, pins,
-        move |_, _| {
-            pin.current() && pin.file.metadata().map(|m| file_revision(&m)).ok() == Some(pinned_revision)
-        },
+        move |_, _| pin.current(),
     ).map_err(|e| e.to_string())?;
     Ok(Prepared {
         spec: IsolatedOnionSpec { id: service, locator_generation: generation, publisher },
