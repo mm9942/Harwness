@@ -25,6 +25,7 @@ const MAX_CONFIG: u64 = 320 * 1024;
 const MAX_PEERS: usize = 64;
 const CLIENT_LIMIT: usize = 40;
 const INTERNAL_LIMIT: usize = 24;
+const PAIR_LIMIT: usize = 64;
 const INTERNAL_NICKNAME: &str = "harw-agent-internal";
 
 #[derive(Deserialize)]
@@ -36,6 +37,61 @@ struct Settings {
     locator: String,
     locator_generation: u64,
     peers: Vec<Peer>,
+    #[serde(default)]
+    capacity: Capacity,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Capacity {
+    client: Option<LaneCapacity>,
+    internal: Option<LaneCapacity>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaneCapacity {
+    circuits: usize,
+    streams: usize,
+    streams_per_circuit: u32,
+}
+
+impl Capacity {
+    fn resolve(self) -> Result<(AcceptLimits, AcceptLimits), String> {
+        let client = LaneCapacity::resolve(self.client, CLIENT_LIMIT)?;
+        let internal = LaneCapacity::resolve(self.internal, INTERNAL_LIMIT)?;
+        // Each value is already bounded, so neither sum can overflow.
+        if client.max_circuits + internal.max_circuits > PAIR_LIMIT
+            || client.max_streams + internal.max_streams > PAIR_LIMIT
+        {
+            return Err("isolated Onion pair exceeds the shared capacity ceiling".into());
+        }
+        Ok((client, internal))
+    }
+}
+
+impl LaneCapacity {
+    fn resolve(value: Option<Self>, default_capacity: usize) -> Result<AcceptLimits, String> {
+        let defaults = AcceptLimits::default();
+        let value = value.unwrap_or(Self {
+            circuits: default_capacity,
+            streams: default_capacity,
+            streams_per_circuit: defaults.max_streams_per_circuit,
+        });
+        if !(1..=PAIR_LIMIT).contains(&value.circuits)
+            || !(1..=PAIR_LIMIT).contains(&value.streams)
+            || !usize::try_from(value.streams_per_circuit)
+                .is_ok_and(|per_circuit| (1..=value.streams).contains(&per_circuit))
+        {
+            return Err("invalid isolated Onion lane capacity".into());
+        }
+        Ok(AcceptLimits {
+            max_circuits: value.circuits,
+            max_streams: value.streams,
+            max_streams_per_circuit: value.streams_per_circuit,
+            ..defaults
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -100,6 +156,7 @@ fn owned_directory(path: &Path) -> Result<(), String> {
 pub(super) struct Prepared {
     spec: IsolatedOnionSpec,
     intake: InternalProbeIntake,
+    client_limits: AcceptLimits,
 }
 
 pub(super) async fn prepare(
@@ -125,6 +182,7 @@ pub(super) async fn prepare(
     if settings.peers.is_empty() || settings.peers.len() > MAX_PEERS {
         return Err("internal probe peer list out of bounds".into());
     }
+    let (client_limits, internal_limits) = settings.capacity.resolve()?;
     let service = OnionServiceId::new(settings.service_id).map_err(|e| e.to_string())?;
     let generation = LocatorGeneration::new(settings.locator_generation).map_err(|e| e.to_string())?;
     let locator = settings.locator.parse::<OnionLocator>().map_err(|_| "invalid internal locator pin")?;
@@ -137,9 +195,7 @@ pub(super) async fn prepare(
     publisher.nickname = INTERNAL_NICKNAME.into();
     publisher.virtual_port = locator.port();
     publisher.expected_locator = Some(locator.clone());
-    publisher.limits = AcceptLimits {
-        max_circuits: INTERNAL_LIMIT, max_streams: INTERNAL_LIMIT, ..AcceptLimits::default()
-    };
+    publisher.limits = internal_limits;
     let pins = settings.peers.into_iter().map(|peer| {
         if peer.public_key_hex.len() != 2 * harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN {
             return Err("invalid internal pinned peer key");
@@ -166,6 +222,7 @@ pub(super) async fn prepare(
     Ok(Prepared {
         spec: IsolatedOnionSpec { id: service, locator_generation: generation, publisher },
         intake,
+        client_limits,
     })
 }
 
@@ -186,15 +243,13 @@ pub(super) async fn launch_pair(
     let mut client = OnionServerConfig::new(state, cache);
     client.virtual_port = locator.port();
     client.expected_locator = Some(locator.clone());
-    client.limits = AcceptLimits {
-        max_circuits: CLIENT_LIMIT, max_streams: CLIENT_LIMIT, ..AcceptLimits::default()
-    };
+    client.limits = probe.client_limits;
     let client = IsolatedOnionSpec {
         id: OnionServiceId::new("harw-session").map_err(|e| e.to_string())?,
         locator_generation: LocatorGeneration::FIRST,
         publisher: client,
     };
-    let pair = IsolatedOnionPlan::prepare(client, probe.spec, PublisherBudget { circuits: 64, streams: 64 })
+    let pair = IsolatedOnionPlan::prepare(client, probe.spec, PublisherBudget { circuits: PAIR_LIMIT, streams: PAIR_LIMIT })
         .map_err(|e| e.to_string())?;
     let pair = pair.launch(
         |_| {},
