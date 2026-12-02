@@ -155,6 +155,7 @@ pub(crate) struct AssembledContextRequest {
     pub(crate) remaining: Option<harw_context::ContextBudgetSpec>,
     pub(crate) included_skill_labels: Vec<String>,
     pub(crate) selected_facts: Option<Vec<crate::context_ledger_hook::FragmentFacts>>,
+    pub(crate) omitted_facts: Option<Vec<crate::context_ledger_hook::OmittedFragment>>,
 }
 
 /// Identität des anfragenden Agenten für optionale Gateway-Header (x-harw-*).
@@ -285,10 +286,10 @@ impl ModelRequest {
                     .min(u32::try_from(budget.max_context_bytes / 4).unwrap_or(u32::MAX));
                 // One admission, deduplication and budget transaction.
                 fragments.extend_from_slice(skills);
-                let assembled = Assembly::gather(fragments)
+                let (assembled, omitted_facts) = Assembly::gather(fragments)
                     .admit(program, ceiling)?
                     .budget(&effective_budget)?
-                    .render();
+                    .render_with_omitted_facts();
                 let remaining = effective_budget.remaining_after(
                     assembled.spent.0,
                     &assembled.spent_per_section(),
@@ -374,14 +375,7 @@ impl ModelRequest {
                     .omissions
                     .iter()
                     .map(|(label, reason)| {
-                        let text = match reason {
-                            harw_context::OmissionReason::OverBudget => "over-budget",
-                            harw_context::OmissionReason::BelowCeiling => "below-ceiling",
-                            harw_context::OmissionReason::ExcludedByProgram => {
-                                "excluded-by-program"
-                            }
-                            harw_context::OmissionReason::Superseded => "superseded",
-                        };
+                        let text = crate::context_ledger_hook::omission_reason_slug(reason);
                         (label.as_str().to_owned(), text.to_owned())
                     })
                     .collect();
@@ -414,6 +408,7 @@ impl ModelRequest {
                     remaining: Some(remaining),
                     included_skill_labels,
                     selected_facts: Some(selected_facts),
+                    omitted_facts: Some(omitted_facts),
                 })
             }
             None => {
@@ -423,6 +418,7 @@ impl ModelRequest {
                     remaining: None,
                     included_skill_labels: Vec::new(),
                     selected_facts: None,
+                    omitted_facts: None,
                 })
             }
         }

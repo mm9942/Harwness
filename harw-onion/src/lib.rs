@@ -231,16 +231,53 @@ impl DialedOnionStream {
     pub fn into_io(self) -> OnionStream { self.0 }
 }
 
+/// Process-local identity of one launched Onion publisher.
+///
+/// Equality is by publication instance, not locator: a supervised restart
+/// with the same Onion key creates a new instance. This is not peer
+/// authentication, durable rotation state or proof of descriptor publication.
+#[derive(Clone)]
+pub struct OnionPublication(std::sync::Arc<OnionLocator>);
+
+impl OnionPublication {
+    /// Compare two handles without exposing identifier material.
+    #[must_use]
+    pub fn same_instance(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// The actual local locator returned by the corresponding Arti launch.
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for OnionPublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnionPublication").finish_non_exhaustive()
+    }
+}
+
 /// Delivered by the embedded Onion service after accepting a rendezvous.
-pub struct AcceptedOnionStream(OnionStream);
+pub struct AcceptedOnionStream(OnionStream, AcceptedOnionIngress);
 
 /// Provenance passed internally from the accepted stream to its upgraded session.
-pub struct AcceptedOnionIngress(());
+/// Only the publisher's actual accept path constructs it.
+pub struct AcceptedOnionIngress(OnionPublication);
+
+impl AcceptedOnionIngress {
+    /// The immutable origin recorded by the accepting publication.
+    #[must_use]
+    pub fn publication(&self) -> &OnionPublication {
+        &self.0
+    }
+}
 
 impl AcceptedOnionStream {
     #[must_use]
     pub fn into_parts(self) -> (OnionStream, AcceptedOnionIngress) {
-        (self.0, AcceptedOnionIngress(()))
+        (self.0, self.1)
     }
 }
 

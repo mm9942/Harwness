@@ -385,6 +385,7 @@ pub(super) async fn assemble_round_request(
             facts,
             &request.context_assembly,
             assembled.selected_facts.as_deref(),
+            assembled.omitted_facts.as_deref(),
         );
     }
     Ok(match stream_sink_for_round(session, turn_id, total_usage) {

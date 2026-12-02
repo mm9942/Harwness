@@ -8,9 +8,11 @@
 mod accept;
 mod health;
 mod identity;
+mod isolation_plan;
 mod supervisor;
 
 pub use health::OnionServiceStatus;
+pub use isolation_plan::{IsolatedOnionPlan, PublisherBudget};
 pub use supervisor::OnionSupervisor;
 
 use std::future::Future;
@@ -26,7 +28,10 @@ use tor_hsservice::{HsNickname, OnionServiceConfig, RunningOnionService};
 use tracing::info;
 
 use crate::client::runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
-use crate::{BootstrapProgress, DEFAULT_VIRTUAL_PORT, OnionError, OnionLocator, OnionStream};
+use crate::{
+    AcceptedOnionIngress, AcceptedOnionStream, BootstrapProgress, DEFAULT_VIRTUAL_PORT, OnionError,
+    OnionLocator, OnionPublication, OnionStream,
+};
 use accept::{AcceptCtx, accept_loop};
 
 /// Default arti nickname of the harw session onion service. It names the
@@ -117,7 +122,7 @@ impl Drop for PublisherRuntime {
 /// with all its circuits and handlers, stops progress reporting and drops the
 /// onion service and the Tor client.
 pub struct OnionServer {
-    locator: OnionLocator,
+    publication: OnionPublication,
     // Field order is drop order: tasks first, then the service, then the client.
     tasks: TaskGuard,
     status: watch::Receiver<OnionServiceStatus>,
@@ -145,8 +150,11 @@ impl OnionServer {
         H: Fn(crate::AcceptedOnionStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::launch(config, progress, move |stream| {
-            handler(crate::AcceptedOnionStream(stream))
+        Self::launch_bound(config, progress, move |stream, publication| {
+            handler(AcceptedOnionStream(
+                stream,
+                AcceptedOnionIngress(publication.clone()),
+            ))
         })
         .await
     }
@@ -172,6 +180,19 @@ impl OnionServer {
     where
         P: FnMut(&BootstrapProgress) + Send + 'static,
         H: Fn(OnionStream) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self::launch_bound(config, on_progress, move |stream, _| handler(stream)).await
+    }
+
+    async fn launch_bound<P, H, F>(
+        config: OnionServerConfig,
+        on_progress: P,
+        handler: H,
+    ) -> Result<Self, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Send + 'static,
+        H: Fn(OnionStream, &OnionPublication) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
         if config.virtual_port == 0 {
@@ -225,8 +246,10 @@ impl OnionServer {
 
         let stream_capacity = config.limits.max_streams.min(Semaphore::MAX_PERMITS);
         let stream_slots = Arc::new(Semaphore::new(stream_capacity));
+        let publication = OnionPublication(Arc::new(locator));
+        let accepted_by = publication.clone();
         let ctx = Arc::new(AcceptCtx {
-            handler,
+            handler: move |stream| handler(stream, &accepted_by),
             limits: config.limits,
             virtual_port: config.virtual_port,
             stream_slots: Arc::clone(&stream_slots),
@@ -238,13 +261,13 @@ impl OnionServer {
         }));
         tasks.push(tokio::spawn(health::observe(Arc::clone(&service), health)));
 
-        info!(onion = %locator.redacted(), "onion service launched");
+        info!(onion = %publication.locator().redacted(), "onion service launched");
         info!(
             "arti may exit this process if the Tor network starts requiring protocols \
              this build lacks; see the harw-onion crate docs"
         );
         Ok(Self {
-            locator,
+            publication,
             tasks,
             status,
             stream_slots,
@@ -258,7 +281,13 @@ impl OnionServer {
     /// The service's locator (persistent while the state directory is kept).
     #[must_use]
     pub fn locator(&self) -> &OnionLocator {
-        &self.locator
+        self.publication.locator()
+    }
+
+    /// Process-local identity of the currently held publication.
+    #[must_use]
+    pub fn publication(&self) -> &OnionPublication {
+        &self.publication
     }
 
     /// Observes Onion publication and terminal task failure throughout the service lifetime.

@@ -28,15 +28,15 @@ impl OnionSupervisor {
         H: Fn(crate::AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::start(server, config, progress, move |stream| handler(crate::AcceptedOnionStream(stream)))
+        Self::supervise(server, config, progress, handler, OnionServer::launch_verified)
     }
 
     /// Supervises an already-started service. A replacement must load the
     /// started service's identity and the old tasks are joined first.
     #[must_use]
     pub fn start<P, H, F>(
-        mut server: OnionServer,
-        mut config: OnionServerConfig,
+        server: OnionServer,
+        config: OnionServerConfig,
         progress: P,
         handler: H,
     ) -> Self
@@ -44,6 +44,22 @@ impl OnionSupervisor {
         P: FnMut(&BootstrapProgress) + Clone + Send + 'static,
         H: Fn(OnionStream) -> F + Clone + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
+    {
+        Self::supervise(server, config, progress, handler, OnionServer::launch)
+    }
+
+    fn supervise<P, H, L, F>(
+        mut server: OnionServer,
+        mut config: OnionServerConfig,
+        progress: P,
+        handler: H,
+        launch: L,
+    ) -> Self
+    where
+        P: Clone + Send + 'static,
+        H: Clone + Send + 'static,
+        L: Fn(OnionServerConfig, P, H) -> F + Send + 'static,
+        F: Future<Output = Result<OnionServer, crate::OnionError>> + Send + 'static,
     {
         config.expected_locator = Some(server.locator().clone());
         let task = tokio::spawn(async move {
@@ -54,9 +70,7 @@ impl OnionSupervisor {
                 let mut delay = INITIAL_BACKOFF;
                 server = loop {
                     tokio::time::sleep(delay).await;
-                    match OnionServer::launch(config.clone(), progress.clone(), handler.clone())
-                        .await
-                    {
+                    match launch(config.clone(), progress.clone(), handler.clone()).await {
                         Ok(replacement) => break replacement,
                         Err(error) => {
                             let stage = error.stage();

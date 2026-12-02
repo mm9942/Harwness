@@ -5,8 +5,8 @@ Status definitions: planned; source-implemented/unverified; verified only with e
 | Work | State |
 |---|---|
 | DON-00 pinned baseline | done |
-| DON-01 scope/provenance foundation | generic isolation scope source-implemented/unverified; service provenance pending |
-| DON-02 service ownership and identity | planned contracts; durable identity and supervised lifecycle pending |
+| DON-01 scope/provenance foundation | generic isolation scope and launch-bound accepted-stream provenance source-implemented/unverified; expected plane routing and independent admission pending |
+| DON-02 service ownership and identity | immutable two-publisher preflight implemented/unverified: distinct pinned hosts, directory roots and checked aggregate limits. Durable identity and supervised lifecycle pending |
 | DON-03 independent internal ingress | planned |
 | OCH channel manager/admission/domain migration | planned |
 | AIP internal messaging/remote work | planned |
