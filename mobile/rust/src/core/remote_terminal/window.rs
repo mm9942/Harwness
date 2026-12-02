@@ -1,5 +1,6 @@
 //! One worker and one bounded command queue per exact terminal writer.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -14,6 +15,9 @@ use super::{
     status,
     writer::WriterGate,
 };
+
+const COMMAND_CAPACITY: usize = 64;
+const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 
 #[derive(uniffi::Object)]
 pub struct MobileTerminalFrame {
@@ -160,7 +164,7 @@ impl MobileTerminalWindow {
             }),
         });
         let parser = VtBuffer::new(rows, cols, offset);
-        let (commands, inbox) = mpsc::channel(1);
+        let (commands, inbox) = mpsc::channel(COMMAND_CAPACITY);
         let (publisher, frames) = watch::channel(Arc::new(MobileTerminalFrame {
             revision: 1,
             status: status.clone(),
@@ -176,7 +180,7 @@ impl MobileTerminalWindow {
                 parser,
                 status,
                 revision: 1,
-                pending: None,
+                pending: VecDeque::new(),
                 notice: None,
                 dirty: false,
                 _slot: slot,
@@ -309,7 +313,7 @@ struct Worker {
     parser: VtBuffer,
     status: MobileTerminalStatus,
     revision: u64,
-    pending: Option<Pending>,
+    pending: VecDeque<Pending>,
     notice: Option<String>,
     dirty: bool,
     _slot: OwnedSemaphorePermit,
@@ -337,18 +341,30 @@ impl Worker {
     }
 
     async fn drive(&mut self) -> Result<()> {
-        let mut render = tokio::time::interval(Duration::from_millis(32));
+        let mut render = tokio::time::interval(FRAME_INTERVAL);
+        let mut deferred = None;
         render.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let immediate = match &deferred {
+                Some(Command::Input { bytes, .. }) => {
+                    self.connection.can_send_immediate_input(bytes.len())
+                }
+                _ => false,
+            };
+            if (immediate || self.pending.is_empty())
+                && let Some(command) = deferred.take()
+            {
+                self.dispatch(command, immediate).await?;
+            }
             tokio::select! { biased;
                 () = self.control.retired() => return Err(Error::Unknown),
                 _ = render.tick(), if self.dirty => {
                     self.dirty = false;
                     self.publish(true);
+                    render.reset();
                 }
-                // A request awaits a server reply before reading another queued command.
-                cmd = self.inbox.recv(), if self.pending.is_none() => {
-                    self.dispatch(cmd.ok_or(Error::Unknown)?).await?;
+                cmd = self.inbox.recv(), if deferred.is_none() => {
+                    deferred = Some(cmd.ok_or(Error::Unknown)?);
                 }
                 event = self.connection.next_event() => {
                     if self.update(event?)? { return Ok(()); }
@@ -357,7 +373,7 @@ impl Worker {
         }
     }
 
-    async fn dispatch(&mut self, command: Command) -> Result<()> {
+    async fn dispatch(&mut self, command: Command, immediate: bool) -> Result<()> {
         if !self.control.live() {
             return Err(Error::Unknown);
         }
@@ -398,6 +414,9 @@ impl Worker {
             () = focus.cancelled() => return Err(Error::Unknown),
             result = async {
                 match command {
+                    Command::Input { bytes, .. } if immediate => {
+                        self.connection.send_immediate_input(&bytes).await
+                    }
                     Command::Input { bytes, .. } => self.connection.send_input(&bytes).await,
                     Command::Resize { size, .. } => self.connection.begin_resize(size).await,
                     Command::Detach => self.connection.begin_detach().await,
@@ -405,7 +424,7 @@ impl Worker {
                 }
             } => result?,
         }
-        self.pending = Some(pending);
+        self.pending.push_back(pending);
         Ok(())
     }
 
@@ -427,7 +446,7 @@ impl Worker {
             }
             TerminalEvent::Resized(size) => {
                 dimensions(size.rows, size.cols)?;
-                if !matches!(self.pending.take(), Some(Pending::Resize)) {
+                if !matches!(self.pending.pop_front(), Some(Pending::Resize)) {
                     return Err(Error::Unknown);
                 }
                 self.parser.resize(size.rows, size.cols);
@@ -435,7 +454,7 @@ impl Worker {
                 self.status.cols = size.cols;
             }
             TerminalEvent::InputConsumed { offset, bytes } => {
-                let Some(Pending::Input(sent)) = self.pending.take() else {
+                let Some(Pending::Input(sent)) = self.pending.pop_front() else {
                     return Err(Error::Unknown);
                 };
                 self.status.input_offset = offset;
@@ -456,9 +475,9 @@ impl Worker {
                 return Ok(true);
             }
             TerminalEvent::Refused(TerminalRefusal::Backpressure)
-                if matches!(self.pending, Some(Pending::Input(_))) =>
+                if matches!(self.pending.front(), Some(Pending::Input(_))) =>
             {
-                self.pending = None;
+                self.pending.pop_front();
                 self.notice = Some("The host accepted no input. Nothing will be resent.".into());
             }
             TerminalEvent::Refused(code) => return Err(super::refusal(code)),

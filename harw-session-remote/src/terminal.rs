@@ -1,5 +1,6 @@
 //! The terminal v1 client. No terminal data crosses the session port.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -20,6 +21,8 @@ pub use harw_protocol::terminal::{
 
 mod cursor;
 
+const IMMEDIATE_INPUT_BYTES: usize = 512;
+const MAX_IN_FLIGHT_INPUT: usize = 16;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The reason a terminal connection could no longer be driven.
@@ -181,7 +184,7 @@ pub struct TerminalConnection<S = UpgradedIo> {
     profiles: Vec<TerminalProfileInfo>,
     limits: TerminalLimits,
     attached: Option<Attachment>,
-    pending: Option<(Pending, Instant)>,
+    pending: VecDeque<(Pending, Instant)>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
@@ -210,7 +213,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
                             profiles,
                             limits,
                             attached: None,
-                            pending: None,
+                            pending: VecDeque::new(),
                         });
                     }
                     Ok(Server::Error { code }) => return Err(TerminalError::Refused(code)),
@@ -246,8 +249,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     }
 
     #[must_use]
-    pub const fn has_pending(&self) -> bool {
-        self.pending.is_some()
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     pub async fn begin_list(&mut self) -> Result<(), TerminalError> {
@@ -357,6 +360,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     pub async fn send_input(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
         self.require_idle()?;
         let start = self.attachment()?.input;
+        self.send_input_at(start, bytes).await
+    }
+
+    /// Whether short keystrokes can be sent while earlier input is in flight.
+    pub fn can_send_immediate_input(&self, len: usize) -> bool {
+        len > 0
+            && len <= IMMEDIATE_INPUT_BYTES
+            && self.pending.len() < MAX_IN_FLIGHT_INPUT
+            && self.socket.is_some()
+            && self.attached.is_some()
+            && match self.pending.back() {
+                None => true,
+                Some((Pending::Input { start, end }, _)) => {
+                    end - start <= IMMEDIATE_INPUT_BYTES as u64
+                }
+                _ => false,
+            }
+    }
+
+    /// Sends short input without waiting for the previous receipt. The host
+    /// rejects subsequent offsets if an earlier block was accepted only in part.
+    /// A discontinuity closes this connection, and input is never retransmitted.
+    pub async fn send_immediate_input(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
+        if !self.can_send_immediate_input(bytes.len()) {
+            return Err(TerminalError::Pending);
+        }
+        let start = match self.pending.back() {
+            Some((Pending::Input { end, .. }, _)) => *end,
+            _ => self.attachment()?.input,
+        };
+        self.send_input_at(start, bytes).await
+    }
+
+    async fn send_input_at(&mut self, start: u64, bytes: &[u8]) -> Result<(), TerminalError> {
         if bytes.len() > self.limits.max_block_bytes as usize {
             return Err(TerminalError::Invalid);
         }
@@ -383,7 +420,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             let Some(socket) = self.socket.as_mut() else {
                 return Err(self.end(Disconnect::Transport));
             };
-            let message = if let Some((_, deadline)) = self.pending.as_ref() {
+            let message = if let Some((_, deadline)) = self.pending.front() {
                 match timeout_at(*deadline, socket.next()).await {
                     Ok(message) => message,
                     Err(_) => return Err(self.end(Disconnect::Timeout)),
@@ -406,7 +443,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     }
 
     fn require_idle(&self) -> Result<(), TerminalError> {
-        if self.pending.is_some() {
+        if !self.pending.is_empty() {
             return Err(TerminalError::Pending);
         }
         if self.socket.is_none() {
@@ -429,7 +466,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     fn end(&mut self, reason: Disconnect) -> TerminalError {
         self.socket = None;
         self.attached = None;
-        if self.pending.take().is_some() {
+        if !std::mem::take(&mut self.pending).is_empty() {
             TerminalError::OutcomeUnknown(reason)
         } else {
             TerminalError::Disconnected(reason)
@@ -437,20 +474,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     }
 
     async fn control(&mut self, value: Client, pending: Pending) -> Result<(), TerminalError> {
+        self.require_idle()?;
         self.send(encode(&value)?, pending).await
     }
 
     async fn send(&mut self, message: Message, pending: Pending) -> Result<(), TerminalError> {
-        self.require_idle()?;
         let mut socket = self
             .socket
             .take()
             .ok_or(TerminalError::Disconnected(Disconnect::Transport))?;
         let deadline = Instant::now() + REPLY_TIMEOUT;
-        self.pending = Some((pending, deadline));
+        let write_deadline = self.pending.front().map_or(deadline, |(_, oldest)| *oldest);
+        self.pending.push_back((pending, deadline));
         // If a caller drops this future after the send starts, its socket is
         // dropped too. Reusing the sink could flush an ambiguous buffered frame.
-        match timeout_at(deadline, socket.send(message)).await {
+        match timeout_at(write_deadline, socket.send(message)).await {
             Ok(Ok(())) => {
                 self.socket = Some(socket);
                 Ok(())
@@ -501,7 +539,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             } => return Err(Disconnect::Denied),
             _ => {}
         }
-        let (pending, _) = self.pending.as_ref().ok_or(Disconnect::Protocol)?;
+        let (pending, _) = self.pending.front().ok_or(Disconnect::Protocol)?;
         let event = match (pending, control) {
             (Pending::List, Server::Listed { sessions }) if valid_list(&sessions) => {
                 TerminalEvent::Listed(sessions)
@@ -580,6 +618,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             (Pending::Input { start, end }, Server::InputConsumed { offset }) => {
                 let bytes =
                     cursor::consumed(*start, *end, offset).map_err(|_| Disconnect::Protocol)?;
+                if offset != *end && self.pending.len() > 1 {
+                    return Err(Disconnect::Unavailable);
+                }
                 let attachment = self.attached.as_mut().ok_or(Disconnect::Protocol)?;
                 attachment.input = offset;
                 TerminalEvent::InputConsumed { offset, bytes }
@@ -597,7 +638,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
                 Server::Error {
                     code: Refusal::Backpressure,
                 },
-            ) => TerminalEvent::Refused(Refusal::Backpressure),
+            ) if self.pending.len() == 1 => TerminalEvent::Refused(Refusal::Backpressure),
             // The wire has no response ID. An asynchronous failure could
             // have arrived before the server processed this input block.
             (Pending::Input { .. }, Server::Error { .. }) => {
@@ -608,7 +649,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             }
             _ => return Err(Disconnect::Protocol),
         };
-        self.pending = None;
+        self.pending.pop_front();
         Ok(event)
     }
 }

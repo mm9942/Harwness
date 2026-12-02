@@ -663,6 +663,20 @@ impl TerminalConnection {
             .map_err(TerminalError::from_remote)?)
     }
 
+    /// Whether a short input block can be sent before earlier receipts arrive.
+    pub fn can_send_immediate_input(&self, len: usize) -> bool {
+        self.connection.can_send_immediate_input(len)
+    }
+
+    /// Sends short keyboard input without waiting for earlier receipts.
+    /// Treat transport loss or a broken input sequence as an unknown outcome.
+    pub async fn send_immediate_input(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
+        self.connection
+            .send_immediate_input(bytes)
+            .await
+            .map_err(TerminalError::from_remote)
+    }
+
     /// Reads the next reply or terminal event. A pending read can be cancelled.
     pub async fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {
         let event = self

@@ -257,6 +257,27 @@ impl Account {
         }
         Ok(account)
     }
+    pub fn owner_filesystem(&self) -> io::Result<Self> {
+        owner_root_uid()?;
+        if self.home != Path::new("/root") {
+            return Err(denied());
+        }
+        let mut private = self.private.clone();
+        private.extend(
+            [
+                "/etc/gshadow",
+                "/etc/gshadow-",
+                "/etc/shadow-",
+                "/proc",
+                "/sys",
+                "/dev",
+                "/run",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
+        Self::open_scope(PathBuf::from("/"), private, 0)
+    }
     fn for_uid(state: &Path, uid: nix::unistd::Uid) -> io::Result<Self> {
         let home = nix::unistd::User::from_uid(uid)?.ok_or_else(denied)?.dir;
         let mut private = vec![state.to_owned()];
@@ -299,6 +320,10 @@ impl Account {
         if home.parent().is_none() {
             return Err(denied());
         }
+        Self::open_scope(home, private, uid)
+    }
+
+    fn open_scope(home: PathBuf, private: Vec<PathBuf>, uid: u32) -> io::Result<Self> {
         let pinned = directory_at(&home)?;
         if pinned.metadata()?.uid() != uid {
             return Err(denied());

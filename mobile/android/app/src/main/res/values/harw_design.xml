@@ -11,4 +11,8 @@
     <string name="workspace_pin_disable_biometric">Disable biometrics</string>
     <string name="workspace_pin_confirm">Confirm with Harw PIN</string>
     <string name="workspace_pin_unlock">Unlock</string>
+    <string name="workspace_pin_new">New Harw PIN</string>
+    <string name="workspace_pin_change_biometric">Change PIN with biometrics</string>
+    <string name="workspace_pin_changed">Your Harw PIN was changed.</string>
+    <string name="workspace_pin_change_failed">Couldn’t confirm the PIN change. Try again with your enrolled biometrics.</string>
 </resources>

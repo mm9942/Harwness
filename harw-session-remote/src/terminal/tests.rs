@@ -369,3 +369,68 @@ async fn only_backpressure_confirms_zero_input_consumption() -> TestResult {
     }
     Ok(())
 }
+
+async fn keyboard_pair() -> TestResult<(TerminalConnection<DuplexStream>, Peer)> {
+    let (mut client, mut peer) = pair().await?;
+    let mut session = snapshot();
+    client.begin_attach(&session.handle, 20).await?;
+    session.handle.epoch += 1;
+    session.state = TerminalState::Attached;
+    text(&mut peer, Server::Attached { session }).await?;
+    assert!(matches!(
+        client.next_event().await?,
+        TerminalEvent::Attached(_)
+    ));
+    assert!(matches!(request(&mut peer).await?, Client::Attach { .. }));
+    Ok((client, peer))
+}
+
+#[tokio::test]
+async fn keyboard_burst_reaches_the_peer_before_any_receipts() -> TestResult {
+    let (mut client, mut peer) = keyboard_pair().await?;
+    for index in 0..MAX_IN_FLIGHT_INPUT {
+        let byte = b'a' + index as u8;
+        client.send_immediate_input(&[byte]).await?;
+        let Some(Message::Binary(block)) = peer.next().await.transpose()? else {
+            return Err(std::io::Error::other("expected input block").into());
+        };
+        let block = TerminalBlock::decode(&block)?;
+        assert_eq!(block.offset, 10 + index as u64);
+        assert_eq!(block.bytes, [byte]);
+    }
+    assert_eq!(
+        client.send_immediate_input(b"!").await,
+        Err(TerminalError::Pending)
+    );
+    for index in 0..MAX_IN_FLIGHT_INPUT {
+        let offset = 11 + index as u64;
+        text(&mut peer, Server::InputConsumed { offset }).await?;
+        assert!(matches!(
+            client.next_event().await?,
+            TerminalEvent::InputConsumed { offset: actual, bytes: 1 } if actual == offset
+        ));
+    }
+    assert!(!client.has_pending());
+    Ok(())
+}
+
+#[tokio::test]
+async fn keyboard_burst_stops_after_an_incomplete_write() -> TestResult {
+    for reply in [
+        Server::InputConsumed { offset: 11 },
+        Server::Error {
+            code: Refusal::Backpressure,
+        },
+    ] {
+        let (mut client, mut peer) = keyboard_pair().await?;
+        client.send_immediate_input(b"ab").await?;
+        client.send_immediate_input(b"cd").await?;
+        text(&mut peer, reply).await?;
+        assert!(matches!(
+            client.next_event().await,
+            Err(TerminalError::OutcomeUnknown(Disconnect::Unavailable))
+        ));
+        assert!(!client.can_send_immediate_input(1));
+    }
+    Ok(())
+}

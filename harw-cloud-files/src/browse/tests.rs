@@ -67,6 +67,86 @@ fn open_command(id: &str, e: &FileEntry) -> FilesCommand {
         expected_revision: e.revision.clone(),
     }
 }
+
+#[test]
+fn filesystem_export_requires_owner_publisher_and_separate_grant() -> io::Result<()> {
+    let mut fixture = Fixture::new()?;
+    let export = Export {
+        id: String::new(),
+        label: "Filesystem".into(),
+        relative: "/".into(),
+        identity: root_identity(&File::open(&fixture.root)?)?,
+        generation: String::new(),
+    };
+    let id = fixture.owner.share(
+        &export,
+        &[Recipient {
+            tenant: "tenant".into(),
+            device: "phone".into(),
+            fingerprint: [1; 32],
+        }],
+    )?;
+    let list = || FilesCommand::ListDirectory {
+        export_id: id.clone(),
+        directory: None,
+        hidden: false,
+        cursor: None,
+    };
+    assert_eq!(
+        fixture.client().command(list()),
+        FilesReply::Failed {
+            error: FilesError::NotShared
+        }
+    );
+    let publisher = Arc::get_mut(&mut fixture.publisher).expect("no live sessions");
+    publisher.owner_only = true;
+    publisher.filesystem = Some(Account::at(
+        fixture.root.clone(),
+        Vec::new(),
+        rustix::process::geteuid().as_raw(),
+    )?);
+    assert!(!publisher.allows_role(false));
+    assert!(publisher.allows_role(true));
+    let mut client = fixture.client();
+    let FilesReply::Exports { exports } = client.command(FilesCommand::ListExports) else {
+        panic!("catalog missing");
+    };
+    assert_eq!(exports.len(), 2);
+    assert_eq!(
+        exports
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .absolute_path
+            .as_deref(),
+        fixture.root.to_str()
+    );
+    assert!(matches!(
+        client.command(list()),
+        FilesReply::Directory { .. }
+    ));
+    assert_eq!(
+        fixture
+            .publisher
+            .session("tenant", "other", [1; 32])
+            .command(list()),
+        FilesReply::Failed {
+            error: FilesError::NotShared
+        }
+    );
+    fixture.owner.revoke(Revoke::Export(&id))?;
+    assert_eq!(
+        client.command(list()),
+        FilesReply::Failed {
+            error: FilesError::Revoked
+        }
+    );
+    assert!(matches!(
+        fixture.list(&mut client, None),
+        FilesReply::Directory { .. }
+    ));
+    Ok(())
+}
 #[test]
 fn download_uses_current_grant_and_revision_on_every_chunk() -> io::Result<()> {
     let f = Fixture::new()?;

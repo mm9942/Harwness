@@ -24,7 +24,7 @@ import uniffi.harw_mobile_ffi.MobileTerminalStyle
 import uniffi.harw_mobile_ffi.MobileTerminalWindow
 import uniffi.harw_mobile_ffi.ServerProfile
 
-/** Foreground owner of up to four independent client windows; all PTYs stay on the server. */
+/** Foreground terminal directory and up to four displayed client windows. */
 internal class RemoteTerminalVisit(
     parent: CoroutineScope,
     private val access: PinnedOnionAccess,
@@ -35,6 +35,7 @@ internal class RemoteTerminalVisit(
     private val known = mutableListOf<Source>()
     private val input = RemoteTerminalInputGate<Tab>()
     private var closed = false
+    private var presenting = false
     private var nextTab = 0
     private var navigationEpoch = 0L
     private var pendingOperation: Job? = null
@@ -100,21 +101,45 @@ internal class RemoteTerminalVisit(
                 known.toList().filter { !access.current(it.pin) }.forEach(::retire)
                 try {
                     val available = access.sources()
-                    if (visible()) pins = available
+                    if (authorized()) {
+                        pins = available
+                        if (selected == null) available.firstOrNull()?.let(::selectSource)
+                    }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
-                    if (visible()) notice = "The pinned sources could not be read."
+                    if (authorized()) notice = "The pinned sources could not be read."
                 }
             }
         }
     }
 
-    private fun visible() = !closed && foreground() && access.current()
-    private fun live(source: Source) = visible() && !source.retired && access.current(source.pin) && source.native.isCurrent()
-    private fun current(source: Source) = selected === source && live(source)
+    private fun authorized() = !closed && foreground() && access.current()
+    private fun visible() = presenting && authorized()
+    private fun live(source: Source) = authorized() && !source.retired && access.current(source.pin) && source.native.isCurrent()
+    private fun selectedCurrent(source: Source) = selected === source && live(source)
+    private fun current(source: Source) = presenting && selectedCurrent(source)
+
+    fun matches(anchor: PinnedOnionAnchor) = authorized() && access.anchor == anchor
+
+    fun present(): Boolean {
+        if (!authorized()) return false
+        presenting = true
+        return true
+    }
+
+    fun hide() {
+        val shouldRefresh = tabs.isNotEmpty() || pendingOperation != null
+        presenting = false
+        showSources()
+        dismissOpen()
+        dismissEnd()
+        tabs.forEach(::scrub)
+        tabs = emptyList()
+        if (shouldRefresh) refresh()
+    }
 
     fun selectSource(pin: ServerProfile) {
-        if (!visible() || busy || pins.none { it === pin } || !access.current(pin)) return
+        if (!authorized() || busy || pins.none { it === pin } || !access.current(pin)) return
         showSources()
         clearDirectory()
         receipts = emptyList()
@@ -148,11 +173,12 @@ internal class RemoteTerminalVisit(
         navigationEpoch++
         blur()
         active = null
+        removeClosedTabs()
     }
 
     fun refresh() {
         val source = selected ?: return
-        if (!current(source) || busy) return
+        if (!selectedCurrent(source) || busy) return
         clearDirectory()
         notice = null
         busy = true
@@ -160,7 +186,7 @@ internal class RemoteTerminalVisit(
             try {
                 refreshReceipts(source)
                 val directory = source.native.directory()
-                if (!current(source)) {
+                if (!selectedCurrent(source)) {
                     directory.close()
                     return@launch
                 }
@@ -169,16 +195,16 @@ internal class RemoteTerminalVisit(
                 choices = directory.choices().map { Choice(source, it, it.observed()) }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (current(source)) notice = terminalIssue(error)
+                if (selectedCurrent(source)) notice = terminalIssue(error)
             } finally {
-                if (current(source)) busy = false
+                if (selectedCurrent(source)) busy = false
             }
         }
     }
 
     private suspend fun refreshReceipts(source: Source) {
         val saved = source.native.receipts()
-        if (current(source)) receipts = saved
+        if (selectedCurrent(source)) receipts = saved
     }
 
     fun requestOpen(profile: MobileTerminalProfile, rows: UShort, cols: UShort) {
@@ -335,6 +361,7 @@ internal class RemoteTerminalVisit(
                 tab.window = null
                 window.stopTerminal()
                 window.close()
+                removeClosedTabs()
             }
         }
     }
@@ -358,6 +385,7 @@ internal class RemoteTerminalVisit(
         navigationEpoch++
         blur()
         active = tab
+        removeClosedTabs()
         if (!live(tab.source) || tab.status.phase != MobileTerminalPhase.ATTACHED) return
         val epoch = tab.status.writerEpoch
         val lease = tab.window?.focusWriter(epoch) ?: return
@@ -399,14 +427,17 @@ internal class RemoteTerminalVisit(
         if (permits(ticket)) ticket.window.window?.scrollTerminal(ticket.lease, ticket.epoch, delta)
     }
 
+    fun canRead(tab: Tab): Boolean =
+        active === tab && live(tab.source) && tab.window?.canReadScreen() == true
+
     fun copyText(tab: Tab): String? =
-        if (active === tab && live(tab.source) && tab.window?.canReadScreen() == true) {
+        if (canRead(tab)) {
             tab.screen?.rows?.joinToString("\n") { it.text.trimEnd() }
         }
         else null
 
     private fun permits(ticket: RemoteTerminalInputGate.Ticket<Tab>) =
-        active === ticket.window && writer === ticket && inputReady && input.permits(ticket) && live(ticket.window.source)
+        visible() && active === ticket.window && writer === ticket && inputReady && input.permits(ticket) && live(ticket.window.source)
 
     private fun blur() {
         val retired = writer
@@ -429,6 +460,10 @@ internal class RemoteTerminalVisit(
         if (active === tab) showSources()
         scrub(tab)
         tabs = tabs.filterNot { it === tab }
+    }
+
+    private fun removeClosedTabs() {
+        tabs = tabs.filter { it === active || it.window != null }
     }
 
     private fun scrub(tab: Tab) {
@@ -467,6 +502,7 @@ internal class RemoteTerminalVisit(
         source.native.retire()
         source.lease.close()
         tabs.filter { it.source === source }.forEach(::scrub)
+        removeClosedTabs()
         source.scope.cancel()
         source.native.close()
         known.remove(source)

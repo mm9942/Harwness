@@ -45,6 +45,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
@@ -53,8 +54,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.customAccessibilityActions
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -70,6 +71,7 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.doOnLayout
 import kotlinx.coroutines.delay
 import uniffi.harw_mobile_ffi.MobileTerminalPhase
 import uniffi.harw_mobile_ffi.MobileTerminalStatus
@@ -81,7 +83,7 @@ internal fun RemoteTerminalScreen(visit: RemoteTerminalVisit, onBack: () -> Unit
     Column(Modifier.fillMaxSize().imePadding().background(TerminalBackground)) {
         if (tab == null) {
             HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
-            TerminalTabRow(visit, Modifier.fillMaxWidth().padding(horizontal = 10.dp))
+            TerminalTabRow(visit, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
             TerminalSources(visit, Modifier.weight(1f))
         } else {
             key(tab.key) { TerminalWindow(visit, tab, onBack, Modifier.weight(1f)) }
@@ -118,7 +120,21 @@ internal fun RemoteTerminalScreen(visit: RemoteTerminalVisit, onBack: () -> Unit
 
 @Composable
 private fun TerminalSources(visit: RemoteTerminalVisit, modifier: Modifier) {
-    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    var historyExpanded by remember(visit.selectedPin) { mutableStateOf(false) }
+    val (currentChoices, history) = visit.choices.partition { choice ->
+        when (choice.status.phase) {
+            MobileTerminalPhase.ATTACHED, MobileTerminalPhase.DETACHED, MobileTerminalPhase.CLOSING -> true
+            else -> false
+        }
+    }
+    val knownReceipts = visit.choices.mapTo(mutableSetOf()) { it.status.requestId to it.status.profile }
+    val unresolved = visit.receipts.filterNot { (it.requestId to it.profile) in knownReceipts }
+    val historyCount = history.size + unresolved.size
+    Column(
+        modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Text("Pinned Onion source", style = MaterialTheme.typography.titleMedium)
         for (pin in visit.pins) {
             val label = "${visibleOperatorCommandArgument(serverProfileLabel(pin.label))} · ${pin.serverNodeId}"
@@ -126,9 +142,9 @@ private fun TerminalSources(visit: RemoteTerminalVisit, modifier: Modifier) {
             else OutlinedButton(onClick = { visit.selectSource(pin) }, enabled = !visit.busy) { Text(label) }
         }
         if (visit.selectedPin != null) {
-            TextButton(onClick = visit::refresh, enabled = !visit.busy) { Text("Refresh profiles and receipts") }
+            if (visit.busy) Text("Waiting for the selected terminal source…", style = MaterialTheme.typography.bodyMedium)
+            else TextButton(onClick = visit::refresh) { Text("Refresh profiles and receipts") }
         }
-        if (visit.busy) Text("Waiting for the selected terminal source…")
         visit.notice?.let { Text(it) }
         visit.observed?.let { TerminalReceipt(it) }
         if (visit.profiles.isNotEmpty()) {
@@ -140,29 +156,46 @@ private fun TerminalSources(visit: RemoteTerminalVisit, modifier: Modifier) {
                 }) { Text("${profile.id} · ${visibleOperatorCommandArgument(profile.account)}") }
             }
         }
-        if (visit.choices.isNotEmpty() || visit.receipts.isNotEmpty()) {
+        if (currentChoices.isNotEmpty()) {
             HorizontalDivider()
-            Text("Open receipts", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.remote_terminal_current), style = MaterialTheme.typography.titleMedium)
+            currentChoices.forEach { TerminalSourceChoice(visit, it) }
         }
-        for (choice in visit.choices) {
-            TerminalReceipt(choice.status)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (choice.status.phase == MobileTerminalPhase.DETACHED) {
-                    OutlinedButton(onClick = { visit.attach(choice) }, enabled = !visit.busy && visit.tabs.size < 4) { Text("Attach") }
-                }
-                OutlinedButton(onClick = { visit.lookup(choice) }, enabled = !visit.busy) { Text("Status") }
-                if (choice.status.phase in listOf(MobileTerminalPhase.ATTACHED, MobileTerminalPhase.DETACHED)) {
-                    TextButton(onClick = { visit.requestEnd(choice) }, enabled = !visit.busy) { Text("End terminal") }
+        if (historyCount > 0) {
+            HorizontalDivider()
+            val label = if (historyExpanded) R.string.remote_terminal_hide_history else R.string.remote_terminal_show_history
+            OutlinedButton(onClick = { historyExpanded = !historyExpanded }) { Text(stringResource(label, historyCount)) }
+            if (historyExpanded) {
+                history.forEach { TerminalSourceChoice(visit, it) }
+                if (unresolved.isNotEmpty()) {
+                    Text(stringResource(R.string.remote_terminal_unresolved_receipts), style = MaterialTheme.typography.bodyMedium)
+                    for (receipt in unresolved) {
+                        Text(
+                            "${receipt.nodeId} · ${receipt.profile} · ${visibleOperatorCommandArgument(receipt.account)}\n${receipt.requestId}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
             }
         }
-        for (receipt in visit.receipts.filter { saved ->
-            visit.choices.none { it.status.requestId == saved.requestId && it.status.profile == saved.profile }
-        }) {
-            Text("${receipt.nodeId} · ${receipt.profile} · ${visibleOperatorCommandArgument(receipt.account)}\n" +
-                "${receipt.requestId}\nUnresolved. A missing receipt on the original source is inconclusive.")
-        }
         if (visit.tabs.size >= 4) Text("Four terminal tabs are open. Disconnect a tab to open another.")
+    }
+}
+
+@Composable
+private fun TerminalSourceChoice(visit: RemoteTerminalVisit, choice: RemoteTerminalVisit.Choice) {
+    Column {
+        TerminalReceipt(choice.status)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val phase = choice.status.phase
+            if (phase == MobileTerminalPhase.DETACHED) {
+                OutlinedButton(onClick = { visit.attach(choice) }, enabled = !visit.busy && visit.tabs.size < 4) { Text("Attach") }
+            }
+            OutlinedButton(onClick = { visit.lookup(choice) }, enabled = !visit.busy) { Text("Status") }
+            if (phase == MobileTerminalPhase.ATTACHED || phase == MobileTerminalPhase.DETACHED) {
+                TextButton(onClick = { visit.requestEnd(choice) }, enabled = !visit.busy) { Text("End terminal") }
+            }
+        }
     }
 }
 
@@ -182,7 +215,7 @@ private fun TerminalReceipt(status: MobileTerminalStatus, modifier: Modifier = M
 @Composable
 private fun TerminalTabRow(visit: RemoteTerminalVisit, modifier: Modifier = Modifier) {
     Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TerminalControl("Sources", onClick = visit::showSources)
+        TerminalControl(stringResource(R.string.remote_terminal_sources), selected = visit.active == null, onClick = visit::showSources)
         for (tab in visit.tabs) key(tab.key) {
             TerminalControl("${tab.number} · ${tab.status.nodeId}", selected = visit.active === tab) {
                 if (visit.active !== tab) visit.focus(tab)
@@ -377,17 +410,33 @@ private fun TerminalViewport(
     val glyph = rememberTextMeasurer().measure(AnnotatedString("M"), style = style).size
     val tap by rememberUpdatedState(onTap)
     val keyboard by rememberUpdatedState(onKeyboard)
+    var selection by remember(ticket) { mutableStateOf<Pair<String, Offset>?>(null) }
+    val canSelect = snapshot != null && ticket != null && visit.inputReady
+    val selectLabel = stringResource(R.string.remote_terminal_select_text)
+    fun selectAt(point: Offset): Boolean {
+        val text = visit.copyText(tab)?.takeUnless { it.isBlank() } ?: return false
+        selection = text to point
+        return true
+    }
+    if (!canSelect) LaunchedEffect(ticket, canSelect) { selection = null }
+    val selected = selection?.takeIf { canSelect }
+    BackHandler(enabled = selected != null) { selection = null }
     BoxWithConstraints(
         modifier.background(TerminalBackground).clipToBounds()
             .semantics {
                 contentDescription = "Terminal"
                 onClick(label = "Show or hide terminal controls") { tap(); true }
-                if (canType) {
-                    customAccessibilityActions = listOf(CustomAccessibilityAction("Show terminal keyboard") { keyboard(); true })
+                customActions = buildList {
+                    if (canType) add(CustomAccessibilityAction("Show terminal keyboard") { keyboard(); true })
+                    if (canSelect) add(CustomAccessibilityAction(selectLabel) { selectAt(Offset.Zero) })
                 }
             }
-            .pointerInput(canType) {
-                detectTapGestures(onTap = { tap() }, onDoubleTap = if (canType) ({ keyboard() }) else null)
+            .pointerInput(canType, canSelect, selected != null) {
+                if (selected == null) detectTapGestures(
+                    onTap = { tap() },
+                    onDoubleTap = if (canType) ({ keyboard() }) else null,
+                    onLongPress = if (canSelect) ({ selectAt(it) }) else null,
+                )
             },
     ) {
         val rowHeight = with(density) { glyph.height.coerceAtLeast(1).toDp() }
@@ -399,7 +448,19 @@ private fun TerminalViewport(
                 visit.resize(ticket, rows, cols)
             }
         }
-        Column(Modifier.fillMaxSize().pointerInput(ticket, rowHeight) {
+        if (selected != null) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { context ->
+                    TerminalSelectableText(context, glyph.height.coerceAtLeast(1)) { visit.canRead(tab) }.apply {
+                        text = selected.first
+                        onClose = { selection = null }
+                        doOnLayout { startSelection(selected.second.x, selected.second.y) }
+                    }
+                },
+                onRelease = TerminalSelectableText::release,
+            )
+        } else Column(Modifier.fillMaxSize().pointerInput(ticket, rowHeight) {
             var displacement = 0f
             detectVerticalDragGestures(
                 onDragStart = { displacement = 0f },

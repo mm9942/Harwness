@@ -26,6 +26,7 @@ private const val NextFile = "state.next"
 private const val PinFile = "pin.v1"
 private const val PinJournalFile = "pin.pending"
 private const val PinNextFile = "pin.next"
+private const val PinLengthFile = "pin.length"
 private const val NativeRoomDirectory = "uia-room-v1"
 private const val NativeRoomManifest = "enrollment-v1.cge"
 private const val NativeRoomStagedManifest = "enrollment-pending-v1.cge"
@@ -268,6 +269,64 @@ internal class VaultPinDiskStateStore private constructor(
         val record = load()
         checkPhase(record, mode)
         UiaRoomPinSlot(record, readPinCiphertext(mode))
+    }
+
+    /** An optional input hint, validated against the exact installed ciphertext. */
+    fun pinLength(): Int? = try {
+        locked {
+            if (attributes(directory.resolve(NativeEnrollmentRetired)) != null) return@locked null
+            if (load().registration !is VaultPinRegistration.Ready) return@locked null
+            val file = directory.resolve(PinLengthFile)
+            if (attributes(file) == null) return@locked null
+            verifyFile(file, 33)
+            val lengthHint = readExact(file, 33)
+            val current = readPinCiphertext(UiaRoomPinMode.OpenExistingBiometric)
+            try {
+                val length = lengthHint[0].toInt()
+                length.takeIf { it in 8..16 && MessageDigest.isEqual(lengthHint, pinLengthHint(length, current)) }
+            } finally { current.fill(0) }
+        }
+    } catch (_: IOException) { null }
+
+    fun rememberPinLength(slot: UiaRoomPinSlot, mode: UiaRoomPinMode, length: Int) = locked {
+        verifyBiometricPinSnapshot(slot, mode)
+        replacePinFile(PinLengthFile, pinLengthHint(length, slot.ciphertext))
+    }
+
+    /** Rewrap the established root after the caller has verified the biometric and native room proofs. */
+    fun replaceUiaPinAfterBiometric(
+        slot: UiaRoomPinSlot, biometricCiphertext: ByteArray, ciphertext: ByteArray, length: Int,
+    ) = locked {
+        verifyBiometricPinSnapshot(slot, UiaRoomPinMode.OpenExistingBiometric)
+        val biometric = readBiometricCiphertext()
+        try {
+            if (!MessageDigest.isEqual(biometric, biometricCiphertext)) unavailable()
+        } finally { biometric.fill(0) }
+        if (ciphertext.size != VaultPinSlotBytes || ciphertext[0] != 1.toByte() || length !in 8..16) unavailable()
+        val record = slot.record
+        val ready = record.registration as VaultPinRegistration.Ready
+        val next = if (ready.delay != null) {
+            record.copy(revision = Math.addExact(record.revision, 1), registration = VaultPinRegistration.Ready())
+        } else null
+        replacePinFile(PinFile, ciphertext)
+        runCatching { replacePinFile(PinLengthFile, pinLengthHint(length, ciphertext)) }
+        if (next != null) install(next)
+    }
+
+    private fun pinLengthHint(length: Int, ciphertext: ByteArray): ByteArray {
+        require(length in 8..16)
+        return byteArrayOf(length.toByte()) + MessageDigest.getInstance("SHA-256").digest(ciphertext)
+    }
+
+    private fun replacePinFile(name: String, contents: ByteArray) {
+        val next = directory.resolve(".$name.replace")
+        attributes(next)?.let {
+            verifyFile(next, it.size())
+            Files.delete(next)
+        }
+        createPrivateFile(next, contents)
+        Files.move(next, directory.resolve(name), ATOMIC_MOVE, REPLACE_EXISTING)
+        durability.force(directory)
     }
 
     /**

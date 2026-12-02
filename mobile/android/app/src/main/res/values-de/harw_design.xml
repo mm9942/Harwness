@@ -11,4 +11,8 @@
     <string name="workspace_pin_disable_biometric">Biometrie deaktivieren</string>
     <string name="workspace_pin_confirm">Mit Harw-PIN bestätigen</string>
     <string name="workspace_pin_unlock">Entsperren</string>
+    <string name="workspace_pin_new">Neue Harw-PIN</string>
+    <string name="workspace_pin_change_biometric">PIN mit Biometrie ändern</string>
+    <string name="workspace_pin_changed">Deine Harw-PIN wurde geändert.</string>
+    <string name="workspace_pin_change_failed">Die PIN-Änderung konnte nicht bestätigt werden. Versuche es erneut mit der eingerichteten Biometrie.</string>
 </resources>

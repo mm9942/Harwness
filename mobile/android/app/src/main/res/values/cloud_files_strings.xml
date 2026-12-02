@@ -16,6 +16,12 @@
     <string name="cloud_files_saved">File saved.</string>
     <string name="cloud_files_hidden">Show hidden files</string>
     <string name="cloud_files_refresh">Refresh</string>
+    <string name="cloud_files_select">Select</string>
+    <string name="cloud_files_selected">%1$d selected</string>
+    <string name="cloud_files_actions">Actions</string>
+    <string name="cloud_files_copy_path">Copy path</string>
+    <string name="cloud_files_copy_text">Copy text</string>
+    <string name="cloud_files_download">Download</string>
     <string name="cloud_files_cancel">Cancel</string>
     <string name="cloud_files_previous">Previous page</string>
     <string name="cloud_files_next">Next page</string>

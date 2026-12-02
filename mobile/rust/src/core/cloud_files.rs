@@ -78,6 +78,7 @@ fn port_error(e: PortError) -> CloudBrowseError {
 pub struct MobileFileExport {
     pub id: String,
     pub label: String,
+    pub absolute_path: Option<String>,
 }
 #[derive(uniffi::Record)]
 pub struct MobileFileEntry {
@@ -245,9 +246,10 @@ impl MobileFileSource {
             Duration::from_secs(340),
             async move {
                 let port = source.connected().await?;
-                let reply = tokio::time::timeout(DEADLINE, file_request(&port, port.cloud_files(cmd)))
-                    .await
-                    .map_err(|_| CloudBrowseError::Offline)??;
+                let reply =
+                    tokio::time::timeout(DEADLINE, file_request(&port, port.cloud_files(cmd)))
+                        .await
+                        .map_err(|_| CloudBrowseError::Offline)??;
                 match reply {
                     FilesReply::Failed { error } => Err(error.into()),
                     reply => Ok((reply, port)),
@@ -289,6 +291,15 @@ impl MobileFileSource {
             .map(|e| MobileFileExport {
                 id: e.id,
                 label: e.label,
+                absolute_path: e.absolute_path.filter(|path| {
+                    path.starts_with('/')
+                        && selector(path)
+                        && !path.contains([
+                            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}',
+                            '\u{2067}', '\u{2068}', '\u{2069}',
+                        ])
+                        && !path.split('/').any(|part| matches!(part, "." | ".."))
+                }),
             })
             .collect())
     }
@@ -446,7 +457,8 @@ impl MobileFileDownload {
             let _ = tokio::time::timeout(
                 DEADLINE,
                 file_request(&port, port.cloud_files(FilesCommand::Cancel { ticket })),
-            ).await;
+            )
+            .await;
         });
     }
     pub async fn next_block(self: Arc<Self>) -> Result<MobileFileBlock> {
@@ -469,7 +481,8 @@ impl MobileFileDownload {
                         ticket: this.ticket.clone(),
                         offset: state.offset,
                     }),
-                ).await?;
+                )
+                .await?;
                 state.accept(block)
             },
         )

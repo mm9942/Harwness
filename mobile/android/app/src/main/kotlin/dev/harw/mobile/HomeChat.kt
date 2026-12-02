@@ -1,22 +1,21 @@
 package dev.harw.mobile
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Bookmarks
-import androidx.compose.material.icons.outlined.SmartToy
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.outlined.Terminal
-import androidx.compose.material.icons.outlined.ListAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,10 +35,16 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -105,36 +110,26 @@ internal fun HomeShortcutLayout(
     onCloudFiles: () -> Unit = {},
     onOperatorCommands: () -> Unit = {},
     onRemoteTerminal: () -> Unit = {},
-    overlayShortcuts: Boolean = true,
+    viewingLocal: Boolean,
     content: @Composable (Modifier) -> Unit,
 ) {
-    if (overlayShortcuts) {
-        Box(Modifier.fillMaxSize()) {
-            content(Modifier.fillMaxSize())
-            if (shortcuts.isNotEmpty()) {
-                HomeShortcutStack(
-                    shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant,
-                    onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal,
-                    Modifier.align(Alignment.BottomEnd).padding(end = 12.dp),
-                )
+    Box(Modifier.fillMaxSize()) {
+        content(Modifier.fillMaxSize())
+        if (shortcuts.isNotEmpty()) {
+            var expanded by remember(viewingLocal) { mutableStateOf(false) }
+            BackHandler(enabled = expanded) { expanded = false }
+            if (expanded) {
+                Box(Modifier.matchParentSize().pointerInput(viewingLocal) {
+                    detectTapGestures { expanded = false }
+                })
             }
-        }
-        return
-    }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val useSideRail = maxWidth >= 600.dp || (maxWidth >= 440.dp && maxHeight < 440.dp)
-        if (shortcuts.isEmpty()) {
-            content(Modifier.fillMaxSize())
-        } else if (useSideRail) {
-            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Bottom) {
-                content(Modifier.weight(1f))
-                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal, Modifier.padding(end = 12.dp, bottom = 8.dp))
-            }
-        } else {
-            Column(Modifier.fillMaxSize()) {
-                content(Modifier.weight(1f))
-                HomeShortcutStack(shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant, onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal, Modifier.align(Alignment.End).padding(end = 12.dp, bottom = 8.dp))
-            }
+            HomeShortcutStack(
+                shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant,
+                onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal,
+                expanded = expanded,
+                onExpandedChange = { expanded = it },
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp),
+            )
         }
     }
 }
@@ -151,37 +146,51 @@ private fun HomeShortcutStack(
     onCloudFiles: () -> Unit,
     onOperatorCommands: () -> Unit,
     onRemoteTerminal: () -> Unit,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
     modifier: Modifier,
 ) {
-    Column(modifier, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        for (shortcut in shortcuts) {
-            when (shortcut.action) {
-                HomeAction.Assistant -> HomeAccentShortcut(onClick = onAssistant, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.SmartToy, stringResource(R.string.directory_assistant), if (shortcut.enabled) stringResource(R.string.directory_local_only) else stringResource(R.string.directory_unavailable))
+    val typography = MaterialTheme.typography
+    val buttonHeight = with(LocalDensity.current) {
+        maxOf(46.dp, typography.labelLarge.lineHeight.toDp() + typography.labelSmall.lineHeight.toDp() + 8.dp)
+    }
+    Column(
+        modifier,
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (shortcuts.any { it.action != HomeAction.NewSession }) {
+            Box(Modifier.weight(1f, fill = false), contentAlignment = Alignment.BottomEnd) {
+                if (!expanded) {
+                    Box(Modifier.width(IntrinsicSize.Max)) {
+                        HomeAccentShortcut(buttonHeight, { onExpandedChange(true) }, enabled = true) {
+                            Icon(
+                                painterResource(R.drawable.hero_bars_3),
+                                contentDescription = stringResource(R.string.home_quick_actions),
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    }
                 }
-                HomeAction.CloudAssistant -> HomeAccentShortcut(onClick = onCloudAssistant, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.SmartToy, stringResource(R.string.directory_cloud_assistant), cloudShortcutDetail(shortcut, R.string.directory_on_server))
+                this@Column.AnimatedVisibility(
+                    visible = expanded,
+                    enter = expandVertically(expandFrom = Alignment.Bottom),
+                    exit = ExitTransition.None,
+                ) {
+                    HomeShortcutMenu(
+                        shortcuts, buttonHeight, { onExpandedChange(false) }, onSettings, onAssistant, onCloudAssistant,
+                        onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal,
+                    )
                 }
-                HomeAction.Settings -> HomeAccentShortcut(onClick = onSettings, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Rounded.Settings, stringResource(R.string.directory_settings))
-                }
-                HomeAction.Library -> HomeAccentShortcut(onClick = onLibrary, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.Bookmarks, stringResource(R.string.directory_library), if (shortcut.enabled) stringResource(R.string.directory_local_encrypted) else stringResource(R.string.directory_local_profile_only))
-                }
-                HomeAction.CloudLibrary -> HomeAccentShortcut(onClick = onCloudLibrary, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.Bookmarks, stringResource(R.string.directory_cloud_library), cloudShortcutDetail(shortcut, R.string.directory_on_gateway))
-                }
-                HomeAction.CloudFiles -> HomeAccentShortcut(onClick = onCloudFiles, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.Folder, stringResource(R.string.cloud_files_shortcut))
-                }
-                HomeAction.OperatorCommands -> HomeAccentShortcut(onClick = onOperatorCommands, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.ListAlt, stringResource(R.string.operator_commands_shortcut))
-                }
-                HomeAction.RemoteTerminal -> HomeAccentShortcut(onClick = onRemoteTerminal, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.Terminal, stringResource(R.string.remote_terminal_shortcut))
-                }
-                HomeAction.NewSession -> HomeAccentShortcut(onClick = onNewSession, enabled = shortcut.enabled) {
-                    HomeShortcutLabel(Icons.Outlined.Add, stringResource(R.string.directory_new_session))
+            }
+        }
+        shortcuts.firstOrNull { it.action == HomeAction.NewSession }?.let { shortcut ->
+            Box(Modifier.width(IntrinsicSize.Max)) {
+                HomeAccentShortcut(buttonHeight, {
+                    onExpandedChange(false)
+                    onNewSession()
+                }, shortcut.enabled) {
+                    HomeShortcutLabel(R.drawable.hero_plus, stringResource(R.string.directory_new_session))
                 }
             }
         }
@@ -189,7 +198,65 @@ private fun HomeShortcutStack(
 }
 
 @Composable
+private fun HomeShortcutMenu(
+    shortcuts: List<HomeShortcut>,
+    buttonHeight: Dp,
+    onDismiss: () -> Unit,
+    onSettings: () -> Unit,
+    onAssistant: () -> Unit,
+    onCloudAssistant: () -> Unit,
+    onLibrary: () -> Unit,
+    onCloudLibrary: () -> Unit,
+    onCloudFiles: () -> Unit,
+    onOperatorCommands: () -> Unit,
+    onRemoteTerminal: () -> Unit,
+) {
+    val dismissMenu by rememberUpdatedState(onDismiss)
+    fun select(action: () -> Unit) {
+        onDismiss()
+        action()
+    }
+    Column(
+        Modifier.width(IntrinsicSize.Max)
+            .pointerInput(Unit) { detectTapGestures { dismissMenu() } }
+            .verticalScroll(rememberScrollState(), reverseScrolling = true),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for (shortcut in shortcuts) {
+            when (shortcut.action) {
+                HomeAction.Assistant -> HomeAccentShortcut(buttonHeight, { select(onAssistant) }, shortcut.enabled) {
+                    HomeShortcutLabel(R.drawable.hero_sparkles, stringResource(R.string.directory_assistant), if (shortcut.enabled) stringResource(R.string.directory_local_only) else stringResource(R.string.directory_unavailable))
+                }
+                HomeAction.CloudAssistant -> HomeAccentShortcut(buttonHeight, { select(onCloudAssistant) }, shortcut.enabled) {
+                    HomeShortcutLabel(R.drawable.hero_sparkles, stringResource(R.string.directory_cloud_assistant), cloudShortcutDetail(shortcut, R.string.directory_on_server))
+                }
+                HomeAction.Settings -> HomeAccentShortcut(buttonHeight, { select(onSettings) }, shortcut.enabled) {
+                    HomeShortcutLabel(R.drawable.hero_cog_6_tooth, stringResource(R.string.directory_settings))
+                }
+                HomeAction.Library -> HomeAccentShortcut(buttonHeight, { select(onLibrary) }, shortcut.enabled) {
+                    HomeShortcutLabel(R.drawable.hero_bookmark_square, stringResource(R.string.directory_library), if (shortcut.enabled) stringResource(R.string.directory_local_encrypted) else stringResource(R.string.directory_local_profile_only))
+                }
+                HomeAction.CloudLibrary -> HomeAccentShortcut(buttonHeight, { select(onCloudLibrary) }, shortcut.enabled) {
+                    HomeShortcutLabel(R.drawable.hero_bookmark_square, stringResource(R.string.directory_cloud_library), cloudShortcutDetail(shortcut, R.string.directory_on_gateway))
+                }
+                HomeAction.CloudFiles -> HomeAccentShortcut(buttonHeight, { select(onCloudFiles) }, shortcut.enabled) {
+                    HomeShortcutLabel(R.drawable.hero_folder, stringResource(R.string.cloud_files_shortcut))
+                }
+                HomeAction.OperatorCommands -> HomeAccentShortcut(buttonHeight, { select(onOperatorCommands) }, shortcut.enabled) {
+                    HomeShortcutLabel(R.drawable.hero_clipboard_document_list, stringResource(R.string.operator_commands_shortcut))
+                }
+                HomeAction.RemoteTerminal -> HomeAccentShortcut(buttonHeight, { select(onRemoteTerminal) }, shortcut.enabled) {
+                    HomeShortcutLabel(R.drawable.hero_command_line, stringResource(R.string.remote_terminal_shortcut))
+                }
+                HomeAction.NewSession -> continue
+            }
+        }
+    }
+}
+
+@Composable
 private fun HomeAccentShortcut(
+    height: Dp,
     onClick: () -> Unit,
     enabled: Boolean,
     content: @Composable RowScope.() -> Unit,
@@ -197,8 +264,10 @@ private fun HomeAccentShortcut(
     val colors = MaterialTheme.colorScheme
     Button(
         onClick = onClick,
+        modifier = Modifier.fillMaxWidth().height(height),
         enabled = enabled,
-        shape = RoundedCornerShape(13.dp),
+        shape = RoundedCornerShape(18.dp),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = colors.harwAccentButtonContainer(true),
             contentColor = colors.harwAccentButtonContent(true),
@@ -220,18 +289,26 @@ private fun cloudShortcutDetail(shortcut: HomeShortcut, ready: Int): String = st
 
 @Composable
 private fun HomeShortcutLabel(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: Int,
     label: String,
     detail: String? = null,
 ) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, contentDescription = null)
-        Column {
-            Text(label)
-            detail?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+    val iconSize = 22.dp
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Icon(
+            painterResource(icon),
+            contentDescription = null,
+            modifier = Modifier.align(Alignment.CenterStart).size(iconSize),
+        )
+        Column(
+            Modifier.padding(horizontal = iconSize + 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+            detail?.let {
+                Text(it, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+            }
         }
     }
 }
