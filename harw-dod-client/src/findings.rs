@@ -908,13 +908,20 @@ fn read_once(
     hook(ReadStage::BetweenOpens);
     let rotated = generation_path(path, 1);
     let budget = limit.saturating_sub(current_size);
+    let older_exists = || {
+        let older = generation_path(path, 2);
+        match verified {
+            Some(export) => export.open_file(&older).map(|file| file.is_some()),
+            None => Ok(fs::symlink_metadata(older).is_ok()),
+        }
+    };
     let (mut lines, truncated) = match open(&rotated) {
         // Absent `<path>.1` is full coverage only when no older generation
         // exists: the sentinel shifts `.1` to `.2` before it renames `<path>`
         // to `.1`, so a read in between would otherwise skip a generation.
         Ok(None) => (
             Vec::new(),
-            fs::symlink_metadata(generation_path(path, 2)).is_ok(),
+            older_exists()?,
         ),
         // The sentinel rotated between the two opens: `<path>.1` is the file
         // just read, and `<path>` now names a newer file that was not read.
@@ -929,7 +936,7 @@ fn read_once(
         Ok(Some(older)) => match read_tail(&rotated, older, budget) {
             Ok(older) => (
                 parse_lines(&older.body, now),
-                older.started_mid_file || fs::symlink_metadata(generation_path(path, 2)).is_ok(),
+                older.started_mid_file || older_exists()?,
             ),
             Err(error) if verified.is_some() => return Err(error),
             Err(_) => (Vec::new(), true),
@@ -1184,10 +1191,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::fs;
-    use std::fs::File;
     use std::io::Write as _;
-    use std::os::fd::AsFd as _;
-    use std::os::unix::fs::MetadataExt as _;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
