@@ -3,13 +3,17 @@
 //! The installed Sentinel export is the only input. No raw spool, Warden,
 //! generic command, model approval, or privileged dependency is admitted.
 //! The ingest cursor acknowledges durable routing state, NOT a completed
-//! model verdict. A separate triage consumer must own terminal completion.
+//! model verdict. The opt-in advisory worker owns its separate terminal outcome.
+mod advisory;
+pub use advisory::DodAdvisoryWorker;
+
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use harw_dod_client::{
@@ -356,12 +360,13 @@ struct Live {
 }
 
 /// A single cooperating owner per canonical Harw home, not a host-global
-/// exclusion against another OS account. No executor is installed here.
+/// exclusion against another OS account. The default observer has no executor.
 pub struct DodWatch {
     ns: Namespace,
     uid: u32,
     home_uid: u32,
     source: Option<VerifiedFindingsExport>,
+    started: AtomicBool,
     live: Mutex<Live>,
 }
 
@@ -393,6 +398,7 @@ impl DodWatch {
         };
         Ok(Self {
             ns, uid, home_uid, source: None,
+            started: AtomicBool::new(false),
             live: Mutex::new(Live { header, dispatcher, last_poll: None, poisoned: false }),
         })
     }
@@ -401,12 +407,24 @@ impl DodWatch {
     /// stays alive only while the host retains it. No task owns a strong
     /// reference during sleep, and only one blocking poll is in flight.
     pub fn start(self: &Arc<Self>) {
+        self.start_with_advisory(None);
+    }
+
+    /// The optional worker is an explicitly selected read-only model route.
+    /// Calling start twice cannot create a second dispatcher loop.
+    pub fn start_with_advisory(self: &Arc<Self>, worker: Option<DodAdvisoryWorker>) {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let weak = Arc::downgrade(self);
         let _task = tokio::spawn(async move {
             loop {
                 let Some(owner) = weak.upgrade() else { break; };
                 let result = tokio::task::spawn_blocking(move || owner.poll()).await;
                 if result.is_err() { break; }
+                if let Some(worker) = &worker {
+                    worker.run_one(&weak).await;
+                }
                 tokio::time::sleep(POLL).await;
             }
         });
