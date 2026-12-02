@@ -738,6 +738,14 @@ impl RemoteIngress {
             ..
         } = self;
         let _ = shutdown.send(true);
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        for guard in guards {
+            match guard.downcast::<harw_onion::IsolatedOnionPair>() {
+                Ok(pair) => (*pair).shutdown().await,
+                Err(guard) => drop(guard),
+            }
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion-internal-probe")))]
         drop(guards);
         #[cfg(all(unix, feature = "direct-owner-placement"))]
         if let Some(reporter) = owner_reporter {
@@ -1093,10 +1101,34 @@ async fn start_remote_composed(
         host.install_owner_creation_authority(authority, guarded)
             .map_err(|error| format!("private writer creation authority: {error}"))?;
     }
+    if std::env::var_os("HARW_DOD_ADVISORY_MODEL").is_some()
+        && !cfg!(all(target_os = "linux", feature = "onion"))
+    {
+        return Err("DoD advisory model needs the Linux Onion dispatcher build".into());
+    }
     #[cfg(all(target_os = "linux", feature = "onion"))]
     {
         // Explicit startup opt-in, exact enrolled Owner and pinned key. No
         // DoD provider is mounted by default or on a direct TCP connection.
+        let advisory_pin = std::env::var("HARW_DOD_ADVISORY_MODEL");
+        let advisory = match advisory_pin {
+            Ok(raw) => {
+                if std::env::var("HARW_DOD_WATCH_OWNER").as_deref() != Ok("1")
+                    || std::env::var("HARW_DOD_MOBILE_READ_GRANT").is_err()
+                {
+                    return Err("DoD advisory requires an explicitly enabled dispatcher owner and read grant".into());
+                }
+                let (provider_id, model_id) = raw.split_once('/')
+                    .ok_or("HARW_DOD_ADVISORY_MODEL must specify provider/model")?;
+                let model = assistant_model.as_ref()
+                    .ok_or("no independently pinned DoD advisory model is available")?;
+                Some(harw_runtime::dod_watch::DodAdvisoryWorker::from_pin(
+                    Arc::clone(model), provider_id, model_id,
+                ).map_err(str::to_owned)?)
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err("invalid DoD advisory model encoding".into()),
+        };
         if let Ok(raw) = std::env::var("HARW_DOD_MOBILE_READ_GRANT") {
             let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
                 .ok_or_else(|| "invalid HARW_DOD_MOBILE_READ_GRANT".to_owned())?;
@@ -1122,7 +1154,7 @@ async fn start_remote_composed(
             host.install_dod_owner(grant, Arc::new(move |request| {
                 mobile_dod_snapshot(&home, request, source.as_deref())
             }), watch.is_some(), answer).map_err(|error| format!("DoD read service: {error}"))?;
-            if let Some(owner) = watch { owner.start(); }
+            if let Some(owner) = watch { owner.start_with_advisory(advisory); }
         }
         let files = remote_dir.join("cloud-files-v1");
         if files.try_exists().unwrap_or(false) {
