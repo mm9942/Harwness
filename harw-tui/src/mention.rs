@@ -456,13 +456,17 @@ fn is_denied_name(name: &str) -> bool {
 #[cfg(unix)]
 fn open_snapshot_root(canonical_root: &Path) -> std::io::Result<fs::File> {
     use harw_fsutil::{OpenMode, open_beneath, open_dir_nofollow};
+    use std::os::fd::AsFd as _;
+
     let system_root = Path::new("/");
     let relative = canonical_root.strip_prefix(system_root).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "ungültige Projektwurzel")
     })?;
     let system_dir = open_dir_nofollow(system_root)?;
-    let relative = if relative.as_os_str().is_empty() { Path::new(".") } else { relative };
-    let root = open_beneath(&system_dir, relative, OpenMode::read_only())?;
+    if relative.as_os_str().is_empty() {
+        return Ok(fs::File::from(system_dir));
+    }
+    let root = open_beneath(system_dir.as_fd(), relative, OpenMode::read_only())?;
     if !root.metadata()?.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput, "Projektwurzel ist kein Verzeichnis",
@@ -482,8 +486,8 @@ fn open_snapshot_root(_canonical_root: &Path) -> std::io::Result<fs::File> {
 #[cfg(unix)]
 fn open_snapshot_file(root: &fs::File, relative: &Path) -> std::io::Result<fs::File> {
     use harw_fsutil::{OpenMode, open_beneath};
-    use std::os::unix::fs::MetadataExt;
-    let file = open_beneath(root, relative, OpenMode::read_only())?;
+    use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
+    let file = open_beneath(root.as_fd(), relative, OpenMode::read_only())?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(std::io::Error::new(
