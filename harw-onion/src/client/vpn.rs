@@ -124,6 +124,17 @@ impl ProtectedOnionClient {
             .await.map(crate::DialedTerminalOnionStream)
     }
 
+    /// Apply the same purpose scope using protected relay sockets only.
+    pub async fn dial_hub_isolated(
+        &self,
+        target: &OnionLocator,
+        scope: crate::IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        let preferences = preferences(target, Purpose::from_scope(scope), false);
+        self.dial(&self.hub, target.host(), target.port(), preferences, timeout).await
+    }
+
     pub async fn dial_app_onion(
         &self,
         target: &OnionLocator,

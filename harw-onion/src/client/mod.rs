@@ -210,6 +210,16 @@ impl OnionClient {
             .map(|stream| crate::DialedTerminalOnionStream(self.retain_stream(stream.into_io())))
     }
 
+    /// Dial within a local purpose/scope without reusing the terminal group.
+    pub async fn dial_isolated(
+        &self,
+        locator: &OnionLocator,
+        scope: crate::IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_inner(locator, isolation::Purpose::from_scope(scope), timeout, true, None).await
+    }
+
     fn retain_stream(self: &Arc<Self>, io: OnionStream) -> OnionStream {
         Box::pin(RetainedOnionStream { io, _client: Arc::clone(self) })
     }

@@ -14,6 +14,7 @@ use harw_node_transport::{
 };
 use harw_onion::rotation::LocatorVersion;
 use harw_onion::{AcceptedOnionStream, OnionPlane, OnionPublication, OnionServiceId};
+use harw_protocol::internal_probe::{InternalProbeReply, MAX_INTERNAL_PROBE_RESPONSE};
 use harw_types::NodeId;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
@@ -22,10 +23,9 @@ use hyper::body::{Body as _, Incoming};
 use crate::{ListenerError, box_response, status};
 
 /// The only path accepted by the internal proof inlet.
-pub const INTERNAL_PROBE_PATH: &str = "/harw/agent-internal/v1/probe";
+pub use harw_protocol::internal_probe::INTERNAL_PROBE_PATH;
 const MAX_PEERS: usize = 64;
 const MAX_CONNECTION_TIME: Duration = Duration::from_secs(30);
-const MAX_RESPONSE: usize = 256;
 
 type PinCurrent = dyn Fn(&NodeId, [u8; 32]) -> bool + Send + Sync;
 
@@ -166,13 +166,13 @@ impl Probe {
         if !request.body().is_end_stream() || request.headers().contains_key(http::header::UPGRADE) {
             return box_response(status(StatusCode::BAD_REQUEST, ""));
         }
-        let body = serde_json::json!({
-            "service": self.publication.service_id().as_str(),
-            "locator_generation": self.publication.locator_generation().get(),
-            "publication_generation": self.publication.generation(),
-        });
+        let body = InternalProbeReply {
+            service: self.publication.service_id().as_str().to_owned(),
+            locator_generation: self.publication.locator_generation().get(),
+            publication_generation: self.publication.generation(),
+        };
         let bytes = match serde_json::to_vec(&body) {
-            Ok(bytes) if bytes.len() <= MAX_RESPONSE && self.admitted(&request) => bytes,
+            Ok(bytes) if bytes.len() <= MAX_INTERNAL_PROBE_RESPONSE && self.admitted(&request) => bytes,
             _ => return box_response(status(StatusCode::SERVICE_UNAVAILABLE, "")),
         };
         let body = http_body_util::Full::new(bytes::Bytes::from(bytes))

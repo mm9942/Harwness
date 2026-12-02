@@ -11,6 +11,7 @@ rust-version.workspace = true
 [features]
 onion-files = []
 onion = ["onion-files", "harw-onion/client"]
+onion-vpn = ["onion", "harw-onion/vpn-client"]
 
 [dependencies]
 harw-onion = { path = "../harw-onion" }

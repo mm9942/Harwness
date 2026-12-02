@@ -80,3 +80,6 @@ impl From<RemoteError> for PortError {
         }
     }
 }
+
+#[cfg(feature = "onion")]
+pub mod internal_probe;
