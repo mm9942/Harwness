@@ -42,6 +42,10 @@
 //! Failure to start is a hard error of `harw gateway` (the option is explicit
 //! and global-only), never a silent fallback.
 
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[path = "session_listener_internal_probe.rs"]
+mod internal_probe;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -416,6 +420,12 @@ pub async fn start_from_config(
     model: Arc<dyn ModelProvider>,
 ) -> Result<RemoteIngress, String> {
     let plan = plan(section)?;
+    let internal_probe_config = std::env::var_os("HARW_INTERNAL_PROBE_CONFIG");
+    if internal_probe_config.is_some()
+        && (!plan.onion || !cfg!(all(target_os = "linux", feature = "onion-internal-probe")))
+    {
+        return Err("HARW_INTERNAL_PROBE_CONFIG requires Linux, onion-internal-probe and onion = true".into());
+    }
     let direct_owner_status_instance = DirectOwnerStatusInstance::from_gateway_environment()?;
     let direct_owner_placement = direct_owner_placement_requested()?;
     let private_remote_writer = private_remote_writer_requested()?;
@@ -453,6 +463,11 @@ pub async fn start_from_config(
         Arc::new(signer),
     );
 
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let internal_probe = match internal_probe_config {
+        Some(path) => Some(internal_probe::prepare(Path::new(&path), infrastructure, &local.identity).await?),
+        None => None,
+    };
     let terminal_config = std::env::var_os("HARW_ONION_TERMINAL_CONFIG");
     if terminal_config.is_some() && (!plan.onion || !cfg!(all(target_os = "linux", feature = "onion-terminal"))) {
         return Err("HARW_ONION_TERMINAL_CONFIG requires the Linux onion-terminal build and Onion listener".into());
@@ -496,8 +511,19 @@ pub async fn start_from_config(
             .onion_dir
             .clone()
             .unwrap_or_else(|| state_dir.join(ONION_DIR));
-        match start_onion(&dir, ingress.intake()).await {
-            Ok(server) => ingress.attach(Box::new(server)),
+        let intake = ingress.intake();
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        let result: Result<Box<dyn std::any::Any + Send + Sync>, String> = match internal_probe {
+            Some(probe) => internal_probe::launch_pair(&dir, intake, probe)
+                .await
+                .map(|pair| Box::new(pair) as _),
+            None => start_onion(&dir, intake).await.map(|server| Box::new(server) as _),
+        };
+        #[cfg(not(all(target_os = "linux", feature = "onion-internal-probe")))]
+        let result: Result<Box<dyn std::any::Any + Send + Sync>, String> =
+            start_onion(&dir, intake).await.map(|server| Box::new(server) as _);
+        match result {
+            Ok(guard) => ingress.attach(guard),
             Err(error) => {
                 ingress.shutdown().await;
                 return Err(error);
