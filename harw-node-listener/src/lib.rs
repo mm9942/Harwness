@@ -18,6 +18,8 @@
 
 pub mod identity;
 pub mod revoke;
+#[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+mod terminal;
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -46,9 +48,9 @@ pub use identity::{
 };
 pub use revoke::{HostRevoker, LiveConnections, RevocationReport, RevocationSink};
 
-#[cfg(feature = "onion-files")]
+#[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
 type OnionIngress = harw_onion::AcceptedOnionIngress;
-#[cfg(not(feature = "onion-files"))]
+#[cfg(not(any(feature = "onion-files", feature = "onion-terminal")))]
 enum OnionIngress {}
 
 const NODE_LISTENER: &str = "node";
@@ -286,6 +288,8 @@ fn box_response(response: Response<Full<Bytes>>) -> Response<NodeBody> {
 /// injected and hands it to the [`UpgradeHandler`].
 #[derive(Clone)]
 pub struct ListenerService {
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    terminal: Option<terminal::TerminalRoute>,
     onion: Option<Arc<OnionIngress>>,
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
@@ -309,10 +313,21 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 Ok(box_response(status(StatusCode::SERVICE_UNAVAILABLE, "listener disabled")))
             });
         }
-        #[cfg(feature = "onion-files")]
+        #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
         if self.onion.as_ref().is_some_and(|ingress| !ingress.publication().is_live()) {
             return Box::pin(async {
                 Ok(box_response(status(StatusCode::FORBIDDEN, "")))
+            });
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+        if request.uri().path() == harw_protocol::terminal::TERMINAL_WS_PATH {
+            let route = self.terminal.clone().zip(self.onion.clone());
+            let handler = Arc::clone(&self.handler);
+            return Box::pin(async move {
+                let Some((route, ingress)) = route else {
+                    return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
+                };
+                Ok(box_response(route.upgrade(&handler, ingress, request).await))
             });
         }
         if request.uri().path() == OWNER_PROOF_PATH {
@@ -397,6 +412,8 @@ pub enum OwnerProofIngress {
 
 /// The own-cloud session listener.
 pub struct NodeListener {
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    terminal: Option<terminal::TerminalRoute>,
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
     owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
@@ -417,12 +434,25 @@ impl NodeListener {
     ) -> Self {
         Self {
             server,
+            #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+            terminal: None,
             provider_link: None,
             direct_owner_status: None,
             owner_observe_proof: None,
             proof_lifetime: Arc::new(AtomicU8::new(PROOF_NEW)),
             handler: Arc::new(UpgradeHandler::new(host, mapper, limits)),
         }
+    }
+
+    /// Mount the terminal service for the node identity proved by this listener.
+    /// A generic or TCP inlet still cannot address the terminal route.
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    pub fn with_terminal(mut self, broker: Arc<harw_terminal::TerminalService>) -> Result<Self, ListenerError> {
+        if broker.node() != self.server.node_id() {
+            return Err(ListenerError::Host("terminal config names a different node".into()));
+        }
+        self.terminal = Some(terminal::TerminalRoute::new(broker));
+        Ok(self)
     }
 
     /// Enable account requests on this listener with a device-specific owner policy.
@@ -467,6 +497,8 @@ impl NodeListener {
             None
         };
         ListenerService {
+            #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+            terminal: if lane == OwnerProofIngress::EstablishedStreamOnly { self.terminal.clone() } else { None },
             onion: None,
             provider_link: self.provider_link.clone(),
             direct_owner_status: direct,
@@ -576,7 +608,7 @@ pub struct StreamIntake {
 impl StreamIntake {
     /// Only the embedded v3 Onion service can supply this stream. Neither
     /// direct TCP nor the generic established-stream intake carries this proof.
-    #[cfg(feature = "onion-files")]
+    #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
     pub async fn serve_onion(
         &self, stream: harw_onion::AcceptedOnionStream, timeout: std::time::Duration,
     ) -> Result<(), ListenerError> {

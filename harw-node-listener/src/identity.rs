@@ -55,6 +55,10 @@ pub trait IdentityMapper: Send + Sync {
     /// deny); the result's tenant, caps, device and actor are host-derived.
     fn map(&self, peer: &AuthenticatedPeer, connection: ConnectionId) -> MapFuture<'_>;
 
+    /// Check the current enrollment and pinned key for an authenticated human terminal peer.
+    /// This does not issue terminal grants.
+    fn terminal_identity_current(&self, _identity: &ClientIdentity) -> bool { false }
+
     /// Recheck a previously authenticated file recipient against the current
     /// enrollment and pin policy before releasing catalog metadata or bytes.
     fn files_current(&self, _identity: &ClientIdentity) -> bool { false }
@@ -512,6 +516,15 @@ impl RegistryIdentityMapper {
             current.device == identity.device && current.tenant == identity.tenant &&
             current.principal.id() == identity.principal.id() &&
             current.principal.tier() == PermissionTier::Owner)
+    }
+
+    /// Revalidate the exact enrolled identity, including any tier change.
+    pub fn enrolled_terminal_identity(&self, identity: &ClientIdentity) -> bool {
+        let Some(node) = identity.authenticated_node.as_ref() else { return false };
+        self.resolve(node, identity.connection).is_ok_and(|current|
+            current.device == identity.device && current.tenant == identity.tenant
+                && current.principal.id() == identity.principal.id()
+                && current.principal.tier() == identity.principal.tier())
     }
 
     fn resolve(

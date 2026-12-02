@@ -19,8 +19,7 @@ use tor_rtcompat::{
     CompoundRuntime, NetStreamListener, NetStreamProvider, RuntimeSubstExt, StreamOps,
 };
 
-use super::isolation::preferences;
-use crate::IsolationScope;
+use super::isolation::{Purpose, preferences};
 use super::runtime::{client_config_builder, install_crypto_provider, map_arti_error};
 use crate::{BootstrapProgress, OnionClientConfig, OnionError, OnionLocator, OnionStream};
 
@@ -86,7 +85,7 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        let preferences = preferences(target, IsolationScope::SESSION, false);
+        let preferences = preferences(target, Purpose::Session, false);
         self.dial(
             &self.hub,
             target.host(),
@@ -103,7 +102,7 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<crate::DialedOnionStream, OnionError> {
-        let preferences = preferences(target, IsolationScope::FILES, false);
+        let preferences = preferences(target, Purpose::Files, false);
         self.dial(
             &self.hub,
             target.host(),
@@ -115,18 +114,14 @@ impl ProtectedOnionClient {
         .map(crate::DialedOnionStream)
     }
 
-    /// Dial an isolated Harw channel through the protected relay provider.
-    /// Never substitutes an unprotected client on failure.
-    pub async fn dial_hub_isolated(
+    /// Use the protected relay sockets and a separate Terminal circuit group.
+    pub async fn dial_hub_terminal(
         &self,
         target: &OnionLocator,
-        scope: IsolationScope,
         timeout: Duration,
-    ) -> Result<crate::DialedOnionStream, OnionError> {
-        let prefs = preferences(target, scope, false);
-        self.dial(&self.hub, target.host(), target.port(), prefs, timeout)
-            .await
-            .map(crate::DialedOnionStream)
+    ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
+        self.dial(&self.hub, target.host(), target.port(), preferences(target, Purpose::Terminal, false), timeout)
+            .await.map(crate::DialedTerminalOnionStream)
     }
 
     pub async fn dial_app_onion(

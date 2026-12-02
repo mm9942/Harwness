@@ -6,10 +6,17 @@ use arti_client::StreamPrefs;
 use arti_client::config::BoolOrAuto;
 use arti_client::isolation::IsolationHelper;
 
-use crate::{IsolationScope, OnionLocator};
+use crate::OnionLocator;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Session,
+    Files,
+    Terminal,
+}
 
 #[derive(Clone, PartialEq, Eq)]
-struct ServiceIsolation(OnionLocator, IsolationScope);
+struct ServiceIsolation(OnionLocator, Purpose);
 
 impl fmt::Debug for ServiceIsolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -27,7 +34,7 @@ impl IsolationHelper for ServiceIsolation {
     }
 }
 
-pub(super) fn preferences(locator: &OnionLocator, purpose: IsolationScope, fresh: bool) -> StreamPrefs {
+pub(super) fn preferences(locator: &OnionLocator, purpose: Purpose, fresh: bool) -> StreamPrefs {
     let mut prefs = StreamPrefs::new();
     prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
     if fresh {
@@ -44,14 +51,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_and_chat_use_separate_groups_for_the_same_service() -> Result<(), crate::OnionError> {
+    fn files_chat_and_terminal_use_separate_groups_for_the_same_service() -> Result<(), crate::OnionError> {
         let locator: OnionLocator =
             "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
-        let chat = ServiceIsolation(locator.clone(), IsolationScope::SESSION);
-        let files = ServiceIsolation(locator, IsolationScope::FILES);
+        let chat = ServiceIsolation(locator.clone(), Purpose::Session);
+        let files = ServiceIsolation(locator.clone(), Purpose::Files);
+        let terminal = ServiceIsolation(locator, Purpose::Terminal);
         assert!(files.compatible_same_type(&files));
         assert!(!chat.compatible_same_type(&files));
         assert!(files.join_same_type(&chat).is_none());
+        assert!(!files.compatible_same_type(&terminal));
+        assert!(!chat.compatible_same_type(&terminal));
+        assert!(terminal.join_same_type(&terminal).is_some());
         Ok(())
     }
 }

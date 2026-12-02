@@ -38,7 +38,7 @@ use futures_util::{SinkExt, StreamExt};
 pub use harw_onion::DialedOnionStream;
 use harw_protocol::cloud_files::{ChunkRequest, FileChunk};
 use harw_node_transport::{
-    ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, empty_body,
+    ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, UpgradedIo, empty_body,
 };
 use harw_protocol::methods::{METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME};
 use harw_protocol::session_wire::{HelloAck, HelloParams, SESSION_WIRE_MINOR, features};
@@ -56,6 +56,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::RemoteError;
 
@@ -466,6 +467,12 @@ impl RemoteConnection {
         &self.hello
     }
 
+    /// The peer identity authenticated before the node transport upgraded.
+    #[must_use]
+    pub fn authenticated_node(&self) -> Option<&NodeId> {
+        self.authenticated_node.as_ref()
+    }
+
     pub(crate) fn require_cloud_files(&self) -> Result<(), PortError> {
         if !self.offered_onion_files || self.authenticated_node.is_none() ||
             self.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR ||
@@ -590,12 +597,12 @@ impl RemoteConnection {
 
 /// Take over an upgraded client socket: start the supervisor and complete
 /// `session.hello`.
-async fn start<S>(
+pub(crate) async fn start<S>(
     ws: WebSocketStream<S>,
     options: &ConnectOptions,
     authenticated_node: Option<NodeId>,
     pinned_onion: bool,
-) -> Result<RemoteConnection, RemoteError>
+) -> Result<RemoteConnection, PortError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -607,7 +614,7 @@ where
     let offered_onion_files = pinned_onion && authenticated_node.is_some()
         && options.features.iter().any(|f| f == features::CLOUD_FILES_V1);
     let task_shared = Arc::clone(&shared);
-    tokio::spawn(async move {
+    let supervisor = AbortOnDropHandle::new(tokio::spawn(async move {
         let reader = async {
             loop {
                 let Some(item) = stream.next().await else {
@@ -681,7 +688,7 @@ where
             end = writer => end,
         };
         task_shared.finish(&end);
-    });
+    }));
 
     let mut connection = RemoteConnection {
         shared,
@@ -709,12 +716,18 @@ where
     };
     connection.hello = connection
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)
-        .await
-        .map_err(|error| RemoteError::Connect(format!("session.hello failed: {error}")))?;
+        .await?;
     if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR {
         connection.hello.features.retain(|f| f != features::CLOUD_FILES_V1);
     }
+    // After hello the socket supervisor has the normal connection lifetime.
+    // Before then a dropped or refused attempt must tear down the transport.
+    drop(supervisor.detach());
     Ok(connection)
+}
+
+fn hello_error(error: PortError) -> RemoteError {
+    RemoteError::Connect(format!("session.hello failed: {error}"))
 }
 
 fn upgrade_error(error: UpgradeError) -> RemoteError {
@@ -762,7 +775,7 @@ where
             Some(limits.tungstenite_config()),
         )
         .await;
-        start(ws, &options, None, false).await
+        start(ws, &options, None, false).await.map_err(hello_error)
     };
     match tokio::time::timeout(limits.hello_timeout, attempt).await {
         Ok(result) => result,
@@ -878,15 +891,22 @@ pub async fn connect_node_onion_over(
             ) => RemoteError::SourceIdentity,
             other => RemoteError::Connect(format!("node transport: {other}")),
         })?;
-        let binding = client.owner_process_channel_binding()
-            .ok_or(RemoteError::SourceIdentity)?;
-        if !binding.is_live() || !binding.is_dialer() || &binding.peer().node_id != expected_node
-            || !binding.verified_peer_key_fingerprint().is_some_and(|key| key != [0; 32]) {
+        if verified_node_key(&client, expected_node).is_none() {
             return Err(RemoteError::SourceIdentity);
         }
         upgrade_authenticated_node(client, &options, true).await
     };
     bounded(options.limits.hello_timeout, attempt).await
+}
+
+/// Read the exact sealed verification result while the authenticated HTTP
+/// channel is live. A successful upgrade intentionally expires that witness.
+pub(crate) fn verified_node_key(client: &NodeTransportClient, expected: &NodeId) -> Option<[u8; 32]> {
+    let binding = client.owner_process_channel_binding()?;
+    if !binding.is_live() || !binding.is_dialer() || &binding.peer().node_id != expected {
+        return None;
+    }
+    binding.verified_peer_key_fingerprint().filter(|key| *key != [0; 32])
 }
 
 /// Shared tail of the node connects: upgrade request, response check,
@@ -901,11 +921,30 @@ pub(crate) async fn upgrade_node(
 async fn upgrade_authenticated_node(
     client: NodeTransportClient, options: &ConnectOptions, pinned_onion: bool,
 ) -> Result<RemoteConnection, RemoteError> {
+    let (ws, node) = open_node_socket(client, options).await.map_err(|error| match error {
+        NodeUpgradeError::Wire(error) => error,
+        NodeUpgradeError::Transport(error) => upgrade_error(error),
+    })?;
+    start(ws, options, Some(node), pinned_onion).await.map_err(hello_error)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NodeUpgradeError {
+    #[error(transparent)]
+    Wire(RemoteError),
+    #[error(transparent)]
+    Transport(UpgradeError),
+}
+
+pub(crate) async fn open_node_socket(
+    client: NodeTransportClient,
+    options: &ConnectOptions,
+) -> Result<(WebSocketStream<UpgradedIo>, NodeId), NodeUpgradeError> {
     let (request, key) = upgrade::client_request("localhost")
-        .map_err(|error| RemoteError::Connect(format!("upgrade request: {error}")))?;
+        .map_err(|error| NodeUpgradeError::Wire(RemoteError::Connect(format!("upgrade request: {error}"))))?;
     let request = request.map(|_| empty_body());
-    let upgraded = client.upgrade(request).await.map_err(upgrade_error)?;
-    verify(&upgraded.response, &key)?;
+    let upgraded = client.upgrade(request).await.map_err(NodeUpgradeError::Transport)?;
+    verify(&upgraded.response, &key).map_err(NodeUpgradeError::Wire)?;
     let authenticated_node = upgraded.peer.node_id;
     let ws = WebSocketStream::from_raw_socket(
         upgraded.io,
@@ -913,7 +952,7 @@ async fn upgrade_authenticated_node(
         Some(options.limits.tungstenite_config()),
     )
     .await;
-    start(ws, options, Some(authenticated_node), pinned_onion).await
+    Ok((ws, authenticated_node))
 }
 
 /// Bounds a node connect attempt by the hello timeout.

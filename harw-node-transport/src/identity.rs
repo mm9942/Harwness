@@ -129,6 +129,13 @@ pub struct SealedPeerVerifier<'a> {
 }
 
 impl SealedPeerVerifier<'_> {
+    /// Checks that a descriptor's expected key agrees with the configured
+    /// pin. This comparison conveys no live authentication or enrollment.
+    #[must_use]
+    pub fn matches_pin(&self, node: &NodeId, expected: &[u8]) -> bool {
+        self.pins.keys.get(node).is_some_and(|key| key == expected)
+    }
+
     pub(crate) fn with_transcript_wrapper(mut self) -> Option<Self> {
         // A wrapper recognises the raw handshake domain. Do not collapse
         // arbitrarily nested wrappers to a different verification policy.
