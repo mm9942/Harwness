@@ -1,6 +1,6 @@
 # ROT — make-before-break Onion service identity handover
 
-Status: target, foundation only. Current source eac466f9. Two permanent planes from DON; at most one temporary candidate publisher across both planes. No live rotation enabled here.
+Status: canonical v1 offer/decision/receipt and checkpoint wire module ported from the Android integration branch; source only. Controller journal, admission and repinning are not connected in this branch. Current source eac466f9. Two permanent planes from DON; at most one temporary candidate publisher across both planes. No live rotation enabled here.
 
 ## Baseline
 harw-cli/src/onion_identity.rs stores harw-session key under Arti state/keystore and raw backup alongside state, compares stored locators, restore-if-missing. Existing admin onion-rotate --yes moves the old key/state aside, removes locator/backup (some removal errors ignored) and relies on next gateway startup to generate a new identity. No remote repin transaction; backup_now early exits when key matches even if locator backup needs repair. Supervisor restarts same expected locator, not a new identity. session_listener has single OnceLock ONION_LOCATOR and one attached publisher; multiple services require generation-aware status. ValidatedProfile has one onion and one pinned ML-DSA65 key; same_route_authority invalidates direct consent when locator changes. DeviceStore stores profile atomically; CloudFilePins stores separately and rejects changed identity tuples. No automatic repin. Do not call existing destructive rotation to emulate rollover.

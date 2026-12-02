@@ -15,6 +15,7 @@ pub mod events;
 pub mod items;
 pub mod media;
 pub mod methods;
+pub mod onion_rollover;
 pub mod orchestration;
 pub mod owner_placement;
 pub mod session_port;
