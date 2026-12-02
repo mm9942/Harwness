@@ -2714,8 +2714,40 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
     use harw_protocol::dod as wire;
     let now = time::OffsetDateTime::now_utc();
     let ctx = DodClientContext::new(home, now);
-    let snapshot = harw_ops::dod::read_snapshot(&ctx);
+    let mut snapshot = harw_ops::dod::read_snapshot(&ctx);
+    let mut verified = false;
+    if let Some(owner) = owner {
+        match owner.checked_observation(now) {
+            Ok((findings, health)) => {
+                verified = true;
+                snapshot.findings = findings;
+                snapshot.status.findings_export = if snapshot.findings.is_some() {
+                    ExportState::Readable
+                } else {
+                    ExportState::Missing
+                };
+                snapshot.status.health = health;
+                snapshot.status.health_export = if snapshot.status.health.is_some() {
+                    ExportState::Readable
+                } else {
+                    ExportState::Missing
+                };
+            }
+            Err(_) => {
+                snapshot.findings = None;
+                snapshot.status.health = None;
+                snapshot.status.findings_export = ExportState::Unreadable {
+                    reason: "pinned findings unavailable".into(),
+                };
+                snapshot.status.health_export = ExportState::Unreadable {
+                    reason: "pinned health unavailable".into(),
+                };
+            }
+        }
+    }
     let status = &snapshot.status;
+    let health = status.health.as_ref().filter(|report| report.schema_version == 1);
+    let health_stale = health.map(|report| report.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE));
     let bounded = |raw: &str, max: usize| -> String {
         let mut out = String::new();
         for c in raw.chars() {
@@ -2729,7 +2761,7 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
         ExportState::Missing => wire::ReadState::Missing,
         ExportState::Unreadable { .. } => wire::ReadState::Unreadable,
     };
-    let sensors = status.health.as_ref().map(|report| report.sensors.iter().take(wire::MAX_SENSORS).map(|row| wire::SensorRow {
+    let sensors = health.filter(|_| health_stale == Some(false)).map(|report| report.sensors.iter().take(wire::MAX_SENSORS).map(|row| wire::SensorRow {
         id: bounded(&row.id, wire::MAX_LABEL_BYTES),
         state: match row.health {
             SensorHealthState::Bound => wire::SensorState::Bound,
@@ -2759,12 +2791,12 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
     let cursor_row = |cursor: harw_dod_client::FindingsCursor| wire::FeedCursor {
         instance: cursor.instance, sequence: cursor.seq,
     };
-    let feed_head = if status.export_verified() {
+    let feed_head = if verified {
         snapshot.findings.as_ref().and_then(|tail| tail.lines.iter().rev()
             .find_map(harw_dod_client::FindingsCursor::of)).map(cursor_row)
     } else { None };
     let feed = request.feed.as_ref().and_then(|input| {
-        if !status.export_verified() { return None; }
+        if !verified { return None; }
         let tail = snapshot.findings.as_ref()?.clone();
         let after = input.after.as_ref().map(|cursor| harw_dod_client::FindingsCursor {
             instance: cursor.instance.clone(), seq: cursor.sequence,
@@ -2797,18 +2829,22 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
     });
     let result = wire::Snapshot {
         as_of_unix: now.unix_timestamp(),
-        source: if status.export_verified() { wire::ExportSource::System } else { wire::ExportSource::Unverified },
+        source: if verified { wire::ExportSource::System } else { wire::ExportSource::Unverified },
         installed: status.suite_installed(),
         warden: match status.warden {
             harw_dod_client::WardenState::Enabled => wire::WardenState::Enabled,
             harw_dod_client::WardenState::Disabled => wire::WardenState::Disabled,
             harw_dod_client::WardenState::Unknown => wire::WardenState::Unknown,
         },
-        health: state(&status.health_export),
-        health_written_unix: status.health.as_ref().map(|r| r.written_at.unix_timestamp()),
-        health_stale: status.health.as_ref().map(|r| r.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)),
+        health: match (health, &status.health_export) {
+            (Some(_), _) => wire::ReadState::Readable,
+            (None, ExportState::Missing) => wire::ReadState::Missing,
+            (None, _) => wire::ReadState::Unreadable,
+        },
+        health_written_unix: health.map(|r| r.written_at.unix_timestamp()),
+        health_stale,
         sensors,
-        probes: status.health.as_ref().and_then(|r| r.ipc).map(|i| wire::ProbeCounters {
+        probes: health.filter(|_| health_stale == Some(false)).and_then(|r| r.ipc).map(|i| wire::ProbeCounters {
             connected: i.probes_connected, events: i.events_total, dropped: i.dropped_total,
             rejected: i.peers_rejected_total, decode_errors: i.decode_errors_total,
         }),

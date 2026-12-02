@@ -1,0 +1,202 @@
+//! Read-only authenticated readiness probe for a pinned internal Onion service.
+//! There is no session, tool, job or upgrade handler on this inlet.
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::future::{Ready, ready};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use harw_node_transport::{
+    AuthHubNodeSigner, AuthHubSign, LocalNode, NodeBody, NodeIdentity, NodeTransportServer,
+    PinnedPeers, ServerOptions, TranscriptWrappedVerifier, node_key_fingerprint,
+    owner_process_channel_binding_of, peer_of,
+};
+use harw_onion::rotation::LocatorVersion;
+use harw_onion::{AcceptedOnionStream, OnionPlane, OnionPublication, OnionServiceId};
+use harw_types::NodeId;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::BodyExt as _;
+use hyper::body::{Body as _, Incoming};
+
+use crate::{ListenerError, box_response, status};
+
+/// The only path accepted by the internal proof inlet.
+pub const INTERNAL_PROBE_PATH: &str = "/harw/agent-internal/v1/probe";
+const MAX_PEERS: usize = 64;
+const MAX_CONNECTION_TIME: Duration = Duration::from_secs(30);
+const MAX_RESPONSE: usize = 256;
+
+type PinCurrent = dyn Fn(&NodeId, [u8; 32]) -> bool + Send + Sync;
+
+struct PeerPolicy {
+    pinned: HashMap<NodeId, [u8; 32]>,
+    current: Arc<PinCurrent>,
+}
+
+impl PeerPolicy {
+    fn admits(&self, node: &NodeId, key: [u8; 32]) -> bool {
+        self.pinned.get(node) == Some(&key) && (self.current)(node, key)
+    }
+}
+
+/// Accepts only actual streams from the specified internal Arti publication.
+/// AuthHub signs a service-purpose transport transcript with a separate key.
+#[derive(Clone)]
+pub struct InternalProbeIntake {
+    service: OnionServiceId,
+    expected: LocatorVersion,
+    peers: Arc<PeerPolicy>,
+    transport: NodeTransportServer,
+}
+
+impl InternalProbeIntake {
+    /// Compose this inlet from trusted local settings, not from claims in
+    /// HTTP. The peer callback may revoke, but cannot enroll any new peer.
+    pub fn new(
+        service: OnionServiceId,
+        expected: LocatorVersion,
+        identity: NodeIdentity,
+        hub: Arc<dyn AuthHubSign>,
+        client: &NodeIdentity,
+        pins: impl IntoIterator<Item = (NodeId, Vec<u8>)>,
+        current: impl Fn(&NodeId, [u8; 32]) -> bool + Send + Sync + 'static,
+    ) -> Result<Self, ListenerError> {
+        let local = node_key_fingerprint(&identity.public_key)
+            .ok_or_else(|| ListenerError::Host("invalid internal service identity".into()))?;
+        let client_key = node_key_fingerprint(&client.public_key)
+            .ok_or_else(|| ListenerError::Host("invalid client service identity".into()))?;
+        if client.node_id == identity.node_id || client_key == local {
+            return Err(ListenerError::Host("client and internal identities overlap".into()));
+        }
+        let mut pinned = HashMap::new();
+        let mut keys = HashSet::new();
+        let mut peers = PinnedPeers::new();
+        for (node, key) in pins {
+            let hash = node_key_fingerprint(&key)
+                .ok_or_else(|| ListenerError::Host("invalid internal peer key".into()))?;
+            if pinned.len() >= MAX_PEERS || node == identity.node_id || node == client.node_id
+                || hash == local || hash == client_key || !keys.insert(hash)
+                || pinned.insert(node.clone(), hash).is_some()
+            {
+                return Err(ListenerError::Host("internal peer configuration refused".into()));
+            }
+            peers.pin(node, key)
+                .map_err(|_| ListenerError::Host("invalid internal peer pin".into()))?;
+        }
+        if pinned.is_empty() {
+            return Err(ListenerError::Host("no internal peers enrolled".into()));
+        }
+        let signer = AuthHubNodeSigner::for_service(hub, &identity.node_id)
+            .and_then(|signer| signer.with_self_check(identity.public_key.clone()))
+            .map_err(|_| ListenerError::Host("internal service signer unavailable".into()))?;
+        let transport = NodeTransportServer::new(
+            LocalNode::new(identity, Arc::new(signer)),
+            Arc::new(TranscriptWrappedVerifier::for_service(peers)),
+            ServerOptions { max_connections: 8, ..ServerOptions::default() },
+        )
+        .map_err(|_| ListenerError::Host("internal transport initialization refused".into()))?;
+        Ok(Self {
+            service,
+            expected,
+            peers: Arc::new(PeerPolicy { pinned, current: Arc::new(current) }),
+            transport,
+        })
+    }
+
+    /// The publication is checked before TLS, then the pinned peer is checked
+    /// for each request. Retirement cancels the HTTP connection.
+    pub async fn serve_onion(
+        &self,
+        stream: AcceptedOnionStream,
+        handshake_timeout: Duration,
+    ) -> Result<(), ListenerError> {
+        let (io, ingress) = stream.into_parts();
+        let publication = ingress.publication();
+        if !publication.is_live()
+            || publication.plane() != OnionPlane::Internal
+            || publication.service_id() != &self.service
+            || publication.locator() != self.expected.locator()
+            || publication.locator_generation() != self.expected.generation()
+        {
+            return Err(ListenerError::UnknownPeer);
+        }
+        let service = Probe { publication: publication.clone(), peers: self.peers.clone() };
+        tokio::select! {
+            biased;
+            () = publication.retired() => Ok(()),
+            result = tokio::time::timeout(
+                MAX_CONNECTION_TIME,
+                self.transport.serve_io(io, service, handshake_timeout),
+            ) => {
+                result
+                    .map_err(|_| ListenerError::Io("internal probe deadline".into()))?
+                    .map_err(|_| ListenerError::Io("internal probe transport ended".into()))
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Probe {
+    publication: OnionPublication,
+    peers: Arc<PeerPolicy>,
+}
+
+impl Probe {
+    fn admitted(&self, request: &Request<Incoming>) -> bool {
+        let Ok(peer) = peer_of(request) else { return false; };
+        let Some(channel) = owner_process_channel_binding_of(request) else { return false; };
+        self.publication.is_live() && channel.is_live() && !channel.is_dialer()
+            && channel.peer() == &peer
+            && channel.verified_peer_key_fingerprint()
+                .is_some_and(|key| self.peers.admits(&peer.node_id, key))
+    }
+
+    fn respond(&self, request: Request<Incoming>) -> Response<NodeBody> {
+        if !self.admitted(&request) {
+            return box_response(status(StatusCode::FORBIDDEN, ""));
+        }
+        if request.uri().path() != INTERNAL_PROBE_PATH || request.uri().query().is_some() {
+            return box_response(status(StatusCode::NOT_FOUND, ""));
+        }
+        if request.method() != Method::GET {
+            return box_response(status(StatusCode::METHOD_NOT_ALLOWED, ""));
+        }
+        if !request.body().is_end_stream() || request.headers().contains_key(http::header::UPGRADE) {
+            return box_response(status(StatusCode::BAD_REQUEST, ""));
+        }
+        let body = serde_json::json!({
+            "service": self.publication.service_id().as_str(),
+            "locator_generation": self.publication.locator_generation().get(),
+            "publication_generation": self.publication.generation(),
+        });
+        let bytes = match serde_json::to_vec(&body) {
+            Ok(bytes) if bytes.len() <= MAX_RESPONSE && self.admitted(&request) => bytes,
+            _ => return box_response(status(StatusCode::SERVICE_UNAVAILABLE, "")),
+        };
+        let body = http_body_util::Full::new(bytes::Bytes::from(bytes))
+            .map_err(|never| match never {})
+            .boxed();
+        let mut response = Response::new(body);
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        response
+    }
+}
+
+impl tower_service::Service<Request<Incoming>> for Probe {
+    type Response = Response<NodeBody>;
+    type Error = Infallible;
+    type Future = Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request<Incoming>) -> Self::Future {
+        ready(Ok(self.respond(request)))
+    }
+}

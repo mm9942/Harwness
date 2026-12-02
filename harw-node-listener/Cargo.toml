@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+onion-internal-probe = ["dep:harw-onion", "dep:serde_json"]
 live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion"]
 onion-files = ["dep:harw-onion", "harw-session-host/onion-files"]
 onion-terminal = ["harw-session-ws/terminal-wire", "dep:harw-onion", "dep:harw-terminal", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]

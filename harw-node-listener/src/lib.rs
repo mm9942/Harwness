@@ -20,6 +20,8 @@ pub mod identity;
 pub mod revoke;
 #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
 mod terminal;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub mod internal_probe;
 
 use std::convert::Infallible;
 use std::future::Future;

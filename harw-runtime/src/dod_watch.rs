@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use harw_dod_client::{
     FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsTail,
-    FINDINGS_FILE, MAX_TAIL_BYTES, SYSTEM_EXPORT_DIR, read_findings_tail,
+    HealthReport, MAX_TAIL_BYTES, SYSTEM_EXPORT_DIR,
 };
+use harw_dod_client::findings::VerifiedFindingsExport;
 use harw_dod_dispatch::{
     AskAnswer, AskTicket, DispatchAction, DispatchConfig, DispatchFinding,
     DispatchState, Dispatcher, Hardness, Severity, TriageFingerprint,
@@ -311,19 +312,6 @@ fn installed_uid(home_uid: u32) -> io::Result<u32> {
     }
     Ok(uid)
 }
-fn trusted_export(uid: u32, home_uid: u32) -> io::Result<PathBuf> {
-    if installed_uid(home_uid)? != uid { return Err(invalid()); }
-    let root = Path::new(SYSTEM_EXPORT_DIR);
-    for name in [FINDINGS_FILE.to_owned(), format!("{FINDINGS_FILE}.1")] {
-        match fs::symlink_metadata(root.join(name)) {
-            Ok(meta) if meta.is_file() && meta.uid() == uid && meta.mode() & 0o022 == 0 && meta.nlink() == 1 => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err(invalid()),
-        }
-    }
-    Ok(root.join(FINDINGS_FILE))
-}
-
 fn project(line: &FindingLine) -> Option<DispatchFinding> {
     let origin = line.dispatch.as_ref()?;
     if line.schema_version != Some(4) || !origin.valid() || !line.has_uuid_v4_id() {
@@ -373,6 +361,7 @@ pub struct DodWatch {
     ns: Namespace,
     uid: u32,
     home_uid: u32,
+    source: Option<VerifiedFindingsExport>,
     live: Mutex<Live>,
 }
 
@@ -384,9 +373,13 @@ impl DodWatch {
         ensure_owned_directory(&home_file)?;
         let home_uid = home_file.metadata()?.uid();
         let uid = installed_uid(home_uid)?;
+        let source = VerifiedFindingsExport::open(Path::new(SYSTEM_EXPORT_DIR), uid)
+            .map_err(io::Error::other)?;
         let (ns, created) = Namespace::claim(&resolved)?;
         if ns.home.metadata()?.uid() != home_uid { return Err(invalid()); }
-        Self::open_claimed(ns, created, uid, home_uid)
+        let mut owner = Self::open_claimed(ns, created, uid, home_uid)?;
+        owner.source = Some(source);
+        Ok(owner)
     }
 
     fn open_claimed(ns: Namespace, created: bool, uid: u32, home_uid: u32) -> io::Result<Self> {
@@ -399,7 +392,7 @@ impl DodWatch {
             ns.load(uid)?
         };
         Ok(Self {
-            ns, uid, home_uid,
+            ns, uid, home_uid, source: None,
             live: Mutex::new(Live { header, dispatcher, last_poll: None, poisoned: false }),
         })
     }
@@ -419,27 +412,54 @@ impl DodWatch {
         });
     }
 
+    fn checked_source(&self) -> io::Result<&VerifiedFindingsExport> {
+        if installed_uid(self.home_uid)? != self.uid {
+            return Err(invalid());
+        }
+        let source = self.source.as_ref().ok_or_else(invalid)?;
+        source.confirm().map_err(io::Error::other)?;
+        Ok(source)
+    }
+
+    fn checked_tail(
+        source: &VerifiedFindingsExport,
+        now: OffsetDateTime,
+    ) -> io::Result<Option<FindingsTail>> {
+        match source.read_tail(MAX_TAIL_BYTES, now) {
+            Ok(tail) => Ok(Some(tail)),
+            Err(error) if error.is_not_found() && source.verified_empty().map_err(io::Error::other)? => {
+                Ok(None)
+            }
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
+    /// The same pinned Sentinel directory supplies dispatch and operator observations.
+    /// No configured fallback path or request-provided path is accepted here.
+    pub fn checked_observation(
+        &self,
+        now: OffsetDateTime,
+    ) -> io::Result<(Option<FindingsTail>, Option<HealthReport>)> {
+        let source = self.checked_source()?;
+        let findings = Self::checked_tail(source, now)?;
+        let health = source.read_health().map_err(io::Error::other)?;
+        self.checked_source()?;
+        Ok((findings, health))
+    }
+
     fn poll(&self) {
         let result = (|| {
-            let path = trusted_export(self.uid, self.home_uid)?;
+            let source = self.checked_source()?;
             let now = OffsetDateTime::now_utc();
-            match read_findings_tail(&path, MAX_TAIL_BYTES, now) {
-                Ok(tail) => {
-                    trusted_export(self.uid, self.home_uid)?;
-                    self.ingest(tail, now.unix_timestamp())
-                }
-                Err(error) if error.is_not_found() => {
-                    // A first startup before any export exists must not
-                    // baseline away the first actual finding. Only two
-                    // verified absent files can establish this empty start.
-                    trusted_export(self.uid, self.home_uid)?;
-                    let rotated = path.with_file_name(format!("{FINDINGS_FILE}.1"));
-                    if [path.as_path(), rotated.as_path()].into_iter().any(|p|
-                        !fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
-                    { return Err(invalid()); }
-                    self.ingest_with_source(FindingsTail { lines: Vec::new(), truncated: false }, now.unix_timestamp(), false)
-                }
-                Err(_) => Err(invalid()),
+            match Self::checked_tail(source, now)? {
+                Some(tail) => self.ingest(tail, now.unix_timestamp()),
+                // Only an empty pinned current and retained export can establish
+                // the starting baseline. An unreadable source never advances it.
+                None => self.ingest_with_source(
+                    FindingsTail { lines: Vec::new(), truncated: false },
+                    now.unix_timestamp(),
+                    false,
+                ),
             }
         })();
         if result.is_err() {
@@ -572,7 +592,7 @@ impl DodWatch {
             row.actor == actor && row.result.request.request_id == request.request_id) {
             return if prior.result.request == request { Ok(prior.result.clone()) } else { Err(denied()) };
         }
-        if !Self::current(&live) || trusted_export(self.uid, self.home_uid).is_err() {
+        if !Self::current(&live) || self.checked_source().is_err() {
             return Err(denied());
         }
         let now = OffsetDateTime::now_utc().unix_timestamp();
