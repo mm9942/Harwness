@@ -1,12 +1,15 @@
 //! Preflight for independently pinned embedded Onion publishers.
 //!
 //! The plan carries no peer authority. It is built only from local operator
-//! configuration. It neither creates state, starts tasks nor generates keys.
+//! configuration. Preparing does not create state, start tasks or generate keys.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{OnionServerConfig, service_config};
-use crate::OnionError;
+use super::{OnionServer, OnionServerConfig, OnionSupervisor, service_config};
+use crate::{AcceptedOnionStream, BootstrapProgress, OnionError};
 
 /// Aggregate application-level admission ceilings, shared by both publishers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,45 @@ impl IsolatedOnionPlan {
         Ok(Self { client, internal })
     }
 
+    /// Starts both independent publishers, then enables handler dispatch.
+    /// The caller still supplies separately authenticated, authorized handlers;
+    /// this API does not expose a route or infer either plane's peer authority.
+    /// Keys must already exist and match their expected locators.
+    ///
+    /// # Errors
+    /// If either publisher fails, no stream is handed to either handler.
+    pub async fn launch<P, C, CF, I, IF>(
+        self,
+        progress: P,
+        client: C,
+        internal: I,
+    ) -> Result<IsolatedOnionPair, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Clone + Send + 'static,
+        C: Fn(AcceptedOnionStream) -> CF + Clone + Send + Sync + 'static,
+        CF: Future<Output = ()> + Send + 'static,
+        I: Fn(AcceptedOnionStream) -> IF + Clone + Send + Sync + 'static,
+        IF: Future<Output = ()> + Send + 'static,
+    {
+        let accepting = Arc::new(AtomicBool::new(false));
+        let client = gated(client, accepting.clone());
+        let internal = gated(internal, accepting.clone());
+        let (client_server, internal_server) = tokio::try_join!(
+            OnionServer::launch_verified(self.client.clone(), progress.clone(), client.clone()),
+            OnionServer::launch_verified(self.internal.clone(), progress.clone(), internal.clone()),
+        )?;
+        let client =
+            OnionSupervisor::start_verified(client_server, self.client, progress.clone(), client);
+        let internal =
+            OnionSupervisor::start_verified(internal_server, self.internal, progress, internal);
+        accepting.store(true, Ordering::Release);
+        Ok(IsolatedOnionPair {
+            accepting,
+            client,
+            internal,
+        })
+    }
+
     /// The client-facing publisher's prepared local configuration.
     #[must_use]
     pub const fn client(&self) -> &OnionServerConfig {
@@ -89,6 +131,41 @@ impl IsolatedOnionPlan {
     #[must_use]
     pub const fn internal(&self) -> &OnionServerConfig {
         &self.internal
+    }
+}
+
+/// Two running publishers with independent recovery and an explicit stop path.
+pub struct IsolatedOnionPair {
+    accepting: Arc<AtomicBool>,
+    client: OnionSupervisor,
+    internal: OnionSupervisor,
+}
+
+impl IsolatedOnionPair {
+    /// Stop dispatching new streams, request both shutdowns and await them.
+    pub async fn shutdown(self) {
+        self.accepting.store(false, Ordering::Release);
+        tokio::join!(self.client.shutdown(), self.internal.shutdown());
+    }
+}
+
+type DispatchFuture = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+fn gated<H, F>(
+    handler: H,
+    accepting: Arc<AtomicBool>,
+) -> impl Fn(AcceptedOnionStream) -> DispatchFuture + Clone + Send + Sync + 'static
+where
+    H: Fn(AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    move |stream| -> DispatchFuture {
+        let admitted = accepting.load(Ordering::Acquire).then(|| handler(stream));
+        Box::pin(async move {
+            if let Some(future) = admitted {
+                future.await;
+            }
+        })
     }
 }
 

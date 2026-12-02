@@ -12,7 +12,7 @@ mod isolation_plan;
 mod supervisor;
 
 pub use health::OnionServiceStatus;
-pub use isolation_plan::{IsolatedOnionPlan, PublisherBudget};
+pub use isolation_plan::{IsolatedOnionPair, IsolatedOnionPlan, PublisherBudget};
 pub use supervisor::OnionSupervisor;
 
 use std::future::Future;

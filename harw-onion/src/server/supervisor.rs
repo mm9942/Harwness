@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::{OnionServer, OnionServerConfig, OnionServiceStatus};
@@ -16,6 +17,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// Owns a single embedded Onion publisher and its recovery task.
 pub struct OnionSupervisor {
     task: JoinHandle<()>,
+    stop: watch::Sender<()>,
 }
 
 impl OnionSupervisor {
@@ -62,15 +64,33 @@ impl OnionSupervisor {
         F: Future<Output = Result<OnionServer, crate::OnionError>> + Send + 'static,
     {
         config.expected_locator = Some(server.locator().clone());
+        let (stop, mut shutdown) = watch::channel(());
         let task = tokio::spawn(async move {
             loop {
-                wait_until_unhealthy(&server).await;
+                let stopping = tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => true,
+                    () = wait_until_unhealthy(&server) => false,
+                };
+                if stopping {
+                    server.stop_and_join().await;
+                    return;
+                }
                 tracing::warn!("restarting embedded onion service");
                 server.stop_and_join().await;
                 let mut delay = INITIAL_BACKOFF;
                 server = loop {
-                    tokio::time::sleep(delay).await;
-                    match launch(config.clone(), progress.clone(), handler.clone()).await {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => return,
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                    let replacement = tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => return,
+                        result = launch(config.clone(), progress.clone(), handler.clone()) => result,
+                    };
+                    match replacement {
                         Ok(replacement) => break replacement,
                         Err(error) => {
                             let stage = error.stage();
@@ -89,7 +109,13 @@ impl OnionSupervisor {
                 };
             }
         });
-        Self { task }
+        Self { task, stop }
+    }
+
+    /// Stop supervised recovery and await the owned publisher shutdown.
+    pub async fn shutdown(mut self) {
+        let _ = self.stop.send(());
+        let _ = (&mut self.task).await;
     }
 }
 
