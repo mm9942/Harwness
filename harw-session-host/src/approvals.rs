@@ -22,10 +22,25 @@ pub enum ResolveOutcome {
     NotFound,
 }
 
+/// Displayable requests recovered from a session's approval store.
+#[derive(Default)]
+pub struct ApprovalReplay {
+    pub requests: Vec<ApprovalRequest>,
+    pub incomplete: bool,
+}
+
 /// Durable approval state as the host needs it.
 pub trait ApprovalBackend: Send + Sync {
-    /// Pending requests of one session (sent as frames on attach).
+    /// Strict read of the pending requests of one session.
     fn pending(&self, session: &SessionId) -> Result<Vec<ApprovalRequest>, HostError>;
+
+    /// Read the requests that can be shown when attaching a session.
+    fn pending_for_attachment(&self, session: &SessionId) -> Result<ApprovalReplay, HostError> {
+        Ok(ApprovalReplay {
+            requests: self.pending(session)?,
+            incomplete: false,
+        })
+    }
 
     /// Session a request belongs to, if the request exists.
     fn session_of(&self, request: &ApprovalId) -> Result<Option<SessionId>, HostError>;

@@ -546,21 +546,29 @@ impl CoreTurnDriver {
         let mut wire = parked.request;
         wire.id = ApprovalId::from_str(request.as_str());
         match self.approvals.pending(session, request) {
-            Ok(_) => {}
+            Ok(record) => {
+                if record.call_id != *call_id || record.actor != parked.actor {
+                    return Err(DriverBridgeError::Approval("stored approval does not match the parked call".into()));
+                }
+                if let Some(saved) = self.stored_wire(session, request)? {
+                    require_same_wire_request(&saved, &wire)?;
+                    wire = saved;
+                }
+                self.approvals.bind_pending_payload(session, request, &wire_value(&wire)?)
+            }
             Err(SessionStoreError::ApprovalNotFound { .. }) => {
-                self.approvals
-                    .issue(&ApprovalRecord {
+                self.approvals.issue_with_payload(&ApprovalRecord {
                         request: request.clone(),
                         session: session.clone(),
                         call_id: call_id.clone(),
                         actor: parked.actor,
                         issued_at: wire.requested_at,
                         tenant: None,
-                    })
-                    .map_err(|error| DriverBridgeError::Store(error.to_string()))?;
+                    }, &wire_value(&wire)?)
             }
-            Err(error) => return Err(DriverBridgeError::Store(error.to_string())),
+            Err(error) => Err(error),
         }
+        .map_err(|error| DriverBridgeError::Store(error.to_string()))?;
         self.remember_parked(session, request)?;
         sink.emit(DriverEvent::ApprovalRequested(wire));
         Ok(())
@@ -597,6 +605,30 @@ impl CoreTurnDriver {
                 ))
             })
     }
+
+    fn stored_wire(&self, session: &SessionId, request: &ItemId) -> Result<Option<ApprovalRequest>, DriverBridgeError> {
+        self.approvals.payload(session, request)
+            .map_err(|error| DriverBridgeError::Store(error.to_string()))?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| DriverBridgeError::Store(error.to_string()))
+    }
+}
+
+fn wire_value(value: &ApprovalRequest) -> Result<serde_json::Value, DriverBridgeError> {
+    serde_json::to_value(value).map_err(|error| DriverBridgeError::Store(error.to_string()))
+}
+
+fn require_same_wire_request(saved: &ApprovalRequest, parked: &ApprovalRequest) -> Result<(), DriverBridgeError> {
+    let kind = |request: &ApprovalRequest| {
+        serde_json::to_value(&request.kind).map_err(|error| DriverBridgeError::Store(error.to_string()))
+    };
+    if saved.id != parked.id || kind(saved)? != kind(parked)?
+        || saved.requested_at != parked.requested_at || saved.timeout_at != parked.timeout_at
+    {
+        return Err(DriverBridgeError::Approval("saved approval does not match the parked request".into()));
+    }
+    Ok(())
 }
 
 fn forward(sink: &Arc<dyn EventSink>, event: CoreEvent) {
