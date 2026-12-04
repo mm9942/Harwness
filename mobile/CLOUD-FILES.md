@@ -25,6 +25,8 @@ A root-operated gateway can opt into `/root` publication with the service enviro
 
 The source accepts only devices whose authenticated registry role is currently Owner. The per-device grant, tenant and pinned key must also match. Demotion ends existing file access on the next bounded operation, including active download blocks. The private-path exclusions still apply. The Android client uses the existing gateway profile and Onion endpoint.
 
+To let a selected Owner browse from Home up to `/`, publish the separate filesystem export with `--owner-root … share-filesystem --tenant "$TENANT_ID" --recipient "$DEVICE_ID=$FULL_FINGERPRINT"`. This previews the read-only scope and recipient. Add `--confirm` to grant it and restart the listener after the first filesystem export is created. Subsequent grant changes use the same revocation rules as other exports. Android shows the absolute paths advertised by the Owner publisher.
+
 ## Preview, publish and revoke
 
 Use the source's device registry to select the tenant, enrolled device ID and full pinned public-key fingerprint.

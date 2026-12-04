@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_security_center">Security Center</string>
+    <string name="workspace_pin_title">Harw PIN</string>
+    <string name="workspace_pin_repeat">Repeat your PIN</string>
+    <string name="workspace_pin_length">8–16 digits</string>
+    <string name="workspace_pin_cancel">Cancel</string>
+    <string name="workspace_pin_delete">Delete</string>
+    <string name="workspace_pin_continue">Continue</string>
+    <string name="workspace_pin_set_up">Set up PIN</string>
+    <string name="workspace_pin_disable_biometric">Disable biometrics</string>
+    <string name="workspace_pin_confirm">Confirm with Harw PIN</string>
+    <string name="workspace_pin_unlock">Unlock</string>
+    <string name="workspace_pin_new">New Harw PIN</string>
+    <string name="workspace_pin_change_biometric">Change PIN with biometrics</string>
+    <string name="workspace_pin_changed">Your Harw PIN was changed.</string>
+    <string name="workspace_pin_change_failed">Couldn’t confirm the PIN change. Try again with your enrolled biometrics.</string>
+</resources>

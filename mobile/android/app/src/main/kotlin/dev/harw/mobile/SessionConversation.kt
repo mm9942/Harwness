@@ -50,6 +50,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -72,6 +73,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -89,6 +91,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -99,6 +102,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -113,9 +118,13 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import androidx.compose.ui.draw.drawWithContent
+import org.json.JSONArray
+import org.json.JSONObject
 import uniffi.harw_mobile_ffi.ApprovalDecision
 import uniffi.harw_mobile_ffi.ApprovalRisk
 import uniffi.harw_mobile_ffi.MobileApproval
+import uniffi.harw_mobile_ffi.MobileApprovalQuestion
 import uniffi.harw_mobile_ffi.MobileHolder
 import uniffi.harw_mobile_ffi.MobileHolderKind
 import uniffi.harw_mobile_ffi.MobileSessionState
@@ -205,7 +214,8 @@ internal fun SessionConversation(
     session: MobileSession?,
     connection: HarwConnection,
     authorizingApproval: Boolean,
-    onDecide: (String, Long, String, ApprovalDecision) -> Unit,
+    onDecide: ((String, Long, String, ApprovalDecision) -> Unit)? = null,
+    onRespond: ((String, Long, ChatApprovalResponse) -> Unit)? = null,
     archiveMenu: ChatArchiveMenuEntry,
     modifier: Modifier = Modifier,
     agentVersion: Int = 0,
@@ -219,17 +229,20 @@ internal fun SessionConversation(
     val snapshotCanApprove = snapshot?.canApprove == true
     val snapshotCanInterrupt = snapshot?.canInterrupt == true
     var approvalId by rememberSaveable(sessionId) { mutableStateOf<String?>(null) }
+    var approvalListOpen by rememberSaveable(sessionId) { mutableStateOf(false) }
     var transcriptJump by remember(sessionId) { mutableIntStateOf(0) }
     val approval = approvals.firstOrNull { it.id == approvalId }
     val turnId = snapshot?.runningTurnId
     val replyRunning = turnId != null || session?.state?.let(ReplyRunningSessionStates::contains) == true
     val preservingReply = view?.preserveAnswerWhileReloading == true
     val attachDetail = snapshot?.detail
+    val approvalReplayIncomplete = attachDetail == ApprovalReplayIncompleteNotice
     val replayPending = isAnswerReplayPending(attachDetail)
     val reloading = view?.answerReloadPending == true || preservingReply && replayPending
     val replyStatus = if (state.local && (!active || reloading)) null else chatReplyStatus(
         attached = active, running = replyRunning, hasReplyText = !snapshot?.liveText.isNullOrBlank(),
-        reloading = reloading, approval = approvals.isNotEmpty() || session?.state == MobileSessionState.WAITING_FOR_APPROVAL,
+        reloading = reloading, approval = approvalReplayIncomplete || approvals.isNotEmpty() ||
+            session?.state == MobileSessionState.WAITING_FOR_APPROVAL,
     )
     val approvalPending = SessionAction(sessionId, SessionActionKind.Decide) in state.pendingActions
     val interruptPending = SessionAction(sessionId, SessionActionKind.Interrupt) in state.pendingActions
@@ -317,17 +330,70 @@ internal fun SessionConversation(
             )
         }
     }
-    if (approval != null) {
-        ApprovalScreen(
-            approval = approval,
-            allowed = active && snapshotCanApprove,
-            busy = authorizingApproval || approvalPending,
-            failure = view?.error,
-            onClose = { approvalId = null },
-            onDecide = { decision ->
-                if (generation != null) onDecide(sessionId, generation, approval.id, decision)
+    if (approvalListOpen && approvals.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { approvalListOpen = false },
+            title = { Text(stringResource(R.string.chat_requests_pending_count, approvals.size)) },
+            text = {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
+                    items(approvals, key = { it.id }) { request ->
+                        TextButton(onClick = {
+                            approvalListOpen = false
+                            approvalId = request.id
+                        }) {
+                            Column {
+                                Text(stringResource(
+                                    if (request.isQuestion) R.string.chat_question_title else R.string.chat_approval_title,
+                                ))
+                                Text(request.summary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
             },
+            confirmButton = {},
         )
+    }
+    if (approval != null) {
+        val approvalVisit = snapshot?.approvalVisit
+        val canRespond = active && snapshotCanApprove && !approvalReplayIncomplete
+        fun respond(decision: ApprovalDecision, reply: String?) {
+            val current = connection.state.value
+            if (generation == null || !canRespond ||
+                current.currentApproval(sessionId, generation, approval.id) != approval ||
+                current.windows[sessionId]?.snapshot?.approvalVisit != approvalVisit
+            ) return
+            if (onRespond != null && approvalVisit != null) {
+                onRespond(sessionId, generation, ChatApprovalResponse(approval, approvalVisit, decision, reply))
+            } else if (reply == null) {
+                onDecide?.invoke(sessionId, generation, approval.id, decision)
+            }
+        }
+        if (approval.isQuestion) {
+            QuestionScreen(
+                approval = approval,
+                approvalVisit = approvalVisit,
+                draft = remember(sessionId, approval, approvalVisit) { QuestionDraft() },
+                allowed = canRespond && onRespond != null,
+                waitingForReplay = approvalReplayIncomplete || !active,
+                busy = authorizingApproval || approvalPending,
+                failure = view?.error,
+                onClose = { approvalId = null },
+                onReply = ::respond,
+                onSkip = { respond(ApprovalDecision.REJECTED, null) },
+            )
+        } else {
+            ApprovalScreen(
+                approval = approval,
+                approvalVisit = approvalVisit,
+                allowed = canRespond && (onRespond == null || approvalVisit != null),
+                busy = authorizingApproval || approvalPending,
+                failure = view?.error,
+                allowRejectionReason = onRespond != null,
+                onClose = { approvalId = null },
+                onDecide = ::respond,
+            )
+        }
     }
     LaunchedEffect(approvalId, approval, snapshot) {
         if (approval == null && snapshot != null) approvalId = null
@@ -607,8 +673,12 @@ internal fun SessionConversation(
             if (approvals.isNotEmpty()) {
                 ApprovalStrip(
                     approvals.size,
+                    question = approvals.singleOrNull()?.isQuestion == true,
                     canDecide = active && snapshotCanApprove,
-                    onClick = { approvalId = approvals.first().id },
+                    onClick = {
+                        if (approvals.size == 1) approvalId = approvals.first().id
+                        else approvalListOpen = true
+                    },
                     modifier = Modifier.padding(horizontal = 15.dp, vertical = 5.dp),
                 )
             }
@@ -622,7 +692,33 @@ internal fun SessionConversation(
             val failure = view?.error ?: detailedFailure ?: snapshot?.lastFailure
                 ?: attachDetail?.takeIf { preservingReply && !reloading }
                 ?: currentFailure?.text
-            snapshot?.detail?.takeUnless { it == failure || reloading || replayPending }?.let {
+            if (approvalReplayIncomplete) {
+                StatusMessage(
+                    stringResource(R.string.chat_approval_replay_incomplete),
+                    Modifier.padding(horizontal = 15.dp, vertical = 4.dp),
+                )
+                if (generation != null) {
+                    TextButton(
+                        onClick = {
+                            val latest = connection.state.value
+                            if (window.sessionId == sessionId && !authorizingApproval &&
+                                !window.draft(sessionId).sending && latest.local == state.local &&
+                                latest.profile == state.profile && latest.deviceNodeId == state.deviceNodeId &&
+                                latest.sessionResetEpoch == state.sessionResetEpoch &&
+                                latest.canRetryApprovalReplay(sessionId, generation)
+                            ) {
+                                connection.reloadAnswer(sessionId)
+                            }
+                        },
+                        enabled = !authorizingApproval && !window.draft(sessionId).sending &&
+                            state.canRetryApprovalReplay(sessionId, generation),
+                        modifier = Modifier.align(Alignment.End).padding(horizontal = 10.dp),
+                    ) { Text(stringResource(R.string.directory_retry)) }
+                }
+            }
+            snapshot?.detail?.takeUnless {
+                it == failure || approvalReplayIncomplete || reloading || replayPending
+            }?.let {
                 StatusMessage(it, Modifier.padding(horizontal = 15.dp, vertical = 4.dp))
             }
         if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT && snapshot != null) {
@@ -2072,8 +2168,21 @@ internal fun PromptComposer(
     }
 }
 
+// SessionSnapshot.detail carries the existing protocol notice without changing the FFI schema.
+internal const val ApprovalReplayIncompleteNotice =
+    "Some questions or approval requests could not be loaded. Reopen this chat to try again."
+
+internal fun WorkspaceState.canRetryApprovalReplay(sessionId: String, generation: Long): Boolean {
+    val view = windows[sessionId] ?: return false
+    val snapshot = view.snapshot ?: return false
+    return online && !stopping && this.generation == generation && view.generation == generation &&
+        snapshot.sessionId == sessionId && snapshot.online && !view.answerReloadPending &&
+        snapshot.detail == ApprovalReplayIncompleteNotice &&
+        pendingActions.none { it.sessionId == sessionId }
+}
+
 @Composable
-private fun ApprovalStrip(count: Int, canDecide: Boolean, onClick: () -> Unit, modifier: Modifier) {
+private fun ApprovalStrip(count: Int, question: Boolean, canDecide: Boolean, onClick: () -> Unit, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     Surface(
         onClick = onClick,
@@ -2089,31 +2198,305 @@ private fun ApprovalStrip(count: Int, canDecide: Boolean, onClick: () -> Unit, m
         ) {
             Icon(Icons.Outlined.Security, contentDescription = null, Modifier.size(18.dp))
             Text(
-                if (count == 1) "Freigabe angefragt" else "$count Freigaben angefragt",
+                when {
+                    question -> stringResource(R.string.chat_question_title)
+                    count == 1 -> stringResource(R.string.chat_approval_title)
+                    else -> stringResource(R.string.chat_requests_pending_count, count)
+                },
                 modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
             )
-            Text(if (canDecide) "Prüfen" else "Ansehen", style = MaterialTheme.typography.labelMedium)
+            val action = when {
+                count > 1 -> R.string.chat_approval_open_list
+                !canDecide -> R.string.chat_approval_action_view
+                question -> R.string.chat_question_reply
+                else -> R.string.chat_approval_action_review
+            }
+            Text(stringResource(action), style = MaterialTheme.typography.labelMedium)
         }
     }
 }
 
+internal data class ChatApprovalResponse(
+    val request: MobileApproval,
+    val visit: String,
+    val decision: ApprovalDecision,
+    val reply: String?,
+)
+
+/** Hold the last drawn response for this enabled button and ready visit. */
+internal class ApprovalReview<T : Any> {
+    private data class Drawn<T>(val visit: String, val response: T)
+    private var drawn: Drawn<T>? = null
+
+    fun recordDrawn(visit: String?, response: T?) {
+        drawn = if (visit != null && response != null) Drawn(visit, response) else null
+    }
+
+    fun confirm(visit: String?, current: T?): T? {
+        val reviewed = drawn ?: return null
+        val confirmed = current?.takeIf { reviewed.visit == visit && reviewed.response == it } ?: return null
+        drawn = null
+        return confirmed
+    }
+}
+
+private const val MaxQuestionOtherChars = 1_000
+
+// Match the hosted ask_user parser's trim and character rules for the text sent in `other`.
+private fun String.trimQuestionOther(): String = trim { it in '\t'..'\r' || it == '\u0085' || Character.isSpaceChar(it) }
+
+private fun String.isInvalidQuestionOther(): Boolean = codePointCount(0, length) > MaxQuestionOtherChars || any { char ->
+    (char != '\n' && char.isISOControl()) || char in '\u200B'..'\u200F' || char in '\u202A'..'\u202E' ||
+        char in '\u2060'..'\u2064' || char in '\u2066'..'\u2069' || char == '\uFEFF' || char == '\u00AD'
+}
+
+internal class QuestionDraft {
+    val choices = mutableStateMapOf<Int, Set<String>>()
+    val other = mutableStateMapOf<Int, String>()
+    private val otherSelection = mutableStateMapOf<Int, Boolean>()
+
+    fun selectOption(index: Int, label: String, multiSelect: Boolean) {
+        if (multiSelect) {
+            val chosen = choices[index].orEmpty()
+            choices[index] = if (label in chosen) chosen - label else chosen + label
+        } else {
+            choices[index] = setOf(label)
+            otherSelection[index] = false
+        }
+    }
+
+    fun selectOther(index: Int) {
+        otherSelection[index] = true
+        choices.remove(index)
+    }
+
+    fun isOtherSelected(index: Int): Boolean =
+        otherSelection[index] ?: (other[index]?.trimQuestionOther()?.isNotEmpty() == true)
+
+    fun editOther(index: Int, text: String, multiSelect: Boolean) {
+        if (text.codePointCount(0, text.length) > MaxQuestionOtherChars) return
+        other[index] = text
+        if (!multiSelect && text.trimQuestionOther().isNotEmpty()) selectOther(index)
+    }
+
+    fun answersFor(form: List<MobileApprovalQuestion>): List<BoundQuestionAnswer>? {
+        if (form.isEmpty()) return null
+        return form.mapIndexed { index, question ->
+            val chosen = choices[index].orEmpty()
+            val selected = question.options.map { it.label }.filter { it in chosen }
+            if (selected.size != chosen.size || selected.toSet() != chosen) return null
+            val freeText = other[index]?.trimQuestionOther()?.takeIf {
+                it.isNotEmpty() && (question.multiSelect || isOtherSelected(index))
+            }
+            if (freeText?.isInvalidQuestionOther() == true) return null
+            val count = selected.size + if (freeText == null) 0 else 1
+            if (count == 0 || !question.multiSelect && count != 1) return null
+            BoundQuestionAnswer(question.question, selected, freeText)
+        }
+    }
+}
+
+internal data class BoundQuestionAnswer(val question: String, val selected: List<String>, val other: String?)
+
+private fun List<BoundQuestionAnswer>.toQuestionReply(): String {
+    val answers = JSONArray()
+    for (answer in this) {
+        val wire = JSONObject()
+            .put("question", answer.question)
+            .put("selected", JSONArray(answer.selected))
+        answer.other?.let { wire.put("other", it) }
+        answers.put(wire)
+    }
+    return JSONObject().put("answers", answers).toString()
+}
+
 @Composable
-private fun ApprovalScreen(
+private fun QuestionScreen(
     approval: MobileApproval,
+    approvalVisit: String?,
+    draft: QuestionDraft,
     allowed: Boolean,
+    waitingForReplay: Boolean,
     busy: Boolean,
     failure: String?,
     onClose: () -> Unit,
-    onDecide: (ApprovalDecision) -> Unit,
+    onReply: (ApprovalDecision, String) -> Unit,
+    onSkip: () -> Unit,
 ) {
-    var selection by rememberSaveable(approval.id) { mutableStateOf<String?>(null) }
-    val choice = approval.decisions.firstOrNull { it.name == selection }
+    val questions = approval.questions
+    val choices = draft.choices
+    val other = draft.other
+    val now by rememberTicker(true)
+    val expired = approvalRemainingMs(approval.timeoutAt, now)?.let { it <= 0L } == true
+    val canRespond = allowed && !busy && !expired && approvalVisit != null
+    val canSkip = ApprovalDecision.REJECTED in approval.decisions
+    val replyDecision = approval.questionFormReplyDecision()
+    val editable = canRespond && replyDecision != null
+    val candidate = draft.answersFor(questions).takeIf { canRespond }
+    val review = remember(approval, draft) { ApprovalReview<List<BoundQuestionAnswer>>() }
+    val skipReview = remember(approval, draft) { ApprovalReview<ApprovalDecision>() }
+
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
+                HarwHeader(stringResource(R.string.chat_question_title), onBack = onClose) {}
+                LazyColumn(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 17.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (expired) item { StatusMessage(stringResource(R.string.chat_question_expired)) }
+                    if (waitingForReplay) {
+                        item { StatusMessage(stringResource(R.string.chat_approval_action_checking)) }
+                    } else if (!allowed || (questions.isNotEmpty() && replyDecision == null && !canSkip)) {
+                        item { StatusMessage(stringResource(R.string.chat_question_read_only)) }
+                    }
+                    if (allowed && questions.isNotEmpty() && replyDecision == null && canSkip) {
+                        item { StatusMessage(stringResource(R.string.chat_approval_action_skip_only)) }
+                    }
+                    if (questions.isEmpty()) item { StatusMessage(stringResource(R.string.chat_question_unavailable)) }
+                    failure?.let { item { StatusMessage(it, error = true) } }
+                    questions.forEachIndexed { index, question ->
+                        item {
+                            val selectionGroup = if (question.multiSelect) Modifier else Modifier.selectableGroup()
+                            Column(selectionGroup, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                question.header?.let { Text(it, style = MaterialTheme.typography.labelLarge) }
+                                Text(question.question, style = MaterialTheme.typography.titleMedium)
+                                for (option in question.options) {
+                                    val selected = option.label in choices[index].orEmpty()
+                                    val change = { draft.selectOption(index, option.label, question.multiSelect) }
+                                    val selection = if (question.multiSelect) {
+                                        Modifier.toggleable(selected, enabled = editable, role = Role.Checkbox) { change() }
+                                    } else {
+                                        Modifier.selectable(selected, enabled = editable, role = Role.RadioButton, onClick = change)
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(13.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                    ) {
+                                        Row(
+                                            Modifier.fillMaxWidth().then(selection).padding(horizontal = 12.dp, vertical = 9.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            if (question.multiSelect) Checkbox(selected, null, enabled = editable)
+                                            else RadioButton(selected, null, enabled = editable)
+                                            Column {
+                                                Text(option.label)
+                                                option.description?.let {
+                                                    Text(it, style = MaterialTheme.typography.bodySmall)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                val freeText = other[index].orEmpty()
+                                val otherSelected = draft.isOtherSelected(index)
+                                val invalidFreeText = (question.multiSelect || otherSelected) &&
+                                    freeText.trimQuestionOther().isInvalidQuestionOther()
+                                val otherLabel = stringResource(R.string.chat_question_other)
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    if (!question.multiSelect) {
+                                        RadioButton(
+                                            selected = otherSelected,
+                                            onClick = { draft.selectOther(index) },
+                                            modifier = Modifier.semantics { contentDescription = otherLabel },
+                                            enabled = editable,
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = freeText,
+                                        onValueChange = { text -> draft.editOther(index, text, question.multiSelect) },
+                                        modifier = Modifier.weight(1f),
+                                        enabled = editable,
+                                        label = { Text(otherLabel) },
+                                        isError = invalidFreeText,
+                                        supportingText = if (invalidFreeText) ({
+                                            Text(stringResource(R.string.chat_question_other_invalid, MaxQuestionOtherChars))
+                                        }) else null,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                ) {
+                    if (canSkip) {
+                        TextButton(
+                            enabled = canRespond,
+                            modifier = Modifier.drawWithContent {
+                                drawContent()
+                                skipReview.recordDrawn(approvalVisit, ApprovalDecision.REJECTED.takeIf { canRespond })
+                            },
+                            onClick = {
+                                if (skipReview.confirm(approvalVisit, ApprovalDecision.REJECTED) != null) onSkip()
+                            },
+                        ) {
+                            Text(stringResource(R.string.chat_question_skip))
+                        }
+                    }
+                    if (replyDecision != null) {
+                        Button(
+                            enabled = candidate != null,
+                            modifier = Modifier.drawWithContent {
+                                drawContent()
+                                review.recordDrawn(approvalVisit, candidate)
+                            },
+                            onClick = {
+                                review.confirm(approvalVisit, draft.answersFor(questions))?.let { answers ->
+                                    onReply(replyDecision, answers.toQuestionReply())
+                                }
+                            },
+                        ) { Text(stringResource(R.string.chat_question_send)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun questionReplyDecision(decisions: List<ApprovalDecision>): ApprovalDecision? = when {
+    ApprovalDecision.APPROVED_ONCE in decisions -> ApprovalDecision.APPROVED_ONCE
+    ApprovalDecision.APPROVED in decisions -> ApprovalDecision.APPROVED
+    else -> null
+}
+
+internal fun MobileApproval.questionFormReplyDecision(): ApprovalDecision? =
+    questionReplyDecision(decisions).takeIf { questions.isNotEmpty() }
+
+@Composable
+private fun ApprovalScreen(
+    approval: MobileApproval,
+    approvalVisit: String?,
+    allowed: Boolean,
+    busy: Boolean,
+    failure: String?,
+    allowRejectionReason: Boolean,
+    onClose: () -> Unit,
+    onDecide: (ApprovalDecision, String?) -> Unit,
+) {
+    var selection by remember(approval, approvalVisit) { mutableStateOf<String?>(null) }
+    var rejectionReason by remember(approval, approvalVisit) { mutableStateOf("") }
+    val review = remember(approval, approvalVisit) { ApprovalReview<Pair<ApprovalDecision, String?>>() }
+    val choice = approval.decisions.firstOrNull { it.name == selection }
+    val response = choice?.let { decision ->
+        val reason = rejectionReason.trim().takeIf {
+            allowRejectionReason && decision == ApprovalDecision.REJECTED && it.isNotEmpty()
+        }
+        decision to reason
+    }
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
                 HarwHeader("Freigabe", onBack = onClose) {}
                 val now by rememberTicker(true)
                 val remainingMs = approvalRemainingMs(approval.timeoutAt, now)
@@ -2130,7 +2513,12 @@ private fun ApprovalScreen(
                         Text("Risiko: ${approval.risk.displayName()}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
                     }
                     item {
-                        SelectionContainer { Text(approval.summary, style = MaterialTheme.typography.bodyLarge) }
+                        SelectionContainer {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(approval.summary, style = MaterialTheme.typography.bodyLarge)
+                                approval.details?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            }
+                        }
                     }
                     remainingMs?.let { ms ->
                         item {
@@ -2166,6 +2554,15 @@ private fun ApprovalScreen(
                             }
                         }
                     }
+                    if (allowRejectionReason && choice == ApprovalDecision.REJECTED) item {
+                        OutlinedTextField(
+                            value = rejectionReason,
+                            onValueChange = { rejectionReason = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = allowed && !busy && !expired,
+                            label = { Text(stringResource(R.string.chat_approval_rejection_reason)) },
+                        )
+                    }
                 }
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 9.dp),
@@ -2174,8 +2571,15 @@ private fun ApprovalScreen(
                 ) {
                     TextButton(onClick = onClose) { Text("Schließen") }
                     Button(
-                        enabled = allowed && !busy && !expired && choice != null,
-                        onClick = { if (choice != null) onDecide(choice) },
+                        enabled = allowed && !busy && !expired && response != null,
+                        modifier = Modifier.drawWithContent {
+                            drawContent()
+                            review.recordDrawn(approvalVisit, response.takeIf { allowed && !busy && !expired })
+                        },
+                        onClick = {
+                            val confirmed = if (allowRejectionReason) review.confirm(approvalVisit, response) else response
+                            confirmed?.let { (decision, reply) -> onDecide(decision, reply) }
+                        },
                     ) { Text(if (busy) "Wird bestätigt …" else "Entscheidung bestätigen") }
                 }
             }

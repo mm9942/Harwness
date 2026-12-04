@@ -1,7 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="cloud_files_shortcut">Files</string>
+    <string name="remote_terminal_shortcut">Shell</string>
+    <string name="operator_commands_shortcut">Commands</string>
     <string name="operator_commands_title">Operator commands</string>
+    <string name="operator_command_input">Command or profile name</string>
+    <string name="operator_command_review">Review run</string>
+    <string name="operator_command_save">Save command</string>
+    <string name="operator_command_unsave">Remove saved command</string>
+    <string name="operator_command_match">Enter a command that matches a granted profile.</string>
+    <string name="operator_command_saved">Saved commands</string>
     <string name="remote_terminal_title">Remote terminal</string>
+    <string name="remote_terminal_sources">Sources</string>
+    <string name="remote_terminal_select_text">Select terminal text</string>
+    <string name="remote_terminal_output_truncated">Earlier terminal output is unavailable. The retained output begins at byte %1$s.</string>
+    <string name="remote_terminal_input_partial">The host accepted %1$d of %2$d bytes. The rest of this input block was discarded.</string>
+    <string name="remote_terminal_input_partial_unconfirmed">The host confirmed %1$d of %2$d bytes in the last input block. Later input is unconfirmed.</string>
+    <string name="remote_terminal_input_previous_unconfirmed">The previous connection confirmed %1$d of %2$d bytes in its last input block. Later input on that connection is unconfirmed.</string>
+    <string name="remote_terminal_zoom_displayed">Zoom %1$d%%</string>
+    <string name="remote_terminal_zoom_preview">Zoom preview %1$d%%</string>
+    <string name="remote_terminal_zoom_requested">Requested zoom %1$d%%</string>
+    <string name="remote_terminal_zoom_retained">Zoom remains at %1$d%%</string>
+    <string name="remote_terminal_zoom_in">Increase terminal zoom</string>
+    <string name="remote_terminal_zoom_out">Decrease terminal zoom</string>
+    <string name="remote_terminal_zoom_reset">Reset terminal zoom</string>
+    <string name="remote_terminal_zoom_retry">Retry terminal zoom</string>
+    <string name="remote_terminal_measuring_size">Measuring terminal size…</string>
+    <string name="remote_terminal_ime_composition_rejected">The keyboard draft is too long and was discarded. Enter a shorter draft.</string>
+    <string name="remote_terminal_current">Current terminals</string>
+    <string name="remote_terminal_show_history">Show terminal history (%1$d)</string>
+    <string name="remote_terminal_hide_history">Hide terminal history (%1$d)</string>
+    <string name="remote_terminal_unresolved_receipts">Unresolved receipts. A missing receipt on the original source leaves the outcome unknown.</string>
+    <string name="remote_terminal_resume_missing">The original terminal is missing from this source’s list. Its status is unknown.</string>
+    <string name="remote_terminal_resume_writer_changed">The terminal’s writer changed. Check its current status before reconnecting.</string>
+    <string name="remote_terminal_resume_input_regressed">The source reports an input position older than the last confirmed one. Check the terminal before reconnecting.</string>
+    <string name="remote_terminal_attach_unconfirmed">The terminal attachment could not be confirmed. Check its current status before trying again.</string>
+    <string name="remote_terminal_reconnect">Reconnect terminal</string>
     <string name="operator_commands_review_target">Review draft for</string>
     <string name="app_name">Harw</string>
     <string name="connection_channel">Harw connection</string>
@@ -137,4 +171,12 @@
     <string name="chat_context_cache_separate">The provider reports cache tokens separately from input.</string>
     <string name="chat_context_compaction">Turn compaction reduced %1$s → %2$s items, estimated %3$s → %4$s tokens, tool results elided %5$s.</string>
     <string name="chat_context_compaction_summary">Compaction added a summary.</string>
+    <string name="terminal_volume_settings">Volume key shortcuts</string>
+    <string name="terminal_volume_up">Volume up</string>
+    <string name="terminal_volume_down">Volume down</string>
+    <string name="terminal_volume_system">System volume</string>
+    <string name="terminal_volume_enter">Enter</string>
+    <string name="terminal_volume_interrupt">Ctrl+C</string>
+    <string name="terminal_volume_escape">Escape</string>
+    <string name="terminal_volume_tab">Tab</string>
 </resources>

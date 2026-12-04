@@ -29,6 +29,7 @@ zeroize = "1.9.0"
 # the gateway-side sandbox authority (`harw-authority`: `SandboxSpec`,
 # `ensure_child_of`) and the process sandbox probe (`harw-sandbox`:
 # `BwrapLauncher::discover`). None of them reaches hyper or tungstenite.
+harw-tool-plan = { path = "../harw-tool-plan" }
 harw-tools = { path = "../harw-tools" }
 harw-authority = { path = "../harw-authority" }
 harw-sandbox = { path = "../harw-sandbox" }

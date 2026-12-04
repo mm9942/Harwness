@@ -10,8 +10,8 @@ import androidx.compose.ui.graphics.Color
 
 // Keep text accents legible on each background; solid actions use the reference pink.
 private val HarwLightAccent = Color(0xFF9B3059)
-private val HarwActionPink = Color(0xFFF4ABBE)
-private val HarwActionInk = Color(0xFF391224)
+private val HarwActionPink = Color(0xFFFF80C2)
+private val HarwActionInk = Color(0xFF2B0920)
 private val HarwDarkAccent = HarwActionPink
 
 private val HarwLight = lightColorScheme(
@@ -50,34 +50,34 @@ private val HarwLight = lightColorScheme(
 private val HarwDark = darkColorScheme(
     primary = HarwDarkAccent,
     onPrimary = HarwActionInk,
-    primaryContainer = Color(0xFF522B3C),
-    onPrimaryContainer = Color(0xFFFFDCE8),
+    primaryContainer = Color(0xFF421E36),
+    onPrimaryContainer = Color(0xFFFFDBEF),
     secondary = Color(0xFFD7A5B9),
     onSecondary = Color(0xFF432634),
-    secondaryContainer = Color(0xFF442D38),
+    secondaryContainer = Color(0xFF382639),
     onSecondaryContainer = Color(0xFFFFDEE9),
     // Keep connection health distinct from brand accents.
-    tertiary = Color(0xFFA8DAC8),
+    tertiary = Color(0xFFA8DDC1),
     onTertiary = Color(0xFF10372D),
-    tertiaryContainer = Color(0xFF234C40),
+    tertiaryContainer = Color(0xFF172D25),
     onTertiaryContainer = Color(0xFFC4F0E0),
-    background = Color(0xFF232326),
-    onBackground = Color(0xFFF3F0F3),
-    surface = Color(0xFF232326),
-    onSurface = Color(0xFFF3F0F3),
-    surfaceVariant = Color(0xFF39363B),
-    onSurfaceVariant = Color(0xFFD0C9D0),
-    surfaceContainerLowest = Color(0xFF1D1D20),
-    surfaceContainerLow = Color(0xFF26262A),
-    surfaceContainer = Color(0xFF2C2C30),
-    surfaceContainerHigh = Color(0xFF323237),
-    surfaceContainerHighest = Color(0xFF3B3A40),
+    background = Color(0xFF0E0D11),
+    onBackground = Color(0xFFFFF5F9),
+    surface = Color(0xFF0E0D11),
+    onSurface = Color(0xFFFFF5F9),
+    surfaceVariant = Color(0xFF29202D),
+    onSurfaceVariant = Color(0xFFC6B7C5),
+    surfaceContainerLowest = Color(0xFF0A090D),
+    surfaceContainerLow = Color(0xFF151218),
+    surfaceContainer = Color(0xFF19161E),
+    surfaceContainerHigh = Color(0xFF221B27),
+    surfaceContainerHighest = Color(0xFF2E2532),
     surfaceTint = HarwDarkAccent,
     inverseSurface = Color(0xFFE6E2E7),
     inverseOnSurface = Color(0xFF313034),
     inversePrimary = HarwLightAccent,
     outline = Color(0xFFA88D9C),
-    outlineVariant = Color(0xFF554953),
+    outlineVariant = Color(0xFF463746),
 )
 
 /** Opaque action fill: floating controls must cover the list underneath. */

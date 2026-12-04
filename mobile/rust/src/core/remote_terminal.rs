@@ -25,10 +25,14 @@ mod window;
 mod writer;
 use receipts::{Receipts, Scope};
 pub use screen::MobileTerminalStyle;
-pub use window::{MobileTerminalFrame, MobileTerminalWindow};
+pub use window::{
+    MobileTerminalFrame, MobileTerminalPartialInput, MobileTerminalResizeReceipt,
+    MobileTerminalRow, MobileTerminalRowChange, MobileTerminalScreenUpdate, MobileTerminalWindow,
+};
 
-const MAX_ROWS: u16 = 64;
-const MAX_COLS: u16 = 160;
+// Keep these aligned with the Android terminal viewport limits.
+const MAX_ROWS: u16 = 128;
+const MAX_COLS: u16 = 240;
 
 type Result<T> = std::result::Result<T, MobileTerminalError>;
 
@@ -382,6 +386,18 @@ impl MobileTerminalSource {
             .map(|row| row.account.as_str())
     }
 
+    fn require_account(
+        &self,
+        connection: &TerminalConnection,
+        profile: &str,
+        account: &str,
+    ) -> Result<()> {
+        if self.account(connection, profile) != Some(account) {
+            return Err(MobileTerminalError::ProfileChanged);
+        }
+        Ok(())
+    }
+
     fn reserve_window(&self) -> Result<OwnedSemaphorePermit> {
         self.windows
             .clone()
@@ -545,11 +561,7 @@ impl MobileTerminalOpen {
                 .ok_or(MobileTerminalError::Invalid)?;
             let slot = source.reserve_window()?;
             let mut connection = source.connected().await?;
-            if source.account(&connection, &plan.receipt.profile)
-                != Some(plan.receipt.account.as_str())
-            {
-                return Err(MobileTerminalError::ProfileChanged);
-            }
+            source.require_account(&connection, &plan.receipt.profile, &plan.receipt.account)?;
             source.require_live()?;
             source
                 .receipts
@@ -608,24 +620,15 @@ impl MobileTerminalChoice {
         status(self.source.client.node_id(), &self.account, &self.snapshot)
     }
 
-    pub async fn attach(
-        self: Arc<Self>,
-        resume_offset: Option<u64>,
-    ) -> Result<Arc<MobileTerminalWindow>> {
+    pub async fn attach(self: Arc<Self>) -> Result<Arc<MobileTerminalWindow>> {
         let selected = self.clone();
         on_runtime(&self.source.runtime, async move {
             let source = &selected.source;
             let slot = source.reserve_window()?;
             let mut connection = source.connected().await?;
-            if source.account(&connection, selected.snapshot.profile())
-                != Some(selected.account.as_str())
-            {
-                return Err(MobileTerminalError::ProfileChanged);
-            }
-            let offset = resume_offset.unwrap_or(selected.snapshot.output_start());
-            if offset > selected.snapshot.output_end() {
-                return Err(MobileTerminalError::Invalid);
-            }
+            source.require_account(&connection, selected.snapshot.profile(), &selected.account)?;
+            // Each window starts with a fresh VT parser and needs the retained prefix.
+            let offset = selected.snapshot.output_start();
             let size = selected.snapshot.size();
             dimensions(size.rows, size.cols)?;
             let event = source
@@ -672,6 +675,7 @@ impl MobileTerminalChoice {
         on_runtime(&self.source.runtime, async move {
             let source = &selected.source;
             let mut connection = source.connected().await?;
+            source.require_account(&connection, selected.snapshot.profile(), &selected.account)?;
             let retired = if close {
                 MobileTerminalError::Unknown
             } else {

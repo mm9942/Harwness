@@ -406,6 +406,22 @@ mod tests {
     }
 
     #[test]
+    fn terminal_offer_works_in_one_upgrade_with_either_version() -> TestResult {
+        use harw_protocol::terminal::{TERMINAL_WS_OFFER, TERMINAL_WS_PATH, TerminalVersion};
+
+        let (offered, key) = ctx(client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_OFFER), "dual offer")?;
+        for version in [TerminalVersion::V1, TerminalVersion::V2] {
+            let token = version.subprotocol();
+            let response = ctx(accept_response_for(&offered, TERMINAL_WS_PATH, token), "accepted offered token")?;
+            ctx(verify_client_response_for(&response, &key, token), "verified selected token")?;
+        }
+        let v1 = TerminalVersion::V1.subprotocol();
+        let v2 = TerminalVersion::V2.subprotocol();
+        let (legacy, _) = ctx(client_request_for("localhost", TERMINAL_WS_PATH, v1), "legacy offer")?;
+        ensure(validate_upgrade_for(&legacy, TERMINAL_WS_PATH, v2) == Err(UpgradeRejection::MissingSubprotocol), "legacy client never offers v2")
+    }
+
+    #[test]
     fn valid_request_is_accepted_with_rfc6455_sample_accept_key() -> TestResult {
         let request = build(valid_builder())?;
         ctx(validate_upgrade(&request), "validate")?;

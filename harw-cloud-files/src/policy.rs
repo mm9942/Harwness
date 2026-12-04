@@ -266,6 +266,15 @@ impl Policy {
         .collect::<Result<_, _>>()
         .map_err(db_err)
     }
+    pub(crate) fn has_filesystem_export(&self) -> io::Result<bool> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM exports WHERE root=?)",
+                [b"/".as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
     pub(crate) fn authorized(&self, r: &Recipient, id: &str) -> io::Result<Option<Export>> {
         self.lock()?.query_row(
             "SELECT id,label,root,identity,generation FROM exports JOIN grants ON grants.export_id=exports.id

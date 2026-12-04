@@ -7,12 +7,14 @@
 //! [`CloseReason`] or a JSON-RPC error response.
 
 use bytes::Bytes;
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::methods::NOTIF_EVENT_FRAME;
 use harw_protocol::{
     FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope, WireError,
-    WireMessage,
+    SessionEvent, SessionFrame, WireMessage,
 };
 use serde::Serialize;
+use serde_json::Value;
 use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -324,7 +326,8 @@ pub fn ok_response(id: String, result: serde_json::Value) -> ResponseEnvelope {
     }
 }
 
-/// Extracts the frame of an `event.frame` notification.
+/// Extracts the frame of an `event.frame` notification. An unreadable approval
+/// request is reported as an incomplete approval roster for that session.
 ///
 /// # Errors
 /// [`CodecError::Malformed`] for any other method or params that are not a
@@ -338,14 +341,34 @@ pub fn decode_frame_notification(
             notification.method
         )));
     }
-    serde_json::from_value(notification.params.clone())
-        .map_err(|error| CodecError::Malformed(error.to_string()))
+    serde_json::from_value(notification.params.clone()).or_else(|error| {
+        unreadable_approval_notice(&notification.params)
+            .ok_or_else(|| CodecError::Malformed(error.to_string()))
+    })
+}
+
+fn unreadable_approval_notice(params: &Value) -> Option<FrameEnvelope> {
+    let frame = params.get("frame")?;
+    if frame.get("kind").and_then(Value::as_str) != Some("approval_requested") {
+        return None;
+    }
+    // Validate the same outer envelope, including its cursor and session ID.
+    // The unreadable request payload cannot authorize a decision.
+    let mut scoped = params.clone();
+    *scoped.get_mut("frame")? = serde_json::json!({ "kind": "heartbeat" });
+    let mut envelope: FrameEnvelope = serde_json::from_value(scoped).ok()?;
+    envelope.frame = SessionFrame::Session(SessionEvent::SessionError {
+        session_id: envelope.session_id.clone(),
+        message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.into(),
+        retryable: true,
+    });
+    Some(envelope)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::{Cursor, SessionFrame};
+    use harw_protocol::Cursor;
     use harw_types::SessionId;
     use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 
@@ -507,6 +530,37 @@ mod tests {
             decode_frame_notification(&notification),
             Err(CodecError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn unreadable_approval_uses_the_original_session_and_cursor() -> TestResult {
+        let session_id = ctx(SessionId::try_from_str("s-1"), "session id")?;
+        let cursor = Cursor::start(2);
+        let mut notification = NotificationEnvelope {
+            jsonrpc: JSONRPC.to_owned(),
+            method: NOTIF_EVENT_FRAME.to_owned(),
+            params: serde_json::json!({
+                "session_id": &session_id,
+                "cursor": cursor,
+                "frame": { "kind": "approval_requested", "data": { "future_request": true } },
+            }),
+            correlation_id: None,
+        };
+        let envelope = ctx(decode_frame_notification(&notification), "approval notice")?;
+        assert_eq!(envelope.session_id, session_id);
+        assert_eq!(envelope.cursor, cursor);
+        assert!(matches!(
+            envelope.frame,
+            SessionFrame::Session(SessionEvent::SessionError { session_id: target, message, retryable: true })
+                if target == session_id && message == APPROVAL_REPLAY_INCOMPLETE_NOTICE
+        ));
+
+        notification.params["extra"] = serde_json::json!(true);
+        assert!(decode_frame_notification(&notification).is_err());
+        notification.params.as_object_mut().ok_or("missing params")?.remove("extra");
+        notification.params["frame"]["kind"] = serde_json::json!("approval_resolved");
+        assert!(decode_frame_notification(&notification).is_err());
+        Ok(())
     }
 
     #[test]

@@ -45,6 +45,8 @@ struct FakeDriver {
     create_gate: Option<Arc<Notify>>,
     discarded: AtomicUsize,
     park: bool,
+    expire_immediately: bool,
+    approval_resumes: AtomicUsize,
     settings: std::sync::Mutex<Vec<Setting>>,
     admissions: std::sync::Mutex<Vec<crate::driver::ExecutionAdmission>>,
     /// Results returned (in order) instead of running a normal turn.
@@ -63,6 +65,8 @@ impl FakeDriver {
             create_gate: None,
             discarded: AtomicUsize::new(0),
             park: false,
+            expire_immediately: false,
+            approval_resumes: AtomicUsize::new(0),
             settings: std::sync::Mutex::new(Vec::new()),
             admissions: std::sync::Mutex::new(Vec::new()),
             failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -180,7 +184,11 @@ impl TurnDriver for FakeDriver {
                     summary: "run true".into(),
                     risk: RiskLevel::Low,
                     requested_at: now,
-                    timeout_at: ApprovalRequest::default_timeout_at(now),
+                    timeout_at: if self.expire_immediately {
+                        now
+                    } else {
+                        ApprovalRequest::default_timeout_at(now)
+                    },
                     decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
                 };
                 self.approvals.issue(&input.session_id, request.clone())?;
@@ -198,6 +206,7 @@ impl TurnDriver for FakeDriver {
         _: CancelSignal,
         _: Arc<dyn EventSink>,
     ) -> DriverFuture<'_, TurnOutcome> {
+        self.approval_resumes.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(TurnOutcome::Completed) })
     }
 
@@ -754,6 +763,36 @@ async fn approval_race_has_one_winner_and_actor_is_server_derived() -> TestResul
         matches!(resolved.frame, SessionFrame::ApprovalResolved { by, .. } if by.starts_with("operator:uid:"))
     );
     wait_idle(&first, &session).await?;
+    assert_eq!(fx.driver.approval_resumes.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_parked_approval_resumes_once_and_rejects_late_answers() -> TestResult {
+    let fx = fixture_with(|driver| {
+        driver.park = true;
+        driver.expire_immediately = true;
+    })?;
+    let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+    let session = client.create(CreateParams::default()).await?.session_id;
+    let (_, mut frames) = client.attach(attach(&session, None)).await?;
+    client.submit(submit(&session, "approval", "expired-approval", Cursor::default())).await?;
+    let frame = wait_for(&mut frames, |frame| matches!(frame, SessionFrame::ApprovalRequested(_))).await?;
+    let SessionFrame::ApprovalRequested(request) = frame.frame else {
+        return Err("expected approval".into());
+    };
+    let late = ApprovalRespondParams {
+        request_id: request.id.clone(),
+        decision: ReviewDecision::Approved,
+        reason: None,
+    };
+    let frame = wait_for(&mut frames, |frame| matches!(frame, SessionFrame::ApprovalResolved { .. })).await?;
+    assert!(matches!(frame.frame, SessionFrame::ApprovalResolved {
+        request_id, decision: ReviewDecision::Rejected, by,
+    } if request_id == request.id && by == "approval timeout"));
+    wait_idle(&client, &session).await?;
+    assert_eq!(client.respond(late).await?, RespondResult::Expired);
+    assert_eq!(fx.driver.approval_resumes.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

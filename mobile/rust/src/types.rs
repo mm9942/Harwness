@@ -201,6 +201,8 @@ pub struct SessionSnapshot {
     pub online: bool,
     pub can_submit: bool,
     pub can_approve: bool,
+    /// Opaque identity of the attached visit that displayed the current requests.
+    pub approval_visit: Option<String>,
     pub can_interrupt: bool,
     pub running_turn_id: Option<String>,
     /// An acknowledged root turn abort or host-restart interruption.
@@ -416,6 +418,27 @@ pub struct MobileApproval {
     pub requested_at: String,
     pub timeout_at: String,
     pub decisions: Vec<ApprovalDecision>,
+    /// Preserves the host's question kind when its answer form cannot decode.
+    pub is_question: bool,
+    pub questions: Vec<MobileApprovalQuestion>,
+    pub details: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct MobileApprovalQuestion {
+    pub question: String,
+    pub header: Option<String>,
+    pub options: Vec<MobileApprovalQuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct MobileApprovalQuestionOption {
+    pub label: String,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

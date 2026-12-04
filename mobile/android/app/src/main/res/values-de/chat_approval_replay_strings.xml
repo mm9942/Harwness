@@ -1,0 +1,23 @@
+<resources>
+    <string name="chat_question_title">Rückfrage des Agenten</string>
+    <string name="chat_question_reply">Antworten</string>
+    <string name="chat_question_send">Antwort senden</string>
+    <string name="chat_question_skip">Überspringen</string>
+    <string name="chat_question_other">Eigene Antwort</string>
+    <string name="chat_question_other_invalid">Verwende höchstens %1$d Zeichen und entferne nicht unterstützte unsichtbare Zeichen oder Steuerzeichen.</string>
+    <string name="chat_question_expired">Diese Rückfrage ist abgelaufen.</string>
+    <string name="chat_question_read_only">Dieses Gerät kann die Rückfrage in der aktuellen Verbindung nicht beantworten.</string>
+    <string name="chat_question_unavailable">Das Antwortformular für diese Rückfrage ist nicht verfügbar.</string>
+    <string name="chat_requests_pending_count">Offene Anfragen (%1$d)</string>
+    <string name="chat_approval_title">Freigabeanfrage</string>
+    <string name="chat_approval_rejection_reason">Grund für die Ablehnung (optional)</string>
+    <string name="chat_approval_open_list">Liste öffnen</string>
+    <string name="chat_approval_action_checking">Wartet auf Sitzung</string>
+    <string name="chat_approval_action_view">Nur ansehen</string>
+    <string name="chat_approval_action_review">Prüfen</string>
+    <string name="chat_approval_action_skip_only">Nur überspringen</string>
+    <string name="chat_approval_replay_incomplete">Einige Fragen oder Freigaben konnten nicht geladen werden.</string>
+    <string name="chat_local_uia_handoff_open">Arbeitschat öffnen</string>
+    <string name="chat_local_uia_legacy_handoff">Unter Android 9 und 10 bestätigst du Anfragen außerhalb des geschützten Assistenten. Beim Öffnen dieses Arbeitschats wird der Assistent gesperrt. Prüfe die Anfrage im Chat und gib deine Antwort dort erneut ein.</string>
+    <string name="chat_local_uia_handoff_unavailable">Der Arbeitschat konnte aus der aktuellen lokalen Sitzungsliste nicht geöffnet werden.</string>
+</resources>

@@ -2,107 +2,137 @@ package dev.harw.mobile
 
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.doOnLayout
+import kotlinx.coroutines.delay
+import uniffi.harw_mobile_ffi.MobileTerminalCursorKey
 import uniffi.harw_mobile_ffi.MobileTerminalPhase
+import uniffi.harw_mobile_ffi.MobileTerminalRow
 import uniffi.harw_mobile_ffi.MobileTerminalStatus
 
 @Composable
-internal fun RemoteTerminalScreen(visit: RemoteTerminalVisit, onBack: () -> Unit) {
-    BackHandler {
-        if (visit.active != null) visit.showSources() else onBack()
-    }
-    Column(Modifier.fillMaxSize().imePadding()) {
-        HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = visit::showSources) { Text("Sources") }
-            for (tab in visit.tabs) key(tab.key) {
-                val label = "${tab.number} · ${tab.status.nodeId}"
-                if (visit.active === tab) Button(onClick = {}, enabled = false) { Text(label) }
-                else OutlinedButton(onClick = { visit.focus(tab) }) { Text(label) }
-            }
-        }
-        val tab = visit.active
+internal fun RemoteTerminalScreen(
+    visit: RemoteTerminalVisit,
+    volumeAction: (Int) -> TerminalVolumeAction,
+    onVolumeHandler: (((Int) -> Boolean)?) -> Unit,
+    onBack: () -> Unit,
+) {
+    val tab = visit.active
+    // Measure the opening grid in the same window geometry as an attached PTY.
+    TerminalSystemBars()
+    BackHandler(enabled = tab == null, onBack = onBack)
+    Column(Modifier.fillMaxSize().imePadding().background(TerminalBackground)) {
         if (tab == null) {
-            TerminalSources(visit, Modifier.weight(1f))
-        } else {
-            key(tab.key) { TerminalWindow(visit, tab, Modifier.weight(1f)) }
-        }
-    }
-    visit.plan?.let { plan ->
-        val receipt = plan.receipt
-        AlertDialog(
-            onDismissRequest = visit::dismissOpen,
-            title = { Text("Open remote terminal?") },
-            text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (receipt.profile == "owner-root" && receipt.account == "root") {
-                    Text(stringResource(R.string.owner_host_terminal_notice), color = MaterialTheme.colorScheme.error)
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val glyph = rememberTextMeasurer().measure(TerminalGlyphSample, style = terminalTextStyle(TerminalDefaultZoom))
+                val openingGrid = terminalGridForViewport(constraints.maxWidth, constraints.maxHeight, glyph)
+                Column(Modifier.fillMaxSize()) {
+                    HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
+                    TerminalTabRow(visit, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+                    TerminalSources(visit, openingGrid, Modifier.weight(1f))
                 }
-                Text(
-                    "Node: ${receipt.nodeId}\nAccount: ${visibleOperatorCommandArgument(receipt.account)}\n" +
-                        "Profile: ${receipt.profile}\nSize: ${receipt.rows} × ${receipt.cols}\nOpen receipt: ${receipt.requestId}",
-                )
-            } },
-            dismissButton = { TextButton(onClick = visit::dismissOpen) { Text("Back") } },
-            confirmButton = { Button(onClick = { visit.open(plan) }) { Text("Open on this source") } },
-        )
+                visit.plan?.let { plan -> TerminalOpenDialog(visit, plan, openingGrid) }
+            }
+        } else {
+            key(tab.key) { TerminalWindow(visit, tab, volumeAction, onVolumeHandler, onBack, Modifier.weight(1f)) }
+        }
     }
     visit.ending?.let { choice ->
         AlertDialog(
@@ -116,8 +146,82 @@ internal fun RemoteTerminalScreen(visit: RemoteTerminalVisit, onBack: () -> Unit
 }
 
 @Composable
-private fun TerminalSources(visit: RemoteTerminalVisit, modifier: Modifier) {
-    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+private fun TerminalOpenDialog(visit: RemoteTerminalVisit, plan: RemoteTerminalVisit.Plan, viewport: TerminalGrid?) {
+    val receipt = plan.receipt
+    val ready = plan.grid.matchesOpenViewport(viewport)
+    val currentViewport by rememberUpdatedState(viewport)
+    LaunchedEffect(plan, viewport) {
+        if (viewport != null && !ready) {
+            delay(TerminalViewportSettleMillis)
+            if (currentViewport == viewport) visit.updateOpenViewport(plan, viewport)
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { visit.dismissOpen(plan) },
+        title = { Text("Open remote terminal?") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (receipt.profile == "owner-root" && receipt.account == "root") {
+                Text(stringResource(R.string.owner_host_terminal_notice), color = MaterialTheme.colorScheme.error)
+            }
+            Text(
+                "Node: ${receipt.nodeId}\nAccount: ${visibleOperatorCommandArgument(receipt.account)}\n" +
+                    "Profile: ${receipt.profile}\nSize: ${plan.grid.rows} × ${plan.grid.cols}\nOpen receipt: ${receipt.requestId}",
+            )
+            if (!ready) Text(stringResource(R.string.remote_terminal_measuring_size))
+        } },
+        dismissButton = { TextButton(onClick = { visit.dismissOpen(plan) }) { Text("Back") } },
+        confirmButton = {
+            Button(enabled = ready, onClick = { visit.open(plan, currentViewport) }) { Text("Open on this source") }
+        },
+    )
+}
+
+@Composable
+private fun TerminalSystemBars() {
+    val activity = LocalActivity.current ?: return
+    val configuration = LocalConfiguration.current
+    val singleWindow = remember(activity, configuration) { !activity.isInMultiWindowMode }
+    if (!singleWindow) return
+
+    DisposableEffect(activity.window) {
+        val window = activity.window
+        val decor = window.decorView
+        val controller = WindowCompat.getInsetsController(window, decor)
+        val previousBehavior = controller.systemBarsBehavior
+        val status = WindowInsetsCompat.Type.statusBars()
+        val navigation = WindowInsetsCompat.Type.navigationBars()
+        val priorInsets = ViewCompat.getRootWindowInsets(decor)
+        val statusWasVisible = priorInsets?.isVisible(status) ?: true
+        val navigationWasVisible = priorInsets?.isVisible(navigation) ?: true
+
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(status or navigation)
+
+        onDispose {
+            controller.systemBarsBehavior = previousBehavior
+            if (statusWasVisible) controller.show(status) else controller.hide(status)
+            if (navigationWasVisible) controller.show(navigation) else controller.hide(navigation)
+        }
+    }
+}
+
+@Composable
+private fun TerminalSources(visit: RemoteTerminalVisit, openingGrid: TerminalGrid?, modifier: Modifier) {
+    var historyExpanded by remember(visit.selectedPin) { mutableStateOf(false) }
+    val (currentChoices, history) = visit.choices.partition { choice ->
+        when (choice.status.phase) {
+            MobileTerminalPhase.ATTACHED, MobileTerminalPhase.DETACHED, MobileTerminalPhase.CLOSING -> true
+            else -> false
+        }
+    }
+    val knownReceipts = visit.choices.mapTo(mutableSetOf()) { it.status.requestId to it.status.profile }
+    val unresolved = visit.receipts.filterNot { (it.requestId to it.profile) in knownReceipts }
+    val historyCount = history.size + unresolved.size
+    Column(
+        modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Text("Pinned Onion source", style = MaterialTheme.typography.titleMedium)
         for (pin in visit.pins) {
             val label = "${visibleOperatorCommandArgument(serverProfileLabel(pin.label))} · ${pin.serverNodeId}"
@@ -125,43 +229,72 @@ private fun TerminalSources(visit: RemoteTerminalVisit, modifier: Modifier) {
             else OutlinedButton(onClick = { visit.selectSource(pin) }, enabled = !visit.busy) { Text(label) }
         }
         if (visit.selectedPin != null) {
-            TextButton(onClick = visit::refresh, enabled = !visit.busy) { Text("Refresh profiles and receipts") }
+            if (visit.busy) Text("Waiting for the selected terminal source…", style = MaterialTheme.typography.bodyMedium)
+            else TextButton(onClick = visit::refresh) { Text("Refresh profiles and receipts") }
         }
-        if (visit.busy) Text("Waiting for the selected terminal source…")
         visit.notice?.let { Text(it) }
+        visit.resumeIssue?.let { issue ->
+            val message = when (issue) {
+                RemoteTerminalVisit.ResumeIssue.Missing -> R.string.remote_terminal_resume_missing
+                RemoteTerminalVisit.ResumeIssue.WriterChanged -> R.string.remote_terminal_resume_writer_changed
+                RemoteTerminalVisit.ResumeIssue.InputRegressed -> R.string.remote_terminal_resume_input_regressed
+                RemoteTerminalVisit.ResumeIssue.AttachUnconfirmed -> R.string.remote_terminal_attach_unconfirmed
+            }
+            Text(stringResource(message), color = MaterialTheme.colorScheme.error)
+        }
         visit.observed?.let { TerminalReceipt(it) }
         if (visit.profiles.isNotEmpty()) {
             HorizontalDivider()
             Text("Terminal profiles", style = MaterialTheme.typography.titleMedium)
             for (profile in visit.profiles) {
-                OutlinedButton(enabled = !visit.busy && visit.tabs.size < 4, onClick = {
-                    visit.requestOpen(profile, 24u, 80u)
-                }) { Text("${profile.id} · ${visibleOperatorCommandArgument(profile.account)}") }
+                OutlinedButton(
+                    enabled = !visit.busy && visit.tabs.size < 4 && openingGrid != null,
+                    onClick = {
+                        openingGrid?.let { visit.requestOpen(profile, it) }
+                    },
+                ) { Text("${profile.id} · ${visibleOperatorCommandArgument(profile.account)}") }
             }
         }
-        if (visit.choices.isNotEmpty() || visit.receipts.isNotEmpty()) {
+        if (currentChoices.isNotEmpty()) {
             HorizontalDivider()
-            Text("Open receipts", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.remote_terminal_current), style = MaterialTheme.typography.titleMedium)
+            currentChoices.forEach { TerminalSourceChoice(visit, it) }
         }
-        for (choice in visit.choices) {
-            TerminalReceipt(choice.status)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (choice.status.phase == MobileTerminalPhase.DETACHED) {
-                    OutlinedButton(onClick = { visit.attach(choice) }, enabled = !visit.busy && visit.tabs.size < 4) { Text("Attach") }
-                }
-                OutlinedButton(onClick = { visit.lookup(choice) }, enabled = !visit.busy) { Text("Status") }
-                if (choice.status.phase in listOf(MobileTerminalPhase.ATTACHED, MobileTerminalPhase.DETACHED)) {
-                    TextButton(onClick = { visit.requestEnd(choice) }, enabled = !visit.busy) { Text("End terminal") }
+        if (historyCount > 0) {
+            HorizontalDivider()
+            val label = if (historyExpanded) R.string.remote_terminal_hide_history else R.string.remote_terminal_show_history
+            OutlinedButton(onClick = { historyExpanded = !historyExpanded }) { Text(stringResource(label, historyCount)) }
+            if (historyExpanded) {
+                history.forEach { TerminalSourceChoice(visit, it) }
+                if (unresolved.isNotEmpty()) {
+                    Text(stringResource(R.string.remote_terminal_unresolved_receipts), style = MaterialTheme.typography.bodyMedium)
+                    for (receipt in unresolved) {
+                        Text(
+                            "${receipt.nodeId} · ${receipt.profile} · ${visibleOperatorCommandArgument(receipt.account)}\n${receipt.requestId}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
             }
-        }
-        for (receipt in visit.receipts.filter { saved ->
-            visit.choices.none { it.status.requestId == saved.requestId && it.status.profile == saved.profile }
-        }) {
-            Text("${receipt.nodeId} · ${receipt.profile} · ${visibleOperatorCommandArgument(receipt.account)}\n" +
-                "${receipt.requestId}\nUnresolved. A missing receipt on the original source is inconclusive.")
         }
         if (visit.tabs.size >= 4) Text("Four terminal tabs are open. Disconnect a tab to open another.")
+    }
+}
+
+@Composable
+private fun TerminalSourceChoice(visit: RemoteTerminalVisit, choice: RemoteTerminalVisit.Choice) {
+    Column {
+        TerminalReceipt(choice.status)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val phase = choice.status.phase
+            if (phase == MobileTerminalPhase.DETACHED) {
+                OutlinedButton(onClick = { visit.attach(choice) }, enabled = !visit.busy && visit.tabs.size < 4) { Text("Attach") }
+            }
+            OutlinedButton(onClick = { visit.lookup(choice) }, enabled = !visit.busy) { Text("Status") }
+            if (phase == MobileTerminalPhase.ATTACHED || phase == MobileTerminalPhase.DETACHED) {
+                TextButton(onClick = { visit.requestEnd(choice) }, enabled = !visit.busy) { Text("End terminal") }
+            }
+        }
     }
 }
 
@@ -179,77 +312,695 @@ private fun TerminalReceipt(status: MobileTerminalStatus, modifier: Modifier = M
 }
 
 @Composable
-private fun TerminalWindow(visit: RemoteTerminalVisit, tab: RemoteTerminalVisit.Tab, modifier: Modifier) {
+private fun TerminalTabRow(visit: RemoteTerminalVisit, modifier: Modifier = Modifier) {
+    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        TerminalControl(stringResource(R.string.remote_terminal_sources), selected = visit.active == null, onClick = visit::showSources)
+        for (tab in visit.tabs) key(tab.key) {
+            TerminalControl("${tab.number} · ${tab.key.node}", selected = visit.active === tab) {
+                if (visit.active !== tab) visit.focus(tab)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TerminalControl(label: String, description: String? = null, selected: Boolean = false, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.height(48.dp).semantics {
+            if (description != null) contentDescription = description
+        },
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Box(Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun TerminalWindow(
+    visit: RemoteTerminalVisit,
+    tab: RemoteTerminalVisit.Tab,
+    volumeAction: (Int) -> TerminalVolumeAction,
+    onVolumeHandler: (((Int) -> Boolean)?) -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier,
+) {
     val ticket = visit.writer
-    val status = tab.status
-    var receiptLaidOut by remember(ticket) { mutableStateOf(false) }
-    LaunchedEffect(ticket, receiptLaidOut) {
-        if (ticket != null && receiptLaidOut) {
+    val attached by remember(tab) {
+        derivedStateOf(structuralEqualityPolicy()) { tab.status.phase == MobileTerminalPhase.ATTACHED }
+    }
+    val retainedOutputStart by remember(tab) {
+        derivedStateOf(structuralEqualityPolicy()) { tab.status.outputStart }
+    }
+    val historyNotice = if (retainedOutputStart > 0uL) {
+        stringResource(R.string.remote_terminal_output_truncated, retainedOutputStart.toString())
+    } else null
+    var controls by remember { mutableStateOf(false) }
+    var info by remember { mutableStateOf(false) }
+    val keyboardInsets = WindowInsets.ime
+    val density = LocalDensity.current
+    val keyboardVisible by remember(keyboardInsets, density) {
+        derivedStateOf(structuralEqualityPolicy()) { keyboardInsets.getBottom(density) > 0 }
+    }
+    var ime by remember(ticket) { mutableStateOf<TerminalImeView?>(null) }
+    var modifiers by remember(ticket) { mutableStateOf(TerminalModifiers()) }
+    val clipboard = LocalClipboardManager.current
+    fun writerCanFocus(): Boolean =
+        ticket != null && !info && visit.writer === ticket && visit.inputReady
+    fun openTerminalKeyboard(): Boolean = ime?.openKeyboard(::writerCanFocus) == true
+    BackHandler {
+        when {
+            info -> info = false
+            controls -> controls = false
+            else -> {
+                ime?.closeKeyboard()
+                onBack()
+            }
+        }
+    }
+    fun toggleControls() {
+        controls = !controls
+        if (!controls) info = false
+    }
+    fun send(bytes: ByteArray?): Boolean {
+        if (bytes == null) return false
+        if (ticket != null) return visit.send(ticket, bytes)
+        bytes.fill(0)
+        return false
+    }
+    fun sendText(text: String, keys: TerminalModifiers = modifiers): Boolean {
+        val accepted = send(terminalTypedText(text, keys))
+        if (accepted) modifiers = TerminalModifiers()
+        return accepted
+    }
+    fun sendKey(key: TerminalKey, keys: TerminalModifiers = modifiers) {
+        val cursor = if (!keys.ctrl && !keys.alt && !keys.shift) key.nativeCursorKey() else null
+        val accepted = if (ticket != null && cursor != null) {
+            visit.sendCursorKey(ticket, cursor)
+        } else {
+            send(terminalSpecialKey(key, applicationCursor = false, keys = keys))
+        }
+        if (accepted) modifiers = TerminalModifiers()
+    }
+
+    val handleVolume by rememberUpdatedState<(Int) -> Boolean> { keyCode ->
+        val bytes = volumeAction(keyCode).bytes()
+        if (ticket == null || !visit.inputReady || bytes == null) false
+        else {
+            visit.send(ticket, bytes)
+            true
+        }
+    }
+    DisposableEffect(ticket, visit.inputReady) {
+        if (ticket != null && visit.inputReady) onVolumeHandler { handleVolume(it) }
+        onDispose { onVolumeHandler(null) }
+    }
+
+    val targetInset = if (controls) 60.dp else 0.dp
+    val inset by animateDpAsState(targetInset, tween(durationMillis = 180), label = "terminal-controls")
+    Column(modifier.fillMaxWidth().background(TerminalBackground)) {
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+            // The transient controls overlay is separate from the measured PTY viewport.
+            TerminalViewport(
+                visit, tab, Modifier.fillMaxSize(),
+                onTap = ::toggleControls,
+                onKeyboard = ::openTerminalKeyboard,
+                canType = ticket != null && visit.inputReady,
+            )
+            if (ticket != null && !visit.inputReady && attached) {
+                Column(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(top = inset).background(TerminalBackground)) {
+                    TerminalAttachReceipt(visit, ticket)
+                }
+            }
+            if (visit.canReconnect(tab)) {
+                OutlinedButton(onClick = { visit.reconnect(tab) }, modifier = Modifier.align(Alignment.Center)) {
+                    Text(stringResource(R.string.remote_terminal_reconnect))
+                }
+            }
+            if (ticket != null) {
+                TerminalTargetBadge(
+                    visit, ticket,
+                    Modifier.align(Alignment.TopEnd).padding(top = inset + 4.dp, end = 4.dp),
+                    historyNotice = historyNotice,
+                )
+            }
+            if (ticket != null && visit.inputReady && attached) {
+                val compositionRejected = stringResource(R.string.remote_terminal_ime_composition_rejected)
+                key(ticket) {
+                    AndroidView(
+                        modifier = Modifier.align(Alignment.BottomStart).size(1.dp),
+                        factory = { context -> TerminalImeView(context, ::writerCanFocus).also { ime = it } },
+                        onRelease = TerminalImeView::closeKeyboard,
+                        update = { view ->
+                            view.onCompositionRejected = {
+                                visit.reportImeCompositionRejected(ticket, compositionRejected)
+                            }
+                            view.onCommit = { sendText(it) }
+                            view.onDelete = { before, after ->
+                                val edit = terminalImeDeletion(before, after, modifiers)
+                                if (edit == null) true else send(edit).also { accepted ->
+                                    if (accepted) modifiers = TerminalModifiers()
+                                }
+                            }
+                            view.onEnter = { composing ->
+                                send(terminalImeEnter(composing, modifiers)).also { accepted ->
+                                    if (accepted) modifiers = TerminalModifiers()
+                                }
+                            }
+                            view.onHardwareKey = hardware@{ event ->
+                                val special = physicalTerminalKey(event.keyCode)
+                                if (special != null) {
+                                    val keys = modifiers.with(event)
+                                    val hadAccent = view.cancelHardwareAccent(event.deviceId)
+                                    if (hadAccent && special == TerminalKey.Backspace && !keys.ctrl && !keys.alt) {
+                                        return@hardware true
+                                    }
+                                    sendKey(special, keys)
+                                    return@hardware true
+                                }
+                                val input = view.hardwareText(event, modifiers) ?: return@hardware false
+                                if (input.text.isNotEmpty()) sendText(input.text, input.modifiers)
+                                true
+                            }
+                        },
+                    )
+                }
+            }
+            if (inset > 0.dp) {
+                Box(Modifier.fillMaxWidth().height(inset).background(TerminalBackground).clipToBounds()) {
+                    Row(
+                        Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        TerminalControl("←", description = "Leave terminal") { ime?.closeKeyboard(); onBack() }
+                        TerminalTabRow(visit, Modifier.weight(1f))
+                        TerminalControl("ⓘ", description = "Terminal connection details", selected = info) { info = !info }
+                        Text("Onion", Modifier.padding(horizontal = 3.dp), color = MaterialTheme.colorScheme.tertiary,
+                            style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+        if (ticket != null && visit.inputReady && keyboardVisible) {
+            TerminalAccessoryBar(
+                modifiers, onModifiers = { modifiers = it },
+                onKey = { sendKey(it) },
+                onPaste = {
+                    clipboard.getText()?.text?.let { text ->
+                        if (visit.paste(ticket, text)) modifiers = TerminalModifiers()
+                    }
+                },
+            )
+        }
+    }
+    if (info) {
+        AlertDialog(
+            onDismissRequest = { info = false },
+            title = { Text(if (attached) "Attached PTY" else "Terminal details") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    val snapshot = tab.screen
+                    TerminalReceipt(tab.status)
+                    if (attached && historyNotice != null) Text(historyNotice)
+                    displayedTerminalNotice(tab)?.let { Text(it) }
+                    val scrollback = snapshot?.scrollback ?: 0u.toUShort()
+                    if (scrollback > 0u) Text("Scrollback · ${scrollback} rows above live view")
+                    if (ticket != null && visit.inputReady) {
+                        TextButton(onClick = {
+                            info = false
+                            openTerminalKeyboard()
+                        }) { Text("Keyboard") }
+                    }
+                    if (attached) {
+                        TextButton(onClick = { info = false; visit.detach(tab) }) { Text("Detach") }
+                    }
+                    TextButton(onClick = { info = false; visit.disconnect(tab) }) { Text("Disconnect tab") }
+                    if (snapshot != null) {
+                        TextButton(onClick = { visit.copyText(tab)?.let { clipboard.setText(AnnotatedString(it)) } }) {
+                            Text("Copy screen")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { info = false }) { Text("Close") } },
+        )
+    }
+}
+
+@Composable
+private fun TerminalAttachReceipt(visit: RemoteTerminalVisit, ticket: RemoteTerminalInputGate.Ticket<RemoteTerminalVisit.Tab>) {
+    val status = ticket.window.status
+    var receiptLaidOut by remember(ticket, status.requestId, status.writerEpoch) { mutableStateOf(false) }
+    val replayShown = ticket.window.screen != null && status.outputEnd >= ticket.window.replayThrough
+    val canAcknowledge = receiptLaidOut && replayShown
+    LaunchedEffect(ticket, status.requestId, status.writerEpoch, canAcknowledge) {
+        if (canAcknowledge) {
             withFrameNanos {}
             withFrameNanos {}
             visit.displayed(ticket, status)
         }
     }
-    val density = LocalDensity.current
-    val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 17.sp, textDirection = TextDirection.Ltr)
-    val measurer = rememberTextMeasurer()
-    val glyph = measurer.measure(AnnotatedString("M"), style = style).size
-    val clipboard = LocalClipboardManager.current
-    Column(modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-        TerminalReceipt(status, Modifier.onGloballyPositioned {
-            val clipped = it.boundsInWindow()
-            receiptLaidOut = it.size.height > 0 && it.size.width > 0 &&
-                clipped.height + 0.5f >= it.size.height && clipped.width + 0.5f >= it.size.width
-        })
-        tab.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (status.phase == MobileTerminalPhase.ATTACHED) {
-                TextButton(onClick = { visit.detach(tab) }) { Text("Detach") }
-            }
-            TextButton(onClick = { visit.disconnect(tab) }) { Text("Disconnect tab") }
-            if (tab.screen != null) {
-                TextButton(onClick = { visit.copyText(tab)?.let { clipboard.setText(AnnotatedString(it)) } }) { Text("Copy screen") }
-            }
-        }
-        val snapshot = tab.screen
-        if (snapshot != null) {
-            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().clipToBounds().background(TerminalBackground)) {
-                val rowHeight = with(density) { glyph.height.coerceAtLeast(1).toDp() }
-                val cols = with(density) { (maxWidth.toPx() / glyph.width.coerceAtLeast(1)).toInt() }.coerceIn(12, 160).toUShort()
-                val rows = with(density) { (maxHeight.toPx() / glyph.height.coerceAtLeast(1)).toInt() }.coerceIn(4, 64).toUShort()
-                LaunchedEffect(ticket, visit.inputReady, rows, cols) {
-                    if (ticket != null && visit.inputReady) visit.resize(ticket, rows, cols)
-                }
-                Column(Modifier.fillMaxSize().pointerInput(ticket, rowHeight) {
-                    var displacement = 0f
-                    detectVerticalDragGestures(
-                        onDragStart = { displacement = 0f },
-                        onVerticalDrag = { _, amount -> displacement += amount },
-                        onDragEnd = {
-                            val lines = (displacement / rowHeight.toPx()).toInt().coerceIn(-200, 200)
-                            if (ticket != null && lines != 0) visit.scroll(ticket, lines.toShort())
-                        },
-                    )
-                }) {
-                    for (row in snapshot.rows) {
-                        Text(styled(row), modifier = Modifier.fillMaxWidth().height(rowHeight), style = style, softWrap = false, maxLines = 1)
-                    }
-                }
-            }
-            if (snapshot.scrollback > 0u) Text("Scrollback · ${snapshot.scrollback} rows above live view", style = MaterialTheme.typography.bodySmall)
-        }
-        if (ticket != null && visit.inputReady && status.phase == MobileTerminalPhase.ATTACHED) {
-            key(ticket) { TerminalKeyboard(visit, ticket, snapshot?.applicationCursor == true) }
-        } else if (status.phase == MobileTerminalPhase.ATTACHED) {
-            Text("Waiting for the terminal receipt and writer epoch to be displayed.")
+    TerminalReceipt(status, Modifier.padding(12.dp).onGloballyPositioned {
+        val clipped = it.boundsInWindow()
+        receiptLaidOut = it.size.height > 0 && it.size.width > 0 &&
+            clipped.height + 0.5f >= it.size.height && clipped.width + 0.5f >= it.size.width
+    })
+    if (!replayShown) {
+        Text(
+            "Restoring terminal output…",
+            Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            color = TerminalForeground,
+            style = MaterialTheme.typography.labelSmall,
+        )
+    }
+}
+
+@Composable
+private fun TerminalTargetBadge(
+    visit: RemoteTerminalVisit,
+    ticket: RemoteTerminalInputGate.Ticket<RemoteTerminalVisit.Tab>,
+    modifier: Modifier,
+    historyNotice: String?,
+) {
+    val target = visit.displayedTarget(ticket) ?: return
+    val node = visibleOperatorCommandArgument(target.node)
+    val account = visibleOperatorCommandArgument(target.account)
+    val profile = visibleOperatorCommandArgument(target.profile)
+    val terminal = visibleOperatorCommandArgument(target.terminal)
+    val identity = "$node · $account · $profile · $terminal"
+    Row(
+        modifier.widthIn(max = 320.dp)
+            .background(Color.Black.copy(alpha = 0.9f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+            .clearAndSetSemantics {
+                contentDescription = if (historyNotice != null) "$identity. $historyNotice" else identity
+                if (historyNotice != null) liveRegion = LiveRegionMode.Polite
+            },
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val style = MaterialTheme.typography.labelSmall
+        Text(account, Modifier.weight(0.4f, fill = false), color = TerminalForeground, style = style,
+            maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+        Text("·", color = TerminalForeground, style = style)
+        Text(node, Modifier.weight(0.6f, fill = false), color = TerminalForeground, style = style,
+            maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+        Text("#${terminal.takeLast(8)}", color = TerminalForeground, style = style, maxLines = 1)
+        if (historyNotice != null) {
+            Icon(Icons.Outlined.Warning, contentDescription = null, modifier = Modifier.size(12.dp),
+                tint = TerminalForeground)
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TerminalViewport(
+    visit: RemoteTerminalVisit,
+    tab: RemoteTerminalVisit.Tab,
+    modifier: Modifier,
+    onTap: () -> Unit,
+    onKeyboard: () -> Boolean,
+    canType: Boolean,
+) {
+    val ticket = visit.writer
+    val hasScreen by remember(tab) {
+        derivedStateOf(structuralEqualityPolicy()) { tab.screen != null }
+    }
+    val density = LocalDensity.current
+    val ime = WindowInsets.ime
+    val imeTarget = WindowInsets.imeAnimationTarget
+    val layoutSettled by remember(ime, imeTarget, density) {
+        derivedStateOf(structuralEqualityPolicy()) { ime.getBottom(density) == imeTarget.getBottom(density) }
+    }
+    val currentLayoutSettled by rememberUpdatedState(layoutSettled)
+    val measurer = rememberTextMeasurer()
+    val tap by rememberUpdatedState(onTap)
+    val keyboard by rememberUpdatedState(onKeyboard)
+    var zoomPreview by remember(tab, ticket) { mutableStateOf<Int?>(null) }
+    var pinching by remember(tab, ticket) { mutableStateOf(false) }
+    var pinchCommit by remember(tab, ticket) { mutableStateOf<TerminalPinchCommit?>(null) }
+    var zoomAttempt by remember(tab, ticket) { mutableStateOf(Any()) }
+    var awaitingResizeAdmission by remember(tab, ticket) { mutableStateOf<TerminalResize?>(null) }
+    val displayedGrid by remember(tab) {
+        derivedStateOf(structuralEqualityPolicy()) { TerminalGrid(tab.status.rows, tab.status.cols) }
+    }
+    val displayedZoom = tab.displayedZoomPercent
+    val zoomDescription = stringResource(R.string.remote_terminal_zoom_displayed, displayedZoom)
+    val displayEpoch by remember(tab) {
+        derivedStateOf(structuralEqualityPolicy()) { tab.screen?.displayEpoch }
+    }
+    var selection by remember(ticket, displayedZoom, displayedGrid, displayEpoch) {
+        mutableStateOf<Pair<RemoteTerminalVisit.Screen, Offset>?>(null)
+    }
+    val canSelect = hasScreen && ticket != null && visit.inputReady
+    val selectLabel = stringResource(R.string.remote_terminal_select_text)
+    fun selectAt(point: Offset): Boolean {
+        val frame = tab.screen
+            ?.takeIf { visit.canReadSelection(ticket, it) && it.rows.any { row -> row.text.isNotBlank() } }
+            ?: return false
+        selection = frame to point
+        return true
+    }
+    if (!canSelect) LaunchedEffect(ticket, canSelect) { selection = null }
+    val selected = selection?.takeIf { canSelect }
+    val canAdjustZoom = canType && hasScreen && layoutSettled && selected == null && !pinching && tab.pendingResize == null
+    val zoomIn = terminalZoomStep(displayedZoom, increase = true)
+    val zoomOut = terminalZoomStep(displayedZoom, increase = false)
+    val zoomInLabel = stringResource(R.string.remote_terminal_zoom_in)
+    val zoomOutLabel = stringResource(R.string.remote_terminal_zoom_out)
+    val zoomResetLabel = stringResource(R.string.remote_terminal_zoom_reset)
+    val zoomRetryLabel = stringResource(R.string.remote_terminal_zoom_retry)
+    fun commitZoom(percent: Int, gesture: TerminalPinchCommit? = null) {
+        pinchCommit = gesture
+        zoomPreview = percent
+        tab.rejectedResize = null
+        tab.zoomPercent = percent
+        zoomAttempt = Any()
+    }
+    fun requestZoom(percent: Int?): Boolean {
+        if (percent == null || !terminalZoomRequestAllowed(percent, tab.zoomPercent, tab.rejectedResize) ||
+            !currentLayoutSettled || ticket == null || selection != null ||
+            pinching || tab.pendingResize != null || tab.screen == null || visit.displayedTarget(ticket) == null
+        ) return false
+        commitZoom(percent)
+        return true
+    }
+    BackHandler(enabled = selected != null) { selection = null }
+    BoxWithConstraints(
+        modifier.background(TerminalBackground).clipToBounds()
+            .semantics {
+                contentDescription = "Terminal"
+                stateDescription = zoomDescription
+                onClick(label = "Show or hide terminal controls") { tap(); true }
+                customActions = buildList {
+                    if (canType) add(CustomAccessibilityAction("Show terminal keyboard") { keyboard() })
+                    if (canSelect) add(CustomAccessibilityAction(selectLabel) { selectAt(Offset.Zero) })
+                    if (canAdjustZoom) {
+                        if (tab.zoomPercent != displayedZoom && tab.rejectedResize?.zoomPercent == tab.zoomPercent) {
+                            add(CustomAccessibilityAction(zoomRetryLabel) { requestZoom(tab.zoomPercent) })
+                        }
+                        if (zoomIn != null && zoomIn != tab.zoomPercent) {
+                            add(CustomAccessibilityAction(zoomInLabel) {
+                                requestZoom(terminalZoomStep(tab.displayedZoomPercent, increase = true))
+                            })
+                        }
+                        if (zoomOut != null && zoomOut != tab.zoomPercent) {
+                            add(CustomAccessibilityAction(zoomOutLabel) {
+                                requestZoom(terminalZoomStep(tab.displayedZoomPercent, increase = false))
+                            })
+                        }
+                        if (tab.zoomPercent != TerminalDefaultZoom) {
+                            add(CustomAccessibilityAction(zoomResetLabel) { requestZoom(TerminalDefaultZoom) })
+                        }
+                    }
+                }
+            }
+            .pointerInput(ticket, canType, canSelect, selected != null, displayedZoom, displayedGrid) {
+                if (selected == null) detectTapGestures(
+                    onTap = { tap() },
+                    onDoubleTap = if (canType) ({ keyboard() }) else null,
+                    onLongPress = if (canSelect) ({ selectAt(it) }) else null,
+                )
+            },
+    ) {
+        val targetZoom = tab.zoomPercent
+        val targetStyle = terminalTextStyle(targetZoom)
+        val targetGlyph = measurer.measure(TerminalGlyphSample, style = targetStyle)
+        val requestedGrid = terminalGridForViewport(constraints.maxWidth, constraints.maxHeight, targetGlyph)
+        val resize = requestedGrid?.let { TerminalResize(it, targetZoom, constraints.maxWidth, constraints.maxHeight) }
+        val currentResize by rememberUpdatedState(resize)
+        val viewportStable = layoutSettled && !pinching && tab.pendingResize == null
+        val zoom = resize?.displayedZoom(displayedGrid, displayedZoom, viewportStable) ?: displayedZoom
+        val currentZoom by rememberUpdatedState(zoom)
+        SideEffect {
+            tab.displayedZoomPercent = zoom
+            if (!layoutSettled || requestedGrid == displayedGrid || pinchCommit?.matches(resize) != true) pinchCommit = null
+        }
+        val style = if (zoom == targetZoom) targetStyle else terminalTextStyle(zoom)
+        val glyph = if (zoom == targetZoom) targetGlyph else measurer.measure(TerminalGlyphSample, style = style)
+        val rowPixels = glyph.size.height.coerceAtLeast(1)
+        val rowHeight = with(density) { rowPixels.toDp() }
+        val viewport = displayEpoch?.let {
+            TerminalScrollViewport(
+                it, displayedGrid, constraints.maxWidth, constraints.maxHeight,
+                rowPixels, terminalColumnWidth(glyph).coerceAtLeast(1f),
+            )
+        }
+        val scrollViewport by rememberUpdatedState(viewport)
+        val firstVisibleRow = viewport?.firstVisibleRow ?: 0
+        LaunchedEffect(firstVisibleRow) { selection = null }
+        fun pinchViewport(width: Int, height: Int): TerminalScrollViewport? = scrollViewport?.takeIf {
+            currentLayoutSettled && it.displayEpoch == tab.screen?.displayEpoch &&
+                it.width == width && it.height == height
+        }
+        val canUpdateGrid = canType && viewportStable &&
+            resize?.needsUpdate(displayedGrid, tab.rejectedResize) == true
+        val attempt = zoomAttempt
+        LaunchedEffect(ticket, canUpdateGrid, resize, attempt) {
+            if (ticket != null && canUpdateGrid && resize != null) {
+                awaitingResizeAdmission = resize
+                try {
+                    // A completed pinch with the same viewport has already settled.
+                    if (pinchCommit?.matches(resize) != true) delay(TerminalViewportSettleMillis)
+                    if (pinching || !currentLayoutSettled || tab.zoomPercent != resize.zoomPercent || zoomAttempt !== attempt) {
+                        return@LaunchedEffect
+                    }
+                    if (pinchCommit?.matches(resize) == true) pinchCommit = null
+                    visit.resize(ticket, resize) {
+                        currentResize == resize && !pinching && currentLayoutSettled &&
+                            tab.zoomPercent == resize.zoomPercent && zoomAttempt === attempt
+                    }
+                } finally {
+                    if (awaitingResizeAdmission === resize) awaitingResizeAdmission = null
+                }
+            }
+        }
+        val viewportGestures = Modifier.fillMaxSize().pointerInput(ticket, canType, selected != null) {
+            if (ticket == null || !canType || selected != null) return@pointerInput
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                val scroll = TerminalScrollDrag(scrollViewport)
+                val pinch = TerminalPinchGesture()
+                try {
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type == PointerEventType.Scroll) continue
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.size >= 2) {
+                            val percent = pinch.update(
+                                event.calculateZoom(), currentZoom,
+                                pinchViewport(size.width, size.height), tab.pendingResize != null,
+                            )
+                            if (percent != null) {
+                                if (!pinching) {
+                                    pinchCommit = null
+                                    pinching = true
+                                }
+                                zoomPreview = percent
+                            } else if (pinching) {
+                                zoomPreview = null
+                                pinching = false
+                            }
+                            event.changes.forEach { it.consume() }
+                        } else if (!pinch.sawMultiplePointers) {
+                            val change = pressed.singleOrNull() ?: event.changes.singleOrNull { it.previousPressed }
+                            if (change != null) {
+                                val viewport = scrollViewport
+                                val movement = change.positionChange()
+                                val lines = scroll.move(viewport, movement.y, viewConfiguration.touchSlop, movement.x)
+                                if (scroll.dragging) change.consume()
+                                if (lines != 0 && viewport != null) {
+                                    visit.scroll(
+                                        ticket, viewport.displayEpoch, lines.toShort(),
+                                        viewport.rowAt(change.position.y), viewport.colAt(change.position.x),
+                                    )
+                                }
+                            }
+                        } else {
+                            event.changes.forEach { it.consume() }
+                            // Lift either finger to commit. Consume the remaining touch until it ends.
+                            if (pinching) {
+                                val viewport = pinchViewport(size.width, size.height)
+                                val completed = pinch.finish(viewport, tab.pendingResize != null)
+                                if (viewport != null && completed != null && visit.displayedTarget(ticket) != null) {
+                                    val changed = completed.changedPercent
+                                    if (changed != null && terminalZoomRequestAllowed(changed, tab.zoomPercent, tab.rejectedResize)) {
+                                        commitZoom(changed, TerminalPinchCommit(changed, viewport.width, viewport.height))
+                                    } else {
+                                        zoomPreview = currentZoom
+                                    }
+                                } else {
+                                    zoomPreview = null
+                                }
+                                pinching = false
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                } finally {
+                    if (pinching) zoomPreview = null
+                    pinching = false
+                }
+            }
+        }.pointerInput(ticket, canType, selected != null) {
+            if (ticket == null || !canType || selected != null) return@pointerInput
+            val wheel = TerminalScrollWheel()
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    if (event.type != PointerEventType.Scroll || pinching) continue
+                    val change = event.changes.firstOrNull { !it.isConsumed && it.scrollDelta.y != 0f } ?: continue
+                    val viewport = scrollViewport
+                    val lines = wheel.move(viewport, change.scrollDelta.y)
+                    if (viewport == null) continue
+                    change.consume()
+                    if (lines.toInt() != 0) {
+                        visit.scroll(
+                            ticket, viewport.displayEpoch, lines,
+                            viewport.rowAt(change.position.y), viewport.colAt(change.position.x),
+                        )
+                    }
+                }
+            }
+        }
+        TerminalRows(tab, selected?.first, firstVisibleRow, rowHeight, style, viewportGestures)
+        if (selected != null) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { context ->
+                    TerminalSelectableText(context, rowPixels, terminalFontSize(zoom)) {
+                        visit.canReadSelection(ticket, selected.first)
+                    }.apply {
+                        text = selected.first.rows.drop(firstVisibleRow).joinToString("\n") { it.text.trimEnd() }
+                        onClose = { selection = null }
+                        doOnLayout { startSelection(selected.second.x, selected.second.y) }
+                    }
+                },
+                onRelease = TerminalSelectableText::release,
+            )
+        }
+        displayedTerminalNotice(tab)?.let { message ->
+            Text(
+                message,
+                Modifier.align(if (hasScreen) Alignment.BottomStart else Alignment.TopStart)
+                    .background(TerminalBackground)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                color = TerminalForeground,
+            )
+        }
+        zoomPreview?.let { percent ->
+            val badge = terminalZoomBadge(percent, zoom, pinching, resize?.matchesRejectedGrid(tab.rejectedResize) == true)
+            val dismissAfter = badge.dismissAfterMillis(
+                waitingForResize = tab.pendingResize?.intent?.zoomPercent == percent ||
+                    awaitingResizeAdmission?.let { it == resize && it.zoomPercent == percent } == true,
+            )
+            if (dismissAfter != null) {
+                LaunchedEffect(badge, dismissAfter) {
+                    delay(dismissAfter)
+                    zoomPreview = null
+                }
+            }
+            val label = when (badge.phase) {
+                TerminalZoomBadge.Phase.Preview -> R.string.remote_terminal_zoom_preview
+                TerminalZoomBadge.Phase.Requested -> R.string.remote_terminal_zoom_requested
+                TerminalZoomBadge.Phase.Displayed -> R.string.remote_terminal_zoom_displayed
+                TerminalZoomBadge.Phase.Retained -> R.string.remote_terminal_zoom_retained
+            }
+            val description = stringResource(label, badge.percent)
+            Box(
+                Modifier.align(Alignment.Center).size(76.dp).background(Color.Black.copy(alpha = 0.9f), CircleShape)
+                    .clearAndSetSemantics {
+                        contentDescription = description
+                        if (badge.phase == TerminalZoomBadge.Phase.Displayed || badge.phase == TerminalZoomBadge.Phase.Retained) {
+                            liveRegion = LiveRegionMode.Polite
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "${badge.percent}%",
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                )
+                if (badge.phase == TerminalZoomBadge.Phase.Requested) {
+                    Text(
+                        "…", Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp),
+                        color = Color.White, style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun displayedTerminalNotice(tab: RemoteTerminalVisit.Tab): String? {
+    tab.notice?.let { return it }
+    val current = tab.partialInput
+    val receipt = current ?: tab.previousPartialInput ?: return tab.displayedNotice
+    val message = when {
+        current == null -> R.string.remote_terminal_input_previous_unconfirmed
+        receipt.laterInputUnconfirmed -> R.string.remote_terminal_input_partial_unconfirmed
+        else -> R.string.remote_terminal_input_partial
+    }
+    return stringResource(message, receipt.consumedBytes.toInt(), receipt.requestedBytes.toInt())
+}
+
+@Composable
+private fun TerminalRows(
+    tab: RemoteTerminalVisit.Tab,
+    selection: RemoteTerminalVisit.Screen?,
+    firstVisibleRow: Int,
+    rowHeight: Dp,
+    style: TextStyle,
+    modifier: Modifier,
+) {
+    // Read each live screen here so echoed text does not invalidate the viewport layout.
+    val screen = selection ?: tab.screen
+    Column(modifier) {
+        if (screen != null) {
+            for (index in firstVisibleRow until screen.rows.size) {
+                key(index) { TerminalRow(screen.rows[index], rowHeight, style) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TerminalRow(row: MobileTerminalRow, height: Dp, style: TextStyle) {
+    // Echo deltas preserve the other row instances, so their text work can be skipped.
+    val text = remember(row) { styled(row) }
+    Text(text, modifier = Modifier.fillMaxWidth().height(height), style = style,
+        color = TerminalForeground, softWrap = false, maxLines = 1)
+}
+
+private const val TerminalViewportSettleMillis = 110L
+private val TerminalGlyphSample = AnnotatedString("MMMMMMMM")
+
+private fun terminalTextStyle(zoom: Int): TextStyle {
+    val fontSize = terminalFontSize(zoom)
+    return TextStyle(
+        fontFamily = FontFamily.Monospace, fontSize = fontSize.sp,
+        lineHeight = (fontSize * 17f / 13f).sp, textDirection = TextDirection.Ltr,
+    )
+}
+
+private fun terminalColumnWidth(glyph: TextLayoutResult): Float =
+    glyph.getHorizontalPosition(TerminalGlyphSample.length, usePrimaryDirection = true) / TerminalGlyphSample.length
+
+private fun terminalGridForViewport(width: Int, height: Int, glyph: TextLayoutResult): TerminalGrid? =
+    TerminalGrid.fit(width, height, terminalColumnWidth(glyph), glyph.size.height)
+
 private val TerminalBackground = Color(0xff17191c)
 private val TerminalForeground = Color(0xffeeeeee)
 
-private fun styled(row: RemoteTerminalVisit.Row): AnnotatedString = buildAnnotatedString {
+private fun styled(row: MobileTerminalRow): AnnotatedString = buildAnnotatedString {
     append(row.text)
     for (run in row.styles) {
         val start = run.start.toInt()
@@ -268,54 +1019,39 @@ private fun styled(row: RemoteTerminalVisit.Row): AnnotatedString = buildAnnotat
 }
 
 @Composable
-private fun TerminalKeyboard(visit: RemoteTerminalVisit, ticket: RemoteTerminalInputGate.Ticket<RemoteTerminalVisit.Tab>, applicationCursor: Boolean) {
-    val clipboard = LocalClipboardManager.current
-    var ime by remember { mutableStateOf(TextFieldValue()) }
-    var ctrl by remember { mutableStateOf(false) }
-    var alt by remember { mutableStateOf(false) }
-    fun send(text: String, control: Boolean = ctrl, alternate: Boolean = alt) {
-        ime = TextFieldValue()
-        ctrl = false
-        alt = false
-        val bytes = remoteTerminalInput(text, control, alternate) ?: return
-        visit.send(ticket, bytes)
-    }
-    fun key(key: TerminalKey) { send(remoteTerminalKey(key, applicationCursor), control = false) }
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TextButton(onClick = { ctrl = !ctrl }) { Text(if (ctrl) "Ctrl on" else "Ctrl") }
-        TextButton(onClick = { alt = !alt }) { Text(if (alt) "Alt on" else "Alt") }
-        TextButton(onClick = { clipboard.getText()?.text?.let { send(it, control = false, alternate = false) } }) { Text("Paste") }
-        for ((label, code) in listOf("Esc" to TerminalKey.Escape, "Tab" to TerminalKey.Tab, "Enter" to TerminalKey.Enter,
-            "Backspace" to TerminalKey.Backspace, "↑" to TerminalKey.Up, "↓" to TerminalKey.Down,
-            "←" to TerminalKey.Left, "→" to TerminalKey.Right)) {
-            TextButton(onClick = { key(code) }) { Text(label) }
+private fun TerminalAccessoryBar(
+    keys: TerminalModifiers,
+    onModifiers: (TerminalModifiers) -> Unit,
+    onKey: (TerminalKey) -> Unit,
+    onPaste: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        TerminalControl("Ctrl", selected = keys.ctrl) { onModifiers(keys.copy(ctrl = !keys.ctrl)) }
+        TerminalControl("Alt", selected = keys.alt) { onModifiers(keys.copy(alt = !keys.alt)) }
+        TerminalControl("Shift", selected = keys.shift) { onModifiers(keys.copy(shift = !keys.shift)) }
+        for ((label, code) in listOf(
+            "Del" to TerminalKey.Delete, "←" to TerminalKey.Left, "↑" to TerminalKey.Up,
+            "↓" to TerminalKey.Down, "→" to TerminalKey.Right, "Esc" to TerminalKey.Escape,
+            "Tab" to TerminalKey.Tab, "Home" to TerminalKey.Home, "End" to TerminalKey.End,
+            "PgUp" to TerminalKey.PageUp, "PgDn" to TerminalKey.PageDown, "Enter" to TerminalKey.Enter,
+        )) {
+            TerminalControl(label) { onKey(code) }
         }
+        TerminalControl("Paste", onClick = onPaste)
     }
-    OutlinedTextField(
-        value = ime,
-        onValueChange = { changed ->
-            ime = changed
-            if (changed.composition == null && changed.text.isNotEmpty()) send(changed.text)
-        },
-        modifier = Modifier.fillMaxWidth().onFocusChanged { if (!it.isFocused) ime = TextFieldValue() }.onPreviewKeyEvent { event ->
-            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-            val native = event.nativeKeyEvent
-            val special = physicalTerminalKey(native.keyCode)
-            if (special != null) {
-                send(remoteTerminalKey(special, applicationCursor), control = false, alternate = native.isAltPressed || alt)
-                return@onPreviewKeyEvent true
-            }
-            if (!native.isCtrlPressed && !native.isAltPressed) return@onPreviewKeyEvent false
-            val codePoint = native.getUnicodeChar(if (native.isShiftPressed) AndroidKeyEvent.META_SHIFT_ON else 0)
-            if (!Character.isValidCodePoint(codePoint) || codePoint <= 0) return@onPreviewKeyEvent false
-            send(String(Character.toChars(codePoint)), control = native.isCtrlPressed || ctrl, alternate = native.isAltPressed || alt)
-            true
-        },
-        label = { Text("Terminal input") },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, autoCorrectEnabled = false),
-        keyboardActions = KeyboardActions(onDone = { key(TerminalKey.Enter) }),
-    )
+}
+
+private fun TerminalKey.nativeCursorKey(): MobileTerminalCursorKey? = when (this) {
+    TerminalKey.Up -> MobileTerminalCursorKey.UP
+    TerminalKey.Down -> MobileTerminalCursorKey.DOWN
+    TerminalKey.Right -> MobileTerminalCursorKey.RIGHT
+    TerminalKey.Left -> MobileTerminalCursorKey.LEFT
+    TerminalKey.Home -> MobileTerminalCursorKey.HOME
+    TerminalKey.End -> MobileTerminalCursorKey.END
+    else -> null
 }
 
 private fun physicalTerminalKey(keyCode: Int): TerminalKey? = when (keyCode) {

@@ -29,6 +29,7 @@
 
 pub mod approval;
 pub mod keys;
+mod pending_approvals;
 pub mod respond;
 pub mod state;
 pub mod stream;
@@ -39,6 +40,10 @@ mod test_support;
 
 pub use approval::{ApprovalSummary, describe};
 pub use keys::IdempotencyKeys;
+pub use pending_approvals::PendingApprovalsV1 as ApprovalRoster;
+pub use pending_approvals::{
+    ApprovalRequestIdentity, ApprovalResponseAttempt, PendingApprovalsV1, allows_response,
+};
 pub use respond::{AnsweredSet, RespondStep, interpret_respond, review};
 pub use state::hosted_state_word;
 pub use stream::StreamTracker;

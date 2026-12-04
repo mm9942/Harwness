@@ -30,6 +30,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ApprovalDecision
+import uniffi.harw_mobile_ffi.MobileApproval
+import uniffi.harw_mobile_ffi.MobileApprovalAuthorization
 import uniffi.harw_mobile_ffi.ApprovalOutcome
 import uniffi.harw_mobile_ffi.CloudCatalog
 import uniffi.harw_mobile_ffi.MobileCloudAssistantSharedCommand
@@ -130,6 +132,16 @@ internal fun applyManageResult(manage: ManageState, line: String, result: Manage
     } else {
         manage.copy(running = null, card = ManageCard(line, result), commandsError = null)
     }
+}
+
+internal fun WorkspaceState.currentApproval(sessionId: String, generation: Long, approvalId: String): MobileApproval? {
+    val view = windows[sessionId] ?: return null
+    val snapshot = view.snapshot ?: return null
+    if (!online || stopping || this.generation != generation || view.generation != generation ||
+        view.answerReloadPending || snapshot.sessionId != sessionId || !snapshot.online || !snapshot.canApprove ||
+        snapshot.detail == ApprovalReplayIncompleteNotice
+    ) return null
+    return snapshot.approvals.firstOrNull { it.id == approvalId }
 }
 
 internal data class WorkspaceState(
@@ -3112,17 +3124,84 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
-    fun decide(sessionId: String, generation: Long, approvalId: String, decision: ApprovalDecision): Boolean {
-        val approval = state.value.windows[sessionId]?.snapshot?.approvals?.firstOrNull { it.id == approvalId }
-        if (approval == null || decision !in approval.decisions) return false
-        return runAction(sessionId, generation, SessionActionKind.Decide) {
-            val receipt = withContext(Dispatchers.IO) { it.decide(sessionId, approvalId, decision) }
+    fun decide(
+        sessionId: String,
+        generation: Long,
+        approvalId: String,
+        decision: ApprovalDecision,
+        reviewed: MobileApproval? = null,
+    ): Boolean {
+        val approval = state.value.currentApproval(sessionId, generation, approvalId) ?: return false
+        if (decision !in approval.decisions || reviewed != null && reviewed != approval) return false
+        return runAction(sessionId, generation, SessionActionKind.Decide) { native ->
+            val receipt = withContext(Dispatchers.IO) {
+                if (state.value.currentApproval(sessionId, generation, approvalId) != approval) {
+                    return@withContext null
+                }
+                native.decide(sessionId, approvalId, decision)
+            }
+            if (receipt == null) {
+                approvalFailure(sessionId, generation, "This approval is no longer available.")
+                return@runAction
+            }
             if (gate.generation != generation || receipt.outcome == ApprovalOutcome.RESOLVED) return@runAction
             val detail = receipt.detail ?: when (receipt.outcome) {
                 ApprovalOutcome.ALREADY_RESOLVED -> "This approval was already decided."
                 ApprovalOutcome.EXPIRED -> "This approval expired."
                 ApprovalOutcome.DENIED -> "The server refused this decision."
                 ApprovalOutcome.RESOLVED -> error("Successful decisions are handled above")
+            }
+            windowError(sessionId, detail)
+        }
+    }
+
+    private fun currentChatApproval(sessionId: String, generation: Long, response: ChatApprovalResponse): Boolean {
+        val current = state.value
+        return current.currentApproval(sessionId, generation, response.request.id) == response.request &&
+            current.windows[sessionId]?.snapshot?.approvalVisit == response.visit &&
+            response.decision in response.request.decisions
+    }
+
+    fun pinChatApproval(
+        sessionId: String,
+        generation: Long,
+        response: ChatApprovalResponse,
+    ): MobileApprovalAuthorization? {
+        val native = core ?: return null
+        if (!currentChatApproval(sessionId, generation, response) ||
+            SessionAction(sessionId, SessionActionKind.Decide) in state.value.pendingActions
+        ) return null
+        return try {
+            native.pinApprovalAuthorizationForVisit(
+                sessionId, response.request.id, response.decision, response.reply, response.visit,
+            )
+        } catch (error: Exception) {
+            approvalFailure(sessionId, generation, error.displayMessage())
+            null
+        }
+    }
+
+    fun respondToChatApproval(
+        sessionId: String,
+        generation: Long,
+        response: ChatApprovalResponse,
+        authorization: MobileApprovalAuthorization,
+    ): Boolean {
+        if (!currentChatApproval(sessionId, generation, response)) return false
+        return runAction(
+            sessionId, generation, SessionActionKind.Decide,
+            finished = authorization::destroy,
+        ) { native ->
+            val receipt = withContext(Dispatchers.IO) {
+                if (!currentChatApproval(sessionId, generation, response)) return@withContext null
+                native.respondPinnedApproval(authorization)
+            }
+            if (gate.generation != generation || receipt?.outcome == ApprovalOutcome.RESOLVED) return@runAction
+            val detail = receipt?.detail ?: when (receipt?.outcome) {
+                ApprovalOutcome.ALREADY_RESOLVED -> "This approval was already decided."
+                ApprovalOutcome.EXPIRED -> "This approval expired."
+                ApprovalOutcome.DENIED -> "The server refused this decision."
+                else -> "This approval is no longer available."
             }
             windowError(sessionId, detail)
         }
@@ -3139,6 +3218,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         generation: Long,
         kind: SessionActionKind,
         failure: ((Exception) -> Unit)? = null,
+        finished: (() -> Unit)? = null,
         action: suspend (MobileCore) -> Unit,
     ): Boolean {
         val native = core ?: return false
@@ -3155,7 +3235,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val ticket = gate.begin(generation, key) ?: return false
         windowError(sessionId, null)
         change { it.copy(pendingActions = it.pendingActions + key) }
-        commands.launch {
+        val job = commands.launch {
             try {
                 action(native)
             } catch (error: Exception) {
@@ -3169,6 +3249,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 if (gate.finish(ticket)) change { it.copy(pendingActions = it.pendingActions - key) }
             }
         }
+        if (finished != null) job.invokeOnCompletion { finished() }
         return true
     }
 

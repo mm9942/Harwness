@@ -4011,6 +4011,7 @@ version = "0.10.0"
 dependencies = [
  "harw-protocol",
  "harw-types",
+ "jiff 0.2.37",
  "serde_json",
 ]
 
@@ -4025,6 +4026,7 @@ dependencies = [
  "harw-session-host",
  "harw-session-store",
  "harw-types",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4046,6 +4048,7 @@ dependencies = [
  "harw-protocol",
  "harw-sandbox",
  "harw-session-store",
+ "harw-tool-plan",
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",

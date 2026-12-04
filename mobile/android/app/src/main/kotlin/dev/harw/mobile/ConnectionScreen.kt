@@ -555,6 +555,27 @@ internal fun HarwHeader(
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 }
 
+/** Shared, non-modal header for the Local, Cloud and DoD workspace tabs. */
+@Composable
+internal fun HarwWorkspaceHeader(title: String, actions: @Composable RowScope.() -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(shape = RoundedCornerShape(13.dp), color = colors.surfaceContainerHigh) {
+            Image(painterResource(R.drawable.harw_mark), contentDescription = null, Modifier.padding(7.dp).size(27.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text("harw", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(title, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        actions()
+    }
+}
+
 @Composable
 internal fun ConnectionBadge(state: WorkspaceState) {
     val label = connectionBadgeText(state.phase, state.stopping, state.activeRoute)
@@ -678,3 +699,4 @@ internal fun torProgressText(tor: TorBootstrap?, phase: ConnectionPhase, route: 
 /** Shortened display form of an onion locator: first 6 characters, then the port. */
 internal fun shortOnion(locator: String): String =
     locator.take(6) + "….onion:" + locator.substringAfterLast(':')
+

@@ -1,19 +1,26 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use harw_mobile_core::{EntryKind, SessionView, ToolState};
+use harw_mobile_core::{
+    ApprovalRequestIdentity, ApprovalResponseAttempt, EntryKind, PendingApprovalsV1,
+    SessionView, ToolState, allows_response,
+};
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::items::{ContentPart, ToolCallItem, ToolCallResult, TurnItem, UserMessageItem};
 use harw_protocol::session_wire::{
     AttachAck, ClientCaps, Cursor, FrameEnvelope, HostedState, MAX_VISIBLE_REASONING_BYTES,
     SessionSummary,
 };
 use harw_protocol::{ApprovalRequest, SessionEvent, SessionFrame, TurnEvent};
-use harw_types::{ApprovalId, ItemId, ReviewDecision, RiskLevel, SessionId, TurnId};
+use harw_types::{ActionId, ApprovalId, ItemId, ReviewDecision, RiskLevel, SessionId, TurnId};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::mission::Mission;
 use crate::{
-    ApprovalDecision, ApprovalRisk, MobileAgentState, MobileApproval, MobileContextCompaction,
+    ApprovalDecision, ApprovalRisk, MobileAgentState, MobileApproval, MobileApprovalQuestion,
+    MobileContextCompaction,
     MobileContextRound, MobileError, MobileSession, MobileSessionState, MobileToolState,
     MobileTurnContext, SessionSnapshot, TranscriptEntry, TranscriptKind, UserTranscriptPresentation,
 };
@@ -26,8 +33,11 @@ pub(crate) struct SessionState {
     mission: Mission,
     ring: MissionRing,
     replay: Option<RingReplay>,
-    pending: HashMap<ApprovalId, ApprovalRequest>,
-    deciding: HashSet<ApprovalId>,
+    approvals: PendingApprovalsV1,
+    attached_session: Option<SessionId>,
+    approval_replay_incomplete: bool,
+    approval_visit: Arc<CancellationToken>,
+    approval_visit_id: Option<ActionId>,
     partial: Option<PartialText>,
     running_turn: Option<TurnId>,
     context: TurnContext,
@@ -54,6 +64,7 @@ pub(crate) struct SessionState {
 pub(crate) struct SessionWorker {
     pub stop: CancellationToken,
     pub task: JoinHandle<()>,
+    pub refresh: Arc<Notify>,
 }
 
 /// The latest model round and compaction metadata for one root turn.
@@ -290,6 +301,9 @@ impl SessionState {
         #[cfg(feature = "onion")]
         self.clear_owner_status_scope();
         self.ready = false;
+        self.replay_target = None;
+        self.invalidate_approval_visit();
+        self.approval_replay_incomplete = false;
         self.granted = ClientCaps::NONE;
         self.detail = Some(detail.into());
     }
@@ -324,7 +338,12 @@ impl SessionState {
                     .head
                     .is_some_and(|head| head.generation == ack.head.generation))
                 .then(|| std::mem::take(&mut self.context));
+            let approvals = (self.attached_session.as_ref() == Some(&ack.session.session_id))
+                .then(|| std::mem::take(&mut self.approvals));
             self.reset_view();
+            if let Some(approvals) = approvals {
+                self.approvals = approvals;
+            }
             if let Some(context) = context {
                 self.context = context;
             }
@@ -332,9 +351,13 @@ impl SessionState {
             self.server_error = failure;
         }
         self.granted = ack.granted;
+        self.attached_session = Some(ack.session.session_id.clone());
+        self.approval_replay_incomplete = false;
         self.replay_target = Some(ack.head);
-        self.pending.clear();
-        self.deciding.clear();
+        self.invalidate_approval_visit();
+        self.approval_visit = Arc::new(CancellationToken::new());
+        self.approval_visit_id = Some(ActionId::new());
+        self.approvals.clear_visible();
         self.mission.set_root_state(root_state(&ack.session.state));
         self.replay = (!fresh && self.ring.mark.is_some()).then(|| RingReplay {
             head: ack.head,
@@ -366,7 +389,7 @@ impl SessionState {
 
     pub fn offline(&mut self, detail: &str) {
         self.begin_attach(detail);
-        self.deciding.clear();
+        self.approvals.clear_in_flight();
         if let Some(worker) = self.worker.take() {
             worker.stop.cancel();
             worker.task.abort();
@@ -390,8 +413,10 @@ impl SessionState {
         self.ring = MissionRing::default();
         self.replay = None;
         self.head = None;
-        self.pending.clear();
-        self.deciding.clear();
+        self.attached_session = None;
+        self.invalidate_approval_visit();
+        self.approval_replay_incomplete = false;
+        self.approvals = PendingApprovalsV1::default();
         self.partial = None;
         self.running_turn = None;
         self.context = TurnContext::default();
@@ -423,6 +448,53 @@ impl SessionState {
                 self.begin_attach("Catching up with the server");
                 return FrameAction::Reattach(Some(from));
             }
+            SessionFrame::Presence { .. }
+            | SessionFrame::ApprovalRequested(_)
+            | SessionFrame::ApprovalResolved { .. }
+                if self.attached_session.as_ref() != Some(&envelope.session_id)
+                    || self.replay_target.is_none_or(|head| head.generation != cursor.generation) =>
+            {
+                return FrameAction::Continue;
+            }
+            SessionFrame::ApprovalRequested(request) => {
+                if !self.closed {
+                    let now = jiff::Timestamp::now();
+                    if self.approvals.get(&request.id).is_some_and(|displayed| {
+                        ApprovalRequestIdentity::from_request(displayed)
+                            .is_none_or(|identity| !identity.matches(request))
+                    }) {
+                        self.approval_replay_incomplete = true;
+                        self.invalidate_approval_visit();
+                        return FrameAction::Continue;
+                    }
+                    // Pending requests have their own replay order. They do not
+                    // consume a transcript or live-event cursor.
+                    if self.approvals.observe(request.clone(), now) {
+                        self.mission.root_waiting(true);
+                    }
+                    self.last_sync_millis = Some(now.as_millisecond());
+                }
+                return FrameAction::Continue;
+            }
+            SessionFrame::ApprovalResolved { request_id, .. } => {
+                if self.approvals.resolve(request_id) {
+                    self.update_waiting_for_approval();
+                }
+                return FrameAction::Continue;
+            }
+            SessionFrame::Session(SessionEvent::SessionError { session_id, message, retryable: true })
+                if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE =>
+            {
+                if !self.closed
+                    && session_id == &envelope.session_id
+                    && self.attached_session.as_ref() == Some(session_id)
+                    && self.replay_target.is_some_and(|target| target.generation == cursor.generation)
+                {
+                    self.approval_replay_incomplete = true;
+                }
+                // A control notice does not advance the replay cursor.
+                return FrameAction::Continue;
+            }
             _ => {}
         }
 
@@ -452,17 +524,6 @@ impl SessionState {
                     (_, true) => Some("Host interrupted this session".into()),
                     _ => None,
                 };
-            }
-            SessionFrame::ApprovalRequested(request) => {
-                self.pending.insert(request.id.clone(), request.clone());
-                self.mission.root_waiting(true);
-                if self.ready {
-                    return self.refresh_transcript();
-                }
-            }
-            SessionFrame::ApprovalResolved { request_id, .. } => {
-                self.finish_decision(request_id, true);
-                self.mission.root_waiting(!self.pending.is_empty());
             }
             SessionFrame::Snapshot {
                 turn_id,
@@ -532,6 +593,9 @@ impl SessionState {
                 #[cfg(feature = "onion")]
                 self.clear_owner_status_scope();
                 self.closed = true;
+                self.invalidate_approval_visit();
+                self.approvals.clear_visible();
+                self.approval_replay_incomplete = false;
                 self.running_turn = None;
                 return FrameAction::Closed;
             }
@@ -555,6 +619,13 @@ impl SessionState {
         self.begin_attach("Synchronizing the session transcript");
         self.retain_context_on_refresh = true;
         FrameAction::RefreshTranscript
+    }
+
+    fn request_approval_refresh(&mut self) {
+        self.refresh_transcript();
+        if let Some(worker) = &self.worker {
+            worker.refresh.notify_one();
+        }
     }
 
     /// Decide how `envelope` reaches the mission view; during a ring replay
@@ -834,7 +905,7 @@ impl SessionState {
     }
 
     pub fn can_approve(&self) -> bool {
-        self.ready && self.granted.approve && !self.closed
+        self.ready && self.granted.approve && !self.closed && !self.approval_replay_incomplete
     }
 
     /// An exact ready view. Cancels even if the same worker starts replay
@@ -892,29 +963,93 @@ impl SessionState {
         &mut self,
         id: &ApprovalId,
         decision: ReviewDecision,
-    ) -> Result<(), MobileError> {
+        has_payload: bool,
+    ) -> Result<ApprovalResponseAttempt, MobileError> {
         self.require_live()?;
         if !self.can_approve() {
             return Err(MobileError::Denied {
                 detail: "This device is not allowed to resolve approvals".into(),
             });
         }
-        let valid = self.pending.get(id).is_some_and(|request| {
-            request.timeout_at > jiff::Timestamp::now() && request.decisions.contains(&decision)
-        });
-        if !valid || !self.deciding.insert(id.clone()) {
-            return Err(MobileError::Denied {
+        self.approvals
+            .begin_response(id, decision, has_payload, jiff::Timestamp::now())
+            .ok_or_else(|| MobileError::Denied {
                 detail: "Approval is no longer pending or the decision is unavailable".into(),
-            });
-        }
-        Ok(())
+            })
     }
 
-    pub fn finish_decision(&mut self, id: &ApprovalId, remove: bool) {
-        self.deciding.remove(id);
-        if remove {
-            self.pending.remove(id);
+    pub(crate) fn pin_approval_visit(
+        &self,
+        id: &ApprovalId,
+        decision: ReviewDecision,
+        has_payload: bool,
+        expected_visit: &str,
+    ) -> Result<Arc<CancellationToken>, MobileError> {
+        self.require_live()?;
+        if self.approval_visit_id.as_ref().map(ActionId::as_str) != Some(expected_visit) {
+            return Err(MobileError::Denied {
+                detail: "The attachment changed. Select the approval again.".into(),
+            });
         }
+        if self.can_approve() && self.approvals.get(id).is_some_and(|request| {
+            allows_response(request, decision, has_payload, jiff::Timestamp::now())
+        }) && !self.approvals.is_deciding(id) {
+            return Ok(self.approval_visit.clone());
+        }
+        Err(MobileError::Denied {
+            detail: "Approval is no longer pending or the decision is unavailable".into(),
+        })
+    }
+
+    fn invalidate_approval_visit(&mut self) {
+        self.approval_visit.cancel();
+        self.approval_visit_id = None;
+    }
+
+    pub(crate) fn approval_visit(&self) -> &Arc<CancellationToken> {
+        &self.approval_visit
+    }
+
+    pub(crate) fn approval_request(&self, id: &ApprovalId) -> Option<&ApprovalRequest> {
+        self.approvals.get(id)
+    }
+
+    pub(crate) fn release_decision(&mut self, id: &ApprovalId, attempt: &ApprovalResponseAttempt) {
+        self.approvals.release_attempt(id, attempt);
+    }
+
+    pub(crate) fn reconcile_confirmed_approval(
+        &mut self,
+        session: &SessionId,
+        request: ApprovalRequestIdentity,
+    ) {
+        if !self.closed && self.attached_session.as_ref() == Some(session)
+            && self.approvals.resolve_confirmed(request)
+        {
+            self.update_waiting_for_approval();
+        }
+    }
+
+    pub(crate) fn reconcile_uncertain_approval(
+        &mut self,
+        session: &SessionId,
+        request: &ApprovalRequestIdentity,
+    ) {
+        if self.closed || self.attached_session.as_ref() != Some(session) {
+            return;
+        }
+        match self.approvals.get(request.id()) {
+            Some(active) if active.is_expired(jiff::Timestamp::now()) || !request.matches(active) => {
+                return;
+            }
+            None if self.ready && !self.approval_replay_incomplete => return,
+            _ => {}
+        }
+        self.request_approval_refresh();
+    }
+
+    fn update_waiting_for_approval(&mut self) {
+        self.mission.root_waiting(self.approvals.live(jiff::Timestamp::now()).next().is_some());
     }
 
     /// A ready/current session attachment, not a cloned transcript tail.
@@ -933,19 +1068,26 @@ impl SessionState {
         let online = connected && self.ready;
         let running_turn_id = self.running_turn_id().map(ToString::to_string);
         let now = jiff::Timestamp::now();
-        let mut approvals: Vec<_> = self
-            .pending
-            .values()
-            .filter(|request| request.timeout_at > now && !self.deciding.contains(&request.id))
-            .collect();
+        let mut approvals: Vec<_> = self.approvals.live(now).collect();
         approvals.sort_by_key(|request| (request.requested_at, request.id.as_str()));
+        let mut agents = self.mission.agents();
+        if !approvals.is_empty()
+            && let Some(root) = agents.iter_mut().find(|agent| agent.id == crate::mission::ROOT_ID)
+            && root.state == MobileAgentState::Running
+        {
+            root.state = MobileAgentState::Waiting;
+        }
         SessionSnapshot {
             session_id: session.to_string(),
             head: self.head.map(Into::into),
             online,
             can_submit: online && self.can_submit(),
             can_approve: online && self.can_approve(),
-            can_interrupt: online && self.can_submit() && running_turn_id.is_some() && self.pending.is_empty(),
+            approval_visit: self.approval_visit_id.as_ref()
+                .filter(|_| online && !self.closed)
+                .map(ToString::to_string),
+            can_interrupt: online && self.can_submit() && running_turn_id.is_some()
+                && approvals.is_empty() && !self.approval_replay_incomplete,
             running_turn_id,
             last_turn_interrupted: self.last_turn_aborted || self.restart_hint,
             turn_context: (online && !self.closed)
@@ -962,13 +1104,16 @@ impl SessionState {
                 .clone()
                 .or_else(|| self.view.last_failure().map(str::to_owned)),
             last_sync_millis: self.last_sync_millis,
-            detail: self.detail.clone().or_else(|| {
-                self.restart_hint.then(|| {
-                    "Unterbrochen durch Neustart – die letzte Antwort fehlt, du kannst weiterschreiben"
-                        .to_owned()
-                })
-            }),
-            agents: self.mission.agents(),
+            detail: (self.ready && self.approval_replay_incomplete)
+                .then(|| APPROVAL_REPLAY_INCOMPLETE_NOTICE.to_owned())
+                .or_else(|| self.detail.clone())
+                .or_else(|| {
+                    self.restart_hint.then(|| {
+                        "Unterbrochen durch Neustart – die letzte Antwort fehlt, du kannst weiterschreiben"
+                            .to_owned()
+                    })
+                }),
+            agents,
             jobs: self.mission.jobs(),
             reasoning: self.mission.reasoning(),
             finished: self.mission.finished(),
@@ -1061,7 +1206,22 @@ fn project_entry(entry: &harw_mobile_core::Entry) -> TranscriptEntry {
 }
 
 fn project_approval(request: &ApprovalRequest) -> MobileApproval {
+    let question_arguments = request.kind.question_arguments();
+    let questions = question_arguments
+        .and_then(|arguments| arguments.get("questions"))
+        .and_then(serde_json::Value::as_array)
+        .filter(|questions| (1..=4).contains(&questions.len()))
+        .and_then(|questions| {
+            questions.iter().map(|question| {
+                let question: MobileApprovalQuestion = serde_json::from_value(question.clone()).ok()?;
+                (2..=4).contains(&question.options.len()).then_some(question)
+            }).collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or_default();
     MobileApproval {
+        is_question: question_arguments.is_some(),
+        details: approval_details(&request.kind),
+        questions,
         id: request.id.to_string(),
         summary: request.summary.clone(),
         risk: match request.risk {
@@ -1078,6 +1238,31 @@ fn project_approval(request: &ApprovalRequest) -> MobileApproval {
             .map(|decision| (*decision).into())
             .collect(),
     }
+}
+
+fn approval_details(kind: &harw_protocol::ApprovalKind) -> Option<String> {
+    use harw_protocol::ApprovalKind;
+    const MAX_DETAILS_CHARS: usize = 8_000;
+    if kind.question_arguments().is_some() {
+        return None;
+    }
+    let details = match kind {
+        ApprovalKind::DynamicTool { arguments, .. } => serde_json::to_string_pretty(arguments).ok()?,
+        ApprovalKind::Exec { command, cwd, reasoning, .. } => {
+            let command = serde_json::to_string(command).ok()?;
+            format!("{command}\n{cwd}\n{}", reasoning.as_deref().unwrap_or_default())
+        }
+        ApprovalKind::Patch { changes, .. } => {
+            let files = changes.iter().collect::<std::collections::BTreeMap<_, _>>();
+            serde_json::to_string_pretty(&files).ok()?
+        }
+    };
+    let mut chars = details.chars();
+    let mut visible: String = chars.by_ref().take(MAX_DETAILS_CHARS).collect();
+    if chars.next().is_some() {
+        visible.push_str("\n…");
+    }
+    Some(visible)
 }
 
 impl From<ReviewDecision> for ApprovalDecision {
@@ -1124,10 +1309,11 @@ impl From<SessionSummary> for MobileSession {
 
 #[cfg(test)]
 mod tests {
+    use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
     use harw_protocol::session_wire::{
         AttachAck, ClientCaps, Cursor, FrameEnvelope, HostedState, SessionSummary,
     };
-    use harw_protocol::{SessionFrame, TurnEvent};
+    use harw_protocol::{SessionEvent, SessionFrame, TurnEvent};
     use harw_types::{SessionId, ThreadId, ToolCallId, TurnId};
 
     use super::SessionState;
@@ -1301,6 +1487,100 @@ mod tests {
 
     fn snapshot(state: &SessionState) -> crate::SessionSnapshot {
         state.snapshot(&SessionId::from_str("s1"), true)
+    }
+
+    #[test]
+    fn a_replayed_question_requires_the_new_visit_even_at_the_same_head() -> TestResult {
+        use harw_protocol::{ApprovalKind, ApprovalRequest};
+        use harw_types::{ApprovalId, ReviewDecision, RiskLevel, WorkId};
+
+        let mut state = SessionState::default();
+        let mut attachment = ack(HostedState::WaitingForApproval, at(0));
+        attachment.granted.approve = true;
+        let requested_at = jiff::Timestamp::now();
+        let request = ApprovalRequest {
+            id: ApprovalId::from_str("same-question"),
+            work_id: WorkId::new(),
+            kind: ApprovalKind::DynamicTool {
+                turn_id: TurnId::from_str("t1"),
+                tool_name: "ask_user".into(),
+                arguments: serde_json::json!({"questions": [{
+                    "question": "Which branch?", "header": "Branches", "multi_select": true,
+                    "options": [{"label":"main"}, {"label":"release","description":"Stable"}]
+                }]}),
+            },
+            summary: "Choose branches".into(),
+            risk: RiskLevel::Low,
+            requested_at,
+            timeout_at: ApprovalRequest::default_timeout_at(requested_at),
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        };
+        state.attached(&attachment, true);
+        feed(&mut state, 9, SessionFrame::ApprovalRequested(request.clone()));
+        assert!(state.head.is_none());
+        feed(&mut state, 0, presence());
+        let first = snapshot(&state);
+        let shown = first.approvals.first().ok_or("question not projected")?;
+        assert!(shown.is_question);
+        let form = shown.questions.first().ok_or("structured form not projected")?;
+        assert!(form.multi_select);
+        assert_eq!(form.options[1].description.as_deref(), Some("Stable"));
+        let first_id = first.approval_visit.ok_or("first visit missing")?;
+        let first_visit = state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &first_id)?;
+
+        state.recover_stream();
+        assert!(first_visit.is_cancelled());
+        assert!(snapshot(&state).approval_visit.is_none());
+        state.attached(&attachment, false);
+        feed(&mut state, 0, SessionFrame::ApprovalRequested(request.clone()));
+        feed(&mut state, 0, presence());
+        let current_id = snapshot(&state).approval_visit.ok_or("current visit missing")?;
+        assert_ne!(first_id, current_id);
+        assert!(state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &first_id).is_err());
+        assert!(state.pin_approval_visit(&request.id, ReviewDecision::Approved, false, &current_id).is_err());
+        let current = state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &current_id)?;
+        assert!(!current.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_approval_roster_survives_presence_but_clears_on_fresh_replay() {
+        let mut state = SessionState::default();
+        let mut attachment = ack(HostedState::Running, at(0));
+        attachment.granted.approve = true;
+        state.attached(&attachment, true);
+        let notice = |target: &str| SessionFrame::Session(SessionEvent::SessionError {
+            session_id: SessionId::from_str(target),
+            message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.into(),
+            retryable: true,
+        });
+
+        state.observe(&FrameEnvelope {
+            session_id: SessionId::from_str("foreign"),
+            cursor: at(0),
+            frame: notice("foreign"),
+        });
+        state.observe(&FrameEnvelope {
+            session_id: SessionId::from_str("s1"),
+            cursor: Cursor::start(at(0).generation + 1),
+            frame: notice("s1"),
+        });
+        assert!(!state.approval_replay_incomplete);
+        feed(&mut state, 9, notice("s1"));
+        assert!(state.head.is_none());
+        feed(&mut state, 0, presence());
+        let incomplete = snapshot(&state);
+        assert!(incomplete.online);
+        assert!(!incomplete.can_approve);
+        assert_eq!(incomplete.detail.as_deref(), Some(APPROVAL_REPLAY_INCOMPLETE_NOTICE));
+        assert!(incomplete.last_failure.is_none());
+
+        state.begin_attach("Reconnecting");
+        state.attached(&attachment, false);
+        feed(&mut state, 0, presence());
+        let complete = snapshot(&state);
+        assert!(complete.can_approve);
+        assert_ne!(complete.detail.as_deref(), Some(APPROVAL_REPLAY_INCOMPLETE_NOTICE));
     }
 
     #[test]
@@ -1482,7 +1762,11 @@ mod tests {
         let current_id = current.id();
         let stop = tokio_util::sync::CancellationToken::new();
         let state = SessionState {
-            worker: Some(super::SessionWorker { stop: stop.clone(), task: current }),
+            worker: Some(super::SessionWorker {
+                stop: stop.clone(),
+                task: current,
+                refresh: std::sync::Arc::new(tokio::sync::Notify::new()),
+            }),
             ..SessionState::default()
         };
         assert!(!state.owns_worker(previous.id()));
