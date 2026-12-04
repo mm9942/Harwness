@@ -208,7 +208,8 @@ pub fn build_recent_dream_context(transcript_root: &Path) -> Result<String, Stri
                 harw_core::ModelMessage::User { text, .. } => ("Nutzerin", text),
                 harw_core::ModelMessage::Assistant { text } => ("Assistent", text),
                 harw_core::ModelMessage::ToolCall { .. }
-                | harw_core::ModelMessage::ToolResult { .. } => continue,
+                | harw_core::ModelMessage::ToolResult { .. }
+                | harw_core::ModelMessage::BackgroundData { .. } => continue,
             };
             // Geheimnisse schwärzen, bevor Transkripttext ein Modell erreicht.
             let text = harw_memory::facts::redact(&text);

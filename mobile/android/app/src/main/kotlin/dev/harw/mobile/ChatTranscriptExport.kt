@@ -48,7 +48,7 @@ internal sealed interface ChatTranscriptText {
     data object TooLarge : ChatTranscriptText
 }
 
-/** Export precisely the bound, visible user and agent entries, never internal frames or media references. */
+/** Export bound conversation text and visible background notices. */
 internal fun renderChatTranscript(
     entries: List<TranscriptEntry>,
     userLabel: String,
@@ -60,6 +60,7 @@ internal fun renderChatTranscript(
         val label = when (entry.kind) {
             TranscriptKind.USER -> userLabel
             TranscriptKind.ASSISTANT -> agentLabel
+            TranscriptKind.NOTICE -> "Hintergrundmeldung"
             else -> continue
         }
         if (entry.kind == TranscriptKind.USER && !isDurableRewriteItemId(entry.id)) continue

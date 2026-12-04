@@ -10,6 +10,7 @@ pub mod approvals;
 pub mod cloud_files;
 pub mod cloud_library;
 pub mod dod;
+pub mod e2ee;
 pub mod events;
 pub mod items;
 pub mod media;

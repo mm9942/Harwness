@@ -689,14 +689,7 @@ fn excerpt_label(skill: &str, section: Option<&str>) -> String {
 }
 
 fn item_id(item: &TurnItem) -> &ItemId {
-    match item {
-        TurnItem::UserMessage(item) => &item.id,
-        TurnItem::AssistantMessage(item) => &item.id,
-        TurnItem::ToolCall(item) => &item.id,
-        TurnItem::ToolResult(item) => &item.id,
-        TurnItem::Reasoning(item) => &item.id,
-        TurnItem::Error(item) => &item.id,
-    }
+    item.id()
 }
 
 impl SkillInjector {
@@ -1640,7 +1633,8 @@ fn collect_events(items: &[TurnItem], seen_tools: &mut BTreeSet<String>) -> Vec<
                     events.push(OwnedEvent::Output { tool, text });
                 }
             }
-            TurnItem::AssistantMessage(_) | TurnItem::Reasoning(_) | TurnItem::Error(_) => {}
+            TurnItem::AssistantMessage(_) | TurnItem::Reasoning(_) | TurnItem::Error(_)
+            | TurnItem::BackgroundResult(_) => {}
         }
     }
     events

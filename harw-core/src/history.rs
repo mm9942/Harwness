@@ -22,6 +22,8 @@ pub enum ModelMessage {
         /// `data: None` so an adapter can say so instead of dropping it.
         images: Vec<crate::media::ModelImage>,
     },
+    /// Previously committed, guarded background data independent of user input.
+    BackgroundData { text: String },
     Assistant {
         text: String,
     },
@@ -384,8 +386,15 @@ impl ConversationHistory {
                 });
                 true
             }
-            TurnItem::ToolCall(_) | TurnItem::Reasoning(_) | TurnItem::Error(_) => false,
+            TurnItem::ToolCall(_) | TurnItem::Reasoning(_) | TurnItem::Error(_)
+            | TurnItem::BackgroundResult(_) => false,
         }
+    }
+
+    /// Verify and render one immutable result as guarded Data at the provider boundary.
+    #[must_use]
+    pub fn render_background_data(item: &harw_protocol::items::BackgroundResultItem) -> Option<String> {
+        item.result.is_valid().then(|| crate::context_budget::background_result_data(item.result.body()))
     }
 
     /// Projiziert den Verlauf auf die provider-neutrale [`ModelMessage`]-Sicht.
@@ -437,6 +446,11 @@ impl ConversationHistory {
                         })
                         .collect(),
                 }),
+                TurnItem::BackgroundResult(row) => {
+                    if let Some(text) = Self::render_background_data(row) {
+                        out.push(ModelMessage::BackgroundData { text });
+                    }
+                }
                 TurnItem::AssistantMessage(m) => out.push(ModelMessage::Assistant {
                     text: flatten_content(&m.content),
                 }),
@@ -1133,6 +1147,7 @@ mod tests {
     fn signature(item: &TurnItem) -> &'static str {
         match item {
             TurnItem::UserMessage(_) => "user",
+            TurnItem::BackgroundResult(_) => "background_result",
             TurnItem::AssistantMessage(_) => "assistant",
             TurnItem::ToolCall(_) => "call",
             TurnItem::ToolResult(_) => "result",
@@ -1946,3 +1961,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod background_result_tests;

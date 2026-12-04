@@ -49,9 +49,10 @@ use harw_extension_api::ExtFuture;
 use harw_protocol::AgentOrchestrationEvent;
 use harw_protocol::items::{ResultTrust, ToolCallResult, ToolResultItem, TurnItem};
 use harw_session_store::title_seed::{self, TitleSeedLocation};
-use harw_session_store::{RecordKind, SessionPurpose, TranscriptStore};
+use harw_session_store::{RecordKind, SessionPurpose, SessionStoreError, TranscriptStore};
 use harw_tools::ToolName;
-use harw_types::{ItemId, SessionId, ThreadRef, TokenUsage, ToolCallId, TurnId};
+use harw_types::background_result::BackgroundSource;
+use harw_types::{ContentDigest, ItemId, SessionId, ThreadRef, TokenUsage, ToolCallId, TurnId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -562,6 +563,24 @@ pub trait StateStore: Send + Sync {
         item: &'a TurnItem,
     ) -> ExtFuture<'a, StateStoreResult<()>>;
 
+    fn save_background_result<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        item: &'a TurnItem,
+    ) -> ExtFuture<'a, StateStoreResult<bool>> {
+        Box::pin(async move {
+            validate_background_recipient(sid, item)?;
+            if harw_protocol::e2ee::child_info::is_sealed_child_info_id(item.id()) {
+                return Err(SessionStoreError::CorruptRecord {
+                    detail: "sealed information requires a durable archive".into(),
+                }
+                .into());
+            }
+            self.save_turn(sid, item).await?;
+            Ok(true)
+        })
+    }
+
     /// Host-only evidence admission; ordinary StateStore implementations do not track title inputs.
     fn begin_title_seed<'a>(
         &'a self, _sid: &'a SessionId, _turn: &'a TurnId, _human: bool, _preceding_users: usize,
@@ -607,6 +626,18 @@ pub trait StateStore: Send + Sync {
         _sid: &SessionId,
     ) -> Option<(std::path::PathBuf, ThreadRef)> {
         None
+    }
+
+    /// Confirm the exact historical child information item in a durable
+    /// archive. In-memory history and stores without evidence cannot attest it.
+    fn has_archived_child_info<'a>(
+        &'a self,
+        _parent: &'a SessionId,
+        _child: &'a SessionId,
+        _id: &'a ItemId,
+        _expected_digest: ContentDigest,
+    ) -> ExtFuture<'a, StateStoreResult<bool>> {
+        Box::pin(async { Ok(false) })
     }
 
     /// Lädt den vollständigen Verlauf einer Session.
@@ -850,6 +881,104 @@ fn recovered_next_sequence(store: &TranscriptStore, sid: &SessionId) -> StateSto
     }
 }
 
+const MAX_CHILD_INFO_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn validate_background_recipient(session: &SessionId, item: &TurnItem) -> StateStoreResult<()> {
+    if matches!(item, TurnItem::BackgroundResult(item) if !item.result.valid_for(session)) {
+        return Err(SessionStoreError::CorruptRecord {
+            detail: "background result does not match its recipient".into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn scan_archived_child_info(
+    records: impl Iterator<
+        Item = harw_session_store::SessionStoreResult<harw_session_store::TranscriptRecord>,
+    >,
+    parent: &SessionId,
+    thread: &ThreadRef,
+    child: &SessionId,
+    id: &ItemId,
+    expected_digest: ContentDigest,
+) -> StateStoreResult<(bool, u64)> {
+    const MAX_RECORDS: usize = 100_000;
+    let invalid = || SessionStoreError::CorruptRecord {
+        detail: "invalid or over-limit child information archive".into(),
+    };
+    let mut matched = false;
+    let mut next_sequence = 0;
+    let mut total_items = 0;
+    let mut replacement: Option<(usize, usize)> = None;
+    for (position, record) in records.enumerate() {
+        let record = record?;
+        if position >= MAX_RECORDS
+            || record.sequence != position as u64
+            || &record.session_id != parent
+            || &record.thread != thread
+        {
+            return Err(invalid().into());
+        }
+        next_sequence = record.sequence + 1;
+        let marker = (record.kind == RecordKind::Lifecycle)
+            .then(|| {
+                record
+                    .payload
+                    .get("marker")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .flatten();
+        match marker {
+            Some("history_replace_started") => {
+                let expected = record
+                    .payload
+                    .get("item_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|count| usize::try_from(count).ok())
+                    .filter(|count| *count <= MAX_RECORDS)
+                    .ok_or_else(invalid)?;
+                if replacement.replace((total_items, expected)).is_some() {
+                    return Err(invalid().into());
+                }
+            }
+            Some(HISTORY_REPLACED_MARKER) => {
+                let count = history_replaced_item_count(&record.payload).ok_or_else(invalid)?;
+                let complete = match replacement.take() {
+                    Some((before, expected)) => count == expected && total_items - before == count,
+                    None => count <= total_items,
+                };
+                if !complete {
+                    return Err(invalid().into());
+                }
+            }
+            _ if record.kind == RecordKind::Item => {
+                total_items += 1;
+                let item: TurnItem =
+                    serde_json::from_value(record.payload).map_err(SessionStoreError::from)?;
+                if item.id() == id {
+                    let exact = matches!(item, TurnItem::BackgroundResult(item)
+                        if item.result.valid_for(parent)
+                            && item.result.digest() == expected_digest
+                            && matches!(item.result.source(), BackgroundSource::ChildMessage {
+                                child: source, question: false,
+                            } if source == child));
+                    if !exact {
+                        return Err(invalid().into());
+                    }
+                    matched = true;
+                }
+            }
+            _ if replacement.is_some() => return Err(invalid().into()),
+            _ => {}
+        }
+    }
+    if replacement.is_some() {
+        return Err(invalid().into());
+    }
+    Ok((matched, next_sequence))
+}
+
 /// Durable [`StateStore`] backed by a [`TranscriptStore`].
 ///
 /// A caller supplies both the transcript store and the deterministic
@@ -941,7 +1070,9 @@ impl TranscriptStateStore {
                 Ok(location) => location,
                 Err(error) => {
                     slot.committed_next.store(0, Ordering::Release);
-                    // An append can fail after reaching disk. Rehydrate before certifying any count.
+                    // An append can fail after reaching disk. Rehydrate before reusing a
+                    // sequence or certifying any count.
+                    *writer_next = None;
                     slot.title_users_plus_one.store(0, Ordering::Release);
                     return Err(error.into());
                 }
@@ -961,6 +1092,43 @@ impl TranscriptStateStore {
 }
 
 impl StateStore for TranscriptStateStore {
+    fn has_archived_child_info<'a>(
+        &'a self,
+        parent: &'a SessionId,
+        child: &'a SessionId,
+        id: &'a ItemId,
+        expected_digest: ContentDigest,
+    ) -> ExtFuture<'a, StateStoreResult<bool>> {
+        if !harw_protocol::e2ee::child_info::is_sealed_child_info_id(id) {
+            return Box::pin(async { Ok(false) });
+        }
+        let store = Arc::clone(&self.transcript_store);
+        let thread = (self.thread_for_session)(parent);
+        let (parent, child, id) = (parent.clone(), child.clone(), id.clone());
+        Box::pin(run_blocking("transcript_archived_child_info", move || {
+            let mut reader = match store.snapshot_reader(&parent, MAX_CHILD_INFO_ARCHIVE_BYTES) {
+                Ok(reader) => reader,
+                Err(SessionStoreError::NotFound { .. }) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            let (matched, _) = scan_archived_child_info(
+                &mut reader,
+                &parent,
+                &thread,
+                &child,
+                &id,
+                expected_digest,
+            )?;
+            if !matched {
+                return Ok(false);
+            }
+            if !store.confirm_snapshot_durable(&parent, &reader)? {
+                return Err(SessionStoreError::LockContended { session: parent }.into());
+            }
+            Ok(true)
+        }))
+    }
+
     fn begin_title_seed<'a>(
         &'a self, sid: &'a SessionId, turn: &'a TurnId, human: bool, preceding_users: usize,
     ) -> ExtFuture<'a, StateStoreResult<bool>> {
@@ -989,6 +1157,11 @@ impl StateStore for TranscriptStateStore {
         &'a self, sid: &'a SessionId, item: &'a TurnItem,
     ) -> ExtFuture<'a, StateStoreResult<Option<TitleSeedLocation>>> {
         Box::pin(async move {
+            validate_background_recipient(sid, item)?;
+            if harw_protocol::e2ee::child_info::is_sealed_child_info_id(item.id()) {
+                self.save_turn(sid, item).await?;
+                return Ok(None);
+            }
             let payload = serde_json::to_value(item).map_err(harw_session_store::SessionStoreError::from)?;
             self.append_record_inner(sid, RecordKind::Item, payload, true).await
         })
@@ -1194,10 +1367,111 @@ impl StateStore for TranscriptStateStore {
         sid: &'a SessionId,
         item: &'a TurnItem,
     ) -> ExtFuture<'a, StateStoreResult<()>> {
+        Box::pin(async move { self.save_background_result(sid, item).await.map(|_| ()) })
+    }
+
+    fn save_background_result<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        item: &'a TurnItem,
+    ) -> ExtFuture<'a, StateStoreResult<bool>> {
         Box::pin(async move {
-            let payload =
-                serde_json::to_value(item).map_err(harw_session_store::SessionStoreError::from)?;
-            self.append_record(sid, RecordKind::Item, payload).await
+            validate_background_recipient(sid, item)?;
+            let payload = serde_json::to_value(item).map_err(SessionStoreError::from)?;
+            if !harw_protocol::e2ee::child_info::is_sealed_child_info_id(item.id()) {
+                self.append_record(sid, RecordKind::Item, payload).await?;
+                return Ok(true);
+            }
+            let TurnItem::BackgroundResult(info) = item else {
+                return Err(SessionStoreError::CorruptRecord {
+                    detail: "sealed information ID used by an unrelated item".into(),
+                }
+                .into());
+            };
+            let BackgroundSource::ChildMessage {
+                child,
+                question: false,
+            } = info.result.source()
+            else {
+                return Err(SessionStoreError::CorruptRecord {
+                    detail: "sealed information ID used by an unrelated producer".into(),
+                }
+                .into());
+            };
+            let slot = self.session_slot(sid)?;
+            let archive = Arc::clone(&self.transcript_store);
+            let thread = (self.thread_for_session)(sid);
+            let purpose = self.creation_purpose;
+            let (sid, child, id, digest) = (
+                sid.clone(),
+                child.clone(),
+                info.result.id().clone(),
+                info.result.digest(),
+            );
+            run_blocking("transcript_append_child_info_once", move || {
+                let mut writer_next = lock_state(&slot.next, "transcript_append_child_info_once")?;
+                if writer_next.is_none()
+                    && let Some(purpose) = purpose
+                {
+                    archive.ensure_session_purpose(&sid, &thread, purpose)?;
+                }
+                let mut snapshot = match archive.snapshot_reader(&sid, MAX_CHILD_INFO_ARCHIVE_BYTES)
+                {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(SessionStoreError::NotFound { .. }) => None,
+                    Err(error) => return Err(error.into()),
+                };
+                let (matched, sequence) = match snapshot.as_mut() {
+                    Some(snapshot) => {
+                        scan_archived_child_info(snapshot, &sid, &thread, &child, &id, digest)?
+                    }
+                    None => (false, 0),
+                };
+                if matched {
+                    let snapshot =
+                        snapshot
+                            .as_ref()
+                            .ok_or_else(|| SessionStoreError::CorruptRecord {
+                                detail: "sealed information proof has no archive snapshot".into(),
+                            })?;
+                    if !archive.confirm_snapshot_durable(&sid, snapshot)? {
+                        return Err(SessionStoreError::LockContended { session: sid }.into());
+                    }
+                    if *writer_next != Some(sequence) {
+                        slot.title_users_plus_one.store(0, Ordering::Release);
+                    }
+                    *writer_next = Some(sequence);
+                    slot.committed_next.store(sequence, Ordering::Release);
+                    return Ok(false);
+                }
+                let next =
+                    sequence
+                        .checked_add(1)
+                        .ok_or_else(|| StateStoreError::SequenceExhausted {
+                            session: sid.clone(),
+                        })?;
+                let record = harw_session_store::TranscriptRecord::new(
+                    sid,
+                    thread,
+                    sequence,
+                    jiff::Timestamp::now(),
+                    RecordKind::Item,
+                    payload,
+                );
+                if let Err(error) = archive.append_after_snapshot(&record, snapshot.as_ref()) {
+                    *writer_next = None;
+                    slot.committed_next.store(0, Ordering::Release);
+                    slot.title_users_plus_one.store(0, Ordering::Release);
+                    return Err(error.into());
+                }
+                if *writer_next != Some(sequence) {
+                    slot.title_users_plus_one.store(0, Ordering::Release);
+                }
+                *writer_next = Some(next);
+                slot.committed_next.store(next, Ordering::Release);
+                Ok(true)
+            })
+            .await
         })
     }
 
@@ -1234,6 +1508,7 @@ impl StateStore for TranscriptStateStore {
             }
             payloads.push((RecordKind::Lifecycle, start));
             for item in history.items() {
+                validate_background_recipient(&sid, item)?;
                 let payload = serde_json::to_value(item)
                     .map_err(harw_session_store::SessionStoreError::from)?;
                 payloads.push((RecordKind::Item, payload));
@@ -1671,6 +1946,126 @@ mod tests {
             message: message.to_owned(),
             retryable: false,
         })
+    }
+
+    #[tokio::test]
+    async fn child_information_receipt_uses_committed_archive_after_reopen_and_compaction()
+    -> TestResult {
+        use harw_protocol::{e2ee::child_info::SealedChildInfo, items::BackgroundResultItem};
+        use harw_session_store::TranscriptRecord;
+        use harw_types::background_result::BackgroundResult;
+
+        let directory = tempfile::tempdir().map_err(ctx("transcript dir"))?;
+        let archive = || TranscriptStore::new(directory.path());
+        let parent = SessionId::new();
+        let child = SessionId::new();
+        let info = SealedChildInfo::new([7; 16], "a result from the child")
+            .map_err(|_| TestError::Missing("sealed child information"))?;
+        let id = info
+            .delivery_id(&child, &parent)
+            .map_err(|_| TestError::Missing("sealed information identity"))?;
+        let result = BackgroundResult::capture_with_id(
+            id,
+            parent.clone(),
+            BackgroundSource::ChildMessage {
+                child: child.clone(),
+                question: false,
+            },
+            info.text().to_owned(),
+        )
+        .ok_or(TestError::Missing("child information result"))?;
+        let item = TurnItem::BackgroundResult(BackgroundResultItem {
+            turn: TurnId::new(),
+            result: result.clone(),
+        });
+        let store = TranscriptStateStore::new(archive(), transcript_thread);
+        assert!(
+            !store
+                .has_archived_child_info(&parent, &child, result.id(), result.digest())
+                .await?
+        );
+        assert!(store.save_background_result(&parent, &item).await?);
+        store
+            .save_history(&parent, &ConversationHistory::new())
+            .await?;
+        drop(store);
+
+        let reopened = TranscriptStateStore::new(archive(), transcript_thread);
+        assert!(reopened.load_history(&parent).await?.items().is_empty());
+        assert!(
+            reopened
+                .has_archived_child_info(&parent, &child, result.id(), result.digest())
+                .await?
+        );
+        assert!(
+            reopened
+                .has_archived_child_info(
+                    &parent,
+                    &child,
+                    result.id(),
+                    ContentDigest::of(b"wrong result"),
+                )
+                .await
+                .is_err()
+        );
+
+        let retry = TurnItem::BackgroundResult(BackgroundResultItem {
+            turn: TurnId::new(),
+            result: result.clone(),
+        });
+        let sequence_before_retry = recovered_next_sequence(&archive(), &parent)?;
+        assert!(!reopened.save_background_result(&parent, &retry).await?);
+        assert!(reopened.load_history(&parent).await?.items().is_empty());
+        let changed = BackgroundResult::capture_with_id(
+            result.id().clone(),
+            parent.clone(),
+            result.source().clone(),
+            "replacement text".to_owned(),
+        )
+        .ok_or(TestError::Missing("conflicting child information"))?;
+        let changed = TurnItem::BackgroundResult(BackgroundResultItem {
+            turn: TurnId::new(),
+            result: changed,
+        });
+        assert!(
+            reopened
+                .save_background_result(&parent, &changed)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            recovered_next_sequence(&archive(), &parent)?,
+            sequence_before_retry
+        );
+
+        let archive = archive();
+        let sequence = recovered_next_sequence(&archive, &parent)?;
+        let thread = transcript_thread(&parent);
+        archive.append_group(&[
+            TranscriptRecord::new(
+                parent.clone(),
+                thread.clone(),
+                sequence,
+                jiff::Timestamp::now(),
+                RecordKind::Lifecycle,
+                serde_json::json!({"marker": "history_replace_started", "item_count": 1}),
+            ),
+            TranscriptRecord::new(
+                parent.clone(),
+                thread,
+                sequence + 1,
+                jiff::Timestamp::now(),
+                RecordKind::Item,
+                serde_json::to_value(&item)?,
+            ),
+        ])?;
+        assert!(
+            reopened
+                .has_archived_child_info(&parent, &child, result.id(), result.digest())
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 
     #[tokio::test]

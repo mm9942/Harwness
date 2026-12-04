@@ -497,6 +497,7 @@
 //!   Reserve.
 //!
 mod api;
+mod background_results;
 mod completion;
 mod control;
 mod delegation;
@@ -511,6 +512,7 @@ pub use control::{
 };
 pub use delegation::{AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, HANDOFF_DESCRIPTION_CHARS};
 pub(crate) use delegation::generated_delegation_tool_available;
+use background_results::persist_background_results;
 use completion::{ModelStopOutcome, cancel_turn, cancel_turn_with_pending_calls, finish_model_stop, skip_calls_over_tool_budget};
 use delegation::*;
 use dispatch::{ParallelOutcome, admit_tool_call, try_execute_parallel_calls};
@@ -761,61 +763,6 @@ fn delegation_targets_fragment(
 /// Hintergrund-Kinder sieht (kein Modellaufruf, keine Tokens).
 const BACKGROUND_RESULT_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Legt die Abschlussmeldungen der Hintergrund-Kinder dieser Sitzung als
-/// Nutzer-Nachricht in den Verlauf.
-///
-/// # Description
-/// Nur für Kind-Sitzungen (Orchestratoren unter der UIA): die UIA-Wurzel
-/// holt ihre Meldungen über die TUI (Auto-Turn). Früher blieben die
-/// Meldungen der Enkel im Register liegen — ein Orchestrator-Kind erfuhr nie,
-/// was seine Hintergrund-Kinder geliefert hatten.
-///
-/// Zustellung genau einmal: die Meldungen werden nur gelesen, in den Verlauf
-/// gelegt und erst **nach** erfolgreichem Persistieren bestätigt. Scheitert
-/// das Schreiben, wird der Eintrag aus dem Verlauf zurückgenommen und die
-/// Meldungen bleiben im Register — ein Neuversuch stellt sie zu.
-///
-/// # Returns
-/// `true`, wenn mindestens eine Meldung zugestellt wurde.
-///
-/// # Errors
-/// Fehler des [`StateStore`] (dann ist nichts bestätigt).
-async fn inject_background_notices(
-    session: &mut AgentSession,
-    store: &dyn StateStore,
-) -> CoreResult<bool> {
-    if session.parent_session_id().is_none() {
-        return Ok(false);
-    }
-    let Some(spawner) = session.registry().spawner().cloned() else {
-        return Ok(false);
-    };
-    let notices = spawner.pending_background_notices(session.id());
-    if notices.is_empty() {
-        return Ok(false);
-    }
-    let mark = session.history().len();
-    let text = notices
-        .iter()
-        .map(|notice| notice.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    session.history_mut().push_user_text(text);
-    if let Err(error) = persist_last(session, store).await {
-        session.history_mut().truncate(mark);
-        return Err(error);
-    }
-    let children: Vec<harw_types::SessionId> =
-        notices.into_iter().map(|notice| notice.child).collect();
-    spawner.acknowledge_background_notices(session.id(), &children);
-    tracing::info!(
-        session = %session.id(),
-        notices = children.len(),
-        "turn_loop.background_notices_delivered"
-    );
-    Ok(true)
-}
-
 /// Bricht die noch laufenden Hintergrund-Kinder einer abgebrochenen
 /// Kind-Sitzung ab.
 ///
@@ -894,7 +841,7 @@ async fn await_background_results(
             .or_else(|| control.tool_checkpoint(0))
         {
             cancel_owned_background_children(session, reason);
-            inject_background_notices(session, store).await?;
+            persist_background_results(session, store, Vec::new()).await?;
             tracing::info!(
                 session = %session.id(),
                 ?reason,
@@ -902,7 +849,7 @@ async fn await_background_results(
             );
             return Ok(BackgroundWait::Stopped(reason));
         }
-        if inject_background_notices(session, store).await? {
+        if persist_background_results(session, store, Vec::new()).await? {
             return Ok(BackgroundWait::Delivered);
         }
         if spawner.running_background_children(session.id()) == 0 {
@@ -2481,6 +2428,26 @@ async fn run_turn_with_approvals(
         ).await?;
         input.control.notify_history_replaced();
     }
+    if input.background_only {
+        if input.user_text.is_some() || !input.user_images.is_empty()
+            || !input.files.is_empty() || !input.file_context.is_empty()
+        {
+            return Err(CoreError::TurnRejected(
+                "a background-only turn cannot carry user input".to_owned(),
+            ));
+        }
+        if session.history().is_empty() {
+            let history = store.load_history(session.id()).await
+                .map_err(|error| state_store_error(error, "history load"))?;
+            if history.is_empty() {
+                return Err(CoreError::TurnRejected(
+                    "background-only delivery requires existing session history".to_owned(),
+                ));
+            }
+            *session.history_mut() = history;
+            session.restore_skill_injector_from_store(store).await;
+        }
+    }
     let handle = session
         .try_start_turn()
         .map_err(|r| CoreError::TurnRejected(r.to_string()))?;
@@ -2526,7 +2493,7 @@ async fn run_turn_with_approvals(
         || !input.user_images.is_empty()
         || !input.files.is_empty()
         || !input.file_context.is_empty();
-    if has_user_input && session.history().is_empty() {
+    if (has_user_input || !input.background_results.is_empty()) && session.history().is_empty() {
         let history = match store.load_history(session.id()).await {
             Ok(history) => history,
             Err(error) => {
@@ -2584,6 +2551,20 @@ async fn run_turn_with_approvals(
             transition_after_turn_failure(session, &ctx, &error);
             return Err(error);
         }
+    }
+
+    let delivered = match persist_background_results(
+        session, store, std::mem::take(&mut input.background_results),
+    ).await {
+        Ok(delivered) => delivered,
+        Err(error) => {
+            transition_after_turn_failure(session, &ctx, &error);
+            return Err(error);
+        }
+    };
+    if input.background_only && !delivered {
+        session.complete_turn(handle, harw_types::TokenUsage::default())?;
+        return Ok(TurnOutcome::Completed);
     }
 
     // Addendum D: harte Verdichtung am Beginn eines neuen Auftrags-Turns
@@ -3443,7 +3424,7 @@ async fn drive_turn(
         // Kompaktierung baut den Request über denselben Weg neu.
         // Abschlussmeldungen von Hintergrund-Kindern eines Orchestrator-Kindes
         // gehen in diese Runde (die UIA-Wurzel bekommt ihre über die TUI).
-        inject_background_notices(session, store).await?;
+        persist_background_results(session, store, Vec::new()).await?;
         let continuation = continuation_instruction;
         let mut request = assemble_round_request(
             session,
