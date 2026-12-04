@@ -2959,12 +2959,14 @@ pub(crate) async fn run_loop(
         }
         // Runde 5, Teil K: im Leerlauf startet eine Hintergrund-Meldung
         // selbst einen UIA-Turn.
+        let mut _automatic = false;
         if work_driver_start.is_open() {
             if let Some(text) = submitted.take() {
                 app.pending_turns.push_front(text);
             }
         } else if submitted.is_none() {
             submitted = background_agents::take_auto_turn(app);
+            _automatic = submitted.is_some();
         }
 
         if submitted.is_none() {
