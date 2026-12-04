@@ -8,7 +8,7 @@ use harw_authority::Permission;
 use harw_core::SessionState;
 use harw_core::turn_loop::{check_approval, find_executor};
 use harw_extension_api::ApprovalDecision;
-use harw_ops::work_driver::{WorkDriverProposal, proposed_start};
+use harw_ops::work_driver::{WorkDriverProposal, proposed_starts};
 use harw_runtime::ServiceSurface;
 use harw_tools::{ToolCall, ToolExecutionContext, ToolName, ToolOutput, TracedToolExecutor};
 use harw_types::{ApprovalActor, IngressSurface, PrincipalKind, ToolCallId, TurnId, WorkId};
@@ -25,7 +25,7 @@ const ENQUEUE: &str = "work_driver.enqueue";
 #[derive(Default)]
 pub(super) struct StartState {
     last_read: Option<Instant>,
-    read: Option<oneshot::Receiver<Option<WorkDriverProposal>>>,
+    read: Option<oneshot::Receiver<Vec<WorkDriverProposal>>>,
     seen: HashSet<WorkId>,
     pending: Option<Pending>,
     result: Option<oneshot::Receiver<String>>,
@@ -90,10 +90,18 @@ impl StartState {
             let proposal = match read.try_recv() {
                 Ok(proposal) => proposal,
                 Err(oneshot::error::TryRecvError::Empty) => return changed,
-                Err(oneshot::error::TryRecvError::Closed) => None,
+                Err(oneshot::error::TryRecvError::Closed) => Vec::new(),
             };
             self.read = None;
-            if let Some(proposal) = proposal.filter(|proposal| !self.seen.contains(&proposal.id)) {
+            if let Some(proposal) = proposal
+                .into_iter()
+                .find(|proposal| !self.seen.contains(&proposal.id))
+            {
+                let justification = if proposal.arguments.get("plan_target").is_some() {
+                    "The current independent plan has Ready work for the WorkDriver."
+                } else {
+                    "An active goal has work ready for the WorkDriver."
+                };
                 let call = ToolCall {
                     id: ToolCallId::new(),
                     name,
@@ -114,7 +122,7 @@ impl StartState {
                 app.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
                     call,
                     cwd: Some(app.project_root().to_owned()),
-                    justification: Some("An active goal has work ready for the WorkDriver.".to_owned()),
+                    justification: Some(justification.to_owned()),
                     risk: None,
                     origin: None,
                     remember_rule: None,
@@ -139,9 +147,9 @@ impl StartState {
         self.read = Some(receive);
         self.last_read = Some(Instant::now());
         tokio::task::spawn_blocking(move || {
-            let proposal = proposed_start(&ctx).unwrap_or_else(|error| {
-                tracing::debug!(%error, "could not inspect WorkDriver proposal");
-                None
+            let proposal = proposed_starts(&ctx).unwrap_or_else(|error| {
+                tracing::debug!(%error, "could not inspect WorkDriver proposals");
+                Vec::new()
             });
             let _ = send.send(proposal);
         });

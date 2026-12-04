@@ -114,6 +114,9 @@ mod writer;
 #[path = "job_worker_work_driver_effects.rs"]
 mod effects;
 
+#[path = "job_worker_work_driver_plan.rs"]
+mod plan_only;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -130,7 +133,8 @@ use harw_job_runtime::{JobClaim, JobKind, JobOutcome, LeaseToken, WorkId};
 use harw_ops::kanban::{RoleAccess, role_access};
 use harw_ops::work_driver::{
     WORK_DRIVER_INPUT_SCHEMA_VERSION, WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverJobInput,
-    WorkDriverState, WorkDriverUsage, WorkerReportSlot, WorkerReportToolProvider,
+    WorkDriverPlanJobInput, WorkDriverRunInput, WorkDriverState, WorkDriverUsage, WorkerReportSlot,
+    WorkerReportToolProvider,
     read_claimed_state_sidecar, write_state_sidecar,
 };
 use harw_plan::admission::{MutationContract, PathRule, RepoRevision, UnifiedDiff, validate_patch};
@@ -956,6 +960,7 @@ fn new_state(work_id: &WorkId, now: Timestamp) -> WorkDriverState {
         work_id: work_id.clone(),
         iteration: 0,
         workers: Vec::new(),
+        plan_progress: None,
         verification: VerificationState::NotRun,
         usage: WorkDriverUsage::default(),
         last_judge: None,
@@ -974,10 +979,38 @@ fn new_state(work_id: &WorkId, now: Timestamp) -> WorkDriverState {
 /// Eskalation, mit der der Job blockiert wurde), dann je Runde:
 /// [`drive_round`], Zustand schreiben, weiter oder enden. Zwischen den
 /// Runden wird der Abbruch geprüft.
+#[cfg(test)]
 pub(super) async fn run_claim_rounds(
     job_store: &Arc<JobStore>,
     token: &LeaseToken,
     input: &WorkDriverJobInput,
+    ports: &DrivePorts<'_>,
+    memory: &mut RunMemory,
+    max_rounds: Option<u32>,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> RoundsEnd {
+    run_target_rounds(job_store, token, ClaimTarget::Goal(input), ports, memory, max_rounds, cancelled).await
+}
+
+#[derive(Clone, Copy)]
+enum ClaimTarget<'a> {
+    Goal(&'a WorkDriverJobInput),
+    Plan(&'a WorkDriverPlanJobInput),
+}
+
+impl<'a> ClaimTarget<'a> {
+    fn spec(self) -> &'a WorkDriverSpec {
+        match self {
+            Self::Goal(input) => &input.spec,
+            Self::Plan(input) => &input.spec,
+        }
+    }
+}
+
+async fn run_target_rounds(
+    job_store: &Arc<JobStore>,
+    token: &LeaseToken,
+    target: ClaimTarget<'_>,
     ports: &DrivePorts<'_>,
     memory: &mut RunMemory,
     max_rounds: Option<u32>,
@@ -1008,7 +1041,16 @@ pub(super) async fn run_claim_rounds(
             reason: "work-driver state belongs to another schema or job".to_owned(),
         });
     }
-    if resumed {
+    let plan_only = matches!(target, ClaimTarget::Plan(_));
+    if resumed && state.plan_progress.is_some() != plan_only {
+        return RoundsEnd::Finished(JobOutcome::Failed {
+            reason: "work-driver state belongs to another target kind".into(),
+        });
+    }
+    if plan_only {
+        state.plan_progress.get_or_insert_with(Default::default);
+    }
+    if resumed && !plan_only {
         match job_store.get_approval(work_id) {
             Ok(Some(approval)) if approval.approved_at > state.updated_at => {
                 apply_operator_answer(&mut state, memory, approval.note);
@@ -1030,7 +1072,12 @@ pub(super) async fn run_claim_rounds(
         if max_rounds.is_some_and(|limit| rounds >= limit) {
             return RoundsEnd::Yielded;
         }
-        let end = drive_round(input, &mut state, memory, ports, Timestamp::now()).await;
+        let end = match target {
+            ClaimTarget::Goal(input) => drive_round(input, &mut state, memory, ports, Timestamp::now()).await,
+            ClaimTarget::Plan(input) => {
+                plan_only::drive_round(input, &mut state, memory, ports, Timestamp::now()).await
+            }
+        };
         state.updated_at = Timestamp::now();
         let store = Arc::clone(job_store);
         let write_token = token.clone();
@@ -1368,7 +1415,7 @@ async fn execute_steps(
                 }
                 wave.push(WorkerRequest {
                     worker_id,
-                    role: worker_role_of(input),
+                    role: worker_role_of(&input.spec),
                     owned_paths: worker.scope.owned_paths.clone(),
                     text,
                     continuation: true,
@@ -1411,7 +1458,7 @@ async fn execute_steps(
                 }
                 wave.push(WorkerRequest {
                     worker_id: new_id,
-                    role: worker_role_of(input),
+                    role: worker_role_of(&input.spec),
                     owned_paths: scope.owned_paths,
                     text: first_task_text(&text, &input.spec.verify),
                     continuation: false,
@@ -1469,8 +1516,8 @@ fn allocate_worker_id(state: &WorkDriverState, memory: &mut RunMemory) -> String
     format!("{prefix}{next}")
 }
 
-fn worker_role_of(input: &WorkDriverJobInput) -> String {
-    let configured = input.spec.worker_role.trim();
+fn worker_role_of(spec: &WorkDriverSpec) -> String {
+    let configured = spec.worker_role.trim();
     if configured.is_empty() {
         harw_plan_bridge::DEFAULT_WORKER_ROLE.to_owned()
     } else {
@@ -1670,10 +1717,18 @@ async fn execute_wave(
             .await;
         pending = limited
             .into_iter()
-            .map(|request| WorkerRequest {
-                text: RESUME_AFTER_RATE_LIMIT.to_owned(),
-                continuation: true,
-                ..request
+            .map(|request| {
+                if state.plan_progress.is_some() {
+                    // A broker candidate retry starts from the same exact task.
+                    // A failed attempt leaves no reusable conversation.
+                    request
+                } else {
+                    WorkerRequest {
+                        text: RESUME_AFTER_RATE_LIMIT.to_owned(),
+                        continuation: true,
+                        ..request
+                    }
+                }
             })
             .collect();
     }
@@ -2509,32 +2564,31 @@ pub(super) async fn execute_work_driver_claim(
             };
         }
     };
-    let driver_input = match WorkDriverJobInput::from_job(&record)
-        .map_err(|_| "work-driver input is malformed".to_owned())
-        .and_then(|driver_input| validate_input(&driver_input).map(|()| driver_input))
-    {
-        Ok(driver_input) => driver_input,
-        Err(reason) => {
-            tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver input rejected");
-            return JobOutcome::Failed { reason };
-        }
+    let driver_input = match WorkDriverRunInput::from_job(&record) {
+        Ok(input) => input,
+        Err(_) => return JobOutcome::Failed { reason: "work-driver input is malformed".into() },
     };
     let Some(runtime_root) = context.runtime_root.as_ref() else {
-        return JobOutcome::Blocked {
-            reason: MISSING_RUNTIME_ROOT.to_owned(),
-        };
+        return JobOutcome::Blocked { reason: MISSING_RUNTIME_ROOT.to_owned() };
     };
-    let goals = match open_goal_store(&runtime_root.cwd, &driver_input.goal_id) {
-        Ok(goals) => goals,
-        Err(reason) => {
-            tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver goal store unavailable");
-            return JobOutcome::Blocked {
-                reason: clip(
-                    &format!("{BLOCK_REASON_PREFIX}{reason}"),
-                    MAX_OUTCOME_REASON_CHARS,
-                ),
+    let (target, goals, tenant) = match &driver_input {
+        WorkDriverRunInput::Goal(input) => {
+            if let Err(reason) = validate_input(input) {
+                tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver input rejected");
+                return JobOutcome::Failed { reason };
+            }
+            let goals = match open_goal_store(&runtime_root.cwd, &input.goal_id) {
+                Ok(goals) => goals,
+                Err(reason) => {
+                    tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver goal store unavailable");
+                    return JobOutcome::Blocked {
+                        reason: clip(&format!("{BLOCK_REASON_PREFIX}{reason}"), MAX_OUTCOME_REASON_CHARS),
+                    };
+                }
             };
+            (ClaimTarget::Goal(input), Some(goals), input.tenant.clone())
         }
+        WorkDriverRunInput::Plan(input) => (ClaimTarget::Plan(input), None, input.tenant.clone()),
     };
     let submitter = match claim.scope.submitter() {
         ApprovalActor::Operator { id } if super::is_scope_identifier(id) => id.clone(),
@@ -2587,9 +2641,9 @@ pub(super) async fn execute_work_driver_claim(
         &provider,
         &submitter,
         &work_id,
-        &worker_role_of(&driver_input),
+        &worker_role_of(target.spec()),
     );
-    let mut memory = RunMemory::new(&driver_input.spec, config.provider_cap, record.submitted_at);
+    let mut memory = RunMemory::new(target.spec(), config.provider_cap, record.submitted_at);
     let guard = match WorkspaceScopeGuard::new(runtime_root, context, &job_store) {
         Ok(guard) => guard,
         Err(reason) => {
@@ -2601,30 +2655,28 @@ pub(super) async fn execute_work_driver_claim(
             };
         }
     };
-    let collection_mode = if driver_input.prerequisites.is_some() {
-        Ok(true)
-    } else if driver_input.plan_id.is_some() {
-        plan_services
+    let collection_mode = match target {
+        ClaimTarget::Plan(_) => Ok(true),
+        ClaimTarget::Goal(input) if input.prerequisites.is_some() => Ok(true),
+        ClaimTarget::Goal(input) if input.plan_id.is_some() => plan_services
             .as_ref()
             .ok_or_else(|| "bound plan store unavailable".to_owned())
             .and_then(|services| {
-                let scoped = ScopedPlanStore::new(services.plan(), driver_input.tenant.clone());
-                let plan =
-                    harw_plan::PlanStore::current(&scoped).map_err(|error| error.to_string())?;
-                collection_coding_required(&driver_input, Some(&plan))
-            })
-    } else {
-        Ok(false)
+                let scoped = ScopedPlanStore::new(services.plan(), input.tenant.clone());
+                let plan = harw_plan::PlanStore::current(&scoped).map_err(|error| error.to_string())?;
+                collection_coding_required(input, Some(&plan))
+            }),
+        ClaimTarget::Goal(_) => Ok(false),
     };
     let collection_ceiling = match collection_mode {
         Ok(true) => match plan_services.as_ref() {
             Some(services) => Some(services.sandbox().clone()),
-            None => return needs_input("collection requires inherited plan sandbox"),
+            None => return needs_input("the admitted target requires an inherited plan sandbox"),
         },
         Ok(false) => None,
         Err(reason) => return needs_input(&reason),
     };
-    let goal_access = StoreGoalAccess::for_input(goals, plan_services, &driver_input)
+    let goal_access = StoreGoalAccess { goals, plan: plan_services, tenant, parent: None }
         .with_parent_claim(
             Arc::clone(&job_store),
             claim.token.clone(),
@@ -2702,10 +2754,10 @@ pub(super) async fn execute_work_driver_claim(
     };
     let cancellation = control.cancellation();
     let cancelled = move || *cancellation.borrow();
-    let outcome = match run_claim_rounds(
+    let outcome = match run_target_rounds(
         &job_store,
         &claim.token,
-        &driver_input,
+        target,
         &ports,
         &mut memory,
         None,
@@ -2834,7 +2886,7 @@ fn open_goal_store(cwd: &Path, goal_id: &str) -> Result<Arc<dyn GoalStore>, Stri
 /// [`GoalAccess`] über Goal-Store und (optional) Plan-Store, beide nur durch
 /// die Mandanten-Sicht des Aufrufers (`ScopedGoalStore`/`ScopedPlanStore`).
 struct StoreGoalAccess {
-    goals: Arc<dyn GoalStore>,
+    goals: Option<Arc<dyn GoalStore>>,
     plan: Option<Arc<PlanNodeServices>>,
     /// Sicht: `WorkDriverJobInput::tenant`; `None` = ungefiltert (Einzelnutzer,
     /// mandantenlose Goals bleiben sichtbar).
@@ -2856,13 +2908,14 @@ fn collection_artifact_root(jobs: &JobStore) -> PathBuf {
 impl StoreGoalAccess {
     /// Sicht mit dem Mandanten, den `work_driver.enqueue` vom Aufrufer in die
     /// Eingabe gestempelt hat — nie der Mandant des Job-Scopes.
+    #[cfg(test)]
     fn for_input(
         goals: Arc<dyn GoalStore>,
         plan: Option<Arc<PlanNodeServices>>,
         input: &WorkDriverJobInput,
     ) -> Self {
         Self {
-            goals,
+            goals: Some(goals),
             plan,
             tenant: input.tenant.clone(),
             parent: None,
@@ -2904,7 +2957,8 @@ impl StoreGoalAccess {
 
 impl GoalAccess for StoreGoalAccess {
     fn goal(&self, goal_id: &str) -> Result<Goal, String> {
-        let scoped = ScopedGoalStore::new(self.goals.as_ref(), self.tenant.clone());
+        let goals = self.goals.as_deref().ok_or("work-driver has no goal store")?;
+        let scoped = ScopedGoalStore::new(goals, self.tenant.clone());
         let goal = scoped
             .current()
             .map_err(|error| format!("work-driver: goal unavailable: {error}"))?;
@@ -3063,7 +3117,8 @@ impl GoalAccess for StoreGoalAccess {
     }
 
     fn attach_evidence(&self, _goal_id: &str, evidence: &[EvidenceRef]) -> Result<(), String> {
-        let scoped = ScopedGoalStore::new(self.goals.as_ref(), self.tenant.clone());
+        let goals = self.goals.as_deref().ok_or("work-driver has no goal store")?;
+        let scoped = ScopedGoalStore::new(goals, self.tenant.clone());
         for item in evidence {
             scoped
                 .apply(
@@ -5174,6 +5229,75 @@ mod tests {
         );
         assert!(fakes.spawner.calls()?.is_empty());
         assert_eq!(fakes.verifier.calls(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_only_worker_stages_exact_scope_and_waits_for_review() -> TestResult {
+        use harw_ops::work_driver::{AdmittedPlanBaseline, FrozenPlanScope, WorkDriverPlanTarget};
+
+        let now = Timestamp::now();
+        let at = offset_from_timestamp(now);
+        let plan = Plan {
+            id: PlanId::parse("p-candidate").map_err(ctx("plan id"))?,
+            revision: RevisionId::new(1),
+            parent_revision: None,
+            goal_statement: "Improve the approved source file".into(),
+            goal_id: None,
+            nodes: vec![PlanNode {
+                id: TaskId::new("approved-file"),
+                objective: "Make the approved change".into(),
+                dependencies: vec![],
+                input_contracts: vec![],
+                output_contracts: vec![],
+                read_scope: vec![],
+                write_scope: vec![harw_plan::PathOrSymbol::new("src/approved.rs")],
+                forbidden_scope: vec![],
+                acceptance_criteria: vec![artifact_criterion("source exists", "src/approved.rs")],
+                invalidation_conditions: vec![],
+                status: PlanNodeStatus::Ready,
+                evidence: vec![],
+                kind: PlanNodeKind::Coding,
+                wave: None,
+                assignment: None,
+                parent: None,
+                created_at: at,
+                updated_at: at,
+            }],
+            created_at: at,
+            updated_at: at,
+            tenant: None,
+        };
+        let input = WorkDriverPlanJobInput {
+            schema_version: WORK_DRIVER_INPUT_SCHEMA_VERSION,
+            target: WorkDriverPlanTarget {
+                plan_id: plan.id.as_str().to_owned(),
+                plan_revision: plan.revision.value(),
+            },
+            admitted_plan: AdmittedPlanBaseline::capture(&plan).map_err(ctx("plan baseline"))?,
+            frozen_scope: FrozenPlanScope { plan_revision: 1, scope_summary: "src/approved.rs".into() },
+            orchestrator_role: "orchestrator".into(),
+            requested_by: "operator".into(),
+            spec: spec(1),
+            tenant: None,
+        };
+        let mut fakes = Fakes::new(goal(vec![]));
+        fakes.goals.plan = Some(plan);
+        fakes.spawner = FakeSpawner::with_replies(vec![WorkerReply::Paused("Candidate staged for review".into())]);
+        let mut state = new_state(&work_id(), now);
+        state.plan_progress = Some(Default::default());
+        let mut memory = RunMemory::new(&input.spec, None, now);
+        let end = plan_only::drive_round(&input, &mut state, &mut memory, &fakes.ports(), now).await;
+        assert!(matches!(end, RoundEnd::Finish(JobOutcome::Blocked { reason }) if reason.contains("Candidate staged")));
+        let calls = fakes.spawner.calls()?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].owned_paths, vec![String::from("src/approved.rs")]);
+        assert!(!calls[0].continuation);
+        assert_eq!(fakes.verifier.calls(), 0);
+        assert!(state.plan_progress.as_ref().is_some_and(|progress| progress.verified_nodes.is_empty()));
+        let resumed = plan_only::drive_round(&input, &mut state, &mut memory, &fakes.ports(), now).await;
+        assert!(matches!(resumed, RoundEnd::Finish(JobOutcome::Blocked { .. })));
+        assert_eq!(fakes.spawner.calls()?.len(), 1);
         Ok(())
     }
 
