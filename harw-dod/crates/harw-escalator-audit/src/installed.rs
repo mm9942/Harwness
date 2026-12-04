@@ -3,14 +3,18 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
+use std::time::Duration;
 
 use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow, same_file_at};
+use harw_dod_warden_proto::{FreezeReceipt, TimedFreezeStatus, WardenAction};
 use harw_types::dod_audit::{
-    DEFENSE_AUDIT_DIR, DEFENSE_AUDIT_FILE, DefenseAudit, MAX_DEFENSE_AUDIT_BYTES,
+    DEFENSE_AUDIT_DIR, DEFENSE_AUDIT_FILE, DefenseAudit, DefenseOutcome, MAX_DEFENSE_AUDIT_BYTES,
 };
 use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
 
 const ACCOUNT: &str = "harw-escalator";
+const MAX_RECOVERY_PER_PASS: usize = 4;
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_PASSWD_BYTES: u64 = 1024 * 1024;
 
 /// Publish once while the installed Escalator journal is quiescent.
@@ -19,6 +23,30 @@ pub fn publish_quiescent() -> io::Result<()> {
     let state = open_dir_at(installation.state_parent.as_fd(), Path::new(ACCOUNT))?;
     let owner_lock = crate::journal::open_owner_lock(&state)?;
     AuditPublisher::attach(installation, &state, &owner_lock)?.publish_current()
+}
+
+/// Run a journal owner which reconciles exact Warden receipts and publishes audit.
+/// This mode requires an existing installed journal. It accepts no commands.
+pub fn reconcile_installed() -> io::Result<()> {
+    let installation = Installation::open()?;
+    let state = open_dir_at(installation.state_parent.as_fd(), Path::new(ACCOUNT))?;
+    let owner_lock = crate::journal::open_owner_lock(&state)?;
+    let mut publisher = AuditPublisher::attach(installation, &state, &owner_lock)?;
+    let mut after = None;
+    let mut audit_pending = true;
+    loop {
+        audit_pending |= publisher.reconcile_pass(&mut after)?;
+        if audit_pending {
+            match publisher.publish_current() {
+                Ok(()) => audit_pending = false,
+                Err(error) => {
+                    publisher.confirm_current()?;
+                    eprintln!("harw-escalator-audit: audit export unavailable: {error}");
+                }
+            }
+        }
+        std::thread::sleep(RECOVERY_INTERVAL);
+    }
 }
 
 /// Read-only audit publication for the installed Escalator journal owner.
@@ -67,6 +95,74 @@ impl<'owner> AuditPublisher<'owner> {
         write_report(&self.installation.output, &report)
     }
 
+    /// Reconcile one bounded page of the exact committed journal entries.
+    /// Keep a per-owner cursor to let later entries progress when a receipt is unavailable.
+    pub fn reconcile_pass(&mut self, after: &mut Option<String>) -> io::Result<bool> {
+        self.confirm_current()?;
+        let entries = self.journal.entries()?;
+        let start = after.as_deref().map_or(0, |previous| {
+            entries.partition_point(|(name, _)| name.as_str() <= previous)
+        });
+        let mut changed = false;
+        let mut considered = 0;
+        for (name, entry) in entries.into_iter().skip(start) {
+            *after = Some(name.clone());
+            let freeze = matches!(&entry.authorization.action, WardenAction::FreezeCgroup { .. });
+            let has_hold = freeze && !entry.hold_settled
+                && matches!(entry.outcome, DefenseOutcome::ObservedFrozen | DefenseOutcome::RecordedExecution);
+            if entry.outcome != DefenseOutcome::Unresolved && !has_hold {
+                continue;
+            }
+            considered += 1;
+            let (outcome, settled) = self.reconciled(&entry, has_hold);
+            if outcome != entry.outcome || settled != entry.hold_settled {
+                self.confirm_current()?;
+                self.journal.record_reconciliation(&name, &entry, outcome, settled)?;
+                changed = true;
+            }
+            if considered >= MAX_RECOVERY_PER_PASS {
+                return Ok(changed);
+            }
+        }
+        *after = None;
+        Ok(changed)
+    }
+
+    fn reconciled(
+        &self,
+        entry: &crate::journal::Entry,
+        has_hold: bool,
+    ) -> (DefenseOutcome, bool) {
+        use crate::warden_receipts::{WardenReceipts, ReceiptResponse};
+        let warden = || -> io::Result<WardenReceipts> {
+            let uid = installed_uid(&self.installation.root, "harw-warden")?;
+            if uid == 0 || uid == self.installation.uid {
+                return Err(refused());
+            }
+            Ok(WardenReceipts { uid })
+        };
+        if entry.outcome == DefenseOutcome::Unresolved {
+            let outcome = if !entry.submission_started {
+                // In the deployed approval workflow signing is after this marker.
+                DefenseOutcome::Denied
+            } else {
+                match warden().and_then(|peer| peer.receipt(entry.authorization.clone())) {
+                    Ok(ReceiptResponse::Report(FreezeReceipt::Executed)) => DefenseOutcome::RecordedExecution,
+                    Ok(ReceiptResponse::Report(FreezeReceipt::Failed)) => DefenseOutcome::RecordedFailure,
+                    _ => DefenseOutcome::Unresolved,
+                }
+            };
+            return (outcome, entry.hold_settled);
+        }
+        let settled = has_hold && matches!(
+            warden().and_then(|peer| peer.timed_status(entry.authorization.clone())),
+            Ok(ReceiptResponse::Report(
+                TimedFreezeStatus::Released | TimedFreezeStatus::Dropped | TimedFreezeStatus::Settled
+            ))
+        );
+        (entry.outcome, entry.hold_settled || settled)
+    }
+
     fn confirm_current(&self) -> io::Result<()> {
         self.installation.confirm_paths(self.state)?;
         self.journal.confirm_owner()
@@ -88,7 +184,7 @@ impl Installation {
         let root = File::from(open_dir_nofollow(Path::new("/"))?);
         check_root(&root)?;
         let uid = rustix::process::geteuid().as_raw();
-        if uid == 0 || uid != rustix::process::getuid().as_raw() || uid != installed_uid(&root)? {
+        if uid == 0 || uid != rustix::process::getuid().as_raw() || uid != installed_uid(&root, ACCOUNT)? {
             return Err(refused());
         }
         let var = root_dir(&root, "var")?;
@@ -143,7 +239,7 @@ fn root_dir(parent: &File, name: &str) -> io::Result<File> {
     Ok(dir)
 }
 
-fn installed_uid(root: &File) -> io::Result<u32> {
+fn installed_uid(root: &File, account_name: &str) -> io::Result<u32> {
     let etc = root_dir(root, "etc")?;
     let name = Path::new("passwd");
     let file = open_beneath(etc.as_fd(), name, OpenMode::read_only())?;
@@ -153,7 +249,10 @@ fn installed_uid(root: &File) -> io::Result<u32> {
     if passwd.len() as u64 > MAX_PASSWD_BYTES {
         return Err(refused());
     }
-    let mut accounts = passwd.lines().filter_map(|line| line.strip_prefix("harw-escalator:"));
+    let mut accounts = passwd.lines().filter_map(|line| {
+        let (name, fields) = line.split_once(':')?;
+        (name == account_name).then_some(fields)
+    });
     let account = accounts.next().ok_or_else(refused)?;
     if accounts.next().is_some() {
         return Err(refused());

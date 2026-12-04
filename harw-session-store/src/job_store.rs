@@ -39,7 +39,10 @@ use harw_job_store::{
     Conflict, LEASE_EXPIRED_EXHAUSTED_REASON, RecordLock, RecordStore, StaleLease, StoreError,
     mechanics, validate_id,
 };
-use harw_types::{ApprovalActor, ContentDigest, WorkId};
+use harw_types::{
+    ApprovalActor, ContentDigest, IngressSurface, PermissionTier, Principal, PrincipalKind, TenantId,
+    WorkId, WorkspaceId,
+};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +50,11 @@ use crate::error::{SessionStoreError, SessionStoreResult};
 
 /// Sidecar kind (`jobs/approvals/<id>.json`) of [`JobApproval`] records.
 const APPROVALS_KIND: &str = "approvals";
+
+/// One bounded discovery ledger per local human and workspace. Its entries
+/// are declined proposal IDs only, with no executable job or approval data.
+const WORK_DRIVER_DECLINES_KIND: &str = "work-driver-declines";
+const MAX_WORK_DRIVER_DECLINES: usize = 64;
 
 /// Reason recorded when an explicit [`JobStore::reclaim`] exhausts the retry
 /// budget (unchanged wire text).
@@ -284,6 +292,71 @@ impl JobStore {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Reads declined WorkDriver proposal IDs for the authenticated local TUI
+    /// operator and its trusted tenant/workspace. These entries suppress only
+    /// automatic discovery prompts and carry no authority to admit work.
+    /// Call on a blocking thread.
+    ///
+    /// # Errors
+    /// Invalid principal, malformed sidecar or filesystem error.
+    pub fn read_work_driver_declines(
+        &self,
+        principal: &Principal,
+        tenant: &TenantId,
+        workspace: &WorkspaceId,
+    ) -> SessionStoreResult<Vec<WorkId>> {
+        let scope = work_driver_decline_scope(principal, tenant, workspace)?;
+        match self.existing_store()? {
+            Some(store) => load_work_driver_declines(&store, &scope),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Remembers one explicit negative response for the given proposal revision.
+    /// The caller provides the authenticated principal and trusted workspace
+    /// from the prompt. Concurrent writers merge under the existing exclusive
+    /// store lock. Adding an entry beyond the limit evicts the oldest one.
+    /// Call on a blocking thread.
+    ///
+    /// # Errors
+    /// Invalid principal/proposal, contended lock after bounded retries,
+    /// malformed sidecar or filesystem error.
+    pub fn record_work_driver_decline(
+        &self,
+        principal: &Principal,
+        tenant: &TenantId,
+        workspace: &WorkspaceId,
+        proposal: &WorkId,
+    ) -> SessionStoreResult<()> {
+        let scope = work_driver_decline_scope(principal, tenant, workspace)?;
+        let proposal_digest = proposal
+            .as_str()
+            .strip_prefix("work-driver-")
+            .and_then(|digest| digest.parse::<ContentDigest>().ok());
+        if proposal_digest.is_none() {
+            return Err(SessionStoreError::UnsafeJobPath(proposal.as_str().to_owned()));
+        }
+        let store = self.store()?;
+        let mut attempt = 0;
+        let _lock = loop {
+            match store.lock(&scope) {
+                Ok(lock) => break lock,
+                Err(StoreError::Contended { .. }) if attempt < HOLD_LOCK_RETRIES => {
+                    attempt += 1;
+                    std::thread::sleep(HOLD_LOCK_RETRY_PAUSE * attempt);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let mut declines = load_work_driver_declines(&store, &scope)?;
+        declines.retain(|id| id != proposal);
+        declines.push(proposal.clone());
+        let overflow = declines.len().saturating_sub(MAX_WORK_DRIVER_DECLINES);
+        drop(declines.drain(..overflow));
+        let bytes = serde_json::to_vec(&declines)?;
+        store.write_sidecar_checked(WORK_DRIVER_DECLINES_KIND, &scope, &bytes, || Ok(()))
     }
 
     /// Reads a WorkDriver checkpoint for observation, without claiming it.
@@ -1218,6 +1291,35 @@ impl JobStore {
         let id = validate_id(work_id.as_str())?;
         Ok(self.records_dir().join(id).with_extension("json"))
     }
+}
+
+fn work_driver_decline_scope(
+    principal: &Principal,
+    tenant: &TenantId,
+    workspace: &WorkspaceId,
+) -> SessionStoreResult<String> {
+    if principal.kind() != PrincipalKind::Human
+        || principal.surface() != IngressSurface::Tui
+        || principal.tier() < PermissionTier::Operator
+    {
+        return Err(SessionStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "WorkDriver prompt suppression requires a local TUI operator",
+        )));
+    }
+    let mut bytes = b"harw/work-driver/decline-scope/v1\0".to_vec();
+    serde_json::to_writer(&mut bytes, &(principal.id(), tenant, workspace))?;
+    Ok(format!("work-driver-declines-{}", ContentDigest::of(&bytes)))
+}
+
+fn load_work_driver_declines(
+    store: &RecordStore<StoredJob>,
+    scope: &str,
+) -> SessionStoreResult<Vec<WorkId>> {
+    let Some(bytes) = store.read_sidecar(WORK_DRIVER_DECLINES_KIND, scope)? else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn map_job_error(work_id: &WorkId, error: JobRuntimeError) -> SessionStoreError {

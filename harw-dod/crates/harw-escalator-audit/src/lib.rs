@@ -5,5 +5,6 @@
 
 mod installed;
 mod journal;
+mod warden_receipts;
 
-pub use installed::{AuditPublisher, publish_quiescent};
+pub use installed::{AuditPublisher, publish_quiescent, reconcile_installed};
