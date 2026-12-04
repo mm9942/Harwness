@@ -382,40 +382,45 @@ fail**. Do not add them until the matching phase has shipped.
   refused in this mode. The doctor and Mission Control label it as a
   weaker binding.
 
-### Approval of interventions (planned, PL-100 Phase 3)
+### Independent approval of a timed Freeze
 
-No approval path exists today. Once built, a freeze, thaw, kill or
-isolation takes effect only after a human approval that a compromised harw
-cannot forge, bound to the escalator's proposal digest (action, target
-cgroup, kernel ID, finding ID, rule, severity, hold). Two paths:
+On Linux, the opt-in Escalator accepts one explicitly configured cgroup
+and only a 30-second Freeze or, if enabled, early Thaw of that exact hold.
+Run `/usr/local/libexec/harw-dod/harw-dod-approve <spool-id>` as the
+enrolled human approver from their own interactive terminal outside
+Harw. The command displays the exact cgroup and kernel ID, finding,
+rule, severity, duration, deadline, and proposal digest. Type the first
+12 hexadecimal digits shown by the command, then complete the separate
+Polkit administrator authorization. Verify the values in both prompts.
+The journal identifies the requester. Polkit does not return the
+authenticating administrator's UID.
 
-1. **Independent (path A, full guarantee).** The operator starts
-   `harw-dod-approve` themselves in a session harw does not control: their
-   own terminal window, another login, or SSH. It fetches proposals from
-   the escalator, shows typed and escaped fields (action, cgroup kid,
-   path, rule, severity, short hash, digest), asks the operator to type the
-   short hash and optionally a hold duration, and then polkit
-   `auth_admin` (no keep) follows. It refuses peers inside a harw agent
-   session or a `harw-job-*` scope. **Planned (PL-100 Phase 3.3).**
-2. **Started from the TUI (path B).** The TUI only sends
-   `RequestApproval{proposal_id}` to the escalator; harw starts no
-   `pkexec` and no dialog. The escalator calls polkit
-   `CheckAuthorization` with details taken from its own proposal (action,
-   cgroup, rule, short hash, digest) and the desktop's graphical polkit
-   agent renders them. A different `proposal_id` shows a different
-   dialog, so harw cannot misrepresent what is approved. This path has no
-   free-text input, so the hold is "until lifted"; set a hold duration via
-   path A. **Planned (PL-100 Phase 3.3).**
+A qualifying finding is a fresh, directly observed rule finding of High
+severity or greater, with attested triggers bound to that same cgroup.
+The spool ID comes from the installed Sentinel's dedicated Escalator
+spool receipt. The approval service uses the dedicated account, the exact
+requester UID and Linux socket-bound peer pidfds to bind the request
+through confirmation and the Polkit dialog.
 
-**Kill and network isolation** are not part of the ordinary freeze
-approval: they need the separate polkit action
-`org.harw.dod.irreversible` and an explicit "irreversible" confirmation
-(`irreversible_ack`), and are never possible in the same-TTY mode.
-**Planned (PL-100 Phase 3.1 and 3.3).**
+For a policy with `allow_early_thaw = true`, the same enrolled requester
+can run the helper with the original Freeze spool ID and `--thaw`. It
+shows the original approval digest and scheduled thaw and requires a
+fresh typed confirmation and Polkit authorization. Warden independently
+checks the original hold. Otherwise leave the Warden timer to release it.
+A repeat of the same invocation retrieves a retained receipt when
+available. An unresolved receipt means the effect is uncertain. Check
+the existing receipt and the cgroup state before considering any new
+request. The packaged helper accepts the spool ID and optional `--thaw`.
 
-Read-only companions: `harw dod proposals` and `harw dod frozen` (active
-freezes and isolations; **planned, PL-100 Phase 3.3**), `harw dod verdicts`
-(**planned, PL-100 Phase 2.4**).
+The Escalator publishes bounded outcome history through
+`/run/harw-escalator/audit/outcomes.json` for `harw-dod-readers`.
+Authenticated DoD readers can view that history under **Decisions** on
+Android. Each row describes a recorded outcome at a point in time.
+A missing or stale report cannot establish the present containment state.
+
+TUI-originated approval and the generic proposal interface remain planned.
+The independent Escalator has no kill or network isolation action.
+See [opt-in setup and exercise](#opt-in-escalator-setup-and-exercise).
 
 ### Planned components at a glance
 
@@ -424,9 +429,10 @@ freezes and isolations; **planned, PL-100 Phase 3.3**), `harw dod verdicts`
 | `[dod.triage]`, `/dod model` | planned (PL-100 Phase 1.9) |
 | `DodWatch`, dispatch, `[dod.watch]`, `harw-dod-watch` user unit | planned (PL-100 Phase 2.1-2.2) |
 | Verdict store, `harw dod verdicts` | planned (PL-100 Phase 2.3-2.4) |
-| `harw-escalator` (today's crate: `harw-dod-escalate`), proposals | planned (PL-100 Phase 3.2) |
-| `warden.toml`, Warden deny list, kill/isolation with `irreversible_ack` | planned (PL-100 Phase 3.1) |
-| `harw-dod-approve`, `RequestApproval`, polkit actions, `[dod.approve]` | planned (PL-100 Phase 3.3) |
+| Independent `harw-escalator` socket service | packaged, opt-in on Linux |
+| Root-owned `warden.toml` and Warden deny list | implemented |
+| Independent `harw-dod-approve` and the Freeze/early-Thaw Polkit actions | packaged, opt-in on Linux |
+| `RequestApproval` and `[dod.approve]` | planned (PL-100 Phase 3.3) |
 | `harw dod proposals`, `harw dod frozen` | planned (PL-100 Phase 3.3) |
 | `security-hunter`, `/dod tune` | planned (PL-100 Phase 4) |
 | `harw dod warden enable/disable/status`, `/dod status`, `/dod view` | implemented |
@@ -845,7 +851,8 @@ target list).
    make dod-build         # from the repo root, or: make -C harw-dod build
    ```
    Builds the release host binaries (`harw-sentinel`, `harw-probe-bpf`,
-   `harw-probe-fs`, `harw-warden`) and the pinned eBPF artifacts
+   `harw-probe-fs`, `harw-probe-netlink`, `harw-warden`,
+   `harw-escalator`, and the `harw-dod-approve` helper) and the pinned eBPF artifacts
    (`bpf/exec.bpf.o`, `bpf/exit.bpf.o`, `bpf/tcp_v4_connect.bpf.o`,
    `bpf/tcp_v6_connect.bpf.o`, `bpf/manifest.json` — build outputs, never
    checked in). Must run unprivileged; it refuses to run as root.
@@ -921,20 +928,134 @@ sudo harw dod warden enable   # or: sudo make -C harw-dod enable-warden
 This creates `/etc/harw-dod/warden.enable`, reloads systemd, and enables
 the socket. Harw's own `[dod]` config (see
 [above](#how-it-integrates-with-harw)) authorizes nothing: it is advisory.
-The authorization path (independent `harw-dod-approve` or polkit via the
-escalator, see [above](#approval-of-interventions-planned-pl-100-phase-3))
-is **planned (PL-100 Phase 3.3)** and does not exist yet; the Warden's own
-policy file is **planned (PL-100 Phase 3.1)**.
+The Warden reads its own root-owned `/etc/harw-dod/warden.toml` and checks
+the signing key and kernel-authenticated peer. The observation target
+does not start the independent Escalator.
+
+### Opt-in Escalator setup and exercise
+
+Use a disposable systemd Linux VM for the first exercise. It needs cgroup
+v2, Linux support for socket-bound peer pidfds (`SO_PEERPIDFD`), the
+installed DoD package, and Polkit with an authentication agent available
+to the separate approver login. Use a disposable fixture cgroup outside
+Harw's own cgroups. Keep the fixture, the administrator login, the
+Escalator, and the Warden out of one another's cgroups.
+
+1. Copy the packaged `/etc/harw-dod/escalator.toml.example` to
+   `/etc/harw-dod/escalator.toml` as root. Keep the file root-owned,
+   readable by `harw-dod-config`, and writable only by root. Fill in the
+   actual distinct nonzero UIDs for the Escalator, Sentinel, gateway,
+   approver and Warden. Set `spool_gid` to the numeric GID of
+   `harw-findings`, and set `cgroup` to the exact path relative to
+   `/sys/fs/cgroup`, without a leading slash. For the fixture below that
+   path is normally `harwfixture.slice/harw-dod-fixture.service`.
+   Confirm it against the cgroup path returned by systemd. Enroll only
+   the dedicated approver in `harw-dod-approvers` and start a fresh
+   login so the group applies. Leave `allow_early_thaw` at its default
+   `false` for the first run.
+
+2. Set the Warden's `schema = 1` and `escalator_user = "harw-escalator"`
+   in its root-owned policy. Use only the fixture cgroup path as
+   `allowed_cgroup_prefixes` for this VM and
+   `allowed_actions = ["freeze-cgroup", "thaw-cgroup"]`. The Warden's
+   key directory must be `/etc/harw-dod/warden-keys` for this unit.
+   Provision the root-only key named `escalator.key` there once:
+
+   ```sh
+   sudo install -d -o root -g root -m 0700 /etc/harw-dod/warden-keys
+   sudo /usr/local/libexec/harw-dod/harw-warden keygen --key-id escalator
+   ```
+
+   Use the existing key if one is already provisioned. The unit passes
+   this file to the Escalator via systemd's credential store. Keep the
+   key material out of user homes and Harw configuration.
+
+3. In the Sentinel profile, select the fixture cgroup and turn on the
+   `exec` sensor. Add a Sentinel systemd drop-in containing the actual
+   numeric GID from step 1:
+
+   ```ini
+   [Service]
+   Environment=HARW_DOD_ESCALATOR_SPOOL_GID=<numeric-harw-findings-gid>
+   ```
+
+   The package provisions `/var/lib/harw-dod/escalator-spool` as mode
+   `02750` and Sentinel-owned with group `harw-findings`. Keep the
+   Sentinel state directory at the standard `/var/lib/harw-dod`.
+   Its separate private spool remains mode `0700`.
+
+4. With the VM's observation target configured, opt in to both sockets.
+   The unit files are shipped without an enable target.
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl restart harw-sentinel.service
+   sudo install -o root -g root -m 0644 /dev/null /etc/harw-dod/warden.enable
+   sudo systemctl start harw-warden.socket
+   sudo install -o root -g root -m 0644 /dev/null /etc/harw-dod/escalator.enable
+   sudo systemctl start harw-escalator.socket
+   ```
+
+5. In this VM only, launch a copy of the system `sleep` binary from its
+   own temporary directory. This exercises the `exec-writable-path`
+   rule through the real exec probe. It requires an executable
+   `/tmp` in the fixture VM.
+
+   ```sh
+   fixture_dir=$(mktemp -d /tmp/harw-dod-fixture.XXXXXX)
+   install -m 0755 "$(command -v sleep)" "$fixture_dir/hold"
+   sudo systemd-run --unit=harw-dod-fixture --slice=harwfixture.slice \
+     --property="User=$(id -un)" "$fixture_dir/hold" 300
+   systemctl show -p ControlGroup --value harw-dod-fixture.service
+   sudo journalctl -u harw-sentinel.service -b -g 'Escalator evidence receipt committed'
+   ```
+
+   Match the Sentinel journal's `finding_id`, `record_digest` and
+   `spool_id` to the fixture's fresh finding. If no qualifying receipt
+   appears, check the selected profile, the exec probe and the dedicated
+   spool before proceeding. Use the existing emitted spool ID.
+
+6. From the separate approver login, start a review for that spool ID
+   once and cancel at the confirmation prompt. Verify the fixture remains
+   unfrozen. Start the review again and approve only after verifying the
+   target and digest in both prompts:
+
+   ```sh
+   /usr/local/libexec/harw-dod/harw-dod-approve '<spool-id>'
+   ```
+
+   From the other terminal, observe the fixture with
+   `grep '^frozen ' /sys/fs/cgroup/harwfixture.slice/harw-dod-fixture.service/cgroup.events`.
+   An applied Freeze should report `frozen 1` during the hold and return
+   to `frozen 0` after Warden releases it. Check the Escalator and Warden
+   journals and the bounded defense audit. For a separate early-Thaw
+   exercise, enable `allow_early_thaw` in the Escalator policy before a
+   fresh Freeze. While its hold is active, run
+   `harw-dod-approve <spool-id> --thaw` from the same approver login
+   using the original Freeze ID and complete the new authorization.
+
+To withdraw approval access, first remove the Escalator marker and then
+stop its socket and service:
+
+```sh
+sudo rm -f /etc/harw-dod/escalator.enable
+sudo systemctl stop harw-escalator.socket harw-escalator.service
+```
+
+Removing the marker withdraws new and pending approvals. An already
+dispatched action can still have taken effect. Keep Warden running until
+all holds have settled and the fixture is confirmed unfrozen. After the
+VM exercise, stop the fixture and remove the temporary copy. Remove the
+Sentinel drop-in and restart Sentinel if the dedicated spool is no
+longer needed. Keep the journals and audit for reconciliation. Only
+disable Warden separately when there are no remaining holds to manage.
 
 ## Current status and limitations (honest)
 
-- **PL-100 (AI triage, approval) is planned, not implemented.** The
-  `[dod.triage]`, `[dod.watch]` and `[dod.approve]` keys, the escalator
-  submission and the approval paths described above do not exist yet.
-- **The observation half (sentinel + probes) is what's live.** The
-  escalation/warden chain is implemented as a library and a socket-
-  activated binary, but is disabled by every default install path, as
-  described above.
+- **Observation is the default.** The independent Escalator and Warden
+  path described above requires explicit Linux provisioning and activation.
+  The planned `[dod.triage]`, `[dod.watch]` and `[dod.approve]` config
+  tables and TUI approval entrypoint are separate from that path.
 - **Binary integration boundary.** Both observation units pass the
   configuration explicitly: `harw-sentinel --config
   /etc/harw-dod/config.toml --home /var/lib/harw-dod --socket
@@ -968,8 +1089,9 @@ system unit (Crypto Masterplan v2 §22, H10); there is no second copy under
 
 | Path | Content |
 |---|---|
-| `deploy/systemd/harw-dod.target`, `harw-sentinel.service`, `harw-probe-bpf.service`, `harw-probe-fs.service`, `harw-warden.service`, `harw-warden.socket` | DoD (installed by `make -C harw-dod install`) |
+| `deploy/systemd/harw-dod.target`, `harw-sentinel.service`, `harw-probe-bpf.service`, `harw-probe-fs.service`, `harw-warden.service`, `harw-warden.socket`, `harw-escalator.service`, `harw-escalator.socket` | DoD (installed by `make -C harw-dod install`) |
 | `deploy/systemd/harw-infra.target`, `harw-control.{socket,service}`, `harw-auth-hub.{socket,service}`, `harw-netsec.{socket,service}`, `harw-security-hub.{socket,service}` | infrastructure daemons (not installed by the DoD package) |
+| `deploy/polkit/org.harw.dod.policy` | independent Freeze and early-Thaw administrator authorization |
 | `deploy/sysusers.d/harw.conf` | all system accounts and groups |
 | `deploy/tmpfiles.d/harw.conf` | `/run/harw`, `/run/harw/infra`, DoD state/log directories, the sentinel export directory |
 
@@ -985,7 +1107,8 @@ harw install --print-systemd harw-warden.socket   # one unit
 `harw-dod/scripts/install.sh` substitutes the `@LIBEXECDIR@`, `@BPFDIR@`,
 `@SYSCONFDIR@`, `@STATEDIR@` and `@LOGDIR@` placeholders from its own
 variables and refuses to install a unit with an unresolved placeholder.
-Runtime sockets live at fixed paths: `/run/harw/` for DoD,
+The independent operator socket is `/run/harw-escalator/approver.sock`.
+Other runtime sockets live at fixed paths: `/run/harw/` for DoD,
 `/run/harw/infra/{control,secure,network,security}.sock` for the
 infrastructure daemons. Every infrastructure daemon is socket-activated
 (`--systemd-socket`): `harw web` behind `harw-control.{socket,service}`,
