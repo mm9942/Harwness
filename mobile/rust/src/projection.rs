@@ -895,6 +895,7 @@ fn project_entry(entry: &harw_mobile_core::Entry) -> TranscriptEntry {
         EntryKind::User(text) => (TranscriptKind::User, text, None),
         EntryKind::Assistant(text) => (TranscriptKind::Assistant, text, None),
         EntryKind::Reasoning(text) => (TranscriptKind::Reasoning, text, None),
+        EntryKind::Notice(text) => (TranscriptKind::Notice, text, None),
         EntryKind::Error(text) => (TranscriptKind::Error, text, None),
         EntryKind::Tool { name, state } => {
             let state = match state {

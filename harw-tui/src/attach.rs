@@ -260,6 +260,12 @@ fn render_turn(
                 };
                 writeln!(out, "{tag}  -> {status} ({} ms)", result.duration_ms)?;
             }
+            TurnItem::BackgroundResult(item) => {
+                if item.result.is_valid() {
+                    let text = crate::sanitize::sanitize_display(item.result.body());
+                    writeln!(out, "{tag}{}", text)?;
+                }
+            }
             TurnItem::Error(e) => {
                 writeln!(
                     out,

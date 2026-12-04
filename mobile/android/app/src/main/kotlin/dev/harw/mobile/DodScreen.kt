@@ -21,12 +21,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileDodAnswer
 import uniffi.harw_mobile_ffi.MobileDodAnswerRequest
 import uniffi.harw_mobile_ffi.MobileDodAnswerReceipt
+import uniffi.harw_mobile_ffi.MobileDodDefenseAction
+import uniffi.harw_mobile_ffi.MobileDodDefenseAuditState
+import uniffi.harw_mobile_ffi.MobileDodDefenseOutcome
 import uniffi.harw_mobile_ffi.MobileDodDisposition
 import uniffi.harw_mobile_ffi.MobileDodDispatchEvent
 import uniffi.harw_mobile_ffi.MobileDodQuestion
@@ -245,6 +249,22 @@ internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, author
                         Text("Warden enablement: ${snapshot.warden}. No containment outcome inferred.")
                         Text("Model verdicts are annotations, never approval or enforcement.")
                     } }
+                    item { DodDefenseAuditSummary(snapshot) }
+                    snapshot.defenseAudit?.let { audit ->
+                        items(audit.rows, key = { "defense:${it.recordDigest}:${it.action}" }) { row ->
+                            DodCard {
+                                val action = when (row.action) {
+                                    MobileDodDefenseAction.FREEZE -> R.string.dod_defense_freeze
+                                    MobileDodDefenseAction.THAW -> R.string.dod_defense_thaw
+                                }
+                                Text(stringResource(R.string.dod_defense_action_time,
+                                    stringResource(action), dodTime(row.issuedUnix)))
+                                Text(stringResource(row.outcome.label))
+                                Text(stringResource(R.string.dod_defense_record, row.recordDigest),
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
                     inbox?.recentAnswers?.takeIf { it.isNotEmpty() }?.let { receipts ->
                         item { DodCard { Text("Recent operator answers", style = MaterialTheme.typography.titleMedium) } }
                         items(receipts, key = { "answer:" + it.request.requestId }) { DodReceiptCard(it) }
@@ -325,6 +345,36 @@ private fun DodCard(content: @Composable () -> Unit) {
     Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
     }
+}
+
+@Composable
+private fun DodDefenseAuditSummary(snapshot: MobileDodSnapshot) {
+    DodCard {
+        Text(stringResource(R.string.dod_defense_audit), style = MaterialTheme.typography.titleMedium)
+        val state = when (snapshot.defenseAuditState) {
+            MobileDodDefenseAuditState.MISSING -> R.string.dod_defense_missing
+            MobileDodDefenseAuditState.INVALID -> R.string.dod_defense_invalid
+            MobileDodDefenseAuditState.STALE -> R.string.dod_defense_stale
+            MobileDodDefenseAuditState.VERIFIED -> R.string.dod_defense_verified
+        }
+        Text(stringResource(state))
+        snapshot.defenseAudit?.let { audit ->
+            Text(stringResource(R.string.dod_defense_written, dodTime(audit.writtenUnix)))
+            if (audit.truncated) Text(stringResource(R.string.dod_defense_truncated))
+            if (audit.rows.isEmpty()) Text(stringResource(R.string.dod_defense_empty))
+        }
+    }
+}
+
+private val MobileDodDefenseOutcome.label: Int get() = when (this) {
+    MobileDodDefenseOutcome.DENIED -> R.string.dod_defense_denied
+    MobileDodDefenseOutcome.OBSERVED_FROZEN -> R.string.dod_defense_observed_frozen
+    MobileDodDefenseOutcome.OBSERVED_THAWED -> R.string.dod_defense_observed_thawed
+    MobileDodDefenseOutcome.RECORDED_EXECUTION -> R.string.dod_defense_recorded_execution
+    MobileDodDefenseOutcome.RECORDED_FAILURE -> R.string.dod_defense_recorded_failure
+    MobileDodDefenseOutcome.NO_EFFECT -> R.string.dod_defense_no_effect
+    MobileDodDefenseOutcome.UNRESOLVED -> R.string.dod_defense_unresolved
+    MobileDodDefenseOutcome.RETIRED_UNRESOLVED -> R.string.dod_defense_retired_unresolved
 }
 
 @Composable

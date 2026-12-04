@@ -488,6 +488,7 @@ fn candidate(item: TurnItem, selector: &Selector<'_>) -> Option<Option<MediaRef>
         TurnItem::ToolCall(message) => (message.id, None),
         TurnItem::ToolResult(message) => (message.id, None),
         TurnItem::Error(message) => (message.id, None),
+        TurnItem::BackgroundResult(item) => (item.result.id().clone(), None),
     };
     let mut media = parts.into_iter().flatten().filter_map(|part| match part {
         ContentPart::Media { media, .. } => Some(media),

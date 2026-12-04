@@ -23,7 +23,7 @@ name = "harw"
 path = "src/main.rs"
 
 [features]
-onion-internal-probe = ["onion", "harw-node-listener/onion-internal-probe"]
+onion-internal-probe = ["onion", "harw-node-listener/onion-internal-probe", "harw-session-remote/endpoint-credentials"]
 default = []
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw

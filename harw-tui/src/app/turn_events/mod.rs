@@ -470,6 +470,10 @@ pub(super) fn handle_turn_event_scoped(
             state.last_commentary_text = Some(text);
             true
         }
+        TurnEvent::ItemAdded { item: TurnItem::BackgroundResult(item), .. } => {
+            app.push_background_result(&item.result);
+            true
+        }
         TurnEvent::ItemAdded {
             item: TurnItem::Error(error),
             ..

@@ -75,6 +75,10 @@ mod vision_admission;
 #[cfg(test)]
 mod vision_batch;
 
+pub use dod::{
+    MobileDodDefenseAction, MobileDodDefenseAudit, MobileDodDefenseAuditRow,
+    MobileDodDefenseAuditState, MobileDodDefenseOutcome,
+};
 pub use chatgpt_local::{ChatgptLocal, ChatgptLocalStatus};
 pub use claude_local::{ClaudeLocal, ClaudeLocalStatus};
 pub use codex_local::{CodexLocal, CodexLocalStatus, CodexSignInStart};

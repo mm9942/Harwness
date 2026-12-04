@@ -4352,6 +4352,42 @@ impl ManagedAgentSpawner {
             .is_ok_and(|active| self.admits_sealed_child_info_locked(&active, root, child, parent))
     }
 
+    /// Identify the exact background transcript row before recording its
+    /// association with the sealed frame.
+    pub fn sealed_child_info_digest(
+        &self,
+        root: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+        info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
+    ) -> Option<harw_types::ContentDigest> {
+        let active = self.active.lock().ok()?;
+        if !self.admits_sealed_child_info_locked(&active, root, child, parent) {
+            return None;
+        }
+        self.comms.sealed_info_digest(child, parent, info)
+    }
+
+    /// Queue already authenticated information while holding the current
+    /// child lease through the inbox mutation.
+    pub fn post_sealed_child_info(
+        &self,
+        root: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+        info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
+        expected_digest: harw_types::ContentDigest,
+    ) -> bool {
+        let Ok(active) = self.active.lock() else {
+            return false;
+        };
+        self.admits_sealed_child_info_locked(&active, root, child, parent)
+            && self
+                .comms
+                .post_sealed_info(child, parent, info, std::time::Instant::now(), Some(expected_digest))
+                .is_ok()
+    }
+
     /// Friert die minimalen, nicht-autorisierenden Rekonstruktionsdaten eines
     /// bereits admittierten Kindes ein.
     ///
@@ -9563,15 +9599,14 @@ impl AgentSpawner for ManagedAgentSpawner {
         self.background
             .peek_notices(parent)
             .iter()
-            .map(|notice| harw_extension_api::PendingBackgroundNotice {
-                child: notice.child.clone(),
-                text: notice.model_text(),
-            })
+            .filter_map(crate::background_children::BackgroundNotice::record)
+            .chain(self.comms.pending_results(parent))
             .collect()
     }
 
-    fn acknowledge_background_notices(&self, parent: &SessionId, children: &[SessionId]) {
-        self.background.ack_notices(parent, children);
+    fn acknowledge_background_notices(&self, parent: &SessionId, ids: &[harw_types::ItemId]) {
+        self.background.acknowledge_results(parent, ids);
+        self.comms.acknowledge_results(parent, ids);
     }
 
     fn running_background_children(&self, parent: &SessionId) -> usize {

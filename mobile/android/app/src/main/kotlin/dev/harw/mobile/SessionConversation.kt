@@ -1526,10 +1526,11 @@ private fun ConversationFeed(
                 TranscriptKind.TOOL -> entry.toolState?.let { "Werkzeug · ${it.displayName()}" } ?: "Werkzeug"
                 TranscriptKind.ERROR -> "Fehler"
                 TranscriptKind.REASONING -> "Denkprozess"
+                TranscriptKind.NOTICE -> "Hintergrundmeldung"
             }
             val exactRow = entry.id.isNotBlank() && entry.id !in ambiguousIds
             val fork = when {
-                !exactRow -> null
+                !exactRow || entry.kind == TranscriptKind.NOTICE -> null
                 index in 0 until readOnlyFrom && onFork != null -> {
                     { onFork(displayedForkPrefix(shown, index)) }
                 }
@@ -1648,7 +1649,8 @@ private fun MessageBlock(
     val (background, foreground) = when (kind) {
         TranscriptKind.USER -> colors.primaryContainer to colors.onPrimaryContainer
         TranscriptKind.ASSISTANT -> colors.surfaceContainerLowest to colors.onSurface
-        TranscriptKind.TOOL, TranscriptKind.REASONING -> colors.surfaceContainer to colors.onSurfaceVariant
+        TranscriptKind.TOOL, TranscriptKind.REASONING, TranscriptKind.NOTICE ->
+            colors.surfaceContainer to colors.onSurfaceVariant
         TranscriptKind.ERROR -> colors.errorContainer to colors.onErrorContainer
     }
     Box(Modifier.fillMaxWidth(), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {

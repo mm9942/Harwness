@@ -126,19 +126,13 @@ pub trait AgentSpawner: Send + Sync {
         None
     }
 
-    /// Die noch nicht bestätigten, für das Modell formatierten
-    /// Abschlussmeldungen der Hintergrund-Kinder von `parent` — **ohne** sie
-    /// zu verbrauchen. Der Kern legt sie einem Orchestrator-*Kind* in die
-    /// nächste Runde und bestätigt sie erst nach dem dauerhaften Schreiben
-    /// ([`Self::acknowledge_background_notices`]); die UIA-Wurzel holt ihre
-    /// Meldungen weiterhin selbst (TUI). Default: keine.
+    /// Snapshot of pending background results for the exact parent. The core
+    /// acknowledges only the exact records it durably delivered.
     fn pending_background_notices(&self, _parent: &SessionId) -> Vec<PendingBackgroundNotice> {
         Vec::new()
     }
 
-    /// Bestätigt (entfernt) die zugestellten Meldungen der Kinder `children`
-    /// von `parent`. Default: nichts.
-    fn acknowledge_background_notices(&self, _parent: &SessionId, _children: &[SessionId]) {}
+    fn acknowledge_background_notices(&self, _parent: &SessionId, _ids: &[harw_types::ItemId]) {}
 
     /// Zahl der noch laufenden Hintergrund-Kinder von `parent`. Default `0`.
     fn running_background_children(&self, _parent: &SessionId) -> usize {
@@ -415,15 +409,8 @@ pub enum SpawnRejectionKind {
     Other,
 }
 
-/// Eine noch nicht bestätigte Abschlussmeldung eines Hintergrund-Kindes
-/// ([`AgentSpawner::pending_background_notices`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingBackgroundNotice {
-    /// Das beendete Kind (Schlüssel der Bestätigung).
-    pub child: SessionId,
-    /// Die Meldung, wie das Modell des Elternteils sie liest.
-    pub text: String,
-}
+/// A pending typed background result, owned by its producer until acknowledged.
+pub type PendingBackgroundNotice = harw_types::background_result::BackgroundResult;
 
 #[derive(Debug)]
 pub struct AgentSpawnError {

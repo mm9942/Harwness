@@ -1,0 +1,217 @@
+//! Discovers WorkDriver proposals and routes each through the root tool
+//! policy and the existing one-shot TUI approval channel.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use harw_authority::Permission;
+use harw_core::SessionState;
+use harw_core::turn_loop::{check_approval, find_executor};
+use harw_extension_api::ApprovalDecision;
+use harw_ops::work_driver::{WorkDriverProposal, proposed_start};
+use harw_runtime::ServiceSurface;
+use harw_tools::{ToolCall, ToolExecutionContext, ToolName, ToolOutput, TracedToolExecutor};
+use harw_types::{ApprovalActor, IngressSurface, PrincipalKind, ToolCallId, TurnId, WorkId};
+use tokio::sync::oneshot;
+
+use super::{ChatApp, Role, approval_dialog_key_is_armed, child_approvals};
+use crate::approval::{ApprovalPrompt, TuiApprovalHandler};
+use crate::approval_dialog::{ApprovalChoice, ApprovalDialog, ApprovalDialogRequest, DialogAction};
+use crate::gateway::ChatGateway;
+
+const OBSERVE_INTERVAL: Duration = Duration::from_secs(4);
+const ENQUEUE: &str = "work_driver.enqueue";
+
+#[derive(Default)]
+pub(super) struct StartState {
+    last_read: Option<Instant>,
+    read: Option<oneshot::Receiver<Option<WorkDriverProposal>>>,
+    seen: HashSet<WorkId>,
+    pending: Option<Pending>,
+    result: Option<oneshot::Receiver<String>>,
+}
+
+struct Pending {
+    shown: Instant,
+    deadline: Instant,
+    prompt: ApprovalPrompt,
+    handler: std::sync::Arc<TuiApprovalHandler>,
+    context: ToolExecutionContext,
+}
+
+impl StartState {
+    pub(super) fn is_open(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Advances discovery only while the TUI can open a root approval prompt.
+    pub(super) async fn poll(
+        &mut self,
+        app: &mut ChatApp,
+        gateway: &mut dyn ChatGateway,
+        handler: &TuiApprovalHandler,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(result) = self.result.as_mut() {
+            match result.try_recv() {
+                Ok(text) => {
+                    app.push_line(Role::System, text);
+                    self.result = None;
+                    changed = true;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => return false,
+                Err(oneshot::error::TryRecvError::Closed) => self.result = None,
+            }
+        }
+        if self.pending.as_ref().is_some_and(|pending| Instant::now() >= pending.deadline) {
+            self.finish(app, gateway, false).await;
+            return true;
+        }
+        if self.pending.is_some()
+            || app.pending_approval_dialog.is_some()
+            || app.pending_host_permit_dialog.is_some()
+            || !app.pending_turns.is_empty()
+        {
+            return changed;
+        }
+        let Some(runtime) = local_runtime(app) else { return changed };
+        let session = gateway.session_mut();
+        let name = ToolName::new(ENQUEUE);
+        let Some(spawn) = session.spawn_context() else { return changed };
+        if !matches!(session.state(), SessionState::Idle)
+            || !spawn.sandbox.permissions().contains(Permission::ExecuteProcess)
+            || !matches!(&spawn.approval_actor, Some(ApprovalActor::Operator { id }) if id == runtime.principal().id())
+            || find_executor(session, &name).is_none()
+        {
+            return changed;
+        }
+        let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), spawn.sandbox.clone());
+        if let Some(read) = self.read.as_mut() {
+            let proposal = match read.try_recv() {
+                Ok(proposal) => proposal,
+                Err(oneshot::error::TryRecvError::Empty) => return changed,
+                Err(oneshot::error::TryRecvError::Closed) => None,
+            };
+            self.read = None;
+            if let Some(proposal) = proposal.filter(|proposal| !self.seen.contains(&proposal.id)) {
+                let call = ToolCall {
+                    id: ToolCallId::new(),
+                    name,
+                    arguments: proposal.arguments,
+                };
+                let ApprovalDecision::AskUser(request) = check_approval(session, &call).await else {
+                    return changed;
+                };
+                let (local_handler, mut prompt_rx) =
+                    TuiApprovalHandler::with_scope_and_timeout(handler.scope().clone(), handler.timeout());
+                if !local_handler.open_prompt(&request, &call) {
+                    return changed;
+                }
+                let Ok(prompt) = prompt_rx.try_recv() else { return changed };
+                let shown = Instant::now();
+                let deadline = shown + handler.timeout();
+                child_approvals::yield_to_root(app);
+                app.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
+                    call,
+                    cwd: Some(app.project_root().to_owned()),
+                    justification: Some("An active goal has work ready for the WorkDriver.".to_owned()),
+                    risk: None,
+                    origin: None,
+                    remember_rule: None,
+                    deadline,
+                    reason_input_enabled: false,
+                }));
+                self.seen.insert(proposal.id);
+                self.pending = Some(Pending { shown, deadline, prompt, handler: local_handler, context });
+                return true;
+            }
+        }
+        if self.last_read.is_some_and(|at| at.elapsed() < OBSERVE_INTERVAL) {
+            return changed;
+        }
+        let ctx = runtime.op_context(
+            ServiceSurface::ModelTool,
+            context.session_id().clone(),
+            context.turn_id().clone(),
+            context.sandbox().clone(),
+        );
+        let (send, receive) = oneshot::channel();
+        self.read = Some(receive);
+        self.last_read = Some(Instant::now());
+        tokio::task::spawn_blocking(move || {
+            let proposal = proposed_start(&ctx).unwrap_or_else(|error| {
+                tracing::debug!(%error, "could not inspect WorkDriver proposal");
+                None
+            });
+            let _ = send.send(proposal);
+        });
+        changed
+    }
+
+    pub(super) async fn route_key(
+        &mut self,
+        app: &mut ChatApp,
+        gateway: &mut dyn ChatGateway,
+        key: crossterm::event::KeyEvent,
+    ) -> bool {
+        let Some(pending) = self.pending.as_ref() else { return false };
+        let armed = approval_dialog_key_is_armed(key, pending.shown.elapsed());
+        if let Some(dialog) = app.pending_approval_dialog.as_mut()
+            && let DialogAction::Decided(choice) = dialog.handle_key(key, armed)
+        {
+            let approve = matches!(choice, ApprovalChoice::Approve) && Instant::now() < pending.deadline;
+            self.finish(app, gateway, approve).await;
+        }
+        true
+    }
+
+    async fn finish(
+        &mut self,
+        app: &mut ChatApp,
+        gateway: &mut dyn ChatGateway,
+        approve: bool,
+    ) {
+        let Some(pending) = self.pending.take() else { return };
+        app.pending_approval_dialog = None;
+        let request = pending.prompt.request().clone();
+        let call = pending.prompt.call().clone();
+        if approve {
+            pending.prompt.approve();
+        } else {
+            pending.prompt.reject("WorkDriver start declined");
+        }
+        if !matches!(pending.handler.await_resolution(&request).await, harw_core::ApprovalResolution::Approve) {
+            return;
+        }
+        let session = gateway.session_mut();
+        let ctx = pending.context;
+        if !matches!(session.state(), SessionState::Idle)
+            || session.id() != ctx.session_id()
+            || !session.spawn_context().is_some_and(|spawn| &spawn.sandbox == ctx.sandbox())
+        {
+            return;
+        }
+        let Some(executor) = find_executor(session, &call.name) else { return };
+        let (send, receive) = oneshot::channel();
+        self.result = Some(receive);
+        tokio::spawn(async move {
+            let text = match executor.traced_execute_placed(&ctx, &call).await.output {
+                Ok(ToolOutput::Text { content }) => content,
+                Ok(ToolOutput::Json { .. }) => "WorkDriver job submitted.".to_owned(),
+                Ok(ToolOutput::Error { message }) => message,
+                Err(error) => error.to_string(),
+            };
+            let _ = send.send(crate::sanitize::sanitize_inline(&text));
+        });
+    }
+}
+
+fn local_runtime(app: &ChatApp) -> Option<&harw_runtime::RuntimeAssembly> {
+    app.runtime().map(std::sync::Arc::as_ref).filter(|runtime| {
+        let principal = runtime.principal();
+        principal.kind() == PrincipalKind::Human
+            && principal.surface() == IngressSurface::Tui
+            && runtime.job_store().is_some()
+            && runtime.operations().find_by_name(ENQUEUE).is_some()
+    })
+}

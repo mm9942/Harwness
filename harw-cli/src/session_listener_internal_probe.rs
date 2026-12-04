@@ -22,6 +22,11 @@ use crate::onion_rollover::internal::{AgentProbeRun, AgentProbeTrial, ProbePolic
 
 use super::{HubSign, ONION_HANDSHAKE_TIMEOUT, project_onion_locator};
 
+#[path = "session_listener_internal_probe/child_info_local.rs"]
+mod child_info_local;
+#[path = "session_listener_internal_probe/child_info_recipient.rs"]
+mod child_info_recipient;
+
 const MAX_CONFIG: u64 = 320 * 1024;
 const MAX_PEERS: usize = 64;
 const CLIENT_LIMIT: usize = 40;
@@ -186,8 +191,26 @@ async fn pinned_client_paths(
 pub(super) struct Prepared {
     spec: IsolatedOnionSpec,
     intake: InternalProbeIntake,
+    settings_pin: Arc<ConfigPin>,
     client_limits: AcceptLimits,
     trial: Option<AgentProbeTrial>,
+}
+
+impl Prepared {
+    pub(super) async fn register_child_info(
+        &self,
+        path: PathBuf,
+        host: harw_session_host::SessionHost,
+        core: Arc<harw_session_driver::HarwCoreRuntime>,
+    ) -> Result<harw_node_listener::internal_probe::ChildInfoAttemptRegistration, String> {
+        let intake = self.intake.clone();
+        let settings_pin = Arc::clone(&self.settings_pin);
+        tokio::task::spawn_blocking(move || {
+            child_info_local::register(&path, &intake, settings_pin, host, core)
+        })
+            .await
+            .map_err(|_| "ChildInfo grant registration interrupted".to_owned())?
+    }
 }
 
 pub(super) async fn prepare(
@@ -253,11 +276,13 @@ pub(super) async fn prepare(
         locator_generation: generation,
         config: publisher.clone(),
     };
+    let settings_pin = Arc::new(pin);
+    let probe_pin = Arc::clone(&settings_pin);
     let (intake, trial) = tokio::task::spawn_blocking(move || {
         let intake = InternalProbeIntake::new(
             trial_spec.id.clone(), LocatorVersion::new(generation, locator), identity,
             Arc::new(HubSign(hub)), &client, pins,
-            move |_, _| pin.current(),
+            move |_, _| probe_pin.current(),
         ).map_err(|e| e.to_string())?;
         let trial = AgentProbeTrial::load(
             settings.rollover_probe_policy.as_ref(),
@@ -273,6 +298,7 @@ pub(super) async fn prepare(
     Ok(Prepared {
         spec: IsolatedOnionSpec { id: service, locator_generation: generation, publisher },
         intake,
+        settings_pin,
         client_limits,
         trial,
     })

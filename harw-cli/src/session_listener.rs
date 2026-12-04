@@ -430,6 +430,13 @@ pub async fn start_from_config(
 ) -> Result<RemoteIngress, String> {
     let plan = plan(section)?;
     let internal_probe_config = std::env::var_os("HARW_INTERNAL_PROBE_CONFIG");
+    let child_info_config = std::env::var_os("HARW_SEALED_CHILD_INFO_CONFIG");
+    if child_info_config.is_some()
+        && (!plan.onion || internal_probe_config.is_none()
+            || !cfg!(all(target_os = "linux", feature = "onion-internal-probe")))
+    {
+        return Err("sealed ChildInfo requires the independent Internal Onion probe configuration".into());
+    }
     let configured_rollover = std::env::var_os("HARW_ONION_ROLLOVER_CONFIG").is_some();
     if configured_rollover && (!plan.onion || !cfg!(all(target_os = "linux", feature = "onion"))) {
         return Err("managed Client Onion rollover requires Linux with Onion enabled".into());
@@ -546,6 +553,22 @@ pub async fn start_from_config(
         .await
         .map_err(|error| format!("session listener bind {}: {error}", plan.addr))?;
     let mut ingress = start_remote(&config, model, local, verifier, listener).await?;
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    if let Some(path) = child_info_config {
+        let result = match (internal_probe.as_ref(), ingress.child_info_core.clone()) {
+            (Some(probe), Some(core)) => {
+                probe.register_child_info(PathBuf::from(path), ingress.host.clone(), core).await
+            }
+            _ => Err("sealed ChildInfo requires its configured Internal Onion owner".into()),
+        };
+        match result {
+            Ok(registration) => ingress.attach(Box::new(registration)),
+            Err(error) => {
+                ingress.shutdown().await;
+                return Err(error);
+            }
+        }
+    }
     #[cfg(all(target_os = "linux", feature = "onion"))]
     if let Some(rollover) = rollover {
         let intake = ingress.intake();

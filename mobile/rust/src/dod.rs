@@ -244,6 +244,63 @@ impl From<dod::InboxPage> for MobileDodInbox {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodDefenseAuditState {
+    Missing,
+    Invalid,
+    Stale,
+    Verified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodDefenseAction {
+    Freeze,
+    Thaw,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodDefenseAudit {
+    pub written_unix: i64,
+    pub truncated: bool,
+    pub rows: Vec<MobileDodDefenseAuditRow>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileDodDefenseAuditRow {
+    pub record_digest: String,
+    pub issued_unix: i64,
+    pub action: MobileDodDefenseAction,
+    pub outcome: MobileDodDefenseOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileDodDefenseOutcome {
+    Denied,
+    ObservedFrozen,
+    ObservedThawed,
+    RecordedExecution,
+    RecordedFailure,
+    NoEffect,
+    Unresolved,
+    RetiredUnresolved,
+}
+
+impl From<harw_types::dod_audit::DefenseOutcome> for MobileDodDefenseOutcome {
+    fn from(outcome: harw_types::dod_audit::DefenseOutcome) -> Self {
+        use harw_types::dod_audit::DefenseOutcome as Outcome;
+        match outcome {
+            Outcome::Denied => Self::Denied,
+            Outcome::ObservedFrozen => Self::ObservedFrozen,
+            Outcome::ObservedThawed => Self::ObservedThawed,
+            Outcome::RecordedExecution => Self::RecordedExecution,
+            Outcome::RecordedFailure => Self::RecordedFailure,
+            Outcome::NoEffect => Self::NoEffect,
+            Outcome::Unresolved => Self::Unresolved,
+            Outcome::RetiredUnresolved => Self::RetiredUnresolved,
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct MobileDodSnapshot {
     pub as_of_unix: i64,
@@ -259,6 +316,8 @@ pub struct MobileDodSnapshot {
     pub findings_complete: bool,
     pub findings: Vec<MobileDodFinding>,
     pub verdicts: Option<MobileDodVerdictPage>,
+    pub defense_audit_state: MobileDodDefenseAuditState,
+    pub defense_audit: Option<MobileDodDefenseAudit>,
     pub feed_head: Option<MobileDodCursor>,
     pub feed: Option<MobileDodFeedPage>,
     pub inbox: Option<MobileDodInbox>,
@@ -275,7 +334,37 @@ fn read_state(state: dod::ReadState) -> String {
 
 impl From<dod::Snapshot> for MobileDodSnapshot {
     fn from(value: dod::Snapshot) -> Self {
+        use dod::DefenseAuditState;
+        use harw_types::dod_audit::DefenseAction;
+
+        // Use the same observation window as the authenticated DoD SDK view.
+        let defense_audit_state = match value.defense_audit_state(std::time::Duration::from_secs(30)) {
+            DefenseAuditState::Missing => MobileDodDefenseAuditState::Missing,
+            DefenseAuditState::Invalid => MobileDodDefenseAuditState::Invalid,
+            DefenseAuditState::Stale => MobileDodDefenseAuditState::Stale,
+            DefenseAuditState::Verified => MobileDodDefenseAuditState::Verified,
+        };
+        let defense_audit = value.defense_audit.filter(|_| {
+            matches!(
+                defense_audit_state,
+                MobileDodDefenseAuditState::Stale | MobileDodDefenseAuditState::Verified
+            )
+        }).map(|audit| MobileDodDefenseAudit {
+            written_unix: audit.written_unix,
+            truncated: audit.truncated,
+            rows: audit.rows.into_iter().map(|row| MobileDodDefenseAuditRow {
+                record_digest: row.record_digest.to_string(),
+                issued_unix: row.issued_unix,
+                action: match row.action {
+                    DefenseAction::Freeze => MobileDodDefenseAction::Freeze,
+                    DefenseAction::Thaw => MobileDodDefenseAction::Thaw,
+                },
+                outcome: row.outcome.into(),
+            }).collect(),
+        });
         Self {
+            defense_audit_state,
+            defense_audit,
             as_of_unix: value.as_of_unix,
             source: match value.source {
                 dod::ExportSource::System => "system",

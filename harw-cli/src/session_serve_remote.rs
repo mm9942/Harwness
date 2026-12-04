@@ -693,6 +693,8 @@ impl IdentityMapper for PolicyIdentityMapper {
 /// A running remote ingress.
 pub struct RemoteIngress {
     pub(crate) host: SessionHost,
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    pub(crate) child_info_core: Option<Arc<harw_session_driver::HarwCoreRuntime>>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
     watcher: JoinHandle<()>,
@@ -849,11 +851,26 @@ pub async fn start_remote(
             .with_session_cwd(workdir_resolver(shared.index.clone())),
         None => factory,
     };
-    let driver =
-        CoreTurnDriver::with_factory(CoreDriverConfig::new(sessions_root), Arc::new(factory))
-            .and_then(|driver| driver.with_media_root(&config.home.join("media")))
-            .map_err(|error| format!("remote session driver: {error}"))?;
-    start_remote_composed(config, share, Arc::new(driver), Some(model), local, verifier, listener).await
+    let driver_config = CoreDriverConfig::new(sessions_root);
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let (driver, child_info_core) = {
+        let core = Arc::new(harw_session_driver::HarwCoreRuntime::new(
+            Arc::new(factory), &driver_config.sessions_root,
+        ));
+        let driver = CoreTurnDriver::with_runtime(driver_config, core.clone());
+        (driver, core)
+    };
+    #[cfg(not(all(target_os = "linux", feature = "onion-internal-probe")))]
+    let driver = CoreTurnDriver::with_factory(driver_config, Arc::new(factory));
+    let driver = driver.and_then(|driver| driver.with_media_root(&config.home.join("media")))
+        .map_err(|error| format!("remote session driver: {error}"))?;
+    start_remote_composed(config, share, Arc::new(driver), Some(model), local, verifier, listener)
+        .await
+        .map(|ingress| {
+            #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+            let ingress = RemoteIngress { child_info_core: Some(child_info_core), ..ingress };
+            ingress
+        })
 }
 
 struct GatewayAssistantModel(Arc<dyn ModelProvider>, Vec<String>);
@@ -1358,6 +1375,8 @@ async fn start_remote_composed(
     }
     Ok(RemoteIngress {
         host: host.as_ref().clone(),
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        child_info_core: None,
         shutdown,
         task,
         watcher,
