@@ -1,0 +1,67 @@
+//! Authenticated Client Onion publication identifiers.
+
+pub const CLIENT_ONION_SERVICE: &str = "harw-session";
+pub const ONION_SERVICE_HEADER: &str = "x-harw-onion-service";
+pub const ONION_LOCATOR_GENERATION_HEADER: &str = "x-harw-locator-generation";
+pub const ONION_PUBLICATION_GENERATION_HEADER: &str = "x-harw-publication-generation";
+pub const CLIENT_FILES_PATH: &str = "/harw/files/v1";
+pub const CLIENT_FILES_SUBPROTOCOL: &str = "harw.files.v1";
+pub const CLIENT_DOD_PATH: &str = "/harw/dod/v1";
+pub const CLIENT_DOD_SUBPROTOCOL: &str = "harw.dod.v1";
+
+/// A typed application channel selected before transport admission.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ChannelFamily {
+    Client(ClientChannel),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ClientChannel {
+    Session,
+    Files,
+    Dod,
+}
+
+impl ClientChannel {
+    /// Session-wire framing and handshake for this application channel.
+    #[must_use]
+    pub const fn session_wire_route(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Session => Some((
+                crate::session_wire::SESSION_WS_PATH,
+                crate::session_wire::SESSION_WS_SUBPROTOCOL,
+            )),
+            Self::Files => Some((CLIENT_FILES_PATH, CLIENT_FILES_SUBPROTOCOL)),
+            Self::Dod => Some((CLIENT_DOD_PATH, CLIENT_DOD_SUBPROTOCOL)),
+        }
+    }
+
+    #[must_use]
+    pub fn session_method_allowed(self, method: &str) -> bool {
+        match self {
+            Self::Session => true,
+            Self::Files => method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method),
+            Self::Dod => method == crate::methods::METHOD_SESSION_HELLO || is_dod_method(method),
+        }
+    }
+}
+
+/// The application methods exclusive to the dedicated managed Files channel.
+#[must_use]
+pub fn is_files_method(method: &str) -> bool {
+    matches!(
+        method,
+        crate::methods::METHOD_CLOUD_FILES | crate::methods::METHOD_CLOUD_FILE_CHUNK
+    )
+}
+
+/// The application methods exclusive to the dedicated managed DoD channel.
+#[must_use]
+pub fn is_dod_method(method: &str) -> bool {
+    matches!(
+        method,
+        crate::methods::METHOD_DOD_SNAPSHOT
+            | crate::methods::METHOD_DOD_ASK_ANSWER
+            | crate::methods::METHOD_DOD_ASK_RECEIPT
+    )
+}

@@ -14,6 +14,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +49,13 @@ internal sealed interface DodAnswerResult {
     data object Unknown : DodAnswerResult
 }
 
+internal data class DodFollowupScope(val profile: String, val device: String, val resetEpoch: Long)
+
+internal data class RetainedDodAnswer(val scope: DodFollowupScope, val request: MobileDodAnswerRequest)
+
+internal fun dodFollowupScope(state: WorkspaceState): DodFollowupScope? =
+    dodAlertScope(state)?.let { DodFollowupScope(it.profile, it.device, state.sessionResetEpoch) }
+
 @Composable
 internal fun HomeDestinationSwitch(selected: HomeDestination, enabled: Boolean, onSelect: (HomeDestination) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -76,7 +84,9 @@ internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, author
     val scope = dodAlertScope(state)
     val jobs = rememberCoroutineScope()
     var inFlight by remember(scope) { mutableStateOf(false) }
-    var unresolved by remember(scope) { mutableStateOf<MobileDodAnswerRequest?>(null) }
+    var checkingReceipt by remember(scope) { mutableStateOf(false) }
+    val retained by connection.dodAnswerFollowup.collectAsState()
+    val unresolved = retained?.takeIf { it.scope == dodFollowupScope(state) }?.request
     var lastReceipt by remember(scope) { mutableStateOf<MobileDodAnswerReceipt?>(null) }
     var answerMessage by remember(scope) { mutableStateOf<String?>(null) }
     var refresh by remember { mutableStateOf(0) }
@@ -94,37 +104,43 @@ internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, author
     val snapshot = (read as? DodReadResult.Ready)?.snapshot?.takeIf { state.online && generation != null }
     val inbox = snapshot?.inbox
     val answerSupported = (read as? DodReadResult.Ready)?.answerSupported == true
-    LaunchedEffect(scope, inbox, unresolved) {
+    LaunchedEffect(connection, scope, unresolved, inFlight, refresh) {
+        val expected = scope ?: return@LaunchedEffect
         val pending = unresolved ?: return@LaunchedEffect
-        val receipt = inbox?.recentAnswers?.firstOrNull { it.request == pending } ?: return@LaunchedEffect
-        lastReceipt = receipt
-        unresolved = null
-        answerMessage = receiptDescription(receipt)
+        if (inFlight) return@LaunchedEffect
+        checkingReceipt = true
+        try {
+            val receipt = connection.lookupDodReceipt(expected, pending)
+            if (receipt != null) {
+                lastReceipt = receipt
+                answerMessage = receiptDescription(receipt)
+            }
+        } finally {
+            checkingReceipt = false
+        }
     }
     fun submit(request: MobileDodAnswerRequest) {
         val expected = scope ?: return
-        if (!answerSupported || inFlight || authorization.busy || inbox?.sourceCurrent != true) return
+        if (!answerSupported || inFlight || unresolved != null || authorization.busy ||
+            inbox?.sourceCurrent != true) return
         authorization.confirm(answerLabel(request.answer) + " · DoD triage only") { error ->
             if (error != null) {
                 answerMessage = error
             } else {
                 jobs.launch {
                     inFlight = true
-                    unresolved = request
                     answerMessage = null
                     try {
                         when (val result = connection.answerDod(expected, request)) {
                             is DodAnswerResult.Accepted -> {
                                 lastReceipt = result.receipt
-                                unresolved = null
                                 answerMessage = receiptDescription(result.receipt)
                             }
                             DodAnswerResult.Unavailable -> {
-                                unresolved = null
                                 answerMessage = "Answer unavailable; no new request sent."
                             }
                             DodAnswerResult.Unknown -> {
-                                answerMessage = "Outcome unknown. Refresh for the durable receipt; retry only this exact request."
+                                answerMessage = "Outcome unknown. Check the durable receipt for this request."
                             }
                         }
                     } finally {
@@ -282,10 +298,9 @@ internal fun DodScreen(connection: HarwConnection, state: WorkspaceState, author
                         answerMessage?.let { Text(it) }
                         unresolved?.let { pending ->
                             Text("Unconfirmed request: ${pending.requestId}", style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = { submit(pending) }, enabled = !inFlight && !authorization.busy && answerSupported && inbox?.sourceCurrent == true && scope != null) {
-                                Text("Retry exact request")
+                            TextButton(onClick = { refresh++ }, enabled = !checkingReceipt && !inFlight && scope != null) {
+                                Text(if (checkingReceipt) "Checking receipt…" else "Check receipt")
                             }
-                            TextButton(onClick = { refresh++ }, enabled = !loading && !inFlight) { Text("Check receipt") }
                         }
                     } }
                     if (inbox != null) {

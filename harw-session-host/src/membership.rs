@@ -31,6 +31,14 @@ impl VerifiedUserMembership {
 pub trait UserMembershipResolver: Send + Sync {
     fn resolve_current(&self, identity: &ClientIdentity) -> Result<Option<VerifiedUserMembership>, HostError>;
 
+    /// Resolve a current member at the authoritative policy revision.
+    /// Resolvers without a trusted versioned policy cannot admit rollover.
+    fn resolve_rollover(&self, _identity: &ClientIdentity, _policy_revision: u64)
+        -> Result<Option<VerifiedUserMembership>, HostError>
+    {
+        Ok(None)
+    }
+
     /// Recheck an exact previously authenticated pending binding, without
     /// treating it as a connection credential or finding a member by label.
     fn binding_is_current(&self, _binding: &VerifiedUserMembership) -> Result<bool, HostError> {

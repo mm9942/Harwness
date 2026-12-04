@@ -738,15 +738,33 @@ impl RemoteIngress {
             ..
         } = self;
         let _ = shutdown.send(true);
-        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
         for guard in guards {
-            match guard.downcast::<harw_onion::IsolatedOnionPair>() {
-                Ok(pair) => (*pair).shutdown().await,
-                Err(guard) => drop(guard),
-            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            let guard = match guard.downcast::<crate::onion_rollover::RunningRollover>() {
+                Ok(controller) => {
+                    (*controller).stop_and_join().await;
+                    continue;
+                }
+                Err(guard) => guard,
+            };
+            #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+            let guard = match guard.downcast::<crate::session_listener::ManagedProbePair>() {
+                Ok(pair) => {
+                    (*pair).stop_and_join().await;
+                    continue;
+                }
+                Err(guard) => guard,
+            };
+            #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+            let guard = match guard.downcast::<harw_onion::IsolatedOnionPair>() {
+                Ok(pair) => {
+                    (*pair).shutdown().await;
+                    continue;
+                }
+                Err(guard) => guard,
+            };
+            drop(guard);
         }
-        #[cfg(not(all(target_os = "linux", feature = "onion-internal-probe")))]
-        drop(guards);
         #[cfg(all(unix, feature = "direct-owner-placement"))]
         if let Some(reporter) = owner_reporter {
             let _ = reporter.await;
@@ -1137,23 +1155,27 @@ async fn start_remote_composed(
                 Some(Arc::new(harw_runtime::dod_watch::DodWatch::open(&home)
                     .map_err(|_| "DoD dispatcher owner unavailable".to_owned())?))
             } else { None };
-            let answer = match std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT") {
+            let (answer, receipt) = match std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT") {
                 Ok(raw) => {
                     let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
                         .ok_or_else(|| "invalid HARW_DOD_MOBILE_ANSWER_GRANT".to_owned())?;
                     let owner = watch.as_ref().cloned().ok_or("DoD answer requires an explicit dispatcher owner")?;
+                    let lookup_owner = Arc::clone(&owner);
                     let answer: harw_session_host::dod_read::DodAnswerProvider = Arc::new(move |actor, request, current| {
                         owner.answer(actor, request, || current())
                     });
-                    Some((grant, answer))
+                    let receipt: harw_session_host::dod_read::DodReceiptProvider = Arc::new(move |actor, request, current| {
+                        lookup_owner.answer_receipt(actor, request, || current())
+                    });
+                    (Some((grant, answer)), Some(receipt))
                 }
-                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotPresent) => (None, None),
                 Err(_) => return Err("invalid DoD answer grant encoding".into()),
             };
             let source = watch.clone();
-            host.install_dod_owner(grant, Arc::new(move |request| {
+            host.install_dod_owner_with_receipts(grant, Arc::new(move |request| {
                 mobile_dod_snapshot(&home, request, source.as_deref())
-            }), watch.is_some(), answer).map_err(|error| format!("DoD read service: {error}"))?;
+            }), watch.is_some(), answer, receipt).map_err(|error| format!("DoD read service: {error}"))?;
             if let Some(owner) = watch { owner.start_with_advisory(advisory); }
         }
         let files = remote_dir.join("cloud-files-v1");
@@ -1279,6 +1301,7 @@ async fn start_remote_composed(
         })),
         None => node_listener,
     };
+    let activation = node_listener.activate_tcp(&listener).map_err(|error| error.to_string())?;
     let intake = node_listener.intake();
     let revoker = node_listener.revoker().with_registry(&remote_dir);
     let (shutdown, mut rx) = watch::channel(false);
@@ -1293,7 +1316,7 @@ async fn start_remote_composed(
         let stop = async move {
             let _ = rx.wait_for(|stop| *stop).await;
         };
-        if let Err(error) = node_listener.serve(listener, stop).await {
+        if let Err(error) = node_listener.serve_activated(Some(listener), activation, stop).await {
             tracing::warn!(%error, "remote session ingress ended with an error");
         }
     });

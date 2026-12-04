@@ -1,0 +1,533 @@
+use std::time::Instant;
+
+use harw_protocol::dod as wire;
+use serde_json::{Value, json};
+
+use super::{DodError, DodSourceIdentity};
+
+/// One triage-routing answer to an existing loopback question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DodChoice {
+    /// Allow this occurrence by skipping its current triage.
+    AllowCurrent,
+    /// Treat as low in the current dispatcher and skip triage.
+    TreatAsLow,
+    /// Route this occurrence through normal triage.
+    TreatNormally,
+}
+
+impl DodChoice {
+    pub(super) fn to_wire(self) -> wire::TriageAnswer {
+        match self {
+            Self::AllowCurrent => wire::TriageAnswer::AllowCurrent,
+            Self::TreatAsLow => wire::TriageAnswer::TreatAsLow,
+            Self::TreatNormally => wire::TriageAnswer::TreatNormally,
+        }
+    }
+
+    fn from_wire(choice: wire::TriageAnswer) -> Self {
+        match choice {
+            wire::TriageAnswer::AllowCurrent => Self::AllowCurrent,
+            wire::TriageAnswer::TreatAsLow => Self::TreatAsLow,
+            wire::TriageAnswer::TreatNormally => Self::TreatNormally,
+        }
+    }
+}
+
+/// A bounded finding from the currently authenticated DoD projection.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DodFinding {
+    /// Finding ID assigned by the source.
+    pub id: String,
+    /// Source rule.
+    pub rule: String,
+    /// Original observed severity.
+    pub severity: String,
+    /// Observation time in seconds since Unix epoch.
+    pub observed_unix: i64,
+    /// Inert detail text.
+    pub summary: String,
+    /// Observation basis, if present in the verified producer record.
+    pub basis: Option<String>,
+    /// Source sensor, if recorded.
+    pub sensor: Option<String>,
+    /// Verified original record digest, when available.
+    pub record_digest: Option<String>,
+    /// Whether origin scope is obfuscated by the producer.
+    pub scope_obfuscated: bool,
+}
+
+/// A producer-reported sensor health row.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DodSensor {
+    /// Sensor identifier.
+    pub id: String,
+    /// Reported health state.
+    pub state: String,
+    /// Last successful sample time, if reported.
+    pub last_ok_unix: Option<i64>,
+    /// Readings counter, if supplied.
+    pub readings: Option<u64>,
+    /// Errors counter, if supplied.
+    pub errors: Option<u64>,
+    /// Producer-provided degradation detail.
+    pub reason: Option<String>,
+}
+
+/// Producer-reported collection coverage.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DodCoverage {
+    /// Filesystem coverage.
+    pub filesystem: String,
+    /// Advisory database coverage.
+    pub advisory_db: String,
+    /// Docker cgroup coverage.
+    pub docker_cgroupfs: String,
+    /// IPC listener coverage.
+    pub ipc_listener: String,
+    /// Sentinel Landlock state.
+    pub landlock: String,
+    /// Requested Landlock ABI if reported.
+    pub landlock_requested_abi: Option<u32>,
+    /// Effective Landlock ABI if reported.
+    pub landlock_effective_abi: Option<u32>,
+}
+
+/// Bounded IPC probe counters with producer presence preserved.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DodProbeCounters {
+    /// Connected probes, if reported.
+    pub connected: Option<u64>,
+    /// Received probe events, if reported.
+    pub events: Option<u64>,
+    /// Probe-side drops, if reported.
+    pub dropped: Option<u64>,
+    /// Rejected events, if reported.
+    pub rejected: Option<u64>,
+    /// Decode errors, if reported.
+    pub decode_errors: Option<u64>,
+}
+
+/// Model advisory annotation projected independently of human triage receipts.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DodVerdict {
+    /// The exact finding the advisory describes.
+    pub finding_id: String,
+    /// The original verified record digest.
+    pub record_digest: String,
+    /// Model classification.
+    pub classification: String,
+    /// Model-reported severity.
+    pub severity: String,
+    /// Inert model rationale.
+    pub rationale: String,
+    /// Model name when disclosed.
+    pub model: Option<String>,
+}
+
+/// A bounded DoD read on the authenticated source.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DodSnapshot {
+    /// Exact authenticated source and client visit of this read.
+    pub source: DodSourceIdentity,
+    /// Host projection time in seconds since Unix epoch.
+    pub as_of_unix: i64,
+    /// Whether the source is the verified system export.
+    pub verified_source: bool,
+    /// Whether the producer is installed.
+    pub installed: bool,
+    /// Health export read state.
+    pub health: String,
+    /// Producer report age classification, if known.
+    pub health_stale: Option<bool>,
+    /// Last health publication time, if reported.
+    pub health_written_unix: Option<i64>,
+    /// Independently reported producer capabilities.
+    pub coverage: Option<DodCoverage>,
+    /// Bounded sensor observations.
+    pub sensors: Vec<DodSensor>,
+    /// Whether more sensor rows were omitted.
+    pub sensors_truncated: bool,
+    /// IPC probe counters when the producer included a probe summary.
+    pub probes: Option<DodProbeCounters>,
+    /// Findings read state.
+    pub findings_state: String,
+    /// Whether this findings view covers the complete export.
+    pub findings_complete: bool,
+    /// Whether an empty findings export was verified by descriptor.
+    pub verified_empty: bool,
+    /// Current dispatcher owner status when supplied.
+    pub owner_status: Option<String>,
+    /// Recent findings.
+    pub findings: Vec<DodFinding>,
+    /// Recent advisory verdicts, when negotiated.
+    pub verdicts: Vec<DodVerdict>,
+    /// Advisory export status when the capability supplied a page.
+    pub verdict_state: Option<String>,
+    /// Bounded inbox page, when admitted.
+    pub inbox: Option<DodInbox>,
+}
+
+impl DodSnapshot {
+    pub(super) fn from_wire(
+        view: wire::Snapshot,
+        visit: &DodSourceIdentity,
+        caller: Option<&str>,
+    ) -> Self {
+        let verified_source = view.source == wire::ExportSource::System;
+        let inbox = view.inbox.map(|inbox| {
+            let current = inbox.source_current;
+            let recipient = caller.filter(|_| verified_source && view.health_stale == Some(false) && current);
+            DodInbox {
+                current,
+                coverage_gap: inbox.coverage_gap,
+                pending_total: inbox.pending_total,
+                answered: inbox
+                    .recent_answers
+                    .into_iter()
+                    .map(|receipt| DodReceipt::from_wire(receipt, visit))
+                    .collect(),
+                questions: inbox
+                    .questions
+                    .into_iter()
+                    .map(|row| DodQuestion {
+                        visit: visit.clone(),
+                        received: Instant::now(),
+                        recipient: recipient
+                            .filter(|_| row.expires_unix > inbox.as_of_unix.max(view.as_of_unix))
+                            .map(str::to_owned),
+                        row,
+                    })
+                    .collect(),
+            }
+        });
+        Self {
+            source: visit.clone(),
+            as_of_unix: view.as_of_unix,
+            verified_source,
+            installed: view.installed,
+            health: status(view.health),
+            health_stale: view.health_stale,
+            health_written_unix: view.health_written_unix,
+            coverage: None,
+            sensors: view
+                .sensors
+                .into_iter()
+                .map(|row| DodSensor {
+                    id: row.id,
+                    state: status(row.state),
+                    last_ok_unix: row.last_ok_unix,
+                    readings: None,
+                    errors: None,
+                    reason: row.reason,
+                })
+                .collect(),
+            sensors_truncated: false,
+            probes: None,
+            findings_state: status(view.findings_state),
+            findings_complete: view.findings_complete,
+            verified_empty: false,
+            owner_status: None,
+            findings: view
+                .findings
+                .into_iter()
+                .map(|row| DodFinding {
+                    id: row.id,
+                    rule: row.rule,
+                    severity: row.severity,
+                    observed_unix: row.observed_unix,
+                    summary: row.summary,
+                    basis: None,
+                    sensor: None,
+                    record_digest: None,
+                    scope_obfuscated: row.scope_obfuscated,
+                })
+                .collect(),
+            verdict_state: view.verdicts.as_ref().map(|page| status(page.state)),
+            verdicts: view
+                .verdicts
+                .into_iter()
+                .flat_map(|page| page.rows)
+                .map(|row| DodVerdict {
+                    finding_id: row.finding_id,
+                    record_digest: row.record_digest,
+                    classification: row.classification,
+                    severity: row.severity,
+                    rationale: row.rationale,
+                    model: row.model,
+                })
+                .collect(),
+            inbox,
+        }
+    }
+}
+
+fn status(value: impl std::fmt::Debug) -> String {
+    format!("{value:?}").to_ascii_lowercase()
+}
+
+/// Page of exact triage questions and this scope's recent answer receipts.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DodInbox {
+    /// Whether this is a current question page.
+    pub current: bool,
+    /// Whether the durable history reports a coverage gap.
+    pub coverage_gap: bool,
+    /// Total pending questions reported by this inbox.
+    pub pending_total: u32,
+    /// Exact occurrence references from this view.
+    pub questions: Vec<DodQuestion>,
+    /// Recent human routing receipts.
+    pub answered: Vec<DodReceipt>,
+}
+
+/// Exact question occurrence qualified by its authenticated view.
+#[derive(Clone, Debug)]
+pub struct DodQuestion {
+    pub(super) visit: DodSourceIdentity,
+    pub(super) received: Instant,
+    pub(super) recipient: Option<String>,
+    pub(super) row: wire::QuestionRow,
+}
+
+impl DodQuestion {
+    /// Original finding identifier.
+    #[must_use]
+    pub fn finding_id(&self) -> &str {
+        &self.row.ticket.finding_id
+    }
+    /// Exact observed record digest.
+    #[must_use]
+    pub fn record_digest(&self) -> &str {
+        &self.row.ticket.record_digest
+    }
+    /// Dispatcher epoch for this occurrence.
+    #[must_use]
+    pub fn owner_epoch(&self) -> &str {
+        &self.row.ticket.owner_epoch
+    }
+    /// Revision of the exact occurrence.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.row.ticket.revision
+    }
+    /// Source-reported original severity.
+    #[must_use]
+    pub fn severity(&self) -> &str {
+        &self.row.severity
+    }
+    /// Source sensor.
+    #[must_use]
+    pub fn sensor(&self) -> &str {
+        &self.row.sensor
+    }
+    /// Time the question was issued.
+    #[must_use]
+    pub fn asked_unix(&self) -> i64 {
+        self.row.asked_unix
+    }
+    /// Time the occurrence expires on the worker.
+    #[must_use]
+    pub fn expires_unix(&self) -> i64 {
+        self.row.expires_unix
+    }
+    /// Whether the observed page included answer authority.
+    #[must_use]
+    pub fn answer_available(&self) -> bool {
+        self.recipient.is_some()
+    }
+}
+
+/// A one-attempt answer qualified by the current view and exact occurrence.
+pub struct DodAnswerIntent {
+    pub(super) visit: DodSourceIdentity,
+    pub(super) received: Instant,
+    pub(super) recovery: DodRecovery,
+}
+
+impl DodAnswerIntent {
+    /// Stable read-only metadata for the exact prepared answer.
+    #[must_use]
+    pub fn recovery(&self) -> &DodRecovery {
+        &self.recovery
+    }
+}
+
+/// Metadata for lookup of one answer. A restored record cannot become an intent.
+#[derive(Clone, Debug)]
+pub struct DodRecovery {
+    pub(super) node: String,
+    pub(super) pin: String,
+    pub(super) route: String,
+    pub(super) recipient: String,
+    pub(super) request: wire::AnswerRequest,
+}
+
+impl DodRecovery {
+    /// Exact request ID generated before any answer effect.
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        &self.request.request_id
+    }
+    /// Original finding this answer addresses.
+    #[must_use]
+    pub fn finding_id(&self) -> &str {
+        &self.request.ticket.finding_id
+    }
+    /// Exact record digest for the displayed finding.
+    #[must_use]
+    pub fn record_digest(&self) -> &str {
+        &self.request.ticket.record_digest
+    }
+    /// Exact question occurrence revision.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.request.ticket.revision
+    }
+    /// Recorded decision before dispatch.
+    #[must_use]
+    pub fn choice(&self) -> DodChoice {
+        DodChoice::from_wire(self.request.answer)
+    }
+    /// The authenticated server-issued recipient scope disclosed with the inbox.
+    #[must_use]
+    pub fn recipient(&self) -> &str {
+        &self.recipient
+    }
+
+    /// Whether both saved records address the same occurrence and recipient
+    /// on the same pinned source, independent of their proposed choices.
+    #[must_use]
+    pub fn same_question(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.pin == other.pin
+            && self.route == other.route
+            && self.recipient == other.recipient
+            && self.request.ticket == other.request.ticket
+    }
+
+    /// Safe metadata for a private local journal, without signing credentials.
+    #[must_use]
+    pub fn metadata(&self) -> Value {
+        json!({
+            "version": 1, "node": self.node, "pin": self.pin, "route": self.route,
+            "recipient": self.recipient, "request": self.request,
+        })
+    }
+
+    /// Restore metadata for lookup; this cannot create an answer capability.
+    ///
+    /// # Errors
+    /// Malformed or unsupported metadata is rejected.
+    pub fn from_metadata(value: Value) -> Result<Self, DodError> {
+        let map = value.as_object().ok_or(DodError::Invalid)?;
+        if map.len() != 6 || map.get("version").and_then(Value::as_u64) != Some(1) {
+            return Err(DodError::Invalid);
+        }
+        let string = |field| {
+            map.get(field)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(DodError::Invalid)
+        };
+        let node = string("node")?;
+        let pin = string("pin")?;
+        let route = string("route")?;
+        let recipient = string("recipient")?;
+        let request: wire::AnswerRequest =
+            serde_json::from_value(map.get("request").cloned().ok_or(DodError::Invalid)?)
+                .map_err(|_| DodError::Invalid)?;
+        request.validate().map_err(|_| DodError::Invalid)?;
+        if harw_types::NodeId::try_from_str(&node).is_err()
+            || pin.parse::<harw_types::ContentDigest>().is_err()
+            || route.parse::<harw_types::ContentDigest>().is_err()
+            || recipient.len() != 64
+            || !recipient
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(DodError::Invalid);
+        }
+        Ok(Self {
+            node,
+            pin,
+            route,
+            recipient,
+            request,
+        })
+    }
+}
+
+/// What the dispatcher durably recorded for a human routing decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DodDisposition {
+    /// The current triage was skipped.
+    SkippedCurrentTriage,
+    /// Normal triage was queued.
+    TriageQueued,
+    /// Normal triage could not be queued.
+    TriageNotQueued,
+}
+
+/// A typed receipt for triage routing.
+#[derive(Clone, Debug)]
+pub struct DodReceipt(wire::AnswerReceipt, DodSourceIdentity);
+
+impl DodReceipt {
+    pub(super) fn from_wire(receipt: wire::AnswerReceipt, source: &DodSourceIdentity) -> Self {
+        Self(receipt, source.clone())
+    }
+    /// Exact authenticated source and client visit of this receipt.
+    #[must_use]
+    pub fn source(&self) -> &DodSourceIdentity {
+        &self.1
+    }
+    /// Original client request ID.
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        &self.0.request.request_id
+    }
+    /// Original finding ID.
+    #[must_use]
+    pub fn finding_id(&self) -> &str {
+        &self.0.request.ticket.finding_id
+    }
+    /// Exact finding record digest.
+    #[must_use]
+    pub fn record_digest(&self) -> &str {
+        &self.0.request.ticket.record_digest
+    }
+    /// Dispatcher occurrence revision.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.0.request.ticket.revision
+    }
+    /// Human answer recorded by the worker.
+    #[must_use]
+    pub fn choice(&self) -> DodChoice {
+        DodChoice::from_wire(self.0.request.answer)
+    }
+    /// Acceptance time reported by the worker.
+    #[must_use]
+    pub fn accepted_unix(&self) -> i64 {
+        self.0.accepted_unix
+    }
+    /// Durable routing disposition.
+    #[must_use]
+    pub fn disposition(&self) -> DodDisposition {
+        match self.0.disposition {
+            wire::AnswerDisposition::SkippedCurrentTriage => DodDisposition::SkippedCurrentTriage,
+            wire::AnswerDisposition::TriageQueued => DodDisposition::TriageQueued,
+            wire::AnswerDisposition::TriageNotQueued => DodDisposition::TriageNotQueued,
+        }
+    }
+}

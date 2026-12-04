@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn handover_selectors_require_one_canonical_digest() {
+    let digest = [0xab; 32];
+    let offer = handover_state_path(digest);
+    let lineage = handover_lineage_path(digest);
+    let offer_query = offer.split_once('?').map(|(_, query)| query);
+    let lineage_query = lineage.split_once('?').map(|(_, query)| query);
+    assert_eq!(offer_query.and_then(handover_offer_id), Some(digest));
+    assert_eq!(lineage_query.and_then(handover_lineage), Some(digest));
+    assert_eq!(offer_query.and_then(handover_lineage), None);
+    assert_eq!(handover_lineage(&format!("after={}", "AB".repeat(32))), None);
+    assert_eq!(handover_offer_id(&format!("offer={}&after=0", "ab".repeat(32))), None);
+}
+
+#[test]
 fn committed_and_aborted_decisions_have_separate_canonical_domains() -> Result<(), ShapeError> {
     let mut decision = RouteDecision {
         version: VERSION,

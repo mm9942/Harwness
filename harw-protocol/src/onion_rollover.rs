@@ -2,7 +2,6 @@
 //! data. Role authority, stored generation and pinned publication are checked
 //! by the caller before any transition can affect a route.
 
-use harw_types::ContentDigest;
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u16 = 1;
@@ -11,6 +10,10 @@ pub const MAX_ROLLOVER_STATE: usize = 64 * 1024;
 pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4627;
 pub const MAX_OFFER_LIFETIME_MS: u64 = 72 * 60 * 60 * 1000;
 pub const PROBE_PATH: &str = "/v1/onion-rollover/probe";
+/// Select durable staging on the existing authenticated Internal probe path.
+pub const INTERNAL_STAGE_QUERY: &str = "stage=1";
+/// Read only the original durable Internal receipt for an exact prior probe.
+pub const INTERNAL_STAGED_QUERY: &str = "staged=1";
 pub const STATE_PATH: &str = "/v1/onion-rollover/state";
 pub const COMMITTED_PATH: &str = "/v1/onion-rollover/committed";
 
@@ -238,17 +241,34 @@ impl CommittedAck {
     }
 
     pub fn read_path(&self) -> Result<String, ShapeError> {
-        use std::fmt::Write as _;
-        let mut path = format!("{COMMITTED_PATH}?id=");
-        for byte in self.commitment()? {
-            write!(&mut path, "{byte:02x}").map_err(|_| ShapeError::Field)?;
-        }
-        Ok(path)
+        let commitment = blake3::Hash::from_bytes(self.commitment()?);
+        Ok(format!("{COMMITTED_PATH}?id={commitment}"))
     }
 }
 
 pub fn committed_receipt_id(query: &str) -> Option<Digest> {
-    let hex = query.strip_prefix("id=")?;
+    digest_parameter(query.strip_prefix("id=")?)
+}
+
+/// Read the state of one exact offer, including its retained decision.
+pub fn handover_state_path(offer: Digest) -> String {
+    format!("{STATE_PATH}?offer={}", blake3::Hash::from_bytes(offer))
+}
+
+pub fn handover_offer_id(query: &str) -> Option<Digest> {
+    digest_parameter(query.strip_prefix("offer=")?)
+}
+
+/// Read the next signed transition after the recipient's retained lineage.
+pub fn handover_lineage_path(lineage: Digest) -> String {
+    format!("{STATE_PATH}?after={}", blake3::Hash::from_bytes(lineage))
+}
+
+pub fn handover_lineage(query: &str) -> Option<Digest> {
+    digest_parameter(query.strip_prefix("after=")?)
+}
+
+fn digest_parameter(hex: &str) -> Option<Digest> {
     if hex.len() != 64
         || !hex
             .bytes()
@@ -256,7 +276,9 @@ pub fn committed_receipt_id(query: &str) -> Option<Digest> {
     {
         return None;
     }
-    hex.parse::<ContentDigest>().ok().map(|value| *value.as_bytes())
+    blake3::Hash::from_hex(hex)
+        .ok()
+        .map(|value| *value.as_bytes())
 }
 
 impl HandoverState {
@@ -530,7 +552,7 @@ fn check_signature_length(signature: &[u8]) -> Result<(), ShapeError> {
 }
 
 pub fn digest(bytes: &[u8]) -> Digest {
-    *ContentDigest::of(bytes).as_bytes()
+    *blake3::hash(bytes).as_bytes()
 }
 
 pub fn pin_checkpoint(

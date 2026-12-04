@@ -22,6 +22,7 @@ browser = ["harw-runtime/browser"]
 # `RemoteHarwness`, `RemoteSession`. Aus, damit eingebettete Hosts ohne
 # Transport keinen Client mitziehen.
 remote = ["dep:harw-session-remote"]
+dod-shared-carrier = ["remote", "harw-session-remote/onion"]
 # Rohe Erweiterungspunkte (eigene `ToolProvider`/`ContextProvider`/
 # `ModelProvider`, `secrets:`-Resolver). KEINE semver-Zusage.
 unstable-internals = ["dep:harw-provider-http"]

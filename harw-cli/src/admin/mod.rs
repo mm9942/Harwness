@@ -54,7 +54,7 @@ pub(crate) fn run(g: &GlobalArgs, action: AdminAction) -> Result<(), String> {
 
 fn onion_rotate(home: &Path, config: &ResolvedConfig, yes: bool) -> Result<(), String> {
     let remote_dir = crate::session_serve_remote::remote_state_dir(home)?;
-    let state_dir = remote_dir.parent().map(Path::to_path_buf).unwrap_or(remote_dir);
+    let state_dir = remote_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| remote_dir.clone());
     let onion_dir = config
         .harness
         .session_listener
@@ -66,6 +66,8 @@ fn onion_rotate(home: &Path, config: &ResolvedConfig, yes: bool) -> Result<(), S
         println!("Zum Ausführen: harw admin onion-rotate --yes   (Onion-Ordner: {})", onion_dir.display());
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    let _fence = crate::onion_identity::publication_fence::ClientPublicationFence::legacy(&remote_dir)?;
     let retired = crate::onion_identity::rotate(&onion_dir)?;
     println!("Onion-Identität zurückgesetzt. Alter Schlüssel: {}", retired.display());
     println!("Starte das Gateway neu (systemctl --user restart harw-gateway.service); die neue Adresse steht danach in {}/locator.", onion_dir.display());

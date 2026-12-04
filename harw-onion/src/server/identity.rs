@@ -4,7 +4,7 @@ use safelog::DisplayRedacted;
 use tor_hsservice::OnionServiceConfig;
 
 use super::OnionServerConfig;
-use crate::client::runtime::{ArtiClient, client_config, map_arti_error};
+use crate::client::runtime::{ArtiClient, client_config};
 use crate::{OnionError, OnionLocator};
 
 pub(super) fn verify_before_launch(
@@ -14,17 +14,46 @@ pub(super) fn verify_before_launch(
     let Some(expected) = &config.expected_locator else {
         return Ok(());
     };
+    let actual = stored(config, service_config)?
+        .ok_or(OnionError::Identity("stored Onion identity is unavailable"))?;
+    require_match(expected, &actual)
+}
+
+pub(super) fn stored(
+    config: &OnionServerConfig,
+    service_config: &OnionServiceConfig,
+) -> Result<Option<OnionLocator>, OnionError> {
     let tor_config = client_config(&config.state_dir, &config.cache_dir)?;
-    let unlaunched = ArtiClient::create_onion_service(&tor_config, service_config.clone())
-        .map_err(|error| map_arti_error(&error, OnionError::Service))?;
-    let identity = unlaunched
+    let service = ArtiClient::create_onion_service(&tor_config, service_config.clone())
+        .map_err(|_| OnionError::Identity("could not read the Onion keystore"))?;
+    service
         .onion_address()
-        .ok_or(OnionError::Identity("stored onion identity is unavailable"))?;
-    let actual = OnionLocator::new(
+        .map(|identity| {
+            OnionLocator::new(
+                &identity.display_unredacted().to_string(),
+                config.virtual_port,
+            )
+        })
+        .transpose()
+}
+
+pub(super) fn provision(
+    config: &OnionServerConfig,
+    service_config: &OnionServiceConfig,
+) -> Result<OnionLocator, OnionError> {
+    let tor_config = client_config(&config.state_dir, &config.cache_dir)?;
+    let service = ArtiClient::create_onion_service(&tor_config, service_config.clone())
+        .map_err(|_| OnionError::Identity("could not open the Onion keystore"))?;
+    if service.onion_address().is_some() {
+        return Err(OnionError::Identity("Onion identity already exists"));
+    }
+    let identity = service
+        .generate_identity_key(Default::default())
+        .map_err(|_| OnionError::Identity("could not create the Onion identity"))?;
+    OnionLocator::new(
         &identity.display_unredacted().to_string(),
         config.virtual_port,
-    )?;
-    require_match(expected, &actual)
+    )
 }
 
 pub(super) fn require_match(

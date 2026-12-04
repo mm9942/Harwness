@@ -168,6 +168,7 @@ const HOST_FEATURES: &[&str] = &[
     features::DOD_FEED_V1,
     features::DOD_INBOX_V1,
     features::DOD_ANSWER_V1,
+    features::DOD_ANSWER_RECEIPT_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
@@ -297,7 +298,7 @@ struct HostInner {
     /// R18 live connections (`gateway.connections.list`).
     connections: Mutex<BTreeMap<ConnectionId, ConnEntry>>,
     /// R18 configured listeners (`gateway.listeners.*`).
-    listeners: Mutex<Vec<GatewayListenerInfo>>,
+    listeners: crate::listeners::ListenerRegistry,
     /// Sharing of profile (TUI) sessions; `None` without sharing.
     profile: Option<ProfileShare>,
     /// Minor-4 operations backend (`manage`/`stepup`); empty until
@@ -409,7 +410,7 @@ impl SessionHost {
                 draining: std::sync::atomic::AtomicBool::new(false),
                 tools,
                 connections: Mutex::new(BTreeMap::new()),
-                listeners: Mutex::new(Vec::new()),
+                listeners: crate::listeners::ListenerRegistry::default(),
                 profile,
                 ops: std::sync::OnceLock::new(),
                 overview: std::sync::OnceLock::new(),
@@ -491,6 +492,38 @@ impl SessionHost {
     ) -> Result<(), HostError> {
         self.inner.user_memberships.set(resolver)
             .map_err(|_| HostError::Protocol("User membership authority already configured".into()))
+    }
+
+    /// Verify the exact enrolled recipient against the current rollover policy.
+    pub async fn verify_rollover_recipient(
+        &self,
+        identity: &ClientIdentity,
+        revision: u64,
+        policy_revision: u64,
+    ) -> Result<bool, HostError> {
+        let current = || {
+            !self.inner.is_draining()
+                && !self.inner.is_revoked(identity)
+                && identity.zone == harw_types::TrustZone::Remote
+                && identity.strength == harw_types::AuthStrength::MutualTls
+                && identity.device.is_some()
+                && identity.agent.is_none()
+        };
+        if revision == 0 || policy_revision == 0 || !current() {
+            return Ok(false);
+        }
+        let Some(resolver) = self.inner.user_memberships.get().cloned() else {
+            return Ok(false);
+        };
+        let member = identity.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            resolver.resolve_rollover(&member, policy_revision).map(|result| {
+                result.is_some_and(|row| row.issued_revision == revision && row.matches(&member))
+            })
+        })
+        .await
+        .map_err(|_| HostError::Storage("Current user membership lookup stopped".into()))??;
+        Ok(verified && current())
     }
 
     /// Host epoch (increments on every open).
@@ -577,6 +610,7 @@ impl SessionHost {
         Ok(HostConnection {
             host: Arc::clone(&self.inner),
             identity,
+            transport_admission: None,
             granted: Mutex::new(None),
             wire_minor: AtomicU32::new(0),
             projects: AtomicBool::new(false),
@@ -606,6 +640,7 @@ impl SessionHost {
             dod_feed_negotiated: AtomicBool::new(false),
             dod_inbox_negotiated: AtomicBool::new(false),
             dod_answer_negotiated: AtomicBool::new(false),
+            dod_receipt_negotiated: AtomicBool::new(false),
             dod_read_current: None,
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
@@ -798,22 +833,24 @@ impl SessionHost {
     /// Announce a configured listener (`gateway.listeners.*`). A listener
     /// with the same name is replaced.
     pub fn register_listener(&self, listener: GatewayListenerInfo) {
-        if let Ok(mut listeners) = self.inner.listeners.lock() {
-            listeners.retain(|known| known.name != listener.name);
-            listeners.push(listener);
-        }
+        self.inner.listeners.announce(listener);
+    }
+
+    /// Register serving custody for a logical or socket listener. The returned
+    /// lease must live for the serving future; every derived inlet retires on
+    /// Drop and cannot gain authority from a replacement with the same name.
+    pub fn register_listener_scoped(
+        &self,
+        listener: GatewayListenerInfo,
+    ) -> Result<crate::listeners::ListenerLease, HostError> {
+        self.inner.listeners.acquire(listener)
     }
 
     /// Whether the listener `name` is enabled (`None`: unknown listener).
     /// Listener tasks poll this after `gateway.listeners.set`.
     #[must_use]
     pub fn listener_enabled(&self, name: &str) -> Option<bool> {
-        self.inner.listeners.lock().ok().and_then(|listeners| {
-            listeners
-                .iter()
-                .find(|listener| listener.name == name)
-                .map(|listener| listener.enabled)
-        })
+        self.inner.listeners.enabled(name)
     }
 
     /// Push a heartbeat frame to every attachment. Call from a timer task
@@ -1862,6 +1899,7 @@ impl Drop for UnpublishedCreation<'_> {
 pub struct HostConnection {
     host: Arc<HostInner>,
     identity: ClientIdentity,
+    transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     granted: Mutex<Option<ClientCaps>>,
     /// Negotiated wire minor (0 before hello).
     wire_minor: AtomicU32,
@@ -1897,6 +1935,7 @@ pub struct HostConnection {
     dod_feed_negotiated: AtomicBool,
     dod_inbox_negotiated: AtomicBool,
     dod_answer_negotiated: AtomicBool,
+    dod_receipt_negotiated: AtomicBool,
     dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
@@ -1957,11 +1996,26 @@ impl HostConnection {
         !self.host.is_revoked(&self.identity)
     }
 
+    /// Tie new request effects to the exact trusted listener connection.
+    /// Existing accepted work continues under its domain owner's authority.
+    #[doc(hidden)]
+    pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.transport_admission = Some(current);
+    }
+
+    fn require_transport_admission(&self) -> Result<(), HostError> {
+        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
+            return Err(HostError::Busy("listener is draining".into()));
+        }
+        Ok(())
+    }
+
     /// Caps granted at hello; hello is required before anything else.
     fn granted(&self) -> Result<ClientCaps, HostError> {
         if self.host.is_revoked(&self.identity) {
             return Err(HostError::Revoked);
         }
+        self.require_transport_admission()?;
         self.granted
             .lock()
             .map_err(|_| HostError::Storage("connection state poisoned".into()))?
@@ -2051,16 +2105,43 @@ impl HostConnection {
 
     /// Bind an explicit DoD read grant only on a verified accepted Onion stream.
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
-    pub fn bind_dod_read(&mut self, _ingress: &harw_onion::AcceptedOnionIngress,
-        current: Arc<dyn Fn() -> bool + Send + Sync>) {
-        if self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity)) && current() {
-            self.dod_read_current = Some(current);
+    pub fn bind_dod_read(
+        &mut self,
+        _ingress: &harw_onion::AcceptedOnionIngress,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> bool {
+        if !self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity)) || !current() {
+            return false;
         }
+        self.dod_read_current = Some(current);
+        true
     }
 
     fn dod_read_admitted(&self) -> bool {
         self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity))
             && self.dod_read_current.as_ref().is_some_and(|current| current())
+    }
+
+    fn dod_answer_authority(&self) -> Result<(&crate::dod_read::DodAnswerService, crate::dod_read::DodAuthority), PortError> {
+        let caps = self.granted()?;
+        if !caps.observe || !self.dod_read_admitted()
+            || !self.dod_read_negotiated.load(Ordering::Acquire)
+            || !self.dod_inbox_negotiated.load(Ordering::Acquire)
+            || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
+            return Err(PortError::Denied("DoD answer unavailable".into()));
+        }
+        let service = self.host.dod_read.get().and_then(|service| service.answer.as_ref())
+            .ok_or_else(|| PortError::Denied("DoD answer unavailable".into()))?;
+        if !service.grant.admits(&self.identity) { return Err(PortError::Revoked); }
+        let mapper = self.dod_read_current.as_ref().cloned().ok_or(PortError::Revoked)?;
+        let host = Arc::clone(&self.host);
+        let identity = self.identity.clone();
+        let current = Arc::new(move || {
+            !host.is_draining() && !host.is_revoked(&identity) && mapper()
+                && host.dod_read.get().and_then(|service| service.answer.as_ref())
+                    .is_some_and(|service| service.grant.admits(&identity))
+        });
+        Ok((service, current))
     }
 
     /// Bind only the session derived from this exact accepted Onion stream.
@@ -2283,10 +2364,13 @@ impl HostConnection {
                         && caps.observe && self.dod_read_admitted()
                         && self.host.dod_read.get().is_some_and(|service| service.inbox)
                         && params.features.iter().any(|name| name == features::DOD_READ_V1),
-                    features::DOD_ANSWER_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
+                    features::DOD_ANSWER_V1 | features::DOD_ANSWER_RECEIPT_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
                         && caps.observe && self.dod_read_admitted()
                         && self.host.dod_read.get().and_then(|service| service.answer.as_ref())
-                            .is_some_and(|service| service.grant.admits(&self.identity))
+                            .is_some_and(|service| service.grant.admits(&self.identity)
+                                && (feature.as_str() == features::DOD_ANSWER_V1
+                                    || (service.receipt.is_some()
+                                        && params.features.iter().any(|name| name == features::DOD_ANSWER_V1))))
                         && params.features.iter().any(|name| name == features::DOD_READ_V1)
                         && params.features.iter().any(|name| name == features::DOD_INBOX_V1),
                     features::CLOUD_FILES_V1 => wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
@@ -2384,6 +2468,8 @@ impl HostConnection {
             .any(|feature| feature == features::DOD_INBOX_V1), Ordering::Release);
         self.dod_answer_negotiated.store(granted_features.iter()
             .any(|feature| feature == features::DOD_ANSWER_V1), Ordering::Release);
+        self.dod_receipt_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_ANSWER_RECEIPT_V1), Ordering::Release);
         self.cloud_files.store(granted_features.iter()
             .any(|feature| feature == features::CLOUD_FILES_V1), Ordering::SeqCst);
         self.cloud_library.store(granted_features.iter()
@@ -3699,6 +3785,7 @@ impl HostConnection {
         let creation_guarded = creation_authority.is_some();
         #[cfg(not(feature = "owner-creation-receipts"))]
         let creation_guarded = false;
+        self.granted()?;
         let mut publication = UnpublishedCreation {
             host: &self.host,
             session_id: record.session_id.clone(),
@@ -3711,6 +3798,7 @@ impl HostConnection {
                 .prepare_execution(&record.session_id, admission)
                 .await?;
         }
+        self.granted()?;
         if let Some((_, project, root)) = &displayed {
             let target = self.host.driver.archive_journal_binding(&record.session_id)?;
             if std::fs::canonicalize(&target.root)? != *root {
@@ -3725,6 +3813,7 @@ impl HostConnection {
                 })?;
             }
         }
+        self.granted()?;
         self.host
             .driver
             .create_session(&record.session_id, record.title.as_deref())
@@ -3740,6 +3829,7 @@ impl HostConnection {
             (None, None) => 0,
             (Some(_), None) => return Err(HostError::Protocol("missing fork source".into())),
         };
+        self.granted()?;
         self.initialize_title_source(&record);
         if creation_guarded {
             #[cfg(feature = "owner-creation-receipts")]
@@ -4102,12 +4192,7 @@ impl HostConnection {
                 })
             })
             .count();
-        let listeners = self
-            .host
-            .listeners
-            .lock()
-            .map(|listeners| listeners.len())
-            .unwrap_or(0);
+        let listeners = self.host.listeners.len();
         Ok(GatewayStatus {
             host_epoch: self.host.epoch,
             node: self.host.tools.node().map(str::to_owned),
@@ -4165,12 +4250,7 @@ impl HostConnection {
 
     fn listeners_sync(&self) -> Result<GatewayListenersResult, HostError> {
         self.gateway_admit(Need::GatewayRead)?;
-        let listeners = self
-            .host
-            .listeners
-            .lock()
-            .map_err(|_| HostError::Storage("listener table poisoned".into()))?
-            .clone();
+        let listeners = self.host.listeners.snapshot()?;
         Ok(GatewayListenersResult { listeners })
     }
 
@@ -4236,17 +4316,7 @@ impl HostConnection {
     ) -> Result<GatewayListenerInfo, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
         self.require_unscoped()?;
-        let mut listeners = self
-            .host
-            .listeners
-            .lock()
-            .map_err(|_| HostError::Storage("listener table poisoned".into()))?;
-        let listener = listeners
-            .iter_mut()
-            .find(|listener| listener.name == params.name)
-            .ok_or(HostError::NotFound)?;
-        listener.enabled = params.enabled;
-        Ok(listener.clone())
+        self.host.listeners.set_enabled(&params.name, params.enabled)
     }
 
     /// Admission of `gateway.tools.*`: admin cap and the agent visible to
@@ -4725,29 +4795,12 @@ impl SessionPort for HostConnection {
     fn dod_answer(&self, request: harw_protocol::dod::AnswerRequest)
         -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
         Box::pin(async move {
-            let caps = self.granted()?;
-            if !caps.observe || !self.dod_read_admitted()
-                || !self.dod_read_negotiated.load(Ordering::Acquire)
-                || !self.dod_inbox_negotiated.load(Ordering::Acquire)
-                || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
-                return Err(PortError::Denied("DoD answer unavailable".into()));
-            }
+            let (service, current) = self.dod_answer_authority()?;
             request.validate()?;
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
             let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD answer busy".into()))?;
-            let service = self.host.dod_read.get().and_then(|service| service.answer.as_ref())
-                .ok_or_else(|| PortError::Denied("DoD answer unavailable".into()))?;
-            if !service.grant.admits(&self.identity) { return Err(PortError::Revoked); }
             let actor = service.grant.answer_actor();
             let answer = Arc::clone(&service.answer);
-            let mapper = self.dod_read_current.as_ref().cloned().ok_or(PortError::Revoked)?;
-            let host = Arc::clone(&self.host);
-            let identity = self.identity.clone();
-            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                !host.is_draining() && !host.is_revoked(&identity) && mapper()
-                    && host.dod_read.get().and_then(|service| service.answer.as_ref())
-                        .is_some_and(|service| service.grant.admits(&identity))
-            });
             let check = Arc::clone(&current);
             let expected = request.clone();
             let receipt = tokio::task::spawn_blocking(move || {
@@ -4757,6 +4810,35 @@ impl SessionPort for HostConnection {
             if !current() { return Err(PortError::Revoked); }
             receipt.validate()?;
             if receipt.request != expected { return Err(PortError::Protocol("DoD receipt mismatch".into())); }
+            Ok(receipt)
+        })
+    }
+
+    fn dod_answer_receipt(&self, request: harw_protocol::dod::AnswerRequest)
+        -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
+        Box::pin(async move {
+            let (service, current) = self.dod_answer_authority()?;
+            let lookup = service.receipt.as_ref()
+                .filter(|_| self.dod_receipt_negotiated.load(Ordering::Acquire))
+                .cloned()
+                .ok_or_else(|| PortError::Denied("DoD answer receipt unavailable".into()))?;
+            request.validate()?;
+            static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD receipt lookup busy".into()))?;
+            let actor = service.grant.answer_actor();
+            let check = Arc::clone(&current);
+            let expected = request.clone();
+            let receipt = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                lookup(&actor, &request, check)
+            }).await.map_err(|_| PortError::Busy("DoD receipt lookup failed".into()))??;
+            if !current() { return Err(PortError::Revoked); }
+            if let Some(receipt) = &receipt {
+                receipt.validate()?;
+                if receipt.request != expected {
+                    return Err(PortError::Protocol("DoD receipt mismatch".into()));
+                }
+            }
             Ok(receipt)
         })
     }
@@ -6119,10 +6201,21 @@ impl SessionHost {
     pub fn install_dod_owner(&self, grant: crate::dod_read::DodReadGrant,
         read: crate::dod_read::DodReadProvider, inbox: bool,
         answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>) -> Result<(), HostError> {
+        self.install_dod_owner_with_receipts(grant, read, inbox, answer, None)
+    }
+
+    /// Add read-only recovery under the same exact answer grant.
+    pub fn install_dod_owner_with_receipts(&self, grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider, inbox: bool,
+        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>,
+        receipt: Option<crate::dod_read::DodReceiptProvider>) -> Result<(), HostError> {
         if answer.as_ref().is_some_and(|(other, _)| !inbox || other != &grant) {
             return Err(HostError::Denied("DoD answer grant does not match read identity".into()));
         }
-        let answer = answer.map(|(grant, answer)| crate::dod_read::DodAnswerService { grant, answer });
+        if receipt.is_some() && answer.is_none() {
+            return Err(HostError::Denied("DoD receipt requires the exact answer grant".into()));
+        }
+        let answer = answer.map(|(grant, answer)| crate::dod_read::DodAnswerService { grant, answer, receipt });
         self.inner.dod_read.set(crate::dod_read::DodReadService { grant, read, inbox, answer })
             .map_err(|_| HostError::Denied("DoD read already installed".into()))
     }

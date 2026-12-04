@@ -19,14 +19,18 @@
 #![forbid(unsafe_code)]
 
 pub mod alias;
+pub mod channel_manager;
 pub mod conn;
 mod connector;
 mod owner_status;
 pub mod port;
 mod profile;
 pub mod reconnect;
+#[cfg(feature = "onion")]
+pub mod rollover;
 
 pub use alias::{AliasStore, HostAlias};
+pub use conn::ChannelLiveness;
 pub use conn::{
     ConnectOptions, Endpoint, NodeEndpoint, RemoteConnection, RemoteFrames, connect_io,
     connect_node, connect_unix,
@@ -39,6 +43,10 @@ pub use connector::{
 };
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector};
+#[cfg(feature = "onion")]
+pub use connector::rollover::{HandoverSource, ManagedOnionRollover};
+#[cfg(all(feature = "onion-vpn", unix))]
+pub use connector::rollover::{PlatformOnionNetwork, PlatformRolloverCarrier};
 #[cfg(feature = "onion")]
 pub use harw_onion::OnionClientConfig;
 pub use harw_onion::OnionLocator;

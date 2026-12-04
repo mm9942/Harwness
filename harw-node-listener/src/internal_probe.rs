@@ -2,13 +2,14 @@
 //! There is no session, tool, job or upgrade handler on this inlet.
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::future::{Ready, ready};
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use harw_node_transport::{
-    AuthHubNodeSigner, AuthHubSign, LocalNode, NodeBody, NodeIdentity, NodeTransportServer,
+    AuthHubNodeSigner, AuthHubSign, LocalNode, NodeBody, NodeIdentity, NodeTransportServer, OwnerProcessChannelBinding,
     PinnedPeers, ServerOptions, TranscriptWrappedVerifier, node_key_fingerprint,
     owner_process_channel_binding_of, peer_of,
 };
@@ -17,10 +18,14 @@ use harw_onion::{AcceptedOnionStream, OnionPlane, OnionPublication, OnionService
 use harw_protocol::internal_probe::{InternalProbeReply, MAX_INTERNAL_PROBE_RESPONSE};
 use harw_types::NodeId;
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::BodyExt as _;
+use http_body_util::{BodyExt as _, Limited};
+use tokio::sync::watch;
 use hyper::body::{Body as _, Incoming};
 
 use crate::{ListenerError, box_response, status};
+
+mod rollover;
+pub use rollover::{InternalCandidateOwner, InternalCandidateRoute, InternalCommitRequest, InternalStageRequest};
 
 /// The only path accepted by the internal proof inlet.
 pub use harw_protocol::internal_probe::INTERNAL_PROBE_PATH;
@@ -48,6 +53,8 @@ pub struct InternalProbeIntake {
     expected: LocatorVersion,
     peers: Arc<PeerPolicy>,
     transport: NodeTransportServer,
+    local_key: [u8; 32],
+    draining: watch::Sender<bool>,
 }
 
 impl InternalProbeIntake {
@@ -101,7 +108,25 @@ impl InternalProbeIntake {
             expected,
             peers: Arc::new(PeerPolicy { pinned, current: Arc::new(current) }),
             transport,
+            local_key: local,
+            draining: watch::channel(false).0,
         })
+    }
+
+    pub fn local_node_id(&self) -> &NodeId {
+        self.transport.node_id()
+    }
+
+    pub fn local_key_fingerprint(&self) -> [u8; 32] {
+        self.local_key
+    }
+
+    pub fn admits_peer_pin(&self, node: &NodeId, key: [u8; 32]) -> bool {
+        self.peers.admits(node, key)
+    }
+
+    pub fn retire_publication(&self) {
+        self.draining.send_replace(true);
     }
 
     /// The publication is checked before TLS, then the pinned peer is checked
@@ -112,8 +137,17 @@ impl InternalProbeIntake {
         handshake_timeout: Duration,
     ) -> Result<(), ListenerError> {
         let (io, ingress) = stream.into_parts();
-        let publication = ingress.publication();
-        if !publication.is_live()
+        self.serve_application(io, ingress.publication(), handshake_timeout, None).await
+    }
+
+    async fn serve_application(
+        &self,
+        io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        publication: &OnionPublication,
+        handshake_timeout: Duration,
+        route: Option<InternalCandidateRoute>,
+    ) -> Result<(), ListenerError> {
+        if *self.draining.borrow() || !publication.is_live()
             || publication.plane() != OnionPlane::Internal
             || publication.service_id() != &self.service
             || publication.locator() != self.expected.locator()
@@ -121,9 +155,16 @@ impl InternalProbeIntake {
         {
             return Err(ListenerError::UnknownPeer);
         }
-        let service = Probe { publication: publication.clone(), peers: self.peers.clone() };
+        let mut draining = self.draining.subscribe();
+        let service = Probe {
+            publication: publication.clone(),
+            peers: self.peers.clone(),
+            draining: draining.clone(),
+            rollover: route.map(|route| rollover::CandidateService::new(route, publication.clone())),
+        };
         tokio::select! {
             biased;
+            _ = draining.wait_for(|draining| *draining) => Ok(()),
             () = publication.retired() => Ok(()),
             result = tokio::time::timeout(
                 MAX_CONNECTION_TIME,
@@ -135,19 +176,22 @@ impl InternalProbeIntake {
             }
         }
     }
+
 }
 
 #[derive(Clone)]
 struct Probe {
     publication: OnionPublication,
     peers: Arc<PeerPolicy>,
+    draining: watch::Receiver<bool>,
+    rollover: Option<rollover::CandidateService>,
 }
 
 impl Probe {
     fn admitted(&self, request: &Request<Incoming>) -> bool {
         let Ok(peer) = peer_of(request) else { return false; };
         let Some(channel) = owner_process_channel_binding_of(request) else { return false; };
-        self.publication.is_live() && channel.is_live() && !channel.is_dialer()
+        !*self.draining.borrow() && self.publication.is_live() && channel.is_live() && !channel.is_dialer()
             && channel.peer() == &peer
             && channel.verified_peer_key_fingerprint()
                 .is_some_and(|key| self.peers.admits(&peer.node_id, key))
@@ -190,13 +234,21 @@ impl Probe {
 impl tower_service::Service<Request<Incoming>> for Probe {
     type Response = Response<NodeBody>;
     type Error = Infallible;
-    type Future = Ready<Result<Self::Response, Self::Error>>;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
-        ready(Ok(self.respond(request)))
+        let service = self.clone();
+        Box::pin(async move {
+            if matches!(request.uri().path(), harw_protocol::onion_rollover::PROBE_PATH | harw_protocol::onion_rollover::COMMITTED_PATH) {
+                if let Some(rollover) = service.rollover.as_ref() {
+                    return Ok(rollover.handle(request).await);
+                }
+            }
+            Ok(service.respond(request))
+        })
     }
 }

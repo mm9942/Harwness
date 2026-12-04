@@ -27,7 +27,7 @@ onion-internal-probe = ["onion", "harw-node-listener/onion-internal-probe"]
 default = []
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
-onion = ["harw-session-remote/onion", "harw-node-listener/onion-files", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
+onion = ["dep:aws-lc-rs", "harw-node-listener/onion-rollover", "harw-session-remote/onion", "harw-node-listener/onion-files", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
 # The authenticated Onion terminal additionally needs an explicit fixed launcher policy.
 onion-terminal = ["onion", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
 # Optional exact Root-Hub placement and owner process proof. Default-off at startup.

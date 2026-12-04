@@ -59,6 +59,8 @@ mod tool;
 
 #[cfg(feature = "remote")]
 mod remote;
+#[cfg(feature = "dod-shared-carrier")]
+mod dod;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -84,6 +86,12 @@ pub use tool::{ContextItem, ContextSource, FnTool, Tool, ToolContext, ToolError}
 
 #[cfg(feature = "remote")]
 pub use remote::{RemoteBuilder, RemoteHarwness, RemoteSession, RemoteSessionInfo};
+#[cfg(feature = "dod-shared-carrier")]
+pub use dod::{
+    DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDisposition, DodError, DodFinding,
+    DodInbox, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor, DodSnapshot,
+    DodSourceIdentity, DodVerdict,
+};
 
 /// `serde_json`, in der Fassung, die die SDK-Signaturen verwenden.
 pub use serde_json;

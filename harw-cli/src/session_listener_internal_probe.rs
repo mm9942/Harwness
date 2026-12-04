@@ -17,9 +17,10 @@ use harw_onion::{
     OnionServerConfig, OnionServiceId, PublisherBudget,
 };
 use harw_types::NodeId;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use crate::onion_rollover::internal::{AgentProbeRun, AgentProbeTrial, ProbePolicy};
 
-use super::{HubSign, ONION_HANDSHAKE_TIMEOUT, ONION_LOCATOR};
+use super::{HubSign, ONION_HANDSHAKE_TIMEOUT, project_onion_locator};
 
 const MAX_CONFIG: u64 = 320 * 1024;
 const MAX_PEERS: usize = 64;
@@ -37,6 +38,8 @@ struct Settings {
     locator: String,
     locator_generation: u64,
     peers: Vec<Peer>,
+    #[serde(default)]
+    rollover_probe_policy: Option<ProbePolicy>,
     #[serde(default)]
     capacity: Capacity,
 }
@@ -94,7 +97,7 @@ impl LaneCapacity {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Peer {
     node: NodeId,
@@ -161,6 +164,7 @@ pub(super) struct Prepared {
     spec: IsolatedOnionSpec,
     intake: InternalProbeIntake,
     client_limits: AcceptLimits,
+    trial: Option<AgentProbeTrial>,
 }
 
 pub(super) async fn prepare(
@@ -181,6 +185,8 @@ pub(super) async fn prepare(
     if settings.peers.is_empty() || settings.peers.len() > MAX_PEERS {
         return Err("internal probe peer list out of bounds".into());
     }
+    let peer_policy = serde_json::to_vec(&settings.peers).map_err(|_| "internal peer policy cannot be encoded")?;
+    let peer_registry = harw_protocol::onion_rollover::digest(&peer_policy);
     let (client_limits, internal_limits) = settings.capacity.resolve()?;
     let service = OnionServiceId::new(settings.service_id).map_err(|e| e.to_string())?;
     let generation = LocatorGeneration::new(settings.locator_generation).map_err(|e| e.to_string())?;
@@ -216,10 +222,23 @@ pub(super) async fn prepare(
         Arc::new(HubSign(hub)), client, pins,
         move |_, _| pin.current(),
     ).map_err(|e| e.to_string())?;
+    let trial = AgentProbeTrial::load(
+        settings.rollover_probe_policy.as_ref(),
+        peer_registry,
+        &intake,
+        &harw_onion::OnionServiceSpec {
+            id: service.clone(),
+            plane: OnionPlane::Internal,
+            locator_generation: generation,
+            config: publisher.clone(),
+        },
+        &settings.directory,
+    )?;
     Ok(Prepared {
         spec: IsolatedOnionSpec { id: service, locator_generation: generation, publisher },
         intake,
         client_limits,
+        trial,
     })
 }
 
@@ -259,6 +278,210 @@ pub(super) async fn launch_pair(
             async move { let _ = probe.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await; }
         },
     ).await.map_err(|_| "isolated Onion pair did not start".to_owned())?;
-    let _ = ONION_LOCATOR.set(locator.to_string());
+    project_onion_locator(Some(&locator));
     Ok(pair)
+}
+
+/// Pair selected through the scoped publisher inventory. The role wrappers
+/// keep their independent protocol owners until both publishers are joined.
+pub(crate) struct ManagedProbePair {
+    client: PairedClient,
+    internal: PairedInternal,
+}
+
+enum PairedClient {
+    Managed(crate::onion_rollover::RunningRollover),
+    Legacy(harw_onion::OnionSupervisor),
+}
+
+enum PairedInternal {
+    Managed(AgentProbeRun),
+    Probe(harw_onion::OnionSupervisor),
+}
+
+impl PairedInternal {
+    fn initial_status(&self) -> super::OnionPublicationStatus {
+        match self {
+            Self::Managed(owner) => owner.initial_status(),
+            Self::Probe(owner) => owner.status(),
+        }
+    }
+
+    async fn stop_and_join(self) {
+        match self {
+            Self::Managed(owner) => owner.stop_and_join().await,
+            Self::Probe(owner) => owner.stop_and_join().await,
+        }
+    }
+}
+
+impl ManagedProbePair {
+    pub(crate) async fn stop_and_join(self) {
+        let Self { client, internal } = self;
+        let stop_client = async move {
+            match client {
+                PairedClient::Managed(owner) => owner.stop_and_join().await,
+                PairedClient::Legacy(owner) => owner.stop_and_join().await,
+            }
+        };
+        tokio::join!(stop_client, internal.stop_and_join());
+    }
+}
+
+impl Prepared {
+    pub(super) fn has_trial(&self) -> bool {
+        self.trial.is_some()
+    }
+
+    fn scoped_spec(&mut self) -> Result<harw_onion::OnionServiceSpec, String> {
+        let mut spec = harw_onion::OnionServiceSpec {
+            id: self.spec.id.clone(),
+            plane: OnionPlane::Internal,
+            locator_generation: self.spec.locator_generation,
+            config: self.spec.publisher.clone(),
+        };
+        if let Some(trial) = &mut self.trial {
+            let limits = if trial.has_candidate() {
+                split_capacity(spec.config.limits, "Internal")?
+            } else {
+                spec.config.limits
+            };
+            trial.set_limits(limits);
+            spec = trial.primary_spec(&spec)?;
+            spec.config.limits = limits;
+        }
+        Ok(spec)
+    }
+
+    fn launch_scoped(
+        self,
+        manager: &harw_onion::OnionServiceManager,
+        internal: harw_onion::OnionServiceSpec,
+        gate: super::InitialOnionDispatch,
+    ) -> Result<PairedInternal, String> {
+        if let Some(trial) = self.trial {
+            return Ok(PairedInternal::Managed(trial.launch(manager.clone(), internal, self.intake, (), gate)?));
+        }
+        let publisher = manager.start(&internal.id, |_| {}, move |stream| {
+            let intake = self.intake.clone();
+            let admitted = gate.is_open();
+            async move {
+                if admitted {
+                    let _ = intake.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await;
+                }
+            }
+        }).map_err(|_| "Internal publisher could not start")?;
+        Ok(PairedInternal::Probe(publisher))
+    }
+}
+
+fn split_capacity(mut limits: AcceptLimits, lane: &str) -> Result<AcceptLimits, String> {
+    limits.max_circuits /= 2;
+    limits.max_streams /= 2;
+    if limits.max_circuits == 0 || limits.max_streams == 0 {
+        return Err(format!("{lane} capacity cannot accommodate two rollover publishers"));
+    }
+    let streams = u32::try_from(limits.max_streams).map_err(|_| "publisher capacity exceeds its limit")?;
+    limits.max_streams_per_circuit = limits.max_streams_per_circuit.min(streams);
+    Ok(limits)
+}
+
+fn paired_inventory(
+    client: harw_onion::OnionServiceSpec,
+    internal: harw_onion::OnionServiceSpec,
+) -> Result<harw_onion::OnionServiceManager, String> {
+    harw_onion::OnionServiceManager::new(
+        harw_onion::OnionAggregateLimits { circuits: PAIR_LIMIT, streams: PAIR_LIMIT },
+        [client, internal],
+    ).map_err(|_| "Client and Internal publication inventory is invalid".into())
+}
+
+pub(super) async fn launch_managed_pair(
+    mut controller: crate::onion_rollover::ConfiguredRollover,
+    intake: StreamIntake,
+    mut probe: Prepared,
+    remote_dir: &Path,
+) -> Result<ManagedProbePair, String> {
+    use super::{InitialOnionDispatch, ONION_STARTUP_TIMEOUT, release_initial_onion_pair, start_client_with_initial_peer};
+
+    let limits = if controller.has_candidate_proposal()? {
+        split_capacity(probe.client_limits, "Client")?
+    } else {
+        probe.client_limits
+    };
+    controller.set_client_limits(limits);
+    let active = controller.active_spec()?;
+    let internal = probe.scoped_spec()?;
+    let manager = paired_inventory(active.clone(), internal.clone())?;
+    let (release, gate) = InitialOnionDispatch::closed();
+    let internal = probe.launch_scoped(&manager, internal, gate.clone())?;
+    let internal_status = internal.initial_status();
+    let deadline = tokio::time::Instant::now() + ONION_STARTUP_TIMEOUT;
+    let client = match start_client_with_initial_peer(
+        controller.launch(manager, intake, active, remote_dir, gate),
+        Some(&internal_status),
+        deadline,
+    ).await {
+        Ok(client) => client,
+        Err(error) => {
+            internal.stop_and_join().await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = release_initial_onion_pair(release, client.initial_status(), internal_status, deadline).await {
+        tokio::join!(client.stop_and_join(), internal.stop_and_join());
+        return Err(error);
+    }
+    Ok(ManagedProbePair { client: PairedClient::Managed(client), internal })
+}
+
+pub(super) async fn launch_managed_internal_pair(
+    dir: &Path,
+    intake: StreamIntake,
+    mut probe: Prepared,
+) -> Result<ManagedProbePair, String> {
+    use super::{InitialOnionDispatch, ONION_STARTUP_TIMEOUT, release_initial_onion_pair};
+
+    let locator = crate::onion_identity::expected_locator(dir)?
+        .ok_or("Internal rollover requires an existing pinned Client Onion locator")?;
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    for path in [dir, state.as_path(), cache.as_path()] {
+        owned_directory(path)?;
+    }
+    let mut config = OnionServerConfig::new(state, cache);
+    config.virtual_port = locator.port();
+    config.expected_locator = Some(locator);
+    config.limits = probe.client_limits;
+    let client = harw_onion::OnionServiceSpec {
+        id: OnionServiceId::new(harw_protocol::channel::CLIENT_ONION_SERVICE).map_err(|error| error.to_string())?,
+        plane: OnionPlane::Client,
+        locator_generation: LocatorGeneration::FIRST,
+        config,
+    };
+    let internal = probe.scoped_spec()?;
+    let manager = paired_inventory(client.clone(), internal.clone())?;
+    let (release, gate) = InitialOnionDispatch::closed();
+    let internal = probe.launch_scoped(&manager, internal, gate.clone())?;
+    let client = match manager.start(&client.id, |_| {}, move |stream| {
+        let intake = intake.clone();
+        let admitted = gate.is_open();
+        async move {
+            if admitted {
+                let _ = intake.serve_onion(stream, ONION_HANDSHAKE_TIMEOUT).await;
+            }
+        }
+    }) {
+        Ok(client) => client,
+        Err(_) => {
+            internal.stop_and_join().await;
+            return Err("Client publisher could not start".into());
+        }
+    };
+    let deadline = tokio::time::Instant::now() + ONION_STARTUP_TIMEOUT;
+    if let Err(error) = release_initial_onion_pair(release, client.status(), internal.initial_status(), deadline).await {
+        tokio::join!(client.stop_and_join(), internal.stop_and_join());
+        return Err(error);
+    }
+    Ok(ManagedProbePair { client: PairedClient::Legacy(client), internal })
 }

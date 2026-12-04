@@ -34,7 +34,7 @@ impl OnionServiceId {
 
     #[cfg(feature = "service")]
     pub(crate) fn legacy() -> Self {
-        Self("legacy".into())
+        Self("harw-session".into())
     }
 }
 
@@ -57,6 +57,8 @@ struct Publication {
     locator_generation: LocatorGeneration,
     generation: u64,
     retired: watch::Receiver<bool>,
+    #[cfg(feature = "service")]
+    managed: Option<Arc<()>>,
 }
 
 impl OnionPublication {
@@ -75,12 +77,6 @@ impl OnionPublication {
         &self.0.locator
     }
 
-    /// Compare two handles without exposing identifier material.
-    #[must_use]
-    pub fn same_instance(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
     /// Durable service locator generation. Different publication launches may
     /// use this same locator and generation after a routine restart.
     #[must_use]
@@ -92,6 +88,17 @@ impl OnionPublication {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.0.generation
+    }
+
+    /// Compare the identities of two accepted streams' actual publisher launches.
+    #[must_use]
+    pub fn same_launch(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn belongs_to(&self, permit: &Arc<()>) -> bool {
+        self.0.managed.as_ref().is_some_and(|managed| Arc::ptr_eq(managed, permit))
     }
 
     #[must_use]
@@ -120,11 +127,12 @@ pub(crate) struct PublicationOwner(watch::Sender<bool>);
 
 #[cfg(feature = "service")]
 impl PublicationOwner {
-    pub(crate) fn new(
+    pub(crate) fn new_scoped(
         id: OnionServiceId,
         plane: OnionPlane,
         locator: OnionLocator,
         locator_generation: LocatorGeneration,
+        managed: Option<Arc<()>>,
     ) -> Result<(Self, OnionPublication), OnionError> {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_GENERATION
@@ -140,6 +148,7 @@ impl PublicationOwner {
             locator_generation,
             generation,
             retired,
+            managed,
         }));
         Ok((Self(owner), publication))
     }

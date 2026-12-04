@@ -10,10 +10,11 @@ rust-version.workspace = true
 
 [features]
 onion-files = []
-onion = ["onion-files", "harw-onion/client"]
+onion = ["onion-files", "harw-onion/client", "dep:aws-lc-rs"]
 onion-vpn = ["onion", "harw-onion/vpn-client"]
 
 [dependencies]
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 harw-onion = { path = "../harw-onion" }
 harw-protocol = { path = "../harw-protocol" }
 harw-types = { path = "../harw-types" }

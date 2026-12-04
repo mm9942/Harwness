@@ -35,7 +35,7 @@ pub use publication::{OnionPlane, OnionPublication, OnionServiceId};
 
 pub use scope::IsolationScope;
 
-pub use error::{OnionError, OnionStage};
+pub use error::{OnionError, OnionFailureKind, OnionStage};
 
 #[cfg(feature = "client")]
 mod client;
@@ -50,6 +50,8 @@ pub use client::vpn::{ProtectedOnionClient, RelaySocketProtector};
 pub use server::{
     AcceptLimits, DEFAULT_NICKNAME, OnionServer, OnionServerConfig, OnionServiceStatus,
     IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, OnionSupervisor, PublisherBudget,
+    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateTurn, OnionPublisherStatus,
+    OnionServiceManager, OnionServiceSpec,
 };
 
 /// Virtual port an onion service listens on unless configured otherwise.
@@ -250,10 +252,14 @@ pub struct AcceptedOnionStream(OnionStream, AcceptedOnionIngress);
 pub struct AcceptedOnionIngress(OnionPublication);
 
 impl AcceptedOnionIngress {
-    /// The immutable origin recorded by the accepting publication.
     #[must_use]
     pub fn publication(&self) -> &OnionPublication {
         &self.0
+    }
+
+    #[must_use]
+    pub fn is_client(&self) -> bool {
+        self.0.plane() == OnionPlane::Client && self.0.is_live()
     }
 }
 

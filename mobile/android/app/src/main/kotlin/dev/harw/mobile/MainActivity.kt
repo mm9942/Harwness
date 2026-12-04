@@ -724,6 +724,22 @@ internal open class MainActivity : HarwLocaleActivity() {
         val profilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
             if (it != null) cloud.importProfile(it)
         }
+        var rolloverReview by remember { mutableStateOf<ReviewedOnionRollover?>(null) }
+        var rolloverRecovery by remember { mutableStateOf<OnionRolloverRecoveryTarget?>(null) }
+        val rolloverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) cloud.reviewOnionRollover(uri) { rolloverReview = it }
+        }
+        val recoveryPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val target = rolloverRecovery
+            rolloverRecovery = null
+            if (uri != null && target != null) cloud.recoverOnionRollover(target, uri)
+        }
+        rolloverReview?.let { reviewed ->
+            OnionRolloverReviewDialog(reviewed.review, onDismiss = { rolloverReview = null }) {
+                rolloverReview = null
+                cloud.installOnionRollover(reviewed)
+            }
+        }
         val enrollmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
             if (it != null) cloud.exportEnrollment(it)
         }
@@ -1085,6 +1101,15 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onBack = { openSettings(SettingsRoute.Hub) },
                     onImport = {
                         profilePicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                    },
+                    onRolloverImport = {
+                        rolloverPicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                    },
+                    onRolloverRecovery = {
+                        cloud.prepareOnionRolloverRecovery { target ->
+                            rolloverRecovery = target
+                            recoveryPicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                        }
                     },
                     onExport = { enrollmentPicker.launch("harw-device-enrollment.json") },
                     onShowEnrollmentQr = { cloud.showEnrollmentQr { enrollmentQr = it } },

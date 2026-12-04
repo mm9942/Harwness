@@ -9,30 +9,36 @@ mod accept;
 mod health;
 mod identity;
 mod isolation_plan;
+mod manager;
 mod supervisor;
 
 pub use health::OnionServiceStatus;
+pub use manager::{
+    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateTurn, OnionServiceManager,
+    OnionServiceSpec,
+};
 pub use isolation_plan::{IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, PublisherBudget};
-pub use supervisor::OnionSupervisor;
+pub use supervisor::{OnionPublisherStatus, OnionSupervisor};
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use safelog::DisplayRedacted;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tor_hsservice::config::OnionServiceConfigBuilder;
-use tor_hsservice::{HsNickname, OnionServiceConfig, RunningOnionService};
+use tor_hsservice::{HsNickname, OnionServiceConfig, RendRequest, RunningOnionService};
 use tracing::info;
 
 use crate::client::runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
 use crate::publication::PublicationOwner;
 use crate::rotation::LocatorGeneration;
 use crate::{
-    AcceptedOnionIngress, AcceptedOnionStream, BootstrapProgress, DEFAULT_VIRTUAL_PORT, OnionError,
-    OnionLocator, OnionPlane, OnionPublication, OnionServiceId, OnionStream,
+    AcceptedOnionStream, BootstrapProgress, DEFAULT_VIRTUAL_PORT, OnionError, OnionLocator,
+    OnionPlane, OnionPublication, OnionServiceId, OnionStage, OnionStream,
 };
 use accept::{AcceptCtx, accept_loop};
 
@@ -110,6 +116,19 @@ impl OnionServerConfig {
 /// lifetime with this publisher, including when a pending launch is cancelled.
 struct PublisherRuntime(Option<tokio::runtime::Runtime>);
 
+impl PublisherRuntime {
+    async fn stop_and_join(&mut self) -> bool {
+        if let Some(runtime) = self.0.take() {
+            // Runtime::drop waits for Arti's tasks and the state/cache leases.
+            tokio::task::spawn_blocking(move || drop(runtime))
+                .await
+                .is_ok()
+        } else {
+            true
+        }
+    }
+}
+
 impl Drop for PublisherRuntime {
     fn drop(&mut self) {
         if let Some(runtime) = self.0.take() {
@@ -126,14 +145,16 @@ impl Drop for PublisherRuntime {
 pub struct OnionServer {
     publication: OnionPublication,
     publication_owner: PublicationOwner,
+    accept: Option<JoinHandle<()>>,
     // Field order is drop order: tasks first, then the service, then the client.
     tasks: TaskGuard,
     status: watch::Receiver<OnionServiceStatus>,
-    stream_slots: Arc<Semaphore>,
-    stream_capacity: usize,
+    live_streams: Arc<AtomicUsize>,
     _service: Arc<RunningOnionService>,
-    _client: Arc<ArtiClient>,
-    _runtime: PublisherRuntime,
+    _client: PublisherClient,
+    runtime: PublisherRuntime,
+    // Managed process budgets stay reserved until this service has stopped.
+    _reservation: Option<Arc<manager::Reservation>>,
 }
 
 const _: () = {
@@ -141,7 +162,109 @@ const _: () = {
     assert_send_sync::<OnionServer>();
 };
 
+#[derive(Clone)]
+enum PublisherClient {
+    Ordinary(Arc<ArtiClient>),
+}
+
+type RendezvousRequests = futures::stream::BoxStream<'static, RendRequest>;
+
+impl PublisherClient {
+    fn progress(&self) -> (watch::Receiver<BootstrapProgress>, JoinHandle<()>) {
+        match self {
+            Self::Ordinary(client) => spawn_progress(client.as_ref()),
+        }
+    }
+
+    async fn launch_service(
+        self,
+        config: OnionServiceConfig,
+    ) -> Result<(Arc<RunningOnionService>, RendezvousRequests), OnionError> {
+        match self {
+            Self::Ordinary(client) => launch_service(client.as_ref(), config).await,
+        }
+    }
+}
+
+async fn launch_service<R: tor_rtcompat::Runtime>(
+    client: &arti_client::TorClient<R>,
+    config: OnionServiceConfig,
+) -> Result<(Arc<RunningOnionService>, RendezvousRequests), OnionError> {
+    client.bootstrap().await.map_err(|error| map_arti_error(&error, OnionError::Bootstrap))?;
+    let (service, requests) = client
+        .launch_onion_service(config)
+        .map_err(|error| map_arti_error(&error, OnionError::Service))?
+        .ok_or_else(|| OnionError::Service("onion service is disabled".to_owned()))?;
+    Ok((service, Box::pin(requests)))
+}
+
+enum LaunchNetwork {
+    Ordinary,
+
+}
+
+impl LaunchNetwork {
+    fn client(&self, config: &OnionServerConfig) -> Result<PublisherClient, OnionError> {
+        match self {
+            Self::Ordinary => create_client(&config.state_dir, &config.cache_dir).map(PublisherClient::Ordinary),
+        }
+    }
+
+    fn is_retired(&self) -> bool {
+        match self {
+            Self::Ordinary => false,
+        }
+    }
+
+    async fn retired(&self) {
+        match self {
+            Self::Ordinary => std::future::pending().await,
+        }
+    }
+
+    fn shutdown_budget(&self) -> Option<Duration> {
+        match self {
+            Self::Ordinary => None,
+        }
+    }
+
+    async fn failed_launch(
+        &self,
+        error: OnionError,
+        cleanup: impl Future<Output = bool>,
+    ) -> OnionError {
+        let stopped = if let Some(budget) = self.shutdown_budget() {
+            matches!(tokio::time::timeout(budget, cleanup).await, Ok(true))
+        } else {
+            cleanup.await
+        };
+        if !stopped {
+            tracing::warn!(stage = ?error.stage(), "publisher startup cleanup unconfirmed");
+            return OnionError::TeardownUnconfirmed;
+        }
+        error
+    }
+
+
+}
+
 impl OnionServer {
+    /// Read and validate the on-disk service identity without network access.
+    pub fn stored_identity(config: &OnionServerConfig) -> Result<Option<OnionLocator>, OnionError> {
+        identity::stored(config, &service_config(config)?)
+    }
+
+    /// Explicit operator provisioning. Refuse to replace an existing key or
+    /// any identity for which a locator is already recorded.
+    pub fn provision_identity(config: &OnionServerConfig) -> Result<OnionLocator, OnionError> {
+        if config.virtual_port == 0 || config.expected_locator.is_some() {
+            return Err(OnionError::Identity(
+                "cannot generate a configured Onion identity",
+            ));
+        }
+        identity::provision(config, &service_config(config)?)
+    }
+
     /// Launch a service whose handler receives proof of actual Onion ingress.
     pub async fn launch_verified<P, H, F>(
         config: OnionServerConfig,
@@ -153,42 +276,15 @@ impl OnionServer {
         H: Fn(crate::AcceptedOnionStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::launch_for(
+        Self::launch_scoped(
             config,
-            progress,
             OnionServiceId::legacy(),
             OnionPlane::Client,
             LocatorGeneration::FIRST,
-            handler,
-        )
-        .await
-    }
-
-    pub(super) async fn launch_for<P, H, F>(
-        config: OnionServerConfig,
-        progress: P,
-        service_id: OnionServiceId,
-        plane: OnionPlane,
-        locator_generation: LocatorGeneration,
-        handler: H,
-    ) -> Result<Self, OnionError>
-    where
-        P: FnMut(&BootstrapProgress) + Send + 'static,
-        H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
-        F: Future<Output = ()> + Send + 'static,
-    {
-        Self::launch_bound(
-            config,
             progress,
-            service_id,
-            plane,
-            locator_generation,
-            move |stream, publication| {
-                handler(AcceptedOnionStream(
-                    stream,
-                    AcceptedOnionIngress(publication.clone()),
-                ))
-            },
+            handler,
+            None,
+            None,
         )
         .await
     }
@@ -201,11 +297,8 @@ impl OnionServer {
     ///
     /// # Errors
     /// [`OnionError::Config`] for an invalid nickname, port 0 or service
-    /// configuration; [`OnionError::CryptoProvider`] / [`OnionError::Runtime`]
-    /// when the Tor client cannot be created; [`OnionError::BootstrapTimeout`]
-    /// or [`OnionError::Bootstrap`] when bootstrapping fails;
-    /// [`OnionError::Outdated`] when the Tor network rejects this arti
-    /// version; [`OnionError::Service`] when the service cannot be launched.
+    /// configuration. Startup and service-operation failures preserve the
+    /// Arti error and stage. A timeout or outdated client has a distinct error.
     pub async fn launch<P, H, F>(
         config: OnionServerConfig,
         on_progress: P,
@@ -216,30 +309,68 @@ impl OnionServer {
         H: Fn(OnionStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::launch_bound(
-            config,
-            on_progress,
-            OnionServiceId::legacy(),
-            OnionPlane::Client,
-            LocatorGeneration::FIRST,
-            move |stream, _| handler(stream),
-        )
+        Self::launch_verified(config, on_progress, move |stream| {
+            handler(stream.into_parts().0)
+        })
         .await
     }
 
-    async fn launch_bound<P, H, F>(
+    pub(super) async fn launch_for<P, H, F>(
         config: OnionServerConfig,
-        on_progress: P,
-        service_id: OnionServiceId,
+        progress: P,
+        id: OnionServiceId,
         plane: OnionPlane,
         locator_generation: LocatorGeneration,
         handler: H,
     ) -> Result<Self, OnionError>
     where
         P: FnMut(&BootstrapProgress) + Send + 'static,
-        H: Fn(OnionStream, &OnionPublication) -> F + Send + Sync + 'static,
+        H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
+        Self::launch_scoped(config, id, plane, locator_generation, progress, handler, None, None).await
+    }
+
+    async fn launch_scoped<P, H, F>(
+        config: OnionServerConfig,
+        id: OnionServiceId,
+        plane: OnionPlane,
+        locator_generation: LocatorGeneration,
+        on_progress: P,
+        handler: H,
+        reservation: Option<Arc<manager::Reservation>>,
+        stop: Option<watch::Receiver<bool>>,
+    ) -> Result<Self, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Send + 'static,
+        H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self::launch_on_network(
+            config, id, plane, locator_generation, on_progress, handler, reservation, stop,
+            LaunchNetwork::Ordinary,
+        ).await
+    }
+
+    async fn launch_on_network<P, H, F>(
+        config: OnionServerConfig,
+        id: OnionServiceId,
+        plane: OnionPlane,
+        locator_generation: LocatorGeneration,
+        on_progress: P,
+        handler: H,
+        reservation: Option<Arc<manager::Reservation>>,
+        mut stop: Option<watch::Receiver<bool>>,
+        network: LaunchNetwork,
+    ) -> Result<Self, OnionError>
+    where
+        P: FnMut(&BootstrapProgress) + Send + 'static,
+        H: Fn(AcceptedOnionStream) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if let Some(reservation) = &reservation {
+            reservation.verify_storage()?;
+        }
         if config.virtual_port == 0 {
             return Err(OnionError::Config(
                 "virtual port must be 1..=65535".to_owned(),
@@ -247,6 +378,9 @@ impl OnionServer {
         }
         let service_config = service_config(&config)?;
         identity::verify_before_launch(&config, &service_config)?;
+        if network.is_retired() {
+            return Err(OnionError::RelayNetworkRetired);
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("harw-onion")
@@ -254,57 +388,109 @@ impl OnionServer {
             .build()
             .map_err(|e| OnionError::Runtime(e.to_string()))?;
         let handle = runtime.handle().clone();
-        let runtime = PublisherRuntime(Some(runtime));
+        let mut runtime = PublisherRuntime(Some(runtime));
         let client = {
             let _entered = handle.enter();
-            create_client(&config.state_dir, &config.cache_dir)?
+            network.client(&config)
+        };
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                return Err(network.failed_launch(error, runtime.stop_and_join()).await);
+            }
         };
 
         let mut tasks = TaskGuard::default();
-        let (progress, progress_task) = spawn_progress(&client);
+        let (progress, progress_task) = client.progress();
         tasks.push(progress_task);
         tasks.push(tokio::spawn(forward_progress(progress, on_progress)));
 
-        let publisher_client = Arc::clone(&client);
-        let launch = handle.spawn(async move {
-            publisher_client
-                .bootstrap()
-                .await
-                .map_err(|e| map_arti_error(&e, OnionError::Bootstrap))?;
-            publisher_client
-                .launch_onion_service(service_config)
-                .map_err(|e| map_arti_error(&e, OnionError::Service))?
-                .ok_or_else(|| OnionError::Service("onion service is disabled".to_owned()))
-        });
-        let (service, rend_requests) = tokio::time::timeout(config.bootstrap_timeout, launch)
-            .await
-            .map_err(|_| OnionError::BootstrapTimeout(config.bootstrap_timeout))?
-            .map_err(|e| OnionError::Runtime(e.to_string()))??;
-        let hsid = service
-            .onion_address()
-            .ok_or_else(|| OnionError::Service("onion service has no address".to_owned()))?;
-        let locator =
-            OnionLocator::new(&hsid.display_unredacted().to_string(), config.virtual_port)?;
-        if let Some(expected) = &config.expected_locator {
-            identity::require_match(expected, &locator)?;
-        }
+        let mut launch = handle.spawn(client.clone().launch_service(service_config));
+        let mut join_launch = false;
+        let launched = tokio::select! {
+            biased;
+            () = network.retired() => {
+                join_launch = true;
+                Err(OnionError::RelayNetworkRetired)
+            }
+            () = stop_requested(stop.as_mut()) => {
+                join_launch = true;
+                Err(OnionError::ServiceCancelled)
+            }
+            result = tokio::time::timeout(config.bootstrap_timeout, &mut launch) => match result {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => Err(OnionError::Runtime(error.to_string())),
+                Err(_) => {
+                    join_launch = true;
+                    Err(OnionError::BootstrapTimeout(config.bootstrap_timeout))
+                }
+            },
+        };
+        let (service, rend_requests) = match launched {
+            Ok(launched) => launched,
+            Err(error) => {
+                if join_launch {
+                    launch.abort();
+                }
+                let cleanup = async move {
+                    if join_launch {
+                        let _ = launch.await;
+                    }
+                    tasks.stop_and_join().await;
+                    drop(client);
+                    runtime.stop_and_join().await
+                };
+                return Err(network.failed_launch(error, cleanup).await);
+            }
+        };
+        let setup = (|| {
+            let hsid = service
+                .onion_address()
+                .ok_or_else(|| OnionError::Service("onion service has no address".to_owned()))?;
+            let locator =
+                OnionLocator::new(&hsid.display_unredacted().to_string(), config.virtual_port)?;
+            if let Some(expected) = &config.expected_locator {
+                identity::require_match(expected, &locator)?;
+            }
 
-        let stream_capacity = config.limits.max_streams.min(Semaphore::MAX_PERMITS);
-        let stream_slots = Arc::new(Semaphore::new(stream_capacity));
-        let (publication_owner, publication) =
-            PublicationOwner::new(service_id, plane, locator, locator_generation)?;
-        let accepted_by = publication.clone();
+            let (publication_owner, publication) = PublicationOwner::new_scoped(
+                id,
+                plane,
+                locator,
+                locator_generation,
+                reservation.as_deref().map(manager::Reservation::publication_claim),
+            )?;
+            Ok((publication_owner, publication))
+        })();
+        let (publication_owner, publication) = match setup {
+            Ok(publication) => publication,
+            Err(error) => {
+                let cleanup = async move {
+                    drop(rend_requests);
+                    drop(service);
+                    tasks.stop_and_join().await;
+                    drop(client);
+                    runtime.stop_and_join().await
+                };
+                return Err(network.failed_launch(error, cleanup).await);
+            }
+        };
+        let stream_slots = stream_slots(config.limits, reservation.as_deref());
+        let live_streams = Arc::new(AtomicUsize::new(0));
         let ctx = Arc::new(AcceptCtx {
-            handler: move |stream| handler(stream, &accepted_by),
+            publication: publication.clone(),
+            reservation: reservation.clone(),
+            handler,
             limits: config.limits,
             virtual_port: config.virtual_port,
-            stream_slots: Arc::clone(&stream_slots),
+            stream_slots,
+            live_streams: live_streams.clone(),
         });
         let (health, status) = watch::channel(OnionServiceStatus::Publishing);
         let accept_health = health.clone();
-        tasks.push(tokio::spawn(async move {
+        let accept = tokio::spawn(async move {
             accept_loop(rend_requests, ctx, accept_health).await;
-        }));
+        });
         tasks.push(tokio::spawn(health::observe(Arc::clone(&service), health)));
 
         info!(onion = %publication.locator().redacted(), "onion service launched");
@@ -315,13 +501,14 @@ impl OnionServer {
         Ok(Self {
             publication,
             publication_owner,
+            accept: Some(accept),
             tasks,
             status,
-            stream_slots,
-            stream_capacity,
+            live_streams,
             _service: service,
             _client: client,
-            _runtime: runtime,
+            runtime,
+            _reservation: reservation,
         })
     }
 
@@ -331,7 +518,7 @@ impl OnionServer {
         self.publication.locator()
     }
 
-    /// Process-local identity of the currently held publication.
+    /// Identity of this running publication, shared by its accepted streams.
     #[must_use]
     pub fn publication(&self) -> &OnionPublication {
         &self.publication
@@ -365,15 +552,23 @@ impl OnionServer {
     }
 
     fn has_active_streams(&self) -> bool {
-        self.stream_slots.available_permits() < self.stream_capacity
+        self.live_streams.load(Ordering::Relaxed) != 0
     }
 
-    async fn stop_and_join(mut self) {
+    /// Retire admission, close the accept loop and join this publisher runtime.
+    pub async fn stop_and_join(self) {
+        self.join_shutdown().await;
+    }
+
+    async fn join_shutdown(mut self) -> bool {
         self.publication_owner.retire();
         self.tasks.abort_all();
-        for task in self.tasks.0.drain(..) {
-            let _ = task.await;
+        if let Some(accept) = self.accept.as_mut() {
+            let _ = accept.await;
+            self.accept.take();
         }
+        self.tasks.stop_and_join().await;
+        self.runtime.stop_and_join().await
     }
 
     /// Stops the service (same as dropping it).
@@ -388,8 +583,25 @@ impl Drop for OnionServer {
         // circuit task and every handler task; the service and the client are
         // dropped right after this, in field order.
         self.publication_owner.retire();
+        if let Some(accept) = &self.accept {
+            accept.abort();
+        }
         self.tasks.abort_all();
     }
+}
+
+fn stream_slots(
+    limits: AcceptLimits,
+    reservation: Option<&manager::Reservation>,
+) -> Arc<Semaphore> {
+    reservation.map_or_else(
+        || {
+            Arc::new(Semaphore::new(
+                limits.max_streams.min(Semaphore::MAX_PERMITS),
+            ))
+        },
+        manager::Reservation::stream_slots,
+    )
 }
 
 /// Builds the arti onion-service configuration: nickname and per-circuit
@@ -427,11 +639,27 @@ impl TaskGuard {
             task.abort();
         }
     }
+
+    async fn stop_and_join(&mut self) {
+        self.abort_all();
+        while let Some(task) = self.0.last_mut() {
+            let _ = task.await;
+            self.0.pop();
+        }
+    }
 }
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
         self.abort_all();
+    }
+}
+
+async fn stop_requested(stop: Option<&mut watch::Receiver<bool>>) {
+    if let Some(stop) = stop {
+        let _ = stop.wait_for(|requested| *requested).await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 

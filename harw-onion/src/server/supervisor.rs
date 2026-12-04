@@ -1,43 +1,73 @@
 //! Recovery of an embedded Onion service under the same persisted identity.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-use super::{OnionServer, OnionServerConfig, OnionServiceStatus};
-use crate::{BootstrapProgress, OnionStage, OnionStream};
+use super::manager::Reservation;
+use super::{OnionServer, OnionServerConfig, OnionServiceStatus, stop_requested};
+use crate::rotation::LocatorGeneration;
+use crate::{
+    AcceptedOnionStream, BootstrapProgress, OnionError, OnionPlane, OnionPublication,
+    OnionServiceId, OnionStage, OnionStream,
+};
 
 const PUBLICATION_BUDGET: Duration = Duration::from_secs(600);
 const ACTIVE_STREAM_GRACE: Duration = Duration::from_secs(60);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(15);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
+/// Publication and recovery state. Published describes Arti's descriptor
+/// status. A successful pinned probe is separate application evidence.
+#[derive(Clone, Debug)]
+pub enum OnionPublisherStatus {
+    Starting,
+    Publishing(OnionPublication),
+    Published(OnionPublication),
+    Recovering,
+    Failed(OnionStage),
+    Stopped,
+}
+
 /// Owns a single embedded Onion publisher and its recovery task.
 pub struct OnionSupervisor {
-    task: JoinHandle<()>,
-    stop: watch::Sender<()>,
+    stop: watch::Sender<bool>,
+    status: watch::Receiver<OnionPublisherStatus>,
+    task: Option<JoinHandle<Result<(), OnionError>>>,
 }
 
 impl OnionSupervisor {
-    /// Preserve verified ingress across publisher restarts.
+    /// Preserve actual service provenance across publisher restarts.
     pub fn start_verified<P, H, F>(
-        server: OnionServer, config: OnionServerConfig, progress: P, handler: H,
+        server: OnionServer,
+        mut config: OnionServerConfig,
+        progress: P,
+        handler: H,
     ) -> Self
     where
         P: FnMut(&BootstrapProgress) + Clone + Send + 'static,
-        H: Fn(crate::AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
+        H: Fn(AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        let service = server.publication().service_id().clone();
+        config.expected_locator = Some(server.locator().clone());
+        let id = server.publication().service_id().clone();
         let plane = server.publication().plane();
         let locator_generation = server.publication().locator_generation();
-        Self::supervise(server, config, progress, handler, move |config, progress, handler| {
-            OnionServer::launch_for(
-                config, progress, service.clone(), plane, locator_generation, handler,
-            )
-        })
+        let reservation = server._reservation.clone();
+        Self::spawn(
+            Some(server),
+            config,
+            id,
+            plane,
+            locator_generation,
+            reservation,
+            progress,
+            handler,
+        )
     }
 
     /// Supervises an already-started service. A replacement must load the
@@ -54,106 +84,226 @@ impl OnionSupervisor {
         H: Fn(OnionStream) -> F + Clone + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::supervise(server, config, progress, handler, OnionServer::launch)
+        Self::start_verified(server, config, progress, move |stream| {
+            handler(stream.into_parts().0)
+        })
     }
 
-    fn supervise<P, H, L, F>(
-        mut server: OnionServer,
-        mut config: OnionServerConfig,
+    pub(super) fn spawn<P, H, F>(
+        mut server: Option<OnionServer>,
+        config: OnionServerConfig,
+        id: OnionServiceId,
+        plane: OnionPlane,
+        locator_generation: LocatorGeneration,
+        reservation: Option<Arc<Reservation>>,
         progress: P,
         handler: H,
-        launch: L,
     ) -> Self
     where
-        P: Clone + Send + 'static,
-        H: Clone + Send + 'static,
-        L: Fn(OnionServerConfig, P, H) -> F + Send + 'static,
-        F: Future<Output = Result<OnionServer, crate::OnionError>> + Send + 'static,
+        P: FnMut(&BootstrapProgress) + Clone + Send + 'static,
+        H: Fn(AcceptedOnionStream) -> F + Clone + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
     {
-        config.expected_locator = Some(server.locator().clone());
-        let (stop, mut shutdown) = watch::channel(());
+        let (stop, mut shutdown) = watch::channel(false);
+        let (publish_status, status) = watch::channel(OnionPublisherStatus::Starting);
         let task = tokio::spawn(async move {
+            let mut delay = INITIAL_BACKOFF;
             loop {
-                let stopping = tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => true,
-                    () = wait_until_unhealthy(&server) => false,
-                };
-                if stopping {
-                    server.stop_and_join().await;
-                    return;
-                }
-                tracing::warn!("restarting embedded onion service");
-                server.stop_and_join().await;
-                let mut delay = INITIAL_BACKOFF;
-                server = loop {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.changed() => return,
-                        () = tokio::time::sleep(delay) => {}
+                if *shutdown.borrow() {
+                    if let Some(server) = server.take() {
+                        if !server.join_shutdown().await {
+                            publish_status
+                                .send_replace(OnionPublisherStatus::Failed(OnionStage::Service));
+                            return Err(OnionError::TeardownUnconfirmed);
+                        }
                     }
-                    let replacement = tokio::select! {
-                        biased;
-                        _ = shutdown.changed() => return,
-                        result = launch(config.clone(), progress.clone(), handler.clone()) => result,
-                    };
-                    match replacement {
-                        Ok(replacement) => break replacement,
+                    break;
+                }
+                if server.is_none() {
+                    match OnionServer::launch_scoped(
+                        config.clone(),
+                        id.clone(),
+                        plane,
+                        locator_generation,
+                        progress.clone(),
+                        handler.clone(),
+                        reservation.clone(),
+                        Some(shutdown.clone()),
+                    )
+                    .await
+                    {
+                        Ok(replacement) => server = Some(replacement),
+                        Err(OnionError::ServiceCancelled) => break,
+                        Err(OnionError::TeardownUnconfirmed) => {
+                            publish_status
+                                .send_replace(OnionPublisherStatus::Failed(OnionStage::Service));
+                            return Err(OnionError::TeardownUnconfirmed);
+                        }
                         Err(error) => {
                             let stage = error.stage();
-                            tracing::warn!(?stage, "embedded onion recovery failed");
+                            tracing::warn!(?stage, "embedded onion publication failed");
                             if matches!(
                                 stage,
                                 OnionStage::Identity
                                     | OnionStage::Configuration
                                     | OnionStage::Compatibility
                             ) {
-                                return;
+                                publish_status.send_replace(OnionPublisherStatus::Failed(stage));
+                                return Ok(());
                             }
-                            delay = (delay * 2).min(MAX_BACKOFF);
                         }
                     }
-                };
+                }
+                if let Some(active) = server.take() {
+                    let stop = tokio::select! {
+                        biased;
+                        () = stop_requested(Some(&mut shutdown)) => true,
+                        () = wait_until_unhealthy(&active, &publish_status) => false,
+                    };
+                    if !active.join_shutdown().await {
+                        publish_status
+                            .send_replace(OnionPublisherStatus::Failed(OnionStage::Service));
+                        return Err(OnionError::TeardownUnconfirmed);
+                    }
+                    if stop {
+                        break;
+                    }
+                    delay = INITIAL_BACKOFF;
+                }
+                publish_status.send_replace(OnionPublisherStatus::Recovering);
+                tokio::select! {
+                    biased;
+                    () = stop_requested(Some(&mut shutdown)) => break,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                delay = (delay * 2).min(MAX_BACKOFF);
             }
+            drop(reservation);
+            publish_status.send_replace(OnionPublisherStatus::Stopped);
+            Ok(())
         });
-        Self { task, stop }
+        Self {
+            stop,
+            status,
+            task: Some(task),
+        }
     }
 
-    /// Stop supervised recovery and await the owned publisher shutdown.
-    pub async fn shutdown(mut self) {
-        let _ = self.stop.send(());
-        let _ = (&mut self.task).await;
+    #[must_use]
+    pub fn status(&self) -> watch::Receiver<OnionPublisherStatus> {
+        self.status.clone()
+    }
+
+    pub async fn wait_published(&self, timeout: Duration) -> Option<OnionPublication> {
+        let mut status = self.status();
+        let wait = async {
+            loop {
+                let current = status.borrow_and_update().clone();
+                match current {
+                    OnionPublisherStatus::Published(publication) if publication.is_live() => {
+                        return Some(publication);
+                    }
+                    OnionPublisherStatus::Failed(_) | OnionPublisherStatus::Stopped => return None,
+                    _ => {}
+                }
+                status.changed().await.ok()?;
+            }
+        };
+        tokio::time::timeout(timeout, wait).await.ok().flatten()
+    }
+
+    /// Shutdown alias used by the separately configured isolated pair.
+    pub async fn shutdown(self) {
+        self.stop_and_join().await;
+    }
+
+    /// Withdraw this service and join its accept loop and publisher runtime.
+    pub async fn stop_and_join(mut self) {
+        if let Err(error) = self.stop_and_confirm().await {
+            tracing::warn!(%error, "embedded onion publication shutdown could not be confirmed");
+        }
+    }
+
+    /// Withdraw this service and confirm its publisher runtime finished.
+    /// A cancelled wait can be resumed by the same owner.
+    pub async fn stop_and_confirm(&mut self) -> Result<(), OnionError> {
+        self.stop.send_replace(true);
+        let task = self.task.as_mut().ok_or(OnionError::TeardownUnconfirmed)?;
+        let result = task.await;
+        self.task.take();
+        result.map_err(|_| OnionError::TeardownUnconfirmed)?
     }
 }
 
 impl Drop for OnionSupervisor {
     fn drop(&mut self) {
-        self.task.abort();
+        // The supervisor owns teardown even when an explicit join future is
+        // cancelled. Its task keeps the reservation until it has joined.
+        self.stop.send_replace(true);
     }
 }
 
-async fn wait_until_unhealthy(server: &OnionServer) {
+async fn wait_until_unhealthy(server: &OnionServer, publish: &watch::Sender<OnionPublisherStatus>) {
     let mut status = server.status();
-    let mut publication_deadline = tokio::time::Instant::now() + PUBLICATION_BUDGET;
+    let mut publication_deadline = Instant::now() + PUBLICATION_BUDGET;
     loop {
         let current = *status.borrow_and_update();
         match current {
             OnionServiceStatus::AcceptLoopEnded | OnionServiceStatus::StatusStreamEnded => return,
             OnionServiceStatus::Publishing => {
+                publish.send_replace(OnionPublisherStatus::Publishing(
+                    server.publication().clone(),
+                ));
                 match tokio::time::timeout_at(publication_deadline, status.changed()).await {
                     Ok(Ok(())) => {}
                     Err(_) if server.has_active_streams() => {
-                        publication_deadline = tokio::time::Instant::now() + ACTIVE_STREAM_GRACE;
+                        publication_deadline = Instant::now() + ACTIVE_STREAM_GRACE;
                     }
                     Ok(Err(_)) | Err(_) => return,
                 }
             }
             OnionServiceStatus::Published => {
+                publish.send_replace(OnionPublisherStatus::Published(
+                    server.publication().clone(),
+                ));
                 if status.changed().await.is_err() {
                     return;
                 }
-                publication_deadline = tokio::time::Instant::now() + PUBLICATION_BUDGET;
+                publication_deadline = Instant::now() + PUBLICATION_BUDGET;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_stop_wait_can_confirm_the_original_shutdown() -> Result<(), OnionError> {
+        let (stop, requested) = watch::channel(false);
+        let (_status_owner, status) = watch::channel(OnionPublisherStatus::Starting);
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let task =
+            tokio::spawn(
+                async move { finished.await.map_err(|_| OnionError::TeardownUnconfirmed) },
+            );
+        let mut supervisor = OnionSupervisor {
+            stop,
+            status,
+            task: Some(task),
+        };
+
+        let interrupted = tokio::select! {
+            biased;
+            _ = supervisor.stop_and_confirm() => false,
+            () = std::future::ready(()) => true,
+        };
+        assert!(interrupted);
+        assert!(*requested.borrow());
+        finish
+            .send(())
+            .map_err(|_| OnionError::TeardownUnconfirmed)?;
+        supervisor.stop_and_confirm().await
     }
 }

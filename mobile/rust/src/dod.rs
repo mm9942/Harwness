@@ -1,6 +1,6 @@
 //! Mobile DoD projection and separately granted exact operator answers.
 //! No generic command, local fallback, or privileged execution path.
-use harw_protocol::{dod, session_wire::features};
+use harw_protocol::{PortError, dod, session_wire::features};
 use crate::{MobileCore, MobileError};
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -345,38 +345,86 @@ fn finding(row: dod::FindingRow) -> MobileDodFinding {
 impl MobileCore {
     /// Negotiated only for the current authenticated connection.
     pub fn dod_read_supported(&self) -> bool {
-        self.feature_granted(features::DOD_READ_V1)
+        self.dod_has_feature(features::DOD_READ_V1).unwrap_or(false)
     }
 
     /// Whether bounded Sentinel cursor replay is negotiated on this link.
     pub fn dod_feed_supported(&self) -> bool {
-        self.feature_granted(features::DOD_FEED_V1)
+        self.dod_has_feature(features::DOD_FEED_V1).unwrap_or(false)
     }
 
     /// Fixed read request, no client-provided path, identity or command.
     pub fn dod_snapshot(&self, include_verdicts: bool, feed: Option<MobileDodFeedRequest>, include_inbox: bool, journal_after: Option<MobileDodJournalCursor>) -> Result<MobileDodSnapshot, MobileError> {
-        let request = dod::SnapshotRequest {
-            include_verdicts: include_verdicts && self.feature_granted(features::DOD_VERDICTS_V1),
-            include_inbox: include_inbox && self.feature_granted(features::DOD_INBOX_V1),
-            journal_after: if include_inbox && self.feature_granted(features::DOD_INBOX_V1) {
-                journal_after.map(|cursor| dod::DispatchJournalCursor { owner_epoch: cursor.owner_epoch, sequence: cursor.sequence })
-            } else { None },
-            feed: if self.feature_granted(features::DOD_FEED_V1) {
-                feed.map(|request| dod::FeedRequest { after: request.after.map(|cursor| dod::FeedCursor { instance: cursor.instance, sequence: cursor.sequence }) })
-            } else { None },
-        };
-        self.manage_call(features::DOD_READ_V1, move |port| port.dod_snapshot(request))
-            .map(Into::into)
+        self.with_dod_port(move |port, features| {
+            let granted = move |name: &str| features.iter().any(|feature| feature == name);
+            let include_inbox = include_inbox && granted(features::DOD_INBOX_V1);
+            let request = dod::SnapshotRequest {
+                include_verdicts: include_verdicts && granted(features::DOD_VERDICTS_V1),
+                include_inbox,
+                journal_after: if include_inbox {
+                    journal_after.map(|cursor| dod::DispatchJournalCursor {
+                        owner_epoch: cursor.owner_epoch,
+                        sequence: cursor.sequence,
+                    })
+                } else {
+                    None
+                },
+                feed: if granted(features::DOD_FEED_V1) {
+                    feed.map(|request| dod::FeedRequest {
+                        after: request.after.map(|cursor| dod::FeedCursor {
+                            instance: cursor.instance,
+                            sequence: cursor.sequence,
+                        }),
+                    })
+                } else {
+                    None
+                },
+            };
+            Box::pin(async move {
+                if !granted(features::DOD_READ_V1) {
+                    return Err(PortError::Denied("DoD read was not granted".into()));
+                }
+                port.dod_snapshot(request).await
+            })
+        })
+        .map(Into::into)
     }
 
     pub fn dod_answer_supported(&self) -> bool {
-        self.feature_granted(features::DOD_ANSWER_V1)
+        self.dod_has_feature(features::DOD_ANSWER_V1).unwrap_or(false)
     }
 
     /// One exact answer; no automatic resend or generic command route.
     pub fn dod_answer(&self, request: MobileDodAnswerRequest) -> Result<MobileDodAnswerReceipt, MobileError> {
         let request: dod::AnswerRequest = request.into();
-        self.manage_call(features::DOD_ANSWER_V1, move |port| port.dod_answer(request))
-            .map(Into::into)
+        self.with_dod_port(move |port, negotiated| Box::pin(async move {
+            if !negotiated.iter().any(|feature| feature == features::DOD_ANSWER_V1) {
+                return Err(PortError::Denied("DoD answer was not granted".into()));
+            }
+            port.dod_answer(request).await
+        }))
+        .map(Into::into)
+    }
+
+    /// Read the receipt under the current exact DoD authority. This never answers a question.
+    pub fn dod_answer_receipt(
+        &self,
+        request: MobileDodAnswerRequest,
+    ) -> Result<Option<MobileDodAnswerReceipt>, MobileError> {
+        self.with_dod_port(move |port, negotiated| Box::pin(async move {
+            if !negotiated.iter().any(|feature| feature == features::DOD_ANSWER_RECEIPT_V1) {
+                return Err(PortError::Denied("DoD receipt lookup was not granted".into()));
+            }
+            port.dod_answer_receipt(request.into()).await
+        }))
+        .map(|receipt| receipt.map(Into::into))
+    }
+}
+
+impl MobileCore {
+    fn dod_has_feature(&self, name: &'static str) -> Result<bool, MobileError> {
+        self.with_dod_port(move |_, negotiated| {
+            Box::pin(async move { Ok(negotiated.iter().any(|feature| feature == name)) })
+        })
     }
 }

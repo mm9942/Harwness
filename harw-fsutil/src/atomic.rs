@@ -175,6 +175,33 @@ pub fn write_atomic_with_outcome(
     write_atomic_with_sync(path, bytes, opts, sync_parent)
 }
 
+/// Replace a single entry relative to an already opened parent directory.
+/// The write, rename and directory sync use that same descriptor even if its
+/// former pathname is replaced. The caller must control directory access.
+pub fn write_atomic_at_with_outcome(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    bytes: &[u8],
+    opts: AtomicWriteOptions,
+) -> io::Result<AtomicWriteOutcome> {
+    write_atomic_file_at_with_outcome(dir, name, opts, |file| file.write_all(bytes))
+}
+
+/// Streams a validated file into an exclusive temporary entry in the open
+/// directory. A writer error leaves the previous target unchanged.
+pub fn write_atomic_file_at_with_outcome(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    opts: AtomicWriteOptions,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<AtomicWriteOutcome> {
+    let mut parts = Path::new(name).components();
+    if parts.next() != Some(Component::Normal(name)) || parts.next().is_some() {
+        return Err(invalid_input("write_atomic_at: expected one file name"));
+    }
+    write_atomic_at_with_sync(dir, name, opts, sync_parent, write)
+}
+
 fn write_atomic_with_sync(
     path: &Path,
     bytes: &[u8],
@@ -191,7 +218,16 @@ fn write_atomic_with_sync(
     };
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let dir = retry_on_intr(|| rustix::fs::openat(CWD, parent, dir_flags, Mode::empty()))?;
-    let dir = dir.as_fd();
+    write_atomic_at_with_sync(dir.as_fd(), name, opts, sync, |file| file.write_all(bytes))
+}
+
+fn write_atomic_at_with_sync(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    opts: AtomicWriteOptions,
+    sync: impl FnOnce(BorrowedFd<'_>) -> io::Result<()>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<AtomicWriteOutcome> {
     ensure_not_shared_writable(dir)?;
 
     let (temp_name, file) = create_temp(dir, name)?;
@@ -202,7 +238,7 @@ fn write_atomic_with_sync(
             return Err(errno.into());
         }
     };
-    if let Err(err) = fill_temp(file, bytes, opts.mode) {
+    if let Err(err) = fill_temp(file, opts.mode, write) {
         remove_temp(dir, &temp_name);
         return Err(err);
     }
@@ -264,8 +300,12 @@ fn create_temp(dir: BorrowedFd<'_>, target: &OsStr) -> io::Result<(OsString, Fil
 }
 
 /// Schreibt, setzt Rechte und synchronisiert die Tempdatei.
-fn fill_temp(mut file: File, bytes: &[u8], mode: u32) -> io::Result<()> {
-    file.write_all(bytes)?;
+fn fill_temp(
+    mut file: File,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    write(&mut file)?;
     file.set_permissions(Permissions::from_mode(mode & 0o7777))?;
     file.sync_all()
 }
@@ -350,6 +390,27 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&path)?, b"new");
         assert_eq!(dir_names(tmp.path())?, vec![OsString::from("config.toml")]);
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_atomic_validation_preserves_existing_object() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("artifact");
+        std::fs::write(&path, b"prior artifact")?;
+        let directory = crate::open_dir_nofollow(tmp.path())?;
+        let result = write_atomic_file_at_with_outcome(
+            directory.as_fd(),
+            OsStr::new("artifact"),
+            AtomicWriteOptions::private(),
+            |file| {
+                file.write_all(b"changed while reading")?;
+                Err(io::Error::other("stream digest mismatch"))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path)?, b"prior artifact");
+        assert_eq!(dir_names(tmp.path())?, vec![OsString::from("artifact")]);
         Ok(())
     }
 
