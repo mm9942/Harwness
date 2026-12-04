@@ -195,6 +195,8 @@ pub(super) struct Prepared {
     spec: IsolatedOnionSpec,
     intake: InternalProbeIntake,
     settings_pin: Arc<ConfigPin>,
+    #[cfg(feature = "onion-child-info-broker")]
+    child_info_identity: harw_node_transport::LocalNode,
     client_limits: AcceptLimits,
     trial: Option<AgentProbeTrial>,
 }
@@ -214,14 +216,24 @@ impl Prepared {
         path: PathBuf,
         host: harw_session_host::SessionHost,
         core: Arc<harw_session_driver::HarwCoreRuntime>,
-    ) -> Result<harw_node_listener::internal_probe::ChildInfoAttemptRegistration, String> {
+    ) -> Result<child_info_local::Registration, String> {
         let intake = self.intake.clone();
         let settings_pin = Arc::clone(&self.settings_pin);
-        tokio::task::spawn_blocking(move || {
-            child_info_local::register(&path, &intake, settings_pin, host, core)
+        let prepared = tokio::task::spawn_blocking(move || {
+            child_info_local::prepare(&path, &intake, settings_pin, host, core)
         })
-            .await
-            .map_err(|_| "ChildInfo grant registration interrupted".to_owned())?
+        .await
+        .map_err(|_| "ChildInfo grant registration interrupted".to_owned())??;
+        match prepared {
+            child_info_local::PreparedRegistration::Direct(registration) => {
+                Ok(child_info_local::Registration::direct(registration))
+            }
+            #[cfg(feature = "onion-child-info-broker")]
+            child_info_local::PreparedRegistration::Broker(prepared) => {
+                let task = prepared.start(self.child_info_identity.clone()).await?;
+                Ok(child_info_local::Registration::broker(task))
+            }
+        }
     }
 }
 
@@ -281,6 +293,14 @@ pub(super) async fn prepare(
         node_id: settings.node,
         public_key,
     };
+    let hub = Arc::new(HubSign(hub));
+    #[cfg(feature = "onion-child-info-broker")]
+    let child_info_identity = {
+        let signer = AuthHubNodeSigner::for_service(hub.clone(), &identity.node_id)
+            .and_then(|signer| signer.with_self_check(identity.public_key.clone()))
+            .map_err(|_| "ChildInfo recipient transport signer unavailable")?;
+        harw_node_transport::LocalNode::new(identity.clone(), Arc::new(signer))
+    };
     let client = client.clone();
     let trial_spec = harw_onion::OnionServiceSpec {
         id: service.clone(),
@@ -293,7 +313,7 @@ pub(super) async fn prepare(
     let (intake, trial) = tokio::task::spawn_blocking(move || {
         let intake = InternalProbeIntake::new(
             trial_spec.id.clone(), LocatorVersion::new(generation, locator), identity,
-            Arc::new(HubSign(hub)), &client, pins,
+            hub, &client, pins,
             move |_, _| probe_pin.current(),
         ).map_err(|e| e.to_string())?;
         let trial = AgentProbeTrial::load(
@@ -311,6 +331,8 @@ pub(super) async fn prepare(
         spec: IsolatedOnionSpec { id: service, locator_generation: generation, publisher },
         intake,
         settings_pin,
+        #[cfg(feature = "onion-child-info-broker")]
+        child_info_identity,
         client_limits,
         trial,
     })
