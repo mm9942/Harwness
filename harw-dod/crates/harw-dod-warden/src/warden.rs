@@ -587,6 +587,9 @@ impl Warden {
             .filter(|_| query.wants_timed_status())
             .ok_or(Denial::Malformed)?;
         let _guard = self.enforcement.try_lock().map_err(|_| Denial::Unavailable)?;
+        if now < original.issued_at {
+            return Err(Denial::Unavailable);
+        }
         let evidence = self.state.actions().receipt_evidence(original)?;
         if evidence.receipt != FreezeReceipt::Executed {
             return Ok(TimedFreezeStatus::Unknown);

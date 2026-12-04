@@ -337,20 +337,23 @@ impl ActionLedger {
         for entry in &state.receipt_evidence {
             if exact_receipt(entry, expected, &nonce) {
                 if entry.event == LedgerEvent::Attempt {
-                    if attempt {
+                    if attempt || terminal.is_some() {
                         return Err(Denial::Unavailable);
                     }
                     attempt = true;
                 } else if terminal.replace(entry.event).is_some() {
                     return Err(Denial::Unavailable);
                 }
-            } else if matches!(&expected.action, WardenAction::FreezeCgroup { .. })
+            } else if terminal == Some(LedgerEvent::Executed)
+                && matches!(&expected.action, WardenAction::FreezeCgroup { .. })
                 && entry.target == expected.target
                 && matches!(&entry.origin, LedgerOrigin::HoldTimer { finding_id, nonce: timer_nonce }
                     if finding_id == &expected.finding_id && timer_nonce == &nonce)
-                && timer_outcome.replace(entry.event).is_some()
             {
-                return Err(Denial::Unavailable);
+                if timer_outcome.is_some() {
+                    return Err(Denial::Unavailable);
+                }
+                timer_outcome = Some(entry.event);
             }
         }
         let receipt = match terminal {
