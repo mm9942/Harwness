@@ -213,19 +213,47 @@ impl TranscriptStore {
     /// is the only wait), then the exclusive `fs4` try-lock on
     /// `<id>.jsonl.lock`, which never blocks.
     pub fn append(&self, record: &TranscriptRecord) -> SessionStoreResult<()> {
-        self.append_positioned(record, false).map(|_| ())
+        self.append_positioned(record, false, |_| Ok(()))
+            .map(|_| ())
     }
 
     /// Same durable writer; return integrity-addressed metadata only when requested.
     pub fn append_title_item(&self, record: &TranscriptRecord)
         -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>>
     {
-        self.append_positioned(record, true)
+        self.append_positioned(record, true, |_| Ok(()))
     }
 
-    fn append_positioned(&self, record: &TranscriptRecord, locate: bool)
-        -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>>
-    {
+    /// Append only if the caller's validated transcript horizon is still
+    /// current under the same writer fence as the append. An absent horizon
+    /// requires an empty transcript and a first record at sequence zero.
+    pub fn append_after_snapshot(
+        &self,
+        record: &TranscriptRecord,
+        snapshot: Option<&TranscriptReader>,
+    ) -> SessionStoreResult<()> {
+        self.append_positioned(record, false, |file| {
+            let metadata = file.metadata()?;
+            let current = match snapshot {
+                Some(snapshot) => snapshot.matches_snapshot(&metadata),
+                None => record.sequence == 0 && metadata.is_file() && metadata.len() == 0,
+            };
+            if !current {
+                return Err(SessionStoreError::LockContended {
+                    session: record.session_id.clone(),
+                });
+            }
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    fn append_positioned(
+        &self,
+        record: &TranscriptRecord,
+        locate: bool,
+        authorize: impl FnOnce(&File) -> SessionStoreResult<()>,
+    ) -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>> {
         let path = self.transcript_path(&record.session_id)?;
         let line = record.to_jsonl_line()?;
         ensure_record_within_limit(&record.session_id, &line)?;
@@ -238,6 +266,7 @@ impl TranscriptStore {
         let write_result = (|| {
             reject_symlink(&path, "transcript")?;
             let mut file = open_transcript_for_append(&path)?;
+            authorize(&file)?;
             repair_open_tail(&mut file, &path)?;
             let location = if locate && record.kind == crate::RecordKind::Item {
                 // Failure to certify an optional byte location is not a journal write failure.
@@ -1136,6 +1165,34 @@ mod tests {
 
         store.append(&record(sid.as_str(), 1))?;
         assert!(!store.confirm_snapshot_durable(&sid, &snapshot)?);
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_append_rejects_stale_transcript_without_writing() -> SessionStoreResult<()> {
+        let repo = tempfile::tempdir()?;
+        let store = TranscriptStore::new(repo.path());
+        let sid = SessionId::from_str("conditional-append-test");
+        store.append(&record(sid.as_str(), 0))?;
+        let stale = store.snapshot_reader(&sid, 4096)?;
+
+        store.append(&record(sid.as_str(), 1))?;
+        let path = store.transcript_path(&sid)?;
+        let before = std::fs::read(&path)?;
+        let next = record(sid.as_str(), 2);
+        assert!(matches!(
+            store.append_after_snapshot(&next, Some(&stale)),
+            Err(SessionStoreError::LockContended { session }) if session == sid
+        ));
+        assert_eq!(std::fs::read(&path)?, before);
+
+        let current = store.snapshot_reader(&sid, 4096)?;
+        store.append_after_snapshot(&next, Some(&current))?;
+        let sequences = store
+            .reader(&sid)?
+            .map(|record| record.map(|record| record.sequence))
+            .collect::<SessionStoreResult<Vec<_>>>()?;
+        assert_eq!(sequences, [0, 1, 2]);
         Ok(())
     }
 
