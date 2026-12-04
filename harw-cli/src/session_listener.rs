@@ -433,6 +433,26 @@ pub async fn start_from_config(
     let infrastructure = infrastructure
         .ok_or_else(|| "[session_listener] needs [infrastructure] (AuthHub)".to_owned())?;
     let client = crate::secret_store::authhub_client(infrastructure)?;
+    let agent_tools_requested = match std::env::var("HARW_R18_AGENT_TOOLS") {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok(value) if value == "0" => false,
+        Ok(value) if value == "1" && cfg!(all(unix, feature = "onion-agent-tools")) => true,
+        Ok(value) if value == "1" => return Err("agent tools need the onion-agent-tools build feature".into()),
+        _ => return Err("HARW_R18_AGENT_TOOLS must be 0 or 1".into()),
+    };
+    #[cfg(not(all(unix, feature = "onion-agent-tools")))]
+    let _ = agent_tools_requested;
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    let agent_tools = if agent_tools_requested {
+        let human_onion = plan.onion.then(|| {
+            plan.onion_dir.clone().unwrap_or_else(|| state_dir.join(ONION_DIR))
+        });
+        Some(crate::session_serve_remote::agent_tools::ConfiguredAgentTools::load(
+            &state_dir.join("remote"), human_onion, client.clone(),
+        ).await?)
+    } else {
+        None
+    };
 
     let key = KeyRef::latest(NODE_IDENTITY_NAMESPACE, plan.node.as_str())
         .map_err(|error| format!("node identity key reference: {error}"))?;
@@ -466,6 +486,10 @@ pub async fn start_from_config(
         );
     }
     let mut config = RemoteServeConfig::new(state_dir, home, cwd);
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    {
+        config.agent_tools = agent_tools;
+    }
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     {
         config.terminal_config = terminal_config.map(PathBuf::from);
@@ -594,7 +618,7 @@ async fn start_onion(
 
 /// Writes `<locator>\n` atomically (tmp file, mode 0600, rename).
 #[cfg(feature = "onion")]
-fn write_locator(path: &Path, locator: &harw_onion::OnionLocator) -> Result<(), String> {
+pub(crate) fn write_locator(path: &Path, locator: &harw_onion::OnionLocator) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 

@@ -150,6 +150,9 @@ mod writer_creation;
 #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
 mod writer_readiness_lane;
 
+#[cfg(all(unix, feature = "onion-agent-tools"))]
+pub(crate) mod agent_tools;
+
 /// Directory below the profile's session-host state that belongs to the
 /// remote ingress.
 const REMOTE_DIR_NAME: &str = "remote";
@@ -240,6 +243,8 @@ pub struct RemoteServeConfig {
     pub(crate) terminal_config: Option<PathBuf>,
     #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
     pub(crate) operator_command_config: Option<PathBuf>,
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    pub(crate) agent_tools: Option<agent_tools::ConfiguredAgentTools>,
     /// The launcher must have selected the actual Onion inlet for owner proof.
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pub(crate) owner_onion_ingress: bool,
@@ -420,6 +425,8 @@ impl RemoteServeConfig {
             terminal_config: None,
             #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
             operator_command_config: None,
+            #[cfg(all(unix, feature = "onion-agent-tools"))]
+            agent_tools: None,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_onion_ingress: false,
             #[cfg(test)]
@@ -1082,19 +1089,27 @@ async fn start_remote_composed(
         .map_err(|error| format!("remote approvals: {error}"))?;
     let services = DaemonServices::new(driver, Arc::new(transcripts), Arc::new(approvals));
     let manage = share.is_some();
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    let tool_host = match &config.agent_tools {
+        Some(agent) => agent.tool_host(&host_dir, &config.cwd)?,
+        None => ToolHost::disabled(),
+    };
+    #[cfg(not(all(unix, feature = "onion-agent-tools")))]
+    let tool_host = ToolHost::disabled();
     let host = match share {
-        None => SessionHost::open(
+        None => SessionHost::open_with_tools(
             HostConfig::new(host_dir),
             services.driver,
             services.transcripts,
             services.approvals,
+            tool_host,
         ),
         Some(shared) => SessionHost::open_with_profile(
             HostConfig::new(host_dir),
             services.driver,
             services.transcripts,
             services.approvals,
-            ToolHost::disabled(),
+            tool_host,
             ProfileShare {
                 settings: shared.settings,
                 index: shared.index,
@@ -1208,13 +1223,18 @@ async fn start_remote_composed(
     let proof_hub = placement_authority.as_ref().map(|(authority, _)| authority.hub_node().clone());
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     let proof_hub = proof_hub.or_else(|| readiness.as_ref().map(|lane| lane.hub().clone()));
-    let authenticated_local_node = local.node_id().clone();
-    let server = NodeTransportServer::new(local, verifier, ServerOptions::default())
-        .map_err(|error| format!("node transport: {error}"))?;
     // Validate bounded owner policy before accepting authenticated connections.
     let devices = DeviceRegistry::new(&remote_dir)
         .scan_bounded(POLICY_MAX_BYTES)
         .map_err(|error| format!("remote device policy: {error}"))?;
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    let agent_publication = match &config.agent_tools {
+        Some(agent) => Some(agent.publish(Arc::clone(&host), &local, &pins, &devices).await?),
+        None => None,
+    };
+    let authenticated_local_node = local.node_id().clone();
+    let server = NodeTransportServer::new(local, verifier, ServerOptions::default())
+        .map_err(|error| format!("node transport: {error}"))?;
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     if let Some(lane) = &readiness
         && (!devices.rejected.is_empty() || devices.records.iter().any(|row| &row.node_id == lane.hub()))
@@ -1325,6 +1345,10 @@ async fn start_remote_composed(
         }
     });
     let mut guards: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    if let Some(publication) = agent_publication {
+        guards.push(Box::new(publication));
+    }
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     if let Some(lane) = readiness {
         guards.push(Box::new(lane.start(task.abort_handle(), shutdown.subscribe())));

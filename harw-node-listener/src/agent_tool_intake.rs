@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use harw_node_transport::{
     LocalNode, NodeBody, NodeIdentity, NodeTransportServer, PinnedPeers, ServerOptions,
-    node_key_fingerprint, owner_process_channel_binding_of,
+    TranscriptWrappedVerifier, node_key_fingerprint, owner_process_channel_binding_of,
 };
 use harw_protocol::ClientCaps;
 use harw_session_host::{
@@ -50,6 +50,30 @@ impl AgentToolIntake {
         host: Arc<SessionHost>,
         limits: WsLimits,
     ) -> Result<Self, ListenerError> {
+        Self::with_peer_signature(local, agent, credential, host, limits, false)
+    }
+
+    /// Dedicated intake for an agent using the AuthHub transcript format.
+    /// The listener selects the verifier once and never retries a signature
+    /// with the other format.
+    pub fn with_authhub_peer(
+        local: LocalNode,
+        agent: NodeIdentity,
+        credential: AgentCredential,
+        host: Arc<SessionHost>,
+        limits: WsLimits,
+    ) -> Result<Self, ListenerError> {
+        Self::with_peer_signature(local, agent, credential, host, limits, true)
+    }
+
+    fn with_peer_signature(
+        local: LocalNode,
+        agent: NodeIdentity,
+        credential: AgentCredential,
+        host: Arc<SessionHost>,
+        limits: WsLimits,
+        authhub_peer: bool,
+    ) -> Result<Self, ListenerError> {
         let scope = host
             .tool_host()
             .read_only_workspace_scope()
@@ -72,7 +96,12 @@ impl AgentToolIntake {
         mapper.resolve().ok_or(ListenerError::UnknownPeer)?;
         let mut pins = PinnedPeers::new();
         pins.pin_identity(&agent).map_err(|_| ListenerError::UnknownPeer)?;
-        let server = NodeTransportServer::new(local, Arc::new(pins), ServerOptions::default())
+        let verifier: Arc<dyn harw_node_transport::NodeVerifier> = if authhub_peer {
+            Arc::new(TranscriptWrappedVerifier::new(pins))
+        } else {
+            Arc::new(pins)
+        };
+        let server = NodeTransportServer::new(local, verifier, ServerOptions::default())
             .map_err(|error| ListenerError::Io(error.to_string()))?;
         let (retired, retirement) = watch::channel(false);
         Ok(Self {

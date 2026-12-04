@@ -4032,6 +4032,10 @@ impl HostConnection {
         self.host.tools.check_read_only_agent(&self.identity)?;
         let slot = self.host.slot(session_id)?;
         let record = slot.lock()?.record.clone();
+        #[cfg(feature = "read-only-workspace-tools")]
+        if record.state.is_terminal() && self.host.tools.read_only_workspace_scope().is_some() {
+            return Err(HostError::NotFound);
+        }
         let tenant = record.tenant.clone();
         let workspace = record.workspace.clone();
         #[cfg(feature = "read-only-workspace-tools")]
