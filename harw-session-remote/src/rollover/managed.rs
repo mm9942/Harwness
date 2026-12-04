@@ -591,6 +591,23 @@ impl MountedRollover {
         self.carrier.retire_visit(channel, purpose, options);
     }
 
+    /// Connect a dedicated Terminal socket and retain its signed handover watcher.
+    #[cfg(feature = "terminal")]
+    pub async fn connect_monitored_terminal(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::terminal::TerminalConnection> {
+        let mut connection = self
+            .acquire_verified(deadline, cancellation, self.carrier.terminal(deadline, cancellation))
+            .await?;
+        connection.monitor_rollover(Arc::clone(self));
+        if connection.route_retired() {
+            return Err(RolloverError::Stale);
+        }
+        Ok(connection)
+    }
+
     async fn acquire_verified<T>(
         &self,
         deadline: Instant,

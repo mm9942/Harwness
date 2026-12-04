@@ -330,6 +330,22 @@ impl ScopedPublication {
         }
     }
 
+    /// Terminal writers cannot retain the old publication during reply drain.
+    #[cfg(feature = "onion-terminal")]
+    pub(crate) async fn mutations_retired(&self) {
+        let mut routes = self.admission.routes.clone();
+        loop {
+            drop(routes.borrow_and_update());
+            if !self.mutating() {
+                return;
+            }
+            tokio::select! {
+                () = self.publication.retired() => return,
+                result = routes.changed() => if result.is_err() { return; },
+            }
+        }
+    }
+
     pub(crate) async fn control_request(
         &self,
         handler: &UpgradeHandler,

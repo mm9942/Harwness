@@ -20,6 +20,7 @@ pub enum ClientChannel {
     Session,
     Files,
     Dod,
+    Terminal,
 }
 
 impl ClientChannel {
@@ -33,6 +34,7 @@ impl ClientChannel {
             )),
             Self::Files => Some((CLIENT_FILES_PATH, CLIENT_FILES_SUBPROTOCOL)),
             Self::Dod => Some((CLIENT_DOD_PATH, CLIENT_DOD_SUBPROTOCOL)),
+            Self::Terminal => None,
         }
     }
 
@@ -42,6 +44,7 @@ impl ClientChannel {
             Self::Session => true,
             Self::Files => method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method),
             Self::Dod => method == crate::methods::METHOD_SESSION_HELLO || is_dod_method(method),
+            Self::Terminal => false,
         }
     }
 }

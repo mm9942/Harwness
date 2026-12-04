@@ -16,17 +16,33 @@ use crate::attach_cmd::{NodeRoute, Target, load_node_identity_for_profile, resol
 use crate::cli::{AttachArgs, TerminalAction, TerminalArgs};
 
 struct TerminalTarget {
-    home: PathBuf,
-    local_profile: String,
-    pin_directory: PathBuf,
-    pins: String,
     profile: ConnectionProfile,
-    connector: OnionConnector,
+    carrier: TerminalCarrier,
+}
+
+enum TerminalCarrier {
+    Pinned {
+        home: PathBuf,
+        local_profile: String,
+        pin_directory: PathBuf,
+        pins: String,
+        connector: OnionConnector,
+    },
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Managed(crate::attach_cmd::ManagedTarget),
 }
 
 impl TerminalTarget {
     async fn new(target: Target, home: PathBuf) -> Result<Self, String> {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Some(managed) = crate::attach_cmd::managed_terminal_target(&target, home.clone()).await? {
+            return Ok(Self {
+                profile: managed.profile().clone(),
+                carrier: TerminalCarrier::Managed(managed),
+            });
+        }
         let (alias, endpoint, expected_node) = require_onion(target)?;
+        crate::attach_cmd::require_unmanaged_alias(&home, &alias)?;
         let local_profile = harw_home::active_profile_name(&home);
         let pin_directory =
             crate::session_serve_remote::remote_state_dir_for_profile(&home, &local_profile)?;
@@ -64,35 +80,47 @@ impl TerminalTarget {
             OnionConnector::launch(local, verifier, &OnionClientConfig::new(state, cache))
                 .map_err(|error| error.to_string())?;
         Ok(Self {
-            home,
-            local_profile,
-            pin_directory,
-            pins,
             profile,
-            connector,
+            carrier: TerminalCarrier::Pinned {
+                home,
+                local_profile,
+                pin_directory,
+                pins,
+                connector,
+            },
         })
     }
 
     fn require_same_identity(&self) -> Result<(), String> {
-        crate::attach_cmd::require_unmanaged_alias(&self.home, self.profile.label())?;
-        if harw_home::active_profile_name(&self.home) != self.local_profile
-            || read_pins(&self.pin_directory)? != self.pins
-        {
-            return Err(
-                "enrolled profile or peer pins changed during the terminal operation".into(),
-            );
+        match &self.carrier {
+            TerminalCarrier::Pinned { home, local_profile, pin_directory, pins, .. } => {
+                crate::attach_cmd::require_unmanaged_alias(home, self.profile.label())?;
+                if harw_home::active_profile_name(home).as_str() != local_profile
+                    || &read_pins(pin_directory)? != pins
+                {
+                    return Err(
+                        "enrolled profile or peer pins changed during the terminal operation".into(),
+                    );
+                }
+                Ok(())
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            TerminalCarrier::Managed(managed) => managed.verify_profile(),
         }
-        Ok(())
     }
 
     async fn connect(&self) -> Result<TerminalConnection, String> {
         self.require_same_identity()?;
-        let connection = Box::pin(
-            self.connector
-                .connect_terminal(&self.profile, &ConnectCancellation::new()),
-        )
-        .await
-        .map_err(|error| format!("{}: {error}", self.profile.label()))?;
+        let result = match &self.carrier {
+            TerminalCarrier::Pinned { connector, .. } => Box::pin(
+                connector.connect_terminal(&self.profile, &ConnectCancellation::new()),
+            )
+            .await
+            .map_err(|error| error.to_string()),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            TerminalCarrier::Managed(managed) => managed.connect_terminal().await,
+        };
+        let connection = result.map_err(|error| format!("{}: {error}", self.profile.label()))?;
         self.require_same_identity()?;
         Ok(connection)
     }
@@ -128,7 +156,6 @@ pub(crate) fn run(args: &TerminalArgs, home_override: Option<PathBuf>) -> Result
         remote_terminal::local_size().map_err(|error| error.to_string())?;
     }
     let home = crate::home::resolve_home(home_override)?;
-    crate::attach_cmd::require_unmanaged_alias(&home, &args.host)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

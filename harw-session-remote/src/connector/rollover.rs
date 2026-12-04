@@ -30,6 +30,8 @@ use fenced_stream::FencedStream;
 type Result<T> = std::result::Result<T, RolloverError>;
 
 mod fenced_stream;
+#[cfg(feature = "terminal")]
+mod terminal;
 
 /// Explicit opt-in owner of managed channels for one separately provisioned
 /// client service. Its lifetime also owns the cross-process carrier lease.
@@ -488,6 +490,7 @@ impl ManagedOnionRollover {
             ClientChannel::Session => b"session".as_slice(),
             ClientChannel::Files => b"files".as_slice(),
             ClientChannel::Dod => b"dod".as_slice(),
+            ClientChannel::Terminal => return Err(RolloverError::Unsupported),
         };
         let enrollment = self.store.enrollment();
         require_pins(&self.connector, enrollment)?;

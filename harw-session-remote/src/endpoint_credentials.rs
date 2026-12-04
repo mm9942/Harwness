@@ -13,10 +13,30 @@ use harw_protocol::e2ee::credential::{
 use harw_types::{ContentDigest, NodeId};
 
 #[cfg(unix)]
+mod child_info;
+#[cfg(unix)]
+mod child_info_outbox;
+#[cfg(unix)]
+mod child_info_receipt;
+#[cfg(unix)]
 mod replay;
 #[cfg(unix)]
 mod sealed;
 
+#[cfg(unix)]
+pub use child_info::{
+    ChildInfoAllocation, ChildInfoDestination, SealedMessageSigner, SignedChildInfo,
+    authenticate_child_info, seal_child_info,
+};
+#[cfg(unix)]
+pub use child_info_outbox::{
+    SealedChildInfoExternalFloor, SealedChildInfoOutbox, SealedChildInfoOutboxCheckpoint,
+    SealedChildInfoOutboxFloor, SealedChildInfoOutboxStatus,
+};
+#[cfg(unix)]
+pub use child_info_receipt::{
+    sign_child_info_receipt, sign_committed_child_info_receipt, sign_rejected_child_info_receipt,
+};
 #[cfg(unix)]
 pub use replay::{
     ChildInfoEvidence, ChildInfoRejection, ChildInfoTranscriptReference, PendingChildInfo,
@@ -315,6 +335,331 @@ mod tests {
             policy_revision: credential.policy_revision,
             valid_until_ms: 175,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_child_info_restores_original_ciphertext_for_the_same_lineage() -> TestResult {
+        use core::num::NonZeroU64;
+        use crypt_guard::pq_hpke::{Kem, derive_recipient_key_pair};
+        use harw_protocol::e2ee::{
+            child_info::{SEALED_CHILD_INFO_CHANNEL, SEALED_CHILD_INFO_OPERATION, SealedChildInfo},
+            context::{ControlFence, SealedControlContext},
+            receipt::SealedChildInfoOutcome,
+        };
+        use harw_types::SessionId;
+
+        let issuer = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0x11; 32])?;
+        let mut source = example()?;
+        let mut target = example()?;
+        let child = SessionId::new();
+        let parent = SessionId::new();
+        let epoch = NonZeroU64::new(5).ok_or("owner epoch")?;
+        let purposes =
+            EndpointPurposes::from_bits(EndpointPurposes::SEALED_CONTROL).map_err(|_| "purpose")?;
+        source.logical_id = child.as_str().to_owned();
+        source.node_id = "child-node".into();
+        source.transport_fingerprint = [0x45; 32];
+        source.plane = SealedControlPlane::AgentInternal;
+        source.role = EndpointRole::Runtime {
+            instance: "child-runtime".into(),
+            work_id: "work".into(),
+            attempt: 1,
+            owner_epoch: epoch.get(),
+        };
+        source.purposes = purposes;
+        target.logical_id = parent.as_str().to_owned();
+        target.plane = source.plane;
+        target.purposes = purposes;
+        let recipient_signer = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0x23; 32])?;
+        target.signing_public_key = recipient_signer.public_key().as_ref().try_into()?;
+        let recipient_pair = derive_recipient_key_pair(Kem::MlKem1024P384, &[0x42; 32])?;
+        target.recipient_public_key = recipient_pair.public_key().as_bytes().try_into()?;
+        let recipient_key = SealedRecipientKey::from_key_pair(NonZeroU32::MIN, recipient_pair)?;
+        let source_node = NodeId::try_from_str(&source.node_id)?;
+        let target_node = NodeId::try_from_str(&target.node_id)?;
+        let source_wire = signed_record(&issuer, &source)?;
+        let target_wire = signed_record(&issuer, &target)?;
+        let source_expected = sealed_enrollment(&source, &source_node, &source_wire);
+        let target_expected = sealed_enrollment(&target, &target_node, &target_wire);
+        let pin = EndpointIssuerPin::from_public_key(
+            source_expected.scope,
+            &source.issuer,
+            NonZeroU32::MIN,
+            issuer.public_key().as_ref().try_into()?,
+        )?;
+        let sender = pin.verify(
+            &source_wire,
+            &source_expected,
+            EndpointUse::SealedControl,
+            120,
+        )?;
+        let recipient = pin.verify(
+            &target_wire,
+            &target_expected,
+            EndpointUse::SealedControl,
+            120,
+        )?;
+        let context = SealedControlContext {
+            context_id: [0x70; 32],
+            plane: source.plane,
+            deployment: &source.deployment,
+            tenant: &source.tenant,
+            workspace: "workspace",
+            channel: SEALED_CHILD_INFO_CHANNEL,
+            operation: SEALED_CHILD_INFO_OPERATION,
+            sender_credential: source_expected.credential_digest,
+            recipient_credential: target_expected.credential_digest,
+            sender_signing_version: NonZeroU32::MIN,
+            recipient_kem_version: NonZeroU32::MIN,
+            grant_revision: NonZeroU64::MIN,
+            policy_revision: NonZeroU64::new(20).ok_or("policy revision")?,
+            fence: ControlFence::Work {
+                work_id: "work",
+                attempt: NonZeroU32::MIN,
+                owner_epoch: epoch,
+            },
+        };
+        let mut destination = ChildInfoDestination {
+            child: &child,
+            parent: &parent,
+            sender: &sender,
+            recipient: &recipient,
+            context: &context,
+        };
+        let make_allocation = || ChildInfoAllocation {
+            message_id: [0x99; 16],
+            sequence: 0,
+            issued_at_ms: 115,
+            expires_at_ms: 160,
+        };
+        let info = SealedChildInfo::new([0x88; 16], "progress").map_err(|_| "child info")?;
+        let wrong_key = SealedMessageSigner::from_seed(NonZeroU32::MIN, &[0x33; 32])?;
+        assert!(seal_child_info(&destination, make_allocation(), &wrong_key, &info, 120).is_err());
+        let signer = SealedMessageSigner::from_seed(NonZeroU32::MIN, &[0x22; 32])?;
+        let sealed = seal_child_info(&destination, make_allocation(), &signer, &info, 120)?;
+        let wire = sealed.ciphertext();
+        let restored = SignedChildInfo::from_admitted_ciphertext(wire.clone(), &destination, 121)?;
+        assert_eq!(restored.ciphertext(), wire);
+        assert!(
+            SignedChildInfo::from_admitted_ciphertext(wire.clone(), &destination, 160).is_err()
+        );
+        let root = tempfile::tempdir()?;
+        let ledger = SealedDeliveryLedger::provision(
+            &root.path().join("journal"),
+            &root.path().join("floor"),
+            context.commitment().map_err(|_| "context")?,
+        )?;
+        let opened = authenticate_child_info(wire, &destination, 121)?.open(
+            &recipient_key,
+            121,
+            || true,
+            &ledger,
+        )?;
+        let opened = SealedChildInfo::decode(opened.as_bytes()).map_err(|_| "opened child info")?;
+        assert_eq!(opened.text(), "progress");
+        assert_eq!(
+            opened
+                .delivery_id(&child, &parent)
+                .map_err(|_| "opened operation ID")?,
+            info.delivery_id(&child, &parent)
+                .map_err(|_| "producer operation ID")?,
+        );
+        let item = info
+            .delivery_id(&child, &parent)
+            .map_err(|_| "child info delivery ID")?;
+        let result_digest = ContentDigest::of(b"canonical recipient background result");
+        assert!(ledger.child_info_reference(wire, 121)?.is_none());
+        ledger.record_child_info_reference(wire, item.clone(), result_digest, 121, 175)?;
+        assert!(ledger.record_child_info_rejection(wire, 121, 175).is_err());
+        assert!(
+            ledger
+                .record_child_info_reference(
+                    wire,
+                    item.clone(),
+                    ContentDigest::of(b"changed result"),
+                    121,
+                    175,
+                )
+                .is_err()
+        );
+        drop(ledger);
+        let ledger = SealedDeliveryLedger::reopen(
+            &root.path().join("journal"),
+            &root.path().join("floor"),
+            context.commitment().map_err(|_| "context")?,
+        )?;
+        let reference = ledger
+            .child_info_reference(wire, 161)?
+            .ok_or("receiver reference")?;
+        assert_eq!(reference.item, item);
+        assert_eq!(reference.result_digest, result_digest);
+        let archive_signer = SealedMessageSigner::from_seed(NonZeroU32::MIN, &[0x23; 32])?;
+        let proof = sign_committed_child_info_receipt(
+            wire,
+            &reference,
+            &destination,
+            &archive_signer,
+            161,
+        )?;
+        assert_eq!(
+            child_info_receipt::verify_child_info_receipt(&proof, wire, &destination, 162)?,
+            SealedChildInfoOutcome::Consumed
+        );
+        assert!(sign_committed_child_info_receipt(
+            wire, &reference, &destination, &archive_signer, 175,
+        ).is_err());
+        assert!(ledger.child_info_reference(wire, 175)?.is_none());
+        let mut changed_wire = wire.to_vec();
+        let last = changed_wire.last_mut().ok_or("ciphertext")?;
+        *last ^= 1;
+        assert!(ledger.child_info_reference(&changed_wire, 161)?.is_none());
+        let outbox_dir = root.path().join("sender-outbox");
+        let outbox_floor = root.path().join("sender-floor");
+        let scope = context.commitment().map_err(|_| "context")?;
+        let outbox = std::sync::Arc::new(SealedChildInfoOutbox::provision(
+            &outbox_dir,
+            &outbox_floor,
+            scope,
+        )?);
+        let initial_state = std::fs::read(outbox_dir.join("child-info-outbox-v1.json"))?;
+        outbox.stage(&destination, &signer, &info, [0x89; 16], 116, 119)?;
+        assert_eq!(
+            outbox.status_after_unsent_expiry(118)?,
+            SealedChildInfoOutboxStatus::Ready
+        );
+        assert_eq!(
+            outbox.status_after_unsent_expiry(119)?,
+            SealedChildInfoOutboxStatus::Empty
+        );
+        outbox.stage(&destination, &signer, &info, [0x90; 16], 120, 160)?;
+        let pending = outbox.ready_frame()?;
+        assert_eq!(outbox.ready_message_id()?, [0x90; 16]);
+        assert_eq!(
+            harw_protocol::e2ee::SealedControlFrame::decode(&pending)
+                .map_err(|_| "first outbox frame")?
+                .header()
+                .sequence,
+            0
+        );
+        let submission = outbox.begin(ContentDigest::of(&pending))?;
+        assert_eq!(outbox.status()?, SealedChildInfoOutboxStatus::Uncertain);
+        assert!(outbox.begin(ContentDigest::of(&pending)).is_err());
+        submission.before_send()?;
+        assert_eq!(outbox.ready_frame()?, pending);
+        assert_eq!(outbox.ready_message_id()?, [0x90; 16]);
+        outbox.begin(ContentDigest::of(&pending))?.accepted()?;
+        assert_eq!(outbox.status()?, SealedChildInfoOutboxStatus::Empty);
+        outbox.stage(&destination, &signer, &info, [0x91; 16], 121, 160)?;
+        let next = outbox.ready_frame()?;
+        let next_frame =
+            harw_protocol::e2ee::SealedControlFrame::decode(&next).map_err(|_| "outbox frame")?;
+        assert_eq!(next_frame.header().sequence, 1);
+        let interrupted = outbox.begin(ContentDigest::of(&next))?;
+        assert_eq!(interrupted.accepted_if(|| false), Err(SealedDeliveryError::Uncertain));
+        drop(outbox);
+        let reopened = SealedChildInfoOutbox::reopen(&outbox_dir, &outbox_floor, scope)?;
+        assert_eq!(reopened.status()?, SealedChildInfoOutboxStatus::Uncertain);
+        assert_eq!(
+            reopened.status_after_unsent_expiry(161)?,
+            SealedChildInfoOutboxStatus::Uncertain
+        );
+        assert!(reopened.ready_frame().is_err());
+        assert_eq!(reopened.ready_message_id(), Err(SealedDeliveryError::Uncertain));
+        assert!(reopened.discard_expired_unsent(161).is_err());
+        let recipient_signer = SealedMessageSigner::from_seed(NonZeroU32::MIN, &[0x23; 32])?;
+        let next_authenticated = authenticate_child_info(&next, &destination, 122)?;
+        assert!(
+            sign_child_info_receipt(
+                &next_authenticated,
+                &destination,
+                &signer,
+                SealedChildInfoOutcome::Consumed,
+                162,
+            )
+            .is_err()
+        );
+        assert!(ledger.record_child_info_rejection(&next, 122, 175).is_err());
+        next_authenticated.open(&recipient_key, 122, || true, &ledger)?;
+        ledger.record_child_info_rejection(&next, 122, 175)?;
+        assert!(
+            ledger
+                .record_child_info_reference(&next, item, result_digest, 122, 175)
+                .is_err()
+        );
+        drop(ledger);
+        let ledger = SealedDeliveryLedger::reopen(
+            &root.path().join("journal"),
+            &root.path().join("floor"),
+            scope,
+        )?;
+        let Some(ChildInfoEvidence::Rejected(rejection)) =
+            ledger.child_info_evidence(&next, 162)?
+        else {
+            return Err("missing reopened rejection".into());
+        };
+        assert!(ledger.child_info_evidence(&next, 175)?.is_none());
+        assert!(
+            sign_rejected_child_info_receipt(
+                wire,
+                &rejection,
+                &destination,
+                &recipient_signer,
+                162,
+            )
+            .is_err()
+        );
+        let receipt = sign_rejected_child_info_receipt(
+            &next,
+            &rejection,
+            &destination,
+            &recipient_signer,
+            162,
+        )?;
+        let other_authenticated = authenticate_child_info(&pending, &destination, 122)?;
+        let other_receipt = sign_child_info_receipt(
+            &other_authenticated,
+            &destination,
+            &recipient_signer,
+            SealedChildInfoOutcome::Consumed,
+            162,
+        )?;
+        assert!(
+            reopened
+                .reconcile_terminal_receipt(&other_receipt, &destination, 165, || true)
+                .is_err()
+        );
+        assert!(
+            reopened
+                .reconcile_terminal_receipt(&receipt, &destination, 165, || false)
+                .is_err()
+        );
+        let mut tampered = receipt.clone();
+        tampered[4] = 1;
+        assert!(
+            reopened
+                .reconcile_terminal_receipt(&tampered, &destination, 165, || true)
+                .is_err()
+        );
+        assert_eq!(
+            reopened.reconcile_terminal_receipt(&receipt, &destination, 165, || true)?,
+            SealedChildInfoOutcome::RejectedAfterReservation
+        );
+        assert_eq!(reopened.status()?, SealedChildInfoOutboxStatus::Empty);
+        assert_eq!(reopened.last_reconciled_receipt()?, Some(receipt));
+        std::fs::write(outbox_dir.join("child-info-outbox-v1.json"), initial_state)?;
+        assert!(SealedChildInfoOutbox::reopen(&outbox_dir, &outbox_floor, scope).is_err());
+        assert!(
+            SealedChildInfoOutbox::reconcile_interrupted(&outbox_dir, &outbox_floor, scope)
+                .is_err()
+        );
+
+        let wrong_parent = SessionId::new();
+        destination.parent = &wrong_parent;
+        assert!(
+            SignedChildInfo::from_admitted_ciphertext(wire.clone(), &destination, 122).is_err()
+        );
+        Ok(())
     }
 
     #[cfg(unix)]

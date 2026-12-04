@@ -132,6 +132,35 @@ struct ClientStreamScope {
 }
 
 impl ClientStreamScope {
+    /// Order acceptance of a Terminal upgrade against retirement of the exact
+    /// managed publication and listener registration.
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    fn with_terminal_upgrade<T>(&self, upgrade: impl FnOnce() -> T) -> Option<T> {
+        if !self.onion.as_ref().is_some_and(|ingress| ingress.is_client()) {
+            return None;
+        }
+        #[cfg(feature = "onion-rollover")]
+        if let Some(rollover) = &self.rollover {
+            return rollover
+                .with_mutation(|| self.admission.with_live_registration(upgrade))
+                .flatten();
+        }
+        self.admission.with_live_registration(upgrade)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    async fn terminal_retired(&self) {
+        #[cfg(feature = "onion-rollover")]
+        if let Some(rollover) = &self.rollover {
+            tokio::select! {
+                () = self.admission.retired() => {},
+                () = rollover.mutations_retired() => {},
+            }
+            return;
+        }
+        self.retired().await;
+    }
+
     fn is_managed(&self) -> bool {
         #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
         {
@@ -604,7 +633,11 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
             if !rollover.mutating() {
                 return Box::pin(async { Ok(box_response(status(StatusCode::SERVICE_UNAVAILABLE, ""))) });
             }
-            if !channel.session_wire_route().is_some_and(|(path, _)| request.uri().path() == path) {
+            let path = request.uri().path();
+            let admitted_path = channel.session_wire_route().is_some_and(|(route, _)| path == route);
+            #[cfg(feature = "onion-terminal")]
+            let admitted_path = admitted_path || path == harw_protocol::terminal::TERMINAL_WS_PATH;
+            if !admitted_path {
                 return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
             }
         }
@@ -623,14 +656,20 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
         }
         #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
         if request.uri().path() == harw_protocol::terminal::TERMINAL_WS_PATH {
-            let route = self.terminal.clone().zip(self.onion.clone());
+            let route = self.terminal.clone();
             let handler = Arc::clone(&self.handler);
+            let scope = Arc::new(ClientStreamScope {
+                admission,
+                onion: self.onion.clone(),
+                #[cfg(feature = "onion-rollover")]
+                rollover: self.rollover.clone(),
+            });
             return Box::pin(async move {
-                let Some((route, ingress)) = route else {
+                let Some(route) = route else {
                     return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
                 };
                 Ok(box_response(
-                    route.upgrade(&handler, ingress, request).await,
+                    route.upgrade(&handler, scope, request).await,
                 ))
             });
         }

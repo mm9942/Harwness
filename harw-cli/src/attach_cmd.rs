@@ -27,6 +27,26 @@ use crate::cli::AttachArgs;
 #[cfg(all(unix, feature = "onion"))]
 mod hosted;
 
+#[cfg(all(target_os = "linux", feature = "onion-terminal-client", feature = "onion"))]
+pub(crate) use hosted::rollover::ManagedTarget;
+
+#[cfg(all(target_os = "linux", feature = "onion-terminal-client", feature = "onion"))]
+pub(crate) async fn managed_terminal_target(
+    target: &Target,
+    home: PathBuf,
+) -> Result<Option<ManagedTarget>, String> {
+    ManagedTarget::load(target, home, hosted::rollover::Mount::Configured).await
+}
+
+#[cfg(all(target_os = "linux", any(feature = "onion", feature = "onion-terminal-client")))]
+const MANAGED_ROLE_DIRECTORY: &str = "onion-rollover-clients";
+
+#[cfg(all(target_os = "linux", any(feature = "onion", feature = "onion-terminal-client")))]
+fn managed_role_file_name(alias: &str) -> String {
+    let digest = harw_protocol::onion_rollover::digest(alias.as_bytes());
+    format!("{}.json", blake3::Hash::from_bytes(digest))
+}
+
 /// Relativer Pfad des Standard-Sockets unterhalb von `$XDG_RUNTIME_DIR`.
 ///
 /// Platzhalter, bis die Konvention des Session-Daemons (#91) auf dieser Basis
@@ -211,7 +231,22 @@ pub(crate) fn require_unmanaged_alias(home: &Path, alias: &str) -> Result<(), St
             return Err("This action is unavailable on the enrolled managed Onion route".into());
         }
     }
-    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    #[cfg(all(target_os = "linux", feature = "onion-terminal-client", not(feature = "onion")))]
+    {
+        let directory = crate::session_serve_remote::remote_state_dir(home)?
+            .join(MANAGED_ROLE_DIRECTORY);
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {
+                match std::fs::symlink_metadata(directory.join(managed_role_file_name(alias))) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err("This build cannot mount the enrolled managed Onion route".into()),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("The managed Onion role directory is unavailable".into()),
+        }
+    }
+    #[cfg(not(all(target_os = "linux", any(feature = "onion", feature = "onion-terminal-client"))))]
     let _ = (home, alias);
     Ok(())
 }

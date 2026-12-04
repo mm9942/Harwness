@@ -204,6 +204,13 @@ pub struct TerminalConnection<S = UpgradedIo> {
     attached: Option<Attachment>,
     pending: VecDeque<(Pending, Instant)>,
     partial_input_receipt: Option<PartialInputReceipt>,
+    #[cfg(feature = "onion")]
+    route: Option<crate::ChannelLiveness>,
+    #[cfg(feature = "onion")]
+    _rollover: Option<(
+        std::sync::Arc<crate::rollover::MountedRollover>,
+        std::sync::Arc<crate::rollover::RolloverMonitor>,
+    )>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
@@ -237,6 +244,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
                             attached: None,
                             pending: VecDeque::new(),
                             partial_input_receipt: None,
+                            #[cfg(feature = "onion")]
+                            route: None,
+                            #[cfg(feature = "onion")]
+                            _rollover: None,
                         });
                     }
                     Ok(Server::Error { code }) => return Err(TerminalError::Refused(code)),
@@ -248,6 +259,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             }
         }
         Err(TerminalError::Disconnected(Disconnect::Transport))
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn retain_route(&mut self, route: crate::ChannelLiveness) {
+        self.route = Some(route);
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn monitor_rollover(&mut self, owner: std::sync::Arc<crate::rollover::MountedRollover>) {
+        let monitor = owner.monitor_session();
+        self._rollover = Some((owner, monitor));
+    }
+
+    /// Whether this connection's managed carrier has retired.
+    #[cfg(feature = "onion")]
+    #[must_use]
+    pub fn route_retired(&self) -> bool {
+        self.route
+            .as_ref()
+            .is_some_and(crate::ChannelLiveness::is_retired)
     }
 
     #[must_use]
@@ -474,6 +505,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     /// A closed socket with a pending operation always reports an unknown outcome.
     pub async fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {
         loop {
+            #[cfg(feature = "onion")]
+            if self.route_retired() {
+                return Err(self.end(Disconnect::Unavailable));
+            }
             let Some(socket) = self.socket.as_mut() else {
                 return Err(self.end(self.disconnect_reason));
             };
@@ -485,6 +520,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
             } else {
                 socket.next().await
             };
+            #[cfg(feature = "onion")]
+            if self.route_retired() {
+                return Err(self.end(Disconnect::Unavailable));
+            }
             let event = match message {
                 Some(Ok(Message::Text(text))) => match Server::decode(text.as_bytes()) {
                     Ok(control) => self.on_control(control),
@@ -543,6 +582,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     }
 
     async fn send(&mut self, message: Message, pending: Pending) -> Result<(), TerminalError> {
+        #[cfg(feature = "onion")]
+        if self.route_retired() {
+            return Err(self.end(Disconnect::Unavailable));
+        }
         let mut socket = self
             .socket
             .take()
@@ -552,7 +595,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         self.pending.push_back((pending, deadline));
         // If a caller drops this future after the send starts, its socket is
         // dropped too. Reusing the sink could flush an ambiguous buffered frame.
-        match timeout_at(write_deadline, socket.send(message)).await {
+        let result = timeout_at(write_deadline, socket.send(message)).await;
+        #[cfg(feature = "onion")]
+        if self.route_retired() {
+            return Err(self.end(Disconnect::Unavailable));
+        }
+        match result {
             Ok(Ok(())) => {
                 self.socket = Some(socket);
                 Ok(())

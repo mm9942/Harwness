@@ -28,7 +28,6 @@ use super::dod::selected_pin;
 mod checkpoint;
 use checkpoint::{FileCheckpointOwner, MountSetting, bounded, independent_layout};
 
-const CONFIG_DIR: &str = "onion-rollover-clients";
 const CONFIG_LIMIT: u64 = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(240);
 
@@ -105,7 +104,7 @@ impl Binding {
     }
 }
 
-pub(in crate::attach_cmd) struct ManagedTarget {
+pub(crate) struct ManagedTarget {
     binding: Arc<Binding>,
     profile: ConnectionProfile,
     owner: Arc<MountedRollover>,
@@ -214,7 +213,7 @@ impl ManagedTarget {
         Ok(Some(managed))
     }
 
-    pub(super) fn profile(&self) -> &ConnectionProfile {
+    pub(crate) fn profile(&self) -> &ConnectionProfile {
         &self.profile
     }
 
@@ -222,7 +221,7 @@ impl ManagedTarget {
         &self.owner
     }
 
-    pub(super) fn verify_profile(&self) -> Result<(), String> {
+    pub(crate) fn verify_profile(&self) -> Result<(), String> {
         self.binding.verify()
     }
 
@@ -253,6 +252,24 @@ impl ManagedTarget {
             return Err("The managed Onion route retired during the attach handshake".into());
         }
         Ok(RemotePort::from_rollover_session(connection, self.owner.clone()))
+    }
+
+    #[cfg(feature = "onion-terminal-client")]
+    pub(crate) async fn connect_terminal(
+        &self,
+    ) -> Result<harw_session_remote::terminal::TerminalConnection, String> {
+        self.verify().await?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let cancellation = ConnectCancellation::new();
+        self.owner.synchronize_channel_before(deadline, &cancellation).await
+            .map_err(|error| error.to_string())?;
+        let connection = self.owner.connect_monitored_terminal(deadline, &cancellation).await
+            .map_err(|error| error.to_string())?;
+        self.verify().await?;
+        if connection.route_retired() {
+            return Err("The managed Onion route retired during the terminal handshake".into());
+        }
+        Ok(connection)
     }
 
     pub(in crate::attach_cmd) async fn preflight(&self) -> Result<RolloverStatus, String> {
@@ -286,14 +303,14 @@ pub(in crate::attach_cmd) fn present(directory: &Path, alias: &str) -> Result<bo
 }
 
 fn read_role(directory: &Path, alias: &str) -> Result<Option<Vec<u8>>, String> {
-    let path = directory.join(CONFIG_DIR);
+    let path = directory.join(crate::attach_cmd::MANAGED_ROLE_DIRECTORY);
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("The managed Onion role directory is unavailable".into()),
         Ok(_) => {}
     }
     let directory = PrivateDirectory::open(&path)?;
-    let name = format!("{}.json", blake3::Hash::from_bytes(digest(alias.as_bytes())));
+    let name = crate::attach_cmd::managed_role_file_name(alias);
     let Some(file) = directory.file(&name)? else { return Ok(None); };
     let bytes = bounded(&file, CONFIG_LIMIT).map_err(|error| error.to_string())?;
     directory.still_owned()?;

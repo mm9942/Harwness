@@ -26,7 +26,7 @@ use tokio::time::{interval, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-use crate::{LiveGuard, OnionIngress, UpgradeHandler, node_ingress_enabled, status};
+use crate::{ClientStreamScope, LiveGuard, UpgradeHandler, status};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -46,11 +46,14 @@ impl TerminalRoute {
     pub(crate) async fn upgrade<B: Send + 'static>(
         self,
         handler: &UpgradeHandler,
-        onion: Arc<OnionIngress>,
+        scope: Arc<ClientStreamScope>,
         request: Request<B>,
     ) -> Response<Full<Bytes>> {
-        if !onion.publication().is_live() {
-            return status(StatusCode::FORBIDDEN, "");
+        let Some(onion) = scope.onion.as_ref() else {
+            return status(StatusCode::NOT_FOUND, "");
+        };
+        if !onion.is_client() || !scope.current() || handler.host.is_draining() {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "");
         }
         let Ok(peer) = peer_of(&request) else {
             return status(StatusCode::UNAUTHORIZED, "");
@@ -111,13 +114,14 @@ impl TerminalRoute {
             connection,
         };
         let host = Arc::clone(&handler.host);
+        let access_host = Arc::clone(&host);
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
+        let carrier = Arc::clone(&scope);
         let current = Arc::new(move || {
-            onion.publication().is_live()
+            carrier.current()
                 && !*revoked.borrow()
-                && !host.is_draining()
-                && node_ingress_enabled(&host)
+                && !access_host.is_draining()
                 && port.identity_is_current()
                 && mapper.terminal_identity_current(port.identity())
         });
@@ -146,18 +150,45 @@ impl TerminalRoute {
             .max_write_buffer_size(MAX_TERMINAL_BINARY_BYTES + 1024)
             .max_message_size(Some(MAX_TERMINAL_BINARY_BYTES))
             .max_frame_size(Some(MAX_TERMINAL_BINARY_BYTES));
-        match upgrade::upgrade_server_for(
-            request,
-            config,
-            TERMINAL_WS_PATH,
-            version.subprotocol(),
-            move |socket| async move {
-                let _guard = guard;
-                run(socket, access, closed, slot, version).await;
-            },
-        ) {
-            Ok(response) => response.map(|_| Full::new(Bytes::new())),
-            Err(error) => upgrade::rejection_response(&error),
+        #[cfg(feature = "onion-rollover")]
+        let publication = scope.is_managed().then(|| onion.publication().clone());
+        let carrier = Arc::clone(&scope);
+        let response = scope
+            .with_terminal_upgrade(|| {
+                if host.is_draining()
+                    || *closed.borrow()
+                    || witness.verified_peer_key_fingerprint() != Some(key_fingerprint)
+                {
+                    return None;
+                }
+                Some(upgrade::upgrade_server_for(
+                    request,
+                    config,
+                    TERMINAL_WS_PATH,
+                    version.subprotocol(),
+                    move |socket| async move {
+                        let _guard = guard;
+                        let available = || carrier.current() && !host.is_draining();
+                        tokio::select! {
+                            biased;
+                            () = carrier.terminal_retired() => {},
+                            () = run(socket, access, closed, slot, available, version) => {},
+                        }
+                    },
+                ))
+            })
+            .flatten();
+        match response {
+            Some(Ok(response)) => {
+                #[cfg(feature = "onion-rollover")]
+                let response = match publication {
+                    Some(publication) => crate::channel_publication_headers(response, &publication),
+                    None => response,
+                };
+                response.map(|_| Full::new(Bytes::new()))
+            }
+            Some(Err(error)) => upgrade::rejection_response(&error),
+            None => status(StatusCode::SERVICE_UNAVAILABLE, ""),
         }
     }
 }
@@ -180,8 +211,12 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     access: TerminalAccess,
     mut closed: watch::Receiver<bool>,
     mut slot: TerminalSocketPermit,
+    available: impl Fn() -> bool,
     version: TerminalVersion,
 ) {
+    if !available() {
+        return;
+    }
     let negotiated = tokio::select! {
         biased;
         _ = closed.changed() => return,
@@ -193,6 +228,9 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             _ => false,
         }
     };
+    if !available() {
+        return;
+    }
     if !negotiated {
         send_control(
             &mut socket,
@@ -204,7 +242,11 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
     let current = access.clone();
-    match blocking(move || current.ready()).await {
+    let ready = blocking(move || current.ready()).await;
+    if !available() {
+        return;
+    }
+    match ready {
         Ok((profiles, limits)) => {
             if !send_control(
                 &mut socket,
@@ -230,6 +272,9 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     let mut idle_grants = interval(IDLE_GRANT_TURN);
     idle_grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if !available() {
+            return;
+        }
         if *closed.borrow() {
             send_control(
                 &mut socket,
@@ -253,6 +298,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             }
             inbound = socket.next() => {
                 let Some(Ok(message)) = inbound else { return };
+                if !available() { return; }
                 let response = match message {
                     Message::Text(text) => match Client::decode(text.as_bytes()) {
                         Ok(control) => dispatch(access.clone(), &mut attached, control, version).await,
@@ -265,6 +311,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     _ => return,
                 };
+                if !available() { return; }
                 let response = response.unwrap_or_else(|code| Server::Error { code });
                 let fatal = matches!(response, Server::Error { code: Refusal::Denied });
                 if !send_control(&mut socket, response).await || fatal { return }
@@ -273,7 +320,9 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                 let Some(writer) = attached.as_mut() else { continue };
                 let terminal = Arc::clone(&writer.terminal);
                 let offset = writer.output;
-                match blocking(move || terminal.output(offset)).await {
+                let output = blocking(move || terminal.output(offset)).await;
+                if !available() { return; }
+                match output {
                     Ok(TerminalOutput::Pending) => {},
                     Ok(TerminalOutput::Block(block)) => {
                         let Ok(bytes) = block.encode() else { return };
