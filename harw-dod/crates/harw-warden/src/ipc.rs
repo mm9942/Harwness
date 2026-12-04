@@ -64,7 +64,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_dod_warden::Warden;
-use harw_dod_warden_proto::{Denial, WardenReply};
+use harw_dod_warden_proto::{Denial, FreezeReceiptQuery, WardenReply};
 use harw_macros::HarwError;
 
 use crate::peer::PeerGate;
@@ -240,7 +240,22 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
             tracing::debug!("ipc peer closed the connection without sending a request");
             return;
         }
-        Ok(Some(request_bytes)) => respond(request_bytes, warden, jiff::Timestamp::now()),
+        Ok(Some(request_bytes)) => {
+            // Production only reaches this handler after the configured Escalator
+            // UID passes the existing SO_PEERCRED gate.
+            if let Ok(query) = FreezeReceiptQuery::decode(request_bytes) {
+                let payload = if query.wants_timed_status() {
+                    encode_read_reply(warden.timed_freeze_status(&query, jiff::Timestamp::now()))
+                } else {
+                    encode_read_reply(warden.freeze_receipt(&query))
+                };
+                if let Err(error) = send_payload(connection, payload, true) {
+                    tracing::debug!(error = %error, "could not deliver Warden receipt reply");
+                }
+                return;
+            }
+            respond(request_bytes, warden, jiff::Timestamp::now())
+        }
         Err(error) => {
             tracing::warn!(error = %error, "failed to receive a well-formed request from the escalator");
             reply_for_denial(Denial::Malformed)
@@ -248,6 +263,15 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
     };
     if let Err(error) = send_reply(connection, &reply, false) {
         tracing::warn!(error = %error, "failed to send the warden reply to the escalator");
+    }
+}
+
+fn encode_read_reply<T: serde::Serialize>(
+    result: Result<T, Denial>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    match result {
+        Ok(status) => serde_json::to_vec(&status),
+        Err(reason) => encode_reply(&reply_for_denial(reason)),
     }
 }
 
@@ -311,9 +335,17 @@ fn send_reply(
     reply: &WardenReply,
     non_blocking: bool,
 ) -> Result<(), IpcError> {
+    send_payload(connection, encode_reply(reply), non_blocking)
+}
+
+fn send_payload(
+    connection: &OwnedFd,
+    payload: Result<Vec<u8>, serde_json::Error>,
+    non_blocking: bool,
+) -> Result<(), IpcError> {
     use rustix::net::SendFlags;
 
-    let bytes = encode_reply(reply).map_err(IpcError::ReplyEncode)?;
+    let bytes = payload.map_err(IpcError::ReplyEncode)?;
     let flags = if non_blocking {
         SendFlags::NOSIGNAL | SendFlags::DONTWAIT
     } else {

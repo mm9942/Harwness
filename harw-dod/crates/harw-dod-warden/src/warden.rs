@@ -185,8 +185,9 @@
 use std::sync::Mutex;
 
 use harw_dod_warden_proto::{
-    CgroupKernelId, CgroupTarget, Denial, KeyRing, VerifiedAuthorization, WardenAction,
-    WardenActionAudit, WardenReply, WardenRequest, WardenResponse,
+    CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery, KeyRing,
+    TimedFreezeStatus, VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply,
+    WardenRequest, WardenResponse,
 };
 use jiff::{SignedDuration, Timestamp};
 
@@ -566,6 +567,74 @@ impl Warden {
             Ok(TargetPresence::StaleContainment) => self.clear_stale_containment(&verified, now),
             Err(denial) => self.deny(verified.action(), denial),
         }
+    }
+
+    /// Return the durable result for an exact previously recorded Escalator request.
+    pub fn freeze_receipt(&self, query: &FreezeReceiptQuery) -> Result<FreezeReceipt, Denial> {
+        let expected = query.expected()
+            .filter(|_| !query.wants_timed_status())
+            .ok_or(Denial::Malformed)?;
+        Ok(self.state.actions().receipt_evidence(expected)?.receipt)
+    }
+
+    /// Read the current exact timed hold without writing to a cgroup or the ledger.
+    pub fn timed_freeze_status(
+        &self,
+        query: &FreezeReceiptQuery,
+        now: Timestamp,
+    ) -> Result<TimedFreezeStatus, Denial> {
+        let original = query.expected()
+            .filter(|_| query.wants_timed_status())
+            .ok_or(Denial::Malformed)?;
+        let _guard = self.enforcement.try_lock().map_err(|_| Denial::Unavailable)?;
+        let evidence = self.state.actions().receipt_evidence(original)?;
+        if evidence.receipt != FreezeReceipt::Executed {
+            return Ok(TimedFreezeStatus::Unknown);
+        }
+        let target = &original.target;
+        let row = self.state.containment().durable_entry(target.kernel_id)
+            .map_err(|_| Denial::Unavailable)?;
+        let marker = self.markers.is_present(target.kernel_id)
+            .map_err(|_| Denial::Unavailable)?;
+        let hold = self.state.holds().durable_hold(&target.path)
+            .map_err(|_| Denial::Unavailable)?;
+        let nonce = hex::encode(&original.nonce);
+        let exact_hold = hold.as_ref().filter(|hold| {
+            hold.target == *target && hold.finding_id == original.finding_id && hold.nonce == nonce
+        });
+        if evidence.timer_outcome == Some(LedgerEvent::Executed) {
+            return Ok(if exact_hold.is_none() {
+                TimedFreezeStatus::Released
+            } else {
+                TimedFreezeStatus::Unknown
+            });
+        }
+        let target_is_live = match self.observer.kernel_id(&target.path) {
+            Ok(id) => id == target.kernel_id,
+            Err(error) if error.is_target_gone() => false,
+            Err(_) => return Err(Denial::Unavailable),
+        };
+        if evidence.timer_outcome == Some(LedgerEvent::HoldDropped) {
+            let active = row.as_ref().is_some_and(|entry| entry.target == *target && entry.is_active());
+            return Ok(if !target_is_live && exact_hold.is_none() && !marker && !active {
+                TimedFreezeStatus::Dropped
+            } else {
+                TimedFreezeStatus::Unknown
+            });
+        }
+        let Some(hold) = exact_hold.filter(|hold| hold.attempts == 0 && now < hold.thaw_at) else {
+            // The older journal does not prove which signed request superseded a hold.
+            return Ok(TimedFreezeStatus::Unknown);
+        };
+        let owned = row.as_ref().is_some_and(|entry| {
+            entry.target == *target && entry.is_active() && entry.owns_freeze_bit()
+        });
+        if target_is_live && marker && owned
+            && self.freezer.freeze_requested(target).map_err(|_| Denial::Unavailable)?
+        {
+            return Ok(TimedFreezeStatus::Active { thaw_at: hold.thaw_at });
+        }
+        Ok(TimedFreezeStatus::Unknown)
     }
 
     /// Thaws every hold due at `now` (and nothing else), then sweeps stale containments.

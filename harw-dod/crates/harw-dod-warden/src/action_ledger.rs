@@ -47,12 +47,14 @@
 //! assert_ne!(genesis_hash(), [0u8; 32]);
 //! ```
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use harw_dod_warden_proto::{
-    CgroupTarget, EscalationStage, KeyId, VerifiedAuthorization, WardenAction,
+    AuthorizationBody, CgroupTarget, Denial, EscalationStage, FreezeReceipt, KeyId,
+    VerifiedAuthorization, WardenAction,
 };
 use harw_types::{ApprovalActor, FindingId};
 use jiff::Timestamp;
@@ -65,6 +67,15 @@ use crate::holds::HoldEntry;
 
 /// Dateiname des Aktions-Ledgers im StateDirectory.
 pub const ACTION_LEDGER_FILE: &str = "actions.v2.log";
+
+// Keep the query path bounded independently of unrelated ledger traffic.
+const MAX_RECEIPT_EVIDENCE: usize = 1024;
+const ESCALATOR_PROOF_KEY: &str = "escalator";
+
+pub(crate) struct ReceiptEvidence {
+    pub(crate) receipt: FreezeReceipt,
+    pub(crate) timer_outcome: Option<LedgerEvent>,
+}
 
 /// Domain-Separator der Hash-Kette.
 pub const LEDGER_DOMAIN: &[u8] = b"harw:warden-ledger:v2\0";
@@ -213,6 +224,7 @@ struct LedgerState {
     head: [u8; 32],
     next_seq: u64,
     locked: bool,
+    receipt_evidence: VecDeque<LedgerEntry>,
 }
 
 /// Das Aktions-Ledger im StateDirectory.
@@ -245,6 +257,12 @@ impl ActionLedger {
             file.set_len(u64::try_from(verified.valid_len).unwrap_or(u64::MAX))?;
             file.sync_all()?;
         }
+        let mut receipt_evidence: VecDeque<_> = verified.records.into_iter().rev()
+            .map(|record| record.entry)
+            .filter(is_receipt_evidence)
+            .take(MAX_RECEIPT_EVIDENCE)
+            .collect();
+        receipt_evidence.make_contiguous().reverse();
         let file = fsutil::open_append(dir, ACTION_LEDGER_FILE)?;
         fsutil::sync_dir(dir)?;
         Ok(Self {
@@ -253,6 +271,7 @@ impl ActionLedger {
                 head: verified.head,
                 next_seq: verified.next_seq,
                 locked: false,
+                receipt_evidence,
             }),
         })
     }
@@ -293,7 +312,55 @@ impl ActionLedger {
         }
         state.head = hash;
         state.next_seq = next_seq;
+        if is_receipt_evidence(entry) {
+            if state.receipt_evidence.len() == MAX_RECEIPT_EVIDENCE {
+                state.receipt_evidence.pop_front();
+            }
+            state.receipt_evidence.push_back(entry.clone());
+        }
         Ok(seq)
+    }
+
+    /// Read bounded evidence retained from verified, durable ledger entries.
+    pub(crate) fn receipt_evidence(
+        &self,
+        expected: &AuthorizationBody,
+    ) -> Result<ReceiptEvidence, Denial> {
+        let state = self.state.try_lock().map_err(|_| Denial::Unavailable)?;
+        if state.locked {
+            return Err(Denial::Unavailable);
+        }
+        let nonce = hex::encode(&expected.nonce);
+        let mut attempt = false;
+        let mut terminal = None;
+        let mut timer_outcome = None;
+        for entry in &state.receipt_evidence {
+            if exact_receipt(entry, expected, &nonce) {
+                if entry.event == LedgerEvent::Attempt {
+                    if attempt {
+                        return Err(Denial::Unavailable);
+                    }
+                    attempt = true;
+                } else if terminal.replace(entry.event).is_some() {
+                    return Err(Denial::Unavailable);
+                }
+            } else if matches!(&expected.action, WardenAction::FreezeCgroup { .. })
+                && entry.target == expected.target
+                && matches!(&entry.origin, LedgerOrigin::HoldTimer { finding_id, nonce: timer_nonce }
+                    if finding_id == &expected.finding_id && timer_nonce == &nonce)
+                && timer_outcome.replace(entry.event).is_some()
+            {
+                return Err(Denial::Unavailable);
+            }
+        }
+        let receipt = match terminal {
+            Some(LedgerEvent::Executed) => FreezeReceipt::Executed,
+            Some(LedgerEvent::Failed) => FreezeReceipt::Failed,
+            Some(LedgerEvent::StaleContainmentCleared) => FreezeReceipt::Unknown,
+            None if attempt => FreezeReceipt::Unknown,
+            _ => return Err(Denial::Unavailable),
+        };
+        Ok(ReceiptEvidence { receipt, timer_outcome })
     }
 
     /// Returns the hash of the newest record (or [`genesis_hash`] when empty).
@@ -319,6 +386,55 @@ impl ActionLedger {
             .map_err(|_| WardenError::StatePoisoned)?
             .next_seq)
     }
+}
+
+fn is_receipt_evidence(entry: &LedgerEntry) -> bool {
+    match (&entry.action, &entry.origin) {
+        (
+            WardenAction::FreezeCgroup { .. } | WardenAction::ThawCgroup { .. },
+            LedgerOrigin::Authorization { key_id, .. },
+        ) => {
+            key_id.as_str() == ESCALATOR_PROOF_KEY
+                && matches!(
+                    entry.event,
+                    LedgerEvent::Attempt | LedgerEvent::Executed | LedgerEvent::Failed
+                        | LedgerEvent::StaleContainmentCleared
+                )
+        }
+        (WardenAction::ThawCgroup { .. }, LedgerOrigin::HoldTimer { .. }) => {
+            matches!(entry.event, LedgerEvent::Executed | LedgerEvent::HoldDropped)
+        }
+        _ => false,
+    }
+}
+
+fn exact_receipt(entry: &LedgerEntry, body: &AuthorizationBody, exact_nonce: &str) -> bool {
+    let LedgerOrigin::Authorization {
+        finding_id,
+        approver,
+        key_id,
+        nonce,
+        stage,
+        issued_at,
+        expires_at,
+        hold_secs,
+        irreversible_ack,
+        ..
+    } = &entry.origin
+    else {
+        return false;
+    };
+    key_id.as_str() == ESCALATOR_PROOF_KEY
+        && entry.action == body.action
+        && entry.target == body.target
+        && finding_id == &body.finding_id
+        && approver == &body.approver
+        && nonce == exact_nonce
+        && stage == &body.stage
+        && issued_at == &body.issued_at
+        && expires_at == &body.expires_at
+        && hold_secs == &body.hold_secs
+        && irreversible_ack == &body.irreversible_ack
 }
 
 /// Reads and verifies the ledger in `dir` and returns its records.

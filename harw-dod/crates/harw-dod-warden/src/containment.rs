@@ -1014,6 +1014,21 @@ impl ContainmentStore {
             .cloned())
     }
 
+    /// Read a current-boot record only when the containment state is durable.
+    pub(crate) fn durable_entry(
+        &self,
+        kernel_id: CgroupKernelId,
+    ) -> WardenResult<Option<ContainmentEntry>> {
+        let state = self.lock()?;
+        if state.unsaved {
+            return Err(WardenError::LedgerUnavailable {
+                ledger: "containment",
+                reason: "current containment state has not been persisted",
+            });
+        }
+        Ok(state.current.iter().find(|entry| entry.target.kernel_id == kernel_id).cloned())
+    }
+
     /// Returns all records of the current boot.
     ///
     /// # Errors
