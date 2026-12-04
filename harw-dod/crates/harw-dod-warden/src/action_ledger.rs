@@ -54,7 +54,7 @@ use std::sync::Mutex;
 
 use harw_dod_warden_proto::{
     AuthorizationBody, CgroupTarget, Denial, EscalationStage, FreezeReceipt, KeyId,
-    VerifiedAuthorization, WardenAction,
+    VerifiedAuthorization, WardenAction, thaw_binding,
 };
 use harw_types::{ApprovalActor, FindingId};
 use jiff::Timestamp;
@@ -321,6 +321,55 @@ impl ActionLedger {
         Ok(seq)
     }
 
+    /// Uniquely bind an early thaw to its original executed Escalator freeze.
+    pub(crate) fn exact_freeze_executed(
+        &self,
+        target: &CgroupTarget,
+        finding: &FindingId,
+        freeze_nonce: &str,
+        requester: u32,
+    ) -> Result<bool, Denial> {
+        let state = self.state.try_lock().map_err(|_| Denial::Unavailable)?;
+        if state.locked {
+            return Err(Denial::Unavailable);
+        }
+        let mut original = state.receipt_evidence.iter().filter(|entry| {
+            entry.event != LedgerEvent::Attempt
+                && entry.target == *target
+                && matches!(&entry.action, WardenAction::FreezeCgroup { cgroup }
+                    if cgroup == &target.path)
+                && matches!(&entry.origin, LedgerOrigin::Authorization {
+                    finding_id, key_id, nonce, hold_secs, approver: ApprovalActor::Operator { id }, ..
+                } if finding_id == finding && key_id.as_str() == ESCALATOR_PROOF_KEY
+                    && nonce == freeze_nonce && hold_secs.is_some_and(|secs| secs != 0)
+                    && thaw_binding::freeze_requester(id) == Some(requester))
+        });
+        if original.next().is_none_or(|row| row.event != LedgerEvent::Executed)
+            || original.next().is_some()
+        {
+            return Ok(false);
+        }
+        Ok(!state.receipt_evidence.iter().any(|entry| {
+            entry.target == *target
+                && matches!(&entry.action, WardenAction::ThawCgroup { cgroup }
+                    if cgroup == &target.path)
+                && match &entry.origin {
+                    LedgerOrigin::HoldTimer { finding_id, nonce } => {
+                        finding_id == finding && nonce == freeze_nonce
+                    }
+                    LedgerOrigin::Authorization {
+                        finding_id, key_id, approver: ApprovalActor::Operator { id }, ..
+                    } => {
+                        entry.event == LedgerEvent::Executed
+                            && finding_id == finding
+                            && key_id.as_str() == ESCALATOR_PROOF_KEY
+                            && thaw_binding::scope(id) == Some((requester, freeze_nonce))
+                    }
+                    _ => false,
+                }
+        }))
+    }
+
     /// Read bounded evidence retained from verified, durable ledger entries.
     pub(crate) fn receipt_evidence(
         &self,
@@ -347,8 +396,11 @@ impl ActionLedger {
             } else if terminal == Some(LedgerEvent::Executed)
                 && matches!(&expected.action, WardenAction::FreezeCgroup { .. })
                 && entry.target == expected.target
-                && matches!(&entry.origin, LedgerOrigin::HoldTimer { finding_id, nonce: timer_nonce }
-                    if finding_id == &expected.finding_id && timer_nonce == &nonce)
+                && matches!(&entry.action, WardenAction::ThawCgroup { cgroup }
+                    if cgroup == &expected.target.path)
+                && (matches!(&entry.origin, LedgerOrigin::HoldTimer { finding_id, nonce: timer_nonce }
+                        if finding_id == &expected.finding_id && timer_nonce == &nonce)
+                    || exact_bound_release(&state.receipt_evidence, entry, expected, &nonce)?)
             {
                 if timer_outcome.is_some() {
                     return Err(Denial::Unavailable);
@@ -409,6 +461,39 @@ fn is_receipt_evidence(entry: &LedgerEntry) -> bool {
         }
         _ => false,
     }
+}
+
+fn exact_bound_release(
+    retained: &VecDeque<LedgerEntry>,
+    entry: &LedgerEntry,
+    original: &AuthorizationBody,
+    freeze_nonce: &str,
+) -> Result<bool, Denial> {
+    let LedgerOrigin::Authorization {
+        key_id, finding_id, approver: ApprovalActor::Operator { id }, ..
+    } = &entry.origin
+    else {
+        return Ok(false);
+    };
+    let ApprovalActor::Operator { id: original_id } = &original.approver else {
+        return Ok(false);
+    };
+    let bound = entry.event == LedgerEvent::Executed
+        && key_id.as_str() == ESCALATOR_PROOF_KEY
+        && finding_id == &original.finding_id
+        && thaw_binding::scope(id).is_some_and(|(requester, nonce)| {
+            nonce == freeze_nonce && thaw_binding::freeze_requester(original_id) == Some(requester)
+        });
+    if bound && retained.iter().any(|other| {
+        !std::ptr::eq(other, entry)
+            && other.event != LedgerEvent::Attempt
+            && other.action == entry.action
+            && other.target == entry.target
+            && other.origin == entry.origin
+    }) {
+        return Err(Denial::Unavailable);
+    }
+    Ok(bound)
 }
 
 fn exact_receipt(entry: &LedgerEntry, body: &AuthorizationBody, exact_nonce: &str) -> bool {

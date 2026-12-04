@@ -1,4 +1,11 @@
-//! Read-only parsing of the independent Escalator's signed operator labels.
+//! Binding for the independent Escalator's signed early-thaw operator label.
+
+/// Formats the exact requester, original Freeze nonce and displayed proposal digest.
+#[must_use]
+pub fn operator_id(uid: u32, freeze_nonce: &str, proposal_digest: &str) -> Option<String> {
+    (uid != 0 && is_hex(freeze_nonce, 32) && is_hex(proposal_digest, 64))
+        .then(|| format!("thaw:{uid}:{freeze_nonce}:{proposal_digest}"))
+}
 
 /// Extracts the Freeze nonce only from a canonical early-thaw binding.
 #[must_use]
@@ -41,4 +48,16 @@ fn is_hex(value: &str, len: usize) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+/// Formats the exact 16-byte nonce used by the durable Warden ledger.
+#[must_use]
+pub fn nonce_hex(nonce: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(32);
+    for byte in nonce {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
 }

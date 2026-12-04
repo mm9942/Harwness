@@ -3238,6 +3238,7 @@ dependencies = [
  "harw-terminal",
  "harw-tool-doc",
  "harw-tool-lens",
+ "harw-tool-remote",
  "harw-tools",
  "harw-tui",
  "harw-types",

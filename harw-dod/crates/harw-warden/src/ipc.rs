@@ -254,7 +254,7 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
                 }
                 return;
             }
-            respond(request_bytes, warden, jiff::Timestamp::now())
+            respond_with_clock(request_bytes, warden, jiff::Timestamp::now)
         }
         Err(error) => {
             tracing::warn!(error = %error, "failed to receive a well-formed request from the escalator");
@@ -280,9 +280,18 @@ fn encode_read_reply<T: serde::Serialize>(
 /// # Description
 /// Dekodiert als v2 (v1 wird ausdrücklich abgelehnt) und reicht die Anfrage
 /// unverändert an `Warden::handle`. Jeder Pfad ergibt eine Antwort.
-pub fn respond(request_bytes: &[u8], warden: &Warden, now: jiff::Timestamp) -> WardenReply {
+#[cfg(test)]
+fn respond(request_bytes: &[u8], warden: &Warden, now: jiff::Timestamp) -> WardenReply {
+    respond_with_clock(request_bytes, warden, || now)
+}
+
+fn respond_with_clock(
+    request_bytes: &[u8],
+    warden: &Warden,
+    clock: impl Fn() -> jiff::Timestamp,
+) -> WardenReply {
     match decode_request(request_bytes) {
-        Ok(request) => warden.handle(&request, now).to_reply(),
+        Ok(request) => warden.handle_with_clock(&request, clock).to_reply(),
         Err(error) => {
             let reason = error.as_denial();
             tracing::warn!(reason = %reason, error = %error, "warden request refused while decoding");
