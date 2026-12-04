@@ -166,6 +166,7 @@ pub(crate) struct ChatOptions {
     /// Arbeitsverzeichnis-Wurzeln, registriert über
     /// `harw_sandbox::ExtraRootsCell` ([`apply_extra_dirs`]).
     pub(crate) add_dirs: Vec<PathBuf>,
+    pub(crate) remote_workspace: Option<PathBuf>,
 }
 
 /// Installs the process-wide command port (PL-93): `!`/`!!` and, as they
@@ -233,6 +234,7 @@ pub fn run_chat(
         all_projects,
         verbose,
         add_dirs,
+        remote_workspace,
     } = options;
 
     let (entry, surface) = if initial_prompt.is_some() {
@@ -276,7 +278,7 @@ pub fn run_chat(
             // One-shot path: reads the real `default_provider`/`default_model`
             // unmodified — the UIA model pin never applies here.
             let inputs = ChatRuntimeInputs::new(spec, &config, &agents, startup, verbose)?;
-            run_one_shot(&inputs, &prompt, &add_dirs)
+            run_one_shot(&inputs, &prompt, &add_dirs, remote_workspace.as_deref())
         }
         None => {
             // The interactive root receives its UIA provider/model selection
@@ -1334,8 +1336,16 @@ fn run_one_shot(
     inputs: &ChatRuntimeInputs,
     prompt: &str,
     add_dirs: &[PathBuf],
+    remote_workspace: Option<&Path>,
 ) -> Result<(), String> {
-    let runtime = Builder::new_current_thread()
+    let mut builder = if remote_workspace.is_some() {
+        let mut builder = Builder::new_multi_thread();
+        builder.worker_threads(2);
+        builder
+    } else {
+        Builder::new_current_thread()
+    };
+    let runtime = builder
         .enable_all()
         .build()
         .map_err(|error| format!("could not start local runtime: {error}"))?;
@@ -1345,6 +1355,29 @@ fn run_one_shot(
     let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
     let (turn_tx, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
 
+    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+    let assembly = if let Some(path) = remote_workspace {
+        let remote = runtime.block_on(async {
+            let cancellation = harw_session_remote::ConnectCancellation::new();
+            tokio::select! {
+                biased;
+                signal = tokio::signal::ctrl_c() => {
+                    cancellation.cancel();
+                    signal.map_err(|error| error.to_string())?;
+                    Err("Remote-Workspace-Auswahl abgebrochen".to_owned())
+                },
+                remote = crate::tool_cmd::remote::connect_catalog(&inputs.spec.home, path, &cancellation) => remote,
+            }
+        })?;
+        chat_builder(inputs, ModelSource::Configured)
+            .session_events(event_tx.clone())
+            .mixed_workspace(remote)
+            .build()
+            .map_err(|error| assembly_error(inputs, error))?
+    } else {
+        one_shot_assembly(inputs, ModelSource::Configured, event_tx.clone())?
+    };
+    #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
     let assembly = one_shot_assembly(inputs, ModelSource::Configured, event_tx.clone())?;
     apply_extra_dirs(&assembly, add_dirs);
     let root_id = assembly.root_session_id().clone();

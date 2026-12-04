@@ -91,6 +91,10 @@ pub type ExtFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait ToolProvider: Send + Sync {
     fn tools(&self) -> Vec<ToolSpec>;
     fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>>;
+    /// A separately registered alias may inherit its original tool's activation ceiling.
+    fn activation_name(&self, _name: &ToolName) -> Option<&str> {
+        None
+    }
     /// Whether independent calls to this tool may run concurrently. Defaults
     /// to false: tool side effects are presumed non-commutative unless a
     /// provider explicitly proves otherwise.
