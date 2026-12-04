@@ -63,20 +63,20 @@ use harw_protocol::{
 use harw_session_store::{
     HolderKind, LastOrigin, SessionLease, SessionStoreError, TitleSource, TranscriptStore, meta, peek_holder,
 };
-use harw_types::{ApprovalId, DeviceId, SessionId, TenantId};
+use harw_types::{APPROVAL_TIMEOUT_REASON, ApprovalId, DeviceId, ReviewDecision, SessionId, TenantId};
 use harw_protocol::session_wire::{
     ARCHIVE_CHECKPOINT_WIRE_MINOR, ArchiveCheckpointDescribeV1, ArchiveCheckpointInfoV1,
     ArchiveCheckpointIssueV1, ArchiveCheckpointPageV1, ArchiveCheckpointPreviousV1,
     ArchiveCheckpointRowsV1, ArchiveRetainedRevisionV1, ForkInclusiveV1,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use harw_protocol::cloud_library::{
     CLOUD_LIBRARY_WIRE_MINOR, CloudLibraryCommandV1, CloudLibraryReplyV1,
 };
 use crate::cloud_library::{self, CloudLibrary};
 use crate::agents::{AgentRegistry, rights_of};
-use crate::approvals::{ApprovalBackend, ApprovalReplay, ResolveOutcome};
+use crate::approvals::{ApprovalBackend, ApprovalReplay, ResolveOutcome, same_approval};
 use crate::arbiter::{Arbiter, ArbiterLimits};
 use crate::driver::{
     DriverEvent, EventSink, MAX_NOTICE_CHARS, Setting, TurnDriver, TurnInput, TurnOutcome,
@@ -234,6 +234,8 @@ struct SlotState {
     parked: bool,
     /// The exact request emitted by the current driver leg.
     driver_approval: Option<ApprovalRequest>,
+    /// Dropped when the exact request resolves or the slot closes.
+    approval_deadline: Option<oneshot::Sender<()>>,
     /// Profile session read without a hosted record: `record` is a
     /// synthetic in-memory view and is never saved.
     ephemeral: bool,
@@ -259,6 +261,7 @@ impl SlotState {
             pending_settings: Vec::new(),
             parked: false,
             driver_approval: None,
+            approval_deadline: None,
             ephemeral,
             lease: None,
             driver_head: None,
@@ -1789,7 +1792,7 @@ const INTERRUPTED_DENIED: &str = "session interrupted by a host restart; session
 
 /// Apply a turn outcome. Returns `true` when the pump should continue with
 /// the next queued input.
-fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
+fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> bool {
     let Ok(mut state) = slot.lock() else {
         return false;
     };
@@ -1797,6 +1800,7 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
         state.durable_head = head;
     }
     state.cancel = None;
+    state.approval_deadline = None;
     // The driver's state now reflects the transcript up to here (head check
     // before the next leased turn).
     state.driver_head = Some(state.durable_head);
@@ -1807,7 +1811,8 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
             state.set_state(HostedState::WaitingForApproval);
             host.save(&mut state);
             if let Some(request) = state.driver_approval.clone() {
-                state.publish(&slot.id, SessionFrame::ApprovalRequested(request));
+                state.publish(&slot.id, SessionFrame::ApprovalRequested(request.clone()));
+                state.approval_deadline = Some(schedule_approval_deadline(host, slot, request));
             }
             false
         }
@@ -1859,6 +1864,74 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
     }
 }
 
+/// Schedule only the request advertised by a completed parking transition.
+/// The task does not retain the host or session while waiting.
+fn schedule_approval_deadline(
+    host: &Arc<HostInner>,
+    slot: &Arc<Slot>,
+    request: ApprovalRequest,
+) -> oneshot::Sender<()> {
+    let (cancel, mut retired) = oneshot::channel();
+    let host = Arc::downgrade(host);
+    let slot = Arc::downgrade(slot);
+    tokio::spawn(async move {
+        let remaining = || Duration::try_from(
+            request.timeout_at.duration_since(jiff::Timestamp::now()),
+        ).unwrap_or_default();
+        let mut delay = remaining();
+        let mut retry = Duration::from_secs(1);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut retired => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+            let now = jiff::Timestamp::now();
+            if !request.is_expired(now) {
+                delay = remaining();
+                continue;
+            }
+            let (Some(host), Some(slot)) = (host.upgrade(), slot.upgrade()) else { return };
+            match expire_parked_approval(&host, &slot, &request, now) {
+                Ok(true) => {
+                    resume_parked(host, slot, request.id);
+                    return;
+                }
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(%error, session = %slot.id.as_str(), "could not record hosted approval timeout");
+                    delay = retry;
+                    retry = (retry * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+    });
+    cancel
+}
+
+fn expire_parked_approval(
+    host: &HostInner,
+    slot: &Slot,
+    request: &ApprovalRequest,
+    now: jiff::Timestamp,
+) -> Result<bool, HostError> {
+    let mut state = slot.lock()?;
+    if !state.parked || state.approval_deadline.is_none()
+        || state.record.state.is_terminal() || host.is_draining()
+        || !state.driver_approval.as_ref().is_some_and(|pending| same_approval(pending, request))
+        || !host.approvals.expire(&slot.id, request, now)?
+    {
+        return Ok(false);
+    }
+    state.approval_deadline = None;
+    state.publish(&slot.id, SessionFrame::ApprovalResolved {
+        request_id: request.id.clone(),
+        decision: ReviewDecision::Rejected,
+        by: "approval timeout".into(),
+    });
+    Ok(true)
+}
+
 /// Resume a parked turn after its approval was resolved.
 fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>, request_id: ApprovalId) {
     tokio::spawn(async move {
@@ -1872,6 +1945,7 @@ fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>, request_id: ApprovalId) 
             }
             state.parked = false;
             state.driver_approval = None;
+            state.approval_deadline = None;
             let (cancel_tx, cancel_rx) = watch::channel(false);
             state.cancel = Some(cancel_tx);
             state.set_state(HostedState::Running);
@@ -3225,6 +3299,7 @@ impl HostConnection {
             ));
         }
         state.arbiter.clear();
+        state.approval_deadline = None;
         if let Some(cancel) = &state.cancel {
             let _ = cancel.send(true);
         }
@@ -3269,6 +3344,11 @@ impl HostConnection {
         if driver_request && !state.parked {
             return Err(HostError::Busy("The turn is still preparing the request".into()));
         }
+        if params.decision == ReviewDecision::Rejected
+            && params.reason.as_deref() == Some(APPROVAL_TIMEOUT_REASON)
+        {
+            return Err(HostError::Protocol("approval timeout is host-managed".into()));
+        }
         let outcome = self.host.approvals.resolve(
             &params.request_id,
             params.decision,
@@ -3294,6 +3374,9 @@ impl HostConnection {
                 );
                 let resume = state.parked && driver_request && !tool_approval
                     && !state.record.state.is_terminal();
+                if resume {
+                    state.approval_deadline = None;
+                }
                 drop(state);
                 return Ok((RespondResult::Resolved, resume.then_some(slot)));
             }
