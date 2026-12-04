@@ -753,6 +753,13 @@ impl ToolHost {
         }
     }
 
+    /// An issued gateway tool approval with a call still awaiting its answer.
+    pub(crate) fn is_approval_waiting(&self, request: &ApprovalId) -> bool {
+        self.waiters.lock().is_ok_and(|waiters| {
+            waiters.get(request).is_some_and(|sender| !sender.is_closed())
+        })
+    }
+
     /// Deliver a resolved decision to a waiting tool call. Returns `true`
     /// when `request` is a gateway tool approval (even when its call has
     /// ended), so the host does not resume a parked turn for it.

@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::methods::{
     METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
     METHOD_JOBS_RETRY, METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
@@ -62,7 +63,7 @@ use harw_protocol::{
 use harw_session_store::{
     HolderKind, LastOrigin, SessionLease, SessionStoreError, TitleSource, TranscriptStore, meta, peek_holder,
 };
-use harw_types::{DeviceId, SessionId, TenantId};
+use harw_types::{ApprovalId, DeviceId, SessionId, TenantId};
 use harw_protocol::session_wire::{
     ARCHIVE_CHECKPOINT_WIRE_MINOR, ArchiveCheckpointDescribeV1, ArchiveCheckpointInfoV1,
     ArchiveCheckpointIssueV1, ArchiveCheckpointPageV1, ArchiveCheckpointPreviousV1,
@@ -75,7 +76,7 @@ use harw_protocol::cloud_library::{
 };
 use crate::cloud_library::{self, CloudLibrary};
 use crate::agents::{AgentRegistry, rights_of};
-use crate::approvals::{ApprovalBackend, ResolveOutcome};
+use crate::approvals::{ApprovalBackend, ApprovalReplay, ResolveOutcome};
 use crate::arbiter::{Arbiter, ArbiterLimits};
 use crate::driver::{
     DriverEvent, EventSink, MAX_NOTICE_CHARS, Setting, TurnDriver, TurnInput, TurnOutcome,
@@ -231,6 +232,8 @@ struct SlotState {
     pending_settings: Vec<Setting>,
     /// A turn is parked on an approval.
     parked: bool,
+    /// The exact request emitted by the current driver leg.
+    driver_approval: Option<ApprovalRequest>,
     /// Profile session read without a hosted record: `record` is a
     /// synthetic in-memory view and is never saved.
     ephemeral: bool,
@@ -255,6 +258,7 @@ impl SlotState {
             cancel: None,
             pending_settings: Vec::new(),
             parked: false,
+            driver_approval: None,
             ephemeral,
             lease: None,
             driver_head: None,
@@ -1699,8 +1703,7 @@ impl EventSink for SlotSink {
                 },
             ),
             DriverEvent::ApprovalRequested(request) => {
-                state.set_state(HostedState::WaitingForApproval);
-                state.publish(id, SessionFrame::ApprovalRequested(request));
+                state.driver_approval = Some(request);
             }
         }
     }
@@ -1798,14 +1801,18 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
     // before the next leased turn).
     state.driver_head = Some(state.durable_head);
     match outcome {
-        TurnOutcome::AwaitingApproval => {
+        TurnOutcome::AwaitingApproval if !state.record.state.is_terminal() => {
             // The lease stays through the approval pause (plan §3.5).
             state.parked = true;
             state.set_state(HostedState::WaitingForApproval);
             host.save(&mut state);
+            if let Some(request) = state.driver_approval.clone() {
+                state.publish(&slot.id, SessionFrame::ApprovalRequested(request));
+            }
             false
         }
-        TurnOutcome::Completed
+        TurnOutcome::AwaitingApproval
+        | TurnOutcome::Completed
         | TurnOutcome::Interrupted
         | TurnOutcome::Failed(_)
         | TurnOutcome::FailedWith { .. } => {
@@ -1830,6 +1837,7 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
                 );
             }
             state.parked = false;
+            state.driver_approval = None;
             state.arbiter.finish();
             state.ring.end_turn();
             let closed = state.record.state.is_terminal();
@@ -1852,14 +1860,18 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
 }
 
 /// Resume a parked turn after its approval was resolved.
-fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>) {
+fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>, request_id: ApprovalId) {
     tokio::spawn(async move {
         let cancel_rx = {
             let Ok(mut state) = slot.lock() else { return };
-            if !state.parked {
+            if !state.parked
+                || state.record.state.is_terminal()
+                || !state.driver_approval.as_ref().is_some_and(|request| request.id == request_id)
+            {
                 return;
             }
             state.parked = false;
+            state.driver_approval = None;
             let (cancel_tx, cancel_rx) = watch::channel(false);
             state.cancel = Some(cancel_tx);
             state.set_state(HostedState::Running);
@@ -2731,11 +2743,30 @@ impl HostConnection {
         } else {
             // Pending approvals come from the approval store, never from the
             // transcript (PL-65 §3.4 step 3).
-            for request in self.host.approvals.pending(&slot.id)? {
+            let replay = self.host.approvals.pending_for_attachment(&slot.id).unwrap_or_else(|error| {
+                tracing::debug!(session = %slot.id, %error, "approval store could not be replayed");
+                ApprovalReplay { incomplete: true, ..ApprovalReplay::default() }
+            });
+            for request in replay.requests.into_iter().filter(|request| {
+                !state.arbiter.is_running()
+                    || (state.parked && state.driver_approval.as_ref().is_some_and(|active| active.id == request.id))
+                    || self.host.tools.is_approval_waiting(&request.id)
+            }) {
                 queue.push(FrameEnvelope {
                     session_id: slot.id.clone(),
                     cursor: state.head_cursor(),
                     frame: SessionFrame::ApprovalRequested(request),
+                });
+            }
+            if replay.incomplete {
+                queue.push(FrameEnvelope {
+                    session_id: slot.id.clone(),
+                    cursor: state.head_cursor(),
+                    frame: SessionFrame::Session(SessionEvent::SessionError {
+                        session_id: slot.id.clone(),
+                        message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.into(),
+                        retryable: true,
+                    }),
                 });
             }
             // Live tail of the running turn.
@@ -3230,8 +3261,14 @@ impl HostConnection {
             return Err(HostError::NotFound);
         };
         let slot = self.host.slot(&session)?;
-        let tenant = slot.lock()?.record.tenant.clone();
-        admit(&self.identity, granted, tenant.as_ref(), Need::Approve)?;
+        let mut state = slot.lock()?;
+        admit(&self.identity, granted, state.record.tenant.as_ref(), Need::Approve)?;
+        let driver_request = state.driver_approval.as_ref().is_some_and(|request| {
+            request.id == params.request_id
+        });
+        if driver_request && !state.parked {
+            return Err(HostError::Busy("The turn is still preparing the request".into()));
+        }
         let outcome = self.host.approvals.resolve(
             &params.request_id,
             params.decision,
@@ -3247,7 +3284,6 @@ impl HostConnection {
                     .host
                     .tools
                     .resolve_approval(&params.request_id, params.decision);
-                let mut state = slot.lock()?;
                 state.publish(
                     &slot.id,
                     SessionFrame::ApprovalResolved {
@@ -3256,7 +3292,8 @@ impl HostConnection {
                         by: self.identity.actor_label(),
                     },
                 );
-                let resume = state.parked && !tool_approval;
+                let resume = state.parked && driver_request && !tool_approval
+                    && !state.record.state.is_terminal();
                 drop(state);
                 return Ok((RespondResult::Resolved, resume.then_some(slot)));
             }
@@ -5174,7 +5211,7 @@ impl SessionPort for HostConnection {
     fn respond(&self, params: ApprovalRespondParams) -> PortFuture<'_, RespondResult> {
         let result = self.respond_sync(&params).map(|(result, resume)| {
             if let Some(slot) = resume {
-                resume_parked(Arc::clone(&self.host), slot);
+                resume_parked(Arc::clone(&self.host), slot, params.request_id);
             }
             result
         });
