@@ -221,7 +221,7 @@ impl<'a> DirectChildInfoSender<'a> {
 
         let (request, pending_status) = match &self.mailbox {
             Some(mailbox) => (
-                broker::request(broker::Operation::Receipt, mailbox, &pending)?,
+                broker::receipt_query(mailbox, &pending)?,
                 StatusCode::NO_CONTENT,
             ),
             None => (

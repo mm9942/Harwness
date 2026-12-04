@@ -195,6 +195,14 @@ impl Operation {
     }
 }
 
+pub(super) fn receipt_query(
+    mailbox: &[u8; 32],
+    ciphertext: &[u8],
+) -> Result<Request<NodeBody>, DirectChildInfoSendError> {
+    let digest = ContentDigest::of(ciphertext);
+    request(Operation::Receipt, mailbox, digest.as_bytes())
+}
+
 pub(super) fn request(
     operation: Operation,
     mailbox: &[u8; 32],
@@ -208,4 +216,25 @@ pub(super) fn request(
         .header(header::CONTENT_TYPE, INTERNAL_CHILD_INFO_BROKER_CONTENT_TYPE)
         .body(full_body(wire))
         .map_err(|_| DirectChildInfoSendError::InvalidFrame)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn receipt_queries_send_only_the_mailbox_and_ciphertext_digest()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mailbox = [9; 32];
+        let ciphertext = b"the exact retained ciphertext";
+        let request = receipt_query(&mailbox, ciphertext)?;
+        assert_eq!(request.uri().path(), INTERNAL_CHILD_INFO_BROKER_RECEIPT);
+        let wire = request.into_body().collect().await?.to_bytes();
+        assert_eq!(wire.len(), 64);
+        assert_eq!(&wire[..32], &mailbox);
+        assert_eq!(&wire[32..], ContentDigest::of(ciphertext).as_bytes());
+        Ok(())
+    }
 }
