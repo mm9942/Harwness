@@ -644,6 +644,10 @@ pub(super) trait GoalAccess: Send + Sync {
     fn goal(&self, goal_id: &str) -> Result<Goal, String>;
     /// Der Plan (`plan_id` wird geprüft, falls gesetzt); `None` ohne Plan.
     fn plan(&self, plan_id: Option<&str>) -> Result<Option<Plan>, String>;
+    /// Recheck that the exact plan still has no active goal owner.
+    fn require_plan_unbound(&self, _plan: &Plan) -> Result<(), String> {
+        Err("work-driver: plan goal store unavailable".into())
+    }
     fn reconcile_parent(
         &self,
         _input: &WorkDriverJobInput,
@@ -2586,9 +2590,15 @@ pub(super) async fn execute_work_driver_claim(
                     };
                 }
             };
-            (ClaimTarget::Goal(input), Some(goals), input.tenant.clone())
+            (ClaimTarget::Goal(input), GoalStoreSource::Bound(goals), input.tenant.clone())
         }
-        WorkDriverRunInput::Plan(input) => (ClaimTarget::Plan(input), None, input.tenant.clone()),
+        WorkDriverRunInput::Plan(input) => {
+            let goals = match project_goals_directory(&runtime_root.cwd) {
+                Ok(directory) => GoalStoreSource::PlanOnly(directory.join(crate::DEFAULT_GOAL_SPACE)),
+                Err(reason) => return needs_input(&reason),
+            };
+            (ClaimTarget::Plan(input), goals, input.tenant.clone())
+        }
     };
     let submitter = match claim.scope.submitter() {
         ApprovalActor::Operator { id } if super::is_scope_identifier(id) => id.clone(),
@@ -2862,12 +2872,16 @@ fn load_run_config(
     }
 }
 
+fn project_goals_directory(cwd: &Path) -> Result<PathBuf, String> {
+    let project = harw_home::project::discover_project(cwd, &[])
+        .map_err(|error| format!("no project for the goal store: {error}"))?;
+    Ok(harw_home::project::ProjectHome::at(&project).goals_dir())
+}
+
 /// Öffnet den Goal-Store des Projekts unter `cwd`: `goals/<goal_id>`, falls
 /// vorhanden, sonst der Standardbereich (`goals/default`).
 fn open_goal_store(cwd: &Path, goal_id: &str) -> Result<Arc<dyn GoalStore>, String> {
-    let project = harw_home::project::discover_project(cwd, &[])
-        .map_err(|error| format!("no project for the goal store: {error}"))?;
-    let goals_dir = harw_home::project::ProjectHome::at(&project).goals_dir();
+    let goals_dir = project_goals_directory(cwd)?;
     let safe_id = !goal_id.is_empty()
         && goal_id
             .bytes()
@@ -2883,10 +2897,15 @@ fn open_goal_store(cwd: &Path, goal_id: &str) -> Result<Arc<dyn GoalStore>, Stri
     Ok(Arc::new(store))
 }
 
+enum GoalStoreSource {
+    Bound(Arc<dyn GoalStore>),
+    PlanOnly(PathBuf),
+}
+
 /// [`GoalAccess`] über Goal-Store und (optional) Plan-Store, beide nur durch
 /// die Mandanten-Sicht des Aufrufers (`ScopedGoalStore`/`ScopedPlanStore`).
 struct StoreGoalAccess {
-    goals: Option<Arc<dyn GoalStore>>,
+    goals: GoalStoreSource,
     plan: Option<Arc<PlanNodeServices>>,
     /// Sicht: `WorkDriverJobInput::tenant`; `None` = ungefiltert (Einzelnutzer,
     /// mandantenlose Goals bleiben sichtbar).
@@ -2906,6 +2925,13 @@ fn collection_artifact_root(jobs: &JobStore) -> PathBuf {
 }
 
 impl StoreGoalAccess {
+    fn bound_goals(&self) -> Result<&dyn GoalStore, String> {
+        match &self.goals {
+            GoalStoreSource::Bound(goals) => Ok(goals.as_ref()),
+            GoalStoreSource::PlanOnly(_) => Err("work-driver has no goal store".into()),
+        }
+    }
+
     /// Sicht mit dem Mandanten, den `work_driver.enqueue` vom Aufrufer in die
     /// Eingabe gestempelt hat — nie der Mandant des Job-Scopes.
     #[cfg(test)]
@@ -2915,7 +2941,7 @@ impl StoreGoalAccess {
         input: &WorkDriverJobInput,
     ) -> Self {
         Self {
-            goals: Some(goals),
+            goals: GoalStoreSource::Bound(goals),
             plan,
             tenant: input.tenant.clone(),
             parent: None,
@@ -2955,9 +2981,35 @@ impl StoreGoalAccess {
     }
 }
 
+fn require_no_active_plan_goal(goal: &Goal, plan: &Plan) -> Result<(), String> {
+    if goal.tenant == plan.tenant
+        && goal.status == harw_plan::GoalStatus::Active
+        && goal.plan_id.as_ref() == Some(&plan.id)
+    {
+        return Err("work-driver: the admitted plan now belongs to an active goal; review the binding and start a goal-bound run".into());
+    }
+    Ok(())
+}
+
 impl GoalAccess for StoreGoalAccess {
+    fn require_plan_unbound(&self, plan: &Plan) -> Result<(), String> {
+        let GoalStoreSource::PlanOnly(root) = &self.goals else {
+            return Err("work-driver: plan goal store unavailable".into());
+        };
+        // FileGoalStore::current reads a process-local cache. Reopen it at
+        // every gate to observe a goal binding written by another process.
+        let store = FileGoalStore::new(root)
+            .map_err(|error| format!("work-driver: could not read the plan's goal store: {error}"))?;
+        let scoped = ScopedGoalStore::new(&store, self.tenant.clone());
+        match scoped.current() {
+            Ok(goal) => require_no_active_plan_goal(&goal, plan),
+            Err(harw_plan::PlanError::GoalNotFound) => Ok(()),
+            Err(error) => Err(format!("work-driver: could not read the plan's goal store: {error}")),
+        }
+    }
+
     fn goal(&self, goal_id: &str) -> Result<Goal, String> {
-        let goals = self.goals.as_deref().ok_or("work-driver has no goal store")?;
+        let goals = self.bound_goals()?;
         let scoped = ScopedGoalStore::new(goals, self.tenant.clone());
         let goal = scoped
             .current()
@@ -3117,7 +3169,7 @@ impl GoalAccess for StoreGoalAccess {
     }
 
     fn attach_evidence(&self, _goal_id: &str, evidence: &[EvidenceRef]) -> Result<(), String> {
-        let goals = self.goals.as_deref().ok_or("work-driver has no goal store")?;
+        let goals = self.bound_goals()?;
         let scoped = ScopedGoalStore::new(goals, self.tenant.clone());
         for item in evidence {
             scoped
@@ -4049,6 +4101,11 @@ mod tests {
     }
 
     impl GoalAccess for FakeGoals {
+        fn require_plan_unbound(&self, plan: &Plan) -> Result<(), String> {
+            let goal = self.goal.lock().map_err(|_| "poisoned".to_owned())?;
+            require_no_active_plan_goal(&goal, plan)
+        }
+
         fn goal(&self, goal_id: &str) -> Result<Goal, String> {
             let goal = self.goal.lock().map_err(|_| "poisoned".to_owned())?.clone();
             if goal.id.as_str() == goal_id {
@@ -6585,6 +6642,53 @@ mod tests {
         let unscoped =
             StoreGoalAccess::for_input(store as Arc<dyn GoalStore>, None, &input_for_tenant(None));
         assert!(unscoped.goal("g-utf8").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn plan_only_guard_rereads_a_new_active_goal_binding() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("goal store directory"))?;
+        let root = temp.path().join("goals");
+        let tenant = Some(TenantId::from_str("tenant-a"));
+        let mut active = goal(vec![]);
+        active.tenant = tenant.clone();
+        let plan = Plan {
+            id: PlanId::parse("p-independent").map_err(ctx("plan ID"))?,
+            revision: RevisionId::new(1),
+            parent_revision: None,
+            goal_statement: active.statement.clone(),
+            goal_id: None,
+            nodes: Vec::new(),
+            created_at: active.created_at,
+            updated_at: active.updated_at,
+            tenant: tenant.clone(),
+        };
+        let access = StoreGoalAccess {
+            goals: GoalStoreSource::PlanOnly(root.clone()),
+            plan: None,
+            tenant,
+            parent: None,
+        };
+        access.require_plan_unbound(&plan).map_err(ctx("empty goals"))?;
+        let writer = FileGoalStore::new(&root).map_err(ctx("separate goal writer"))?;
+        writer.apply(GoalAction::Set { goal: active }, "human:alice").map_err(ctx("create goal"))?;
+        access.require_plan_unbound(&plan).map_err(ctx("unbound goal"))?;
+        writer.apply(
+            GoalAction::BindPlan { plan_id: plan.id.clone(), revision: plan.revision },
+            "human:alice",
+        ).map_err(ctx("bind existing plan"))?;
+        assert!(plan.goal_id.is_none());
+        assert!(access.require_plan_unbound(&plan).is_err());
+
+        let mut foreign_plan = plan;
+        foreign_plan.tenant = Some(TenantId::from_str("tenant-b"));
+        let foreign = StoreGoalAccess {
+            goals: GoalStoreSource::PlanOnly(root),
+            plan: None,
+            tenant: foreign_plan.tenant.clone(),
+            parent: None,
+        };
+        foreign.require_plan_unbound(&foreign_plan).map_err(ctx("foreign goal"))?;
         Ok(())
     }
 

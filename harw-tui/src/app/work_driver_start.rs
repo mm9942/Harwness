@@ -9,7 +9,7 @@ use harw_authority::Permission;
 use harw_core::SessionState;
 use harw_core::turn_loop::{check_approval, find_executor};
 use harw_extension_api::ApprovalDecision;
-use harw_ops::work_driver::{WorkDriverProposal, proposed_starts};
+use harw_ops::work_driver::{WorkDriverProposal, is_work_driver_job, proposed_starts};
 use harw_runtime::ServiceSurface;
 use harw_session_store::JobStore;
 use harw_tools::{ToolCall, ToolExecutionContext, ToolName, ToolOutput, TracedToolExecutor};
@@ -23,6 +23,7 @@ use super::{ChatApp, Role, approval_dialog_key_is_armed, child_approvals};
 use crate::approval::{ApprovalPrompt, TuiApprovalHandler};
 use crate::approval_dialog::{ApprovalChoice, ApprovalDialog, ApprovalDialogRequest, DialogAction};
 use crate::gateway::ChatGateway;
+use crate::{WorkDriverLaunchPhase, WorkDriverLauncher};
 
 const OBSERVE_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_RECENT_SESSION_PROPOSALS: usize = 64;
@@ -30,6 +31,7 @@ const ENQUEUE: &str = "work_driver.enqueue";
 
 #[derive(Default)]
 pub(super) struct StartState {
+    launcher: Option<WorkDriverLauncher>,
     last_read: Option<Instant>,
     read: Option<oneshot::Receiver<Vec<WorkDriverProposal>>>,
     seen: VecDeque<WorkId>,
@@ -56,6 +58,13 @@ enum StartDecision {
 }
 
 impl StartState {
+    pub(super) fn new(launcher: Option<WorkDriverLauncher>) -> Self {
+        Self {
+            launcher,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.pending.is_some()
     }
@@ -279,16 +288,52 @@ impl StartState {
         let Some(executor) = find_executor(session, &call.name) else { return };
         let (send, receive) = oneshot::channel();
         self.result = Some(receive);
+        let launcher = self.launcher.clone();
         tokio::spawn(async move {
-            let text = match executor.traced_execute_placed(&ctx, &call).await.output {
-                Ok(ToolOutput::Text { content }) => content,
-                Ok(ToolOutput::Json { .. }) => "WorkDriver job submitted.".to_owned(),
-                Ok(ToolOutput::Error { message }) => message,
-                Err(error) => error.to_string(),
+            if let Some(prepare) = launcher.clone() {
+                let id = pending.proposal_id.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    prepare(&id, WorkDriverLaunchPhase::Prepare)
+                })
+                .await;
+                if let Err(error) = launch_result(result) {
+                    let text = format!("WorkDriver preparation failed. {error}");
+                    let _ = send.send(crate::sanitize::sanitize_inline(&text));
+                    return;
+                }
+            }
+            let (mut text, admitted) = match executor.traced_execute_placed(&ctx, &call).await.output {
+                Ok(ToolOutput::Text { content }) => (content, true),
+                Ok(ToolOutput::Json { .. }) => ("WorkDriver job submitted.".to_owned(), true),
+                Ok(ToolOutput::Error { message }) => (message, false),
+                Err(error) => (error.to_string(), false),
             };
+            if admitted && let Some(launcher) = launcher {
+                let result = tokio::task::spawn_blocking(move || {
+                    let workspace = ctx.sandbox().workspace();
+                    let record = pending.store.get(&pending.proposal_id)
+                        .map_err(|error| error.to_string())?;
+                    if !is_work_driver_job(&record)
+                        || record.scope.tenant() != workspace.tenant()
+                        || record.scope.workspace() != workspace.workspace()
+                        || !matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == pending.principal.id())
+                    {
+                        return Err("WorkDriver job does not match the approved target".to_owned());
+                    }
+                    launcher(&pending.proposal_id, WorkDriverLaunchPhase::Launch)
+                })
+                .await;
+                if let Err(error) = launch_result(result) {
+                    text.push_str(&format!(" Worker start failed. {error}"));
+                }
+            }
             let _ = send.send(crate::sanitize::sanitize_inline(&text));
         });
     }
+}
+
+fn launch_result(result: Result<Result<(), String>, tokio::task::JoinError>) -> Result<(), String> {
+    result.map_err(|error| error.to_string())?
 }
 
 fn local_runtime(app: &ChatApp) -> Option<&harw_runtime::RuntimeAssembly> {

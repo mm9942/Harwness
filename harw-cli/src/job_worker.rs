@@ -160,7 +160,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
 use harw_agent_dsl::roles::AgentRoleId;
@@ -593,6 +593,7 @@ struct WorkDriverLane {
     // Work IDs of spawned runs until their task ends, so a run that has not
     // claimed yet is never spawned a second time.
     in_flight: Arc<Mutex<BTreeSet<String>>>,
+    driver_owner: Weak<harw_job_store::RecordLock>,
 }
 
 // Removes a run's work ID from the lane's in-flight set when its task ends,
@@ -624,7 +625,22 @@ impl WorkDriverLane {
             lanes,
             runs: tokio::task::JoinSet::new(),
             in_flight: Arc::new(Mutex::new(BTreeSet::new())),
+            driver_owner: Weak::new(),
         }
+    }
+
+    fn driver_owner(
+        &mut self,
+        store: &JobStore,
+    ) -> Result<Option<Arc<harw_job_store::RecordLock>>, String> {
+        if let Some(owner) = self.driver_owner.upgrade() {
+            return Ok(Some(owner));
+        }
+        let owner = crate::chat_work_driver::try_worker_owner(store)?.map(Arc::new);
+        if let Some(owner) = &owner {
+            self.driver_owner = Arc::downgrade(owner);
+        }
+        Ok(owner)
     }
 
     // Spawns `run` for `work_id` if a permit is free and the job is not in
@@ -783,6 +799,15 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
         if record.not_before > Timestamp::now() || !is_supported_kind(&record.job.kind) {
             continue;
         }
+        if work_driver_job::is_work_driver_kind(&record.job.kind)
+            && !crate::chat_work_driver::serve_can_claim(
+                &services.store,
+                services.context.runtime_root.as_ref().map(|root| root.cwd.as_path()),
+                &record.job.id,
+            )
+        {
+            continue;
+        }
         // Arbeitstreiber: eigene Lane, damit ein langer Lauf die übrigen
         // Arten nicht blockiert; ohne freien Platz bleibt der Job `Ready`.
         // Gedächtnis-Wartung (`memory_maintenance`): ebenfalls in der Lane,
@@ -805,7 +830,20 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
             } else {
                 harw_job_runtime::lanes::LANE_WORK_DRIVER
             };
+            let driver_owner = if lane_name == harw_job_runtime::lanes::LANE_WORK_DRIVER {
+                match lane.driver_owner(&services.store) {
+                    Ok(Some(owner)) => Some(owner),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not reserve the profile WorkDriver lane");
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             lane.try_spawn(&record.job.id, lane_name, async move {
+                let _driver_owner = driver_owner;
                 run_services.run_one(work_id, input, None).await
             });
             continue;
@@ -828,6 +866,59 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
         }
     }
     completed + lane.reap()
+}
+
+/// Executes exactly the local WorkDriver record selected by the detached
+/// launcher. The regular durable runner owns the claim, budget and fencing.
+pub(crate) async fn run_admitted_work_driver(
+    store: Arc<JobStore>,
+    provider: Arc<dyn ModelProvider>,
+    plan_services: Option<Arc<PlanNodeServices>>,
+    context: Arc<JobWorkerContext>,
+    record: harw_job_runtime::StoredJob,
+    options: JobWorkerOptions,
+    _owner: harw_job_store::RecordLock,
+) -> Result<(), String> {
+    if !work_driver_job::is_work_driver_kind(&record.job.kind) || record.job.state != JobState::Ready {
+        return Err("only an admitted Ready WorkDriver job can be launched".to_owned());
+    }
+    let work_id = record.job.id;
+    let services = WorkerServices::new(
+        Arc::clone(&store),
+        Arc::new(JobExecutionRegistry::new()),
+        provider,
+        plan_services,
+        context,
+    );
+    let lanes = JobLanes::new(options.lane_limit(), options.memory_limit());
+    let limits_path = store.root().join("lane-limits.json");
+    match std::fs::read(&limits_path) {
+        Ok(bytes) => {
+            let _: std::collections::BTreeMap<String, usize> = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("invalid job lane limits: {error}"))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not read job lane limits: {error}")),
+    }
+    lanes.apply_overrides(store.root());
+    let permit = lanes.work_driver().try_acquire()
+        .ok_or_else(|| "the WorkDriver lane has no available permit".to_owned())?;
+    lanes.publish_status(store.root()).map_err(|error| error.to_string())?;
+    let committed = services.run_one(work_id.clone(), record.input, None).await;
+    drop(permit);
+    if let Err(error) = lanes.publish_status(store.root()) {
+        tracing::debug!(%error, "could not publish final WorkDriver lane status");
+    }
+    if committed {
+        return Ok(());
+    }
+    // Another fenced worker (such as an already running `harw serve`) can
+    // win the same claim or the operator can stop it while we load config.
+    let current = store.get(&work_id).map_err(|error| error.to_string())?;
+    if current.job.state == JobState::Ready {
+        return Err(format!("WorkDriver job {work_id} was not claimed"));
+    }
+    Ok(())
 }
 
 /// Polls for durable jobs until `shutdown` is set.
@@ -896,10 +987,17 @@ async fn drive_worker_loop(
         let _ = poll_ready_jobs(services, &mut lane).await;
         let status = lane.lanes.status();
         if status != published {
-            if let Err(error) = lane.lanes.publish_status(services.store.root()) {
-                tracing::debug!(%error, "job lane status not published");
+            match lane.driver_owner(&services.store) {
+                Ok(Some(_owner)) => {
+                    if let Err(error) = lane.lanes.publish_status(services.store.root()) {
+                        tracing::debug!(%error, "job lane status not published");
+                    } else {
+                        published = status;
+                    }
+                }
+                Ok(None) => published.clear(),
+                Err(error) => tracing::debug!(%error, "job lane status not published"),
             }
-            published = status;
         }
         tokio::select! {
             changed = shutdown.changed() => {

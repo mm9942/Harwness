@@ -2826,6 +2826,7 @@ pub(crate) async fn run_loop(
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
+    work_driver_launcher: Option<crate::WorkDriverLauncher>,
 ) -> Result<TuiRunOutcome, TuiError> {
     // Seitenkanäle der Turn-Ereignisverarbeitung: Werkzeugnamen-Korrelation und
     // die eine Verlaufszelle je Kind-Session.
@@ -2837,7 +2838,7 @@ pub(crate) async fn run_loop(
 
     let mut spinner = Spinner::new();
     let mut provider_error_streak = 0_u32;
-    let mut work_driver_start = work_driver_start::StartState::default();
+    let mut work_driver_start = work_driver_start::StartState::new(work_driver_launcher);
     // Ein fertiger Busy-Auftrag weckt die Schleife über einen Frame, auch
     // wenn sein Turn schon vorbei ist (Runde 4, Teil H).
     app.busy_jobs.set_waker(frame_req.clone());

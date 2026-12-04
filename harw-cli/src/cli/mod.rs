@@ -328,6 +328,9 @@ pub enum Command {
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         config_dir: Option<PathBuf>,
     },
+    /// Executes one previously admitted local WorkDriver job.
+    #[command(name = "__local-work-driver", hide = true)]
+    LocalWorkDriver { work_id: String },
     /// Startet die lokale Web-Oberfläche (Kontrollebene) auf einem Unix-Socket.
     ///
     /// Ohne Flag bindet sie `<home>/web.sock` (Entwicklungs-Rückfall). Mit
