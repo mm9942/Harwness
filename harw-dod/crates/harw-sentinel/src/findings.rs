@@ -244,7 +244,7 @@ use crate::export::{DispatchOrigin, EvidenceCard, FindingsExporter, LineFields};
 use crate::health_export::RingCounters;
 use crate::listener_state::{ListenerHistoryHealth, ListenerState};
 use crate::rates::{RateStage, with_rates};
-use crate::spool_writer::SpoolWriter;
+use crate::spool_writer::{EscalatorSpoolWriter, SpoolWriter};
 use crate::throttle::{
     CoarseSubject, DedupKey, FindingThrottle, ThrottleDecision, ThrottleVerdict,
 };
@@ -573,6 +573,7 @@ pub struct RuleCycle {
     /// Spool-Schreiber für die Records gemeldeter Befunde (WP0.12);
     /// `None` friert nichts ein.
     spool: Option<SpoolWriter>,
+    escalator_spool: Option<EscalatorSpoolWriter>,
     /// Persistierte Listener-Historie für `listener-new` (WP1.6); `None`:
     /// die Regel meldet nichts.
     listener: Option<ListenerState>,
@@ -596,6 +597,7 @@ impl RuleCycle {
             overflow: RingCounters::default(),
             rates: RateStage::new(),
             spool: None,
+            escalator_spool: None,
             listener: None,
             rule_config: None,
         }
@@ -611,6 +613,11 @@ impl RuleCycle {
     #[must_use]
     pub fn with_spool(mut self, spool: SpoolWriter) -> Self {
         self.spool = Some(spool);
+        self
+    }
+
+    pub(crate) fn with_escalator_spool(mut self, spool: EscalatorSpoolWriter) -> Self {
+        self.escalator_spool = Some(spool);
         self
     }
 
@@ -746,7 +753,9 @@ impl RuleCycle {
                 // Kontext der Spool-Records: der ganze Ring (Zeiger, keine
                 // Kopien); nur mit verfügbarem Spool.
                 let ring: Vec<&SecurityEvent> =
-                    if self.spool.as_ref().is_some_and(SpoolWriter::is_available) {
+                    if self.spool.as_ref().is_some_and(SpoolWriter::is_available)
+                        || self.escalator_spool.is_some()
+                    {
                         buffer.events().collect()
                     } else {
                         Vec::new()
@@ -775,6 +784,7 @@ impl RuleCycle {
                         context: &ring,
                     },
                     delta.events_lost == 0,
+                    self.escalator_spool.as_ref(),
                 );
                 // PL-100 WP1.6: erst ausgewertet, dann gelernt — ein neuer
                 // Listener wird in seinem ersten Zyklus gemeldet.
@@ -801,6 +811,9 @@ impl RuleCycle {
         }
         if let Some(spool) = self.spool.as_ref() {
             // Aufbewahrung des Spools (14 Tage), höchstens jede Minute wirksam.
+            spool.tick(now);
+        }
+        if let Some(spool) = self.escalator_spool.as_ref() {
             spool.tick(now);
         }
         reported
@@ -906,7 +919,7 @@ pub fn report_findings(
     outputs: ReportOutputs<'_>,
 ) -> usize {
     report_findings_with_coverage(
-        sink, evidence, rate_samples, now, inputs, cgroup_kids, throttle, outputs, true,
+        sink, evidence, rate_samples, now, inputs, cgroup_kids, throttle, outputs, true, None,
     )
 }
 
@@ -921,6 +934,7 @@ fn report_findings_with_coverage(
     mut throttle: Option<&mut FindingThrottle>,
     mut outputs: ReportOutputs<'_>,
     coverage_intact: bool,
+    escalator_spool: Option<&EscalatorSpoolWriter>,
 ) -> usize {
     let samples = with_rates(&evidence.samples, rate_samples);
     let ctx = inputs.context(now, &samples, &evidence.events);
@@ -1012,16 +1026,15 @@ fn report_findings_with_coverage(
             && origin.cgroup_kid.is_some_and(|kid| {
                 trigger_events.iter().all(|event| cgroup_kids.attests(event, kid))
             });
-        let record_digest = outputs.spool.and_then(|spool| {
-            spool_record(
-                spool,
-                finding,
-                &trigger_events,
-                outputs.context,
-                now,
-                attested.then_some(origin),
-            )
-        });
+        let record_digest = spool_record(
+            outputs.spool,
+            escalator_spool,
+            finding,
+            &trigger_events,
+            outputs.context,
+            now,
+            attested.then_some(origin),
+        );
         // Export v3 (PL-100 WP0.12): Stempel, Herkunft, Record und Karte.
         if let Some(exporter) = outputs.exporter.as_deref_mut() {
             let card = EvidenceCard::from_events(&trigger_events);
@@ -1058,16 +1071,19 @@ fn report_findings_with_coverage(
 /// Den Record-Digest, wenn der Record eingereiht wurde; sonst `None` (kein
 /// Spool, zu groß, Warteschlange voll).
 fn spool_record(
-    spool: &SpoolWriter,
+    spool: Option<&SpoolWriter>,
+    escalator_spool: Option<&EscalatorSpoolWriter>,
     finding: &harw_dod_rules::Finding<harw_dod_rules::RuleChecked>,
     triggers: &[&SecurityEvent],
     ring: &[&SecurityEvent],
     now: Timestamp,
     complete_origin: Option<&FindingOrigin>,
 ) -> Option<ContentDigest> {
-    if !spool.is_available() {
-        return None;
-    }
+    let spool = spool.filter(|spool| spool.is_available());
+    let escalator_spool = escalator_spool.filter(|_| complete_origin.is_some());
+    let max_record_bytes = spool
+        .map(SpoolWriter::max_record_bytes)
+        .or_else(|| escalator_spool.map(EscalatorSpoolWriter::max_record_bytes))?;
     let mut trigger_events: Vec<SecurityEvent> = triggers.iter().copied().cloned().collect();
     // Materialize the independently witnessed kernel ID in the trigger prefix.
     let complete = complete_origin.is_some_and(|origin| {
@@ -1106,15 +1122,20 @@ fn spool_record(
         &trigger_events,
         &context,
         now,
-        spool.max_record_bytes(),
+        max_record_bytes,
         complete,
     ) {
         Ok(record) => {
             let digest = record.digest();
-            spool.submit(record).then_some(digest)
+            if let Some(escalator_spool) = escalator_spool {
+                escalator_spool.submit(&record);
+            }
+            spool.and_then(|spool| spool.submit(record).then_some(digest))
         }
         Err(error) => {
-            spool.note_rejected(&error);
+            if let Some(spool) = spool {
+                spool.note_rejected(&error);
+            }
             tracing::debug!(
                 finding_id = finding.id().as_str(),
                 error = %error,
@@ -2318,7 +2339,26 @@ mod tests {
         let mut exporter = FindingsExporter::new(path.clone(), host);
         let writer = spool_writer_in(dir.path())?;
         let stats = writer.stats();
-        let mut rules = RuleCycle::new(NetworkScope::empty()).with_spool(writer);
+        use harw_dod_sentinel::spool::{FindingSpool, VerifiedSpoolReader};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let shared_path = dir.path().join("escalator-spool");
+        std::fs::create_dir(&shared_path).map_err(ctx("shared directory"))?;
+        std::fs::set_permissions(&shared_path, std::fs::Permissions::from_mode(0o2750))
+            .map_err(ctx("shared directory mode"))?;
+        let owner = std::fs::metadata(&shared_path).map_err(ctx("shared directory stat"))?;
+        let shared = FindingSpool::open_provisioned_shared(
+            &shared_path,
+            crate::spool_writer::sentinel_limits(),
+            owner.uid(),
+            owner.gid(),
+        )
+        .map_err(ctx("shared spool"))?;
+        let shared_writer = EscalatorSpoolWriter::spawn(shared, 4)
+            .map_err(ctx("spawn shared writer"))?;
+        let mut rules = RuleCycle::new(NetworkScope::empty())
+            .with_spool(writer)
+            .with_escalator_spool(shared_writer);
         let mut buffer = EvidenceBuffer::new(16, 16);
         buffer.push_event(listener_event(8080));
         buffer.push_event(listener_event(8081));
@@ -2375,6 +2415,22 @@ mod tests {
             .record
             .as_ref()
             .map_err(|error| TestError::Unexpected(error.to_string()))?;
+        let shared = FindingSpool::open_provisioned_shared(
+            &shared_path,
+            crate::spool_writer::sentinel_limits(),
+            owner.uid(),
+            owner.gid(),
+        )
+        .map_err(ctx("read shared spool IDs"))?;
+        let (shared_entries, _) = shared.page(None, 10).map_err(ctx("page shared spool"))?;
+        let id = &shared_entries.first().ok_or(TestError::Missing("shared receipt"))?.id;
+        assert_eq!(id.digest(), record.digest());
+        let reader = VerifiedSpoolReader::open(&shared_path, owner.uid(), owner.gid())
+            .map_err(ctx("verified Escalator reader"))?;
+        assert_eq!(
+            reader.get(id).map_err(ctx("get shared receipt"))?.as_ref(),
+            Some(record),
+        );
         let events = &record.evidence().events;
         assert_eq!(
             record.complete_trigger_origin().map(|origin| origin.cgroup_kid()),

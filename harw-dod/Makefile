@@ -17,6 +17,7 @@ LOGDIR ?= $(LOCALSTATEDIR)/log/harw-dod
 SYSTEMD_UNITDIR ?= $(PREFIX)/lib/systemd/system
 SYSUSERSDIR ?= $(PREFIX)/lib/sysusers.d
 TMPFILESDIR ?= $(PREFIX)/lib/tmpfiles.d
+POLKIT_ACTIONSDIR ?= /usr/share/polkit-1/actions
 
 # Since PL-60 the DoD crates are members of the root Cargo workspace (one
 # Cargo.toml, one Cargo.lock at the repository root); there is no
@@ -44,6 +45,7 @@ INSTALL_ENV = DESTDIR='$(DESTDIR)' PREFIX='$(PREFIX)' \
 	STATEDIR='$(STATEDIR)' LOGDIR='$(LOGDIR)' \
 	SYSTEMD_UNITDIR='$(SYSTEMD_UNITDIR)' \
 	SYSUSERSDIR='$(SYSUSERSDIR)' TMPFILESDIR='$(TMPFILESDIR)' \
+	POLKIT_ACTIONSDIR='$(POLKIT_ACTIONSDIR)' \
 	BINARY_DIR='$(BINARY_DIR)' BPF_ARTIFACT_DIR='$(BPF_ARTIFACT_DIR)'
 
 # Privilege escalation for host installation.  Empty when already root or when
@@ -148,7 +150,7 @@ build:
 	@set -eu; test "$$(id -u)" -ne 0 || { echo 'build must run unprivileged; do not invoke Cargo as root' >&2; exit 2; }; \
 	command -v cargo >/dev/null 2>&1 || { echo 'cargo is required; run make doctor first' >&2; exit 2; }; \
 	cargo build --manifest-path '$(ROOT_MANIFEST)' --locked --release --target-dir '$(TARGET_DIR)' \
-		-p harw-sentinel -p harw-probe-bpf -p harw-probe-fs -p harw-probe-netlink -p harw-warden; \
+		-p harw-sentinel -p harw-probe-bpf -p harw-probe-fs -p harw-probe-netlink -p harw-warden -p harw-escalator; \
 	$(MAKE) build-bpf
 
 check:

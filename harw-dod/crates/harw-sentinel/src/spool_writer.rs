@@ -181,42 +181,6 @@ pub fn prepare_spool_dir(dir: &Path) -> SpoolResult<()> {
     }
 }
 
-// A dedicated read group is an explicit service setting, used only with
-// a root-provisioned setgid spool. The writer never widens the directory.
-#[cfg(target_os = "linux")]
-fn prepare_configured_spool(dir: &Path) -> SpoolResult<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    let Some(group) = std::env::var_os("HARW_DOD_ESCALATOR_SPOOL_GID") else {
-        return prepare_spool_dir(dir);
-    };
-    let expected = group
-        .to_str()
-        .and_then(|group| group.parse::<u32>().ok())
-        .filter(|gid| *gid != 0);
-    let meta = fs::symlink_metadata(dir).map_err(|source| SpoolError::Io {
-        op: "inspect explicitly shared spool",
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    if dir == Path::new("/var/lib/harw-dod/spool")
-        && meta.is_dir()
-        && meta.uid() == rustix::process::geteuid().as_raw()
-        && Some(meta.gid()) == expected
-        && mode_bits(&meta) == 0o2750
-    {
-        return Ok(());
-    }
-    Err(SpoolError::InsecurePermissions {
-        path: dir.to_path_buf(),
-        mode: mode_bits(&meta),
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn prepare_configured_spool(dir: &Path) -> SpoolResult<()> {
-    prepare_spool_dir(dir)
-}
-
 /// Die Modusbits (`0o7777`) eines Verzeichnisses.
 #[cfg(unix)]
 fn mode_bits(meta: &fs::Metadata) -> u32 {
@@ -580,7 +544,7 @@ impl SpoolWriter {
     #[must_use]
     pub fn open(home: &Path) -> Self {
         let dir = home.join(SPOOL_DIR_NAME);
-        let opened = prepare_configured_spool(&dir)
+        let opened = prepare_spool_dir(&dir)
             .and_then(|()| FindingSpool::open_with_limits(&dir, sentinel_limits()))
             .and_then(|spool| {
                 Self::spawn(spool, QUEUE_CAPACITY).map_err(|source| SpoolError::Io {
@@ -620,6 +584,14 @@ impl SpoolWriter {
     /// # Errors
     /// `io::Error`, wenn der Thread nicht startet.
     pub fn spawn(spool: FindingSpool, capacity: usize) -> io::Result<Self> {
+        Self::spawn_inner(spool, capacity, false)
+    }
+
+    fn spawn_inner(
+        spool: FindingSpool,
+        capacity: usize,
+        publish_escalator_receipts: bool,
+    ) -> io::Result<Self> {
         let (sender, receiver) = sync_channel(capacity.max(1));
         let stats = Arc::new(SpoolStats::default());
         bump(&stats.removed, count_u64(spool.open_report().removed));
@@ -627,7 +599,9 @@ impl SpoolWriter {
         let worker_stats = Arc::clone(&stats);
         let worker = std::thread::Builder::new()
             .name(WRITER_THREAD_NAME.to_owned())
-            .spawn(move || run_worker(&spool, &receiver, &worker_stats))?;
+            .spawn(move || {
+                run_worker(&spool, &receiver, &worker_stats, publish_escalator_receipts);
+            })?;
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
@@ -758,6 +732,70 @@ impl SpoolWriter {
     }
 }
 
+/// Separate writer for complete Sentinel evidence under the Escalator's read group.
+#[derive(Debug)]
+pub(crate) struct EscalatorSpoolWriter(SpoolWriter);
+
+impl EscalatorSpoolWriter {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open(home: &Path) -> Option<Self> {
+        const ROOT: &str = "/var/lib/harw-dod";
+        const DIR: &str = "/var/lib/harw-dod/escalator-spool";
+        let group = std::env::var_os("HARW_DOD_ESCALATOR_SPOOL_GID")?;
+        let gid = group
+            .to_str()
+            .and_then(|group| group.parse::<u32>().ok())
+            .filter(|gid| *gid != 0);
+
+        let Some(gid) = gid.filter(|_| home == Path::new(ROOT)) else {
+            tracing::warn!("invalid Escalator spool configuration");
+            return None;
+        };
+        let dir = Path::new(DIR);
+        let uid = rustix::process::geteuid().as_raw();
+        let writer = FindingSpool::open_provisioned_shared(dir, sentinel_limits(), uid, gid)
+            .and_then(|spool| Self::spawn(spool, QUEUE_CAPACITY).map_err(|source| SpoolError::Io {
+                op: "spawn Escalator spool writer",
+                path: dir.to_path_buf(),
+                source,
+            }));
+        match writer {
+            Ok(writer) => {
+                tracing::info!("Escalator evidence spool enabled");
+                Some(writer)
+            }
+            Err(error) => {
+                tracing::warn!("Escalator evidence spool unavailable");
+                tracing::debug!(error = %error, "Escalator evidence spool open failure");
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn open(_home: &Path) -> Option<Self> {
+        None
+    }
+
+    pub(crate) fn spawn(spool: FindingSpool, capacity: usize) -> io::Result<Self> {
+        SpoolWriter::spawn_inner(spool, capacity, true).map(Self)
+    }
+
+    pub(crate) fn submit(&self, record: &FindingRecord) {
+        if record.complete_trigger_origin().is_some() && self.0.is_available() {
+            let _enqueued = self.0.submit(record.clone());
+        }
+    }
+
+    pub(crate) fn max_record_bytes(&self) -> u64 {
+        self.0.max_record_bytes()
+    }
+
+    pub(crate) fn tick(&self, now: Timestamp) {
+        self.0.tick(now);
+    }
+}
+
 impl Drop for SpoolWriter {
     fn drop(&mut self) {
         // Erst die Warteschlange schließen: der Schreibthread schreibt alles
@@ -776,13 +814,26 @@ impl Drop for SpoolWriter {
 
 // Schleife des Schreibthreads: endet, wenn alle Sender fort sind und die
 // Warteschlange leer ist.
-fn run_worker(spool: &FindingSpool, receiver: &Receiver<SpoolMessage>, stats: &SpoolStats) {
+fn run_worker(
+    spool: &FindingSpool,
+    receiver: &Receiver<SpoolMessage>,
+    stats: &SpoolStats,
+    publish_escalator_receipts: bool,
+) {
     let mut failing = false;
     while let Ok(message) = receiver.recv() {
         match message {
             SpoolMessage::Put(record) => {
                 let outcome = spool.put(&record);
                 failing = stats.record_put(&outcome, failing);
+                if publish_escalator_receipts && let Ok(id) = outcome {
+                    tracing::info!(
+                        finding_id = %record.finding_id().as_str(),
+                        record_digest = %id.digest(),
+                        spool_id = %id,
+                        "Escalator evidence receipt committed"
+                    );
+                }
             }
             SpoolMessage::Sweep(now) => {
                 stats.sweep_pending.store(false, Ordering::Release);

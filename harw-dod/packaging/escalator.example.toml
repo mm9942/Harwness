@@ -1,0 +1,16 @@
+# Copy to /etc/harw-dod/escalator.toml as root for the disposable-VM setup.
+# Substitute the actual local UIDs/GID and one dedicated cgroup.
+# The daemon expects the standard /etc/harw-dod and /var/lib/harw-dod paths.
+# Set HARW_DOD_ESCALATOR_SPOOL_GID to the same numeric spool_gid in a separately
+# installed Sentinel service drop-in to enable the dedicated Escalator spool.
+# Enroll only the chosen human approver in harw-dod-approvers and configure
+# the existing Warden to accept the dedicated Escalator account and proof key.
+# Packaging does not create the enable marker, configure Warden, or enroll users.
+schema_version = 1
+escalator_uid = 980
+sentinel_uid = 981
+gateway_uid = 1001
+approver_uid = 1002
+warden_uid = 983
+spool_gid = 984
+cgroup = "harw-d4-vm.slice/fixture.scope"
