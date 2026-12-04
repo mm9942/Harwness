@@ -200,6 +200,16 @@ impl OnionClient {
             .map(|io| self.retain_stream(io))
     }
 
+    /// Dial within a local purpose/scope without reusing the terminal group.
+    pub async fn dial_isolated(
+        &self,
+        locator: &OnionLocator,
+        scope: crate::IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_inner(locator, isolation::Purpose::from_scope(scope), timeout, true, None).await
+    }
+
     /// Dial the pinned service on its separate Terminal circuit group.
     pub async fn dial_terminal(
         &self,
@@ -226,14 +236,13 @@ impl OnionClient {
             })
     }
 
-    /// Dial within a local purpose/scope without reusing the terminal group.
-    pub async fn dial_isolated(
-        &self,
-        locator: &OnionLocator,
-        scope: crate::IsolationScope,
-        timeout: Duration,
-    ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, isolation::Purpose::from_scope(scope), timeout, true, None).await
+    /// Dial the pinned client-plane service on its separate operator command circuit group.
+    pub async fn dial_operator_command_retaining_client(
+        self: &Arc<Self>, locator: &OnionLocator, bootstrap_timeout: Duration, dial_timeout: Duration,
+    ) -> Result<crate::DialedOperatorCommandOnionStream, OnionError> {
+        self.dial_inner(locator, isolation::Purpose::OperatorCommand, bootstrap_timeout, true, Some(dial_timeout))
+            .await
+            .map(|io| crate::DialedOperatorCommandOnionStream { io: self.retain_stream(io), locator: locator.clone() })
     }
 
     fn retain_stream(self: &Arc<Self>, io: OnionStream) -> OnionStream {

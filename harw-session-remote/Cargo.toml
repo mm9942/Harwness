@@ -15,6 +15,7 @@ onion = ["onion-files", "harw-onion/client", "dep:aws-lc-rs"]
 onion-vpn = ["onion", "harw-onion/vpn-client"]
 # Also usable by the protected Tor transport without selecting desktop Arti.
 terminal = ["dep:getrandom", "harw-session-ws/terminal-wire"]
+operator-command = ["dep:getrandom", "harw-session-ws/terminal-wire"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }

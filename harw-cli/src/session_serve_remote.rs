@@ -238,6 +238,8 @@ pub struct RemoteServeConfig {
     /// Root-owned terminal policy selected by trusted startup on the Onion inlet.
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     pub(crate) terminal_config: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    pub(crate) operator_command_config: Option<PathBuf>,
     /// The launcher must have selected the actual Onion inlet for owner proof.
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pub(crate) owner_onion_ingress: bool,
@@ -416,6 +418,8 @@ impl RemoteServeConfig {
             private_writer_readiness: false,
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
             terminal_config: None,
+            #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+            operator_command_config: None,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_onion_ingress: false,
             #[cfg(test)]
@@ -515,7 +519,7 @@ pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
 
 /// Stronger, path-bound trust source for the optional two-peer status command.
 /// Ordinary attach retains its existing policy-file compatibility.
-#[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client")))]
+#[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client", feature = "onion-operator-command-client")))]
 pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String> {
     use std::fs::File;
     use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
@@ -633,6 +637,15 @@ impl IdentityMapper for PolicyIdentityMapper {
         self.proof_only_hub.as_ref() != Some(node) && self.pins.current()
             && self.pins.fingerprints.get(node.as_str()) == Some(&key)
             && self.mapper.enrolled_terminal_identity(identity)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    fn operator_command_identity_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        let Some(node) = identity.authenticated_node.as_ref() else { return false };
+        let Some(key) = identity.authenticated_key_fingerprint else { return false };
+        self.proof_only_hub.as_ref() != Some(node) && self.pins.current()
+            && self.pins.fingerprints.get(node.as_str()) == Some(&key)
+            && self.mapper.enrolled_human_identity(identity)
     }
 
     fn files_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
@@ -1269,6 +1282,21 @@ async fn start_remote_composed(
             .await.map_err(|_| "terminal broker startup task failed".to_owned())?
             .map_err(|error| format!("terminal broker startup: {error}"))?;
         node_listener.with_terminal(broker).map_err(|error| error.to_string())?
+    } else {
+        node_listener
+    };
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    let node_listener = if let Some(path) = &config.operator_command_config {
+        let path = path.clone();
+        let service = tokio::task::spawn_blocking(move || {
+            harw_terminal::operator_command::OperatorCommandService::from_file(&path)
+        })
+        .await
+        .map_err(|_| "operator command startup task failed".to_owned())?
+        .map_err(|error| format!("operator command startup: {error}"))?;
+        node_listener
+            .with_operator_commands(service)
+            .map_err(|error| error.to_string())?
     } else {
         node_listener
     };
@@ -2910,6 +2938,7 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
             else if status.findings_export == ExportState::Readable { wire::ReadState::Unreadable }
             else { state(&status.findings_export) },
         findings_complete: snapshot.findings.as_ref().is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
+        defense_audit: harw_runtime::dod_watch::checked_defense_audit(now.unix_timestamp()).ok(),
         findings,
         verdicts,
         feed_head,

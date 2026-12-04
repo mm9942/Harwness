@@ -18,6 +18,7 @@ pub mod cancel;
 pub mod clock;
 pub mod confidence;
 pub mod digest;
+pub mod dod_audit;
 pub mod error;
 pub mod ids;
 pub mod impact;

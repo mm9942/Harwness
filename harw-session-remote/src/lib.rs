@@ -20,6 +20,8 @@
 
 pub mod alias;
 pub mod channel_manager;
+#[cfg(feature = "onion")]
+pub mod rollover;
 pub mod conn;
 mod connector;
 #[cfg(feature = "endpoint-credentials")]
@@ -28,8 +30,8 @@ mod owner_status;
 pub mod port;
 mod profile;
 pub mod reconnect;
-#[cfg(feature = "onion")]
-pub mod rollover;
+#[cfg(feature = "operator-command")]
+pub mod operator_command;
 #[cfg(feature = "terminal")]
 pub mod terminal;
 
@@ -47,6 +49,8 @@ pub use connector::{
 };
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector};
+#[cfg(feature = "operator-command")]
+pub use connector::connect_operator_command_over;
 #[cfg(feature = "terminal")]
 pub use connector::connect_terminal_over;
 #[cfg(feature = "onion")]

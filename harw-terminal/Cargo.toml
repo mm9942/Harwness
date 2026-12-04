@@ -8,6 +8,14 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "harw-operator-command-launcher"
+path = "src/bin/harw-operator-command-launcher.rs"
+required-features = ["operator-command"]
+
+[features]
+operator-command = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 blake3 = { workspace = true }
 cap-std = { workspace = true }

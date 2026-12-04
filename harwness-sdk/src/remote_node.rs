@@ -60,6 +60,20 @@ impl NodeContext {
         credentials: NodeCredentials,
         trusted_profiles: &[ConnectionProfile],
     ) -> Result<Self> {
+        Self::from_local(credentials.0, trusted_profiles)
+    }
+
+    /// Reuse an existing AuthHub-owned transport credential in the host CLI.
+    #[cfg(feature = "operator-command")]
+    #[doc(hidden)]
+    pub fn from_operator_transport_node(
+        local: LocalNode,
+        trusted_profiles: &[ConnectionProfile],
+    ) -> Result<Self> {
+        Self::from_local(local, trusted_profiles)
+    }
+
+    fn from_local(local: LocalNode, trusted_profiles: &[ConnectionProfile]) -> Result<Self> {
         let mut selected = HashMap::new();
         let mut pins = PinnedPeers::new();
         for profile in trusted_profiles {
@@ -79,7 +93,7 @@ impl NodeContext {
             }
         }
         Ok(Self {
-            local: credentials.0,
+            local,
             verifier: Arc::new(TranscriptWrappedVerifier::new(pins)),
             #[cfg(feature = "onion")]
             onion: None,
@@ -143,6 +157,26 @@ impl NodeContext {
         let fingerprint = node_key_fingerprint(profile.public_key()).ok_or_else(pin_mismatch)?;
         let source = RemoteSource::authenticated(node.as_str().to_owned(), fingerprint);
         Ok((connection, source))
+    }
+
+    /// Select a pinned client-plane node for independently admitted human commands.
+    /// The selected connection profile must declare an Onion locator and match the context pin.
+    #[cfg(feature = "operator-command")]
+    pub fn operator_commands(&self, profile: &ConnectionProfile) -> Result<crate::OperatorCommandClient> {
+        if profile.0.onion().is_none() {
+            return Err(SdkError::RemoteConnect(RemoteConnectError::new(
+                RemoteConnectStage::Configuration, RemoteConnectErrorKind::MissingRoute,
+            )));
+        }
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0).map_err(RemoteConnectError::from_remote)?;
+        let source = crate::operator_command::ReceiptSource::new(
+            profile.node_id(),
+            node_key_fingerprint(profile.public_key()).ok_or_else(pin_mismatch)?,
+            self.local.node_id().as_str(),
+            node_key_fingerprint(&self.local.identity.public_key).ok_or_else(pin_mismatch)?,
+        ).map_err(|_| pin_mismatch())?;
+        Ok(crate::operator_command::OperatorCommandClient::new(self.clone(), profile.clone(), source))
     }
 
     /// Selects one pinned Onion node and this context's enrolled identity for

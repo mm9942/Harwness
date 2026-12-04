@@ -33,7 +33,7 @@ pub(crate) fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
     Ok(rustix::net::sockopt::socket_peercred(socket)?.uid.as_raw())
 }
 
-fn connect(path: &Path, uid: u32) -> io::Result<UnixStream> {
+pub(crate) fn connect(path: &Path, uid: u32) -> io::Result<UnixStream> {
     use rustix::net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
     };
@@ -78,7 +78,7 @@ pub(crate) fn recovery_complete(
     receive_ready(&mut socket)
 }
 
-fn receive_ready(socket: &mut UnixStream) -> io::Result<()> {
+pub(crate) fn receive_ready(socket: &mut UnixStream) -> io::Result<()> {
     let mut marker = [0];
     socket.read_exact(&mut marker)?;
     if marker != [READY] {
@@ -162,7 +162,7 @@ impl PreparedLease {
     }
 }
 
-fn receive_prepared(socket: &mut UnixStream) -> io::Result<(u8, String)> {
+pub(crate) fn receive_prepared(socket: &mut UnixStream) -> io::Result<(u8, String)> {
     let mut marker = [0];
     socket.read_exact(&mut marker)?;
     if marker != [PREPARED] {
@@ -226,13 +226,21 @@ impl Lease {
     }
 }
 
-pub(crate) fn send_outcome(mut socket: &UnixStream, outcome: ExitOutcome) -> io::Result<()> {
+pub(crate) fn send_outcome(socket: &UnixStream, outcome: ExitOutcome) -> io::Result<()> {
+    send_marked_outcome(socket, EXIT, outcome)
+}
+
+pub(crate) fn send_marked_outcome(
+    mut socket: &UnixStream,
+    marker: u8,
+    outcome: ExitOutcome,
+) -> io::Result<()> {
     let (kind, code) = match outcome {
         ExitOutcome::Exited(code) => (0, code),
         ExitOutcome::Signaled { signal, .. } => (1, signal),
         _ => (2, 0),
     };
-    let mut response = [EXIT, kind, 0, 0, 0, 0];
+    let mut response = [marker, kind, 0, 0, 0, 0];
     response[2..].copy_from_slice(&code.to_be_bytes());
     socket.write_all(&response)
 }

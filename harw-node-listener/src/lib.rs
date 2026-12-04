@@ -17,13 +17,15 @@
 #![forbid(unsafe_code)]
 
 pub mod identity;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub mod internal_probe;
 #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
 pub mod rollover;
 pub mod revoke;
 #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
 mod terminal;
-#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
-pub mod internal_probe;
+#[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+mod operator_command;
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -59,12 +61,18 @@ pub use identity::{
 };
 pub use revoke::{HostRevoker, LiveConnections, RevocationReport, RevocationSink};
 
-#[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+#[cfg(any(feature = "onion-files", feature = "onion-terminal", feature = "onion-operator-command"))]
 type OnionIngress = harw_onion::AcceptedOnionIngress;
-#[cfg(not(any(feature = "onion-files", feature = "onion-terminal")))]
+#[cfg(not(any(feature = "onion-files", feature = "onion-terminal", feature = "onion-operator-command")))]
 enum OnionIngress {}
 
 const NODE_LISTENER: &str = "node";
+
+#[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+fn node_ingress_enabled(host: &SessionHost) -> bool {
+    host.listener_enabled(NODE_LISTENER) == Some(true)
+}
+
 /// Failures of the listener.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -569,6 +577,8 @@ fn box_response(response: Response<Full<Bytes>>) -> Response<NodeBody> {
 pub struct ListenerService {
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     terminal: Option<terminal::TerminalRoute>,
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    operator_command: Option<operator_command::CommandRoute>,
     onion: Option<Arc<OnionIngress>>,
     #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
     rollover: Option<rollover::ScopedPublication>,
@@ -621,6 +631,12 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 let handler = Arc::clone(&self.handler);
                 return Box::pin(async move { Ok(rollover.control_request(&handler, &admission, request).await) });
             }
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+        if request.uri().path() == harw_protocol::operator_command::PATH
+            && !self.onion.as_ref().is_some_and(|ingress| ingress.is_client())
+        {
             return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
         }
         let channel = match request.uri().path() {
@@ -701,6 +717,17 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
         }
         let peer = peer_of(&request);
         let handler = Arc::clone(&self.handler);
+        #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+        if request.uri().path() == harw_protocol::operator_command::PATH {
+            let route = self.operator_command.clone().zip(self.onion.clone());
+            let handler = Arc::clone(&self.handler);
+            return Box::pin(async move {
+                let Some((route, ingress)) = route else {
+                    return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
+                };
+                Ok(box_response(route.upgrade(&handler, ingress, request).await))
+            });
+        }
         if request.uri().path() == "/v1/provider-link/chatgpt" {
             let link = self.provider_link.clone();
             return Box::pin(async move {
@@ -786,6 +813,8 @@ pub enum OwnerProofIngress {
 pub struct NodeListener {
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     terminal: Option<terminal::TerminalRoute>,
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    operator_command: Option<operator_command::CommandRoute>,
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
     owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
@@ -808,12 +837,24 @@ impl NodeListener {
             server,
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
             terminal: None,
+            #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+            operator_command: None,
             provider_link: None,
             direct_owner_status: None,
             owner_observe_proof: None,
             admission: Arc::new(OnceLock::new()),
             handler: Arc::new(UpgradeHandler::new(host, mapper, limits)),
         }
+    }
+
+    /// Mount the operator command service for the node identity proved by this listener.
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    pub fn with_operator_commands(mut self, service: Arc<harw_terminal::operator_command::OperatorCommandService>) -> Result<Self, ListenerError> {
+        if service.node() != self.server.node_id() {
+            return Err(ListenerError::Host("operator command config names a different node".into()));
+        }
+        self.operator_command = Some(operator_command::CommandRoute(service));
+        Ok(self)
     }
 
     /// Mount the terminal service for the node identity proved by this listener.
@@ -861,7 +902,8 @@ impl NodeListener {
         self
     }
 
-    fn owner_lane(&self, established: bool) -> ListenerService {
+    fn owner_lane(&self, lane: OwnerProofIngress) -> ListenerService {
+        let established = lane == OwnerProofIngress::EstablishedStreamOnly;
         let signed = self
             .owner_observe_proof
             .as_ref()
@@ -873,7 +915,9 @@ impl NodeListener {
             #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
             rollover: None,
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
-            terminal: established.then(|| self.terminal.clone()).flatten(),
+            terminal: if lane == OwnerProofIngress::EstablishedStreamOnly { self.terminal.clone() } else { None },
+            #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+            operator_command: if lane == OwnerProofIngress::EstablishedStreamOnly { self.operator_command.clone() } else { None },
             onion: None,
             provider_link: self.provider_link.clone(),
             direct_owner_status: self.direct_owner_status.clone(),
@@ -992,7 +1036,7 @@ impl NodeListener {
             shutdown.await;
             return Ok(());
         };
-        let service = self.owner_lane(false);
+        let service = self.owner_lane(OwnerProofIngress::LoopbackLabOnly);
         let admission = self
             .admission
             .get()
@@ -1020,7 +1064,7 @@ impl NodeListener {
     pub fn intake(&self) -> StreamIntake {
         StreamIntake {
             server: self.server.clone(),
-            service: self.owner_lane(true),
+            service: self.owner_lane(OwnerProofIngress::EstablishedStreamOnly),
         }
     }
 }
@@ -1055,7 +1099,7 @@ pub struct StreamIntake {
 impl StreamIntake {
     /// Only the embedded v3 Onion service can supply this stream. Neither
     /// direct TCP nor the generic established-stream intake carries this proof.
-    #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+    #[cfg(any(feature = "onion-files", feature = "onion-terminal", feature = "onion-operator-command"))]
     pub async fn serve_onion(
         &self, stream: harw_onion::AcceptedOnionStream, timeout: std::time::Duration,
     ) -> Result<(), ListenerError> {
