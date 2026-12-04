@@ -1221,6 +1221,9 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     let mut resolver = cgroup_resolve::CgroupResolver::new(cli.cgroup_root.clone());
 
     let mut rules = build_rule_cycle(&cli, &settings, &home, host_rule_config, spool);
+    if let Some(escalator_spool) = spool_writer::EscalatorSpoolWriter::open(&home) {
+        rules = rules.with_escalator_spool(escalator_spool);
+    }
     // PL-100 WP1.6: eine verworfene Listener-Historie wird nie still neu
     // gelernt (vor dem ersten Zyklus, wie der Landlock-Fall).
     record_listener_load_failure(&rules, &mut sentinel, Timestamp::now());

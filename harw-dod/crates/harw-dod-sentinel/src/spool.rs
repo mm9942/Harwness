@@ -99,6 +99,7 @@
 //! # Ok::<(), harw_dod_sentinel::spool::SpoolError>(())
 //! ```
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{DirBuilder, File};
 use std::io::{self, Read};
@@ -112,8 +113,8 @@ use harw_dod_rules::finding::FindingRecord;
 use harw_dod_rules::{Finding, RuleChecked};
 use harw_dod_signals::{SecurityEvent, SecurityEvidence, SignalsError};
 use harw_fsutil::{
-    AtomicWriteOptions, EntryType, OpenMode, WalkLimits, WalkStop, open_beneath, open_dir_nofollow,
-    walk_beneath, write_atomic,
+    AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, WalkLimits, WalkStop, open_beneath,
+    open_dir_nofollow, unlink_at, walk_beneath, write_atomic, write_atomic_at_with_outcome,
 };
 use harw_types::ContentDigest;
 use jiff::Timestamp;
@@ -709,6 +710,7 @@ pub struct FindingSpool {
     dir: PathBuf,
     dev: u64,
     ino: u64,
+    shared_owner: Option<(u32, u32)>,
     limits: SpoolLimits,
     next_seq: AtomicU64,
     count: AtomicUsize,
@@ -783,6 +785,26 @@ impl FindingSpool {
         limits: SpoolLimits,
         consumed: Option<&SpoolCursor>,
     ) -> SpoolResult<Self> {
+        Self::open_inner(dir, limits, consumed, None)
+    }
+
+    /// Opens an existing setgid spool under the expected Sentinel owner and
+    /// dedicated Escalator read group. The writer never creates or widens it.
+    pub fn open_provisioned_shared(
+        dir: &Path,
+        limits: SpoolLimits,
+        uid: u32,
+        gid: u32,
+    ) -> SpoolResult<Self> {
+        Self::open_inner(dir, limits, None, Some((uid, gid)))
+    }
+
+    fn open_inner(
+        dir: &Path,
+        limits: SpoolLimits,
+        consumed: Option<&SpoolCursor>,
+        shared_owner: Option<(u32, u32)>,
+    ) -> SpoolResult<Self> {
         match std::fs::symlink_metadata(dir) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(SpoolError::SymlinkRejected {
@@ -795,7 +817,7 @@ impl FindingSpool {
                 });
             }
             Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if shared_owner.is_none() && err.kind() == io::ErrorKind::NotFound => {
                 match DirBuilder::new().mode(SPOOL_DIR_MODE).create(dir) {
                     Ok(()) => {}
                     // Wettlauf mit einem anderen Anleger: das folgende
@@ -813,7 +835,11 @@ impl FindingSpool {
             .metadata()
             .map_err(io_err("stat spool directory", dir))?;
         let mode = meta.mode() & 0o7777;
-        if mode & 0o002 != 0 {
+        let allowed = match shared_owner {
+            Some((uid, gid)) => meta.uid() == uid && meta.gid() == gid && mode == 0o2750,
+            None => mode & 0o002 == 0,
+        };
+        if !allowed {
             return Err(SpoolError::InsecurePermissions {
                 path: dir.to_path_buf(),
                 mode,
@@ -824,6 +850,7 @@ impl FindingSpool {
             dir: dir.to_path_buf(),
             dev: meta.dev(),
             ino: meta.ino(),
+            shared_owner,
             limits,
             next_seq: AtomicU64::new(1),
             count: AtomicUsize::new(0),
@@ -953,9 +980,11 @@ impl FindingSpool {
         }
 
         let apply = self.limits.retention_apply;
-        if apply && doomed.iter().any(|d| *d) {
-            self.verified_dir()?;
-        }
+        let removal_directory = if apply && doomed.iter().any(|d| *d) {
+            Some(self.verified_dir()?)
+        } else {
+            None
+        };
         for (item, doom) in items.iter().zip(&doomed) {
             let keep = |report: &mut SweepReport| {
                 report.kept += 1;
@@ -976,8 +1005,13 @@ impl FindingSpool {
                 keep(&mut report);
                 continue;
             }
-            let path = self.dir.join(item.id.file_name());
-            match std::fs::remove_file(&path) {
+            let name = item.id.file_name();
+            let path = self.dir.join(&name);
+            let removed = match (self.shared_owner, &removal_directory) {
+                (Some(_), Some(dir)) => unlink_at(dir.as_fd(), Path::new(&name)),
+                _ => std::fs::remove_file(&path),
+            };
+            match removed {
                 Ok(()) => {
                     report.removed += 1;
                     report.removed_bytes = report.removed_bytes.saturating_add(item.size);
@@ -1070,6 +1104,12 @@ impl FindingSpool {
     /// Threadsicher innerhalb eines Prozesses; siehe Moduldoku für mehrere
     /// Prozesse.
     pub fn put(&self, record: &FindingRecord) -> SpoolResult<SpoolId> {
+        if self.shared_owner.is_some() && record.complete_trigger_origin().is_none() {
+            return Err(io_err("write shared spool record", &self.dir)(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "complete trigger origin required",
+            )));
+        }
         let bytes = serde_json::to_vec(record).map_err(SpoolError::Encode)?;
         let len = bytes.len() as u64;
         if len > self.limits.max_record_bytes {
@@ -1093,7 +1133,7 @@ impl FindingSpool {
             }
         }
 
-        self.verified_dir()?;
+        let directory = self.verified_dir()?;
         // Compare-and-swap von Hand: `fetch_update` ist auf der aktuellen
         // Toolchain veraltet, das neue `try_update` erst ab Rust 1.95 stabil —
         // die MSRV des Projekts ist 1.85. Ein Überlauf beendet die Vergabe
@@ -1119,19 +1159,34 @@ impl FindingSpool {
             seq,
             digest: record.digest(),
         };
-        let path = self.dir.join(id.file_name());
+        let name = id.file_name();
+        let path = self.dir.join(&name);
         match std::fs::symlink_metadata(&path) {
             Ok(_) => return Err(SpoolError::IdCollision { id }),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(io_err("inspect spool record", &path)(err)),
         }
-        write_atomic(
-            &path,
-            &bytes,
-            AtomicWriteOptions::with_mode(RECORD_FILE_MODE),
-        )
-        .map_err(io_err("write spool record", &path))?;
-        self.count.fetch_add(1, Ordering::SeqCst);
+        let options = AtomicWriteOptions::with_mode(RECORD_FILE_MODE);
+        if self.shared_owner.is_some() {
+            let outcome = write_atomic_at_with_outcome(
+                directory.as_fd(),
+                OsStr::new(&name),
+                &bytes,
+                options,
+            )
+            .map_err(io_err("write shared spool record", &path))?;
+            self.count.fetch_add(1, Ordering::SeqCst);
+            match outcome {
+                AtomicWriteOutcome::Committed => {}
+                AtomicWriteOutcome::DurabilityUncertain(error) => {
+                    return Err(io_err("sync shared spool record", &path)(error));
+                }
+            }
+            self.verified_dir()?;
+        } else {
+            write_atomic(&path, &bytes, options).map_err(io_err("write spool record", &path))?;
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(id)
     }
 
@@ -1238,6 +1293,15 @@ impl FindingSpool {
             return Err(SpoolError::DirectoryReplaced {
                 path: self.dir.clone(),
             });
+        }
+        if let Some((uid, gid)) = self.shared_owner {
+            let mode = meta.mode() & 0o7777;
+            if meta.uid() != uid || meta.gid() != gid || mode != 0o2750 {
+                return Err(SpoolError::InsecurePermissions {
+                    path: self.dir.clone(),
+                    mode,
+                });
+            }
         }
         Ok(handle)
     }
