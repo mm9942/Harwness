@@ -181,6 +181,42 @@ pub fn prepare_spool_dir(dir: &Path) -> SpoolResult<()> {
     }
 }
 
+// A dedicated read group is an explicit service setting, used only with
+// a root-provisioned setgid spool. The writer never widens the directory.
+#[cfg(target_os = "linux")]
+fn prepare_configured_spool(dir: &Path) -> SpoolResult<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(group) = std::env::var_os("HARW_DOD_ESCALATOR_SPOOL_GID") else {
+        return prepare_spool_dir(dir);
+    };
+    let expected = group
+        .to_str()
+        .and_then(|group| group.parse::<u32>().ok())
+        .filter(|gid| *gid != 0);
+    let meta = fs::symlink_metadata(dir).map_err(|source| SpoolError::Io {
+        op: "inspect explicitly shared spool",
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if dir == Path::new("/var/lib/harw-dod/spool")
+        && meta.is_dir()
+        && meta.uid() == rustix::process::geteuid().as_raw()
+        && Some(meta.gid()) == expected
+        && mode_bits(&meta) == 0o2750
+    {
+        return Ok(());
+    }
+    Err(SpoolError::InsecurePermissions {
+        path: dir.to_path_buf(),
+        mode: mode_bits(&meta),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_configured_spool(dir: &Path) -> SpoolResult<()> {
+    prepare_spool_dir(dir)
+}
+
 /// Die Modusbits (`0o7777`) eines Verzeichnisses.
 #[cfg(unix)]
 fn mode_bits(meta: &fs::Metadata) -> u32 {
@@ -544,7 +580,7 @@ impl SpoolWriter {
     #[must_use]
     pub fn open(home: &Path) -> Self {
         let dir = home.join(SPOOL_DIR_NAME);
-        let opened = prepare_spool_dir(&dir)
+        let opened = prepare_configured_spool(&dir)
             .and_then(|()| FindingSpool::open_with_limits(&dir, sentinel_limits()))
             .and_then(|spool| {
                 Self::spawn(spool, QUEUE_CAPACITY).map_err(|source| SpoolError::Io {
