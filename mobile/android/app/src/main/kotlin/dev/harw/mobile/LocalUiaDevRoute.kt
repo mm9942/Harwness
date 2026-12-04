@@ -923,8 +923,7 @@ internal fun LocalUiaDevScreen(
     cloudWorkConnection: HarwConnection? = null,
     ownerStillCurrent: () -> Boolean = { false },
     authorizingWorkApproval: Boolean = false,
-    onDecideWork: (LocalUiaWorkLink, String, Long, String, uniffi.harw_mobile_ffi.ApprovalDecision, () -> Boolean) -> Unit =
-        { _, _, _, _, _, _ -> },
+    onRespondWork: (LocalUiaWorkLink, String, Long, ChatApprovalResponse, () -> Boolean) -> Unit,
 ) {
     val view by session.view.collectAsState()
     val room = (view as? DevUiaView.Ready)?.chat
@@ -966,7 +965,7 @@ internal fun LocalUiaDevScreen(
         LocalUiaWorkConversation(
             link = openCloud.link, state = cloudWorkHostState, connection = cloudWorkConnection,
             allowed = { permitsCloud(selectedCloud) }, authorizingApproval = true,
-            onDecide = { _, _, _, _ -> }, onBack = { cloudTask.openSession = null },
+            onBack = { cloudTask.openSession = null },
             windowOverride = openCloud.window, expectLocal = false,
         )
         return
@@ -1001,9 +1000,9 @@ internal fun LocalUiaDevScreen(
                 connection = connection,
                 allowed = ::allowed,
                 authorizingApproval = authorizingWorkApproval,
-                onDecide = { id, generation, approval, decision ->
+                onRespond = { id, generation, response ->
                     if (allowed()) {
-                        onDecideWork(searchedWork.link, id, generation, approval, decision) {
+                        onRespondWork(searchedWork.link, id, generation, response) {
                             search.showingWork && search.work === searchedWork && allowed()
                         }
                     }
@@ -1038,9 +1037,9 @@ internal fun LocalUiaDevScreen(
         LocalUiaWorkConversation(
             link = workLink, state = workHostState, connection = workConnection,
             allowed = { mayUseWork(workLink.generation) }, authorizingApproval = authorizingWorkApproval,
-            onDecide = { id, generation, approval, decision ->
+            onRespond = { id, generation, response ->
                 if (mayUseWork(workLink.generation)) {
-                    onDecideWork(workLink, id, generation, approval, decision) {
+                    onRespondWork(workLink, id, generation, response) {
                         work.detail && work.link === workLink && mayUseWork(workLink.generation)
                     }
                 }

@@ -793,8 +793,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                             lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED
                     },
                     authorizingWorkApproval = approvalAuthorization.busy,
-                    onDecideWork = { link, id, generation, approval, decision, stillOpen ->
-                        authenticateLocalUiaWorkDecision(assistant, link, id, generation, approval, decision, stillOpen)
+                    onRespondWork = { link, id, generation, response, stillOpen ->
+                        authenticateLocalUiaWorkResponse(assistant, link, id, generation, response, stillOpen)
                     },
                 )
             }
@@ -1503,36 +1503,40 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
     }
 
-    private fun authenticateLocalUiaWorkDecision(
+    private fun authenticateLocalUiaWorkResponse(
         assistant: LocalUiaDevSession,
         link: LocalUiaWorkLink,
         sessionId: String,
         generation: Long,
-        approvalId: String,
-        decision: ApprovalDecision,
+        response: ChatApprovalResponse,
         stillOpen: () -> Boolean,
     ) {
+        val owner = onDevice
+        val resetEpoch = owner.state.value.sessionResetEpoch
         fun current() = sessionId == link.sessionId && generation == link.generation &&
             assistantDev === assistant && viewLocal && !isFinishing &&
-            lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
-            onDevice.canUseLocalUiaWork(generation) && stillOpen()
-        if (!current()) return
-        approvalAuthorization.confirm(decision.displayName()) { error ->
-            if (!current()) return@confirm
+            lifecycle.currentState == Lifecycle.State.RESUMED &&
+            onDevice === owner && owner.state.value.sessionResetEpoch == resetEpoch &&
+            owner.canUseLocalUiaWork(generation) && stillOpen()
+        if (approvalAuthorization.busy || !current()) return
+        val authorization = owner.pinChatApproval(sessionId, generation, response) ?: return
+        approvalAuthorization.confirm(approvalDecisionLabel(response), onAbandoned = authorization::destroy) { error ->
+            if (!current()) {
+                authorization.destroy()
+                return@confirm
+            }
             if (error != null) {
-                onDevice.approvalFailure(sessionId, generation, error)
-            } else if (!onDevice.decide(sessionId, generation, approvalId, decision)) {
-                onDevice.approvalFailure(sessionId, generation, "Diese Freigabe ist nicht mehr verfügbar.")
+                authorization.destroy()
+                owner.approvalFailure(sessionId, generation, error)
+            } else if (!owner.respondToChatApproval(sessionId, generation, response, authorization)) {
+                authorization.destroy()
+                owner.approvalFailure(sessionId, generation, "Diese Freigabe ist nicht mehr verfügbar.")
             }
         }
     }
 
-    private fun authenticateDecision(sessionId: String, generation: Long, response: ChatApprovalResponse) {
-        if (approvalAuthorization.busy || window.sessionId != sessionId) return
-        val owner = connection
-        val visit = owner.state.value
-        val authorization = owner.pinChatApproval(sessionId, generation, response) ?: return
-        val decisionLabel = if (response.request.isQuestion) {
+    private fun approvalDecisionLabel(response: ChatApprovalResponse): String =
+        if (response.request.isQuestion) {
             getString(
                 if (response.decision == ApprovalDecision.REJECTED) R.string.chat_question_skip
                 else R.string.chat_question_send,
@@ -1540,7 +1544,13 @@ internal open class MainActivity : HarwLocaleActivity() {
         } else {
             response.decision.displayName()
         }
-        approvalAuthorization.confirm(decisionLabel, onAbandoned = authorization::destroy) { error ->
+
+    private fun authenticateDecision(sessionId: String, generation: Long, response: ChatApprovalResponse) {
+        if (approvalAuthorization.busy || window.sessionId != sessionId) return
+        val owner = connection
+        val visit = owner.state.value
+        val authorization = owner.pinChatApproval(sessionId, generation, response) ?: return
+        approvalAuthorization.confirm(approvalDecisionLabel(response), onAbandoned = authorization::destroy) { error ->
             val current = owner.state.value
             if (connection !== owner || window.sessionId != sessionId || isFinishing ||
                 !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || current.profile != visit.profile ||

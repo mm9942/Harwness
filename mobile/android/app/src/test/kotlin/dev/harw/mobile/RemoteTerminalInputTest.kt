@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import android.view.KeyEvent
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -103,6 +104,35 @@ class RemoteTerminalInputTest {
         assertArrayEquals(byteArrayOf(0), terminalTypedText(" ", TerminalModifiers(ctrl = true)))
         assertArrayEquals(byteArrayOf(27, 0), terminalTypedText(" ", TerminalModifiers(ctrl = true, alt = true)))
         assertArrayEquals(byteArrayOf(32), terminalTypedText(" ", TerminalModifiers()))
+    }
+
+    @Test fun hardwareKeyboardLayoutAppliesLocksShiftAndAltGrOnce() {
+        val locks = KeyEvent.META_CAPS_LOCK_ON or KeyEvent.META_NUM_LOCK_ON
+        val capsShift = terminalHardwareCharacter(locks, TerminalModifiers(shift = true)) { state ->
+            assertEquals(locks or KeyEvent.META_SHIFT_ON, state)
+            'a'.code
+        }
+        assertArrayEquals(byteArrayOf(97), terminalTypedText("a", capsShift.modifiers))
+        assertEquals('a'.code, capsShift.codePoint)
+
+        val rightAlt = KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON
+        val layout = terminalHardwareCharacter(rightAlt, TerminalModifiers()) { state ->
+            if (state == rightAlt) '@'.code else 'q'.code
+        }
+        assertEquals('@'.code, layout.codePoint)
+        assertEquals(TerminalModifiers(), layout.modifiers)
+        assertTrue(terminalHardwareCharacter(rightAlt, TerminalModifiers()) { 'q'.code }.modifiers.alt)
+    }
+
+    @Test fun hardwareKeyboardRetainsTerminalControlAndAltEncoding() {
+        val caps = KeyEvent.META_CAPS_LOCK_ON
+        val leftAlt = KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+        val character = terminalHardwareCharacter(caps or KeyEvent.META_CTRL_ON or leftAlt, TerminalModifiers()) { state ->
+            assertEquals(caps, state)
+            'C'.code
+        }
+        val text = String(Character.toChars(character.codePoint))
+        assertArrayEquals(byteArrayOf(27, 3), terminalTypedText(text, character.modifiers))
     }
 
     @Test fun deadKeyConsumesOneAccentAndKeepsBothCharactersWhenTheyCannotCombine() {

@@ -471,9 +471,9 @@ private fun TerminalWindow(
                                 }
                             }
                             view.onHardwareKey = hardware@{ event ->
-                                val keys = modifiers.with(event)
                                 val special = physicalTerminalKey(event.keyCode)
                                 if (special != null) {
+                                    val keys = modifiers.with(event)
                                     val hadAccent = view.cancelHardwareAccent(event.deviceId)
                                     if (hadAccent && special == TerminalKey.Backspace && !keys.ctrl && !keys.alt) {
                                         return@hardware true
@@ -481,8 +481,8 @@ private fun TerminalWindow(
                                     sendKey(special, keys)
                                     return@hardware true
                                 }
-                                val text = view.hardwareText(event, keys) ?: return@hardware false
-                                if (text.isNotEmpty()) sendText(text, keys)
+                                val input = view.hardwareText(event, modifiers) ?: return@hardware false
+                                if (input.text.isNotEmpty()) sendText(input.text, input.modifiers)
                                 true
                             }
                         },

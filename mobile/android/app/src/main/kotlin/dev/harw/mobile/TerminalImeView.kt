@@ -17,6 +17,28 @@ internal fun TerminalModifiers.with(event: KeyEvent) = TerminalModifiers(
     shift = shift || event.isShiftPressed,
 )
 
+internal data class TerminalHardwareCharacter(val codePoint: Int, val modifiers: TerminalModifiers)
+
+internal fun terminalHardwareCharacter(
+    state: Int, latched: TerminalModifiers, unicodeAt: (Int) -> Int,
+): TerminalHardwareCharacter {
+    val ctrl = latched.ctrl || (state and KeyEvent.META_CTRL_MASK) != 0
+    val shift = if (latched.shift) KeyEvent.META_SHIFT_ON else 0
+    val layout = (state and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK).inv()) or shift
+    val base = unicodeAt(layout)
+    val alternate = if (!ctrl && (state and KeyEvent.META_ALT_RIGHT_ON) != 0) {
+        unicodeAt(layout or KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON)
+    } else 0
+    // Right Alt is AltGr when the keyboard map supplies an alternate glyph.
+    val usesAltGr = alternate != 0 && alternate != base
+    val alt = latched.alt || (state and KeyEvent.META_ALT_LEFT_ON) != 0 ||
+        (!usesAltGr && (state and KeyEvent.META_ALT_MASK) != 0)
+    val codePoint = if (usesAltGr) alternate else base
+    return TerminalHardwareCharacter(codePoint, TerminalModifiers(ctrl = ctrl, alt = alt))
+}
+
+internal data class TerminalHardwareText(val text: String, val modifiers: TerminalModifiers)
+
 /** Input endpoint for the PTY viewport, not a local editable command line. */
 internal class TerminalImeView(
     context: Context,
@@ -146,22 +168,23 @@ internal class TerminalImeView(
     fun cancelHardwareAccent(deviceId: Int): Boolean = deadKey.clear() && hardwareDevice == deviceId
 
     /** Null leaves a key unhandled. An empty value is a handled dead key awaiting its base. */
-    fun hardwareText(event: KeyEvent, keys: TerminalModifiers): String? {
+    fun hardwareText(event: KeyEvent, latched: TerminalModifiers): TerminalHardwareText? {
         if (hardwareDevice != event.deviceId) {
             deadKey.clear()
             hardwareDevice = event.deviceId
         }
+        val (unicode, keys) = terminalHardwareCharacter(
+            KeyEvent.normalizeMetaState(event.metaState), latched, event::getUnicodeChar,
+        )
         val canCompose = !keys.ctrl && !keys.alt
         if (!canCompose) deadKey.clear()
-        val unicode = event.getUnicodeChar(if (event.isShiftPressed) KeyEvent.META_SHIFT_ON else 0)
         if ((unicode and KeyCharacterMap.COMBINING_ACCENT) != 0) {
             val accent = unicode and KeyCharacterMap.COMBINING_ACCENT_MASK
             if (!canCompose || accent == 0 || !Character.isValidCodePoint(accent)) return null
-            return deadKey.accent(accent)
+            return TerminalHardwareText(deadKey.accent(accent), keys)
         }
         if (unicode == 0 || !Character.isValidCodePoint(unicode)) return null
-        val base = if (keys.shift && unicode in 'a'.code..'z'.code) unicode.toChar().uppercaseChar().code else unicode
-        return deadKey.character(base)
+        return TerminalHardwareText(deadKey.character(unicode), keys)
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
