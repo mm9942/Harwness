@@ -33,6 +33,7 @@ onion = ["dep:aws-lc-rs", "harw-node-listener/onion-rollover", "harw-session-rem
 onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
 # Terminal client over a separate pinned Tor circuit, without gateway ingress.
 onion-terminal-client = ["harw-session-remote/onion", "harw-session-remote/terminal", "harw-tui/onion-terminal"]
+onion-agent-tools = ["onion", "harw-node-listener/read-only-workspace-tools"]
 # Fixed-profile Linux command gateway and its pinned Onion CLI.
 onion-operator-command = ["onion", "onion-operator-command-client", "harw-terminal/operator-command", "harw-node-listener/onion-operator-command"]
 # Fixed-profile human command client through the pinned Onion SDK.
