@@ -84,18 +84,20 @@
 //! goal" check before admission is best effort (two concurrent enqueues can
 //! both pass it), the job worker must tolerate that.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use harw_agent_dsl::ir_v2::{AgentIr, WorkDriverSpec};
-use harw_authority::WorkspaceBinding;
+use harw_authority::{FileWriteScope, Permission, WorkspaceBinding};
 use harw_job_runtime::{
     Budget, Job, JobKind, JobOutcome, JobScope, JobState, LeaseToken, RetryPolicy, StoredJob,
     WorkId,
 };
 use harw_macros::operation;
 use harw_operations::{OpContext, OpError, OpOutput};
+use harw_plan::{PathOrSymbol, Plan, PlanNode, PlanNodeKind, PlanNodeStatus, TaskId};
 use harw_plan::error::PlanError;
 use harw_plan::goal::{GoalStatus, GoalStore};
 use harw_plan::store::PlanStore;
@@ -254,6 +256,10 @@ pub struct WorkDriverEnqueueArgs {
     /// Id of the goal to drive; must be the current, `Active` goal.
     #[serde(default)]
     pub goal_id: Option<String>,
+    /// Drives a currently unbound plan at the revision shown for approval.
+    /// Mutually exclusive with `goal_id`, `expected_goal_revision` and `plan_id`.
+    #[serde(default)]
+    pub plan_target: Option<WorkDriverPlanTarget>,
     /// If supplied, start only the goal revision shown during approval.
     #[serde(default)]
     pub expected_goal_revision: Option<u64>,
@@ -324,10 +330,19 @@ impl harw_operations::OpArgsSchema for WorkDriverEnqueueArgs {
             ],
             &["plan_revision", "scope_summary"],
         );
+        let plan_target = described_object_schema(
+            "Unbound current plan to drive without a goal. Supply its exact approved revision. Do not mix with goal_id, expected_goal_revision or plan_id.",
+            vec![
+                ("plan_id", string_schema("Id of the unbound current plan.")),
+                ("plan_revision", integer_schema("Exact plan revision shown during approval.")),
+            ],
+            &["plan_id", "plan_revision"],
+        );
         described_object_schema(
-            "Starts a durable WorkDriver run on the current, active goal. Returns the job id.",
+            "Starts a durable WorkDriver run on the current active goal or an unbound current plan. Supply goal_id or plan_target. Returns the job id.",
             vec![
                 ("goal_id", string_schema("Id of the active goal to drive.")),
+                ("plan_target", plan_target),
                 (
                     "expected_goal_revision",
                     integer_schema("Exact goal revision shown during approval."),
@@ -339,7 +354,7 @@ impl harw_operations::OpArgsSchema for WorkDriverEnqueueArgs {
                 ("frozen_scope", frozen_scope),
                 ("overrides", overrides),
             ],
-            &["goal_id"],
+            &[],
         )
     }
 }
@@ -432,6 +447,104 @@ pub struct WorkDriverJobInput {
     /// `#[serde(default)]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<TenantId>,
+}
+
+/// Identity of a plan-only WorkDriver target fixed at approval time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkDriverPlanTarget {
+    pub plan_id: String,
+    pub plan_revision: u64,
+}
+
+/// The durable input of a plan-only WorkDriver run. Its target carries no goal,
+/// and its pinned snapshot stays immutable while job-local evidence advances.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkDriverPlanJobInput {
+    pub schema_version: u32,
+    pub target: WorkDriverPlanTarget,
+    pub admitted_plan: AdmittedPlanBaseline,
+    pub frozen_scope: FrozenPlanScope,
+    pub orchestrator_role: String,
+    pub requested_by: String,
+    pub spec: WorkDriverSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<TenantId>,
+}
+
+impl WorkDriverPlanJobInput {
+    fn validate_descriptor(&self) -> Result<(), String> {
+        if self.schema_version != WORK_DRIVER_INPUT_SCHEMA_VERSION
+            || self.admitted_plan.schema_version != 1
+            || self.target.plan_id.trim().is_empty()
+            || self.target.plan_revision != self.frozen_scope.plan_revision
+            || self.target.plan_id != self.admitted_plan.plan_id
+            || self.target.plan_revision != self.admitted_plan.plan_revision
+        {
+            return Err("plan-only WorkDriver baseline does not match the approved target".into());
+        }
+        Ok(())
+    }
+
+    /// Checks the current plan against the exact admitted snapshot.
+    /// Job-local evidence does not require changing the shared snapshot.
+    ///
+    /// # Errors
+    /// Fails if the target has changed, been bound to a goal, or is no longer
+    /// visible in its original tenant.
+    pub fn validate_snapshot(&self, plan: &Plan) -> Result<(), String> {
+        self.validate_descriptor()?;
+        if plan.goal_id.is_some() || plan.tenant != self.tenant {
+            return Err("plan-only target is no longer unbound in its admitted tenant".into());
+        }
+        let baseline = AdmittedPlanBaseline::capture(plan).map_err(|error| error.to_string())?;
+        if baseline != self.admitted_plan {
+            return Err("plan changed after approval; approve its current revision".into());
+        }
+        Ok(())
+    }
+}
+
+/// Decoded target of a durable WorkDriver job. Existing goal and goal-plus-plan
+/// jobs continue to use their original payload without a `target` field.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum WorkDriverRunInput {
+    Goal(WorkDriverJobInput),
+    Plan(WorkDriverPlanJobInput),
+}
+
+impl WorkDriverRunInput {
+    /// Decodes the legacy goal input or the explicit plan-only target.
+    ///
+    /// # Errors
+    /// Returns invalid data for a malformed payload, wrong job kind, or a
+    /// plan descriptor whose ownership differs from the admitted job.
+    pub fn from_job(record: &StoredJob) -> io::Result<Self> {
+        if record.input.get("target").is_none() {
+            return WorkDriverJobInput::from_job(record).map(Self::Goal);
+        }
+        if !is_work_driver_job(record) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a WorkDriver job",
+            ));
+        }
+        let input: WorkDriverPlanJobInput = serde_json::from_value(record.input.clone())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        input.validate_descriptor()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if input.tenant.as_ref().is_some_and(|tenant| tenant != record.scope.tenant())
+            || !matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == &input.requested_by)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "plan-only job scope mismatch",
+            ));
+        }
+        Ok(Self::Plan(input))
+    }
 }
 
 fn deserialize_prerequisites<'de, D>(
@@ -574,6 +687,14 @@ pub struct WorkDriverUsage {
     pub iterations_without_progress: u32,
 }
 
+/// Evidence-backed plan work verified during this particular WorkDriver job.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkDriverPlanProgress {
+    #[serde(default)]
+    pub verified_nodes: BTreeSet<TaskId>,
+}
+
 /// Round state of a WorkDriver job (state sidecar, written by the job worker).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkDriverState {
@@ -606,6 +727,9 @@ pub struct WorkDriverState {
     /// Rationale lines of the latest driver decision.
     #[serde(default)]
     pub last_rationale: Vec<String>,
+    /// Verification of independent plan work. Goal runs and old sidecars omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_progress: Option<WorkDriverPlanProgress>,
     /// When the worker last wrote this state.
     pub updated_at: Timestamp,
 }
@@ -1043,7 +1167,7 @@ fn widening(field: &str, value: impl std::fmt::Display, limit: impl std::fmt::Di
 /// - [`OpError::Execution`]: store failures, an already active run.
 #[operation(
     name = "work_driver.enqueue",
-    summary = "Startet einen dauerhaften WorkDriver-Lauf auf dem aktiven Ziel (nur Orchestratoren mit [work_driver]).",
+    summary = "Startet einen dauerhaften WorkDriver-Lauf für das aktive Ziel oder einen eigenständigen Plan.",
     domain = "execution",
     permission = "operator",
     model_tool(approval = "always"),
@@ -1064,17 +1188,6 @@ async fn work_driver_enqueue(
         )
     })?;
 
-    let goal_id = args
-        .goal_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| OpError::InvalidArguments("goal_id is required".to_owned()))?
-        .to_owned();
-    let requested_plan = match args.plan_id.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => Some(crate::plan::parse_plan_id(raw)?),
-        _ => None,
-    };
     let spec = narrow_spec(&caller.spec, &args.overrides.unwrap_or_default())?;
 
     let jobs = ctx
@@ -1086,6 +1199,26 @@ async fn work_driver_enqueue(
             "goal tooling is not usable ({error}); enable it with `[tools.plan] enabled = true`"
         ))
     })?;
+    let principal = crate::plan::require_principal(ctx)?;
+    if let Some(target) = args.plan_target {
+        if args.goal_id.is_some() || args.expected_goal_revision.is_some() || args.plan_id.is_some() {
+            return Err(OpError::InvalidArguments(
+                "plan_target cannot be combined with goal_id, expected_goal_revision or plan_id".to_owned(),
+            ));
+        }
+        return admit_plan_only(ctx, jobs, caller, principal, spec, target, args.frozen_scope);
+    }
+    let goal_id = args
+        .goal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| OpError::InvalidArguments("goal_id or plan_target is required".to_owned()))?
+        .to_owned();
+    let requested_plan = match args.plan_id.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(crate::plan::parse_plan_id(raw)?),
+        _ => None,
+    };
     let goals_handle = harw_operations::require_service!(ctx.goal_store(), "Goal-Store");
     // H12: a scoped caller only sees goals of its own tenant; a foreign
     // goal behaves like "no goal" (same error as an unknown goal id), same
@@ -1093,7 +1226,6 @@ async fn work_driver_enqueue(
     // seeing untenanted goals unchanged.
     let scoped = ScopedGoalStore::new(goals_handle.as_ref(), ctx.tenant().cloned());
     let goals: &dyn GoalStore = &scoped;
-    let principal = crate::plan::require_principal(ctx)?;
 
     // ── Goal: current, matching, Active ──────────────────────────────────────
     let goal = match goals.current() {
@@ -1161,6 +1293,11 @@ async fn work_driver_enqueue(
     // advisory and cannot identify the snapshot that was actually admitted.
     let mut prerequisites = None;
     let admitted_plan = if let Some(selected) = plan_id.as_deref() {
+        if active_run_for_plan(ctx, jobs, selected, true)?.is_some() {
+            return Err(OpError::Execution(
+                "selected plan already has an active independent WorkDriver run".to_owned(),
+            ));
+        }
         let handle = ctx
             .plan_store()
             .ok_or_else(|| OpError::NotAvailable("plan store is not configured".to_owned()))?;
@@ -1233,7 +1370,7 @@ async fn work_driver_enqueue(
     input
         .validate_prerequisites_binding()
         .map_err(OpError::InvalidArguments)?;
-    let mut record = admission_record(ctx, principal, &input)?;
+    let mut record = admission_record(ctx, principal, &input.spec, &input)?;
     if let Some(revision) = args.expected_goal_revision {
         let current = goals
             .current()
@@ -1268,6 +1405,150 @@ async fn work_driver_enqueue(
     })
 }
 
+fn admit_plan_only(
+    ctx: &OpContext,
+    jobs: &JobStore,
+    caller: &WorkDriverCaller,
+    principal: &Principal,
+    spec: WorkDriverSpec,
+    mut target: WorkDriverPlanTarget,
+    frozen_scope: Option<FrozenPlanScope>,
+) -> Result<OpOutput, OpError> {
+    target.plan_id = crate::plan::parse_plan_id(target.plan_id.trim())?.as_str().to_owned();
+    let frozen_scope = frozen_scope.ok_or_else(|| {
+        OpError::InvalidArguments(
+            "plan_target requires frozen_scope for the approved plan revision".to_owned(),
+        )
+    })?;
+    if frozen_scope.plan_revision != target.plan_revision {
+        return Err(OpError::InvalidArguments(
+            "plan_target and frozen_scope revisions differ".to_owned(),
+        ));
+    }
+    let plans = harw_operations::require_service!(ctx.plan_store(), "Plan-Store");
+    let plans = ScopedPlanStore::new(plans.as_ref(), ctx.tenant().cloned());
+    let plan = plans
+        .current()
+        .map_err(|error| OpError::Execution(format!("plan store: {error}")))?;
+    if plan.id.as_str() != target.plan_id
+        || plan.revision.value() != target.plan_revision
+        || !plan_is_unbound(ctx, &plan)?
+    {
+        return Err(OpError::InvalidArguments(
+            "selected plan changed after approval or is bound to an active goal".to_owned(),
+        ));
+    }
+    if !plan_has_authorized_work(ctx, &plan) {
+        return Err(OpError::InvalidArguments(
+            "selected plan has no eligible Ready work inside the inherited write scope".to_owned(),
+        ));
+    }
+    if active_run_for_plan(ctx, jobs, &target.plan_id, false)?.is_some() {
+        return Err(OpError::Execution(
+            "selected plan already has an active WorkDriver run".to_owned(),
+        ));
+    }
+    let input = WorkDriverPlanJobInput {
+        schema_version: WORK_DRIVER_INPUT_SCHEMA_VERSION,
+        admitted_plan: AdmittedPlanBaseline::capture(&plan)
+            .map_err(|error| OpError::Execution(format!("plan baseline: {error}")))?,
+        target,
+        frozen_scope,
+        orchestrator_role: caller.role.clone(),
+        requested_by: principal.id().to_owned(),
+        spec,
+        tenant: plan.tenant.clone(),
+    };
+    let mut record = admission_record(ctx, principal, &input.spec, &input)?;
+    let id = plan_proposal_id(ctx.sandbox().workspace(), &input.target)?;
+    record.job.id = id.clone();
+    let current = plans
+        .current()
+        .map_err(|error| OpError::Execution(format!("plan store: {error}")))?;
+    input.validate_snapshot(&current).map_err(OpError::InvalidArguments)?;
+    if !plan_is_unbound(ctx, &current)? {
+        return Err(OpError::InvalidArguments(
+            "plan was bound to a goal before admission".to_owned(),
+        ));
+    }
+    jobs.admit(&record).map_err(|error| {
+        OpError::Execution(format!("could not admit the work_driver job: {error}"))
+    })?;
+    Ok(OpOutput {
+        text: format!(
+            "WorkDriver job {id} admitted for plan `{}` revision {}. Observe it with work_driver.status.",
+            input.target.plan_id, input.target.plan_revision,
+        ),
+        data: Some(serde_json::json!({
+            "job_id": id.as_str(),
+            "kind": WORK_DRIVER_JOB_KIND,
+            "input": &input,
+        })),
+    })
+}
+
+fn plan_is_unbound(ctx: &OpContext, plan: &Plan) -> Result<bool, OpError> {
+    if plan.goal_id.is_some()
+        || plan
+            .tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant != ctx.sandbox().workspace().tenant())
+    {
+        return Ok(false);
+    }
+    let goals = harw_operations::require_service!(ctx.goal_store(), "Goal-Store");
+    let goals = ScopedGoalStore::new(goals.as_ref(), ctx.tenant().cloned());
+    match goals.current() {
+        Ok(goal) => Ok(goal.status != GoalStatus::Active || goal.plan_id.as_ref() != Some(&plan.id)),
+        Err(PlanError::GoalNotFound) => Ok(true),
+        Err(error) => Err(OpError::Execution(format!("goal store: {error}"))),
+    }
+}
+
+/// Selects eligible plan-only starting nodes whose dependencies are satisfied
+/// in the original snapshot. Draft nodes still need the normal transition to Ready.
+#[must_use]
+pub fn work_driver_plan_only_ready_nodes(plan: &Plan) -> Vec<&PlanNode> {
+    harw_plan::graph::ready_nodes(plan)
+        .into_iter()
+        .filter(|node| work_driver_plan_only_node_supported(node))
+        .collect()
+}
+
+/// Checks whether a node can be handled without a goal or workspace-wide writes.
+/// The caller checks dependencies and its inherited authority independently.
+#[must_use]
+pub fn work_driver_plan_only_node_supported(node: &PlanNode) -> bool {
+    node.status == PlanNodeStatus::Ready
+        && node.assignment.is_none()
+        && matches!(node.kind, PlanNodeKind::Coding | PlanNodeKind::Integration | PlanNodeKind::Docs)
+        && !node.write_scope.is_empty()
+        && node.write_scope.iter().all(|scope| matches!(scope, PathOrSymbol::Path(_)))
+        && node_write_scope(node).is_some()
+}
+
+fn node_write_scope(node: &PlanNode) -> Option<FileWriteScope> {
+    FileWriteScope::exact_files(node.write_scope.iter().map(PathOrSymbol::as_str)).ok()
+}
+
+fn plan_has_authorized_work(ctx: &OpContext, plan: &Plan) -> bool {
+    let sandbox = ctx.sandbox();
+    sandbox.permissions().contains(Permission::WriteWorkspace)
+        && work_driver_plan_only_ready_nodes(plan).into_iter().any(|node| {
+            node_write_scope(node).is_some_and(|scope| scope.is_subset_of(sandbox.write_scope()))
+        })
+}
+
+fn plan_proposal_id(
+    workspace: &WorkspaceBinding,
+    target: &WorkDriverPlanTarget,
+) -> Result<WorkId, OpError> {
+    let mut bytes = b"harw/work-driver/approved-plan-proposal/v1\0".to_vec();
+    serde_json::to_writer(&mut bytes, &(workspace.tenant(), workspace.workspace(), target))
+        .map_err(|error| OpError::Execution(error.to_string()))?;
+    Ok(WorkId::from_str(format!("work-driver-{}", harw_types::ContentDigest::of(&bytes))))
+}
+
 /// Read-only snapshot for an operator approval request. The executor checks
 /// the same goal and plan revisions again after the operator's response.
 #[derive(Debug)]
@@ -1276,23 +1557,29 @@ pub struct WorkDriverProposal {
     pub arguments: serde_json::Value,
 }
 
-/// Looks for a startable goal in the trusted root's planning stores.
-/// Blocking store reads must run off the UI thread.
+/// Looks for startable goal and independent plan targets in the trusted root's
+/// planning stores. Blocking store reads must run off the UI thread.
 ///
 /// # Errors
-/// Returns storage failures and invalid context errors. A disabled tool, a
-/// missing goal or a pending binding yields no proposal.
-pub fn proposed_start(ctx: &OpContext) -> Result<Option<WorkDriverProposal>, OpError> {
+/// Returns storage failures and invalid context errors.
+pub fn proposed_starts(ctx: &OpContext) -> Result<Vec<WorkDriverProposal>, OpError> {
     if !ctx.plan_config().is_some_and(|config| config.require_enabled().is_ok())
         || ctx.service::<Arc<WorkDriverCaller>>().is_none()
     {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let principal = crate::plan::require_principal(ctx)?;
     if principal.kind() != PrincipalKind::Human || principal.tier() < harw_types::PermissionTier::Operator {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let Some(jobs) = ctx.service::<Arc<JobStore>>() else { return Ok(None) };
+    let Some(jobs) = ctx.service::<Arc<JobStore>>() else { return Ok(Vec::new()) };
+    Ok([proposed_goal_start(ctx, jobs)?, proposed_plan_start(ctx, jobs)?]
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+fn proposed_goal_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDriverProposal>, OpError> {
     let Some(goals) = ctx.goal_store() else { return Ok(None) };
     let goals = ScopedGoalStore::new(goals.as_ref(), ctx.tenant().cloned());
     let goal = match goals.current() {
@@ -1320,6 +1607,7 @@ pub fn proposed_start(ctx: &OpContext) -> Result<Option<WorkDriverProposal>, OpE
                 || goal.plan_revision != Some(plan.revision)
                 || plan.goal_id.as_deref().is_some_and(|id| id != goal.id.as_str())
                 || harw_plan::graph::ready_nodes(&plan).is_empty()
+                || active_run_for_plan(ctx, jobs, id.as_str(), true)?.is_some()
             {
                 return Ok(None);
             }
@@ -1351,6 +1639,43 @@ pub fn proposed_start(ctx: &OpContext) -> Result<Option<WorkDriverProposal>, OpE
     }))
 }
 
+fn proposed_plan_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDriverProposal>, OpError> {
+    let Some(plans) = ctx.plan_store() else { return Ok(None) };
+    let plans = ScopedPlanStore::new(plans.as_ref(), ctx.tenant().cloned());
+    let plan = match plans.current() {
+        Ok(plan) => plan,
+        Err(PlanError::PlanNotFound) => return Ok(None),
+        Err(error) => return Err(OpError::Execution(format!("plan store: {error}"))),
+    };
+    if !plan_is_unbound(ctx, &plan)?
+        || !plan_has_authorized_work(ctx, &plan)
+        || active_run_for_plan(ctx, jobs, plan.id.as_str(), false)?.is_some()
+    {
+        return Ok(None);
+    }
+    let target = WorkDriverPlanTarget {
+        plan_id: plan.id.as_str().to_owned(),
+        plan_revision: plan.revision.value(),
+    };
+    let id = plan_proposal_id(ctx.sandbox().workspace(), &target)?;
+    match jobs.get(&id) {
+        Ok(_) => return Ok(None),
+        Err(SessionStoreError::JobNotFound { .. }) => {}
+        Err(error) => return Err(OpError::Execution(error.to_string())),
+    }
+    let scope = FrozenPlanScope {
+        plan_revision: target.plan_revision,
+        scope_summary: format!(
+            "Ready work in independent plan {} at revision {}",
+            target.plan_id, target.plan_revision,
+        ),
+    };
+    Ok(Some(WorkDriverProposal {
+        id,
+        arguments: serde_json::json!({ "plan_target": target, "frozen_scope": scope }),
+    }))
+}
+
 fn proposal_id(
     workspace: &WorkspaceBinding,
     goal_id: &str,
@@ -1373,14 +1698,13 @@ fn proposal_id(
 fn admission_record(
     ctx: &OpContext,
     principal: &Principal,
-    input: &WorkDriverJobInput,
+    spec: &WorkDriverSpec,
+    input: &impl Serialize,
 ) -> Result<StoredJob, OpError> {
     let now = Timestamp::now();
     let budget = Budget {
-        max_tokens: input.spec.token_budget,
-        max_wall: input
-            .spec
-            .wall_budget_secs
+        max_tokens: spec.token_budget,
+        max_wall: spec.wall_budget_secs
             .map(|secs| SignedDuration::from_secs(i64::try_from(secs).unwrap_or(i64::MAX))),
         max_tool_calls: None,
     };
@@ -1437,6 +1761,34 @@ fn active_run_for_goal(
     jobs: &JobStore,
     goal_id: &str,
 ) -> Result<Option<WorkId>, OpError> {
+    active_work_driver(ctx, jobs, |record| {
+        record.input.get("goal_id").and_then(serde_json::Value::as_str) == Some(goal_id)
+    })
+}
+
+fn active_run_for_plan(
+    ctx: &OpContext,
+    jobs: &JobStore,
+    plan_id: &str,
+    independent_only: bool,
+) -> Result<Option<WorkId>, OpError> {
+    let workspace = ctx.sandbox().workspace();
+    active_work_driver(ctx, jobs, |record| {
+        record.scope.tenant() == workspace.tenant()
+            && record.scope.workspace() == workspace.workspace()
+            && (record.input.pointer("/target/plan_id").and_then(serde_json::Value::as_str)
+                == Some(plan_id)
+                || (!independent_only
+                    && record.input.get("plan_id").and_then(serde_json::Value::as_str)
+                        == Some(plan_id)))
+    })
+}
+
+fn active_work_driver(
+    ctx: &OpContext,
+    jobs: &JobStore,
+    matches: impl Fn(&StoredJob) -> bool,
+) -> Result<Option<WorkId>, OpError> {
     let mut query = JobListQuery {
         states: Some(vec![
             JobState::Pending,
@@ -1453,13 +1805,8 @@ fn active_run_for_goal(
             .list(&query)
             .map_err(|error| OpError::Execution(format!("could not list jobs: {error}")))?;
         for record in &page.jobs {
-            let same_goal = record
-                .input
-                .get("goal_id")
-                .and_then(serde_json::Value::as_str)
-                == Some(goal_id);
             let visible = crate::job_tenant::admits_job(ctx, record);
-            if is_work_driver_job(record) && same_goal && visible {
+            if is_work_driver_job(record) && visible && matches(record) {
                 return Ok(Some(record.job.id.clone()));
             }
         }
@@ -1664,7 +2011,7 @@ async fn work_driver_status(
         .service::<Arc<JobStore>>()
         .ok_or_else(|| OpError::NotAvailable("durable job store is not configured".to_owned()))?;
     let record = load_driver_job(ctx, jobs, args.job_id.as_deref())?;
-    let input = WorkDriverJobInput::from_job(&record).ok();
+    let input = WorkDriverRunInput::from_job(&record).ok();
     let state = read_state_sidecar(jobs, &record.job.id).map_err(|error| {
         OpError::Execution(format!(
             "could not read the work_driver state of `{}`: {error}",
@@ -1676,7 +2023,7 @@ async fn work_driver_status(
 
 fn render_status(
     record: &StoredJob,
-    input: Option<&WorkDriverJobInput>,
+    input: Option<&WorkDriverRunInput>,
     state: Option<&WorkDriverState>,
 ) -> OpOutput {
     let mut lines = vec![format!(
@@ -1684,18 +2031,23 @@ fn render_status(
         record.job.id, record.job.state
     )];
     if let Some(input) = input {
+        let (target, role, spec) = match input {
+            WorkDriverRunInput::Goal(input) => (
+                format!("goal `{}`{}", input.goal_id, input.plan_id.as_deref()
+                    .map(|plan| format!(" (plan `{plan}`)"))
+                    .unwrap_or_default()),
+                &input.orchestrator_role,
+                &input.spec,
+            ),
+            WorkDriverRunInput::Plan(input) => (
+                format!("plan `{}` revision {}", input.target.plan_id, input.target.plan_revision),
+                &input.orchestrator_role,
+                &input.spec,
+            ),
+        };
         lines.push(format!(
-            "goal `{}`{}, orchestrator `{}`, limits: {} rounds, {} parallel, {} attempts/worker",
-            input.goal_id,
-            input
-                .plan_id
-                .as_deref()
-                .map(|plan| format!(" (plan `{plan}`)"))
-                .unwrap_or_default(),
-            input.orchestrator_role,
-            input.spec.max_iterations,
-            input.spec.max_parallel_workers,
-            input.spec.max_attempts_per_worker,
+            "{target}, orchestrator `{role}`, limits: {} rounds, {} parallel, {} attempts/worker",
+            spec.max_iterations, spec.max_parallel_workers, spec.max_attempts_per_worker,
         ));
     }
     let cache_hit_ratio = state.and_then(|state| {
@@ -1708,6 +2060,9 @@ fn render_status(
         None => lines.push("no driver round recorded yet".to_owned()),
         Some(state) => {
             lines.push(format!("iteration {}", state.iteration));
+            if let Some(progress) = &state.plan_progress {
+                lines.push(format!("verified plan nodes: {}", progress.verified_nodes.len()));
+            }
             lines.push(format!("workers ({}):", state.workers.len()));
             for worker in &state.workers {
                 let outcome = worker.last_result.as_ref().map_or_else(
@@ -1751,7 +2106,7 @@ fn render_status(
             }
         }
     }
-    let data = serde_json::json!({
+    let mut data = serde_json::json!({
         "job_id": record.job.id.as_str(),
         "job_state": record.job.state,
         "input": input,
@@ -1768,6 +2123,9 @@ fn render_status(
         "last_judge": state.and_then(|state| state.last_judge.as_ref()),
         "updated_at": state.map(|state| state.updated_at),
     });
+    if let Some(progress) = state.and_then(|state| state.plan_progress.as_ref()) {
+        data["plan_progress"] = serde_json::json!(progress);
+    }
     OpOutput {
         text: lines.join("\n"),
         data: Some(data),
@@ -2805,6 +3163,7 @@ judge_role = "critic"
                 missing: vec!["x".to_owned()],
             }),
             last_rationale: Vec::new(),
+            plan_progress: None,
             updated_at: Timestamp::now(),
         };
         write_state_sidecar(
@@ -2945,6 +3304,7 @@ judge_role = "critic"
             rate_limited: 3,
             last_judge: None,
             last_rationale: Vec::new(),
+            plan_progress: None,
             updated_at: Timestamp::now(),
         };
         let mut value = serde_json::to_value(&full).map_err(ctx("serialize"))?;
