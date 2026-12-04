@@ -254,6 +254,9 @@ pub struct WorkDriverEnqueueArgs {
     /// Id of the goal to drive; must be the current, `Active` goal.
     #[serde(default)]
     pub goal_id: Option<String>,
+    /// If supplied, start only the goal revision shown during approval.
+    #[serde(default)]
+    pub expected_goal_revision: Option<u64>,
     /// Plan to drive against; defaults to the plan bound to the goal.
     #[serde(default)]
     pub plan_id: Option<String>,
@@ -325,6 +328,10 @@ impl harw_operations::OpArgsSchema for WorkDriverEnqueueArgs {
             "Starts a durable WorkDriver run on the current, active goal. Returns the job id.",
             vec![
                 ("goal_id", string_schema("Id of the active goal to drive.")),
+                (
+                    "expected_goal_revision",
+                    integer_schema("Exact goal revision shown during approval."),
+                ),
                 (
                     "plan_id",
                     string_schema("Plan to drive against; default: the goal's bound plan."),
@@ -1110,6 +1117,22 @@ async fn work_driver_enqueue(
             goal.status
         )));
     }
+    if let Some(expected) = args.expected_goal_revision {
+        if goal.revision != expected
+            || goal.tenant.as_ref().is_some_and(|tenant| tenant != ctx.sandbox().workspace().tenant())
+        {
+            return Err(OpError::InvalidArguments(
+                "goal revision changed after approval; review the current goal".to_owned(),
+            ));
+        }
+        if requested_plan.as_ref() != goal.plan_id.as_ref()
+            || requested_plan.is_some() != args.frozen_scope.is_some()
+        {
+            return Err(OpError::InvalidArguments(
+                "goal's approved plan binding changed; review its current binding".to_owned(),
+            ));
+        }
+    }
     let plan_id = match (requested_plan, goal.plan_id.as_ref()) {
         (Some(requested), Some(bound)) if requested.as_str() != bound.as_str() => {
             return Err(OpError::InvalidArguments(format!(
@@ -1210,7 +1233,22 @@ async fn work_driver_enqueue(
     input
         .validate_prerequisites_binding()
         .map_err(OpError::InvalidArguments)?;
-    let record = admission_record(ctx, principal, &input)?;
+    let mut record = admission_record(ctx, principal, &input)?;
+    if let Some(revision) = args.expected_goal_revision {
+        let current = goals
+            .current()
+            .map_err(|error| OpError::Execution(error.to_string()))?;
+        if current.id != goal.id
+            || current.revision != revision
+            || current.status != GoalStatus::Active
+        {
+            return Err(OpError::InvalidArguments(
+                "goal changed before admission; review the current goal".to_owned(),
+            ));
+        }
+        let plan = input.plan_id.as_deref().zip(input.plan_revision);
+        record.job.id = proposal_id(ctx.sandbox().workspace(), &goal_id, revision, plan)?;
+    }
     let work_id = record.job.id.clone();
     jobs.admit(&record).map_err(|error| {
         OpError::Execution(format!("could not admit the work_driver job: {error}"))
@@ -1228,6 +1266,107 @@ async fn work_driver_enqueue(
             "input": &input,
         })),
     })
+}
+
+/// Read-only snapshot for an operator approval request. The executor checks
+/// the same goal and plan revisions again after the operator's response.
+#[derive(Debug)]
+pub struct WorkDriverProposal {
+    pub id: WorkId,
+    pub arguments: serde_json::Value,
+}
+
+/// Looks for a startable goal in the trusted root's planning stores.
+/// Blocking store reads must run off the UI thread.
+///
+/// # Errors
+/// Returns storage failures and invalid context errors. A disabled tool, a
+/// missing goal or a pending binding yields no proposal.
+pub fn proposed_start(ctx: &OpContext) -> Result<Option<WorkDriverProposal>, OpError> {
+    if !ctx.plan_config().is_some_and(|config| config.require_enabled().is_ok())
+        || ctx.service::<Arc<WorkDriverCaller>>().is_none()
+    {
+        return Ok(None);
+    }
+    let principal = crate::plan::require_principal(ctx)?;
+    if principal.kind() != PrincipalKind::Human || principal.tier() < harw_types::PermissionTier::Operator {
+        return Ok(None);
+    }
+    let Some(jobs) = ctx.service::<Arc<JobStore>>() else { return Ok(None) };
+    let Some(goals) = ctx.goal_store() else { return Ok(None) };
+    let goals = ScopedGoalStore::new(goals.as_ref(), ctx.tenant().cloned());
+    let goal = match goals.current() {
+        Ok(goal) if goal.status == GoalStatus::Active => goal,
+        Ok(_) | Err(PlanError::GoalNotFound) => return Ok(None),
+        Err(error) => return Err(OpError::Execution(error.to_string())),
+    };
+    let workspace = ctx.sandbox().workspace();
+    if goal.tenant.as_ref().is_some_and(|tenant| tenant != workspace.tenant()) {
+        return Ok(None);
+    }
+    let plan_revision = match &goal.plan_id {
+        None if goal.acceptance_criteria.is_empty() => return Ok(None),
+        None => None,
+        Some(id) => {
+            let Some(plans) = ctx.plan_store() else { return Ok(None) };
+            let plans = ScopedPlanStore::new(plans.as_ref(), ctx.tenant().cloned());
+            let plan = match plans.current() {
+                Ok(plan) => plan,
+                Err(PlanError::PlanNotFound) => return Ok(None),
+                Err(error) => return Err(OpError::Execution(error.to_string())),
+            };
+            if plan.id != *id
+                || plan.tenant.as_ref().is_some_and(|tenant| tenant != workspace.tenant())
+                || goal.plan_revision != Some(plan.revision)
+                || plan.goal_id.as_deref().is_some_and(|id| id != goal.id.as_str())
+                || harw_plan::graph::ready_nodes(&plan).is_empty()
+            {
+                return Ok(None);
+            }
+            Some(plan.revision.value())
+        }
+    };
+    let plan = goal.plan_id.as_ref().map(|plan| plan.as_str()).zip(plan_revision);
+    let id = proposal_id(workspace, goal.id.as_str(), goal.revision, plan)?;
+    match jobs.get(&id) {
+        Ok(_) => return Ok(None),
+        Err(SessionStoreError::JobNotFound { .. }) => {}
+        Err(error) => return Err(OpError::Execution(error.to_string())),
+    }
+    if active_run_for_goal(ctx, jobs, goal.id.as_str())?.is_some() {
+        return Ok(None);
+    }
+    let frozen_scope = plan.map(|(plan_id, plan_revision)| FrozenPlanScope {
+        plan_revision,
+        scope_summary: format!("Ready work in plan {plan_id} at revision {plan_revision}"),
+    });
+    Ok(Some(WorkDriverProposal {
+        id,
+        arguments: serde_json::json!({
+            "goal_id": goal.id.as_str(),
+            "expected_goal_revision": goal.revision,
+            "plan_id": plan.map(|(id, _)| id),
+            "frozen_scope": frozen_scope,
+        }),
+    }))
+}
+
+fn proposal_id(
+    workspace: &WorkspaceBinding,
+    goal_id: &str,
+    revision: u64,
+    plan: Option<(&str, u64)>,
+) -> Result<WorkId, OpError> {
+    let mut bytes = b"harw/work-driver/approved-proposal/v1\0".to_vec();
+    serde_json::to_writer(
+        &mut bytes,
+        &(workspace.tenant(), workspace.workspace(), goal_id, revision, plan),
+    )
+    .map_err(|error| OpError::Execution(error.to_string()))?;
+    Ok(WorkId::from_str(format!(
+        "work-driver-{}",
+        harw_types::ContentDigest::of(&bytes),
+    )))
 }
 
 /// Builds the `Ready` job record for `input`.

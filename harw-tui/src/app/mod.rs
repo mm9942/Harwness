@@ -176,6 +176,7 @@ mod render;
 // Plan R9, Teil F: Hintergrund-Jobs (Jobs-Gruppe, Notizen an die Wurzel,
 // Beenden-Dialog).
 pub(crate) mod jobs_glue;
+mod work_driver_start;
 // PL-97 M3: Aktivitäts-Reducer (PL-71) hinter den Werkzeugzellen —
 // Gruppierung, Job-Lebenszyklus, Fehlschlag-Bursts für Finished / Failed.
 pub(crate) mod activity_glue;
@@ -2845,6 +2846,7 @@ pub(crate) async fn run_loop(
 
     let mut spinner = Spinner::new();
     let mut provider_error_streak = 0_u32;
+    let mut work_driver_start = work_driver_start::StartState::default();
     // Ein fertiger Busy-Auftrag weckt die Schleife über einen Frame, auch
     // wenn sein Turn schon vorbei ist (Runde 4, Teil H).
     app.busy_jobs.set_waker(frame_req.clone());
@@ -2942,7 +2944,14 @@ pub(crate) async fn run_loop(
 
         // Eine während des vorherigen Turns abgeschickte Eingabe hat Vorrang.
         // Sie passiert denselben Pfad wie eine frische `HarwEvent::Submit`.
-        let mut submitted: Option<String> = app.pending_turns.pop_front();
+        if work_driver_start.poll(app, gateway, approval_driver.handler()).await {
+            frame_req.schedule_frame();
+        }
+        let mut submitted: Option<String> = if work_driver_start.is_open() {
+            None
+        } else {
+            app.pending_turns.pop_front()
+        };
         // Runde 6, Teil B: fertige `!`-Befehle (Host) anzeigen und erst
         // jetzt, nach ihrem Ende, den Folge-Turn einreihen.
         if operator_shell::poll_idle(app, &mut submitted) {
@@ -2950,7 +2959,11 @@ pub(crate) async fn run_loop(
         }
         // Runde 5, Teil K: im Leerlauf startet eine Hintergrund-Meldung
         // selbst einen UIA-Turn.
-        if submitted.is_none() {
+        if work_driver_start.is_open() {
+            if let Some(text) = submitted.take() {
+                app.pending_turns.push_front(text);
+            }
+        } else if submitted.is_none() {
             submitted = background_agents::take_auto_turn(app);
         }
 
@@ -2967,12 +2980,19 @@ pub(crate) async fn run_loop(
             // Laufzeit/Fortschritt, solange Jobs laufen.
             let jobs_wake = jobs_glue::waker(app);
             let jobs_tick = jobs_glue::needs_refresh(app);
+            let work_driver_tick = work_driver_start.is_open();
             // PL-100 Phase 4 (B22): Wecker zum Ablauf einer gespeicherten
             // Host-Arbeitsphase (Restlaufzeit, höchstens alle 30 s).
             let host_lease_wake = app.host_lease_poll_delay();
             tokio::select! {
                 maybe_tev = async { match app.deferred_input.pop_front() { Some(event) => Some(event), None => tui_rx.recv().await } } => {
                     let Some(tev) = maybe_tev else { return Ok(TuiRunOutcome::Quit) };
+                    if let TuiEvent::Key(key) = &tev
+                        && work_driver_start.route_key(app, gateway, *key).await
+                    {
+                        frame_req.schedule_frame();
+                        continue;
+                    }
 
                     // Abgelaufenen Beenden-Hinweis verwerfen.
                     if let Some(arm) = app.pending_quit
@@ -3054,7 +3074,7 @@ pub(crate) async fn run_loop(
                         }
                     }
                 }
-                maybe_hev = harw_rx.recv() => {
+                maybe_hev = harw_rx.recv(), if !work_driver_start.is_open() => {
                     let Some(hev) = maybe_hev else { return Ok(TuiRunOutcome::Quit) };
                     match hev {
                         // Runde 5, Teil K: bei laufenden Hintergrund-Agenten
@@ -3461,6 +3481,11 @@ pub(crate) async fn run_loop(
                 // holt es ab (und startet beim Ende ggf. den Auto-Turn).
                 _ = jobs_glue::wait_for_event(jobs_wake) => {
                     frame_req.schedule_frame();
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)), if work_driver_tick => {
+                    if work_driver_start.is_open() {
+                        frame_req.schedule_frame();
+                    }
                 }
                 _ = tokio::time::sleep(jobs_glue::JOBS_REFRESH_INTERVAL), if jobs_tick => {
                     if jobs_glue::refresh(app, true) {

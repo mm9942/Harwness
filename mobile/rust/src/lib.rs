@@ -75,6 +75,10 @@ mod vision_admission;
 #[cfg(test)]
 mod vision_batch;
 
+pub use dod::{
+    MobileDodDefenseAction, MobileDodDefenseAudit, MobileDodDefenseAuditRow,
+    MobileDodDefenseAuditState, MobileDodDefenseOutcome,
+};
 pub use chatgpt_local::{ChatgptLocal, ChatgptLocalStatus};
 pub use claude_local::{ClaudeLocal, ClaudeLocalStatus};
 pub use codex_local::{CodexLocal, CodexLocalStatus, CodexSignInStart};
@@ -85,10 +89,6 @@ pub use core::cloud_assistant::{
 };
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
 pub use core::MobileCore;
-pub use dod::{
-    MobileDodDefenseAction, MobileDodDefenseAudit, MobileDodDefenseAuditRow,
-    MobileDodDefenseAuditState, MobileDodDefenseOutcome,
-};
 pub use dod::{MobileDodDispatchEvent, MobileDodJournal, MobileDodJournalCursor, MobileDodAnswer, MobileDodAnswerRequest, MobileDodAnswerReceipt, MobileDodDisposition, MobileDodInbox, MobileDodQuestion, MobileDodTicket, MobileDodCursor, MobileDodFeedPage, MobileDodFeedRequest, MobileDodFinding, MobileDodProbeCounters, MobileDodSensor, MobileDodSnapshot, MobileDodVerdict, MobileDodVerdictPage};
 pub use core::cloud_files::{CloudBrowseError, MobileFileBlock, MobileFileDownload, MobileFileEntry, MobileFileExport, MobileFilePage, MobileFileSource};
 pub use core::chat_files::{MobileChatFile, MobileChatFileScope, MobileStagedChatFile};
