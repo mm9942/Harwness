@@ -57,7 +57,6 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -499,6 +498,7 @@ impl ChannelLiveness {
 
 /// An upgraded, hello-completed connection. Owned by [`crate::RemotePort`].
 pub struct RemoteConnection {
+    lifetime: Option<ChannelLiveness>,
     shared: Arc<Shared>,
     out: mpsc::Sender<RequestEnvelope>,
     hello: HelloAck,
@@ -508,8 +508,7 @@ pub struct RemoteConnection {
     offered_direct_owner_status: bool,
     offered_onion_files: bool,
     max_message_bytes: usize,
-    lifetime: Option<ChannelLiveness>,
-    driver: AbortHandle,
+    driver: tokio::task::AbortHandle,
 }
 
 impl fmt::Debug for RemoteConnection {
@@ -588,6 +587,12 @@ impl RemoteConnection {
             Some(error) => Err(error.clone()),
             None => Ok(()),
         }
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn abort_transport(&self, error: &PortError) {
+        self.shared.finish(error);
+        self.driver.abort();
     }
 
     /// Cursor to resume `session` from, if one was recorded (h19: the
@@ -706,9 +711,9 @@ where
 
     let offered_onion_files = pinned_onion && authenticated_node.is_some()
         && options.features.iter().any(|f| f == features::CLOUD_FILES_V1);
-    let task_shared = Arc::clone(&shared);
     let task_lifetime = lifetime.clone();
-    let supervisor = AbortOnDropHandle::new(tokio::spawn(async move {
+    let task_shared = Arc::clone(&shared);
+    let task = tokio::spawn(async move {
         let reader = async {
             loop {
                 let Some(item) = stream.next().await else {
@@ -801,9 +806,11 @@ where
             end = writer => end,
         };
         task_shared.finish(&end);
-    }));
+    });
+    let supervisor = AbortOnDropHandle::new(task);
 
     let mut connection = RemoteConnection {
+        lifetime,
         shared,
         out,
         hello: HelloAck {
@@ -818,7 +825,6 @@ where
             feature == features::DIRECT_OWNER_STATUS_V1
         }),
         max_message_bytes: limits.max_message_bytes,
-        lifetime,
         driver: supervisor.abort_handle(),
     };
     let params = HelloParams {
@@ -996,9 +1002,26 @@ pub async fn connect_node_onion_over(
     options: ConnectOptions,
     transport: &ClientOptions,
 ) -> Result<RemoteConnection, RemoteError> {
+    connect_verified_node_onion(
+        io.into_io(), expected_node, None, local, verifier, options, transport,
+    ).await
+}
+
+/// Shared authenticated Onion handshake. The caller selected the Onion locator
+/// and, when provided, the exact selected listener fingerprint.
+#[cfg(feature = "onion-files")]
+pub(crate) async fn connect_verified_node_onion(
+    io: harw_onion::OnionStream,
+    expected_node: &NodeId,
+    expected_fingerprint: Option<[u8; 32]>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+) -> Result<RemoteConnection, RemoteError> {
     let attempt = async {
         let client = NodeTransportClient::connect_over(
-            io.into_io(), local, expected_node, verifier, transport,
+            io, local, expected_node, verifier, transport,
         ).await.map_err(|error| match error {
             harw_node_transport::TransportError::Handshake(
                 harw_node_transport::HandshakeError::PeerMismatch { .. }
@@ -1006,7 +1029,8 @@ pub async fn connect_node_onion_over(
             ) => RemoteError::SourceIdentity,
             other => RemoteError::Connect(format!("node transport: {other}")),
         })?;
-        if verified_node_key(&client, expected_node).is_none() {
+        let actual = verified_node_key(&client, expected_node).ok_or(RemoteError::SourceIdentity)?;
+        if expected_fingerprint.is_some_and(|expected| actual != expected) {
             return Err(RemoteError::SourceIdentity);
         }
         upgrade_authenticated_node(client, &options, true).await

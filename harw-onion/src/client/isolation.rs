@@ -12,6 +12,7 @@ use crate::{IsolationScope, OnionLocator};
 pub(super) enum Purpose {
     Session,
     Files,
+    AgentTools,
     Terminal,
     OperatorCommand,
     Dod,
