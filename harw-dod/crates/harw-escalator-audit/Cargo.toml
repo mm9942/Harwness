@@ -1,0 +1,22 @@
+[package]
+name = "harw-escalator-audit"
+description = "Read-only publisher of a private Escalator journal's redacted outcome history"
+publish.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+harw-dod-sentinel = { path = "../harw-dod-sentinel" }
+harw-dod-warden-types = { path = "../harw-dod-warden-types" }
+harw-fsutil = { path = "../../../harw-fsutil" }
+harw-types = { path = "../../../harw-types" }
+jiff = { workspace = true }
+rustix = { workspace = true, features = ["fs", "process"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
