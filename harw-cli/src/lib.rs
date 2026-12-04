@@ -35,6 +35,7 @@ mod onion_rollover;
 mod agent_cmd;
 mod attach_cmd;
 #[cfg(all(unix, feature = "onion-terminal-client"))]
+#[path = "terminal_cmd/managed_entry.rs"]
 mod terminal_cmd;
 #[cfg(all(unix, feature = "onion-operator-command-client"))]
 mod operator_command_cmd;

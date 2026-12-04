@@ -993,6 +993,46 @@ mod tests {
     }
 
     #[test]
+    fn owner_effects_share_the_epoch_lock_and_expire_on_restart() -> TestResult {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let store = RecordStore::new(root);
+        let epoch = store.next_epoch()?;
+        let timeout = Duration::from_secs(5);
+
+        thread::scope(|threads| -> TestResult {
+            let (entered, entered_rx) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let holder = threads.spawn(move || {
+                RecordStore::new(root).with_current_epoch(epoch, || {
+                    entered.send(()).is_ok() && release_rx.recv_timeout(timeout * 2).is_ok()
+                })
+            });
+            entered_rx.recv_timeout(timeout)?;
+
+            let (finished, finished_rx) = mpsc::channel();
+            threads.spawn(move || {
+                let effect = RecordStore::new(root).with_current_epoch(epoch, || ());
+                let _ = finished.send(effect);
+            });
+            let competing_effect = finished_rx.recv_timeout(timeout);
+            let _ = release.send(());
+            assert_eq!(holder.join().expect("owner effect thread"), Some(true));
+            assert_eq!(competing_effect?, None);
+            Ok(())
+        })?;
+
+        let next = RecordStore::new(root).next_epoch()?;
+        assert_eq!(next, epoch + 1);
+        assert!(!store.is_current_epoch(epoch));
+        assert_eq!(store.with_current_epoch(epoch, || ()), None);
+        assert_eq!(store.with_current_epoch(next, || ()), Some(()));
+        Ok(())
+    }
+
+    #[test]
     fn corrupt_epoch_is_a_storage_error() -> TestResult {
         let dir = tempfile::tempdir()?;
         let store = RecordStore::new(dir.path());
