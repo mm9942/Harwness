@@ -61,7 +61,11 @@ fn installed_uid(root: &File) -> io::Result<u32> {
     let name = Path::new("passwd");
     let file = open_beneath(etc.as_fd(), name, OpenMode::read_only())?;
     let before = file.metadata()?;
-    if before.uid() != 0 || before.mode() & 0o022 != 0 || before.len() > MAX_PASSWD_BYTES {
+    if !before.is_file()
+        || before.uid() != 0
+        || before.mode() & 0o022 != 0
+        || before.len() > MAX_PASSWD_BYTES
+    {
         return Err(refused());
     }
     let mut passwd = String::new();
@@ -74,7 +78,9 @@ fn installed_uid(root: &File) -> io::Result<u32> {
         return Err(refused());
     }
     let mut records = passwd.lines().filter_map(|line| line.strip_prefix("harw-escalator:"));
-    let record = records.next().ok_or_else(refused)?;
+    let record = records.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "Escalator account is not installed")
+    })?;
     if records.next().is_some() {
         return Err(refused());
     }
@@ -94,7 +100,8 @@ fn read(directory: &File, uid: u32, as_of_unix: i64) -> io::Result<DefenseAudit>
     let name = Path::new(DEFENSE_AUDIT_FILE);
     let file = open_beneath(directory.as_fd(), name, OpenMode::read_only())?;
     let before = file.metadata()?;
-    if before.uid() != uid
+    if !before.is_file()
+        || before.uid() != uid
         || before.gid() != dir.gid()
         || before.mode() & 0o7777 != 0o640
         || before.nlink() != 1

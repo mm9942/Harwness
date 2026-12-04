@@ -2886,6 +2886,11 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
             Err(_) => wire::VerdictPage { state: wire::ReadState::Unreadable, retained_total: None, rows: Vec::new() },
         }
     });
+    let (defense_audit, defense_audit_unreadable) =
+        match harw_runtime::dod_watch::checked_defense_audit(now.unix_timestamp()) {
+            Ok(audit) => (Some(audit), false),
+            Err(error) => (None, error.kind() != std::io::ErrorKind::NotFound),
+        };
     let result = wire::Snapshot {
         as_of_unix: now.unix_timestamp(),
         source: if verified { wire::ExportSource::System } else { wire::ExportSource::Unverified },
@@ -2911,7 +2916,8 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
             else if status.findings_export == ExportState::Readable { wire::ReadState::Unreadable }
             else { state(&status.findings_export) },
         findings_complete: snapshot.findings.as_ref().is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
-        defense_audit: harw_runtime::dod_watch::checked_defense_audit(now.unix_timestamp()).ok(),
+        defense_audit,
+        defense_audit_unreadable,
         findings,
         verdicts,
         feed_head,

@@ -418,6 +418,9 @@ pub struct Snapshot {
     /// Historical Escalator outcomes from the independent verified export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defense_audit: Option<harw_types::dod_audit::DefenseAudit>,
+    /// An installed export could not be opened or verified.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub defense_audit_unreadable: bool,
     pub findings: Vec<FindingRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdicts: Option<VerdictPage>,
@@ -443,6 +446,9 @@ impl Snapshot {
     /// history remains visible because the publisher writes on journal activity.
     #[must_use]
     pub fn defense_audit_state(&self, max_age: std::time::Duration) -> DefenseAuditState {
+        if self.defense_audit_unreadable {
+            return DefenseAuditState::Invalid;
+        }
         let Some(audit) = &self.defense_audit else {
             return DefenseAuditState::Missing;
         };
@@ -463,6 +469,7 @@ impl Snapshot {
         let label = |s: &str| !s.is_empty() && s.len() <= MAX_LABEL_BYTES;
         if self.sensors.len() > MAX_SENSORS
             || self.findings.len() > MAX_FINDINGS
+            || (self.defense_audit_unreadable && self.defense_audit.is_some())
             || self
                 .defense_audit
                 .as_ref()
@@ -553,9 +560,22 @@ mod tests {
             warden: WardenState::Unknown, health: ReadState::Missing,
             health_written_unix: None, health_stale: None, sensors: Vec::new(),
             probes: None, findings_state: ReadState::Missing,
-            findings_complete: false, defense_audit: None, findings: Vec::new(), verdicts: None,
+            findings_complete: false, defense_audit: None, defense_audit_unreadable: false,
+            findings: Vec::new(), verdicts: None,
             feed_head: None, feed: None, inbox: None,
         }
+    }
+
+    #[test]
+    fn defense_audit_absence_and_refusal_remain_distinct_on_the_wire() {
+        let age = std::time::Duration::from_secs(30);
+        let mut snapshot = empty();
+        assert_eq!(snapshot.defense_audit_state(age), DefenseAuditState::Missing);
+        snapshot.defense_audit_unreadable = true;
+        assert!(snapshot.validate().is_ok());
+        assert_eq!(snapshot.defense_audit_state(age), DefenseAuditState::Invalid);
+        snapshot.defense_audit = Some(harw_types::dod_audit::DefenseAudit::capture(1, false, Vec::new()));
+        assert!(snapshot.validate().is_err());
     }
 
     #[test]
