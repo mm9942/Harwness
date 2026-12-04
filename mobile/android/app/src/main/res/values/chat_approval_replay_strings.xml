@@ -17,4 +17,7 @@
     <string name="chat_approval_action_review">Review</string>
     <string name="chat_approval_action_skip_only">Skip only</string>
     <string name="chat_approval_replay_incomplete">Some questions or approval requests could not be loaded.</string>
+    <string name="chat_local_uia_handoff_open">Open work chat</string>
+    <string name="chat_local_uia_legacy_handoff">Android 9 and 10 confirm requests outside the protected Assistant. Opening this work chat locks the Assistant. Review the request and enter your answer again in the chat.</string>
+    <string name="chat_local_uia_handoff_unavailable">The work chat could not be opened from the current on-device session list.</string>
 </resources>

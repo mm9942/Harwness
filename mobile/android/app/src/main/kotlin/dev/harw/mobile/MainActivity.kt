@@ -112,6 +112,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     private var themePref by mutableStateOf("system")
     private var openUpdate by mutableStateOf(false)
     private var assistantDev by mutableStateOf<LocalUiaDevSession?>(null)
+    private var legacyLocalWorkHandoff by mutableStateOf<(() -> Unit)?>(null)
     private var startupPin by mutableStateOf<LocalUiaProfile?>(null)
     private var startupAuth by mutableStateOf<LocalUiaDevSession?>(null)
     private var startupAuthenticated by mutableStateOf(false)
@@ -180,6 +181,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     private fun retireAssistantPresentation(): LocalUiaDevSession? {
         val retired = assistantDev
+        legacyLocalWorkHandoff = null
         assistantDev = null
         assistantStartsInLibrary = false
         return retired
@@ -795,6 +797,28 @@ internal open class MainActivity : HarwLocaleActivity() {
                     authorizingWorkApproval = approvalAuthorization.busy,
                     onRespondWork = { link, id, generation, response, stillOpen ->
                         authenticateLocalUiaWorkResponse(assistant, link, id, generation, response, stillOpen)
+                    },
+                )
+            }
+            legacyLocalWorkHandoff?.let { handoff ->
+                AlertDialog(
+                    onDismissRequest = {
+                        if (legacyLocalWorkHandoff === handoff) legacyLocalWorkHandoff = null
+                    },
+                    title = { Text(stringResource(R.string.chat_local_uia_handoff_open)) },
+                    text = { Text(stringResource(R.string.chat_local_uia_legacy_handoff)) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            if (legacyLocalWorkHandoff === handoff) {
+                                legacyLocalWorkHandoff = null
+                                handoff()
+                            }
+                        }) { Text(stringResource(R.string.chat_local_uia_handoff_open)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            if (legacyLocalWorkHandoff === handoff) legacyLocalWorkHandoff = null
+                        }) { Text(stringResource(R.string.common_cancel)) }
                     },
                 )
             }
@@ -1519,6 +1543,11 @@ internal open class MainActivity : HarwLocaleActivity() {
             onDevice === owner && owner.state.value.sessionResetEpoch == resetEpoch &&
             owner.canUseLocalUiaWork(generation) && stillOpen()
         if (approvalAuthorization.busy || !current()) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            // The legacy credential Activity pauses this Activity and locks the assistant.
+            offerLegacyLocalWorkHandoff(owner, sessionId, generation, ::current)
+            return
+        }
         val authorization = owner.pinChatApproval(sessionId, generation, response) ?: return
         approvalAuthorization.confirm(approvalDecisionLabel(response), onAbandoned = authorization::destroy) { error ->
             if (!current()) {
@@ -1532,6 +1561,42 @@ internal open class MainActivity : HarwLocaleActivity() {
                 authorization.destroy()
                 owner.approvalFailure(sessionId, generation, "Diese Freigabe ist nicht mehr verfügbar.")
             }
+        }
+    }
+
+    private fun offerLegacyLocalWorkHandoff(
+        owner: HarwConnection,
+        sessionId: String,
+        generation: Long,
+        current: () -> Boolean,
+    ) {
+        fun destination(): SessionHomeId? {
+            if (!current() || window.newChat != null) return null
+            val directory = sessionAlertDirectory(owner.state.value) ?: return null
+            if (directory.scope.backend != SessionHomeBackend.Local || directory.generation != generation) return null
+            return SessionHomeId(directory.scope, sessionId).takeIf(directory::authorizes)
+        }
+        fun unavailable() {
+            if (current()) owner.approvalFailure(
+                sessionId, generation, getString(R.string.chat_local_uia_handoff_unavailable),
+            )
+        }
+
+        val offered = destination()
+        if (offered == null) {
+            unavailable()
+            return
+        }
+        // Capture navigation only. The ordinary chat will review the request afresh.
+        legacyLocalWorkHandoff = handoff@{
+            if (approvalAuthorization.busy || destination() != offered || !window.selectAlertSession(offered)) {
+                unavailable()
+                return@handoff
+            }
+            viewChosen = true
+            viewLocal = true
+            libraryPhoto = null
+            closeAssistantDev()
         }
     }
 
