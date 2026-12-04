@@ -485,3 +485,23 @@ mod tests {
         );
     }
 }
+
+impl OnionClient {
+    /// Dial the explicitly selected R18 publication on its own circuit group.
+    pub async fn dial_agent_tools_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_inner(
+            locator,
+            isolation::Purpose::AgentTools,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| self.retain_stream(io))
+    }
+}

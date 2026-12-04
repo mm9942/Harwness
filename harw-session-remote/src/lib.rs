@@ -29,7 +29,11 @@ pub mod reconnect;
 pub mod operator_command;
 #[cfg(feature = "terminal")]
 pub mod terminal;
+#[cfg(feature = "onion")]
+mod agent_tools;
 
+#[cfg(feature = "onion")]
+pub use agent_tools::{AgentToolConnection, AgentToolTarget};
 pub use alias::{AliasStore, HostAlias};
 pub use conn::{
     ConnectOptions, Endpoint, NodeEndpoint, RemoteConnection, RemoteFrames, connect_io,
@@ -42,7 +46,7 @@ pub use connector::{
     RoutePolicy, connect_pinned_direct,
 };
 #[cfg(feature = "onion")]
-pub use connector::{OnionConnectBudgets, OnionConnector};
+pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
 #[cfg(feature = "operator-command")]
 pub use connector::connect_operator_command_over;
 #[cfg(feature = "terminal")]

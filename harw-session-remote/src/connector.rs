@@ -39,6 +39,8 @@ use crate::conn::{NodeUpgradeError, open_node_socket, start, verified_node_key};
 #[cfg(feature = "terminal")]
 use crate::terminal::{Disconnect, Refusal, TerminalConnection, TerminalError};
 use crate::{ConnectOptions, ConnectionProfile, NodeEndpoint, RemoteConnection};
+#[cfg(feature = "onion")]
+use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 
 /// Cancellation of an individual connect attempt. Clones cancel each other.
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
@@ -262,6 +264,62 @@ impl Default for OnionConnectBudgets {
             node_handshake: Duration::from_secs(30),
         }
     }
+}
+
+/// Open the exact, separately pinned workspace-agent Onion publication. The
+/// returned object exposes only R18 ToolPort and never reconnects or replays.
+#[cfg(feature = "onion")]
+pub async fn connect_agent_tools(
+    target: &AgentToolTarget,
+    local: &LocalNode,
+    client: &Arc<OnionClient>,
+    budgets: OnionConnectBudgets,
+    cancellation: &ConnectCancellation,
+) -> Result<AgentToolConnection, ConnectFailure> {
+    check_cancelled(cancellation, ConnectStage::Configuration)?;
+    let agent_key = node_key_fingerprint(&local.identity.public_key).ok_or_else(|| {
+        ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::Configuration)
+    })?;
+    if local.node_id() == target.node() || agent_key == target.fingerprint() {
+        return Err(ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch));
+    }
+    let mut pins = harw_node_transport::PinnedPeers::new();
+    pins.pin(target.node().clone(), target.public_key().to_vec()).map_err(|error| {
+        ConnectFailure::caused_by(ConnectStage::Trust, ConnectFailureKind::PinMismatch, error)
+    })?;
+    let verifier = harw_node_transport::TranscriptWrappedVerifier::new(pins);
+    checked_deadline(checked_deadline(Instant::now(), budgets.bootstrap)?, budgets.dial)?;
+    let dial = client.dial_agent_tools_retaining_client(
+        target.locator(), budgets.bootstrap, budgets.dial,
+    );
+    let io = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err(cancelled(ConnectStage::Dial)),
+        result = Box::pin(dial) => result.map_err(onion_failure)?,
+    };
+    let transport = ClientOptions {
+        handshake_timeout: budgets.node_handshake,
+        ..ClientOptions::default()
+    };
+    let mut options = ConnectOptions::new("Harwness workspace agent");
+    options.requested_caps = Some(harw_protocol::ClientCaps::TOOL_CALL);
+    options.limits.hello_timeout = budgets.node_handshake.checked_add(options.limits.hello_timeout)
+        .ok_or_else(|| ConnectFailure::new(
+            ConnectStage::Configuration, ConnectFailureKind::Configuration,
+        ))?;
+    let deadline = checked_deadline(Instant::now(), options.limits.hello_timeout)?;
+    let connection = crate::conn::connect_verified_node_onion(
+        io, target.node(), Some(target.fingerprint()), local, &verifier, options, &transport,
+    );
+    let wire = during(ConnectStage::NodeHandshake, deadline, cancellation, connection).await?
+        .map_err(|error| {
+            let kind = match error {
+                RemoteError::SourceIdentity => ConnectFailureKind::PinMismatch,
+                _ => ConnectFailureKind::Protocol,
+            };
+            ConnectFailure::caused_by(ConnectStage::NodeHandshake, kind, error)
+        })?;
+    AgentToolConnection::from_wire(wire, target).map_err(hello_failure)
 }
 
 #[cfg(feature = "onion")]
