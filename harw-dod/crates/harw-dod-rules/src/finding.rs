@@ -1218,31 +1218,31 @@ impl std::error::Error for RecordError {
 /// Von [`triage_record`] und `triage_record_operator` (vorerst nur in Tests,
 /// kehrt mit `harw-escalator` in PL-100 WP 3.2 zurück) erzeugt.
 ///
-/// # Examples
-/// Der Operator-Pfad ist außerhalb von `cfg(test)` nicht erreichbar
-/// (Owner-Review PR #168, Befund 1): weder über den Re-Export noch über das
-/// Modul `finding`. Doctests linken die Bibliothek ohne `cfg(test)`; unter
-/// `cargo test --workspace` ist dabei in der Regel auch `test-support`
-/// eingeschaltet (Feature-Vereinigung über die Dev-Abhängigkeiten anderer
-/// Crates, `resolver = "2"`), sodass eine Ausweitung auf
-/// `cfg(any(test, feature = "test-support"))` hier ebenfalls rot würde. Ein
-/// Block je Pfad, damit jeder genau an diesem Pfad scheitert:
-///
-/// ```rust,compile_fail
-/// use harw_dod_rules::OperatorDecision;
-/// ```
-///
-/// ```rust,compile_fail
-/// use harw_dod_rules::finding::OperatorDecision;
-/// ```
-///
-/// ```rust,compile_fail
-/// use harw_dod_rules::triage_record_operator;
-/// ```
-///
-/// ```rust,compile_fail
-/// use harw_dod_rules::finding::triage_record_operator;
-/// ```
+#[cfg_attr(
+    not(feature = "operator-decision"),
+    doc = r#"
+# Examples
+
+The operator path is absent in builds that do not enable the isolated
+Escalator's feature.
+
+```rust,compile_fail
+use harw_dod_rules::OperatorDecision;
+```
+
+```rust,compile_fail
+use harw_dod_rules::finding::OperatorDecision;
+```
+
+```rust,compile_fail
+use harw_dod_rules::triage_record_operator;
+```
+
+```rust,compile_fail
+use harw_dod_rules::finding::triage_record_operator;
+```
+"#
+)]
 #[derive(Debug)]
 pub enum TriageError {
     /// Der Record ist inkonsistent (siehe [`RecordError`]).
@@ -1439,7 +1439,7 @@ fn triaged_from_verified(
 /// assert_eq!(decision.verdict(), Verdict::Confirmed);
 /// assert_eq!(decision.record_digest(), record.digest());
 /// ```
-#[cfg(test)]
+#[cfg(any(test, feature = "operator-decision"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorDecision {
     // Das Urteil des Menschen — als einziges darf es `Verdict::Confirmed`
@@ -1458,7 +1458,7 @@ pub struct OperatorDecision {
     record_digest: ContentDigest,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "operator-decision"))]
 impl OperatorDecision {
     /// Baut die Entscheidung eines Menschen, gebunden an genau einen Record.
     ///
@@ -1588,7 +1588,7 @@ impl OperatorDecision {
 /// let triaged = triage_record_operator(&record, decision)?;
 /// assert_eq!(*triaged.verdict(), Verdict::Confirmed);
 /// ```
-#[cfg(test)]
+#[cfg(any(test, feature = "operator-decision"))]
 pub fn triage_record_operator(
     record: &FindingRecord,
     decision: OperatorDecision,

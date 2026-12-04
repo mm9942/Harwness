@@ -195,6 +195,7 @@ members = [
     "harw-dod/crates/harw-dod-cpu",
     "harw-dod/crates/harw-dod-encrypt",
     "harw-dod/crates/harw-dod-escalate",
+    "harw-dod/crates/harw-escalator",
     "harw-dod/crates/harw-escalator-audit",
     "harw-dod/crates/harw-dod-fixtures",
     "harw-dod/crates/harw-dod-flow",

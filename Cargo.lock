@@ -4100,6 +4100,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-escalator"
+version = "0.10.0"
+dependencies = [
+ "harw-dod-ladder",
+ "harw-dod-rules",
+ "harw-dod-sentinel",
+ "harw-dod-signals",
+ "harw-dod-warden",
+ "harw-dod-warden-proto",
+ "harw-escalator-audit",
+ "harw-fsutil",
+ "harw-types",
+ "jiff 0.2.37",
+ "nix 0.31.3",
+ "rustix 1.1.5",
+ "sd-listen-fds",
+ "serde",
+ "serde_json",
+ "toml 1.2.2+spec-1.1.0",
+]
+
+[[package]]
 name = "harw-escalator-audit"
 version = "0.10.0"
 dependencies = [
