@@ -2,16 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(target_os = "linux")]
-mod installed;
-#[cfg(target_os = "linux")]
-mod journal;
-
 fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
-    match installed::publish() {
-        Ok(()) => return std::process::ExitCode::SUCCESS,
-        Err(error) => eprintln!("harw-escalator-audit: {error}"),
+    {
+        if std::env::args_os().len() != 1 {
+            eprintln!("usage: harw-escalator-audit");
+            return std::process::ExitCode::FAILURE;
+        }
+        match harw_escalator_audit::publish_quiescent() {
+            Ok(()) => return std::process::ExitCode::SUCCESS,
+            Err(error) => eprintln!("harw-escalator-audit: {error}"),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     eprintln!("harw-escalator-audit requires Linux");

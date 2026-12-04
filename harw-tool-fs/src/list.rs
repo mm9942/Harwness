@@ -18,7 +18,7 @@
 //! # Fehler
 //! Permission-Fehler → `Ok(ToolOutput::error(...))`. Kein Panic.
 
-use crate::symlink::open_start;
+use crate::symlink::open_read_start;
 use crate::tree::{
     HARD_MAX_ENTRIES, StopReason, WALK_DEADLINE, normalize_relative, read_dir_limited,
 };
@@ -155,16 +155,14 @@ impl FsListExecutor {
 
         // Symlinks im Pfad: nach innen frei, nach außen nur mit Freigabe
         // (siehe `crate::symlink`).
-        let listed = open_start(
-            ctx.sandbox().workspace().canonical_root(),
-            &relative,
-            "fs.list",
-            &args.path,
-        )
-        .and_then(|start| {
+        let listed = open_read_start(ctx, &relative, "fs.list", &args.path).and_then(|start| {
             let dir = start.workspace.open_dir(&start.rel)?;
             let deadline = Instant::now() + WALK_DEADLINE;
-            read_dir_limited(&start.workspace, &dir, &start.rel, cap, deadline)
+            if ctx.workspace_only_reads() {
+                crate::tree::read_open_dir_limited(dir, cap, deadline)
+            } else {
+                read_dir_limited(&start.workspace, &dir, &start.rel, cap, deadline)
+            }
         });
         let (children, stop) = match listed {
             Ok(listed) => listed,

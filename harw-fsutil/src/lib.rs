@@ -69,4 +69,4 @@ pub use open::{
     unlink_at,
 };
 pub use perm::ensure_private_regular;
-pub use walk::{EntryType, WalkBeneath, WalkEntry, WalkLimits, WalkStop, walk_beneath};
+pub use walk::{EntryType, WalkBeneath, WalkEntry, WalkLimits, WalkStop, walk_beneath, walk_beneath_fd};

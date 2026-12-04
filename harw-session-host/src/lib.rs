@@ -83,3 +83,5 @@ pub use tool_host::{
     GatewaySandbox, NoGatewaySandbox, SessionScope, ToolApprovalIssuer, ToolHost, ToolHostBuilder,
     ToolRegistration, WorkspaceGatewaySandbox, WorkspaceSandboxConfig,
 };
+#[cfg(feature = "read-only-workspace-tools")]
+pub use tool_host::ReadOnlyWorkspaceToolScope;

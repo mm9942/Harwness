@@ -616,6 +616,8 @@ impl SessionHost {
             return Err(HostError::Denied("host is draining".into()));
         }
         if let Some(agent) = &identity.agent {
+            #[cfg(feature = "read-only-workspace-tools")]
+            self.inner.tools.check_read_only_agent(&identity)?;
             self.inner
                 .check_agent_registration(agent, identity.tenant.as_ref())?;
         }
@@ -2640,6 +2642,7 @@ impl HostConnection {
         let head = self.host.transcripts.head(&slot.id)?;
         state.durable_head = head;
         let (queue, stream) = attachment(slot.id.clone(), params.profile, self.host.config.queue);
+        let mut replayed_snapshot = false;
 
         // Durable replay, at most half a queue so the stream starts healthy;
         // the rest arrives through `Lagged` + re-attach from the cursor.
@@ -2739,6 +2742,7 @@ impl HostConnection {
                         }
                     }
                     None => {
+                        replayed_snapshot = true;
                         let mut frame = state.ring.snapshot().unwrap_or(SessionFrame::Snapshot {
                             turn_id,
                             assistant_text: String::new(),
@@ -2813,11 +2817,22 @@ impl HostConnection {
         state.attachments.push(AttachEntry {
             connection,
             device: self.identity.device.clone(),
-            queue,
+            queue: queue.clone(),
             presence,
             projects,
         });
         state.broadcast_presence(&slot.id);
+        if replayed_snapshot {
+            // These observations belong to the authenticated snapshot and
+            // share its cursor. They never advance the live replay head.
+            for frame in state.ring.snapshot_context() {
+                queue.push_snapshot_context(FrameEnvelope {
+                    session_id: slot.id.clone(),
+                    cursor: state.head_cursor(),
+                    frame,
+                });
+            }
+        }
         let ack = AttachAck {
             session: self.host.summary(&state),
             granted,
@@ -4086,10 +4101,18 @@ impl HostConnection {
         tool: Option<&str>,
     ) -> Result<ToolAdmission, HostError> {
         let granted = self.granted()?;
+        #[cfg(feature = "read-only-workspace-tools")]
+        self.host.tools.check_read_only_agent(&self.identity)?;
         let slot = self.host.slot(session_id)?;
         let record = slot.lock()?.record.clone();
         let tenant = record.tenant.clone();
         let workspace = record.workspace.clone();
+        #[cfg(feature = "read-only-workspace-tools")]
+        self.host.tools.check_read_only_scope(&SessionScope {
+            session_id,
+            tenant: tenant.as_ref(),
+            workspace: workspace.as_deref(),
+        })?;
         let live = match &self.identity.agent {
             Some(agent) => match self.host.tools.agents().state(&agent.id) {
                 Ok(state) => Some(state),

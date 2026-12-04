@@ -308,6 +308,24 @@ pub(crate) struct Start {
     pub(crate) rel: PathBuf,
 }
 
+/// Resolve the read scope from the trusted execution context.
+pub(crate) fn open_read_start(
+    context: &harw_tools::ToolExecutionContext,
+    rel: &Path,
+    tool: &str,
+    path_arg: &str,
+) -> io::Result<Start> {
+    let root = context.sandbox().workspace().canonical_root();
+    if context.workspace_only_reads() {
+        Ok(Start {
+            workspace: Workspace::open_strict(root)?,
+            rel: rel.to_path_buf(),
+        })
+    } else {
+        open_start(root, rel, tool, path_arg)
+    }
+}
+
 /// Löst `rel` für ein lesendes Tool auf und öffnet die passende Wurzel.
 ///
 /// # Beschreibung

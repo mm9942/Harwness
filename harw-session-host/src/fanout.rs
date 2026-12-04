@@ -223,6 +223,21 @@ fn is_usage_of(frame: &SessionFrame, turn: &harw_types::TurnId) -> bool {
 }
 
 impl AttachmentQueue {
+    /// Queue a supplemental snapshot frame only if it leaves room for live traffic.
+    pub(crate) fn push_snapshot_context(&self, envelope: FrameEnvelope) {
+        let size = frame_bytes(&envelope);
+        let limits = self.inner.limits;
+        let Some(mut state) = self.inner.lock() else { return };
+        if state.closed || state.queue.len() >= limits.max_frames / 2
+            || state.bytes.saturating_add(size) > limits.max_bytes / 2
+        {
+            return;
+        }
+        Self::append(&mut state, envelope, size, None, limits);
+        drop(state);
+        self.inner.notify.notify_one();
+    }
+
     /// Queue one frame. Never blocks and never awaits.
     ///
     /// Applies the profile filter and coalescing. On overflow the queue is
