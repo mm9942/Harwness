@@ -754,11 +754,13 @@ impl EscalatorSpoolWriter {
         let dir = Path::new(DIR);
         let uid = rustix::process::geteuid().as_raw();
         let writer = FindingSpool::open_provisioned_shared(dir, sentinel_limits(), uid, gid)
-            .and_then(|spool| Self::spawn(spool, QUEUE_CAPACITY).map_err(|source| SpoolError::Io {
-                op: "spawn Escalator spool writer",
-                path: dir.to_path_buf(),
-                source,
-            }));
+            .and_then(|spool| {
+                Self::spawn(spool, QUEUE_CAPACITY).map_err(|source| SpoolError::Io {
+                    op: "spawn Escalator spool writer",
+                    path: dir.to_path_buf(),
+                    source,
+                })
+            });
         match writer {
             Ok(writer) => {
                 tracing::info!("Escalator evidence spool enabled");

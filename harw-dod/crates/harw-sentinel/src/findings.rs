@@ -919,7 +919,16 @@ pub fn report_findings(
     outputs: ReportOutputs<'_>,
 ) -> usize {
     report_findings_with_coverage(
-        sink, evidence, rate_samples, now, inputs, cgroup_kids, throttle, outputs, true, None,
+        sink,
+        evidence,
+        rate_samples,
+        now,
+        inputs,
+        cgroup_kids,
+        throttle,
+        outputs,
+        true,
+        None,
     )
 }
 
@@ -2354,8 +2363,8 @@ mod tests {
             owner.gid(),
         )
         .map_err(ctx("shared spool"))?;
-        let shared_writer = EscalatorSpoolWriter::spawn(shared, 4)
-            .map_err(ctx("spawn shared writer"))?;
+        let shared_writer =
+            EscalatorSpoolWriter::spawn(shared, 4).map_err(ctx("spawn shared writer"))?;
         let mut rules = RuleCycle::new(NetworkScope::empty())
             .with_spool(writer)
             .with_escalator_spool(shared_writer);
@@ -2423,7 +2432,10 @@ mod tests {
         )
         .map_err(ctx("read shared spool IDs"))?;
         let (shared_entries, _) = shared.page(None, 10).map_err(ctx("page shared spool"))?;
-        let id = &shared_entries.first().ok_or(TestError::Missing("shared receipt"))?.id;
+        let id = &shared_entries
+            .first()
+            .ok_or(TestError::Missing("shared receipt"))?
+            .id;
         assert_eq!(id.digest(), record.digest());
         let reader = VerifiedSpoolReader::open(&shared_path, owner.uid(), owner.gid())
             .map_err(ctx("verified Escalator reader"))?;

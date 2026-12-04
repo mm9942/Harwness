@@ -114,8 +114,14 @@ pub const DEPLOYMENT_ASSETS: &[EmbeddedDeploymentAsset] = &[
         AssetKind::SystemdSocket
     ),
     deployment_asset!("deploy/systemd/harw-dod.target", AssetKind::SystemdTarget),
-    deployment_asset!("deploy/systemd/harw-escalator.service", AssetKind::SystemdService),
-    deployment_asset!("deploy/systemd/harw-escalator.socket", AssetKind::SystemdSocket),
+    deployment_asset!(
+        "deploy/systemd/harw-escalator.service",
+        AssetKind::SystemdService
+    ),
+    deployment_asset!(
+        "deploy/systemd/harw-escalator.socket",
+        AssetKind::SystemdSocket
+    ),
     deployment_asset!("deploy/systemd/harw-infra.target", AssetKind::SystemdTarget),
     deployment_asset!(
         "deploy/systemd/harw-netsec.service",

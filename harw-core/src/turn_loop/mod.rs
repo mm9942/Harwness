@@ -1438,8 +1438,12 @@ fn matching_tool_providers<'a>(
 ) -> impl Iterator<Item = &'a Arc<dyn harw_extension_api::ToolProvider>> + 'a {
     // An alias remains reserved while its source is disconnected. A local
     // provider that refreshes its catalog cannot take over a remote call.
-    let scoped = providers.iter().find(|provider| provider.activation_name(name).is_some());
-    providers.iter().filter(move |provider| scoped.is_none_or(|owner| Arc::ptr_eq(owner, provider)))
+    let scoped = providers
+        .iter()
+        .find(|provider| provider.activation_name(name).is_some());
+    providers
+        .iter()
+        .filter(move |provider| scoped.is_none_or(|owner| Arc::ptr_eq(owner, provider)))
 }
 
 /// Höchstlänge (Zeichen) einer Werkzeugbeschreibung im kompakten Schema.
@@ -1541,9 +1545,11 @@ fn compact_schema_descriptions(schema: &mut JsonSchema) {
 /// Synchronous; safe to call from any thread while holding a shared reference
 /// to the session.
 pub fn find_executor(session: &AgentSession, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
-    matching_tool_providers(session.registry().tool_providers(), name)
-        .find_map(|p| tool_enabled(session.activation(), p.as_ref(), name)
-            .then(|| p.executor(name)).flatten())
+    matching_tool_providers(session.registry().tool_providers(), name).find_map(|p| {
+        tool_enabled(session.activation(), p.as_ref(), name)
+            .then(|| p.executor(name))
+            .flatten()
+    })
 }
 
 /// Entfernt Top-Level-Argumente mit dem String `"null"`, die im Schema des
@@ -1655,12 +1661,12 @@ pub fn find_parallel_executor(
     session: &AgentSession,
     name: &ToolName,
 ) -> Option<Arc<dyn ToolExecutor>> {
-    matching_tool_providers(session.registry().tool_providers(), name)
-        .find_map(|provider| {
-            (tool_enabled(session.activation(), provider.as_ref(), name) && provider.parallel_safe(name))
-                .then(|| provider.executor(name))
-                .flatten()
-        })
+    matching_tool_providers(session.registry().tool_providers(), name).find_map(|provider| {
+        (tool_enabled(session.activation(), provider.as_ref(), name)
+            && provider.parallel_safe(name))
+        .then(|| provider.executor(name))
+        .flatten()
+    })
 }
 
 /// Sucht den registrierten `context.load`-Ausführer über [`find_executor`] und

@@ -13,3 +13,41 @@ Complete R18 with minimal read-only registered tool providers first. Reuse ToolR
 Extend composition instead of replacing all local providers. Keep registry profiles and activation ceilings; route selection explicit, typed target handle, collision resolved by deterministic scoped registration, not ambiguous name or arbitrary model-supplied host. Reuse ToolPlacement::Gateway with node identity and existing placed results; review whether additive target vocabulary is required. Model sees compact catalog with known/available/enabled/authorized separated; static tool.index is not permission. Bind target, tool descriptor, args, workspace, caller and grant revision before execution. Preserve cancellation and ResultTrust, reject unsupported tool/schema, no automatic fallback. For local GGUF default lean mode, only expose supported tool calls after model capability and context budget checks. No change to sealed Private Assistant/Cloud Assistant boundaries. Use same operations in CLI/TUI/UniFFI/SDK; Android selects target in a separate control, never just prompt text.
 
 Compile/worker/container workloads remain the governed typed lanes of PL-65; remote shell is not a replacement for approved immutable artifact admission or job placement.
+
+## Use the read-only Workspace CLI
+
+The Unix client needs the `onion-agent-tools-client` feature. The listener
+uses the `onion-agent-tools` feature and explicitly enables
+`HARW_R18_AGENT_TOOLS=1`. Its owner supplies `remote/r18-agent-tools.toml`
+under the listener state directory. The listener uses an independent AuthHub
+node and Onion locator. The configured grant binds one agent public key to the
+exact tenant, session, and workspace root and lists the permitted tools
+(`fs.read`, `fs.list`, or both).
+
+On the client, save the following as a private regular TOML file in an
+owner-private directory. Use the independent listener's Onion locator, gateway
+node and public key. Use the enrolled agent node and key fingerprint from the
+AuthHub identity of the selected client profile. Copy the exact session from
+the listener's grant.
+
+```toml
+onion = "<agent-tools Onion locator>"
+gateway_node = "<listener node ID>"
+gateway_public_key_hex = "<listener public key in hex>"
+agent_node = "<enrolled agent node ID>"
+agent_fingerprint_hex = "<32-byte agent fingerprint in hex>"
+session = "<granted session ID>"
+```
+
+```sh
+harw tool remote list --target "$WORKSPACE_TARGET"
+harw tool remote read --target "$WORKSPACE_TARGET" notes.txt
+harw exec --remote-workspace "$WORKSPACE_TARGET" 'Summarize notes.txt in the selected remote workspace'
+```
+
+In the one-shot run, the selected model must declare tool calling and a context
+window. The run exposes each admitted read under a separate
+`remote_<scope>_fs_read` or `remote_<scope>_fs_list` name. Local reads retain
+their normal names. The approval policy and activation profile apply to the
+original tool and alias. The remote names stay bound to the selected workspace
+when the connection closes.

@@ -68,6 +68,7 @@ enum Tab {
     Inbox,
     Decisions,
     Receipts,
+    Sensors,
 }
 
 impl Tab {
@@ -76,7 +77,8 @@ impl Tab {
             Self::Findings => Self::Inbox,
             Self::Inbox => Self::Decisions,
             Self::Decisions => Self::Receipts,
-            Self::Receipts => Self::Findings,
+            Self::Receipts => Self::Sensors,
+            Self::Sensors => Self::Findings,
         }
     }
 
@@ -86,6 +88,7 @@ impl Tab {
             Self::Inbox => "Inbox",
             Self::Decisions => "Decisions",
             Self::Receipts => "Receipts",
+            Self::Sensors => "Sensors",
         }
     }
 }
@@ -529,6 +532,7 @@ impl HostedDod {
                 view.verdicts.len() + view.inbox.as_ref().map_or(0, |inbox| inbox.answered.len())
             }),
             Tab::Receipts => self.saved.as_ref().map_or(0, Vec::len),
+            Tab::Sensors => self.snapshot.as_ref().map_or(0, |view| view.sensors.len()),
         }
     }
 
@@ -659,15 +663,12 @@ impl HostedDod {
             Tab::Inbox => self.inbox_body(view),
             Tab::Decisions => self.decisions_body(view),
             Tab::Receipts => String::new(),
+            Tab::Sensors => self.sensors_body(view),
         }
     }
 
     fn findings_body(&self, view: &DodSnapshot) -> String {
-        let freshness = match view.health_stale {
-            Some(false) => "current",
-            Some(true) => "stale",
-            None => "freshness unknown",
-        };
+        let freshness = health_freshness(view);
         let source = if view.verified_source {
             "verified system export"
         } else {
@@ -782,6 +783,44 @@ impl HostedDod {
         lines.join("\n")
     }
 
+    fn sensors_body(&self, view: &DodSnapshot) -> String {
+        let mut lines = vec![format!(
+            "Sensor health · {} · {}",
+            health_freshness(view),
+            if view.verified_source {
+                "verified system export"
+            } else {
+                "unverified source"
+            },
+        )];
+        if view.sensors_truncated {
+            lines.push("Some sensor rows were omitted from this snapshot.".into());
+        }
+        if let Some(sensor) = view.sensors.get(self.selected) {
+            lines.push(format!(
+                "Sensor {} of {} · {} · {}",
+                self.selected + 1,
+                view.sensors.len(),
+                clean(&sensor.id),
+                clean(&sensor.state),
+            ));
+            let last_ok = sensor
+                .last_ok_unix
+                .map_or_else(|| "unknown".into(), |time| time.to_string());
+            lines.push(format!(
+                "Readings {} · errors {} · last success {last_ok}",
+                count(sensor.readings),
+                count(sensor.errors),
+            ));
+            if let Some(reason) = &sensor.reason {
+                lines.push(clean(reason));
+            }
+        } else {
+            lines.push("No sensor rows in this snapshot.".into());
+        }
+        lines.join("\n")
+    }
+
     fn inbox_body(&self, view: &DodSnapshot) -> String {
         let Some(inbox) = &view.inbox else {
             return "Inbox unavailable on this worker.".into();
@@ -890,6 +929,14 @@ impl HostedDod {
             lines.push(receipt_text(receipt));
         }
         lines.join("\n")
+    }
+}
+
+fn health_freshness(view: &DodSnapshot) -> &'static str {
+    match view.health_stale {
+        Some(false) => "current",
+        Some(true) => "stale",
+        None => "freshness unknown",
     }
 }
 

@@ -739,7 +739,9 @@ fn test_every_shipped_binary_ships_its_unit() -> TestResult {
     }
 
     let classes: BTreeSet<&str> = UNIT_CLASSES.iter().map(|class| class.binary).collect();
-    let package: BTreeSet<&str> = DOD_PACKAGE_BINARIES.iter().copied()
+    let package: BTreeSet<&str> = DOD_PACKAGE_BINARIES
+        .iter()
+        .copied()
         .filter(|name| *name != "harw-dod-approve")
         .collect();
     assert_eq!(
@@ -768,7 +770,11 @@ fn test_dod_build_recipe_builds_every_shipped_binary() -> TestResult {
         .collect();
     for binary in DOD_PACKAGE_BINARIES {
         let package = if *binary == "harw-dod-approve" {
-            assert!(repo_root().join("harw-dod/crates/harw-escalator/src/bin/harw-dod-approve.rs").is_file());
+            assert!(
+                repo_root()
+                    .join("harw-dod/crates/harw-escalator/src/bin/harw-dod-approve.rs")
+                    .is_file()
+            );
             "harw-escalator"
         } else {
             *binary
@@ -1345,7 +1351,12 @@ mod staged {
             "sysusers" => SYSUSERS_DIR,
             "tmpfiles" => TMPFILES_DIR,
             "polkit" => "/usr/share/polkit-1/actions",
-            "config" if matches!(entry.name.as_str(), "config.toml.example" | "escalator.toml.example") => {
+            "config"
+                if matches!(
+                    entry.name.as_str(),
+                    "config.toml.example" | "escalator.toml.example"
+                ) =>
+            {
                 paths.sysconfdir.as_str()
             }
             _ => {

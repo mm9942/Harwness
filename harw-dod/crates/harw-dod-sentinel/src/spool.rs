@@ -113,8 +113,9 @@ use harw_dod_rules::finding::FindingRecord;
 use harw_dod_rules::{Finding, RuleChecked};
 use harw_dod_signals::{SecurityEvent, SecurityEvidence, SignalsError};
 use harw_fsutil::{
-    AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, WalkLimits, WalkStop, open_beneath,
-    open_dir_nofollow, unlink_at, walk_beneath, write_atomic, write_atomic_at_with_outcome,
+    AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, WalkLimits, WalkStop,
+    open_beneath, open_dir_nofollow, unlink_at, walk_beneath, write_atomic,
+    write_atomic_at_with_outcome,
 };
 use harw_types::ContentDigest;
 use jiff::Timestamp;
@@ -1105,10 +1106,12 @@ impl FindingSpool {
     /// Prozesse.
     pub fn put(&self, record: &FindingRecord) -> SpoolResult<SpoolId> {
         if self.shared_owner.is_some() && record.complete_trigger_origin().is_none() {
-            return Err(io_err("write shared spool record", &self.dir)(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "complete trigger origin required",
-            )));
+            return Err(io_err("write shared spool record", &self.dir)(
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "complete trigger origin required",
+                ),
+            ));
         }
         let bytes = serde_json::to_vec(record).map_err(SpoolError::Encode)?;
         let len = bytes.len() as u64;
@@ -1168,13 +1171,9 @@ impl FindingSpool {
         }
         let options = AtomicWriteOptions::with_mode(RECORD_FILE_MODE);
         if self.shared_owner.is_some() {
-            let outcome = write_atomic_at_with_outcome(
-                directory.as_fd(),
-                OsStr::new(&name),
-                &bytes,
-                options,
-            )
-            .map_err(io_err("write shared spool record", &path))?;
+            let outcome =
+                write_atomic_at_with_outcome(directory.as_fd(), OsStr::new(&name), &bytes, options)
+                    .map_err(io_err("write shared spool record", &path))?;
             self.count.fetch_add(1, Ordering::SeqCst);
             match outcome {
                 AtomicWriteOutcome::Committed => {}
