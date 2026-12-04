@@ -887,6 +887,9 @@ async fn drive_worker_loop(
 ) {
     let mut lane =
         WorkDriverLane::with_lanes(JobLanes::new(options.lane_limit(), options.memory_limit()));
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let _child_info_receipt_recovery =
+        child_info_sender::recover_on_start(Arc::clone(&services.store), shutdown.clone());
     let mut published: Vec<harw_job_runtime::LaneStatus> = Vec::new();
     loop {
         if *shutdown.borrow() {
@@ -3379,7 +3382,11 @@ struct TurnSetup {
 // The durable session id of a job: `durable-job-<work id>`. The same id is the
 // assembly's registered root and the key of the job transcript.
 fn durable_session_id(claim: &JobClaim) -> SessionId {
-    SessionId::from_str(format!("durable-job-{}", claim.job.id.as_str()))
+    durable_job_session_id(&claim.job.id)
+}
+
+fn durable_job_session_id(work_id: &harw_types::WorkId) -> SessionId {
+    SessionId::from_str(format!("durable-job-{}", work_id.as_str()))
 }
 
 // The durable transcript store of all job sessions below `transcript_root`.
