@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use harw_job_core::ExitOutcome;
+use harw_job_exec::TerminalDirectoryIdentity;
 use harw_protocol::operator_command::{
     Channel, CommandSpec, CommandState, CommandStatus, MAX_BLOCK_BYTES, MAX_OUTPUT_BYTES,
     MAX_PROFILES, OutputBlock, ProfileInfo, Receipt, Refusal,
@@ -17,12 +18,8 @@ use harw_types::{DeviceId, NodeId, TenantId};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::{TerminalGrantTable, TerminalIdentity, load_trusted};
-use crate::state;
-
-use self::journal::{DirectoryIdentity, State};
-
-mod journal;
-mod local;
+use crate::state::{self, State};
+pub(crate) mod local;
 
 const MAX_SOCKETS: usize = 32;
 const MAX_DEVICE_SOCKETS: usize = 4;
@@ -70,7 +67,7 @@ impl Profile {
 struct Config {
     node: NodeId,
     state_dir: PathBuf,
-    state_dir_identity: DirectoryIdentity,
+    state_dir_identity: TerminalDirectoryIdentity,
     grant_file: PathBuf,
     profiles: Vec<Profile>,
 }
@@ -124,7 +121,7 @@ impl OperatorCommandService {
         }
         let profiles = indexed_profiles(config.profiles, uid)?;
         let grants = TerminalGrantTable::from_command_file(config.grant_file)?;
-        let journal = State::open(config.state_dir, config.state_dir_identity)?;
+        let journal = State::open_configured(config.state_dir, Some(config.state_dir_identity))?;
         let receipts = recover(&journal, &profiles, &config.node)?;
         Ok(Arc::new(Self {
             node: config.node,

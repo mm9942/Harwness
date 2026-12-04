@@ -1,8 +1,9 @@
 //! Credential-checked, non-PTY local protocol with a separate version marker.
 
 use std::fs::File;
-use std::io::{self, IoSliceMut, Read as _, Write as _};
+use std::io::{self, IoSlice, IoSliceMut, Read as _, Write as _};
 use std::mem::MaybeUninit;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use std::time::Duration;
 use harw_job_core::ExitOutcome;
 use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
 use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendFlags, recvmsg,
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 
 use crate::{local, state};
@@ -18,6 +20,7 @@ use crate::{local, state};
 pub(crate) const MAGIC: &[u8; 3] = b"HC2";
 pub(crate) const PROBE: u8 = b'P';
 pub(crate) const PREPARE: u8 = b'Q';
+pub(crate) const READY: u8 = b'Y';
 pub(crate) const COMMIT: u8 = b'M';
 pub(crate) const STARTED: u8 = b'S';
 pub(crate) const RELEASE: u8 = b'L';
@@ -37,6 +40,18 @@ pub(crate) enum CompletionCause {
 pub(crate) struct Completion {
     pub(crate) cause: CompletionCause,
     pub(crate) outcome: ExitOutcome,
+}
+
+pub(crate) fn send_completion(
+    socket: &UnixStream,
+    cause: CompletionCause,
+    outcome: ExitOutcome,
+) -> io::Result<()> {
+    let marker = match cause {
+        CompletionCause::Observed => EXIT,
+        CompletionCause::TimedOut => DEADLINE_EXIT,
+    };
+    local::send_marked_outcome(socket, marker, outcome)
 }
 
 pub(crate) struct Prepared {
@@ -226,6 +241,27 @@ impl Lease {
             Err(error) => Err(error),
         }
     }
+}
+
+pub(crate) fn send_pipes(
+    socket: &UnixStream,
+    stdout: &OwnedFd,
+    stderr: &OwnedFd,
+) -> io::Result<()> {
+    let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut storage);
+    let descriptors = [stdout.as_fd(), stderr.as_fd()];
+    if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors))
+        || sendmsg(
+            socket,
+            &[IoSlice::new(&[PIPES])],
+            &mut ancillary,
+            SendFlags::NOSIGNAL,
+        )? != 1
+    {
+        return Err(io::Error::other("operator command pipe handoff failed"));
+    }
+    Ok(())
 }
 
 fn receive_pipes(socket: &UnixStream) -> io::Result<(File, File)> {

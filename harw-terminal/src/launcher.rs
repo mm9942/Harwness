@@ -2,6 +2,9 @@
 
 mod cgroup;
 mod leases;
+#[cfg(feature = "operator-command")]
+pub mod operator_command;
+mod workspace;
 
 use std::fs::Permissions;
 use std::io::{self, Read as _, Write as _};
@@ -31,6 +34,8 @@ use cgroup::{Cgroups, OwnedCgroup};
 use leases::Leases;
 
 const MAX_WORKERS: usize = 12;
+#[cfg(feature = "operator-command")]
+const CLEANUP_RETRY: Duration = Duration::from_millis(250);
 const MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 
 /// Private launch configuration. Loaded only from a root-owned startup file.
@@ -175,7 +180,7 @@ impl Drop for Slot<'_> {
 impl Launcher {
     fn probe(&self) -> io::Result<()> {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let (mut process, trace) = self.prepare(
+        let (mut process, trace, _master) = self.prepare(
             &id,
             TerminalSize { rows: 24, cols: 80 },
             &self.config.probe_args,
@@ -256,7 +261,7 @@ impl Launcher {
         if !self.cgroups.cleaned(id) {
             return Err(io::Error::other("terminal lease id already owned"));
         }
-        let (mut process, trace) = self.prepare(id, size, &self.config.args)?;
+        let (mut process, trace, master) = self.prepare(id, size, &self.config.args)?;
         let readiness = process.child()?.readiness_fd().map_err(other)?;
         local::send_prepared(socket, id)?;
         let mut decision = [0];
@@ -275,7 +280,7 @@ impl Launcher {
                 "terminal lease disconnected before exec release",
             ));
         }
-        local::send_pty(socket, &process.master)?;
+        local::send_pty(socket, &master)?;
         self.leases.lock().map_err(other)?.release(id, || {
             if socket_cancelled_before_release(socket)? {
                 return Err(io::Error::other(
@@ -310,90 +315,111 @@ impl Launcher {
         id: &str,
         size: TerminalSize,
         args: &[String],
-    ) -> io::Result<(Process<'_>, TerminalTrace)> {
-        let mut group = self.cgroups.create(id)?;
-        let workspace = group.workspace()?;
+    ) -> io::Result<(Process<'_>, TerminalTrace, OwnedFd)> {
+        let group = self.cgroups.create(id)?;
         let (master, slave) = open_pty(size)?;
-        let mut limits = RlimitSet::new();
-        limits.set(RlimitResource::Core, RlimitValue::fixed(0));
-        limits.set(RlimitResource::Nofile, RlimitValue::fixed(256));
-        limits.set(
-            RlimitResource::FileSize,
-            RlimitValue::fixed(256 * 1024 * 1024),
-        );
-        let mut plan = ExecPlanV1::new(&self.config.program)
-            .with_args(shell_arguments(&self.config.program, args))
-            .with_rlimits(limits)
-            .with_cgroup(CgroupJoin {
-                root: self.cgroups.root().into(),
-                relative: group.name.clone(),
-                limits: Some(EnforcementState::Enforced),
-            });
-        plan.terminal = Some(TerminalSetup {
-            uid: self.config.uid,
-            supervisor_pid: std::process::id(),
-            cgroup: group.placement.clone(),
-            workspace: workspace.clone(),
-            workspace_identity: group.workspace_identity()?,
-        });
-        let mut launch =
-            TrampolineCommand::new(&self.config.trampoline, &plan, self.cgroups.state_dir())
-                .map_err(other)?;
-        let result = (|| {
-            let command = launch.command_mut();
-            command
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("LANG", "C.UTF-8")
-                .env("HOME", &workspace)
-                .env("TMPDIR", &workspace)
-                .env("HISTFILE", "/dev/null")
-                .env("HISTSIZE", "0")
-                .env("HISTFILESIZE", "0")
-                .env("USER", &self.config.account)
-                .env("LOGNAME", &self.config.account)
-                .env("TERM", "xterm-256color")
-                .current_dir(&workspace)
-                .stdin(Stdio::from(slave.try_clone()?))
-                .stdout(Stdio::from(slave.try_clone()?))
-                .stderr(Stdio::from(slave));
-            group.arm_child()?;
-            let (child, _) = match LinuxProcess::spawn(command) {
-                Ok(child) => child,
-                Err(error) => {
-                    if matches!(&error, ProcessError::Spawn(_)) {
-                        group.confirm_child_reaped()?;
-                    }
-                    return Err(other(error));
-                }
-            };
-            let mut process = Process {
-                master,
-                child: Some(child),
-                group,
-                finished: false,
-            };
-            let trace = TerminalTrace::wait_prepared(process.child()?, Duration::from_secs(1))?;
-            let fully_enforced = launch.read_report().map_err(other)?.is_some_and(|report| {
-                [
-                    report.filesystem,
-                    report.resource_limits,
-                    report.no_new_privs,
-                    report.capabilities,
-                    report.network,
-                ]
-                .iter()
-                .all(|state| *state == EnforcementState::Enforced)
-            });
-            if !fully_enforced {
-                return Err(io::Error::other("terminal trampoline did not prove setup"));
-            }
-            Ok((process, trace))
-        })();
-        launch.discard_plan();
-        launch.remove_report();
-        result
+        let (mut plan, setup) = contained_plan(
+            &self.cgroups, &group, self.config.uid, &self.config.program,
+            shell_arguments(&self.config.program, args),
+        )?;
+        plan.terminal = Some(setup.clone());
+        let (process, trace) = spawn_contained(
+            group, &self.cgroups, &self.config.trampoline, &self.config.account,
+            &plan, &setup.workspace,
+            |command| {
+                command.env("TERM", "xterm-256color")
+                    .stdin(Stdio::from(slave.try_clone()?))
+                    .stdout(Stdio::from(slave.try_clone()?))
+                    .stderr(Stdio::from(slave));
+                Ok(())
+            },
+        )?;
+        Ok((process, trace, master))
     }
+}
+
+fn contained_plan(
+    cgroups: &Cgroups,
+    group: &OwnedCgroup<'_>,
+    uid: u32,
+    program: &Path,
+    args: Vec<String>,
+) -> io::Result<(ExecPlanV1, TerminalSetup)> {
+    let mut limits = RlimitSet::new();
+    limits.set(RlimitResource::Core, RlimitValue::fixed(0));
+    limits.set(RlimitResource::Nofile, RlimitValue::fixed(256));
+    limits.set(RlimitResource::FileSize, RlimitValue::fixed(256 * 1024 * 1024));
+    let plan = ExecPlanV1::new(program)
+        .with_args(args)
+        .with_rlimits(limits)
+        .with_cgroup(CgroupJoin {
+            root: cgroups.root().into(),
+            relative: group.name.clone(),
+            limits: Some(EnforcementState::Enforced),
+        });
+    let setup = TerminalSetup {
+        uid,
+        supervisor_pid: std::process::id(),
+        cgroup: group.placement.clone(),
+        workspace: group.workspace()?,
+        workspace_identity: group.workspace_identity()?,
+    };
+    Ok((plan, setup))
+}
+
+fn spawn_contained<'a>(
+    mut group: OwnedCgroup<'a>,
+    cgroups: &Cgroups,
+    trampoline: &Path,
+    account: &str,
+    plan: &ExecPlanV1,
+    workspace: &Path,
+    configure: impl FnOnce(&mut std::process::Command) -> io::Result<()>,
+) -> io::Result<(Process<'a>, TerminalTrace)> {
+    let mut launch = TrampolineCommand::new(trampoline, plan, &cgroups.state_dir()).map_err(other)?;
+    let result = (|| {
+        let command = launch.command_mut();
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
+            .env("HOME", workspace)
+            .env("TMPDIR", workspace)
+            .env("HISTFILE", "/dev/null")
+            .env("HISTSIZE", "0")
+            .env("HISTFILESIZE", "0")
+            .env("USER", account)
+            .env("LOGNAME", account)
+            .current_dir(workspace);
+        configure(command)?;
+        group.arm_child()?;
+        let (child, _) = match LinuxProcess::spawn(command) {
+            Ok(child) => child,
+            Err(error) => {
+                if matches!(&error, ProcessError::Spawn(_)) {
+                    group.confirm_child_reaped()?;
+                }
+                return Err(other(error));
+            }
+        };
+        let mut process = Process {
+            child: Some(child),
+            group,
+            finished: false,
+        };
+        let trace = TerminalTrace::wait_prepared(process.child()?, Duration::from_secs(1))?;
+        let fully_enforced = launch.read_report().map_err(other)?.is_some_and(|report| {
+            [report.filesystem, report.resource_limits, report.no_new_privs, report.capabilities, report.network]
+                .iter().all(|state| *state == EnforcementState::Enforced)
+        });
+        if !fully_enforced {
+            return Err(io::Error::other("launch trampoline did not prove setup"));
+        }
+        Ok((process, trace))
+    })();
+    launch.discard_plan();
+    launch.remove_report();
+    result
 }
 
 fn valid_args(args: &[String]) -> bool {
@@ -421,7 +447,6 @@ fn socket_cancelled_before_release(socket: &UnixStream) -> io::Result<bool> {
 }
 
 struct Process<'a> {
-    master: OwnedFd,
     child: Option<LinuxProcess>,
     group: OwnedCgroup<'a>,
     finished: bool,

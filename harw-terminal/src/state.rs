@@ -2,97 +2,196 @@
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
+use harw_job_exec::TerminalDirectoryIdentity;
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, flock, open, openat, renameat, unlinkat};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 const MAX_RECORD_BYTES: u64 = 8192;
-const MAX_RECORDS: usize = 64;
+pub(crate) const MAX_RECORDS: usize = 64;
+const PENDING: &str = ".journal-pending";
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+const READ_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
 
 pub(crate) struct State {
     root: PathBuf,
-    _lock: File,
+    identity: TerminalDirectoryIdentity,
     dir: File,
+    _legacy_lock: File,
+    writes: Mutex<()>,
+    fenced: AtomicBool,
 }
 
 impl State {
     pub(crate) fn open(root: PathBuf) -> io::Result<Self> {
+        Self::open_configured(root, None)
+    }
+
+    pub(crate) fn open_configured(
+        root: PathBuf,
+        expected: Option<TerminalDirectoryIdentity>,
+    ) -> io::Result<Self> {
         let canonical = root.canonicalize()?;
-        let dir = File::from(open(
-            &root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )?);
-        let meta = dir.metadata()?;
-        if canonical != root
-            || meta.uid() != rustix::process::geteuid().as_raw()
-            || meta.mode() & 0o077 != 0
-        {
+        let dir = File::from(open(&root, DIR_FLAGS, Mode::empty())?);
+        let identity = TerminalDirectoryIdentity::from_fd(&dir)?;
+        if canonical != root || expected.is_some_and(|expected| identity != expected) {
             return Err(io::Error::other(
-                "terminal state requires a private canonical directory",
+                "terminal state directory does not match configured custody",
             ));
         }
-        let lock = File::from(open(
-            root.join("owner.lock"),
-            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        private_metadata(&dir)?;
+        flock(&dir, FlockOperation::NonBlockingLockExclusive)?;
+        // Also fence an earlier launcher that only locked owner.lock.
+        let legacy_lock = File::from(openat(
+            &dir,
+            "owner.lock",
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )?);
-        flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
-        Ok(Self {
+        if !private_metadata(&legacy_lock)?.is_file() {
+            return Err(io::Error::other(
+                "terminal state lock is not a private regular file",
+            ));
+        }
+        flock(&legacy_lock, FlockOperation::NonBlockingLockExclusive)?;
+        let state = Self {
             root,
-            _lock: lock,
+            identity,
             dir,
-        })
+            _legacy_lock: legacy_lock,
+            writes: Mutex::new(()),
+            fenced: AtomicBool::new(false),
+        };
+        state.check_path()?;
+        Ok(state)
     }
 
-    pub(crate) fn directory_ids(&self) -> io::Result<(u64, u64)> {
-        let meta = self.dir.metadata()?;
-        Ok((meta.dev(), meta.ino()))
+    pub(crate) fn check_path(&self) -> io::Result<()> {
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(io::Error::other("terminal state directory path is fenced"));
+        }
+        let matches = (|| {
+            let current = File::from(open(&self.root, DIR_FLAGS, Mode::empty())?);
+            private_metadata(&current)?;
+            Ok::<_, io::Error>(TerminalDirectoryIdentity::from_fd(&current)? == self.identity)
+        })();
+        if !matches.is_ok_and(|matched| matched) {
+            self.fenced.store(true, Ordering::Release);
+            return Err(io::Error::other("terminal state directory path changed"));
+        }
+        Ok(())
     }
 
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
+    pub(crate) fn directory_ids(&self) -> (u64, u64) {
+        (self.identity.device, self.identity.inode)
+    }
+
+    /// The trampoline reads its one-shot files before containment. The
+    /// launcher's live FD keeps those paths bound across a configured rename.
+    pub(crate) fn trampoline_dir(&self) -> PathBuf {
+        PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            self.dir.as_raw_fd()
+        ))
+    }
+
+    fn ids(&self) -> io::Result<impl Iterator<Item = io::Result<String>>> {
+        let directory = cap_std::fs::Dir::from_std_file(self.dir.try_clone()?);
+        Ok(directory.entries()?.filter_map(|entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return Some(Err(error)),
+            };
+            let name = entry.file_name();
+            let raw = name.as_bytes().strip_suffix(b".json")?;
+            if trampoline_file(raw) {
+                return None;
+            }
+            Some(
+                std::str::from_utf8(raw)
+                    .ok()
+                    .filter(|id| valid_id(id))
+                    .map(str::to_owned)
+                    .ok_or_else(|| io::Error::other("invalid terminal journal name")),
+            )
+        }))
+    }
+
+    pub(crate) fn clear_trampoline_files(&self) -> io::Result<()> {
+        // Called before spawning any children, after recovery proved custody.
+        let directory = cap_std::fs::Dir::from_std_file(self.dir.try_clone()?);
+        for entry in directory.entries()? {
+            let name = entry?.file_name();
+            if name
+                .as_bytes()
+                .strip_suffix(b".json")
+                .is_some_and(trampoline_file)
+            {
+                unlinkat(&self.dir, &name, AtFlags::empty())?;
+            }
+        }
+        self.dir.sync_all()
+    }
+
+    pub(crate) fn record_count(&self) -> io::Result<usize> {
+        self.ids()?.try_fold(0, |count, id| id.map(|_| count + 1))
+    }
+
+    pub(crate) fn records<T: DeserializeOwned>(
+        &self,
+    ) -> io::Result<impl Iterator<Item = io::Result<(String, T)>> + '_> {
+        Ok(self.ids()?.map(|id| {
+            let id = id?;
+            let record = self
+                .get(&id)?
+                .ok_or_else(|| io::Error::other("terminal recovery record disappeared"))?;
+            Ok((id, record))
+        }))
     }
 
     pub(crate) fn recover<T: DeserializeOwned>(&self) -> io::Result<Vec<(String, T)>> {
         let mut rows = Vec::new();
-        for entry in self.root.read_dir()? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(id) = name.strip_suffix(".json") else {
-                continue;
-            };
-            if !valid_id(id) || rows.len() == MAX_RECORDS {
-                return Err(io::Error::other("terminal recovery journal is invalid"));
+        for row in self.records()? {
+            if rows.len() == MAX_RECORDS {
+                return Err(io::Error::other("terminal journal capacity exceeded"));
             }
-            let record = self
-                .get(id)?
-                .ok_or_else(|| io::Error::other("terminal recovery record disappeared"))?;
-            rows.push((id.to_owned(), record));
+            rows.push(row?);
         }
         Ok(rows)
     }
 
+    pub(crate) fn contains(&self, id: &str) -> io::Result<bool> {
+        match openat(&self.dir, record_name(id)?, READ_FLAGS, Mode::empty()) {
+            Ok(_) => Ok(true),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(crate) fn get<T: DeserializeOwned>(&self, id: &str) -> io::Result<Option<T>> {
-        let file = match open(
-            self.path(id)?,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
+        let file = match openat(&self.dir, record_name(id)?, READ_FLAGS, Mode::empty()) {
             Ok(file) => File::from(file),
             Err(rustix::io::Errno::NOENT) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.uid() != rustix::process::geteuid().as_raw()
-            || meta.mode() & 0o077 != 0
-        {
-            return Err(io::Error::other("terminal recovery record is not private"));
+        if !private_metadata(&file)?.is_file() {
+            return Err(io::Error::other(
+                "terminal recovery record is not a private regular file",
+            ));
         }
         let mut bytes = Vec::new();
         file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
@@ -103,32 +202,84 @@ impl State {
     }
 
     pub(crate) fn put(&self, id: &str, record: &impl Serialize) -> io::Result<()> {
-        let path = self.path(id)?;
+        let name = record_name(id)?;
         let bytes = serde_json::to_vec(record)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err(io::Error::other("terminal journal record is oversized"));
         }
-        let mut pending = tempfile::NamedTempFile::new_in(&self.root)?;
+        let _guard = self
+            .writes
+            .lock()
+            .map_err(|_| io::Error::other("terminal journal write lock unavailable"))?;
+        // A single reserved scratch name bounds leftovers across crashes.
+        self.unlink(PENDING)?;
+        let mut pending = File::from(openat(
+            &self.dir,
+            PENDING,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?);
         pending.write_all(&bytes)?;
-        pending.as_file().sync_all()?;
-        pending.persist(path)?;
+        pending.sync_all()?;
+        renameat(&self.dir, PENDING, &self.dir, name)?;
         self.dir.sync_all()
     }
 
     pub(crate) fn remove(&self, id: &str) -> io::Result<()> {
-        match std::fs::remove_file(self.path(id)?) {
-            Ok(()) => self.dir.sync_all(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        let _guard = self
+            .writes
+            .lock()
+            .map_err(|_| io::Error::other("terminal journal write lock unavailable"))?;
+        self.unlink(&record_name(id)?)?;
+        self.dir.sync_all()
     }
 
-    fn path(&self, id: &str) -> io::Result<PathBuf> {
-        if !valid_id(id) {
-            return Err(io::Error::other("invalid terminal journal id"));
+    fn unlink(&self, name: &str) -> io::Result<()> {
+        match unlinkat(&self.dir, name, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
         }
-        Ok(self.root.join(format!("{id}.json")))
     }
+}
+
+fn trampoline_file(stem: &[u8]) -> bool {
+    let Some(stem) = stem.strip_prefix(b"harw-job-exec-") else {
+        return false;
+    };
+    let Some(numbers) = stem
+        .strip_suffix(b".plan")
+        .or_else(|| stem.strip_suffix(b".report"))
+    else {
+        return false;
+    };
+    let mut parts = numbers.split(|byte| *byte == b'-');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit))
+    }) && parts.next().is_none()
+}
+
+fn private_metadata(file: &File) -> io::Result<std::fs::Metadata> {
+    let meta = file.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "terminal state file or directory is not private",
+        ));
+    }
+    Ok(meta)
+}
+
+fn record_name(id: &str) -> io::Result<String> {
+    if !valid_id(id) {
+        return Err(io::Error::other("invalid terminal journal id"));
+    }
+    Ok(format!("{id}.json"))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(root: PathBuf) -> io::Result<State> {
+    State::open(root)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
