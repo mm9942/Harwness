@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use futures_util::{SinkExt, StreamExt};
 #[cfg(feature = "onion-files")]
 pub use harw_onion::DialedOnionStream;
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::cloud_files::{ChunkRequest, FileChunk};
 use harw_node_transport::{
     ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, UpgradedIo, empty_body,
@@ -44,7 +45,7 @@ use harw_protocol::methods::{METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME};
 use harw_protocol::session_wire::{HelloAck, HelloParams, SESSION_WIRE_MINOR, features};
 use harw_protocol::{
     ClientCaps, Cursor, FrameEnvelope, FrameSource, PortError, PortFuture, ProtocolVersion,
-    RequestEnvelope, ResponseEnvelope, SessionFrame,
+    RequestEnvelope, ResponseEnvelope, SessionEvent, SessionFrame,
 };
 use harw_session_ws::codec::{Inbound, decode, decode_frame_notification, encode_request};
 use harw_session_ws::{Role, WebSocketStream, WsLimits, upgrade};
@@ -251,10 +252,18 @@ impl Shared {
             tracing::trace!(session = %session.as_str(), "frame for a session without attachment");
             return;
         };
+        let approval_notice = matches!(
+            &envelope.frame,
+            SessionFrame::Session(SessionEvent::SessionError { message, .. })
+                if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE
+        );
         if sub.push(envelope) == Push::Open {
             // h19: only a frame handed to a live subscription advances the
             // resume cursor; dropped or lagged frames must be replayed.
-            self.record_resume_cursor(&session, cursor);
+            // A roster notice may carry the host's head ahead of the transcript.
+            if !approval_notice {
+                self.record_resume_cursor(&session, cursor);
+            }
         } else {
             let mut state = lock(&self.state);
             if state

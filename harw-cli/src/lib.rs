@@ -32,6 +32,8 @@ mod admin;
 mod onion_identity;
 mod agent_cmd;
 mod attach_cmd;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+mod terminal_cmd;
 mod auth;
 mod auth_migrate;
 mod device_cmd;
@@ -697,6 +699,8 @@ fn starts_tui(cli: &Cli) -> bool {
     match &cli.command {
         None => cli.chat.prompt.is_none(),
         Some(Command::Chat(args)) => args.prompt.is_none(),
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(args)) => args.action.is_interactive(),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => true,
@@ -717,6 +721,8 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Analyze(_) => "analyze",
             Command::Session { .. } => "session",
             Command::Attach(_) => "attach",
+            #[cfg(all(unix, feature = "onion-terminal-client"))]
+            Command::Terminal(_) => "terminal",
             Command::Config { .. } => "config",
             Command::Provider { .. } => "provider",
             Command::Model { .. } => "model",
@@ -960,6 +966,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             None => Ok(()),
         },
         Some(Command::Attach(args)) => attach_cmd::run(&args, home_override),
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(args)) => terminal_cmd::run(&args, home_override),
         Some(Command::Init) => cmd_init(home_override),
         Some(Command::Onboard) => {
             let home = home::resolve_home(home_override)?;
@@ -1178,6 +1186,8 @@ fn run_startup_migrations(
     home_override: Option<PathBuf>,
 ) -> Result<(), String> {
     let layers = match command {
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(_)) => return Ok(()),
         // The dedicated Hub does not read or migrate ordinary application config.
         #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
         Some(Command::Gateway {

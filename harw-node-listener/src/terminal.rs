@@ -7,15 +7,15 @@ use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use harw_node_transport::{owner_process_channel_binding_of, peer_of};
 use harw_protocol::terminal::{
-    MAX_TERMINAL_BINARY_BYTES, MAX_TERMINAL_CONTROL_BYTES, TERMINAL_FEATURE, TERMINAL_WS_PATH,
-    TERMINAL_WS_SUBPROTOCOL, TerminalBlock, TerminalClientControl as Client,
-    TerminalErrorCode as Refusal, TerminalServerControl as Server,
+    MAX_TERMINAL_BINARY_BYTES, MAX_TERMINAL_CONTROL_BYTES, TERMINAL_WS_PATH, TerminalBlock,
+    TerminalClientControl as Client, TerminalErrorCode as Refusal, TerminalServerControl as Server,
+    TerminalVersion,
 };
 use harw_session_host::ConnectionId;
 use harw_session_ws::upgrade;
 use harw_terminal::{
     TerminalAccess, TerminalAttachment, TerminalIdentity, TerminalOutput, TerminalService,
-    TerminalSocketPermit,
+    TerminalResizeOutcome, TerminalSocketPermit,
 };
 use harw_types::{AuthStrength, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
@@ -81,11 +81,24 @@ impl TerminalRoute {
         {
             return status(StatusCode::FORBIDDEN, "");
         }
-        if let Err(error) =
-            upgrade::validate_upgrade_for(&request, TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL)
+        let version = if upgrade::validate_upgrade_for(
+            &request,
+            TERMINAL_WS_PATH,
+            TerminalVersion::V2.subprotocol(),
+        )
+        .is_ok()
         {
-            return upgrade::rejection_response(&error);
-        }
+            TerminalVersion::V2
+        } else {
+            if let Err(error) = upgrade::validate_upgrade_for(
+                &request,
+                TERMINAL_WS_PATH,
+                TerminalVersion::V1.subprotocol(),
+            ) {
+                return upgrade::rejection_response(&error);
+            }
+            TerminalVersion::V1
+        };
         let Ok(port) = handler.host.connect(identity) else {
             return status(StatusCode::FORBIDDEN, "");
         };
@@ -133,10 +146,10 @@ impl TerminalRoute {
             request,
             config,
             TERMINAL_WS_PATH,
-            TERMINAL_WS_SUBPROTOCOL,
+            version.subprotocol(),
             move |socket| async move {
                 let _guard = guard;
-                run(socket, access, closed, slot).await;
+                run(socket, access, closed, slot, version).await;
             },
         ) {
             Ok(response) => response.map(|_| Full::new(Bytes::new())),
@@ -163,13 +176,14 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     access: TerminalAccess,
     mut closed: watch::Receiver<bool>,
     mut slot: TerminalSocketPermit,
+    version: TerminalVersion,
 ) {
     let negotiated = tokio::select! {
         biased;
         _ = closed.changed() => return,
         inbound = timeout(HELLO_TIMEOUT, socket.next()) => match inbound {
             Ok(Some(Ok(Message::Text(text)))) => match Client::decode(text.as_bytes()) {
-                Ok(Client::Hello { feature }) => feature == TERMINAL_FEATURE,
+                Ok(Client::Hello { feature }) => feature == version.feature(),
                 _ => false,
             },
             _ => false,
@@ -191,7 +205,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             if !send_control(
                 &mut socket,
                 Server::Ready {
-                    feature: TERMINAL_FEATURE.into(),
+                    feature: version.feature().into(),
                     profiles,
                     limits,
                 },
@@ -237,7 +251,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                 let Some(Ok(message)) = inbound else { return };
                 let response = match message {
                     Message::Text(text) => match Client::decode(text.as_bytes()) {
-                        Ok(control) => dispatch(access.clone(), &mut attached, control).await,
+                        Ok(control) => dispatch(access.clone(), &mut attached, control, version).await,
                         Err(_) => Err(Refusal::Invalid),
                     },
                     Message::Binary(bytes) => input(&attached, &bytes).await,
@@ -284,6 +298,7 @@ async fn dispatch(
     access: TerminalAccess,
     attached: &mut Option<Attachment>,
     control: Client,
+    version: TerminalVersion,
 ) -> Result<Server, Refusal> {
     match control {
         Client::Hello { .. } => Err(Refusal::Invalid),
@@ -326,9 +341,13 @@ async fn dispatch(
         }
         Client::Resize { size } => {
             let terminal = Arc::clone(&attached.as_ref().ok_or(Refusal::Invalid)?.terminal);
-            blocking(move || terminal.resize(size))
-                .await
-                .map(|size| Server::Resized { size })
+            match blocking(move || terminal.resize_with_outcome(size)).await? {
+                TerminalResizeOutcome::Applied(size) => Ok(Server::Resized { size }),
+                TerminalResizeOutcome::Unchanged(unchanged) if version == TerminalVersion::V2 => {
+                    Ok(Server::ResizeRefused { requested: size, unchanged })
+                }
+                TerminalResizeOutcome::Unchanged(_) => Err(Refusal::Unavailable),
+            }
         }
         Client::Detach => {
             let terminal = attached.take().ok_or(Refusal::Invalid)?.terminal;

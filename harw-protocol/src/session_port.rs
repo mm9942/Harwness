@@ -191,6 +191,14 @@ pub trait SessionPort: Send + Sync {
         unsupported(crate::methods::METHOD_DOD_ASK_ANSWER)
     }
 
+    /// Look up the retained receipt for an exact prior request. An absent
+    /// receipt leaves the answer outcome unknown.
+    fn dod_answer_receipt(
+        &self, _request: crate::dod::AnswerRequest,
+    ) -> PortFuture<'_, Option<crate::dod::AnswerReceipt>> {
+        unsupported(crate::methods::METHOD_DOD_ASK_RECEIPT)
+    }
+
     /// Read-only file operations bound to an admitted Onion session.
     fn cloud_files(&self, _command: crate::cloud_files::FilesCommand) -> PortFuture<'_, crate::cloud_files::FilesReply> {
         unsupported(crate::methods::METHOD_CLOUD_FILES)

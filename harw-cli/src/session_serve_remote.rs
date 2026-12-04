@@ -162,8 +162,11 @@ const REMOTE_DIR_NAME: &str = "remote";
 /// # Errors
 /// An invalid active profile name.
 pub(crate) fn remote_state_dir(home: &Path) -> Result<PathBuf, String> {
-    let profile = harw_home::active_profile_name(home);
-    let dir = harw_home::profile_dir(home, &profile)
+    remote_state_dir_for_profile(home, &harw_home::active_profile_name(home))
+}
+
+pub(crate) fn remote_state_dir_for_profile(home: &Path, profile: &str) -> Result<PathBuf, String> {
+    let dir = harw_home::profile_dir(home, profile)
         .map_err(|error| format!("Profilverzeichnis '{profile}' nicht auflösbar: {error}"))?;
     Ok(dir
         .join(crate::session_serve::STATE_DIR_NAME)
@@ -512,7 +515,7 @@ pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
 
 /// Stronger, path-bound trust source for the optional two-peer status command.
 /// Ordinary attach retains its existing policy-file compatibility.
-#[cfg(feature = "onion")]
+#[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client")))]
 pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String> {
     use std::fs::File;
     use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
@@ -1129,23 +1132,27 @@ async fn start_remote_composed(
                 Some(Arc::new(harw_runtime::dod_watch::DodWatch::open(&home)
                     .map_err(|_| "DoD dispatcher owner unavailable".to_owned())?))
             } else { None };
-            let answer = match std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT") {
+            let (answer, receipt) = match std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT") {
                 Ok(raw) => {
                     let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
                         .ok_or_else(|| "invalid HARW_DOD_MOBILE_ANSWER_GRANT".to_owned())?;
                     let owner = watch.as_ref().cloned().ok_or("DoD answer requires an explicit dispatcher owner")?;
+                    let lookup_owner = Arc::clone(&owner);
                     let answer: harw_session_host::dod_read::DodAnswerProvider = Arc::new(move |actor, request, current| {
                         owner.answer(actor, request, || current())
                     });
-                    Some((grant, answer))
+                    let receipt: harw_session_host::dod_read::DodReceiptProvider = Arc::new(move |actor, request, current| {
+                        lookup_owner.answer_receipt(actor, request, || current())
+                    });
+                    (Some((grant, answer)), Some(receipt))
                 }
-                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotPresent) => (None, None),
                 Err(_) => return Err("invalid DoD answer grant encoding".into()),
             };
             let source = watch.clone();
-            host.install_dod_owner(grant, Arc::new(move |request| {
+            host.install_dod_owner_with_receipts(grant, Arc::new(move |request| {
                 mobile_dod_snapshot(&home, request, source.as_deref())
-            }), watch.is_some(), answer).map_err(|error| format!("DoD read service: {error}"))?;
+            }), watch.is_some(), answer, receipt).map_err(|error| format!("DoD read service: {error}"))?;
             if let Some(owner) = watch { owner.start_with_advisory(advisory); }
         }
         let files = remote_dir.join("cloud-files-v1");

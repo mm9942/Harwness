@@ -364,6 +364,25 @@ impl SessionPort for RemotePort {
         })
     }
 
+    fn dod_answer_receipt(&self, request: harw_protocol::dod::AnswerRequest)
+        -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_RECEIPT_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD receipt lookup not negotiated".into()));
+            }
+            request.validate()?;
+            let receipt: Option<harw_protocol::dod::AnswerReceipt> = self.connection.call(
+                harw_protocol::methods::METHOD_DOD_ASK_RECEIPT, &request, Effect::None).await?;
+            if let Some(receipt) = &receipt {
+                receipt.validate()?;
+                if receipt.request != request {
+                    return Err(harw_protocol::PortError::Protocol("DoD receipt mismatch".into()));
+                }
+            }
+            Ok(receipt)
+        })
+    }
+
     fn cloud_files(
         &self, command: harw_protocol::cloud_files::FilesCommand,
     ) -> PortFuture<'_, harw_protocol::cloud_files::FilesReply> {

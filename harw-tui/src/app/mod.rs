@@ -94,6 +94,10 @@
 
 mod input;
 mod terminal;
+#[cfg(all(unix, feature = "onion-terminal"))]
+pub mod remote_terminal;
+#[cfg(feature = "onion-dod")]
+pub(crate) mod hosted_dod;
 mod turn_events;
 mod key_routing;
 mod viewport;

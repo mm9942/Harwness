@@ -188,6 +188,18 @@ impl OnionClient {
             .map(|stream| crate::DialedOnionStream(self.retain_stream(stream.into_io())))
     }
 
+    /// Dials a DoD observation or triage stream isolated from chat and Files.
+    pub async fn dial_dod_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_inner(locator, isolation::Purpose::Dod, bootstrap_timeout, true, Some(dial_timeout))
+            .await
+            .map(|io| self.retain_stream(io))
+    }
+
     /// Dial the pinned service on its separate Terminal circuit group.
     pub async fn dial_terminal(
         &self,
@@ -196,7 +208,8 @@ impl OnionClient {
         dial_timeout: Duration,
     ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
         self.dial_inner(locator, isolation::Purpose::Terminal, bootstrap_timeout, true, Some(dial_timeout))
-            .await.map(crate::DialedTerminalOnionStream)
+            .await
+            .map(|io| crate::DialedTerminalOnionStream { io, locator: locator.clone() })
     }
 
     /// Keep the Arti runtime alive across the terminal HTTP upgrade.
@@ -207,7 +220,10 @@ impl OnionClient {
         dial_timeout: Duration,
     ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
         self.dial_terminal(locator, bootstrap_timeout, dial_timeout).await
-            .map(|stream| crate::DialedTerminalOnionStream(self.retain_stream(stream.into_io())))
+            .map(|mut stream| {
+                stream.io = self.retain_stream(stream.io);
+                stream
+            })
     }
 
     fn retain_stream(self: &Arc<Self>, io: OnionStream) -> OnionStream {
@@ -280,18 +296,18 @@ impl Drop for OnionClient {
 
 // Keep Arti ownership in the I/O so Hyper, WebSocket and their split
 // halves inherit it automatically when they take ownership of the stream.
-struct RetainedOnionStream {
+struct RetainedOnionStream<C> {
     io: OnionStream,
-    _client: Arc<OnionClient>,
+    _client: Arc<C>,
 }
 
-impl AsyncRead for RetainedOnionStream {
+impl<C> AsyncRead for RetainedOnionStream<C> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         self.get_mut().io.as_mut().poll_read(cx, buf)
     }
 }
 
-impl AsyncWrite for RetainedOnionStream {
+impl<C> AsyncWrite for RetainedOnionStream<C> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         self.get_mut().io.as_mut().poll_write(cx, buf)
     }

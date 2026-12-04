@@ -11,6 +11,8 @@ rust-version.workspace = true
 [features]
 onion-files = []
 onion = ["onion-files", "harw-onion/client"]
+# Also usable by the protected Tor transport without selecting desktop Arti.
+terminal = ["dep:getrandom", "harw-session-ws/terminal-wire"]
 
 [dependencies]
 harw-onion = { path = "../harw-onion" }
@@ -24,6 +26,7 @@ harw-fsutil = { path = "../harw-fsutil" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = "0.4.3"
+getrandom = { version = "0.4.3", optional = true }
 tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 hyper = { version = "1", features = ["client", "http1"] }

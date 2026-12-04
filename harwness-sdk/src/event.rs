@@ -84,9 +84,18 @@ pub struct EventSource {
     pub parent: Option<SessionId>,
     /// Anzeigename der Rolle (z. B. `assistant`, `explorer`).
     pub role: String,
+    #[cfg(feature = "remote")]
+    pub(crate) remote_source: Option<crate::RemoteSource>,
 }
 
 impl EventSource {
+    /// Source scope of the connection that delivered the event, if remote.
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn remote_source(&self) -> Option<&crate::RemoteSource> {
+        self.remote_source.as_ref()
+    }
+
     /// `true` für die Wurzelsitzung (kein Elternteil).
     #[must_use]
     pub fn is_root(&self) -> bool {
@@ -301,6 +310,8 @@ pub(crate) fn map_agent_event(event: AgentEvent) -> Option<SdkEvent> {
         session_id: SessionId::from_core(&agent),
         parent: parent.as_ref().map(SessionId::from_core),
         role,
+        #[cfg(feature = "remote")]
+        remote_source: None,
     };
     match kind {
         AgentEventKind::Turn(turn) => map_turn_event(source, turn),
@@ -492,6 +503,8 @@ mod tests {
             session_id: SessionId::from_core(&harw_types::SessionId::from_str("root")),
             parent: None,
             role: "assistant".into(),
+            #[cfg(feature = "remote")]
+            remote_source: None,
         }
     }
 

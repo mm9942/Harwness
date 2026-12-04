@@ -11,17 +11,27 @@ use harw_node_transport::{
     ClientOptions, HandshakeError, LocalNode, NodeTransportClient, NodeVerifier, TransportError,
     UpgradeError, VerifyError, node_key_fingerprint,
 };
+#[cfg(feature = "terminal")]
+use harw_onion::DialedTerminalOnionStream;
 #[cfg(feature = "onion")]
 use harw_onion::{
     DialedOnionStream, OnionClient, OnionClientConfig, OnionError, OnionLocator, OnionStage,
     OnionStream,
 };
 use harw_protocol::PortError;
+#[cfg(feature = "terminal")]
+use harw_protocol::terminal::{
+    MAX_TERMINAL_BINARY_BYTES, TERMINAL_WS_OFFER, TERMINAL_WS_PATH, TerminalVersion,
+};
+#[cfg(feature = "terminal")]
+use harw_session_ws::{Role, WebSocketStream, WsLimits, upgrade};
 use harw_types::NodeId;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::conn::{NodeUpgradeError, open_node_socket, start, verified_node_key};
+#[cfg(feature = "terminal")]
+use crate::terminal::{Disconnect, Refusal, TerminalConnection, TerminalError};
 use crate::{ConnectOptions, ConnectionProfile, NodeEndpoint, RemoteConnection};
 
 /// Cancellation of an individual connect attempt. Clones cancel each other.
@@ -49,6 +59,7 @@ pub enum ConnectStage {
     NodeHandshake,
     Upgrade,
     SessionHello,
+    TerminalHello,
 }
 
 /// Stable failure classification for callers that need to decide whether to redial.
@@ -165,30 +176,43 @@ impl DirectConnector {
         .await
     }
 
+    /// Checks the selected profile against trusted pins before initializing a dialer.
+    ///
+    /// # Errors
+    /// The selected profile has no trusted key or its pin does not match.
+    pub fn validate_profile_pin(&self, profile: &ConnectionProfile) -> Result<(), ConnectFailure> {
+        self.profile_peer(profile).map(|_| ())
+    }
+
     fn profile_peer<'a>(
         &self,
         profile: &'a ConnectionProfile,
     ) -> Result<SelectedPeer<'a>, ConnectFailure> {
-        let node = profile.node_id();
-        let fingerprint = node_key_fingerprint(profile.public_key()).ok_or_else(|| {
-            ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch)
-        })?;
-        let verifier = self.verifier.as_ref();
-        check_known(verifier, node)?;
-        if !verifier
-            .sealed_peer_verifier()
-            .is_some_and(|pins| pins.matches_pin(node, profile.public_key()))
-        {
-            return Err(ConnectFailure::new(
-                ConnectStage::Trust,
-                ConnectFailureKind::PinMismatch,
-            ));
-        }
-        Ok(SelectedPeer {
-            node,
-            fingerprint: Some(fingerprint),
-        })
+        profile_peer(self.verifier.as_ref(), profile)
     }
+}
+
+fn profile_peer<'a>(
+    verifier: &dyn NodeVerifier,
+    profile: &'a ConnectionProfile,
+) -> Result<SelectedPeer<'a>, ConnectFailure> {
+    let node = profile.node_id();
+    let fingerprint = node_key_fingerprint(profile.public_key())
+        .ok_or_else(|| ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch))?;
+    check_known(verifier, node)?;
+    if !verifier
+        .sealed_peer_verifier()
+        .is_some_and(|pins| pins.matches_pin(node, profile.public_key()))
+    {
+        return Err(ConnectFailure::new(
+            ConnectStage::Trust,
+            ConnectFailureKind::PinMismatch,
+        ));
+    }
+    Ok(SelectedPeer {
+        node,
+        fingerprint: Some(fingerprint),
+    })
 }
 
 /// Connects an already selected legacy direct endpoint against a configured pin.
@@ -320,6 +344,62 @@ impl OnionConnector {
             .await
     }
 
+    /// Opens a terminal socket on a separate retained Onion circuit.
+    /// A matching explicit profile pin and a current terminal grant are required.
+    #[cfg(feature = "terminal")]
+    pub async fn connect_terminal(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<TerminalConnection, ConnectFailure> {
+        check_cancelled(cancellation, ConnectStage::Configuration)?;
+        let locator = profile.onion().ok_or_else(missing_route)?;
+        let peer = self.node.profile_peer(profile)?;
+        let OnionConnectBudgets {
+            bootstrap,
+            dial,
+            node_handshake,
+        } = self.budgets;
+        checked_deadline(checked_deadline(Instant::now(), bootstrap)?, dial)?;
+        let attempt = Box::pin(
+            self.client
+                .dial_terminal_retaining_client(locator, bootstrap, dial),
+        );
+        let dialed = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(cancelled(ConnectStage::Dial)),
+            result = attempt => result.map_err(onion_failure)?,
+        };
+        let transport = ClientOptions {
+            handshake_timeout: node_handshake,
+            ..ClientOptions::default()
+        };
+        terminal_over(
+            dialed,
+            &self.node.local,
+            self.node.verifier.as_ref(),
+            peer,
+            &transport,
+            cancellation,
+        )
+        .await
+    }
+
+    /// Opens a DoD-purpose stream using the exact enrolled profile pin.
+    pub async fn connect_dod(
+        &self,
+        profile: &ConnectionProfile,
+        options: ConnectOptions,
+        cancellation: &ConnectCancellation,
+    ) -> Result<RemoteConnection, ConnectFailure> {
+        self.connect_profile_onion(profile, OnionPurpose::Dod, options, cancellation).await
+    }
+
+    /// Public-key digest of the local identity used to authenticate this connector.
+    pub fn caller_key_digest(&self) -> harw_types::ContentDigest {
+        harw_types::ContentDigest::of(&self.node.local.identity.public_key)
+    }
+
     /// Connects a legacy Onion alias against its already configured node pin.
     ///
     /// # Errors
@@ -383,6 +463,11 @@ impl OnionConnector {
                         .dial_files_retaining_client(locator, bootstrap, dial)
                         .await
                         .map(OnionDial::Files),
+                    OnionPurpose::Dod => self
+                        .client
+                        .dial_dod_retaining_client(locator, bootstrap, dial)
+                        .await
+                        .map(OnionDial::Session),
                 }
             });
         let dialed = tokio::select! {
@@ -414,11 +499,140 @@ impl OnionConnector {
     }
 }
 
+/// Uses a sealed terminal stream from the caller's retained protected Tor
+/// runtime. The stream must have dialed the chosen profile's exact locator.
+#[cfg(feature = "terminal")]
+pub async fn connect_terminal_over(
+    stream: DialedTerminalOnionStream,
+    profile: &ConnectionProfile,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+) -> Result<TerminalConnection, ConnectFailure> {
+    check_cancelled(cancellation, ConnectStage::Configuration)?;
+    if profile.onion().ok_or_else(missing_route)? != stream.locator() {
+        return Err(ConnectFailure::new(
+            ConnectStage::Configuration,
+            ConnectFailureKind::UnsupportedRoute,
+        ));
+    }
+    let peer = profile_peer(verifier, profile)?;
+    terminal_over(stream, local, verifier, peer, transport, cancellation).await
+}
+
+#[cfg(feature = "terminal")]
+async fn terminal_over(
+    stream: DialedTerminalOnionStream,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    peer: SelectedPeer<'_>,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+) -> Result<TerminalConnection, ConnectFailure> {
+    let handshake_end = checked_deadline(Instant::now(), transport.handshake_timeout)?;
+    let attempt =
+        NodeTransportClient::connect_over(stream.into_io(), local, peer.node, verifier, transport);
+    let client = during(
+        ConnectStage::NodeHandshake,
+        handshake_end,
+        cancellation,
+        attempt,
+    )
+    .await?
+    .map_err(node_failure)?;
+    finish_terminal(client, peer, cancellation).await
+}
+
+#[cfg(feature = "terminal")]
+async fn finish_terminal(
+    client: NodeTransportClient,
+    peer: SelectedPeer<'_>,
+    cancellation: &ConnectCancellation,
+) -> Result<TerminalConnection, ConnectFailure> {
+    if !verified_node_key(&client, peer.node).is_some_and(|key| Some(key) == peer.fingerprint) {
+        return Err(ConnectFailure::new(
+            ConnectStage::NodeHandshake,
+            ConnectFailureKind::PinMismatch,
+        ));
+    }
+    let deadline = checked_deadline(Instant::now(), Duration::from_secs(30))?;
+    let (upgraded, version) = during(ConnectStage::Upgrade, deadline, cancellation, async {
+        let (request, key) =
+            upgrade::client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_OFFER)
+                .map_err(|_| {
+                    ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
+                })?;
+        let upgraded = client
+            .upgrade(request.map(|_| harw_node_transport::empty_body()))
+            .await
+            .map_err(terminal_upgrade_failure)?;
+        let selected = upgraded
+            .response
+            .headers()
+            .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim);
+        let version = [TerminalVersion::V2, TerminalVersion::V1]
+            .into_iter()
+            .find(|version| selected == Some(version.subprotocol()))
+            .ok_or_else(|| ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol))?;
+        upgrade::verify_client_response_for(&upgraded.response, &key, version.subprotocol())
+            .map_err(|_| {
+                ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
+            })?;
+        Ok::<_, ConnectFailure>((upgraded, version))
+    })
+    .await??;
+    let limits = WsLimits {
+        max_message_bytes: MAX_TERMINAL_BINARY_BYTES,
+        max_frame_bytes: MAX_TERMINAL_BINARY_BYTES,
+        ..WsLimits::default()
+    }
+    .tungstenite_config()
+    .read_buffer_size(MAX_TERMINAL_BINARY_BYTES)
+    .write_buffer_size(0)
+    .max_write_buffer_size(MAX_TERMINAL_BINARY_BYTES + 1024);
+    let socket = WebSocketStream::from_raw_socket(upgraded.io, Role::Client, Some(limits)).await;
+    // Ready includes bounded launcher checks over the eligible catalog.
+    let deadline = checked_deadline(Instant::now(), Duration::from_secs(40))?;
+    during(
+        ConnectStage::TerminalHello,
+        deadline,
+        cancellation,
+        TerminalConnection::negotiate(socket, upgraded.peer.node_id, version),
+    )
+    .await?
+    .map_err(terminal_hello_failure)
+}
+
+#[cfg(feature = "terminal")]
+fn terminal_upgrade_failure(error: UpgradeError) -> ConnectFailure {
+    match error {
+        UpgradeError::NotSwitched(404) => {
+            ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Unavailable)
+        }
+        error => upgrade_failure(NodeUpgradeError::Transport(error)),
+    }
+}
+
+#[cfg(feature = "terminal")]
+fn terminal_hello_failure(error: TerminalError) -> ConnectFailure {
+    let kind = match error {
+        TerminalError::Refused(Refusal::Denied) => ConnectFailureKind::AuthorityDenied,
+        TerminalError::Refused(Refusal::Unavailable | Refusal::Busy)
+        | TerminalError::Disconnected(Disconnect::Transport) => ConnectFailureKind::Unavailable,
+        _ => ConnectFailureKind::Protocol,
+    };
+    ConnectFailure::caused_by(ConnectStage::TerminalHello, kind, error)
+}
+
 #[cfg(feature = "onion")]
 #[derive(Clone, Copy)]
 enum OnionPurpose {
     Session,
     Files,
+    Dod,
 }
 
 #[cfg(feature = "onion")]

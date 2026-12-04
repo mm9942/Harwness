@@ -1477,6 +1477,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more 2.1.1",
  "document-features",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix 1.1.5",
@@ -3241,6 +3242,7 @@ dependencies = [
  "harw-tui",
  "harw-types",
  "harw-web",
+ "harwness-sdk",
  "hmac 0.12.1",
  "http",
  "http-body-util",
@@ -5523,6 +5525,7 @@ dependencies = [
  "aws-lc-rs",
  "bytes",
  "futures-util",
+ "getrandom 0.4.3",
  "harw-fsutil",
  "harw-node-transport",
  "harw-onion",
@@ -6018,6 +6021,7 @@ name = "harw-tui"
 version = "0.10.0"
 dependencies = [
  "crossterm 0.29.0",
+ "futures-util",
  "harw-activity",
  "harw-agent-artifact",
  "harw-agent-dsl",
@@ -6044,6 +6048,7 @@ dependencies = [
  "harw-registry-defaults",
  "harw-runtime",
  "harw-sandbox",
+ "harw-session-remote",
  "harw-session-store",
  "harw-step-list",
  "harw-test-support",
@@ -6053,6 +6058,7 @@ dependencies = [
  "harw-tools",
  "harw-tui-layout",
  "harw-types",
+ "harwness-sdk",
  "jiff 0.2.37",
  "ratatui",
  "rustix 1.1.5",
@@ -6065,6 +6071,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "unicode-width 0.2.0",
+ "vt100",
  "zeroize",
 ]
 
@@ -6163,7 +6170,9 @@ dependencies = [
 name = "harwness-sdk"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
  "futures-core",
+ "futures-util",
  "harw-agent-artifact",
  "harw-agent-dsl",
  "harw-config",
@@ -6171,6 +6180,7 @@ dependencies = [
  "harw-extension-api",
  "harw-home",
  "harw-media",
+ "harw-node-transport",
  "harw-protocol",
  "harw-provider-http",
  "harw-runtime",
@@ -6179,14 +6189,19 @@ dependencies = [
  "harw-session-host",
  "harw-session-remote",
  "harw-session-store",
+ "harw-session-ws",
  "harw-tools",
  "harw-types",
+ "hex",
+ "http-body-util",
+ "hyper",
  "jiff 0.2.37",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
  "tokio-stream",
+ "tower-service",
  "tracing",
 ]
 
@@ -12358,6 +12373,39 @@ name = "void"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
+
+[[package]]
+name = "vt100"
+version = "0.15.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84cd863bf0db7e392ba3bd04994be3473491b31e66340672af5d11943c6274de"
+dependencies = [
+ "itoa",
+ "log",
+ "unicode-width 0.1.14",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5022b5fbf9407086c180e9557be968742d839e68346af7792b8592489732197"
+dependencies = [
+ "arrayvec",
+ "utf8parse",
+ "vte_generate_state_changes",
+]
+
+[[package]]
+name = "vte_generate_state_changes"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e369bee1b05d510a7b4ed645f5faa90619e05437111783ea5848f28d97d3c2e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
 
 [[package]]
 name = "walkdir"

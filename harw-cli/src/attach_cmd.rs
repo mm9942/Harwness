@@ -24,6 +24,9 @@ use harw_types::{IngressSurface, NodeId};
 
 use crate::cli::AttachArgs;
 
+#[cfg(all(unix, feature = "onion"))]
+mod hosted;
+
 /// Relativer Pfad des Standard-Sockets unterhalb von `$XDG_RUNTIME_DIR`.
 ///
 /// Platzhalter, bis die Konvention des Session-Daemons (#91) auf dieser Basis
@@ -190,6 +193,20 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
         .build()
         .map_err(|e| format!("Runtime konnte nicht gestartet werden: {e}"))?;
     runtime.block_on(async move {
+        #[cfg(all(unix, feature = "onion"))]
+        let dod = {
+            use std::io::IsTerminal as _;
+            if matches!(&target, Target::Node { route: NodeRoute::OnionOnly, .. })
+                && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+            {
+                match crate::home::resolve_home(home_override.clone()) {
+                    Ok(home) => hosted::dod::Connector::load(home, &target).await.ok(),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        };
         let options = ConnectOptions::new("harw attach");
         let port: Arc<dyn SessionPort> = Arc::new(target.connect(home_override, options).await?);
         let session = match &args.session {
@@ -200,18 +217,23 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
             ),
             None => None,
         };
+        #[cfg(all(unix, feature = "onion"))]
+        if let Some(dod) = dod {
+            return harw_tui::attach::run_attach_with_dod(port, session, Arc::new(dod))
+                .await.map_err(|error| error.to_string());
+        }
         run_attach(port, session).await.map_err(|e| e.to_string())
     })
 }
 
-fn load_node_config(home: &Path, cwd: &Path) -> Result<harw_config::ResolvedConfig, String> {
+fn load_node_config(home: &Path, profile: &str, cwd: &Path) -> Result<harw_config::ResolvedConfig, String> {
     let spec = crate::runtime_entry::runtime_spec(
         harw_runtime::EntryKind::SessionHost,
         home,
         cwd,
         crate::runtime_entry::local_principal(IngressSurface::Tui),
     );
-    harw_runtime::load_config(&spec)
+    harw_runtime::load_config_for_profile(&spec, profile)
         .map(|(config, _)| config)
         .map_err(|e| format!("Konfiguration: {e}"))
 }
@@ -276,8 +298,13 @@ async fn connect_node_target(
 
 /// Use the existing active-profile AuthHub credential, never a new key.
 async fn load_node_identity(home: &Path) -> Result<LocalNode, String> {
+    load_node_identity_for_profile(home, &harw_home::active_profile_name(home)).await
+}
+
+/// Use the AuthHub credential of the profile selected for this connection.
+pub(crate) async fn load_node_identity_for_profile(home: &Path, profile: &str) -> Result<LocalNode, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("Arbeitsverzeichnis: {e}"))?;
-    let config = load_node_config(home, &cwd)?;
+    let config = load_node_config(home, profile, &cwd)?;
     let node = config
         .harness
         .session_listener
@@ -517,7 +544,7 @@ mod tests {
             project_config.join("config.toml"),
             "[session_listener]\nnode_id = \"attacker\"\n[infrastructure]\nauth_socket = \"/attacker/auth.sock\"\n",
         )?;
-        let config = load_node_config(home.path(), project.path())?;
+        let config = load_node_config(home.path(), &harw_home::active_profile_name(home.path()), project.path())?;
         assert_eq!(
             config.harness.session_listener.node_id.as_deref(),
             Some("trusted-client")

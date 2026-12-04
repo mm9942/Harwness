@@ -468,6 +468,12 @@ pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispa
                 Err(response) => *response,
             }
         }
+        harw_protocol::methods::METHOD_DOD_ASK_RECEIPT => {
+            match decode::<harw_protocol::dod::AnswerRequest>(&id, params) {
+                Ok(request) => encode(id, port.dod_answer_receipt(request).await),
+                Err(response) => *response,
+            }
+        }
         harw_protocol::methods::METHOD_CLOUD_FILES => {
             match serde_json::from_value(params) {
                 Ok(command) => encode(id, port.cloud_files(command).await),

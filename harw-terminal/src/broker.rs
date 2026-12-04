@@ -1082,6 +1082,14 @@ pub enum TerminalOutput {
     Pending,
 }
 
+/// The result of attempting to resize the currently attached terminal.
+pub enum TerminalResizeOutcome {
+    /// The PTY accepted this grid.
+    Applied(TerminalSize),
+    /// The PTY refused the resize and independently reported its previous grid.
+    Unchanged(TerminalSize),
+}
+
 impl TerminalAttachment {
     fn with_session<T>(
         &self,
@@ -1110,16 +1118,32 @@ impl TerminalAttachment {
     }
 
     pub fn resize(&self, size: TerminalSize) -> Result<TerminalSize, Refusal> {
+        match self.resize_with_outcome(size)? {
+            TerminalResizeOutcome::Applied(size) => Ok(size),
+            TerminalResizeOutcome::Unchanged(_) => Err(Refusal::Unavailable),
+        }
+    }
+
+    /// Resize the active PTY or verify that the previous grid is unchanged.
+    pub fn resize_with_outcome(&self, size: TerminalSize) -> Result<TerminalResizeOutcome, Refusal> {
         let size = size.validate().map_err(|_| Refusal::Invalid)?;
         self.with_session(|session| {
             if session.snapshot().state != TerminalState::Attached {
                 return Err(Refusal::Stale);
             }
             let lease = session.lease.as_ref().ok_or(Refusal::Unavailable)?;
-            launcher::resize(&lease.master, size).map_err(|_| Refusal::Unavailable)?;
+            if launcher::resize(&lease.master, size).is_err() {
+                let previous = session.snapshot().size;
+                if launcher::terminal_size(&lease.master).ok() == Some(previous)
+                    && (self.access.current)()
+                {
+                    return Ok(TerminalResizeOutcome::Unchanged(previous));
+                }
+                return Err(Refusal::Unavailable);
+            }
             session.snapshot_mut().size = size;
             session.timers.activity = Instant::now();
-            Ok(size)
+            Ok(TerminalResizeOutcome::Applied(size))
         })
     }
 

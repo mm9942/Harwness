@@ -617,6 +617,26 @@ impl DodWatch {
         self.commit_answer(&mut live, actor, request, now, &authorized)
     }
 
+    /// Recover a retained answer without resolving the question or enqueuing any work.
+    pub fn answer_receipt(
+        &self, actor: &str, request: &wire::AnswerRequest, authorized: impl Fn() -> bool,
+    ) -> Result<Option<wire::AnswerReceipt>, PortError> {
+        request.validate()?;
+        let live = self.live.lock().map_err(|_| unavailable())?;
+        self.ns.confirm().map_err(|_| unavailable())?;
+        if live.poisoned || request.ticket.owner_epoch != live.header.epoch || !authorized() {
+            return Err(denied());
+        }
+        let receipt = live.header.receipts.iter().find(|row| {
+            row.actor == actor && row.result.request.request_id == request.request_id
+        });
+        match receipt {
+            Some(row) if row.result.request == *request => Ok(Some(row.result.clone())),
+            Some(_) => Err(denied()),
+            None => Ok(None),
+        }
+    }
+
     fn commit_answer(
         &self, live: &mut Live, actor: &str, request: wire::AnswerRequest, now: i64,
         authorized: &impl Fn() -> bool,
@@ -698,18 +718,36 @@ mod tests {
         let page = owner.inbox(101)?;
         let ticket = page.questions.first().ok_or_else(invalid)?.ticket.clone();
         let request = wire::AnswerRequest { request_id: FindingId::new().to_string(), ticket, answer: wire::TriageAnswer::TreatNormally };
+        assert_eq!(owner.answer_receipt(ACTOR, &request, || true)?, None);
         let result = {
             let mut live = owner.live.lock().map_err(|_| invalid())?;
             assert!(owner.commit_answer(&mut live, ACTOR, request.clone(), 102, &|| false).is_err());
             assert_eq!(live.dispatcher.pending_questions(102).len(), 1);
-            owner.commit_answer(&mut live, ACTOR, request.clone(), 102, &|| true)?
+            let result = owner.commit_answer(&mut live, ACTOR, request.clone(), 102, &|| true)?;
+            // More recent entries can displace an answer from the inbox
+            // without evicting it from the durable receipt journal.
+            for offset in 1..=wire::MAX_RECENT_ANSWERS as u64 {
+                let mut later = result.clone();
+                later.request.request_id = FindingId::new().to_string();
+                later.request.ticket.finding_id = FindingId::new().to_string();
+                later.request.ticket.revision += offset;
+                live.header.receipts.push(Receipt { actor: ACTOR.into(), result: later });
+            }
+            owner.ns.save(&live.header, &live.dispatcher)?;
+            result
         };
         assert_eq!(result.disposition, wire::AnswerDisposition::TriageQueued);
         drop(owner);
         let restored = fixture(temp.path())?;
+        let recent = restored.inbox(103)?.recent_answers;
+        assert!(!recent.iter().any(|receipt| receipt.request == request));
+        assert_eq!(restored.answer_receipt(ACTOR, &request, || true)?, Some(result.clone()));
+        assert_eq!(restored.answer_receipt(&"bb".repeat(32), &request, || true)?, None);
+        assert!(restored.answer_receipt(ACTOR, &request, || false).is_err());
         assert_eq!(restored.answer(ACTOR, request.clone(), || true)?, result);
         let mut changed = request.clone();
         changed.answer = wire::TriageAnswer::AllowCurrent;
+        assert!(restored.answer_receipt(ACTOR, &changed, || true).is_err());
         assert!(restored.answer(ACTOR, changed, || true).is_err());
         assert!(restored.answer(ACTOR, request, || false).is_err());
         let live = restored.live.lock().map_err(|_| invalid())?;

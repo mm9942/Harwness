@@ -682,7 +682,20 @@ pub fn config_layers_report(home: &Path) -> HomeResult<LayerReport> {
 /// Wie [`config_layers_report`].
 pub fn config_layers_report_at(home: &Path, cwd: &Path) -> HomeResult<LayerReport> {
     let profile = active_profile_name(home);
-    config_layers_report_in(home, &profile, Some(cwd))
+    config_layers_report_at_profile(home, &profile, cwd)
+}
+
+/// Discovers config layers for an already selected profile and working
+/// directory. The active-profile pointer may change independently.
+///
+/// # Errors
+/// As for [`config_layers_report_at`], including an invalid profile name.
+pub fn config_layers_report_at_profile(
+    home: &Path,
+    profile: &str,
+    cwd: &Path,
+) -> HomeResult<LayerReport> {
+    config_layers_report_in(home, profile, Some(cwd))
 }
 
 /// Testbarer Kern von [`config_layers_report`] ohne Env-/CWD-Zugriff.

@@ -64,11 +64,18 @@ impl DodReadGrant {
 /// receives a user-selected file path, shell argument or model identity.
 pub type DodReadProvider = Arc<dyn Fn(SnapshotRequest) -> Result<Snapshot, PortError> + Send + Sync>;
 
-pub type DodAnswerProvider = Arc<dyn Fn(&str, AnswerRequest, Arc<dyn Fn() -> bool + Send + Sync>) -> Result<AnswerReceipt, PortError> + Send + Sync>;
+pub type DodAuthority = Arc<dyn Fn() -> bool + Send + Sync>;
+
+pub type DodAnswerProvider = Arc<dyn Fn(&str, AnswerRequest, DodAuthority) -> Result<AnswerReceipt, PortError> + Send + Sync>;
+
+pub type DodReceiptProvider = Arc<
+    dyn Fn(&str, &AnswerRequest, DodAuthority) -> Result<Option<AnswerReceipt>, PortError> + Send + Sync,
+>;
 
 pub(crate) struct DodAnswerService {
     pub grant: DodReadGrant,
     pub answer: DodAnswerProvider,
+    pub receipt: Option<DodReceiptProvider>,
 }
 
 pub(crate) struct DodReadService {

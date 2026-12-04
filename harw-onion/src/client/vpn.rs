@@ -121,7 +121,11 @@ impl ProtectedOnionClient {
         timeout: Duration,
     ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
         self.dial(&self.hub, target.host(), target.port(), preferences(target, Purpose::Terminal, false), timeout)
-            .await.map(crate::DialedTerminalOnionStream)
+            .await
+            .map(|io| crate::DialedTerminalOnionStream {
+                io: Box::pin(super::RetainedOnionStream { io, _client: Arc::clone(&self.hub) }),
+                locator: target.clone(),
+            })
     }
 
     pub async fn dial_app_onion(

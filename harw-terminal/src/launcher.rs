@@ -23,7 +23,7 @@ use harw_protocol::terminal::TerminalSize;
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
-use rustix::termios::{Winsize, tcsetwinsize};
+use rustix::termios::{Winsize, tcgetwinsize, tcsetwinsize};
 use serde::Deserialize;
 
 use crate::{local, state};
@@ -489,6 +489,11 @@ pub(crate) fn resize(fd: impl std::os::fd::AsFd, size: TerminalSize) -> io::Resu
         },
     )?;
     Ok(())
+}
+
+pub(crate) fn terminal_size(fd: impl std::os::fd::AsFd) -> io::Result<TerminalSize> {
+    let size = tcgetwinsize(fd)?;
+    Ok(TerminalSize { rows: size.ws_row, cols: size.ws_col })
 }
 
 fn other(error: impl std::fmt::Display) -> io::Error {
