@@ -12,6 +12,6 @@ mod state;
 
 pub use broker::{
     TerminalAccess, TerminalAttachment, TerminalGrant, TerminalGrantTable, TerminalIdentity,
-    TerminalOutput, TerminalProfile, TerminalResizeOutcome, TerminalService, TerminalServiceConfig,
-    TerminalSocketPermit,
+    TerminalOutput, TerminalOutputWatch, TerminalProfile, TerminalResizeOutcome, TerminalService,
+    TerminalServiceConfig, TerminalSocketPermit,
 };

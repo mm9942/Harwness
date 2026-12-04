@@ -15,6 +15,8 @@ use harw_protocol::terminal::{
 };
 use harw_types::{DeviceId, NodeId, TenantId};
 use serde::{Deserialize, Serialize};
+use tokio::io::{Interest, unix::AsyncFd};
+use tokio::sync::watch;
 
 use crate::{launcher, local, state};
 
@@ -29,7 +31,6 @@ const LIMITS: TerminalLimits = TerminalLimits {
 };
 const MAX_RECORDS: usize = 32;
 const MAX_LISTED: usize = 8;
-const TERMINAL_SOCKETS_PER_DEVICE: u8 = 4;
 const TERMINAL_SOCKETS_PER_NODE: u8 = 32;
 const MAX_PROFILES: usize = 8;
 const MAX_GRANTS: usize = 128;
@@ -295,6 +296,7 @@ struct Session {
     lease: Option<local::Lease>,
     current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     output: VecDeque<u8>,
+    output_changes: watch::Sender<()>,
     timers: Timers,
     close_state: TerminalState,
     input_credit: u64,
@@ -335,6 +337,7 @@ impl Session {
             lease,
             current,
             output: VecDeque::new(),
+            output_changes: watch::channel(()).0,
             timers: Timers::new(now),
             close_state: TerminalState::Exited,
             input_credit: u64::from(LIMITS.max_block_bytes),
@@ -370,11 +373,15 @@ impl Session {
         if self.live()
             && (self.snapshot().state != TerminalState::Closing || reason == TerminalState::Revoked)
         {
+            let changed = self.snapshot().state != TerminalState::Closing || self.close_state != reason;
             self.snapshot_mut().state = TerminalState::Closing;
             self.close_state = reason;
             if reason == TerminalState::Revoked {
                 self.output.clear();
                 self.snapshot_mut().output_start = self.snapshot().output_end;
+            }
+            if changed {
+                self.output_changes.send_replace(());
             }
         }
     }
@@ -413,6 +420,7 @@ impl Session {
             ExitOutcome::Signaled { signal, .. } => self.snapshot_mut().signal = Some(signal),
             _ => {}
         }
+        self.output_changes.send_replace(());
     }
 
     fn input(&mut self, block: &TerminalBlock) -> Result<u64, Refusal> {
@@ -469,6 +477,9 @@ pub struct TerminalService {
 }
 
 impl TerminalService {
+    /// Bounds attached and directory sockets for one device.
+    pub const SOCKETS_PER_DEVICE: usize = 4;
+
     /// A root-owned, bounded startup file referencing an independent root-owned grant file.
     pub fn from_file(path: &Path) -> io::Result<Arc<Self>> {
         let config: FileConfig = load_trusted(path)?;
@@ -574,33 +585,32 @@ impl TerminalService {
     }
 
     fn sweep(&self) {
+        self.sweep_with_recovery(|profile, launcher, id| {
+            local::recovery_complete(&profile.socket, profile.launcher_uid, launcher, id).is_ok()
+        });
+    }
+
+    fn sweep_with_recovery(
+        &self,
+        mut recover: impl FnMut(&TerminalProfile, &local::LauncherIdentity, &str) -> bool,
+    ) {
         let Ok(mut sessions) = self.sessions.lock() else {
             return;
         };
         let now = Instant::now();
-        for (id, session) in &mut *sessions {
+        let mut recoveries = Vec::new();
+        for session in sessions.values_mut() {
             if !session.live() || session.opening {
                 continue;
             }
             if session.recovery_pending {
                 if now.duration_since(session.timers.current_check) >= Duration::from_secs(1) {
                     session.timers.current_check = now;
-                    if session.record.boot != self.boot
-                        || self
-                            .profiles
-                            .get(&session.record.snapshot.profile)
-                            .is_some_and(|profile| {
-                                local::recovery_complete(
-                                    &profile.socket,
-                                    profile.launcher_uid,
-                                    &session.record.launcher,
-                                    id,
-                                )
-                                .is_ok()
-                            })
-                    {
+                    if session.record.boot != self.boot {
                         session.ended(ExitOutcome::Unknown);
                         self.persist(session);
+                    } else if let Some(profile) = self.profiles.get(&session.snapshot().profile) {
+                        recoveries.push((profile, session.snapshot().handle.clone(), session.record.launcher));
                     }
                 }
                 continue;
@@ -621,6 +631,29 @@ impl TerminalService {
             }
             if tick(session) {
                 self.persist(session)
+            }
+        }
+        drop(sessions);
+
+        // A launcher cleanup request can wait without blocking unrelated PTY I/O.
+        for (profile, handle, launcher) in recoveries {
+            if !recover(profile, &launcher, &handle.id) {
+                continue;
+            }
+            let Ok(mut sessions) = self.sessions.lock() else {
+                return;
+            };
+            if let Some(session) = sessions.get_mut(&handle.id)
+                && session.recovery_pending
+                && !session.opening
+                && session.lease.is_none()
+                && session.record.boot == self.boot
+                && session.record.launcher == launcher
+                && session.snapshot().handle == handle
+                && session.snapshot().profile == profile.id
+            {
+                session.ended(ExitOutcome::Unknown);
+                self.persist(session);
             }
         }
     }
@@ -662,8 +695,26 @@ fn tick(session: &mut Session) -> bool {
     if outcome.is_some() {
         session.process_exit = outcome
     }
+    let output_before = session.snapshot().output_end;
+    if drain_output(session)
+        && let Some(outcome) = session.process_exit.take()
+    {
+        session.ended(outcome);
+        return true;
+    }
+    if session.snapshot().output_end != output_before {
+        session.output_changes.send_replace(());
+    }
+    false
+}
+
+/// Read one block under the session lock, preserving the master PTY byte order.
+fn drain_output(session: &mut Session) -> bool {
+    let Some(lease) = session.lease.as_mut() else {
+        return true;
+    };
     let mut buffer = [0; MAX_TERMINAL_BLOCK_BYTES];
-    let drained = match lease.master.read(&mut buffer) {
+    match lease.master.read(&mut buffer) {
         Ok(count) if count > 0 => {
             if session.close_state != TerminalState::Revoked {
                 let Some(bytes) = buffer.get(..count) else {
@@ -680,12 +731,7 @@ fn tick(session: &mut Session) -> bool {
             error.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
         ),
-    };
-    if drained && let Some(outcome) = session.process_exit.take() {
-        session.ended(outcome);
-        return true;
     }
-    false
 }
 
 #[derive(Default)]
@@ -772,7 +818,7 @@ impl TerminalAccess {
                 .values()
                 .filter(|owner| *owner == device)
                 .count()
-                >= usize::from(TERMINAL_SOCKETS_PER_DEVICE)
+                >= TerminalService::SOCKETS_PER_DEVICE
         {
             return Err(Refusal::Busy);
         }
@@ -987,8 +1033,19 @@ impl TerminalAccess {
         if session.opening {
             return Err(Refusal::Busy);
         }
-        if (!session.recovery_pending && !session.admission_current())
-            || self.revision(&session.snapshot().profile) != Ok(session.record.revision)
+        let same_admission = session.current.as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.current));
+        if !(self.current)() {
+            // Withdraw this writer's own authority, never a replacement's.
+            if same_admission {
+                session.start_close(TerminalState::Revoked);
+            }
+            return Err(Refusal::Denied);
+        }
+        if (!session.recovery_pending && !same_admission && !session.admission_current())
+            || self.broker.state.check_path().is_err()
+            || self.broker.grants.revision(&self.identity, &session.snapshot().profile)
+                != Some(session.record.revision)
         {
             session.start_close(TerminalState::Revoked);
             return Err(Refusal::Denied);
@@ -1113,7 +1170,67 @@ pub enum TerminalResizeOutcome {
     Unchanged(TerminalSize),
 }
 
+/// Readiness for one exact attachment. The descriptor only wakes the caller,
+/// which still reads through the broker's grant, generation and offset checks.
+pub struct TerminalOutputWatch {
+    pty: Option<AsyncFd<std::fs::File>>,
+    buffered: Option<watch::Receiver<()>>,
+}
+
+impl TerminalOutputWatch {
+    /// Wake when the PTY is readable or broker maintenance made output available.
+    pub async fn ready(&mut self) {
+        let Self { pty, buffered } = self;
+        tokio::select! {
+            result = async {
+                let Some(buffered) = buffered.as_mut() else {
+                    return std::future::pending().await;
+                };
+                buffered.changed().await
+            } => {
+                if result.is_err() {
+                    *buffered = None;
+                }
+            }
+            closed = async {
+                let Some(pty) = pty.as_ref() else {
+                    return std::future::pending().await;
+                };
+                match pty.readable().await {
+                    Ok(mut guard) => {
+                        let readiness = guard.ready();
+                        guard.clear_ready();
+                        readiness.is_read_closed() || readiness.is_error()
+                    }
+                    Err(_) => true,
+                }
+            } => {
+                if closed {
+                    *pty = None;
+                }
+            }
+        }
+    }
+}
+
 impl TerminalAttachment {
+    /// Subscribe to both the PTY and output a maintenance sweep already read.
+    pub async fn watch_output(self: &Arc<Self>) -> Result<TerminalOutputWatch, Refusal> {
+        let terminal = Arc::clone(self);
+        let (pty, buffered) = tokio::task::spawn_blocking(move || {
+            terminal.with_session(|session| {
+                let pty = session.lease.as_ref().and_then(|lease| lease.master.try_clone().ok());
+                Ok((pty, session.output_changes.subscribe()))
+            })
+        })
+        .await
+        .map_err(|_| Refusal::Unavailable)??;
+        Ok(TerminalOutputWatch {
+            pty: pty.and_then(|pty| AsyncFd::with_interest(pty, Interest::READABLE).ok()),
+            buffered: Some(buffered),
+        })
+    }
+
     fn with_session<T>(
         &self,
         operation: impl FnOnce(&mut Session) -> Result<T, Refusal>,
@@ -1172,10 +1289,15 @@ impl TerminalAttachment {
 
     pub fn output(&self, offset: u64) -> Result<TerminalOutput, Refusal> {
         self.with_session(|session| {
-            let snapshot = session.snapshot();
-            if snapshot.state == TerminalState::Detached {
+            if session.snapshot().state == TerminalState::Detached {
                 return Err(Refusal::Stale);
             }
+            if session.snapshot().state == TerminalState::Attached
+                && offset == session.snapshot().output_end
+            {
+                drain_output(session);
+            }
+            let snapshot = session.snapshot();
             if offset < snapshot.output_start {
                 return Ok(TerminalOutput::Gap {
                     from: offset,

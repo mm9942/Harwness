@@ -1,5 +1,6 @@
 //! The terminal route has its own Onion admission and WebSocket limits.
 
+use std::future::{Future, pending};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use harw_session_host::ConnectionId;
 use harw_session_ws::upgrade;
 use harw_terminal::{
     TerminalAccess, TerminalAttachment, TerminalIdentity, TerminalOutput, TerminalService,
-    TerminalResizeOutcome, TerminalSocketPermit,
+    TerminalOutputWatch, TerminalResizeOutcome, TerminalSocketPermit,
 };
 use harw_types::{AuthStrength, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
@@ -134,9 +135,10 @@ impl TerminalRoute {
         };
         let service = self.service;
         let (access, slot) = match blocking(move || {
+            let available = current.clone();
             let access = service.access(terminal_identity, current)?;
-            let slot = access.reserve_socket()?;
-            Ok((access, slot))
+            let permit = access.reserve_socket()?;
+            Ok((access, SocketAdmission { permit, available }))
         })
         .await
         {
@@ -168,11 +170,10 @@ impl TerminalRoute {
                     version.subprotocol(),
                     move |socket| async move {
                         let _guard = guard;
-                        let available = || carrier.current() && !host.is_draining();
                         tokio::select! {
                             biased;
                             () = carrier.terminal_retired() => {},
-                            () = run(socket, access, closed, slot, available, version) => {},
+                            () = run(socket, access, closed, slot, version) => {},
                         }
                     },
                 ))
@@ -201,19 +202,65 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| Refusal::Unavailable)?
 }
 
+struct SocketAdmission {
+    permit: TerminalSocketPermit,
+    available: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
 struct Attachment {
     terminal: Arc<TerminalAttachment>,
     output: u64,
+    wake: TerminalOutputWatch,
+    // Continue immediately after a block while retaining socket input fairness.
+    drain: bool,
+}
+
+impl Attachment {
+    async fn new(terminal: TerminalAttachment, output: u64) -> Result<Self, Refusal> {
+        let terminal = Arc::new(terminal);
+        let wake = terminal.watch_output().await?;
+        Ok(Self {
+            terminal,
+            output,
+            wake,
+            drain: true,
+        })
+    }
+}
+
+enum TerminalTurn<T> {
+    Inbound(T),
+    Output,
+}
+
+async fn next_terminal_turn<T>(
+    inbound: impl Future<Output = T>,
+    output: impl Future<Output = ()>,
+    prefer_output: bool,
+) -> TerminalTurn<T> {
+    if prefer_output {
+        tokio::select! {
+            biased;
+            () = output => TerminalTurn::Output,
+            message = inbound => TerminalTurn::Inbound(message),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            message = inbound => TerminalTurn::Inbound(message),
+            () = output => TerminalTurn::Output,
+        }
+    }
 }
 
 async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<S>,
     access: TerminalAccess,
     mut closed: watch::Receiver<bool>,
-    mut slot: TerminalSocketPermit,
-    available: impl Fn() -> bool,
+    admission: SocketAdmission,
     version: TerminalVersion,
 ) {
+    let SocketAdmission { mut permit, available } = admission;
     if !available() {
         return;
     }
@@ -266,11 +313,12 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
     }
-    let mut attached = None;
+    let mut attached: Option<Attachment> = None;
     let mut turn = interval(OUTPUT_TURN);
     turn.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut idle_grants = interval(IDLE_GRANT_TURN);
     idle_grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut prefer_output = false;
     loop {
         if !available() {
             return;
@@ -285,56 +333,124 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
             return;
         }
-        tokio::select! {
-            change = closed.changed() => if change.is_err() { return },
-            _ = idle_grants.tick(), if attached.is_none() => {
-                slot = match blocking(move || slot.revalidate()).await {
+        let unattached = attached.is_none();
+        let io = tokio::select! {
+            biased;
+            change = closed.changed() => {
+                if change.is_err() {
+                    return;
+                }
+                continue;
+            }
+            _ = idle_grants.tick(), if unattached => {
+                let revalidated = blocking(move || permit.revalidate()).await;
+                if !available() || *closed.borrow() {
+                    return;
+                }
+                permit = match revalidated {
                     Ok(active) => active,
                     Err(code) => {
                         send_control(&mut socket, Server::Error { code }).await;
                         return;
                     }
                 };
+                continue;
             }
-            inbound = socket.next() => {
-                let Some(Ok(message)) = inbound else { return };
-                if !available() { return; }
+            io = next_terminal_turn(
+                socket.next(),
+                async {
+                    let Some(writer) = attached.as_mut() else {
+                        return pending().await;
+                    };
+                    if !writer.drain {
+                        tokio::select! {
+                            _ = writer.wake.ready() => {},
+                            _ = turn.tick() => {},
+                        }
+                    }
+                },
+                prefer_output,
+            ) => io,
+        };
+        match io {
+            TerminalTurn::Inbound(inbound) => {
+                let Some(Ok(message)) = inbound else {
+                    return;
+                };
+                if !available() || *closed.borrow() {
+                    return;
+                }
+                // Send the receipt before choosing the PTY output turn. The
+                // next read can still win immediately if the echo is pending.
+                prefer_output = true;
                 let response = match message {
                     Message::Text(text) => match Client::decode(text.as_bytes()) {
-                        Ok(control) => dispatch(access.clone(), &mut attached, control, version).await,
+                        Ok(control) => {
+                            dispatch(access.clone(), &mut attached, control, version).await
+                        }
                         Err(_) => Err(Refusal::Invalid),
                     },
                     Message::Binary(bytes) => input(&attached, &bytes).await,
                     Message::Ping(_) | Message::Pong(_) => {
-                        if !matches!(timeout(WRITE_TIMEOUT, socket.flush()).await, Ok(Ok(()))) { return }
+                        if !matches!(timeout(WRITE_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
+                            return;
+                        }
                         continue;
                     }
                     _ => return,
                 };
-                if !available() { return; }
                 let response = response.unwrap_or_else(|code| Server::Error { code });
-                let fatal = matches!(response, Server::Error { code: Refusal::Denied });
-                if !send_control(&mut socket, response).await || fatal { return }
+                if !available() || *closed.borrow() {
+                    return;
+                }
+                let fatal = matches!(
+                    response,
+                    Server::Error {
+                        code: Refusal::Denied
+                    }
+                );
+                if !send_control(&mut socket, response).await || fatal {
+                    return;
+                }
             }
-            _ = turn.tick(), if attached.is_some() => {
-                let Some(writer) = attached.as_mut() else { continue };
+            TerminalTurn::Output => {
+                if !available() || *closed.borrow() {
+                    return;
+                }
+                let Some(writer) = attached.as_mut() else {
+                    continue;
+                };
+                prefer_output = false;
+                writer.drain = false;
                 let terminal = Arc::clone(&writer.terminal);
                 let offset = writer.output;
                 let output = blocking(move || terminal.output(offset)).await;
-                if !available() { return; }
+                if !available() || *closed.borrow() {
+                    return;
+                }
                 match output {
-                    Ok(TerminalOutput::Pending) => {},
+                    Ok(TerminalOutput::Pending) => {}
                     Ok(TerminalOutput::Block(block)) => {
-                        let Ok(bytes) = block.encode() else { return };
-                        if !send(&mut socket, Message::Binary(bytes.into())).await { return }
+                        let Ok(bytes) = block.encode() else {
+                            return;
+                        };
+                        if !send(&mut socket, Message::Binary(bytes.into())).await {
+                            return;
+                        }
                         writer.output = block.offset + block.bytes.len() as u64;
+                        writer.drain = true;
                     }
                     Ok(TerminalOutput::Gap { from, to }) => {
-                        if !send_control(&mut socket, Server::OutputGap { from, to }).await { return }
+                        if !send_control(&mut socket, Server::OutputGap { from, to }).await {
+                            return;
+                        }
                         writer.output = to;
+                        writer.drain = true;
                     }
                     Ok(TerminalOutput::State(session)) => {
-                        if !send_control(&mut socket, Server::Status { session }).await { return }
+                        if !send_control(&mut socket, Server::Status { session }).await {
+                            return;
+                        }
                         attached = None;
                     }
                     Err(code) => {
@@ -371,10 +487,7 @@ async fn dispatch(
             let Some(terminal) = terminal else {
                 return Ok(Server::Status { session });
             };
-            *attached = Some(Attachment {
-                terminal: Arc::new(terminal),
-                output: 0,
-            });
+            *attached = Some(Attachment::new(terminal, 0).await?);
             Ok(Server::Opened { session })
         }
         Client::Attach {
@@ -386,10 +499,7 @@ async fn dispatch(
             }
             let (terminal, session) =
                 blocking(move || access.attach(&handle, output_offset)).await?;
-            *attached = Some(Attachment {
-                terminal: Arc::new(terminal),
-                output: output_offset,
-            });
+            *attached = Some(Attachment::new(terminal, output_offset).await?);
             Ok(Server::Attached { session })
         }
         Client::Resize { size } => {

@@ -131,6 +131,9 @@ impl Surface {
         let mut pending = VecDeque::new();
         let mut rendered_offset = *output_offset;
         loop {
+            if let Some(sent) = self.submit(connection, &pending).await? {
+                pending.push_back(sent);
+            }
             if self.redraw {
                 guard
                     .terminal()
@@ -138,9 +141,6 @@ impl Surface {
                     .map_err(|err| err.to_string())?;
                 *output_offset = rendered_offset;
                 self.redraw = false;
-            }
-            if let Some(sent) = self.submit(connection, &pending).await? {
-                pending.push_back(sent);
             }
             tokio::select! {
                 event = events.next() => {
