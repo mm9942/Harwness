@@ -14,7 +14,8 @@
     <string name="directory_cloud_library">Bibliothèque cloud</string>
     <string name="directory_on_gateway">Sur cette passerelle</string>
     <string name="directory_new_session">Nouvelle session</string>
-    <string name="home_quick_actions">Actions rapides</string>
+    <string name="home_quick_actions">Menu</string>
+    <string name="home_collapse_menu">Replier le menu</string>
     <string name="directory_new_chat">Nouvelle conversation</string>
     <string name="directory_project">Projet</string>
     <string name="directory_topic_project">Aucun projet sélectionné · en créer un à partir du sujet</string>

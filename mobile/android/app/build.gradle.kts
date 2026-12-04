@@ -65,8 +65,8 @@ android {
         applicationId = "dev.harw.mobile"
         minSdk = 28
         targetSdk = 37
-        versionCode = 68
-        versionName = "0.4.20-beta.7"
+        versionCode = 69
+        versionName = "0.4.20-beta.8"
         ndk { abiFilters += "arm64-v8a" }
     }
 

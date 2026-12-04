@@ -542,6 +542,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     @Composable
     private fun Workspace() {
         val cloudState by cloud.state.collectAsState()
+        var homeMenuExpanded by rememberSaveable { mutableStateOf(false) }
         val localState by onDevice.state.collectAsState()
         // Capture the concrete backend for this composition and its disposal callbacks.
         val connection = this.connection
@@ -1367,7 +1368,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onRemoteTerminal = ::openRemoteTerminal,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, null) },
-                    viewingLocal = state.local,
+                    menuExpanded = homeMenuExpanded,
+                    onMenuExpandedChange = { homeMenuExpanded = it },
                 ) { modifier ->
                     Column(modifier.pointerInput(homeDestination, homeNavigationEnabled) {
                         if (!homeNavigationEnabled) return@pointerInput
@@ -1480,7 +1482,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onRemoteTerminal = ::openRemoteTerminal,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, key?.takeIf { it.isNotEmpty() }) },
-                    viewingLocal = state.local,
+                    menuExpanded = homeMenuExpanded,
+                    onMenuExpandedChange = { homeMenuExpanded = it },
                 ) { modifier ->
                     WorkspaceScreen(
                         onSwitchBackend = { local ->

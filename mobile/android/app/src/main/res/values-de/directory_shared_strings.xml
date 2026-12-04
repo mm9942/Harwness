@@ -14,7 +14,8 @@
     <string name="directory_cloud_library">Cloud Library</string>
     <string name="directory_on_gateway">Auf diesem Gateway</string>
     <string name="directory_new_session">Neue Session</string>
-    <string name="home_quick_actions">Schnellmenü</string>
+    <string name="home_quick_actions">Menü</string>
+    <string name="home_collapse_menu">Menü einklappen</string>
     <string name="directory_new_chat">Neuer Chat</string>
     <string name="directory_project">Projekt</string>
     <string name="directory_topic_project">Kein Projekt ausgewählt · neues zum Thema anlegen</string>
