@@ -18,6 +18,8 @@
 //! | [`ApprovalHandler`], [`AutoDeny`], [`approval_fn`] | Freigaben |
 //! | [`SdkError`] | ein Fehlertyp für alles |
 //! | `RemoteHarwness` → `RemoteSession` (Feature `remote`) | dieselbe Sitzung in einem anderen Prozess, über die Control-Plane |
+//! | `ConnectionProfile` und `NodeContext` (Feature `remote`) | gepinnte Verbindungen mit eigener Schlüsselhoheit |
+//! | Feature `onion` | gepinnte Verbindungen über einen gemeinsam genutzten eingebetteten Tor-Client |
 //!
 //! # Voraussetzungen
 //! - Eine Tokio-Runtime (`rt` oder `rt-multi-thread`, mit `time`).
@@ -58,7 +60,19 @@ mod session;
 mod tool;
 
 #[cfg(feature = "remote")]
+mod node_credentials;
+#[cfg(feature = "remote")]
 mod remote;
+#[cfg(feature = "remote")]
+mod remote_error;
+#[cfg(feature = "remote")]
+mod remote_node;
+#[cfg(feature = "remote")]
+mod remote_profile;
+#[cfg(feature = "remote")]
+mod remote_source;
+#[cfg(feature = "terminal")]
+mod terminal;
 #[cfg(feature = "dod-shared-carrier")]
 mod dod;
 
@@ -85,7 +99,25 @@ pub use session::{
 pub use tool::{ContextItem, ContextSource, FnTool, Tool, ToolContext, ToolError};
 
 #[cfg(feature = "remote")]
+pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
+#[cfg(feature = "remote")]
 pub use remote::{RemoteBuilder, RemoteHarwness, RemoteSession, RemoteSessionInfo};
+#[cfg(feature = "remote")]
+pub use remote_error::{
+    RemoteCallErrorKind, RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage,
+};
+#[cfg(feature = "remote")]
+pub use remote_node::NodeContext;
+#[cfg(feature = "remote")]
+pub use remote_profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError};
+#[cfg(feature = "remote")]
+pub use remote_source::{RemoteSessionRef, RemoteSource};
+#[cfg(feature = "terminal")]
+pub use terminal::{
+    PartialInputReceipt, TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError,
+    TerminalEvent, TerminalLimits, TerminalOpenIntent, TerminalOutput, TerminalProfile, TerminalRef,
+    TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
+};
 #[cfg(feature = "dod-shared-carrier")]
 pub use dod::{
     DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDisposition, DodError, DodFinding,

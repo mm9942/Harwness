@@ -141,12 +141,32 @@ pub async fn run_attach(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
 ) -> Result<(), AttachError> {
+    run_stdio(port, session, #[cfg(feature = "onion-dod")] None).await
+}
+
+/// Mounts `/dod` on an interactive attachment to its already-selected source.
+#[cfg(feature = "onion-dod")]
+pub async fn run_attach_with_dod(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    dod: Arc<dyn crate::hosted_dod::HostedDodConnector>,
+) -> Result<(), AttachError> {
+    run_stdio(port, session, Some(dod)).await
+}
+
+async fn run_stdio(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    #[cfg(feature = "onion-dod")] dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+) -> Result<(), AttachError> {
     let (tx, rx) = mpsc::unbounded_channel();
-    // Blocking stdin reads live on their own thread; the view only sees lines.
+    let (advance, reader) = std::sync::mpsc::channel();
+    let _ = advance.send(());
+    // The alternate-screen DoD view takes input ownership between line reads.
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut line = String::new();
-        loop {
+        while reader.recv().is_ok() {
             line.clear();
             match stdin.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
@@ -162,7 +182,12 @@ pub async fn run_attach(
         }
     });
     let mut out = std::io::stdout();
-    attach_loop(port, session, rx, &mut out).await
+    attach_loop_inner(port, session, AttachInput {
+        lines: rx,
+        advance: Some(advance),
+        #[cfg(feature = "onion-dod")]
+        dod,
+    }, &mut out).await
 }
 
 fn render_cell(cell: &dyn HistoryCell, out: &mut dyn Write) -> Result<(), AttachError> {
@@ -532,7 +557,28 @@ impl View<'_> {
 pub async fn attach_loop(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
-    mut input: mpsc::UnboundedReceiver<String>,
+    input: mpsc::UnboundedReceiver<String>,
+    out: &mut dyn Write,
+) -> Result<(), AttachError> {
+    attach_loop_inner(port, session, AttachInput {
+        lines: input,
+        advance: None,
+        #[cfg(feature = "onion-dod")]
+        dod: None,
+    }, out).await
+}
+
+struct AttachInput {
+    lines: mpsc::UnboundedReceiver<String>,
+    advance: Option<std::sync::mpsc::Sender<()>>,
+    #[cfg(feature = "onion-dod")]
+    dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+}
+
+async fn attach_loop_inner(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    mut input: AttachInput,
     out: &mut dyn Write,
 ) -> Result<(), AttachError> {
     let session_id = match session {
@@ -553,6 +599,10 @@ pub async fn attach_loop(
         session_id.as_str(),
         ack.session.title.as_deref().unwrap_or("untitled")
     )?;
+    #[cfg(feature = "onion-dod")]
+    if input.dod.is_some() {
+        writeln!(out, "/dod opens the security view for this pinned worker")?;
+    }
     let mut view = View {
         port: Arc::clone(&port),
         session: session_id.clone(),
@@ -579,13 +629,13 @@ enum Event {
 async fn pump(
     view: &mut View<'_>,
     mut frames: Box<dyn FrameSource>,
-    input: &mut mpsc::UnboundedReceiver<String>,
+    input: &mut AttachInput,
 ) -> Result<(), AttachError> {
     let mut reattaches = 0_u32;
     loop {
         let event = tokio::select! {
             frame = frames.next() => Event::Frame(Box::new(frame)),
-            line = input.recv() => Event::Line(line),
+            line = input.lines.recv() => Event::Line(line),
         };
         match event {
             Event::Frame(frame) => match *frame {
@@ -609,8 +659,26 @@ async fn pump(
             },
             Event::Line(None) => return Ok(()),
             Event::Line(Some(line)) => {
+                #[cfg(feature = "onion-dod")]
+                if line.trim() == "/dod" {
+                    if let Some(connector) = input.dod.clone() {
+                        view.out.flush()?;
+                        if let Err(error) = crate::app::hosted_dod::run(connector).await {
+                            writeln!(view.out, "! DoD view: {error}")?;
+                        }
+                    } else {
+                        writeln!(view.out, "! DoD requires an interactive pinned Onion attachment")?;
+                    }
+                    if let Some(advance) = &input.advance {
+                        let _ = advance.send(());
+                    }
+                    continue;
+                }
                 if view.on_input(&line).await? {
                     return Ok(());
+                }
+                if let Some(advance) = &input.advance {
+                    let _ = advance.send(());
                 }
             }
         }

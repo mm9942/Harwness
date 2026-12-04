@@ -28,6 +28,8 @@ mod profile;
 pub mod reconnect;
 #[cfg(feature = "onion")]
 pub mod rollover;
+#[cfg(feature = "terminal")]
+pub mod terminal;
 
 pub use alias::{AliasStore, HostAlias};
 pub use conn::ChannelLiveness;
@@ -43,6 +45,8 @@ pub use connector::{
 };
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector};
+#[cfg(feature = "terminal")]
+pub use connector::connect_terminal_over;
 #[cfg(feature = "onion")]
 pub use connector::rollover::{HandoverSource, ManagedOnionRollover};
 #[cfg(all(feature = "onion-vpn", unix))]

@@ -162,8 +162,11 @@ const REMOTE_DIR_NAME: &str = "remote";
 /// # Errors
 /// An invalid active profile name.
 pub(crate) fn remote_state_dir(home: &Path) -> Result<PathBuf, String> {
-    let profile = harw_home::active_profile_name(home);
-    let dir = harw_home::profile_dir(home, &profile)
+    remote_state_dir_for_profile(home, &harw_home::active_profile_name(home))
+}
+
+pub(crate) fn remote_state_dir_for_profile(home: &Path, profile: &str) -> Result<PathBuf, String> {
+    let dir = harw_home::profile_dir(home, profile)
         .map_err(|error| format!("Profilverzeichnis '{profile}' nicht auflösbar: {error}"))?;
     Ok(dir
         .join(crate::session_serve::STATE_DIR_NAME)
@@ -512,7 +515,7 @@ pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
 
 /// Stronger, path-bound trust source for the optional two-peer status command.
 /// Ordinary attach retains its existing policy-file compatibility.
-#[cfg(feature = "onion")]
+#[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client")))]
 pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String> {
     use std::fs::File;
     use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};

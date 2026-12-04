@@ -27,9 +27,11 @@ onion-internal-probe = ["onion", "harw-node-listener/onion-internal-probe"]
 default = []
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
-onion = ["dep:aws-lc-rs", "harw-node-listener/onion-rollover", "harw-session-remote/onion", "harw-node-listener/onion-files", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
+onion = ["dep:aws-lc-rs", "harw-node-listener/onion-rollover", "harw-session-remote/onion", "harw-node-listener/onion-files", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion", "dep:harwness-sdk", "harwness-sdk/dod-shared-carrier", "harw-tui/onion-dod"]
 # The authenticated Onion terminal additionally needs an explicit fixed launcher policy.
-onion-terminal = ["onion", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
+onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
+# Terminal client over a separate pinned Tor circuit, without gateway ingress.
+onion-terminal-client = ["harw-session-remote/onion", "harw-session-remote/terminal", "harw-tui/onion-terminal"]
 # Optional exact Root-Hub placement and owner process proof. Default-off at startup.
 direct-owner-placement = [
     "dep:harw-cloud-gateway",
@@ -189,6 +191,7 @@ harw-runtime = { path = "../harw-runtime", features = ["cloud-workload-placement
 harw-protocol = { path = "../harw-protocol" }
 # W00 S09: `harw attach` connects through the session client (SessionPort).
 harw-session-remote = { path = "../harw-session-remote" }
+harwness-sdk = { path = "../harwness-sdk", optional = true, default-features = false }
 # Composition root of the opt-in session ingress (`src/session_serve.rs`,
 # `harw gateway --session-socket`): host + production driver + durable
 # adapters on a local Unix socket via the daemon's composition entry.

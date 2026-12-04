@@ -237,11 +237,21 @@ impl DialedOnionStream {
 }
 
 /// Created exclusively by the dedicated Terminal-purpose Arti dial.
-pub struct DialedTerminalOnionStream(OnionStream);
+pub struct DialedTerminalOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
 
 impl DialedTerminalOnionStream {
     #[must_use]
-    pub fn into_io(self) -> OnionStream { self.0 }
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
 }
 
 /// Delivered by the embedded Onion service after accepting a rendezvous.

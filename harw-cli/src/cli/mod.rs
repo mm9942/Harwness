@@ -46,6 +46,8 @@ mod sessions_backfill;
 mod settings;
 mod skill;
 mod tool;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+mod terminal;
 mod uia;
 pub mod values;
 
@@ -80,6 +82,8 @@ pub use sessions_backfill::*;
 pub use settings::*;
 pub use skill::*;
 pub use tool::*;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+pub use terminal::*;
 pub use uia::*;
 pub use values::*;
 
@@ -169,6 +173,9 @@ pub enum Command {
     },
     /// Hängt sich an eine laufende Host-Sitzung an (lokaler Socket oder Own-Cloud-Host).
     Attach(AttachArgs),
+    /// Verwaltet Terminals auf einem gepinnten Onion-Knoten.
+    #[cfg(all(unix, feature = "onion-terminal-client"))]
+    Terminal(TerminalArgs),
 
     // ── Konfiguration ───────────────────────────────────────────────────
     /// Zeigt und ändert Konfigurationswerte und Freigaben; ohne Unterbefehl startet ein Menü.
