@@ -136,30 +136,46 @@ fn freeze() -> DefenseAction {
     DefenseAction::Freeze
 }
 
-pub(super) struct Journal {
-    directory: File,
+pub(super) struct Journal<'owner> {
+    directory: &'owner File,
     uid: u32,
-    _lock: File,
+    owner_lock: &'owner File,
 }
 
-impl Journal {
-    pub(super) fn open(directory: File, uid: u32) -> io::Result<Self> {
-        let metadata = directory.metadata()?;
-        if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
+pub(super) fn open_owner_lock(directory: &File) -> io::Result<File> {
+    open_beneath(directory.as_fd(), Path::new(LOCK), OpenMode::read_only())
+}
+
+impl<'owner> Journal<'owner> {
+    pub(super) fn attach(
+        directory: &'owner File,
+        owner_lock: &'owner File,
+        uid: u32,
+    ) -> io::Result<Self> {
+        let journal = Self { directory, uid, owner_lock };
+        journal.confirm_owner()?;
+        // Clones of the owner's open file description retain the same lock.
+        // Another process opening the same inode cannot bypass a held lock.
+        flock(owner_lock, FlockOperation::NonBlockingLockExclusive)?;
+        journal.confirm_owner()?;
+        Ok(journal)
+    }
+
+    pub(super) fn confirm_owner(&self) -> io::Result<()> {
+        let metadata = self.directory.metadata()?;
+        if metadata.uid() != self.uid || metadata.mode() & 0o7777 != 0o700 {
             return Err(invalid());
         }
-        let lock = open_beneath(directory.as_fd(), Path::new(LOCK), OpenMode::read_only())?;
-        check_private_file(&lock, uid)?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
-        if !same_file_at(directory.as_fd(), Path::new(LOCK), &lock)? {
+        check_private_file(self.owner_lock, self.uid)?;
+        if !same_file_at(self.directory.as_fd(), Path::new(LOCK), self.owner_lock)? {
             return Err(invalid());
         }
-        Ok(Self { directory, uid, _lock: lock })
+        Ok(())
     }
 
     pub(super) fn snapshot(&self) -> io::Result<DefenseAudit> {
         let mut rows = Vec::new();
-        for (index, item) in Dir::read_from(&self.directory)?.enumerate() {
+        for (index, item) in Dir::read_from(self.directory)?.enumerate() {
             if index > MAX_APPROVALS * 4 + 8 {
                 return Err(invalid());
             }

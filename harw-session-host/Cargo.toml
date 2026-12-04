@@ -11,6 +11,7 @@ rust-version.workspace = true
 [features]
 onion-files = ["dep:harw-onion", "dep:harw-cloud-files"]
 owner-creation-receipts = ["dep:aws-lc-rs"]
+read-only-workspace-tools = ["dep:harw-extension-api", "dep:harw-tool-fs"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
@@ -30,6 +31,8 @@ zeroize = "1.9.0"
 # `ensure_child_of`) and the process sandbox probe (`harw-sandbox`:
 # `BwrapLauncher::discover`). None of them reaches hyper or tungstenite.
 harw-tools = { path = "../harw-tools" }
+harw-extension-api = { path = "../harw-extension-api", optional = true }
+harw-tool-fs = { path = "../harw-tool-fs", optional = true }
 harw-authority = { path = "../harw-authority" }
 harw-sandbox = { path = "../harw-sandbox" }
 # stepup: Nonce und Hash.

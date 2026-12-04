@@ -4,7 +4,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
-use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow};
+use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow, same_file_at};
 use harw_types::dod_audit::{
     DEFENSE_AUDIT_DIR, DEFENSE_AUDIT_FILE, DefenseAudit, MAX_DEFENSE_AUDIT_BYTES,
 };
@@ -13,29 +13,120 @@ use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
 const ACCOUNT: &str = "harw-escalator";
 const MAX_PASSWD_BYTES: u64 = 1024 * 1024;
 
-pub(super) fn publish() -> io::Result<()> {
-    if std::env::args_os().len() != 1 {
-        return Err(io::Error::other("usage: harw-escalator-audit"));
+/// Publish once while the installed Escalator journal is quiescent.
+pub fn publish_quiescent() -> io::Result<()> {
+    let installation = Installation::open()?;
+    let state = open_dir_at(installation.state_parent.as_fd(), Path::new(ACCOUNT))?;
+    let owner_lock = crate::journal::open_owner_lock(&state)?;
+    AuditPublisher::attach(installation, &state, &owner_lock)?.publish_current()
+}
+
+/// Read-only audit publication for the installed Escalator journal owner.
+///
+/// Invoke publication from the owner thread after durable journal mutations
+/// and startup recovery.
+pub struct AuditPublisher<'owner> {
+    installation: Installation,
+    journal: crate::journal::Journal<'owner>,
+    state: &'owner File,
+}
+
+impl<'owner> AuditPublisher<'owner> {
+    /// Attach to the installed journal using the service's lock descriptor.
+    /// Keep the existing owner lock alive throughout the session.
+    pub fn attach_active_owner(
+        state: &'owner File,
+        owner_lock: &'owner File,
+    ) -> io::Result<Self> {
+        Self::attach(Installation::open()?, state, owner_lock)
     }
-    let root = File::from(open_dir_nofollow(Path::new("/"))?);
-    check_root(&root)?;
-    let uid = rustix::process::geteuid().as_raw();
-    if uid == 0 || uid != rustix::process::getuid().as_raw() || uid != installed_uid(&root)? {
-        return Err(refused());
+
+    fn attach(
+        installation: Installation,
+        state: &'owner File,
+        owner_lock: &'owner File,
+    ) -> io::Result<Self> {
+        installation.confirm_paths(state)?;
+        let journal = crate::journal::Journal::attach(state, owner_lock, installation.uid)?;
+        Ok(Self {
+            installation,
+            journal,
+            state,
+        })
     }
-    let var = root_dir(&root, "var")?;
-    let var_lib = root_dir(&var, "lib")?;
-    let state = open_dir_at(var_lib.as_fd(), Path::new(ACCOUNT))?;
-    let journal = crate::journal::Journal::open(state, uid)?;
-    let run = root_dir(&root, "run")?;
-    let service = root_dir(&run, ACCOUNT)?;
+
+    /// Publish the current durable journal. The private journal is only read.
+    pub fn publish_current(&mut self) -> io::Result<()> {
+        self.confirm_current()?;
+        let initial_stamp = directory_stamp(self.state)?;
+        let report = self.journal.snapshot()?;
+        self.confirm_current()?;
+        if directory_stamp(self.state)? != initial_stamp {
+            return Err(io::Error::other("Escalator journal changed during audit publication"));
+        }
+        write_report(&self.installation.output, &report)
+    }
+
+    fn confirm_current(&self) -> io::Result<()> {
+        self.installation.confirm_paths(self.state)?;
+        self.journal.confirm_owner()
+    }
+}
+
+struct Installation {
+    uid: u32,
+    root: File,
+    var: File,
+    state_parent: File,
+    run: File,
+    output_parent: File,
+    output: File,
+}
+
+impl Installation {
+    fn open() -> io::Result<Self> {
+        let root = File::from(open_dir_nofollow(Path::new("/"))?);
+        check_root(&root)?;
+        let uid = rustix::process::geteuid().as_raw();
+        if uid == 0 || uid != rustix::process::getuid().as_raw() || uid != installed_uid(&root)? {
+            return Err(refused());
+        }
+        let var = root_dir(&root, "var")?;
+        let state_parent = root_dir(&var, "lib")?;
+        let run = root_dir(&root, "run")?;
+        let output_parent = root_dir(&run, ACCOUNT)?;
+        let output = open_dir_at(output_parent.as_fd(), output_leaf()?)?;
+        Ok(Self { uid, root, var, state_parent, run, output_parent, output })
+    }
+
+    fn confirm_paths(&self, state: &File) -> io::Result<()> {
+        for dir in [&self.root, &self.var, &self.state_parent, &self.run, &self.output_parent] {
+            check_root(dir)?;
+        }
+        let meta = self.output.metadata()?;
+        if meta.uid() != self.uid
+            || meta.mode() & 0o7777 != 0o2750
+            || !same_file_at(self.root.as_fd(), Path::new("var"), &self.var)?
+            || !same_file_at(self.var.as_fd(), Path::new("lib"), &self.state_parent)?
+            || !same_file_at(self.state_parent.as_fd(), Path::new(ACCOUNT), state)?
+            || !same_file_at(self.root.as_fd(), Path::new("run"), &self.run)?
+            || !same_file_at(self.run.as_fd(), Path::new(ACCOUNT), &self.output_parent)?
+            || !same_file_at(self.output_parent.as_fd(), output_leaf()?, &self.output)?
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+}
+
+fn output_leaf() -> io::Result<&'static Path> {
     let leaf = Path::new(DEFENSE_AUDIT_DIR).file_name().ok_or_else(refused)?;
-    let directory = open_dir_at(service.as_fd(), Path::new(leaf))?;
-    let meta = directory.metadata()?;
-    if meta.uid() != uid || meta.mode() & 0o7777 != 0o2750 {
-        return Err(refused());
-    }
-    write_report(&directory, &journal.snapshot()?)
+    Ok(Path::new(leaf))
+}
+
+fn directory_stamp(file: &File) -> io::Result<(i64, i64)> {
+    let metadata = file.metadata()?;
+    Ok((metadata.ctime(), metadata.ctime_nsec()))
 }
 
 fn check_root(dir: &File) -> io::Result<()> {
