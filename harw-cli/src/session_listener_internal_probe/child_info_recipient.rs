@@ -35,7 +35,10 @@ mod ingress;
 #[path = "child_info_recipient/broker.rs"]
 pub(super) mod broker;
 use deadline::GrantDeadline;
-use ingress::{SealedChildInfoDeliveryError, SealedChildInfoIntake, receive_sealed_child_info};
+use ingress::{
+    SealedChildInfoDeliveryError, SealedChildInfoIngress, SealedChildInfoIntake,
+    receive_sealed_child_info,
+};
 
 const RECEIPT_GRACE_MS: u64 = 10 * 60 * 1000;
 
@@ -206,8 +209,16 @@ impl<O: ChildInfoOwner> Recipient<O> {
         let expires_at = frame.header().expires_at_ms.min(retain_until);
         let current = || admitted() && self.time().is_some_and(|now| now < expires_at);
         let result = receive_sealed_child_info(
-            wire, &destination, &self.keys.recipient, &self.ledger, time, retain_until,
-            mode, &current,
+            SealedChildInfoIngress {
+                bytes: wire,
+                admitted: &destination,
+                key: &self.keys.recipient,
+                deliveries: &self.ledger,
+                now_ms: time,
+            },
+            retain_until,
+            mode,
+            &current,
             |_, _, info| self.owner.identify(&self.grant, info),
             |_, _, info, expected| self.owner.enqueue(&self.grant, info, expected),
         );

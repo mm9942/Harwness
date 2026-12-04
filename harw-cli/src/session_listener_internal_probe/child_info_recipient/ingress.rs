@@ -33,16 +33,21 @@ pub(super) enum SealedChildInfoIntake {
     RecoverStaged,
 }
 
+/// One encrypted frame and the locally admitted recipient state used to open it.
+pub(super) struct SealedChildInfoIngress<'call, 'grant> {
+    pub(super) bytes: &'call [u8],
+    pub(super) admitted: &'call SealedChildInfoAdmission<'grant>,
+    pub(super) key: &'call SealedRecipientKey,
+    pub(super) deliveries: &'call SealedDeliveryLedger,
+    pub(super) now_ms: u64,
+}
+
 /// Admit one frame as informational parent input. Success means the inbox
 /// already has the exact operation or accepted it for a future turn.
 /// The trusted recipient must bind both callbacks to the same current grant
 /// and use the owning controller to check the lease during enqueue.
 pub(super) fn receive_sealed_child_info(
-    bytes: &[u8],
-    admitted: &SealedChildInfoAdmission<'_>,
-    key: &SealedRecipientKey,
-    deliveries: &SealedDeliveryLedger,
-    now_ms: u64,
+    ingress: SealedChildInfoIngress<'_, '_>,
     retain_reference_until_ms: u64,
     intake: SealedChildInfoIntake,
     current_grant: impl Fn() -> bool,
@@ -51,6 +56,7 @@ pub(super) fn receive_sealed_child_info(
 ) -> Result<(), SealedChildInfoDeliveryError> {
     use SealedChildInfoDeliveryError::{Invalid, NotAdmitted, Uncertain};
 
+    let SealedChildInfoIngress { bytes, admitted, key, deliveries, now_ms } = ingress;
     if !current_grant() {
         return Err(NotAdmitted);
     }
@@ -111,16 +117,14 @@ pub(super) fn receive_sealed_child_info(
 /// runtime lease still authorize the enqueue. The archive owns idempotency
 /// after a consumed item has left the live inbox.
 pub(super) fn recover_sealed_child_info(
-    bytes: &[u8],
-    admitted: &SealedChildInfoAdmission<'_>,
-    key: &SealedRecipientKey,
-    deliveries: &SealedDeliveryLedger,
+    ingress: SealedChildInfoIngress<'_, '_>,
     reference: &ChildInfoTranscriptReference,
-    now_ms: u64,
     current_grant: impl Fn() -> bool,
     enqueue: impl FnOnce(&SessionId, &SessionId, &SealedChildInfo<'_>, ContentDigest) -> bool,
 ) -> Result<(), SealedChildInfoDeliveryError> {
     use SealedChildInfoDeliveryError::{Invalid, NotAdmitted};
+
+    let SealedChildInfoIngress { bytes, admitted, key, deliveries, now_ms } = ingress;
     if !current_grant() {
         return Err(NotAdmitted);
     }

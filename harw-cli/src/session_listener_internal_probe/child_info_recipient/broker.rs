@@ -17,7 +17,8 @@ use harw_types::ContentDigest;
 
 use super::{
     ChildInfoOwner, Grant, GrantDeadline, RECEIPT_GRACE_MS, Recipient, RecipientKeys,
-    ingress::{SealedChildInfoIntake, recover_sealed_child_info}, resolve_credentials, validate_grant,
+    ingress::{SealedChildInfoIngress, SealedChildInfoIntake, recover_sealed_child_info},
+    resolve_credentials, validate_grant,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -241,7 +242,14 @@ fn recover_correlated<O: ChildInfoOwner>(
         let parent = &receiver.grant.recipient.session;
         let destination = ChildInfoDestination { child, parent, sender: &sender, recipient: &recipient, context: &context };
         let _ = recover_sealed_child_info(
-            wire, &destination, &receiver.keys.recipient, &receiver.ledger, reference, time,
+            SealedChildInfoIngress {
+                bytes: wire,
+                admitted: &destination,
+                key: &receiver.keys.recipient,
+                deliveries: &receiver.ledger,
+                now_ms: time,
+            },
+            reference,
             || !cancellation.is_cancelled() && receiver.time().is_some(),
             |_, _, info, expected| receiver.owner.enqueue(&receiver.grant, info, expected),
         );

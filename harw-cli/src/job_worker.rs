@@ -894,31 +894,41 @@ pub(crate) async fn run_admitted_work_driver(
         plan_services,
         context,
     );
-    let lanes = JobLanes::new(options.lane_limit(), options.memory_limit());
-    let limits_path = store.root().join("lane-limits.json");
-    match std::fs::read(&limits_path) {
-        Ok(bytes) => {
-            let _: std::collections::BTreeMap<String, usize> = serde_json::from_slice(&bytes)
-                .map_err(|error| format!("invalid job lane limits: {error}"))?;
+    let root = store.root().to_path_buf();
+    let prepare_root = root.clone();
+    let (lanes, permit) = tokio::task::spawn_blocking(move || {
+        let lanes = JobLanes::new(options.lane_limit(), options.memory_limit());
+        match std::fs::read(prepare_root.join("lane-limits.json")) {
+            Ok(bytes) => {
+                let _: std::collections::BTreeMap<String, usize> = serde_json::from_slice(&bytes)
+                    .map_err(|error| format!("invalid job lane limits: {error}"))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not read job lane limits: {error}")),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("could not read job lane limits: {error}")),
-    }
-    lanes.apply_overrides(store.root());
-    let permit = lanes.work_driver().try_acquire()
-        .ok_or_else(|| "the WorkDriver lane has no available permit".to_owned())?;
-    lanes.publish_status(store.root()).map_err(|error| error.to_string())?;
+        lanes.apply_overrides(&prepare_root);
+        let permit = lanes.work_driver().try_acquire()
+            .ok_or_else(|| "the WorkDriver lane has no available permit".to_owned())?;
+        lanes.publish_status(&prepare_root).map_err(|error| error.to_string())?;
+        Ok::<_, String>((lanes, permit))
+    }).await.map_err(|error| error.to_string())??;
     let committed = services.run_one(work_id.clone(), record.input, None).await;
     drop(permit);
-    if let Err(error) = lanes.publish_status(store.root()) {
-        tracing::debug!(%error, "could not publish final WorkDriver lane status");
+    match tokio::task::spawn_blocking(move || lanes.publish_status(&root)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!(%error, "could not publish final WorkDriver lane status"),
+        Err(error) => tracing::debug!(%error, "could not publish final WorkDriver lane status"),
     }
     if committed {
         return Ok(());
     }
     // Another fenced worker (such as an already running `harw serve`) can
     // win the same claim or the operator can stop it while we load config.
-    let current = store.get(&work_id).map_err(|error| error.to_string())?;
+    let current = tokio::task::spawn_blocking({
+        let work_id = work_id.clone();
+        move || store.get(&work_id)
+    }).await.map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     if current.job.state == JobState::Ready {
         return Err(format!("WorkDriver job {work_id} was not claimed"));
     }
