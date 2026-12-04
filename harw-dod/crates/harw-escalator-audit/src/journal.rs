@@ -1,0 +1,268 @@
+//! The read side of the Escalator's durable approval journal schema.
+//!
+//! The publisher shares the deployed owner's lock. It never writes the journal.
+
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+
+use harw_dod_sentinel::spool::SpoolId;
+use harw_dod_warden_types::{CgroupTarget, EscalationStage, WardenAction};
+use harw_fsutil::{OpenMode, open_beneath, same_file_at};
+use harw_types::dod_audit::{DefenseAction, DefenseAudit, DefenseAuditRow, DefenseOutcome};
+use harw_types::{ApprovalActor, ContentDigest, FindingId};
+use jiff::Timestamp;
+use rustix::fs::{Dir, FlockOperation, flock};
+use serde::{Deserialize, de::DeserializeOwned};
+
+const MAX_APPROVALS: usize = 256;
+const MAX_RECORD_BYTES: u64 = 8192;
+const RETIRED_RECEIPTS: usize = 32;
+const FLOOR: &str = "retired-through";
+const LOCK: &str = "owner.lock";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    spool_id: String,
+    proposal: Proposal,
+    #[serde(rename = "policy_digest")]
+    _policy_digest: ContentDigest,
+    #[serde(rename = "requester_uid")]
+    _requester_uid: u32,
+    #[serde(rename = "requester_pid")]
+    _requester_pid: u32,
+    #[serde(rename = "requester_start_ticks")]
+    _requester_start_ticks: u64,
+    #[serde(rename = "authentication")]
+    _authentication: Authentication,
+    #[serde(rename = "administrator_uid")]
+    _administrator_uid: Option<u32>,
+    authorization: Authorization,
+    submission_started: bool,
+    outcome: DefenseOutcome,
+    #[serde(default, rename = "hold_settled")]
+    _hold_settled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Authentication {
+    PolkitAuthAdmin,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Proposal {
+    #[serde(rename = "digest")]
+    _digest: ContentDigest,
+    finding: FindingId,
+    record_digest: ContentDigest,
+    #[serde(rename = "rule")]
+    _rule: String,
+    #[serde(rename = "severity")]
+    _severity: String,
+    cgroup: String,
+    kernel_id: u64,
+    #[serde(rename = "hold_secs")]
+    _hold_secs: u32,
+    #[serde(rename = "expires_at")]
+    _expires_at: i64,
+    #[serde(default = "freeze")]
+    action: DefenseAction,
+    original: Option<OriginalFreeze>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginalFreeze {
+    #[serde(rename = "approval_digest")]
+    _approval_digest: ContentDigest,
+    #[serde(rename = "nonce")]
+    _nonce: String,
+    #[serde(rename = "thaw_at")]
+    _thaw_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authorization {
+    finding_id: FindingId,
+    #[serde(rename = "approver")]
+    _approver: ApprovalActor,
+    action: WardenAction,
+    #[serde(rename = "stage")]
+    _stage: EscalationStage,
+    target: CgroupTarget,
+    #[serde(rename = "hold_secs")]
+    _hold_secs: Option<u32>,
+    #[serde(rename = "irreversible_ack")]
+    _irreversible_ack: bool,
+    #[serde(rename = "nonce")]
+    _nonce: [u8; 16],
+    issued_at: Timestamp,
+    #[serde(rename = "expires_at")]
+    _expires_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredReceipt {
+    #[serde(rename = "spool_id")]
+    _spool_id: String,
+    #[serde(rename = "requester")]
+    _requester: u32,
+    #[serde(default = "freeze", rename = "action")]
+    _action: DefenseAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retirement {
+    observed_through: i64,
+    uncertain: Vec<RetiredReceipt>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RetirementWire {
+    Current(Retirement),
+    Legacy(i64),
+}
+
+fn freeze() -> DefenseAction {
+    DefenseAction::Freeze
+}
+
+pub(super) struct Journal {
+    directory: File,
+    uid: u32,
+    _lock: File,
+}
+
+impl Journal {
+    pub(super) fn open(directory: File, uid: u32) -> io::Result<Self> {
+        let metadata = directory.metadata()?;
+        if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
+            return Err(invalid());
+        }
+        let lock = open_beneath(directory.as_fd(), Path::new(LOCK), OpenMode::read_only())?;
+        check_private_file(&lock, uid)?;
+        flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+        if !same_file_at(directory.as_fd(), Path::new(LOCK), &lock)? {
+            return Err(invalid());
+        }
+        Ok(Self { directory, uid, _lock: lock })
+    }
+
+    pub(super) fn snapshot(&self) -> io::Result<DefenseAudit> {
+        let mut rows = Vec::new();
+        for (index, item) in Dir::read_from(&self.directory)?.enumerate() {
+            if index > MAX_APPROVALS * 4 + 8 {
+                return Err(invalid());
+            }
+            let item = item?;
+            let name = item.file_name().to_str().map_err(|_| invalid())?;
+            let Some(stem) = name.strip_suffix(".approval") else {
+                if name.ends_with(".intent") || name.ends_with(".outcome") {
+                    return Err(invalid());
+                }
+                continue;
+            };
+            if rows.len() == MAX_APPROVALS * 2 {
+                return Err(invalid());
+            }
+            let (digest, action) = stem.strip_suffix(".thaw")
+                .map_or((stem, DefenseAction::Freeze), |digest| (digest, DefenseAction::Thaw));
+            let record_digest: ContentDigest = digest.parse().map_err(|_| invalid())?;
+            if record_digest.to_string() != digest {
+                return Err(invalid());
+            }
+            let entry = self.read::<Entry>(name)?.ok_or_else(invalid)?;
+            rows.push(project(entry, record_digest, action)?);
+        }
+        let retired = match self.read::<RetirementWire>(FLOOR)? {
+            Some(RetirementWire::Legacy(observed)) => observed != i64::MIN,
+            Some(RetirementWire::Current(retirement)) => {
+                if retirement.uncertain.len() > RETIRED_RECEIPTS {
+                    return Err(invalid());
+                }
+                retirement.observed_through != i64::MIN || !retirement.uncertain.is_empty()
+            }
+            None => false,
+        };
+        let report = DefenseAudit::capture(Timestamp::now().as_second(), retired, rows);
+        Ok(report)
+    }
+
+    fn read<T: DeserializeOwned>(&self, name: &str) -> io::Result<Option<T>> {
+        let name = Path::new(name);
+        let file = match open_beneath(self.directory.as_fd(), name, OpenMode::read_only()) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        check_private_file(&file, self.uid)?;
+        let before = file.metadata()?;
+        let mut bytes = Vec::new();
+        (&file).take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+        let after = file.metadata()?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES
+            || bytes.len() as u64 != before.len()
+            || before.len() != after.len()
+            || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+            || !same_file_at(self.directory.as_fd(), name, &file)?
+        {
+            return Err(invalid());
+        }
+        serde_json::from_slice(&bytes).map(Some).map_err(io::Error::other)
+    }
+}
+
+fn check_private_file(file: &File, uid: u32) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.nlink() != 1
+        || metadata.uid() != uid
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn project(
+    entry: Entry,
+    record_digest: ContentDigest,
+    action: DefenseAction,
+) -> io::Result<DefenseAuditRow> {
+    if entry.proposal.record_digest != record_digest
+        || SpoolId::parse(&entry.spool_id).is_none_or(|id| id.digest() != record_digest)
+        || entry.authorization.finding_id != entry.proposal.finding
+        || entry.authorization.target.kernel_id.get() != entry.proposal.kernel_id
+        || entry.authorization.target.path.as_str() != entry.proposal.cgroup
+        || entry.authorization.action.cgroup() != &entry.authorization.target.path
+        || entry.proposal.action != action
+        || !matches!(
+            (action, &entry.authorization.action, &entry.proposal.original),
+            (DefenseAction::Freeze, WardenAction::FreezeCgroup { .. }, None)
+                | (DefenseAction::Thaw, WardenAction::ThawCgroup { .. }, Some(_))
+        )
+        || (!entry.submission_started
+            && !matches!(entry.outcome, DefenseOutcome::Denied | DefenseOutcome::Unresolved))
+    {
+        return Err(invalid());
+    }
+    Ok(DefenseAuditRow {
+        record_digest,
+        issued_unix: entry.authorization.issued_at.as_second(),
+        action,
+        outcome: entry.outcome,
+    })
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid private Escalator approval journal")
+}

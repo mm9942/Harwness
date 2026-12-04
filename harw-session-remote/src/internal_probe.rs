@@ -18,6 +18,11 @@ use http_body_util::{BodyExt as _, Limited};
 
 use crate::ConnectCancellation;
 
+#[cfg(all(unix, feature = "endpoint-credentials"))]
+mod child_info;
+#[cfg(all(unix, feature = "endpoint-credentials"))]
+pub use child_info::{DirectChildInfoSender, DirectChildInfoSendError};
+
 /// Failure stages are redacted; neither locators nor keys enter the display.
 #[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]
 pub enum InternalProbeError {
@@ -135,17 +140,33 @@ async fn exchange(
     target: &InternalProbeTarget,
     local: &LocalNode,
 ) -> Result<InternalProbeReply, InternalProbeError> {
+    let mut transport = authenticate_transport(io, target, local).await?;
+    probe_transport(&mut transport, target).await
+}
+
+async fn authenticate_transport(
+    io: OnionStream,
+    target: &InternalProbeTarget,
+    local: &LocalNode,
+) -> Result<NodeTransportClient, InternalProbeError> {
     let options = ClientOptions {
         handshake_timeout: Duration::from_secs(8),
         ..ClientOptions::default()
     };
-    let mut transport =
+    let transport =
         NodeTransportClient::connect_over(io, local, &target.node, &target.verifier, &options)
             .await
             .map_err(|_| InternalProbeError::Authentication)?;
     if crate::conn::verified_node_key(&transport, &target.node) != Some(target.fingerprint) {
         return Err(InternalProbeError::Authentication);
     }
+    Ok(transport)
+}
+
+async fn probe_transport(
+    transport: &mut NodeTransportClient,
+    target: &InternalProbeTarget,
+) -> Result<InternalProbeReply, InternalProbeError> {
     let request = Request::get(INTERNAL_PROBE_PATH)
         .header(http::header::HOST, "localhost")
         .body(empty_body())

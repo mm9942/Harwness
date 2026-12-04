@@ -28,6 +28,8 @@ pub use child_info::{
     ChildInfoAllocation, ChildInfoDestination, SealedMessageSigner, SignedChildInfo,
     authenticate_child_info, seal_child_info,
 };
+#[cfg(all(unix, feature = "onion"))]
+pub(crate) use child_info_outbox::VerifiedTerminalReceipt;
 #[cfg(unix)]
 pub use child_info_outbox::{
     SealedChildInfoExternalFloor, SealedChildInfoOutbox, SealedChildInfoOutboxCheckpoint,

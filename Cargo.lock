@@ -4099,6 +4099,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-escalator-audit"
+version = "0.10.0"
+dependencies = [
+ "harw-dod-sentinel",
+ "harw-dod-warden-types",
+ "harw-fsutil",
+ "harw-types",
+ "jiff 0.2.37",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harw-extension-api"
 version = "0.10.0"
 dependencies = [
