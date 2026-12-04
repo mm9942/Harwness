@@ -89,8 +89,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use harw_agent_dsl::ir_v2::{AgentIr, WorkDriverSpec};
+use harw_authority::WorkspaceBinding;
 use harw_job_runtime::{
-    Budget, Job, JobKind, JobScope, JobState, LeaseToken, RetryPolicy, StoredJob, WorkId,
+    Budget, Job, JobKind, JobOutcome, JobScope, JobState, LeaseToken, RetryPolicy, StoredJob,
+    WorkId,
 };
 use harw_macros::operation;
 use harw_operations::{OpContext, OpError, OpOutput};
@@ -100,7 +102,7 @@ use harw_plan::store::PlanStore;
 use harw_plan::tenant_scope::{ScopedGoalStore, ScopedPlanStore};
 use harw_plan_bridge::{JudgeVerdict, OpContextPlanExt, VerificationState, WorkerState};
 use harw_session_store::{CancelRequest, JobListQuery, JobStore, SessionStoreError};
-use harw_types::{ApprovalActor, Principal, TenantId};
+use harw_types::{ApprovalActor, Principal, PrincipalKind, TenantId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -1364,6 +1366,139 @@ fn load_driver_job(
         )));
     }
     Ok(record)
+}
+
+/// Compact host-side activity for an already admitted WorkDriver job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkDriverActivity {
+    pub work_id: WorkId,
+    pub state: JobState,
+    pub round: Option<u32>,
+    pub verification: Option<&'static str>,
+    pub work_scope: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// Loads activity for the human's own WorkDriver jobs in the bound workspace.
+/// The trusted local host supplies the same principal and workspace it used
+/// for the session. This is a blocking store read, with no operation surface.
+/// Active jobs take precedence over the most recent terminal job.
+///
+/// # Errors
+/// Returns a store error when the job list could not be read. An unreadable or
+/// stale checkpoint leaves the admitted job state visible on its own.
+pub fn latest_owned_activity(
+    jobs: &JobStore,
+    principal: &Principal,
+    workspace: &WorkspaceBinding,
+) -> Result<Option<WorkDriverActivity>, SessionStoreError> {
+    if principal.kind() != PrincipalKind::Human {
+        return Ok(None);
+    }
+    let mut query = JobListQuery {
+        states: None,
+        holder: None,
+        limit: ACTIVE_SCAN_PAGE,
+        cursor: None,
+    };
+    let mut selected: Option<StoredJob> = None;
+    loop {
+        let page = jobs.list(&query)?;
+        for record in page.jobs {
+            if !is_work_driver_job(&record)
+                || record.scope.tenant() != workspace.tenant()
+                || record.scope.workspace() != workspace.workspace()
+                || !matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == principal.id())
+            {
+                continue;
+            }
+            if selected.as_ref().is_none_or(|current| {
+                activity_sort_key(&record) > activity_sort_key(current)
+            }) {
+                selected = Some(record);
+            }
+        }
+        let Some(cursor) = page.next_cursor else { break };
+        query.cursor = Some(cursor);
+    }
+    Ok(selected.as_ref().map(|record| project_activity(jobs, record)))
+}
+
+fn activity_sort_key(record: &StoredJob) -> (bool, Timestamp) {
+    (activity_is_active(record.job.state), record.job.updated_at)
+}
+
+fn activity_is_active(state: JobState) -> bool {
+    matches!(
+        state,
+        JobState::Pending | JobState::Ready | JobState::Running | JobState::Blocked
+    )
+}
+
+fn project_activity(jobs: &JobStore, record: &StoredJob) -> WorkDriverActivity {
+    let state = record.job.state;
+    let checkpoint = if matches!(state, JobState::Pending | JobState::Ready) {
+        None
+    } else {
+        read_state_sidecar(jobs, &record.job.id).ok().flatten()
+    };
+    let checkpoint = checkpoint.filter(|checkpoint| {
+        checkpoint.work_id == record.job.id
+            && checkpoint.schema_version == WORK_DRIVER_STATE_SCHEMA_VERSION
+            && (state != JobState::Running || checkpoint.updated_at >= record.job.updated_at)
+    });
+    let reason = record
+        .completion
+        .as_ref()
+        .and_then(|completion| match &completion.outcome {
+            JobOutcome::Blocked { reason }
+            | JobOutcome::Failed { reason }
+            | JobOutcome::Cancelled { reason } => Some(reason.chars().take(240).collect()),
+            JobOutcome::Succeeded { .. } => None,
+        });
+    WorkDriverActivity {
+        work_id: record.job.id.clone(),
+        state,
+        round: checkpoint.as_ref().map(|checkpoint| checkpoint.iteration),
+        verification: checkpoint.as_ref().map(|checkpoint| match &checkpoint.verification {
+            VerificationState::NotRun => "verification pending",
+            VerificationState::Passed => "verification passed",
+            VerificationState::Failed { .. } => "verification failed",
+        }),
+        work_scope: checkpoint.as_ref().and_then(|checkpoint| {
+            checkpoint
+                .workers
+                .iter()
+                .find(|worker| {
+                    worker.last_result.as_ref().is_none_or(|result| {
+                        !matches!(&result.outcome, harw_plan_bridge::WorkerOutcome::Done)
+                    })
+                })
+                .map(|worker| worker.scope.id.chars().take(80).collect())
+        }),
+        reason,
+    }
+}
+
+impl WorkDriverActivity {
+    /// A fast refresh cadence is only needed while a job is still active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        activity_is_active(self.state)
+    }
+
+    #[must_use]
+    pub fn state_label(&self) -> &'static str {
+        match self.state {
+            JobState::Pending => "pending",
+            JobState::Ready => "waiting for worker",
+            JobState::Running => "running",
+            JobState::Completed => "completed",
+            JobState::Blocked => "blocked",
+            JobState::Failed => "failed",
+            JobState::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// Reports a WorkDriver job: job state, round, workers, verification, usage

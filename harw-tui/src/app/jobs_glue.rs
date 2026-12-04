@@ -27,8 +27,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harw_ops::work_driver::{WorkDriverActivity, latest_owned_activity};
 use harw_tool_job::{Caller, JobEvent, JobId, JobManager, JobState, JobStatus};
 use harw_types::SessionId;
+use tokio::sync::oneshot;
 
 use super::background_agents::enqueue_background_notice;
 use super::{AgentDetailState, ChatApp, Overlay, Role};
@@ -38,6 +40,7 @@ use crate::jobs_panel::{JobDetail, JobRow};
 
 /// Takt, in dem die Jobs-Gruppe (Laufzeit, Fortschritt) nachgeführt wird.
 pub(crate) const JOBS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const WORK_DRIVER_IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
 
 /// Wahl im Beenden-Dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +76,9 @@ pub(crate) struct PendingStop {
 pub(crate) struct JobsUi {
     /// Zeitpunkt des letzten Nachführens der Jobs-Gruppe.
     last_refresh: Option<Instant>,
+    work_driver: Option<WorkDriverActivity>,
+    work_driver_last_refresh: Option<Instant>,
+    work_driver_read: Option<oneshot::Receiver<Option<WorkDriverActivity>>>,
     /// PL-97 C4: zum Stoppen bestätigter Job (siehe [`note_stop_requested`]).
     pending_stop: Option<PendingStop>,
     /// Im Beenden-Dialog getroffene Wahl (wird beim nächsten Beenden
@@ -119,6 +125,90 @@ pub(crate) fn has_running(app: &ChatApp) -> bool {
     app.agent_monitor.jobs().iter().any(|row| row.active)
 }
 
+fn work_driver_runtime(app: &ChatApp) -> Option<&Arc<harw_runtime::RuntimeAssembly>> {
+    app.runtime().filter(|runtime| {
+        runtime.principal().kind() == harw_types::PrincipalKind::Human
+            && runtime.job_store().is_some()
+            && runtime.operations().find_by_name("work_driver.status").is_some()
+    })
+}
+
+/// Keep the idle loop able to discover jobs admitted outside this TUI.
+pub(crate) fn needs_refresh(app: &ChatApp) -> bool {
+    has_running(app) || work_driver_runtime(app).is_some()
+}
+
+pub(crate) fn work_driver_line(app: &ChatApp) -> Option<String> {
+    let activity = app.jobs_ui.work_driver.as_ref()?;
+    let mut line = format!("WorkDriver · {}", activity.state_label());
+    if let Some(round) = activity.round {
+        line.push_str(&format!(" · round {round}"));
+    }
+    for detail in [
+        activity.reason.as_deref().or(activity.work_scope.as_deref()),
+        activity.verification,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        line.push_str(" · ");
+        line.push_str(&crate::sanitize::sanitize_inline(detail));
+    }
+    Some(line)
+}
+
+fn refresh_work_driver(app: &mut ChatApp) -> bool {
+    let Some(runtime) = work_driver_runtime(app).cloned() else {
+        app.jobs_ui.work_driver_read = None;
+        app.jobs_ui.work_driver_last_refresh = None;
+        return app.jobs_ui.work_driver.take().is_some();
+    };
+    let ui = &mut app.jobs_ui;
+    let mut changed = false;
+    if let Some(read) = ui.work_driver_read.as_mut() {
+        match read.try_recv() {
+            Ok(activity) => {
+                changed = ui.work_driver != activity;
+                ui.work_driver = activity;
+            }
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                changed = ui.work_driver.take().is_some();
+            }
+        }
+        ui.work_driver_read = None;
+    }
+    let interval = if ui
+        .work_driver
+        .as_ref()
+        .is_some_and(WorkDriverActivity::is_active)
+    {
+        JOBS_REFRESH_INTERVAL
+    } else {
+        WORK_DRIVER_IDLE_REFRESH_INTERVAL
+    };
+    if ui
+        .work_driver_last_refresh
+        .is_some_and(|at| at.elapsed() < interval)
+    {
+        return changed;
+    }
+    let (send, receive) = oneshot::channel();
+    ui.work_driver_read = Some(receive);
+    ui.work_driver_last_refresh = Some(Instant::now());
+    tokio::task::spawn_blocking(move || {
+        let activity = runtime.job_store().and_then(|store| {
+            latest_owned_activity(store, runtime.principal(), runtime.sandbox().workspace())
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error, "could not refresh WorkDriver activity");
+                    None
+                })
+        });
+        let _ = send.send(activity);
+    });
+    changed
+}
+
 /// Führt die Jobs-Gruppe (und eine offene Job-Detailansicht) nach.
 ///
 /// # Arguments
@@ -131,8 +221,9 @@ pub(crate) fn refresh(app: &mut ChatApp, force: bool) -> bool {
 }
 
 fn refresh_scoped(app: &mut ChatApp, force: bool) -> bool {
+    let work_driver_changed = refresh_work_driver(app);
     let Some(manager) = manager(app) else {
-        return false;
+        return work_driver_changed;
     };
     if !force
         && app
@@ -140,11 +231,11 @@ fn refresh_scoped(app: &mut ChatApp, force: bool) -> bool {
             .last_refresh
             .is_some_and(|at| at.elapsed() < JOBS_REFRESH_INTERVAL)
     {
-        return false;
+        return work_driver_changed;
     }
     app.jobs_ui.last_refresh = Some(Instant::now());
     let rows = rows_of(&manager.list(Caller::Operator));
-    let mut changed = app.agent_monitor.set_jobs(rows);
+    let mut changed = app.agent_monitor.set_jobs(rows) || work_driver_changed;
     changed |= report_stop_state(app, Instant::now());
     if let Some(detail) = app.agent_detail.as_mut()
         && let Some(job) = detail.job.clone()
@@ -262,7 +353,7 @@ pub(crate) fn poll(app: &mut ChatApp) -> bool {
 
 fn poll_scoped(app: &mut ChatApp) -> bool {
     let Some(router) = waker(app) else {
-        return false;
+        return refresh_work_driver(app);
     };
     let ui_events = router.take_ui_events();
     let root_notes = router.take_root_notes();

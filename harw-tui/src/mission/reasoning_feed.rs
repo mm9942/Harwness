@@ -371,6 +371,7 @@ impl ReasoningFeed {
 }
 
 /// Renders the boxed REASONING window.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -379,6 +380,7 @@ pub(crate) fn render(
     focused: bool,
     pinned: Option<&str>,
     theme: Theme,
+    work_driver: Option<&str>,
 ) {
     let area = area.intersection(frame.area());
     if area.width < 3 || area.height < 3 {
@@ -404,6 +406,8 @@ pub(crate) fn render(
         .title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let inner =
+        super::live_window::reserve_activity_row(inner, work_driver, frame.buffer_mut(), theme);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -814,7 +818,7 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                render(frame, area, &feed, 0, false, None, Theme::Dark);
+                render(frame, area, &feed, 0, false, None, Theme::Dark, None);
             })
             .map_err(ctx("draw"))?;
         let buffer = terminal.backend().buffer();

@@ -2966,7 +2966,7 @@ pub(crate) async fn run_loop(
             // Plan R9, Teil F: Wecker für Job-Ereignisse und ein Takt für
             // Laufzeit/Fortschritt, solange Jobs laufen.
             let jobs_wake = jobs_glue::waker(app);
-            let jobs_tick = jobs_glue::has_running(app);
+            let jobs_tick = jobs_glue::needs_refresh(app);
             // PL-100 Phase 4 (B22): Wecker zum Ablauf einer gespeicherten
             // Host-Arbeitsphase (Restlaufzeit, höchstens alle 30 s).
             let host_lease_wake = app.host_lease_poll_delay();
