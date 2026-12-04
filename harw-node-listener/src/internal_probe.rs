@@ -26,6 +26,10 @@ use crate::{ListenerError, box_response, status};
 
 mod attempt_child_info;
 mod child_info;
+#[cfg(feature = "onion-child-info-broker")]
+pub mod child_info_broker;
+#[cfg(feature = "onion-child-info-broker")]
+mod grant_deadline;
 mod rollover;
 pub use attempt_child_info::ChildInfoAttemptRegistration;
 pub use child_info::{
@@ -63,6 +67,8 @@ pub struct InternalProbeIntake {
     peers: Arc<PeerPolicy>,
     transport: NodeTransportServer,
     attempts: Arc<Attempts>,
+    #[cfg(feature = "onion-child-info-broker")]
+    child_info_broker: Arc<child_info_broker::Routes>,
     client_node: NodeId,
     local_key: [u8; 32],
     draining: watch::Sender<bool>,
@@ -122,6 +128,8 @@ impl InternalProbeIntake {
             peers: Arc::new(PeerPolicy { pinned, current: Arc::new(current) }),
             transport,
             attempts,
+            #[cfg(feature = "onion-child-info-broker")]
+            child_info_broker: Arc::default(),
             client_node: client.node_id.clone(),
             local_key: local,
             draining: watch::channel(false).0,
@@ -158,6 +166,28 @@ impl InternalProbeIntake {
             return Err(ListenerError::UnknownPeer);
         }
         self.attempts.register(node, public_key, context, handler, current)
+    }
+
+    /// Explicitly mount opaque mailboxes on this internal publication.
+    /// Both route participants must already have independently enrolled fixed
+    /// service pins. Their mailbox grants cannot authorize direct ChildInfo.
+    #[cfg(feature = "onion-child-info-broker")]
+    pub fn with_child_info_broker(
+        mut self,
+        routes: impl IntoIterator<Item = child_info_broker::ChildInfoBrokerRoute>,
+    ) -> Result<Self, ListenerError> {
+        if !self.child_info_broker.is_empty() {
+            return Err(ListenerError::UnknownPeer);
+        }
+        self.child_info_broker = Arc::new(child_info_broker::routes(&self, routes)?);
+        Ok(self)
+    }
+
+    /// Drive revocation and expiry of the already mounted mailboxes.
+    /// Call once after mounting from the publication's Tokio runtime.
+    #[cfg(feature = "onion-child-info-broker")]
+    pub fn start_child_info_broker_retention(&self) {
+        self.child_info_broker.start_retention();
     }
 
     pub fn retire_publication(&self) {
@@ -202,6 +232,10 @@ impl InternalProbeIntake {
                 self.local_node_id().clone(),
                 self.local_key,
             )),
+            #[cfg(feature = "onion-child-info-broker")]
+            child_info_broker: (route.is_none() && !self.child_info_broker.is_empty()).then(|| {
+                child_info_broker::Connection::new(self.child_info_broker.clone())
+            }),
             rollover: route.map(|route| rollover::CandidateService::new(route, publication.clone())),
         };
         tokio::select! {
@@ -227,6 +261,8 @@ struct Probe {
     peers: Arc<PeerPolicy>,
     draining: watch::Receiver<bool>,
     child_info: Option<child_info::Service>,
+    #[cfg(feature = "onion-child-info-broker")]
+    child_info_broker: Option<child_info_broker::Connection>,
     rollover: Option<rollover::CandidateService>,
 }
 
@@ -274,6 +310,10 @@ impl Probe {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
+        #[cfg(feature = "onion-child-info-broker")]
+        if let Some(broker) = &self.child_info_broker {
+            broker.record_probe(self, &request);
+        }
         if let Some(admission) = child_admission {
             if let Some(route) = &self.child_info {
                 route.record_probe(&admission);
@@ -295,6 +335,13 @@ impl tower_service::Service<Request<Incoming>> for Probe {
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
         let service = self.clone();
         Box::pin(async move {
+            #[cfg(feature = "onion-child-info-broker")]
+            if let Some(operation) = child_info_broker::Operation::from_path(request.uri().path()) {
+                return Ok(match &service.child_info_broker {
+                    Some(broker) => operation.serve(broker, &service, request).await,
+                    None => box_response(status(StatusCode::NOT_FOUND, "")),
+                });
+            }
             if child_info::Service::matches(request.uri().path()) {
                 return Ok(match service.child_info {
                     Some(route) => route.receive(request).await,

@@ -22,6 +22,9 @@ use crate::onion_rollover::internal::{AgentProbeRun, AgentProbeTrial, ProbePolic
 
 use super::{HubSign, ONION_HANDSHAKE_TIMEOUT, project_onion_locator};
 
+#[cfg(feature = "onion-child-info-broker")]
+#[path = "session_listener_internal_probe/child_info_broker.rs"]
+mod child_info_broker;
 #[path = "session_listener_internal_probe/child_info_local.rs"]
 mod child_info_local;
 #[path = "session_listener_internal_probe/child_info_recipient.rs"]
@@ -197,6 +200,15 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    #[cfg(feature = "onion-child-info-broker")]
+    pub(super) async fn mount_broker(self, path: PathBuf) -> Result<Self, String> {
+        let prepared = tokio::task::spawn_blocking(move || child_info_broker::mount(self, &path))
+            .await
+            .map_err(|_| "ChildInfo broker registration interrupted".to_owned())??;
+        prepared.intake.start_child_info_broker_retention();
+        Ok(prepared)
+    }
+
     pub(super) async fn register_child_info(
         &self,
         path: PathBuf,

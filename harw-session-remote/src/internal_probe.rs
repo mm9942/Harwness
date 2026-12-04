@@ -21,7 +21,10 @@ use crate::ConnectCancellation;
 #[cfg(all(unix, feature = "endpoint-credentials"))]
 mod child_info;
 #[cfg(all(unix, feature = "endpoint-credentials"))]
-pub use child_info::{DirectChildInfoSender, DirectChildInfoSendError};
+pub use child_info::{
+    BrokerChildInfoSender, BrokerFetchedChildInfo, ChildInfoBrokerTarget, DirectChildInfoSender,
+    DirectChildInfoSendError,
+};
 
 /// Failure stages are redacted; neither locators nor keys enter the display.
 #[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]

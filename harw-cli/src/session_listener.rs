@@ -431,6 +431,13 @@ pub async fn start_from_config(
     let plan = plan(section)?;
     let internal_probe_config = std::env::var_os("HARW_INTERNAL_PROBE_CONFIG");
     let child_info_config = std::env::var_os("HARW_SEALED_CHILD_INFO_CONFIG");
+    let child_info_broker_config = std::env::var_os("HARW_AGENT_INTERNAL_BROKER_CONFIG");
+    if child_info_broker_config.is_some()
+        && (!plan.onion || internal_probe_config.is_none()
+            || !cfg!(all(target_os = "linux", feature = "onion-child-info-broker")))
+    {
+        return Err("sealed ChildInfo broker requires the independent Internal Onion configuration".into());
+    }
     if child_info_config.is_some()
         && (!plan.onion || internal_probe_config.is_none()
             || !cfg!(all(target_os = "linux", feature = "onion-internal-probe")))
@@ -543,6 +550,12 @@ pub async fn start_from_config(
         }
         None => None,
     };
+    #[cfg(all(target_os = "linux", feature = "onion-child-info-broker"))]
+    if let Some(path) = child_info_broker_config {
+        let prepared = internal_probe.take()
+            .ok_or("ChildInfo broker requires the configured Internal Onion owner")?;
+        internal_probe = Some(prepared.mount_broker(PathBuf::from(path)).await?);
+    }
     #[cfg(target_os = "linux")]
     let legacy_fence = if plan.onion && !configured_rollover {
         Some(crate::onion_identity::publication_fence::ClientPublicationFence::legacy(&remote_dir)?)

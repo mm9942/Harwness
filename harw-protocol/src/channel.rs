@@ -73,3 +73,15 @@ pub const INTERNAL_SEALED_CHILD_INFO_PATH: &str = "/harw/agent-internal/v1/child
 pub const INTERNAL_SEALED_CHILD_INFO_CONTENT_TYPE: &str = "application/vnd.harw.sealed-child-info";
 pub const INTERNAL_CHILD_INFO_RECEIPT_PATH: &str = "/harw/agent-internal/v1/child-info/receipt";
 pub const INTERNAL_CHILD_INFO_RECEIPT_CONTENT_TYPE: &str = "application/vnd.harw.child-info-receipt";
+pub const INTERNAL_CHILD_INFO_BROKER_DEPOSIT: &str =
+    "/harw/agent-internal/v1/child-info/broker/deposit";
+pub const INTERNAL_CHILD_INFO_BROKER_FETCH: &str =
+    "/harw/agent-internal/v1/child-info/broker/fetch";
+pub const INTERNAL_CHILD_INFO_BROKER_SETTLE: &str =
+    "/harw/agent-internal/v1/child-info/broker/settle";
+pub const INTERNAL_CHILD_INFO_BROKER_RECEIPT: &str =
+    "/harw/agent-internal/v1/child-info/broker/receipt";
+pub const INTERNAL_CHILD_INFO_BROKER_CONTENT_TYPE: &str = "application/vnd.harw.child-info-broker";
+pub const INTERNAL_CHILD_INFO_BROKER_PROOF_SOURCE_CONTENT_TYPE: &str =
+    "application/vnd.harw.child-info-proof-source";
+pub const INTERNAL_CHILD_INFO_BROKER_ROUTE_BYTES: usize = 32;

@@ -34,6 +34,9 @@ use crate::{
     },
 };
 
+mod broker;
+pub use broker::{BrokerChildInfoSender, BrokerFetchedChildInfo, ChildInfoBrokerTarget};
+
 /// Direct ChildInfo never retries over a different path or transport.
 #[derive(Debug, thiserror::Error)]
 pub enum DirectChildInfoSendError {
@@ -58,6 +61,7 @@ pub struct DirectChildInfoSender<'a> {
     target: &'a InternalProbeTarget,
     local: &'a LocalNode,
     local_key: [u8; 32],
+    mailbox: Option<[u8; 32]>,
 }
 
 impl<'a> DirectChildInfoSender<'a> {
@@ -71,7 +75,7 @@ impl<'a> DirectChildInfoSender<'a> {
         if local.node_id() == &target.node || local_key == target.fingerprint {
             return Err(InternalProbeError::Configuration);
         }
-        Ok(Self { dialer, target, local, local_key })
+        Ok(Self { dialer, target, local, local_key, mailbox: None })
     }
 
     /// Submit only the exact pending operation after authenticating the
@@ -117,7 +121,15 @@ impl<'a> DirectChildInfoSender<'a> {
             current_grant() && Instant::now() < expiry
                 && unix_time_ms().is_some_and(|now| (issued_at..expires_at).contains(&now))
         };
-        let request = child_info_request(INTERNAL_SEALED_CHILD_INFO_PATH, message.ciphertext().clone())?;
+        let request = match &self.mailbox {
+            Some(mailbox) => broker::request(broker::Operation::Deposit, mailbox, message.ciphertext())?,
+            None => child_info_request(INTERNAL_SEALED_CHILD_INFO_PATH, message.ciphertext().clone())?,
+        };
+        let success_status = if self.mailbox.is_some() {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::NO_CONTENT
+        };
         let mut transport = self.connect(
             b"harw.agent-internal.child-info.submit/v1\0", &context, deadline, cancellation,
         ).await.map_err(BeforeSend)?;
@@ -143,7 +155,7 @@ impl<'a> DirectChildInfoSender<'a> {
 
         let send = async {
             let response = transport.send_request(request).await.map_err(|_| OutcomeUncertain)?;
-            if response.status() != StatusCode::NO_CONTENT {
+            if response.status() != success_status {
                 return Err(OutcomeUncertain);
             }
             read_exact(response, 0).await.map_err(|_| OutcomeUncertain)?;
@@ -207,8 +219,17 @@ impl<'a> DirectChildInfoSender<'a> {
             return Err(GrantUnavailable);
         }
 
-        let request = child_info_request(INTERNAL_CHILD_INFO_RECEIPT_PATH, pending.clone())?;
-        let Some(wire) = receive_receipt(&mut transport, request, deadline, cancellation).await?
+        let (request, pending_status) = match &self.mailbox {
+            Some(mailbox) => (
+                broker::request(broker::Operation::Receipt, mailbox, &pending)?,
+                StatusCode::NO_CONTENT,
+            ),
+            None => (
+                child_info_request(INTERNAL_CHILD_INFO_RECEIPT_PATH, pending.clone())?,
+                StatusCode::ACCEPTED,
+            ),
+        };
+        let Some(wire) = receive_receipt(&mut transport, request, pending_status, deadline, cancellation).await?
         else {
             return Ok(None);
         };
@@ -230,10 +251,16 @@ impl<'a> DirectChildInfoSender<'a> {
     }
 
     fn matches_endpoints(&self, message: &SignedChildInfo) -> bool {
-        self.local.node_id() == &message.sender_node
-            && self.local_key == message.sender_transport_key
-            && self.target.node == message.recipient_node
-            && self.target.fingerprint == message.recipient_transport_key
+        let sender_matches = self.local.node_id() == &message.sender_node
+            && self.local_key == message.sender_transport_key;
+        let recipient_matches = if self.mailbox.is_some() {
+            self.target.node != message.recipient_node
+                && self.target.fingerprint != message.recipient_transport_key
+        } else {
+            self.target.node == message.recipient_node
+                && self.target.fingerprint == message.recipient_transport_key
+        };
+        sender_matches && recipient_matches
     }
 
     async fn connect(
@@ -246,6 +273,10 @@ impl<'a> DirectChildInfoSender<'a> {
         preflight(deadline, cancellation)?;
         let mut label = Vec::from(operation);
         label.extend_from_slice(context);
+        if let Some(mailbox) = self.mailbox {
+            label.extend_from_slice(b"broker");
+            label.extend_from_slice(&mailbox);
+        }
         label.extend_from_slice(&self.local_key);
         label.extend_from_slice(&self.target.fingerprint);
         label.extend_from_slice(&self.target.locator.generation().get().to_be_bytes());
@@ -278,6 +309,7 @@ fn child_info_request(path: &'static str, wire: Bytes) -> Result<Request<NodeBod
 async fn receive_receipt(
     transport: &mut NodeTransportClient,
     request: Request<NodeBody>,
+    pending_status: StatusCode,
     deadline: Instant,
     cancellation: &ConnectCancellation,
 ) -> Result<Option<Bytes>, DirectChildInfoSendError> {
@@ -285,7 +317,7 @@ async fn receive_receipt(
     let receive = async {
         let response = transport.send_request(request).await.map_err(|_| ReceiptUnavailable)?;
         let expected = match response.status() {
-            StatusCode::ACCEPTED => 0,
+            status if status == pending_status => 0,
             StatusCode::OK if response.headers().get(header::CONTENT_TYPE)
                 == Some(&HeaderValue::from_static(INTERNAL_CHILD_INFO_RECEIPT_CONTENT_TYPE)) =>
             {
