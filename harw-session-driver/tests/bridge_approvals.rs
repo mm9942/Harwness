@@ -20,7 +20,7 @@ use harw_session_host::driver::{
     CancelSignal, DriverEvent, EventSink, Setting, TurnDriver, TurnInput, TurnOutcome,
 };
 use harw_session_host::identity::ConnectionId;
-use harw_session_store::{ApprovalRecord, ApprovalStore, SessionStoreError};
+use harw_session_store::{ApprovalRecord, ApprovalResolutionRecord, ApprovalStore, SessionStoreError};
 use harw_types::{
     ApprovalActor, ApprovalId, Clock, ItemId, ReviewDecision, RiskLevel, SessionId, SystemClock,
     ThreadId, ToolCallId, TurnId, WorkId,
@@ -59,6 +59,7 @@ enum Leg {
     ParkDurable,
     /// Park without a durable record (as the non-consuming resume does).
     ParkUndurable,
+    AskQuestion,
     Complete,
     /// Announce itself, then wait for the cancel token of the turn.
     WaitForCancel,
@@ -71,6 +72,7 @@ struct FakeCore {
     last_request: Mutex<Option<ItemId>>,
     token: Mutex<Option<CancelToken>>,
     resumed: Mutex<Vec<(ApprovalActor, ApprovalResolution)>>,
+    answers: Mutex<Vec<serde_json::Value>>,
 }
 
 impl FakeCore {
@@ -82,6 +84,7 @@ impl FakeCore {
             last_request: Mutex::new(None),
             token: Mutex::new(None),
             resumed: Mutex::new(Vec::new()),
+            answers: Mutex::new(Vec::new()),
         })
     }
 
@@ -104,7 +107,7 @@ impl FakeCore {
         events: &CoreEvents,
         leg: Leg,
     ) -> Result<CoreOutcome, DriverBridgeError> {
-        let durable = matches!(leg, Leg::ParkDurable);
+        let durable = matches!(leg, Leg::ParkDurable | Leg::AskQuestion);
         match leg {
             Leg::Complete => Ok(CoreOutcome::Completed),
             Leg::WaitForCancel => {
@@ -121,20 +124,31 @@ impl FakeCore {
                     reason: token.reason().unwrap_or(CancelReason::User),
                 })
             }
-            Leg::ParkDurable | Leg::ParkUndurable => {
+            Leg::ParkDurable | Leg::ParkUndurable | Leg::AskQuestion => {
                 let request = ItemId::new();
                 let call_id = ToolCallId::new();
                 let now = SystemClock.now();
+                let question = matches!(leg, Leg::AskQuestion);
                 let wire = ApprovalRequest {
-                    // Deliberately not the core's request id: the driver
-                    // must align the wire id with the durable one.
-                    id: ApprovalId::new(),
+                    // The non-question fixture exercises driver-side ID alignment.
+                    id: if question { ApprovalId::from_str(request.as_str()) } else { ApprovalId::new() },
                     work_id: WorkId::new(),
-                    kind: ApprovalKind::Exec {
-                        turn_id: TurnId::new(),
-                        command: vec!["rm".to_owned(), "-rf".to_owned(), "build/".to_owned()],
-                        cwd: "/workspace".to_owned(),
-                        reasoning: None,
+                    kind: if question {
+                        ApprovalKind::DynamicTool {
+                            turn_id: TurnId::new(),
+                            tool_name: "ask_user".to_owned(),
+                            arguments: serde_json::json!({"questions": [{
+                                "question": "Which layout?",
+                                "options": [{"label": "Compact"}, {"label": "Wide"}]
+                            }]}),
+                        }
+                    } else {
+                        ApprovalKind::Exec {
+                            turn_id: TurnId::new(),
+                            command: vec!["rm".to_owned(), "-rf".to_owned(), "build/".to_owned()],
+                            cwd: "/workspace".to_owned(),
+                            reasoning: None,
+                        }
                     },
                     summary: "rm -rf build/".to_owned(),
                     risk: RiskLevel::Medium,
@@ -205,6 +219,21 @@ impl CoreRuntime for FakeCore {
 
     fn parked_approval<'a>(&'a self, _: &'a SessionId) -> CoreFuture<'a, Option<ParkedApproval>> {
         Box::pin(async move { Ok(lock(&self.parked).map_err(|e| runtime_error(&e))?.clone()) })
+    }
+
+    fn resume_after_question<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        _actor: ApprovalActor,
+        _decision: &'a ApprovalResolutionRecord,
+        result: serde_json::Value,
+        events: CoreEvents,
+    ) -> CoreFuture<'a, CoreOutcome> {
+        Box::pin(async move {
+            lock(&self.answers).map_err(|error| runtime_error(&error))?.push(result);
+            *lock(&self.parked).map_err(|error| runtime_error(&error))? = None;
+            self.run_leg(session_id, &events, self.next_leg()?).await
+        })
     }
 
     fn apply_setting<'a>(&'a self, _: &'a SessionId, _: Setting) -> CoreFuture<'a, ()> {
@@ -380,6 +409,35 @@ async fn approval_granted_round_trip_resumes_the_turn() -> TestResult {
         resumed == vec![(operator(), ApprovalResolution::Approve)],
         "core resumed with {resumed:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_question_replays_and_resumes_with_the_saved_answer() -> TestResult {
+    use harw_session_host::approvals::{ApprovalBackend, ResolveOutcome};
+    let rig = rig(vec![Leg::AskQuestion, Leg::Complete])?;
+    let request_id = rig.park().await?;
+    let backend = harw_session_host::DurableApprovals::open(rig._dir.path())?;
+    let pending = backend.pending(&rig.session)?;
+    assert_eq!(pending.len(), 1);
+    let request = &pending[0];
+    assert_eq!(request.id.as_str(), request_id.as_str());
+    assert!(matches!(
+        backend.resolve(&request.id, ReviewDecision::Approved, None, &operator(), SystemClock.now()),
+        Err(HostError::Denied(_))
+    ));
+    let reply = serde_json::json!({
+        "answers": [{"question": "Which layout?", "selected": ["Wide"]}]
+    }).to_string();
+    assert_eq!(
+        backend.resolve(&request.id, ReviewDecision::Approved, Some(reply), &operator(), SystemClock.now())?,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(rig.resume().await?, TurnOutcome::Completed);
+    let answers = lock(&rig.core.answers)?;
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["answers"][0]["selected"][0], "Wide");
+    assert!(lock(&rig.core.resumed)?.is_empty());
     Ok(())
 }
 

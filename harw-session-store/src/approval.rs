@@ -375,19 +375,56 @@ impl ApprovalStore {
                     payload_path.display().to_string(),
                 ));
             }
-            let mut temp = NamedTempFile::new_in(directory)?;
-            serde_json::to_writer(temp.as_file_mut(), payload)?;
-            temp.as_file().sync_all()?;
-            temp.persist(&payload_path)
-                .map_err(|error| SessionStoreError::Io(error.error))?;
-            sync_parent_directory(directory)?;
+            Self::persist_payload(&payload_path, directory, payload)?;
             self.issue(record)
         })();
         let unlock = FileExt::unlock(&lock).map_err(SessionStoreError::Io);
         outcome.and(unlock)
     }
 
-    /// Reads the payload stored by [`Self::issue_with_payload`].
+    /// Adds the wire payload to a request already issued by the turn loop.
+    /// The original actor, call ID and tenant stay bound to the request.
+    pub fn bind_pending_payload(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+        payload: &serde_json::Value,
+    ) -> SessionStoreResult<()> {
+        let path = self.payload_path(session, request)?;
+        let directory = path.parent().ok_or_else(|| {
+            SessionStoreError::Io(std::io::Error::other("approval path has no parent"))
+        })?;
+        let lock = self.lock_session(session)?;
+        let outcome = (|| {
+            self.pending(session, request)?;
+            match self.payload(session, request)? {
+                Some(existing) if &existing == payload => Ok(()),
+                Some(_) => Err(SessionStoreError::ApprovalAlreadyExists {
+                    session: session.clone(),
+                    request: request.clone(),
+                }),
+                None => Self::persist_payload(&path, directory, payload),
+            }
+        })();
+        let unlock = FileExt::unlock(&lock).map_err(SessionStoreError::Io);
+        outcome.and(unlock)
+    }
+
+    fn persist_payload(
+        path: &Path,
+        directory: &Path,
+        payload: &serde_json::Value,
+    ) -> SessionStoreResult<()> {
+        let mut temp = NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(temp.as_file_mut(), payload)?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)
+            .map_err(|error| SessionStoreError::Io(error.error))?;
+        sync_parent_directory(directory)?;
+        Ok(())
+    }
+
+    /// Reads the payload stored by [`Self::issue_with_payload`] or [`Self::bind_pending_payload`].
     ///
     /// `Ok(None)` only when no payload file exists; a symlink, non-file or
     /// undecodable content is [`SessionStoreError::ApprovalCorrupt`]

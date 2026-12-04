@@ -7,6 +7,8 @@ use harw_session_remote::{ConnectCancellation, rollover::MountedRollover, termin
 
 use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
 
+pub use remote::PartialInputReceipt;
+
 /// One pinned node and enrolled identity for opening independent terminal sockets.
 #[derive(Clone)]
 pub struct TerminalClient {
@@ -386,6 +388,8 @@ pub enum TerminalEvent {
     Attached(TerminalSnapshot),
     /// The PTY accepted the requested dimensions.
     Resized(TerminalSize),
+    /// The PTY definitively refused these dimensions and kept the old size.
+    ResizeRefused(TerminalSize),
     /// This socket released its writer.
     Detached(TerminalSnapshot),
     /// A reply to a Status or Close operation on an administrative socket.
@@ -622,6 +626,20 @@ impl TerminalConnection {
             .map_err(TerminalError::from_remote)?)
     }
 
+    /// Whether this v2 terminal can resize before pending short input is acknowledged.
+    #[must_use]
+    pub fn can_send_immediate_resize(&self) -> bool {
+        self.connection.can_send_immediate_resize()
+    }
+
+    /// Queues a v2 resize in order behind the outstanding short input.
+    pub async fn send_immediate_resize(&mut self, size: TerminalSize) -> Result<(), TerminalError> {
+        self.connection
+            .send_immediate_resize(size.to_remote())
+            .await
+            .map_err(TerminalError::from_remote)
+    }
+
     /// Detaches the current writer and leaves the server-owned job to its grace period.
     pub async fn begin_detach(&mut self) -> Result<(), TerminalError> {
         Ok(self
@@ -668,6 +686,12 @@ impl TerminalConnection {
         self.connection.can_send_immediate_input(len)
     }
 
+    /// The last verified prefix if a partial receipt stopped an input burst.
+    #[must_use]
+    pub fn partial_input_receipt(&self) -> Option<PartialInputReceipt> {
+        self.connection.partial_input_receipt()
+    }
+
     /// Sends short keyboard input without waiting for earlier receipts.
     /// Treat transport loss or a broken input sequence as an unknown outcome.
     pub async fn send_immediate_input(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
@@ -696,6 +720,9 @@ impl TerminalConnection {
             remote::TerminalEvent::Attached(session) => TerminalEvent::Attached(snapshot(session)),
             remote::TerminalEvent::Resized(size) => {
                 TerminalEvent::Resized(TerminalSize::from_remote(size))
+            }
+            remote::TerminalEvent::ResizeRefused(size) => {
+                TerminalEvent::ResizeRefused(TerminalSize::from_remote(size))
             }
             remote::TerminalEvent::Detached(session) => TerminalEvent::Detached(snapshot(session)),
             remote::TerminalEvent::Status(session) => TerminalEvent::Status(snapshot(session)),

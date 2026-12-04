@@ -1,11 +1,36 @@
 package dev.harw.mobile
 
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.harw_mobile_ffi.MobileTerminalRow
+import uniffi.harw_mobile_ffi.MobileTerminalRowChange
+import uniffi.harw_mobile_ffi.MobileTerminalScreenUpdate
 
 class TerminalInteractionTest {
+    @Test
+    fun terminalDeltasRetainUnchangedRowsAndLeavePublishedScreensIntact() {
+        val prompt = MobileTerminalRow("$ ", emptyList())
+        val previous = RemoteTerminalVisit.Screen(listOf(prompt, MobileTerminalRow("", emptyList())), 0u, 4uL)
+        val receiptOnly = MobileTerminalScreenUpdate(false, emptyList(), 0u, false, 4uL)
+        assertSame(previous, RemoteTerminalVisit.Screen.applyUpdate(receiptOnly, previous))
+
+        val echo = MobileTerminalRow("typed input", emptyList())
+        val delta = receiptOnly.copy(changed = listOf(MobileTerminalRowChange(1u, echo)))
+        val next = RemoteTerminalVisit.Screen.applyUpdate(delta, previous)
+        assertEquals("", previous.rows[1].text)
+        assertSame(prompt, next.rows[0])
+        assertSame(echo, next.rows[1])
+
+        val resized = delta.copy(replace = true, changed = listOf(MobileTerminalRowChange(0u, echo)), displayEpoch = 5uL)
+        val replacement = RemoteTerminalVisit.Screen.applyUpdate(resized, next)
+        assertEquals(listOf(echo), replacement.rows)
+        assertEquals(5uL, replacement.displayEpoch)
+    }
+
     @Test
     fun modifiersPreserveTerminalKeyDistinctions() {
         fun expect(expected: String, key: TerminalKey, application: Boolean = false, keys: TerminalModifiers = TerminalModifiers()) =

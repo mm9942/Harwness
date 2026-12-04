@@ -36,7 +36,8 @@ mod state;
 pub use broker::{
     OwnerExecutionGate,
     TerminalAccess, TerminalAttachment, TerminalGrant, TerminalGrantTable, TerminalIdentity,
-    TerminalOutput, TerminalProfile, TerminalService, TerminalServiceConfig, TerminalSocketPermit,
+    TerminalOutput, TerminalOutputWatch, TerminalProfile, TerminalResizeOutcome, TerminalService,
+    TerminalServiceConfig, TerminalSocketPermit,
 };
 
 pub use harw_job_exec::TerminalDirectoryIdentity;

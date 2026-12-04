@@ -25,7 +25,7 @@ required-features = ["bindgen"]
 [features]
 # Embedded Tor (arti) onion dialer; the Android build uses the default features.
 default = ["onion", "fleet-hub-custody"]
-onion = ["harw-onion/client", "harw-session-remote/onion-files", "dep:harwness-sdk", "dep:vt100"]
+onion = ["harw-onion/client", "harw-session-remote/onion-files", "dep:harwness-sdk", "dep:harw-fsutil", "dep:vt100"]
 # Key custody only. Inbound publication remains a separate feature and service.
 fleet-hub-custody = ["dep:harw-cloud-gateway"]
 # Explicit inbound role composition. Does not launch a service on startup.

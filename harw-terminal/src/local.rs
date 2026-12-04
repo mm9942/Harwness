@@ -26,6 +26,7 @@ pub(crate) const RELEASE: u8 = b'L';
 pub(crate) const CANCEL: u8 = b'X';
 pub(crate) const STARTED: u8 = b'S';
 pub(crate) const RECOVER: u8 = b'R';
+pub(crate) const ACTIVITY: u8 = b'A';
 pub(crate) const CLOSE: u8 = b'C';
 pub(crate) const READY: u8 = b'Y';
 pub(crate) const FAILED: u8 = b'F';
@@ -105,6 +106,23 @@ pub(crate) fn recovery_complete(
     socket.write_all(authority)?;
     socket.write_all(id.as_bytes())?;
     receive_ready(&mut socket)
+}
+
+pub(crate) fn activity_file(
+    path: &Path,
+    uid: u32,
+    scope: ExecutionScope,
+    authority: &LauncherIdentity,
+    id: &str,
+) -> io::Result<File> {
+    let mut socket = connect(path, uid, scope)?;
+    socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let mut request = Vec::with_capacity(65);
+    request.push(ACTIVITY);
+    request.extend_from_slice(authority);
+    request.extend_from_slice(id.as_bytes());
+    socket.write_all(&request)?;
+    receive_descriptor(&socket).map(File::from)
 }
 
 pub(crate) fn receive_ready(socket: &mut UnixStream) -> io::Result<()> {
@@ -227,6 +245,22 @@ pub(crate) fn send_prepared(mut socket: &UnixStream, id: &str) -> io::Result<()>
 }
 
 impl Lease {
+    #[cfg(test)]
+    pub(crate) fn output_fixture() -> io::Result<(Self, UnixStream, UnixStream)> {
+        let (master, shell) = UnixStream::pair()?;
+        master.set_nonblocking(true)?;
+        let (socket, launcher) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        let fd: OwnedFd = master.into();
+        Ok((Self {
+            master: fd.into(),
+            socket,
+            exit: [0; 6],
+            exit_read: 0,
+            closing: false,
+        }, shell, launcher))
+    }
+
     pub(crate) fn close(&mut self) -> io::Result<()> {
         if !self.closing {
             self.socket.write_all(&[CLOSE])?;
@@ -290,10 +324,10 @@ pub(crate) fn send_marked_outcome(
     socket.write_all(&response)
 }
 
-pub(crate) fn send_pty(socket: &UnixStream, master: &OwnedFd) -> io::Result<()> {
+pub(crate) fn send_descriptor(socket: &UnixStream, descriptor: &OwnedFd) -> io::Result<()> {
     let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = SendAncillaryBuffer::new(&mut storage);
-    let descriptors = [master.as_fd()];
+    let descriptors = [descriptor.as_fd()];
     if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors))
         || sendmsg(
             socket,
@@ -302,12 +336,12 @@ pub(crate) fn send_pty(socket: &UnixStream, master: &OwnedFd) -> io::Result<()> 
             SendFlags::NOSIGNAL,
         )? != 1
     {
-        return Err(io::Error::other("could not hand off terminal master"));
+        return Err(io::Error::other("could not hand off terminal descriptor"));
     }
     Ok(())
 }
 
-fn receive_pty(socket: &UnixStream) -> io::Result<OwnedFd> {
+fn receive_descriptor(socket: &UnixStream) -> io::Result<OwnedFd> {
     let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut storage);
     let mut marker = [0];
@@ -318,18 +352,23 @@ fn receive_pty(socket: &UnixStream) -> io::Result<OwnedFd> {
         RecvFlags::CMSG_CLOEXEC,
     )?;
     if result.bytes != 1 || marker != [READY] || result.flags.contains(ReturnFlags::CTRUNC) {
-        return Err(io::Error::other("terminal launcher refused master"));
+        return Err(io::Error::other("terminal launcher refused descriptor"));
     }
     let mut messages = ancillary.drain();
     let Some(RecvAncillaryMessage::ScmRights(mut fds)) = messages.next() else {
-        return Err(io::Error::other("missing terminal master"));
+        return Err(io::Error::other("missing terminal descriptor"));
     };
     let Some(fd) = fds.next() else {
-        return Err(io::Error::other("empty terminal master handoff"));
+        return Err(io::Error::other("empty terminal descriptor handoff"));
     };
     if fds.next().is_some() || messages.next().is_some() {
         return Err(io::Error::other("unexpected terminal descriptor count"));
     }
+    Ok(fd)
+}
+
+fn receive_pty(socket: &UnixStream) -> io::Result<OwnedFd> {
+    let fd = receive_descriptor(socket)?;
     if rustix::pty::ptsname(&fd, Vec::new()).is_err()
         || !rustix::termios::isatty(&fd)
         || !rustix::fs::fcntl_getfl(&fd)?.contains(rustix::fs::OFlags::NONBLOCK)

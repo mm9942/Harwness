@@ -4,6 +4,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteTerminalInputTest {
+    @Test fun anImeRebindDiscardsTheOldCompositionAndRejectsLateClose() {
+        val sessions = TerminalImeSessions()
+        val old = sessions.bind()
+        old.composing = "old editor"
+        val active = sessions.bind()
+        active.composing = "current editor"
+
+        assertFalse(sessions.owns(old))
+        assertEquals("", old.composing)
+        sessions.retire(old)
+        assertTrue(sessions.owns(active))
+        assertTrue(active.submit { text -> text == "current editor" })
+        assertEquals("", active.composing)
+
+        active.composing = "discard on focus loss"
+        sessions.retire()
+        assertFalse(sessions.owns(active))
+        assertEquals("", active.composing)
+    }
+
+    @Test fun rejectedImeCommitRetainsTheExactBoundedDraftUntilAcceptedOrRetired() {
+        val sessions = TerminalImeSessions()
+        val draft = sessions.bind()
+        draft.composing = "unfinished"
+
+        assertFalse(draft.submit("確定") { false })
+        assertEquals("確定", draft.composing)
+        assertTrue(draft.submit { text -> text == "確定" })
+        assertEquals("", draft.composing)
+
+        assertFalse(draft.submit("x".repeat(TerminalImeCompositionLimit + 1)) { false })
+        assertEquals("", draft.composing)
+        assertFalse(draft.submit("another draft") { false })
+        assertEquals("another draft", draft.composing)
+        sessions.retire()
+        assertEquals("", draft.composing)
+    }
+
     @Test fun delayedImeCommitCannotEnterAnotherTabOrWriterEpoch() {
         val gate = RemoteTerminalInputGate<Any>()
         val first = Any()
@@ -22,6 +60,35 @@ class RemoteTerminalInputTest {
         assertFalse(gate.permits(next))
     }
 
+    @Test fun enterAndDeleteDuringCompositionNeverFallThroughToBareTerminalKeys() {
+        val draft = TerminalImeSessions().bind()
+        draft.composing = "確定"
+        val edits = mutableListOf<Pair<Int, Int>>()
+        var submissions = 0
+        fun handle(key: TerminalKey, rejected: Boolean = false): Boolean? = draft.handleKey(
+            key, rejected,
+            submit = {
+                submissions++
+                false
+            },
+            delete = { before, after -> edits.add(before to after) },
+        )
+
+        assertEquals(false, handle(TerminalKey.Enter))
+        assertEquals(1, submissions)
+        assertEquals("確定", draft.composing)
+        assertEquals(true, handle(TerminalKey.Backspace))
+        assertEquals(true, handle(TerminalKey.Delete))
+        assertEquals(listOf(1 to 0, 0 to 1), edits)
+        assertNull(handle(TerminalKey.Left))
+
+        draft.composing = ""
+        assertNull(handle(TerminalKey.Enter))
+        assertNull(handle(TerminalKey.Backspace))
+        assertEquals(true, handle(TerminalKey.Backspace, rejected = true))
+        assertEquals(2, edits.size)
+    }
+
     @Test fun keyboardModifiersAndCursorModesProduceExactTerminalBytes() {
         assertArrayEquals(byteArrayOf(3), remoteTerminalInput("c", ctrl = true))
         assertArrayEquals(byteArrayOf(27, 9), remoteTerminalInput("\t", alt = true))
@@ -30,5 +97,55 @@ class RemoteTerminalInputTest {
         assertEquals("\u001b[A", remoteTerminalKey(TerminalKey.Up, applicationCursor = false))
         assertNull(remoteTerminalInput("あ", ctrl = true))
         assertNull(remoteTerminalInput("x".repeat(16_385)))
+    }
+
+    @Test fun controlSpaceSendsNulFromTypedInput() {
+        assertArrayEquals(byteArrayOf(0), terminalTypedText(" ", TerminalModifiers(ctrl = true)))
+        assertArrayEquals(byteArrayOf(27, 0), terminalTypedText(" ", TerminalModifiers(ctrl = true, alt = true)))
+        assertArrayEquals(byteArrayOf(32), terminalTypedText(" ", TerminalModifiers()))
+    }
+
+    @Test fun deadKeyConsumesOneAccentAndKeepsBothCharactersWhenTheyCannotCombine() {
+        val acute = '´'.code
+        val deadKey = TerminalDeadKey { accent, base ->
+            if (accent == acute && base == 'e'.code) 'é'.code else 0
+        }
+        assertEquals("", deadKey.accent(acute))
+        assertEquals("é", deadKey.character('e'.code))
+        assertEquals("e", deadKey.character('e'.code))
+        assertEquals("", deadKey.accent(acute))
+        assertEquals("´x", deadKey.character('x'.code))
+        assertEquals("", deadKey.accent(acute))
+        assertEquals("´", deadKey.accent(acute))
+        assertEquals("", deadKey.accent(acute))
+        assertTrue(deadKey.clear())
+        assertEquals("e", deadKey.character('e'.code))
+    }
+
+    @Test fun imeDeletionKeepsKeyOrderAndConsumesModifiersOnce() {
+        val keys = TerminalModifiers(ctrl = true, alt = true)
+        assertArrayEquals("\u001b\b".toByteArray(), terminalImeDeletion(1, 0, keys))
+        assertArrayEquals("\u001b\b\u007f\u001b[3~\u001b[3~".toByteArray(), terminalImeDeletion(2, 2, keys))
+        assertArrayEquals("\u001b[3;7~\u001b[3~".toByteArray(), terminalImeDeletion(0, 2, keys))
+        assertNull(terminalImeDeletion(-1, 0, keys))
+    }
+
+    @Test fun imeDeletionKeepsTheExistingBoundsInOneBlock() {
+        val expected = "\u007f".repeat(32) + "\u001b[3~".repeat(32)
+        assertArrayEquals(expected.toByteArray(), terminalImeDeletion(Int.MAX_VALUE, Int.MAX_VALUE, TerminalModifiers()))
+    }
+
+    @Test fun imeEnterKeepsCompositionAndReturnInOneBlock() {
+        assertArrayEquals("あ\r".toByteArray(), terminalImeEnter("あ", TerminalModifiers()))
+        val keys = TerminalModifiers(ctrl = true, alt = true)
+        assertArrayEquals("\u001b\u0003\r".toByteArray(), terminalImeEnter("c", keys))
+        assertArrayEquals("\u001b\r".toByteArray(), terminalImeEnter("", keys))
+        assertNull(terminalImeEnter("ab", keys))
+    }
+
+    @Test fun imeEnterFitsReturnInsideTheInputLimit() {
+        val composing = "x".repeat(16_383)
+        assertArrayEquals((composing + '\r').toByteArray(), terminalImeEnter(composing, TerminalModifiers()))
+        assertNull(terminalImeEnter(composing + "x", TerminalModifiers()))
     }
 }

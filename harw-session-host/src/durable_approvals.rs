@@ -32,7 +32,7 @@ use harw_types::{
 };
 use jiff::SignedDuration;
 
-use crate::approvals::{ApprovalBackend, ResolveOutcome};
+use crate::approvals::{ApprovalBackend, ApprovalReplay, ResolveOutcome, validate_response};
 use crate::error::HostError;
 use crate::identity::actor_label;
 
@@ -127,8 +127,12 @@ impl DurableApprovals {
             .payload(session, id)
             .map_err(storage)?
             .ok_or_else(|| HostError::Storage(format!("approval {id} has no payload")))?;
-        serde_json::from_value(payload)
-            .map_err(|error| HostError::Storage(format!("approval {id} payload corrupt: {error}")))
+        let request: ApprovalRequest = serde_json::from_value(payload)
+            .map_err(|error| HostError::Storage(format!("approval {id} payload corrupt: {error}")))?;
+        if request.id.as_str() != id.as_str() {
+            return Err(HostError::Storage(format!("approval {id} payload is keyed to another id")));
+        }
+        Ok(request)
     }
 
     /// `AlreadyResolved` from the persisted resolution, fail-closed.
@@ -145,32 +149,47 @@ impl DurableApprovals {
                 by: actor_label(&resolution.actor),
             }))
     }
-}
 
-impl ApprovalBackend for DurableApprovals {
-    fn pending(&self, session: &SessionId) -> Result<Vec<ApprovalRequest>, HostError> {
-        // Ordering by request time, like `MemoryApprovals`. Expiry is judged
-        // by each request's own `timeout_at` against the wall clock.
+    fn read_pending(
+        &self,
+        session: &SessionId,
+        allow_incomplete: bool,
+    ) -> Result<ApprovalReplay, HostError> {
         let now = jiff::Timestamp::now();
         let records = self
             .store
             .pending_for_session(session, &At(now))
             .map_err(storage)?;
-        let mut out = Vec::with_capacity(records.len());
+        let mut replay = ApprovalReplay {
+            requests: Vec::with_capacity(records.len()),
+            incomplete: false,
+        };
         for record in records {
-            let request = self.load_request(session, &record.request)?;
-            if request.id.as_str() != record.request.as_str() {
-                return Err(HostError::Storage(format!(
-                    "approval {} payload is keyed to another id",
-                    record.request
-                )));
-            }
-            if !request.is_expired(now) {
-                out.push(request);
+            match self.load_request(session, &record.request) {
+                Ok(request) if !request.is_expired(now) => replay.requests.push(request),
+                Ok(_) => {}
+                Err(HostError::Storage(_)) if allow_incomplete => {
+                    replay.incomplete = true;
+                }
+                Err(error) => return Err(error),
             }
         }
-        out.sort_by_key(|request| request.requested_at);
-        Ok(out)
+        replay.requests.sort_by(|left, right| {
+            left.requested_at
+                .cmp(&right.requested_at)
+                .then_with(|| left.id.as_str().cmp(right.id.as_str()))
+        });
+        Ok(replay)
+    }
+}
+
+impl ApprovalBackend for DurableApprovals {
+    fn pending(&self, session: &SessionId) -> Result<Vec<ApprovalRequest>, HostError> {
+        Ok(self.read_pending(session, false)?.requests)
+    }
+
+    fn pending_for_attachment(&self, session: &SessionId) -> Result<ApprovalReplay, HostError> {
+        self.read_pending(session, true)
     }
 
     fn session_of(&self, request: &ApprovalId) -> Result<Option<SessionId>, HostError> {
@@ -193,9 +212,11 @@ impl ApprovalBackend for DurableApprovals {
         if let Some(done) = self.already_resolved(&session, &id)? {
             return Ok(done);
         }
-        if self.load_request(&session, &id)?.is_expired(now) {
+        let request = self.load_request(&session, &id)?;
+        if request.is_expired(now) {
             return Ok(ResolveOutcome::Expired);
         }
+        validate_response(&request, decision, reason.as_deref())?;
         let clock = At(now);
         for attempt in 0..=LOCK_RETRIES {
             match self.store.resolve_any_actor(

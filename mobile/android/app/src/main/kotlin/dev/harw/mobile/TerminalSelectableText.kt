@@ -16,6 +16,7 @@ import android.widget.TextView
 internal class TerminalSelectableText(
     context: Context,
     rowHeight: Int,
+    fontSize: Float,
     private val allowed: () -> Boolean,
 ) : TextView(context) {
     var onClose: () -> Unit = {}
@@ -24,15 +25,17 @@ internal class TerminalSelectableText(
     init {
         setTextIsSelectable(true)
         setHorizontallyScrolling(true)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSize)
         typeface = Typeface.MONOSPACE
         includeFontPadding = false
         textDirection = TEXT_DIRECTION_LTR
         gravity = Gravity.TOP or Gravity.START
         setPadding(0, 0, 0, 0)
         setLineHeight(rowHeight)
-        setBackgroundColor(0xff17191c.toInt())
-        setTextColor(0xffeeeeee.toInt())
+        // The Compose terminal behind this view paints the exact styled cells.
+        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        setTextColor(android.graphics.Color.TRANSPARENT)
+        highlightColor = 0x665ac7f5
         customSelectionActionModeCallback = object : ActionMode.Callback {
             override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
                 if (!allowed()) return false

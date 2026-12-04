@@ -76,6 +76,24 @@ private typealias GatewayLibraryVisit = CloudLibraryVisit<ServerProfile, MobileC
 
 internal open class MainActivity : HarwLocaleActivity() {
     private val window by viewModels<HarwWindowModel>()
+    private var terminalVolumeHandler: ((Int) -> Boolean)? = null
+    private val handledVolumeKeys = mutableSetOf<Int>()
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        val key = event.keyCode
+        if (key == android.view.KeyEvent.KEYCODE_VOLUME_UP || key == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == android.view.KeyEvent.ACTION_UP && handledVolumeKeys.remove(key)) return true
+            if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+                if (key in handledVolumeKeys) return true
+                if (event.repeatCount == 0 && lifecycle.currentState == Lifecycle.State.RESUMED &&
+                    window.remoteTerminal != null && terminalVolumeHandler?.invoke(key) == true) {
+                    handledVolumeKeys.add(key)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
     private val commandTemplates by lazy { getSharedPreferences("operator_command_templates", MODE_PRIVATE) }
     private val cloud get() = (application as HarwApplication).connection
     private val onDevice get() = (application as HarwApplication).localConnection
@@ -199,6 +217,7 @@ internal open class MainActivity : HarwLocaleActivity() {
             (startupPin == null || startupAuthenticated)
 
     override fun onPause() {
+        handledVolumeKeys.clear()
         window.retireRemoteTerminal()
         window.retireOperatorCommands()
         window.discardPreparedCloudFiles()
@@ -347,7 +366,12 @@ internal open class MainActivity : HarwLocaleActivity() {
                             val commands = window.operatorCommands
                             val terminal = window.remoteTerminal
                             if (terminal != null) {
-                                RemoteTerminalScreen(terminal, window::closeRemoteTerminal)
+                                RemoteTerminalScreen(
+                                    terminal,
+                                    volumeAction = { readTerminalVolumeAction(this@MainActivity, it) },
+                                    onVolumeHandler = { terminalVolumeHandler = it },
+                                    onBack = window::closeRemoteTerminal,
+                                )
                             } else if (commands == null) {
                                 Workspace()
                                 DodDestinationOverlay()
@@ -999,6 +1023,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                     },
                 )
             }
+            settingsRoute == SettingsRoute.Terminal -> {
+                TerminalSettingsScreen(onBack = { openSettings(SettingsRoute.Hub) })
+            }
             settingsRoute == SettingsRoute.Vpn -> {
                 VpnSettingsScreen(cloudState, window.vpnAuthorization, onBack = { openSettings(SettingsRoute.Hub) })
             }
@@ -1443,7 +1470,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         window = window,
                         connection = connection,
                         authorizingApproval = approvalAuthorization.busy,
-                        onDecide = ::authenticateDecision,
+                        onRespond = ::authenticateDecision,
                         onOpenSettings = { openSettings(SettingsRoute.Hub) },
                         onNewWindow = ::openWindow,
                         projectView = view,
@@ -1500,14 +1527,34 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
     }
 
-    private fun authenticateDecision(sessionId: String, generation: Long, approvalId: String, decision: ApprovalDecision) {
-        approvalAuthorization.confirm(decision.displayName()) { error ->
-            if (error != null) {
-                connection.approvalFailure(sessionId, generation, error)
-            } else if (window.sessionId == sessionId && !isFinishing &&
-                !connection.decide(sessionId, generation, approvalId, decision)
+    private fun authenticateDecision(sessionId: String, generation: Long, response: ChatApprovalResponse) {
+        if (approvalAuthorization.busy || window.sessionId != sessionId) return
+        val owner = connection
+        val visit = owner.state.value
+        val authorization = owner.pinChatApproval(sessionId, generation, response) ?: return
+        val decisionLabel = if (response.request.isQuestion) {
+            getString(
+                if (response.decision == ApprovalDecision.REJECTED) R.string.chat_question_skip
+                else R.string.chat_question_send,
+            )
+        } else {
+            response.decision.displayName()
+        }
+        approvalAuthorization.confirm(decisionLabel, onAbandoned = authorization::destroy) { error ->
+            val current = owner.state.value
+            if (connection !== owner || window.sessionId != sessionId || isFinishing ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || current.profile != visit.profile ||
+                current.deviceNodeId != visit.deviceNodeId || current.sessionResetEpoch != visit.sessionResetEpoch
             ) {
-                connection.approvalFailure(sessionId, generation, "This approval is no longer available.")
+                authorization.destroy()
+                return@confirm
+            }
+            if (error != null) {
+                authorization.destroy()
+                owner.approvalFailure(sessionId, generation, error)
+            } else if (!owner.respondToChatApproval(sessionId, generation, response, authorization)) {
+                authorization.destroy()
+                owner.approvalFailure(sessionId, generation, "This approval is no longer available.")
             }
         }
     }
@@ -1556,6 +1603,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         private set
 
     private var preparedTerminal: RemoteTerminalVisit? = null
+    private var lastRemoteTerminal: RemoteTerminalVisit.ResumeTarget? = null
 
     fun prepareRemoteTerminal(access: PinnedOnionAccess, foreground: () -> Boolean) {
         if (!access.current() || !foreground()) return
@@ -1568,17 +1616,22 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         if (!access.current() || !foreground()) return
         prepareRemoteTerminal(access, foreground)
         val visit = preparedTerminal ?: return
-        if (visit.present()) remoteTerminal = visit
+        if (visit.present(lastRemoteTerminal)) {
+            lastRemoteTerminal = null
+            remoteTerminal = visit
+        }
     }
 
     fun closeRemoteTerminal() {
         val previous = remoteTerminal
+        lastRemoteTerminal = previous?.resumeTarget() ?: lastRemoteTerminal
         remoteTerminal = null
         previous?.hide()
     }
 
     fun retireRemoteTerminal() {
         val previous = preparedTerminal
+        lastRemoteTerminal = remoteTerminal?.resumeTarget() ?: lastRemoteTerminal
         preparedTerminal = null
         remoteTerminal = null
         previous?.close()

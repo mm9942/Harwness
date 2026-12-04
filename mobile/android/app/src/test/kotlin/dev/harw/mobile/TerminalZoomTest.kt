@@ -1,0 +1,259 @@
+package dev.harw.mobile
+
+import junit.framework.TestCase
+
+class TerminalZoomTest : TestCase() {
+    fun testSpreadAndPinchMoveInOppositeDirectionsFromBaseline() {
+        assertEquals(100, TerminalDefaultZoom)
+        assertEquals(12f, terminalFontSize(TerminalDefaultZoom), 0.001f)
+        val spread = TerminalPinch(TerminalDefaultZoom)
+        assertEquals(80, spread.update(1.25f))
+        assertEquals(100, spread.update(0.8f))
+        assertEquals(125, TerminalPinch(TerminalDefaultZoom).update(0.8f))
+    }
+
+    fun testSmallDeltasAccumulateAndTheGestureReversesAtEachLimit() {
+        val pinch = TerminalPinch(100)
+        assertEquals(100, pinch.update(1.01f))
+        assertEquals(100, pinch.update(1.01f))
+        assertEquals(95, pinch.update(1.01f))
+        assertEquals(TerminalMaxZoom, pinch.update(0.01f))
+        assertEquals(180, pinch.update(1.1f))
+        assertEquals(TerminalMinZoom, pinch.update(100f))
+        assertEquals(70, pinch.update(0.92f))
+        assertEquals(70, pinch.update(Float.NaN))
+        assertEquals(70, pinch.update(0f))
+    }
+
+    fun testNewPinchReturnsOnlyAChangeFromItsDisplayedStartingZoom() {
+        val pinch = TerminalPinch(100)
+        assertNull(pinch.changedPercent)
+        assertEquals(80, pinch.update(1.25f))
+        assertEquals(80, pinch.changedPercent)
+        assertEquals(100, pinch.update(0.8f))
+        assertNull(pinch.changedPercent)
+    }
+
+    fun testPinchStartingDuringResizeCannotArmWhenItCompletes() {
+        val gesture = TerminalPinchGesture()
+        val initial = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        val resized = initial.copy(displayEpoch = 8uL)
+        assertNull(gesture.update(1.25f, 100, initial, resizePending = true))
+        assertTrue(gesture.sawMultiplePointers)
+        assertNull(gesture.update(1.25f, 125, resized, resizePending = false))
+        assertNull(gesture.currentPinch(resized, resizePending = false))
+
+        val nextGesture = TerminalPinchGesture()
+        assertEquals(100, nextGesture.update(1.25f, 125, resized, resizePending = false))
+    }
+
+    fun testDisplayChangeCancelsActivePinchBeforeCommit() {
+        val gesture = TerminalPinchGesture()
+        val initial = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        val resized = initial.copy(displayEpoch = 8uL)
+        assertEquals(80, gesture.update(1.25f, 100, initial, resizePending = false))
+        assertNull(gesture.currentPinch(resized, resizePending = false))
+        assertTrue(gesture.sawMultiplePointers)
+        assertNull(gesture.update(1.25f, 100, resized, resizePending = false))
+    }
+
+    fun testChangingLocalViewportCancelsPinchEvenBeforeTheRemoteGridChanges() {
+        val initial = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        val gesture = TerminalPinchGesture()
+        assertEquals(80, gesture.update(1.25f, 100, initial, resizePending = false))
+        assertNull(gesture.currentPinch(initial.copy(height = 800), resizePending = false))
+        assertNull(gesture.currentPinch(initial, resizePending = false))
+    }
+
+    fun testZoomStepsStayWithinTheSameBoundsAsPinch() {
+        assertEquals(105, terminalZoomStep(100, increase = true))
+        assertEquals(95, terminalZoomStep(100, increase = false))
+        assertNull(terminalZoomStep(TerminalMinZoom, increase = false))
+        assertNull(terminalZoomStep(TerminalMaxZoom, increase = true))
+    }
+
+    fun testGridUsesWholeRowsAndFractionalCharacterAdvances() {
+        assertEquals(TerminalGrid(88u, 57u), TerminalGrid.fit(410, 1060, 7.15f, 12))
+        assertEquals(TerminalGrid(88u, 56u), TerminalGrid.fit(407, 1060, 7.15f, 12))
+        assertEquals(TerminalGrid(128u, 240u), TerminalGrid.fit(3000, 3000, 7.15f, 12))
+        assertNull(TerminalGrid.fit(410, 0, 7.15f, 12))
+    }
+
+    fun testMatchingGridAdoptsZoomOnlyWhenTheViewportAndResizeHaveSettled() {
+        val displayed = TerminalGrid(44u, 57u)
+        val target = TerminalResize(displayed, 105, 410, 880)
+        assertEquals(100, target.displayedZoom(displayed, 100, viewportStable = false))
+        assertEquals(105, target.displayedZoom(displayed, 100, viewportStable = true))
+        assertEquals(
+            100,
+            target.displayedZoom(displayed.copy(cols = 56u), 100, viewportStable = true),
+        )
+    }
+
+    fun testShrinkingViewportKeepsTheBottomRowsUntilPtyResize() {
+        val full = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        assertEquals(0, full.firstVisibleRow)
+        assertEquals(0u.toUShort(), full.rowAt(0f))
+
+        val keyboardOpen = full.copy(height = 491)
+        assertEquals(20, keyboardOpen.firstVisibleRow)
+        assertEquals(20u.toUShort(), keyboardOpen.rowAt(0f))
+        assertEquals(20u.toUShort(), keyboardOpen.rowAt(-30f))
+        assertEquals(43u.toUShort(), keyboardOpen.rowAt(490f))
+
+        val confirmed = keyboardOpen.copy(grid = TerminalGrid(24u, 57u))
+        assertEquals(0, confirmed.firstVisibleRow)
+        assertEquals(23u.toUShort(), confirmed.rowAt(490f))
+    }
+
+    fun testScrollDragDiscardsOldDisplacementAndTheReflowEvent() {
+        val initial = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        val drag = TerminalScrollDrag(initial)
+        assertEquals(0, drag.move(initial, 18f, touchSlop = 8f))
+        assertTrue(drag.dragging)
+
+        val resized = initial.copy(displayEpoch = 8uL, rowPixels = 12)
+        assertEquals(0, drag.move(resized, 4f, touchSlop = 8f))
+        assertTrue(drag.dragging)
+        assertEquals(0, drag.move(resized, 11f, touchSlop = 8f))
+        assertEquals(1, drag.move(resized, 1f, touchSlop = 8f))
+    }
+
+    fun testScrollDragRebasesOnLocalMetricChangesEvenWithTheSameEpoch() {
+        val initial = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        val drag = TerminalScrollDrag(initial)
+        assertEquals(0, drag.move(initial, -18f, touchSlop = 8f))
+
+        val reflowed = initial.copy(height = 800, rowPixels = 16)
+        assertEquals(0, drag.move(reflowed, 0f, touchSlop = 8f))
+        assertEquals(0, drag.move(reflowed, -15f, touchSlop = 8f))
+        assertEquals(-1, drag.move(reflowed, -1f, touchSlop = 8f))
+    }
+
+    fun testHorizontalSwipeSuppressesTapWithoutScrollingThePty() {
+        val viewport = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        val drag = TerminalScrollDrag(viewport)
+        assertEquals(0, drag.move(viewport, 3f, touchSlop = 8f, horizontalDelta = 5f))
+        assertFalse(drag.dragging)
+        assertEquals(0, drag.move(viewport, 2f, touchSlop = 8f, horizontalDelta = 5f))
+        assertTrue(drag.dragging)
+        assertEquals(0, drag.move(viewport, 40f, touchSlop = 8f))
+    }
+
+    fun testWheelScrollAccumulatesTicksOnlyWithinTheCurrentViewport() {
+        val initial = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        val wheel = TerminalScrollWheel()
+        assertEquals(0, wheel.move(initial, -0.5f).toInt())
+        assertEquals(3, wheel.move(initial, -0.5f).toInt())
+        assertEquals(0, wheel.move(initial, 0.5f).toInt())
+
+        val resized = initial.copy(displayEpoch = 8uL)
+        assertEquals(0, wheel.move(resized, 0.5f).toInt())
+        assertEquals(-3, wheel.move(resized, 0.5f).toInt())
+        assertEquals(-48, wheel.move(resized, 1000f).toInt())
+        assertEquals(0, wheel.move(resized, Float.NaN).toInt())
+    }
+
+    fun testReattachDisplaysThePendingZoomOnlyWhenItsGridWasApplied() {
+        val originalGrid = TerminalGrid(44u, 57u)
+        val pendingGrid = TerminalGrid(35u, 45u)
+        val saved = TerminalZoomResume(
+            targetPercent = 140,
+            displayedPercent = 100,
+            pending = TerminalResize(pendingGrid, 125),
+        )
+
+        assertEquals(100, saved.displayedAt(originalGrid))
+        assertEquals(125, saved.displayedAt(pendingGrid))
+        assertEquals(140, saved.targetPercent)
+    }
+
+    fun testOpenConfirmationRequiresTheGridFromTheCurrentViewport() {
+        val portrait = requireNotNull(TerminalGrid.fit(420, 900, 7f, 16))
+        val landscape = requireNotNull(TerminalGrid.fit(900, 420, 7f, 16))
+        assertTrue(portrait.matchesOpenViewport(portrait.copy()))
+        assertFalse(portrait.matchesOpenViewport(landscape))
+        assertFalse(portrait.matchesOpenViewport(null))
+        assertFalse(landscape.matchesOpenViewport(portrait))
+        assertTrue(landscape.matchesOpenViewport(landscape.copy()))
+    }
+
+    fun testResizeReceiptMatchesTheExactRequestAndIntent() {
+        val grid = TerminalGrid(44u, 57u)
+        val intent = TerminalResize(grid, 110, 410, 1060)
+        val pending = PendingTerminalResize(2uL, intent)
+        assertEquals(TerminalResizeCompletion.Applied, pending.completion(2uL, grid, true))
+        assertEquals(TerminalResizeCompletion.Refused, pending.completion(2uL, grid, false))
+        assertEquals(TerminalResizeCompletion.Discarded, pending.completion(2uL, grid, null))
+        assertNull(pending.completion(1uL, grid, true))
+        assertNull(pending.completion(2uL, TerminalGrid(44u, 56u), false))
+        assertFalse(intent == intent.copy(width = 411))
+        assertFalse(intent == intent.copy(zoomPercent = 115))
+        assertEquals(intent, intent.copy())
+    }
+
+    fun testMeasuringAnotherGridDoesNotForgetTheRejectedIntent() {
+        val displayed = TerminalGrid(44u, 57u)
+        val rejected = TerminalResize(TerminalGrid(40u, 50u), 110, 410, 1060)
+        val temporary = rejected.copy(grid = TerminalGrid(36u, 50u), height = 950)
+        assertTrue(temporary.needsUpdate(displayed, rejected))
+        assertFalse(rejected.needsUpdate(displayed, rejected))
+
+        val alreadyFits = rejected.copy(grid = displayed, zoomPercent = 100)
+        assertTrue(alreadyFits.needsUpdate(displayed, rejected))
+        assertFalse(alreadyFits.needsUpdate(displayed, null))
+    }
+
+    fun testViewportJitterDoesNotResendARefusedRemoteGrid() {
+        val displayed = TerminalGrid(44u, 57u)
+        val refused = TerminalResize(TerminalGrid(40u, 50u), 110, 410, 1060)
+        val jittered = refused.copy(width = 411, height = 1059)
+        assertTrue(jittered.matchesRejectedGrid(refused))
+        assertFalse(jittered.needsUpdate(displayed, refused))
+        assertFalse(jittered.copy(zoomPercent = 115).needsUpdate(displayed, refused))
+        assertTrue(jittered.copy(grid = TerminalGrid(40u, 51u)).needsUpdate(displayed, refused))
+    }
+
+    fun testAnExplicitZoomCanRetryTheRefusedGridWithoutAllowingViewportJitter() {
+        val displayed = TerminalGrid(44u, 57u)
+        val refused = TerminalResize(TerminalGrid(40u, 50u), 110, 410, 1060)
+        assertFalse(refused.needsUpdate(displayed, refused))
+        assertFalse(refused.copy(width = 411).needsUpdate(displayed, refused))
+        assertTrue(terminalZoomRequestAllowed(110, 110, refused))
+        assertTrue(refused.needsUpdate(displayed, rejected = null))
+        assertFalse(terminalZoomRequestAllowed(110, 110, null))
+        assertFalse(terminalZoomRequestAllowed(110, 110, refused.copy(zoomPercent = 105)))
+        assertTrue(terminalZoomRequestAllowed(115, 110, refused))
+        assertFalse(terminalZoomRequestAllowed(205, 110, refused))
+    }
+
+    fun testCompletedPinchMatchesOnlyItsZoomAndViewport() {
+        val pinch = TerminalPinchCommit(110, 410, 1060)
+        val resize = TerminalResize(TerminalGrid(44u, 57u), 110, 410, 1060)
+        assertTrue(pinch.matches(resize))
+        assertFalse(pinch.matches(resize.copy(width = 411)))
+        assertFalse(pinch.matches(resize.copy(height = 1059)))
+        assertFalse(pinch.matches(resize.copy(zoomPercent = 115)))
+        assertFalse(pinch.matches(null))
+    }
+
+    fun testZoomBadgeDistinguishesTheGestureRequestAndDisplayedZoom() {
+        assertEquals(TerminalZoomBadge(80, TerminalZoomBadge.Phase.Preview), terminalZoomBadge(80, 100, true, false))
+        assertEquals(TerminalZoomBadge(80, TerminalZoomBadge.Phase.Requested), terminalZoomBadge(80, 100, false, false))
+        assertEquals(TerminalZoomBadge(100, TerminalZoomBadge.Phase.Retained), terminalZoomBadge(80, 100, false, true))
+        assertEquals(TerminalZoomBadge(80, TerminalZoomBadge.Phase.Displayed), terminalZoomBadge(80, 80, false, false))
+    }
+
+    fun testZoomBadgeWaitsForItsResizeBeforeDismissing() {
+        val pinch = terminalZoomBadge(80, 100, pinching = true, refused = false)
+        val requested = terminalZoomBadge(80, 100, pinching = false, refused = false)
+        val applied = terminalZoomBadge(80, 80, pinching = false, refused = false)
+        val retained = terminalZoomBadge(80, 100, pinching = false, refused = true)
+
+        assertNull(pinch.dismissAfterMillis(waitingForResize = false))
+        assertNull(requested.dismissAfterMillis(waitingForResize = true))
+        assertEquals(750L, requested.dismissAfterMillis(waitingForResize = false))
+        assertEquals(750L, applied.dismissAfterMillis(waitingForResize = false))
+        assertEquals(750L, retained.dismissAfterMillis(waitingForResize = false))
+    }
+}

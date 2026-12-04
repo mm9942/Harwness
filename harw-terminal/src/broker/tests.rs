@@ -198,6 +198,196 @@ fn detached_generation_has_one_writer_and_never_resets_input_offset() -> Test {
 }
 
 #[test]
+fn lifecycle_audit_distinguishes_detach_disconnect_and_revocation() -> Test {
+    use tracing::{Event, Metadata, Subscriber, field, span};
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for Capture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == LIFECYCLE_AUDIT
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            struct Transition<'a>(&'a mut Vec<String>);
+
+            impl field::Visit for Transition<'_> {
+                fn record_debug(&mut self, _: &field::Field, _: &dyn std::fmt::Debug) {}
+
+                fn record_str(&mut self, field: &field::Field, value: &str) {
+                    if field.name() == "transition" {
+                        self.0.push(value.to_owned());
+                    }
+                }
+            }
+
+            let fields: BTreeSet<_> = event.fields().map(|field| field.name()).collect();
+            assert_eq!(
+                fields,
+                BTreeSet::from([
+                    "closing_for", "exit_code", "generation", "message", "node", "profile",
+                    "signal", "source", "state", "terminal_id", "transition",
+                ])
+            );
+            event.record(&mut Transition(&mut self.0.lock().expect("audit capture")));
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Capture(Arc::clone(&events)), || -> Test {
+        let handle = TerminalHandle {
+            id: ID.into(),
+            epoch: 1,
+        };
+        let (first, _) = access.attach(&handle, 0)?;
+        let detached = first.detach()?;
+        drop(first);
+        let (next, _) = access.attach(&detached.handle, 0)?;
+        drop(next);
+
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).expect("test terminal");
+        // The fixture uses no launcher. Simulate a live lease awaiting cleanup.
+        session.recovery_pending = true;
+        session.start_close(TerminalState::Revoked);
+        session.start_close(TerminalState::Revoked);
+        session.ended(ExitOutcome::Unknown);
+        Ok(())
+    })?;
+    assert_eq!(
+        events.lock().expect("audit events").as_slice(),
+        [
+            "reattached",
+            "detached",
+            "reattached",
+            "disconnected",
+            "closing",
+            "recovered",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn retired_route_cannot_revoke_a_reattached_terminal() -> Test {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let (active, _) = fixture(dir.path())?;
+    let route_current = Arc::new(AtomicBool::new(true));
+    let previous = active.broker.access(
+        active.identity.clone(),
+        Arc::new({
+            let route_current = Arc::clone(&route_current);
+            move || route_current.load(Ordering::Acquire)
+        }),
+    )?;
+    let (lease, _shell, _launcher) = local::Lease::output_fixture()?;
+    {
+        let mut sessions = active
+            .broker
+            .sessions
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?;
+        let terminal = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        terminal.lease = Some(lease);
+        terminal.current = Some(Arc::clone(&previous.current));
+    }
+
+    let original = TerminalHandle { id: ID.into(), epoch: 1 };
+    let (old_writer, _) = previous.attach(&original, 0)?;
+    let detached = old_writer.detach()?;
+    let (_new_writer, resumed) = active.attach(&detached.handle, 0)?;
+
+    route_current.store(false, Ordering::Release);
+    drop(old_writer);
+
+    assert_eq!(active.status(&resumed.handle)?.state, TerminalState::Attached);
+    Ok(())
+}
+
+#[test]
+fn live_input_and_output_recheck_their_shared_admission_once_per_operation() -> Test {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let writer_access = access.broker.access(
+        access.identity.clone(),
+        Arc::new({
+            let checks = Arc::clone(&checks);
+            move || {
+                checks.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }),
+    )?;
+    let (lease, mut shell, _launcher) = local::Lease::output_fixture()?;
+    {
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        session.lease = Some(lease);
+        session.current = Some(Arc::clone(&writer_access.current));
+    }
+
+    let handle = TerminalHandle { id: ID.into(), epoch: 1 };
+    let (writer, _) = writer_access.attach(&handle, 0)?;
+    checks.store(0, Ordering::Relaxed);
+    assert_eq!(
+        writer.input(&TerminalBlock { offset: 5, bytes: b"k".to_vec() })?,
+        6
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+    shell.write_all(b"k")?;
+    assert!(matches!(
+        writer.output(0)?,
+        TerminalOutput::Block(block) if block.bytes == b"k"
+    ));
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+fn launcher_recovery_does_not_hold_the_live_session_lock() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    {
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        session.recovery_pending = true;
+        session.close_state = TerminalState::Lost;
+        session.snapshot_mut().state = TerminalState::Closing;
+        session.timers.current_check = Instant::now() - Duration::from_secs(2);
+    }
+
+    let mut attempts = 0;
+    access.broker.sweep_with_recovery(|profile, launcher, id| {
+        assert_eq!(id, ID);
+        assert_eq!(profile.id, PROFILE);
+        assert_eq!(launcher, &[1; 32]);
+        assert!(access.broker.sessions.try_lock().is_ok());
+        attempts += 1;
+        true
+    });
+    assert_eq!(attempts, 1);
+    let original = TerminalHandle { id: ID.into(), epoch: 1 };
+    assert_eq!(access.status(&original)?.state, TerminalState::Lost);
+    Ok(())
+}
+
+#[test]
 fn matching_open_receipt_never_launches_another_shell() -> Test {
     let dir = tempfile::tempdir()?;
     let (access, _) = fixture(dir.path())?;
@@ -212,6 +402,44 @@ fn matching_open_receipt_never_launches_another_shell() -> Test {
     assert!(matches!(
         access.open("aabbccddeeff00112233445566778811", PROFILE, SIZE),
         Err(Refusal::Unavailable)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn attached_output_reads_ready_bytes_without_a_broker_sweep() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    let (lease, mut shell, _launcher) = local::Lease::output_fixture()?;
+    {
+        let mut sessions = access.broker.sessions.lock().map_err(|_| io::Error::other("poisoned"))?;
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        session.lease = Some(lease);
+        session.current = Some(Arc::new(|| true));
+    }
+    let handle = TerminalHandle { id: ID.into(), epoch: 1 };
+    let (terminal, _) = access.attach(&handle, 0)?;
+    let terminal = Arc::new(terminal);
+    let mut watch = terminal.watch_output().await?;
+
+    shell.write_all(b"echo")?;
+    tokio::time::timeout(Duration::from_secs(1), watch.ready()).await?;
+    assert!(matches!(
+        terminal.output(0)?,
+        TerminalOutput::Block(block) if block.offset == 0 && block.bytes == b"echo"
+    ));
+    assert!(matches!(terminal.output(4)?, TerminalOutput::Pending));
+    assert!(!watch.buffered.has_changed()?);
+
+    // The sweep may read the next bytes before the socket task is scheduled.
+    // The ring notification must still wake the watcher.
+    shell.write_all(b"!")?;
+    access.broker.sweep();
+    assert!(watch.buffered.has_changed()?);
+    tokio::time::timeout(Duration::from_secs(1), watch.ready()).await?;
+    assert!(matches!(
+        terminal.output(4)?,
+        TerminalOutput::Block(block) if block.offset == 4 && block.bytes == b"!"
     ));
     Ok(())
 }
@@ -289,7 +517,7 @@ fn terminal_socket_pool_is_reserved_only_by_eligible_bounded_devices() -> Test {
     }
     grants.replace(2, vec![grant(&phone.identity), grant(&laptop.identity)])?;
     let mut held = Vec::new();
-    for _ in 0..TERMINAL_SOCKETS_PER_DEVICE {
+    for _ in 0..TerminalService::SOCKETS_PER_DEVICE {
         held.push(phone.reserve_socket()?);
     }
     assert!(matches!(phone.reserve_socket(), Err(Refusal::Busy)));
@@ -433,7 +661,7 @@ fn idle_withdrawal_releases_capacity_and_a_stale_drop_preserves_the_replacement(
     let mut slots = Vec::new();
     for id in &identities[..8] {
         let device = broker.access(id.clone(), Arc::new(|| true))?;
-        for _ in 0..TERMINAL_SOCKETS_PER_DEVICE {
+        for _ in 0..TerminalService::SOCKETS_PER_DEVICE {
             slots.push(device.reserve_socket()?);
         }
     }
@@ -555,5 +783,31 @@ fn grant_leaf_exchange_and_restore_cannot_authorize_commit() -> Test {
     assert!(exchanged.get());
     assert_eq!(decision, Err(Refusal::Denied));
     assert!(!committed.get());
+    Ok(())
+}
+
+#[test]
+fn detached_terminal_expires_only_after_a_full_idle_hour() -> Test {
+    let mut session = Session::new(record(owner()?), None, None);
+    let detached = session.timers.started;
+    let hour = Duration::from_secs(60 * 60);
+    session.timers.detached = Some(detached);
+    let mut activity = tempfile::tempfile()?;
+    activity.write_all(b"usage_usec 40\n")?;
+    session.activity_file = Some(activity);
+    session.cpu_usage = Some(40);
+
+    assert!(!session.deadline_expired(detached + hour - Duration::from_secs(1)));
+    assert!(session.deadline_expired(detached + hour));
+
+    let file = session.activity_file.as_mut().expect("CPU sample");
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(b"usage_usec 51\n")?;
+    session.sample_detached_activity(detached + hour);
+    assert!(!session.deadline_expired(detached + hour));
+    assert!(session.deadline_expired(detached + hour + hour));
+
+    session.cpu_usage = None;
+    assert!(!session.deadline_expired(detached + hour + hour));
     Ok(())
 }

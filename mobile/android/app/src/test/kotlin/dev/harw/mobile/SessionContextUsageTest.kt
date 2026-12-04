@@ -1,8 +1,15 @@
 package dev.harw.mobile
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
+import uniffi.harw_mobile_ffi.ApprovalDecision
+import uniffi.harw_mobile_ffi.ApprovalRisk
+import uniffi.harw_mobile_ffi.MobileApproval
+import uniffi.harw_mobile_ffi.MobileApprovalQuestion
+import uniffi.harw_mobile_ffi.MobileApprovalQuestionOption
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.MobileContextRound
 import uniffi.harw_mobile_ffi.MobileTurnContext
@@ -20,6 +27,7 @@ class SessionContextUsageTest {
     )
 
     private val snapshot = SessionSnapshot(
+            approvalVisit = "attachment-1",
         sessionId = "session-a", head = null, online = true, canSubmit = true,
         canApprove = false, canInterrupt = false, runningTurnId = "turn-a",
         lastTurnInterrupted = false, turnContext = context, transcript = emptyList(),
@@ -52,6 +60,56 @@ class SessionContextUsageTest {
         assertNull(currentTurnContext(withWindow(window.copy(answerReloadPending = true)), "session-a"))
         assertNull(currentTurnContext(withWindow(window.copy(snapshot = snapshot.copy(online = false))), "session-a"))
         assertEquals(context, currentTurnContext(withWindow(window.copy(snapshot = snapshot.copy(runningTurnId = null))), "session-a"))
+    }
+
+    @Test
+    fun approvalRosterRetryRequiresTheCurrentIdleAttachment() {
+        val incomplete = withWindow(window.copy(snapshot = snapshot.copy(detail = ApprovalReplayIncompleteNotice)))
+        assertTrue(incomplete.canRetryApprovalReplay("session-a", 5L))
+        assertFalse(incomplete.canRetryApprovalReplay("session-a", 4L))
+        assertFalse(incomplete.canRetryApprovalReplay("other", 5L))
+        val action = SessionAction("session-a", SessionActionKind.Decide)
+        assertFalse(incomplete.copy(pendingActions = setOf(action)).canRetryApprovalReplay("session-a", 5L))
+        assertFalse(state.canRetryApprovalReplay("session-a", 5L))
+    }
+
+    @Test
+    fun currentApprovalRequiresTheExactReadyRequestAndCompleteRoster() {
+        val request = MobileApproval(
+            id = "approval-a", summary = "Reviewed request", risk = ApprovalRisk.LOW,
+            requestedAt = "2026-01-01T00:00:00Z", timeoutAt = "2027-01-01T00:00:00Z",
+            decisions = listOf(ApprovalDecision.APPROVED_ONCE),
+            isQuestion = false, questions = emptyList(), details = null,
+        )
+        val ready = snapshot.copy(canApprove = true, approvals = listOf(request))
+        val source = withWindow(window.copy(snapshot = ready))
+        assertEquals(request, source.currentApproval("session-a", 5L, request.id))
+        assertNull(source.currentApproval("session-a", 4L, request.id))
+        val incomplete = withWindow(window.copy(snapshot = ready.copy(detail = ApprovalReplayIncompleteNotice)))
+        assertNull(incomplete.currentApproval("session-a", 5L, request.id))
+    }
+
+    @Test
+    fun questionDraftUsesReviewedOptionsAndBindsSubmissionToItsVisit() {
+        val form = listOf(MobileApprovalQuestion(
+            question = "Which file?", header = null, multiSelect = false,
+            options = listOf(MobileApprovalQuestionOption(label = "Report", description = null)),
+        ))
+        val draft = QuestionDraft()
+        assertNull(draft.answersFor(form))
+        draft.selectOption(0, "Unlisted", multiSelect = false)
+        assertNull(draft.answersFor(form))
+        draft.selectOption(0, "Report", multiSelect = false)
+        val answers = draft.answersFor(form)
+        assertEquals(listOf(BoundQuestionAnswer("Which file?", listOf("Report"), null)), answers)
+
+        val review = ApprovalReview<List<BoundQuestionAnswer>>()
+        review.recordDrawn("attachment-1", answers)
+        assertNull(review.confirm("attachment-2", answers))
+        draft.editOther(0, "Another file", multiSelect = false)
+        assertNull(review.confirm("attachment-1", draft.answersFor(form)))
+        assertEquals(answers, review.confirm("attachment-1", answers))
+        assertNull(review.confirm("attachment-1", answers))
     }
 
     @Test

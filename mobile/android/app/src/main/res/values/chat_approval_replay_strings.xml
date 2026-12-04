@@ -1,0 +1,20 @@
+<resources>
+    <string name="chat_question_title">Agent question</string>
+    <string name="chat_question_reply">Reply</string>
+    <string name="chat_question_send">Send answer</string>
+    <string name="chat_question_skip">Skip question</string>
+    <string name="chat_question_other">Your own answer</string>
+    <string name="chat_question_other_invalid">Use at most %1$d characters and remove unsupported invisible or control characters.</string>
+    <string name="chat_question_expired">This question has expired.</string>
+    <string name="chat_question_read_only">This device cannot answer this question in the current connection.</string>
+    <string name="chat_question_unavailable">This question’s answer form is unavailable.</string>
+    <string name="chat_requests_pending_count">Pending requests (%1$d)</string>
+    <string name="chat_approval_title">Permission request</string>
+    <string name="chat_approval_rejection_reason">Reason for declining (optional)</string>
+    <string name="chat_approval_open_list">Open list</string>
+    <string name="chat_approval_action_checking">Waiting for session</string>
+    <string name="chat_approval_action_view">View only</string>
+    <string name="chat_approval_action_review">Review</string>
+    <string name="chat_approval_action_skip_only">Skip only</string>
+    <string name="chat_approval_replay_incomplete">Some questions or approval requests could not be loaded.</string>
+</resources>
