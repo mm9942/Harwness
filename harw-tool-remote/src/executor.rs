@@ -153,8 +153,7 @@ impl ToolExecutor for RemoteToolExecutor {
 ///
 /// # Beschreibung
 /// Benennt Werkzeug, Ablehnungsart (stabiler Name plus Wire-Code) und das
-/// Detail des Gateways, und sagt ausdrücklich, dass nichts ausgeführt wurde
-/// und es keinen lokalen Rückfall gibt (Vertrag R18 §4.2).
+/// Detail des Gateways. Ohne autoritative Antwort bleibt der Ausgang offen.
 #[must_use]
 pub fn refusal_message(tool: &str, error: &PortError) -> String {
     let kind = match error {
@@ -172,9 +171,15 @@ pub fn refusal_message(tool: &str, error: &PortError) -> String {
         PortError::Transport(_) => "transport",
         PortError::Busy(_) => "busy",
     };
+    let outcome = match error {
+        PortError::Transport(_) | PortError::Protocol(_) | PortError::Revoked =>
+            "The call outcome is unknown. Do not retry automatically",
+        PortError::ToolRefused { refusal: ToolRefusal::DuplicateCall, .. } =>
+            "An earlier call with this ID may still be running",
+        _ => "The call did not run",
+    };
     format!(
-        "gateway refused tool '{tool}' ({kind}, code {}): {error}. The call did not run; \
-         there is no local fallback.",
+        "gateway tool '{tool}' ({kind}, code {}): {error}. {outcome}. There is no local fallback.",
         error.code()
     )
 }

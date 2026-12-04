@@ -82,25 +82,9 @@ harw-knowledge = { path = "../../../harw-knowledge" }
 # aktiv. Siehe `src/finding.rs`-Moduldoku, Abschnitt „Der Besitz des Wertes
 # ist die Berechtigung", für die dadurch unangetastete Invariante.
 test-support = []
-# PL-100 WP0.11 (Leitprinzip I1), nach Owner-Review PR #168: Ein Feature
-# `operator-decision` gibt es vorerst **nicht**. `OperatorDecision` und
-# `triage_record_operator` — der Weg eines Menschen zu einem
-# `Verdict::Confirmed` — existieren nur unter `cfg(test)`; die Tests dieser
-# Crate decken Modell-Clamp und Operator-Pfad ab, `compile_fail`-Doctests an
-# `TriageError` belegen die Unerreichbarkeit außerhalb von `cfg(test)`.
-# Zusammen mit der Dev-only-Regel für `test-support` (oben) erzeugt damit
-# kein produktiver Build irgendeiner Crate einen `Finding<Triaged>` mit
-# `Verdict::Confirmed`, also auch keine Stufe der Eskalationsleiter (der Wert
-# `Verdict::Confirmed` selbst bleibt öffentlich; `triage_record` deckelt ihn).
-# Das Feature kehrt erst zusammen mit `harw-escalator` (PL-100 WP 3.2) in
-# derselben Änderung zurück, abgesichert durch das xtask-Gate
-# `operator-decision`, das Paketidentität statt Tabellenschlüssel auswertet.
-# Bis dahin hier kein Feature dieses Namens deklarieren und kein anderes
-# Feature darauf verweisen lassen. Das Gate lässt außer `default` und
-# `test-support` (und später `operator-decision`) überhaupt kein Feature zu,
-# auch kein implizites einer optionalen Abhängigkeit (Regel (e)): unter einem
-# anderen Namen ließe sich der Operator-Pfad sonst am Gate vorbei
-# freischalten.
+# Only the separately deployed harw-escalator package can request this
+# feature. xtask's operator-decision gate checks the package identity.
+operator-decision = []
 
 [lints]
 workspace = true

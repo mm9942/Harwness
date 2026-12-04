@@ -180,8 +180,8 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use harw_dod_signals::{
-    SecurityEvidence, SecurityVerdict, Severity, SignalsError, VerdictClassification,
-    validate_verdict,
+    SecurityEvent, SecurityEvidence, SecurityVerdict, Severity, SignalsError,
+    VerdictClassification, validate_verdict,
 };
 // `pub use`, nicht `use`: die konkreten Regeln in `crate::rules` importieren
 // `Hardness` über `crate::finding::Hardness` statt über eine zweite, direkte
@@ -693,8 +693,32 @@ impl Finding<RuleChecked> {
     /// Siehe Moduldoku.
     #[must_use]
     pub fn record(&self, evidence: SecurityEvidence) -> FindingRecord {
+        self.record_with_trigger_origin(evidence, None)
+    }
+
+    /// Records a complete prefix certified by the trusted Sentinel collector.
+    /// The caller attests completeness. This method checks the uniform origin of the prefix.
+    #[must_use]
+    pub fn record_with_complete_triggers(
+        &self,
+        evidence: SecurityEvidence,
+        trigger_count: usize,
+    ) -> FindingRecord {
+        let origin = TriggerOrigin::of_prefix(&evidence.events, trigger_count);
+        self.record_with_trigger_origin(evidence, origin)
+    }
+
+    fn record_with_trigger_origin(
+        &self,
+        evidence: SecurityEvidence,
+        trigger_origin: Option<TriggerOrigin>,
+    ) -> FindingRecord {
         let mut record = FindingRecord {
-            version: FindingRecord::VERSION,
+            version: if trigger_origin.is_some() {
+                FindingRecord::VERSION_WITH_ORIGIN
+            } else {
+                FindingRecord::VERSION
+            },
             finding_id: self.identity.clone(),
             rule_id: self.rule_id.to_owned(),
             kind: self.kind,
@@ -703,6 +727,7 @@ impl Finding<RuleChecked> {
             summary: self.summary.clone(),
             observed_at: self.observed_at,
             evidence,
+            trigger_origin,
             // Platzhalter; wird unmittelbar darunter über die kanonischen
             // Bytes ersetzt, bevor der Wert diese Funktion verlässt.
             digest: ContentDigest::of(&[]),
@@ -855,7 +880,60 @@ pub struct FindingRecord {
     summary: String,
     observed_at: Timestamp,
     evidence: SecurityEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trigger_origin: Option<TriggerOrigin>,
     digest: ContentDigest,
+}
+
+/// Uniform origin of all triggers declared by a trusted Sentinel producer.
+/// The trigger prefix and this declaration are both covered by the record digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerOrigin {
+    count: u32,
+    uid: u32,
+    cgroup_kid: u64,
+}
+
+impl TriggerOrigin {
+    fn of_prefix(events: &[SecurityEvent], count: usize) -> Option<Self> {
+        let prefix = events.get(..count)?;
+        let first = prefix.first()?;
+        let actor = first.actor.as_ref()?;
+        let cgroup_kid = actor.raw_cgroup_id().filter(|id| *id != 0)?;
+        let uid = actor.uid;
+        if prefix.iter().any(|event| {
+            event.sensor != first.sensor
+                || event.actor.as_ref().is_none_or(|actor| {
+                    actor.uid != uid || actor.raw_cgroup_id() != Some(cgroup_kid)
+                })
+        }) {
+            return None;
+        }
+        Some(Self {
+            count: u32::try_from(count).ok()?,
+            uid,
+            cgroup_kid,
+        })
+    }
+
+    /// Number of triggering events in the complete prefix.
+    #[must_use]
+    pub fn trigger_count(&self) -> u32 {
+        self.count
+    }
+
+    /// Actor UID shared by all triggering events in the complete prefix.
+    #[must_use]
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    /// Kernel ID of the single cgroup represented by the complete prefix.
+    #[must_use]
+    pub fn cgroup_kid(&self) -> u64 {
+        self.cgroup_kid
+    }
 }
 
 // Ungeprüfte Wire-Form; wird nur über `TryFrom` (vollständige Prüfung) zu
@@ -872,6 +950,8 @@ struct FindingRecordWire {
     summary: String,
     observed_at: Timestamp,
     evidence: SecurityEvidence,
+    #[serde(default)]
+    trigger_origin: Option<TriggerOrigin>,
     digest: ContentDigest,
 }
 
@@ -889,17 +969,21 @@ impl TryFrom<FindingRecordWire> for FindingRecord {
             summary: wire.summary,
             observed_at: wire.observed_at,
             evidence: wire.evidence,
+            trigger_origin: wire.trigger_origin,
             digest: wire.digest,
         })
     }
 }
 
 impl FindingRecord {
-    /// Aktuelle Formatversion; Teil der Digest-Bytes.
+    /// Formatversion ohne nachgewiesene vollständige Herkunft.
     pub const VERSION: u32 = 1;
+    /// Formatversion mit einer vollständigen, einheitlichen Trigger-Herkunft.
+    pub const VERSION_WITH_ORIGIN: u32 = 2;
 
     /// Domain-Trenner der Digest-Bytes.
     const DOMAIN: &'static [u8] = b"harw:finding-record:v1\0";
+    const DOMAIN_WITH_ORIGIN: &'static [u8] = b"harw:finding-record:v2\0";
 
     /// Formatversion dieses Records.
     #[must_use]
@@ -955,6 +1039,14 @@ impl FindingRecord {
         &self.evidence
     }
 
+    /// Complete trigger origin validated against the embedded evidence.
+    ///
+    /// The caller still needs a trusted spool to authenticate the producer.
+    #[must_use]
+    pub fn complete_trigger_origin(&self) -> Option<&TriggerOrigin> {
+        self.trigger_origin.as_ref()
+    }
+
     /// Der Inhaltsdigest dieses Records (siehe Typdoku, Abschnitt „Digest“).
     ///
     /// # Description
@@ -973,7 +1065,11 @@ impl FindingRecord {
     /// gespeicherte `digest`-Feld).
     fn compute_digest(&self) -> ContentDigest {
         let mut buf = Vec::with_capacity(256 + self.summary.len());
-        buf.extend_from_slice(Self::DOMAIN);
+        buf.extend_from_slice(if self.trigger_origin.is_some() {
+            Self::DOMAIN_WITH_ORIGIN
+        } else {
+            Self::DOMAIN
+        });
         buf.extend_from_slice(&self.version.to_le_bytes());
         push_field(&mut buf, self.finding_id.as_str().as_bytes());
         push_field(&mut buf, self.rule_id.as_bytes());
@@ -984,6 +1080,11 @@ impl FindingRecord {
         buf.extend_from_slice(&self.observed_at.as_nanosecond().to_le_bytes());
         buf.extend_from_slice(self.evidence.digest.as_bytes());
         buf.extend_from_slice(&self.evidence.captured_at.as_nanosecond().to_le_bytes());
+        if let Some(origin) = self.trigger_origin {
+            buf.extend_from_slice(&origin.count.to_le_bytes());
+            buf.extend_from_slice(&origin.uid.to_le_bytes());
+            buf.extend_from_slice(&origin.cgroup_kid.to_le_bytes());
+        }
         ContentDigest::of(&buf)
     }
 }
@@ -1001,10 +1102,19 @@ fn verify_record(record: FindingRecord) -> Result<FindingRecord, RecordError> {
         summary,
         observed_at,
         evidence,
+        trigger_origin,
         digest,
     } = record;
-    if version != FindingRecord::VERSION {
+    if !matches!(
+        (version, trigger_origin),
+        (FindingRecord::VERSION, None) | (FindingRecord::VERSION_WITH_ORIGIN, Some(_))
+    ) {
         return Err(RecordError::UnsupportedVersion);
+    }
+    if let Some(origin) = trigger_origin {
+        if TriggerOrigin::of_prefix(&evidence.events, origin.count as usize) != Some(origin) {
+            return Err(RecordError::InvalidTriggerOrigin);
+        }
     }
     if known_rule_id(&rule_id).is_none() {
         return Err(RecordError::UnknownRule);
@@ -1030,6 +1140,7 @@ fn verify_record(record: FindingRecord) -> Result<FindingRecord, RecordError> {
         summary,
         observed_at,
         evidence: recomputed,
+        trigger_origin,
         digest,
     };
     if rebuilt.compute_digest() != digest {
@@ -1050,6 +1161,8 @@ fn verify_record(record: FindingRecord) -> Result<FindingRecord, RecordError> {
 pub enum RecordError {
     /// Die Formatversion ist nicht [`FindingRecord::VERSION`].
     UnsupportedVersion,
+    /// The complete trigger prefix disagrees with its asserted origin.
+    InvalidTriggerOrigin,
     /// Die Regel-Kennung gehört zu keiner Regel dieser Crate.
     UnknownRule,
     /// Der Beleg ließ sich zur Digest-Neuberechnung nicht kodieren.
@@ -1067,6 +1180,9 @@ impl fmt::Display for RecordError {
                 f.write_str("finding record has an unsupported format version")
             }
             Self::UnknownRule => f.write_str("finding record names an unknown rule"),
+            Self::InvalidTriggerOrigin => {
+                f.write_str("finding record trigger origin does not match the evidence")
+            }
             Self::EvidenceEncoding(_) => {
                 f.write_str("finding record evidence could not be encoded for digest verification")
             }
@@ -1085,6 +1201,7 @@ impl std::error::Error for RecordError {
         match self {
             Self::EvidenceEncoding(inner) => Some(inner),
             Self::UnsupportedVersion
+            | Self::InvalidTriggerOrigin
             | Self::UnknownRule
             | Self::EvidenceDigestMismatch
             | Self::RecordDigestMismatch => None,
@@ -1101,31 +1218,31 @@ impl std::error::Error for RecordError {
 /// Von [`triage_record`] und `triage_record_operator` (vorerst nur in Tests,
 /// kehrt mit `harw-escalator` in PL-100 WP 3.2 zurück) erzeugt.
 ///
-/// # Examples
-/// Der Operator-Pfad ist außerhalb von `cfg(test)` nicht erreichbar
-/// (Owner-Review PR #168, Befund 1): weder über den Re-Export noch über das
-/// Modul `finding`. Doctests linken die Bibliothek ohne `cfg(test)`; unter
-/// `cargo test --workspace` ist dabei in der Regel auch `test-support`
-/// eingeschaltet (Feature-Vereinigung über die Dev-Abhängigkeiten anderer
-/// Crates, `resolver = "2"`), sodass eine Ausweitung auf
-/// `cfg(any(test, feature = "test-support"))` hier ebenfalls rot würde. Ein
-/// Block je Pfad, damit jeder genau an diesem Pfad scheitert:
-///
-/// ```rust,compile_fail
-/// use harw_dod_rules::OperatorDecision;
-/// ```
-///
-/// ```rust,compile_fail
-/// use harw_dod_rules::finding::OperatorDecision;
-/// ```
-///
-/// ```rust,compile_fail
-/// use harw_dod_rules::triage_record_operator;
-/// ```
-///
-/// ```rust,compile_fail
-/// use harw_dod_rules::finding::triage_record_operator;
-/// ```
+#[cfg_attr(
+    not(feature = "operator-decision"),
+    doc = r#"
+# Examples
+
+The operator path is absent in builds that do not enable the isolated
+Escalator's feature.
+
+```rust,compile_fail
+use harw_dod_rules::OperatorDecision;
+```
+
+```rust,compile_fail
+use harw_dod_rules::finding::OperatorDecision;
+```
+
+```rust,compile_fail
+use harw_dod_rules::triage_record_operator;
+```
+
+```rust,compile_fail
+use harw_dod_rules::finding::triage_record_operator;
+```
+"#
+)]
 #[derive(Debug)]
 pub enum TriageError {
     /// Der Record ist inkonsistent (siehe [`RecordError`]).
@@ -1322,7 +1439,7 @@ fn triaged_from_verified(
 /// assert_eq!(decision.verdict(), Verdict::Confirmed);
 /// assert_eq!(decision.record_digest(), record.digest());
 /// ```
-#[cfg(test)]
+#[cfg(any(test, feature = "operator-decision"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorDecision {
     // Das Urteil des Menschen — als einziges darf es `Verdict::Confirmed`
@@ -1341,7 +1458,7 @@ pub struct OperatorDecision {
     record_digest: ContentDigest,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "operator-decision"))]
 impl OperatorDecision {
     /// Baut die Entscheidung eines Menschen, gebunden an genau einen Record.
     ///
@@ -1471,7 +1588,7 @@ impl OperatorDecision {
 /// let triaged = triage_record_operator(&record, decision)?;
 /// assert_eq!(*triaged.verdict(), Verdict::Confirmed);
 /// ```
-#[cfg(test)]
+#[cfg(any(test, feature = "operator-decision"))]
 pub fn triage_record_operator(
     record: &FindingRecord,
     decision: OperatorDecision,

@@ -131,6 +131,30 @@ impl ContextBudgetSpec {
             .copied()
             .unwrap_or(self.total.total)
     }
+
+    /// Remaining fragment-cost allowance after an earlier assembly pass.
+    /// Explicit section limits never reset between passes; implicit sections
+    /// remain bounded by the remaining total. All values use CostEstimate units.
+    #[must_use]
+    pub fn remaining_after(
+        &self,
+        spent_total: u32,
+        spent_per_section: &BTreeMap<SectionName, u32>,
+    ) -> Self {
+        let total = self.total.total.saturating_sub(spent_total);
+        let per_section = self
+            .per_section
+            .iter()
+            .map(|(section, limit)| {
+                let spent = spent_per_section.get(section).copied().unwrap_or(0);
+                (section.clone(), limit.saturating_sub(spent).min(total))
+            })
+            .collect();
+        Self {
+            total: harw_lens_types::BudgetSpec { total },
+            per_section,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -143,6 +167,26 @@ mod tests {
 
     fn section(name: &str) -> TestResult<SectionName> {
         SectionName::try_new(name).map_err(ctx("valid section name"))
+    }
+
+    #[test]
+    fn remaining_budget_never_resets_section_or_total_limits() -> TestResult {
+        let skills = section("skills.triggered")?;
+        let other = section("legacy.v1")?;
+        let spec = ContextBudgetSpec {
+            total: BudgetSpec { total: 100 },
+            per_section: BTreeMap::from([(skills.clone(), 40)]),
+        };
+        let spent = BTreeMap::from([(skills.clone(), 35), (other.clone(), 20)]);
+        let remaining = spec.remaining_after(55, &spent);
+        assert_eq!(remaining.total.total, 45);
+        assert_eq!(remaining.section_budget(&skills), 5);
+        assert_eq!(remaining.section_budget(&other), 45);
+
+        let exhausted = spec.remaining_after(110, &spent);
+        assert_eq!(exhausted.total.total, 0);
+        assert_eq!(exhausted.section_budget(&skills), 0);
+        Ok(())
     }
 
     #[test]

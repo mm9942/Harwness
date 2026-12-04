@@ -78,6 +78,14 @@ pub mod plan;
 pub mod report;
 #[cfg(target_os = "linux")]
 mod trampoline;
+#[cfg(target_os = "linux")]
+mod terminal;
+#[cfg(target_os = "linux")]
+pub use terminal::{OperatorCommandSetup, TerminalCgroup, TerminalDirectoryIdentity, TerminalSetup, TERMINAL_CGROUP_LIMITS};
+#[cfg(target_os = "linux")]
+mod terminal_trace;
+#[cfg(target_os = "linux")]
+pub use terminal_trace::TerminalTrace;
 
 #[cfg(all(test, target_os = "linux"))]
 mod test_support;

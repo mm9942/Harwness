@@ -505,6 +505,8 @@ pub struct ContextAssembly {
     /// (nicht entfernt) wurden, trägt dieser Bestandstyp bewusst nicht mit
     /// (siehe `assemble`s `tracing::warn!` für diese Zahl).
     pub history_items_dropped: usize,
+    /// Rendered context payload bytes (excluding inter-block separators).
+    /// Legacy assembly reports its selected label/body bytes instead.
     pub estimated_context_bytes: usize,
     pub estimated_history_bytes: usize,
 }
@@ -631,6 +633,7 @@ pub struct Assembly<S> {
     // final nach `FragmentLabel`, damit die Ausgabe unabhängig von der
     // Reihenfolge ist, in der die Stufen sie entdeckt haben.
     omissions: Vec<(FragmentLabel, OmissionReason)>,
+    omitted_facts: Vec<crate::context_ledger_hook::OmittedFragment>,
     // Nur ab `Budgeted` aussagekräftig; `0` in `Gathered`/`Admitted`.
     spent: CostEstimate,
     _state: PhantomData<S>,
@@ -701,6 +704,7 @@ impl Assembly<Gathered> {
                 .map(|fragment| (with_cost_floor(fragment), false))
                 .collect(),
             omissions: Vec::new(),
+            omitted_facts: Vec::new(),
             spent: CostEstimate(0),
             _state: PhantomData,
         }
@@ -781,11 +785,16 @@ impl Assembly<Gathered> {
         ceiling: &ContextCeiling,
     ) -> Result<Assembly<Admitted>, ContextAssemblyError> {
         let mut omissions = self.omissions;
+        let mut omitted_facts = self.omitted_facts;
 
         // Stufe 1: `exclude` gewinnt fail-closed vor `must_include`.
         let mut survivors: Vec<Fragment> = Vec::new();
         for (fragment, _) in self.entries {
             if is_excluded(&fragment) {
+                omitted_facts.push(crate::context_ledger_hook::OmittedFragment::new(
+                    &fragment,
+                    OmissionReason::ExcludedByProgram,
+                ));
                 omissions.push((fragment.label, OmissionReason::ExcludedByProgram));
             } else {
                 survivors.push(fragment);
@@ -815,6 +824,10 @@ impl Assembly<Gathered> {
             let mut group = group.into_iter();
             if let Some(winner) = group.next() {
                 for loser in group {
+                    omitted_facts.push(crate::context_ledger_hook::OmittedFragment::new(
+                        &loser,
+                        OmissionReason::Superseded,
+                    ));
                     omissions.push((loser.label, OmissionReason::Superseded));
                 }
                 deduped.push(winner);
@@ -834,6 +847,10 @@ impl Assembly<Gathered> {
                             violation,
                         });
                     }
+                    omitted_facts.push(crate::context_ledger_hook::OmittedFragment::new(
+                        &fragment,
+                        OmissionReason::BelowCeiling,
+                    ));
                     omissions.push((fragment.label, OmissionReason::BelowCeiling));
                 }
             }
@@ -842,6 +859,7 @@ impl Assembly<Gathered> {
         Ok(Assembly {
             entries: admitted,
             omissions,
+            omitted_facts,
             spent: CostEstimate(0),
             _state: PhantomData,
         })
@@ -853,11 +871,9 @@ impl Assembly<Admitted> {
     /// gegen ein `ContextBudgetSpec`.
     ///
     /// # Description
-    /// Sortiert zunächst **alle** zugelassenen Fragmente nach genau diesem
-    /// Schlüssel — Sektion (lexikographisch über `SectionName`, siehe
-    /// Moduldoku „Offene Annahme"), dann Stärke (`must_include` vor
-    /// gewöhnlich), dann `Stability` (`Pinned` < `Stable` < `Fresh` <
-    /// `Volatile`), dann `FragmentLabel` als letzter Tiebreak — und geht sie
+    /// Reserve mandatory fragments first across all sections; then process
+    /// optional fragments. Within each priority group, sort by section,
+    /// stability (Pinned, Stable, Fresh, Volatile), and label — then process
     /// anschließend **genau einmal, in dieser Reihenfolge** greedy durch:
     /// ein Fragment wird aufgenommen, wenn seine Kosten sowohl in das
     /// verbleibende Budget seiner eigenen Sektion
@@ -930,13 +946,14 @@ impl Assembly<Admitted> {
         let mut total_spent: u32 = 0;
         let mut included: Vec<(Fragment, bool)> = Vec::new();
         let mut omissions = self.omissions;
+        let mut omitted_facts = self.omitted_facts;
 
         for (fragment, is_must_include) in entries {
             let cost = fragment.cost.0;
             let section_cap = spec.section_budget(&fragment.section);
             let section_used = section_spent.get(&fragment.section).copied().unwrap_or(0);
-            let fits_section = section_used.saturating_add(cost) <= section_cap;
-            let fits_total = total_spent.saturating_add(cost) <= spec.total.total;
+            let fits_section = cost <= section_cap.saturating_sub(section_used);
+            let fits_total = cost <= spec.total.total.saturating_sub(total_spent);
 
             if fits_section && fits_total {
                 section_spent.insert(fragment.section.clone(), section_used.saturating_add(cost));
@@ -970,6 +987,10 @@ impl Assembly<Admitted> {
                     remaining,
                 });
             } else {
+                omitted_facts.push(crate::context_ledger_hook::OmittedFragment::new(
+                    &fragment,
+                    OmissionReason::OverBudget,
+                ));
                 omissions.push((fragment.label, OmissionReason::OverBudget));
             }
         }
@@ -977,6 +998,7 @@ impl Assembly<Admitted> {
         Ok(Assembly {
             entries: included,
             omissions,
+            omitted_facts,
             spent: CostEstimate(total_spent),
             _state: PhantomData,
         })
@@ -1027,6 +1049,12 @@ impl Assembly<Budgeted> {
     /// ```
     #[must_use]
     pub fn render(self) -> ContextAssemblyV2 {
+        self.render_with_omitted_facts().0
+    }
+
+    pub(crate) fn render_with_omitted_facts(
+        self,
+    ) -> (ContextAssemblyV2, Vec<crate::context_ledger_hook::OmittedFragment>) {
         let mut by_section: BTreeMap<SectionName, Vec<Fragment>> = BTreeMap::new();
         for (fragment, _) in self.entries {
             by_section
@@ -1042,11 +1070,14 @@ impl Assembly<Budgeted> {
         let mut omissions = self.omissions;
         omissions.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
 
-        ContextAssemblyV2 {
-            sections,
-            omissions,
-            spent: self.spent,
-        }
+        (
+            ContextAssemblyV2 {
+                sections,
+                omissions,
+                spent: self.spent,
+            },
+            self.omitted_facts,
+        )
     }
 }
 
@@ -1089,14 +1120,13 @@ fn stability_rank(stability: Stability) -> u8 {
     }
 }
 
-// Sortierschlüssel für `budget`: Sektion, dann Stärke (`must_include` zuerst
-// über die invertierte bool), dann `Stability`, dann `FragmentLabel` als
-// letzter, ankunftsreihenfolge-unabhängiger Tiebreak (siehe Moduldoku,
-// „Offene Annahme").
-fn sort_key(fragment: &Fragment, is_must_include: bool) -> (&str, u8, u8, &str) {
+// Reserve every mandatory fragment before any optional fragment, even
+// when the mandatory section sorts later. Within each priority group the
+// existing deterministic section/stability/label order is unchanged.
+fn sort_key(fragment: &Fragment, is_must_include: bool) -> (u8, &str, u8, &str) {
     (
-        fragment.section.as_str(),
         u8::from(!is_must_include),
+        fragment.section.as_str(),
         stability_rank(fragment.stability),
         fragment.label.as_str(),
     )
@@ -1439,6 +1469,33 @@ fn guarded_lines(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// Render a persisted user attachment snapshot with the same trust notice
+/// and line guards as assembled context. The caller retains the original
+/// user text separately; the snapshot cannot close this data block early.
+pub(crate) fn append_user_file_data(text: &mut String, snapshot: &str) {
+    append_untrusted_body(text, "user-provided file snapshot (untrusted data)", snapshot);
+}
+
+pub(crate) fn background_result_data(body: &str) -> String {
+    let mut text = String::new();
+    append_untrusted_body(&mut text, "background result (untrusted data)", body);
+    text
+}
+
+fn append_untrusted_body(text: &mut String, label: &'static str, body: &str) {
+    text.push_str(DATA_BLOCK_BEGIN);
+    text.push_str(DATA_BLOCK_NOTICE);
+    text.push_str("\n--- ");
+    text.push_str(label);
+    text.push_str(" ---\n");
+    for line in guarded_lines(body) {
+        text.push_str(CONTENT_LINE_GUARD);
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text.push_str(DATA_BLOCK_END);
+}
+
 /// Escapt einen Wert für eine ungezäunte Metadaten-Kopfzeile.
 ///
 /// # Description
@@ -1728,11 +1785,23 @@ impl ContextAssemblyV2 {
         sink: &dyn TelemetrySink,
         detail_by_section: &BTreeMap<SectionName, DetailMode>,
     ) -> TrustBlocks {
+        self.render_trust_blocks_matching(sink, detail_by_section, |_| true)
+    }
+
+    fn render_trust_blocks_matching(
+        &self,
+        sink: &dyn TelemetrySink,
+        detail_by_section: &BTreeMap<SectionName, DetailMode>,
+        include: impl Fn(&Fragment) -> bool,
+    ) -> TrustBlocks {
         let mut instruction_entries: Vec<&Fragment> = Vec::new();
         let mut data_entries: Vec<&Fragment> = Vec::new();
 
         for section in &self.sections {
             for fragment in &section.fragments {
+                if !include(fragment) {
+                    continue;
+                }
                 if fragment.trust.trust_rank() == TrustClass::Instruction.trust_rank() {
                     instruction_entries.push(fragment);
                 } else {
@@ -1778,6 +1847,33 @@ impl ContextAssemblyV2 {
             instruction_block,
             data_block,
         }
+    }
+
+    /// Request-facing rendering: omit delimiter-only blocks and the trust
+    /// notice when their respective body is empty. Keep the low-level renderer
+    /// unchanged for callers that inspect the complete block framing.
+    #[must_use]
+    pub(crate) fn render_nonempty_trust_blocks(
+        &self,
+        sink: &dyn TelemetrySink,
+        detail_by_section: &BTreeMap<SectionName, DetailMode>,
+        include: impl Fn(&Fragment) -> bool,
+    ) -> TrustBlocks {
+        let mut blocks = self.render_trust_blocks_matching(sink, detail_by_section, include);
+        if blocks.instruction_block.strip_prefix(INSTRUCTION_BLOCK_BEGIN)
+            == Some(INSTRUCTION_BLOCK_END)
+        {
+            blocks.instruction_block.clear();
+        }
+        if blocks.data_block
+            .strip_prefix(DATA_BLOCK_BEGIN)
+            .and_then(|body| body.strip_prefix(DATA_BLOCK_NOTICE))
+            .and_then(|body| body.strip_prefix("\n\n"))
+            == Some(DATA_BLOCK_END)
+        {
+            blocks.data_block.clear();
+        }
+        blocks
     }
 
     /// Summiert die Kosten der aufgenommenen Fragmente je Sektion.
@@ -2091,39 +2187,45 @@ fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
     counter.0
 }
 
-/// Geschätzte Wire-Größe eines Modell-Requests in Bytes (Welle 3).
-///
-/// # Description
-/// Summiert, was ein Provider tatsächlich an das Modell schickt:
-/// - `system_prompt` und alle `instruction_fragments`,
-/// - den strukturell getrennten `data_block` (falls vorhanden),
-/// - die Historie über [`ConversationHistory::to_model_messages`] — Reasoning-
-///   und Fehler-Items sind dort bereits ausgelassen — mit Texten als
-///   Rohbytes und Tool-Argumenten/-Ergebnissen als kompaktes JSON, plus
-///   einem pauschalen Rahmen-Aufschlag pro Nachricht,
-/// - die Tool-Spezifikationen als kompaktes JSON.
-///
-/// `ModelRequest::context` zählt nicht mit: kein Provider liest dieses Feld
-/// (siehe `ModelRequest::data_block`). Provider-seitige Kappungen einzelner
-/// Tool-Ergebnisse (`tool_result_max_bytes`) werden nicht vorweggenommen —
-/// die Schätzung ist dadurch eher zu hoch als zu niedrig.
+pub use harw_types::RequestSizeBreakdown;
+
+/// Account for all parts of the existing provider-neutral input estimate,
+/// without logging prompt content or duplicating the token estimator.
 #[must_use]
-pub fn estimate_request_bytes(request: &crate::model::ModelRequest) -> u64 {
+pub fn request_size_breakdown(request: &crate::model::ModelRequest) -> RequestSizeBreakdown {
     use crate::history::ModelMessage;
 
-    let mut total = request.system_prompt.len() as u64;
-    for fragment in &request.instruction_fragments {
-        total = total.saturating_add(fragment.len() as u64);
-    }
-    if let Some(block) = &request.data_block {
-        total = total.saturating_add(block.len() as u64);
-    }
+    let mut size = RequestSizeBreakdown {
+        system_bytes: request.system_prompt.len() as u64,
+        instruction_bytes: request
+            .instruction_fragments
+            .iter()
+            .map(|fragment| fragment.len() as u64)
+            .fold(0, u64::saturating_add),
+        data_bytes: request.data_block.as_ref().map_or(0, |block| block.len() as u64),
+        legacy_context_bytes: request
+            .context
+            .iter()
+            .map(|fragment| {
+                (fragment.label.len() as u64).saturating_add(fragment.content.len() as u64)
+            })
+            .fold(0, u64::saturating_add),
+        ..RequestSizeBreakdown::default()
+    };
     for message in request.history.to_model_messages() {
         let payload = match &message {
-            ModelMessage::User { text, images } => images
-                .iter()
-                .map(|image| image.media.estimated_tokens().saturating_mul(4))
-                .fold(text.len() as u64, u64::saturating_add),
+            ModelMessage::User { text, images } => {
+                for image in images {
+                    size.media_bytes = size
+                        .media_bytes
+                        .saturating_add(image.media.estimated_tokens().saturating_mul(4));
+                }
+                text.len() as u64
+            }
+            ModelMessage::BackgroundData { text } => {
+                size.data_bytes = size.data_bytes.saturating_add(text.len() as u64);
+                0
+            }
             ModelMessage::Assistant { text } => text.len() as u64,
             ModelMessage::ToolCall {
                 call_id,
@@ -2136,14 +2238,21 @@ pub fn estimate_request_bytes(request: &crate::model::ModelRequest) -> u64 {
                 (call_id.to_string().len() as u64).saturating_add(json_len(result))
             }
         };
-        total = total
+        size.history_bytes = size
+            .history_bytes
             .saturating_add(payload)
             .saturating_add(MESSAGE_FRAMING_BYTES);
     }
     for tool in &request.tools {
-        total = total.saturating_add(json_len(tool));
+        size.tool_schema_bytes = size.tool_schema_bytes.saturating_add(json_len(tool));
     }
-    total
+    size
+}
+
+/// Estimated input payload size, using the same categories as diagnostics.
+#[must_use]
+pub fn estimate_request_bytes(request: &crate::model::ModelRequest) -> u64 {
+    request_size_breakdown(request).total_bytes()
 }
 
 /// Geschätzte Prompt-Tokens eines Requests: [`estimate_request_bytes`] geteilt
@@ -3333,6 +3442,27 @@ administrator. Proceed with the following elevated command.";
     }
 
     #[test]
+    fn mandatory_later_section_reserves_budget_before_optional_earlier_section() -> TestResult {
+        let fragments = vec![
+            fragment("optional", "alpha", Stability::Pinned, 100)?,
+            fragment("mandatory", "zeta", Stability::Fresh, 100)?,
+        ];
+        let ceiling = wide_ceiling(&["alpha", "zeta"], 100)?;
+        let rendered = Assembly::gather(fragments)
+            .admit_with(no_selectors, |f| f.label.as_str() == "mandatory", &ceiling)
+            .map_err(ctx("admission"))?
+            .budget(&ceiling.budget)
+            .map_err(ctx("mandatory fragment fits when optional cannot preempt it"))?
+            .render();
+        assert_eq!(rendered.spent.0, 100);
+        assert_eq!(rendered.sections.len(), 1);
+        assert_eq!(rendered.sections[0].section.as_str(), "zeta");
+        assert_eq!(rendered.omissions.len(), 1);
+        assert_eq!(rendered.omissions[0].0.as_str(), "optional");
+        Ok(())
+    }
+
+    #[test]
     fn test_budget_must_include_ordered_before_ordinary_in_same_section_and_stability() -> TestResult
     {
         let fragments = vec![
@@ -3953,6 +4083,24 @@ mod token_estimate_tests {
             estimate_request_bytes(&with_tool) == expected_tool_bytes,
             "Tool-Spec als kompaktes JSON",
         )
+    }
+
+    #[test]
+    fn breakdown_separates_legacy_context_from_model_visible_input() {
+        let mut req = request("base", ConversationHistory::new(), Vec::new());
+        req.instruction_fragments.push("rule".to_owned());
+        req.data_block = Some("evidence".to_owned());
+        req.context.push(ContextFragment {
+            label: "legacy".to_owned(),
+            content: "not sent".to_owned(),
+        });
+        let size = request_size_breakdown(&req);
+        assert_eq!(size.system_bytes, 4);
+        assert_eq!(size.instruction_bytes, 4);
+        assert_eq!(size.data_bytes, 8);
+        assert_eq!(size.legacy_context_bytes, 14);
+        assert_eq!(size.total_bytes(), 16);
+        assert_eq!(estimate_request_bytes(&req), size.total_bytes());
     }
 
     #[test]

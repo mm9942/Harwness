@@ -9,8 +9,11 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion-files"]
+live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion"]
 onion-files = ["dep:harw-onion", "harw-session-host/onion-files"]
+onion-terminal = ["harw-session-ws/terminal-wire", "dep:harw-onion", "dep:harw-terminal", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
+onion-operator-command = ["dep:harw-onion", "harw-terminal/operator-command", "harw-session-ws/terminal-wire", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
+read-only-workspace-tools = ["harw-session-host/read-only-workspace-tools"]
 
 [dependencies]
 harw-onion = { path = "../harw-onion", optional = true }
@@ -28,6 +31,12 @@ bytes = "1"
 tower-service = "0.3"
 thiserror = "2"
 tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json = { workspace = true, optional = true }
+harw-terminal = { path = "../harw-terminal", optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 
 [dev-dependencies]
 harw-session-remote = { path = "../harw-session-remote" }

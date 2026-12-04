@@ -9,6 +9,8 @@ pub mod agent_tree;
 pub mod approvals;
 pub mod cloud_files;
 pub mod cloud_library;
+pub mod dod;
+pub mod e2ee;
 pub mod events;
 pub mod items;
 pub mod media;
@@ -17,6 +19,8 @@ pub mod orchestration;
 pub mod owner_placement;
 pub mod session_port;
 pub mod session_wire;
+pub mod operator_command;
+pub mod terminal;
 pub mod wire;
 
 pub use agent_tree::{

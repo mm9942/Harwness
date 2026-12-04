@@ -12,6 +12,10 @@ use crate::OnionLocator;
 pub(super) enum Purpose {
     Session,
     Files,
+    AgentTools,
+    Terminal,
+    OperatorCommand,
+    Dod,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -50,14 +54,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_and_chat_use_separate_groups_for_the_same_service() -> Result<(), crate::OnionError> {
+    fn client_channels_use_separate_groups_for_the_same_service() -> Result<(), crate::OnionError> {
         let locator: OnionLocator =
             "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
         let chat = ServiceIsolation(locator.clone(), Purpose::Session);
-        let files = ServiceIsolation(locator, Purpose::Files);
+        let files = ServiceIsolation(locator.clone(), Purpose::Files);
+        let terminal = ServiceIsolation(locator.clone(), Purpose::Terminal);
+        let dod = ServiceIsolation(locator.clone(), Purpose::Dod);
+        let command = ServiceIsolation(locator, Purpose::OperatorCommand);
         assert!(files.compatible_same_type(&files));
         assert!(!chat.compatible_same_type(&files));
         assert!(files.join_same_type(&chat).is_none());
+        assert!(!files.compatible_same_type(&terminal));
+        assert!(!chat.compatible_same_type(&terminal));
+        assert!(terminal.join_same_type(&terminal).is_some());
+        assert!(dod.join_same_type(&dod).is_some());
+        assert!(!dod.compatible_same_type(&chat));
+        assert!(!dod.compatible_same_type(&files));
+        assert!(!dod.compatible_same_type(&terminal));
+        assert!(command.join_same_type(&command).is_some());
+        for other in [&chat, &files, &terminal, &dod] {
+            assert!(!command.compatible_same_type(other));
+        }
         Ok(())
     }
 }

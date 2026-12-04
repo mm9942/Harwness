@@ -114,6 +114,13 @@ impl TranscriptReader {
         true
     }
 
+    pub(crate) fn sync_snapshot_data(&self) -> SessionStoreResult<()> {
+        self.reader
+            .get_ref()
+            .sync_data()
+            .map_err(SessionStoreError::Io)
+    }
+
     fn read_line_bounded(&mut self) -> SessionStoreResult<Option<String>> {
         let mut bytes = Vec::new();
 

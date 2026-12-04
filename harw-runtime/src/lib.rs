@@ -23,6 +23,8 @@ pub mod contributors;
 pub mod deployment;
 pub mod diary_wiring;
 pub mod dream_run;
+#[cfg(target_os = "linux")]
+pub mod dod_watch;
 // #22 Welle 3A: eingebettete Agenten-Artefakte (`EntryKind::CompiledAgent`).
 pub mod embedded;
 pub mod error;
@@ -69,7 +71,7 @@ pub use ceiling::root_ceiling;
 pub use children::RuntimeChildRegistryFactory;
 pub use config::{
     ConfigTrustReport, load_config, load_config_embedded, load_config_embedded_with_agents,
-    load_config_with_agents,
+    load_config_for_profile, load_config_with_agents,
 };
 pub use contributors::{
     AssemblyContributor, AssemblyInputs, AssemblyParts, GatewayContributor,

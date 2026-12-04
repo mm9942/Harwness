@@ -94,6 +94,10 @@
 
 mod input;
 mod terminal;
+#[cfg(all(unix, feature = "onion-terminal"))]
+pub mod remote_terminal;
+#[cfg(feature = "onion-dod")]
+pub(crate) mod hosted_dod;
 mod turn_events;
 mod key_routing;
 mod viewport;
@@ -172,6 +176,7 @@ mod render;
 // Plan R9, Teil F: Hintergrund-Jobs (Jobs-Gruppe, Notizen an die Wurzel,
 // Beenden-Dialog).
 pub(crate) mod jobs_glue;
+mod work_driver_start;
 // PL-97 M3: Aktivitäts-Reducer (PL-71) hinter den Werkzeugzellen —
 // Gruppierung, Job-Lebenszyklus, Fehlschlag-Bursts für Finished / Failed.
 pub(crate) mod activity_glue;
@@ -1243,16 +1248,6 @@ pub struct ChatApp {
     /// vom Exit-Code, denn auch ein fehlgeschlagener Befehl bleibt
     /// wiederholbar.
     last_shell_command: Option<String>,
-    /// Kompakte Anzeige-Überschreibung für die NÄCHSTE Nutzerzelle, die
-    /// `run_loop` beim Treiben eines Turns pusht (Plan Teil F). Vermeidet die
-    /// doppelte Anzeige der `!`-Ausgabe: sie steht bereits in der
-    /// Shell-Ergebniszelle direkt darüber, der automatische Folge-Turn
-    /// bräuchte sie sonst ein zweites Mal in seiner Nutzerzelle. `None` lässt
-    /// `run_loop` unverändert den vollen Turn-Text anzeigen (Standardfall für
-    /// jede normal getippte Nachricht); `Some(text)` wird einmalig konsumiert
-    /// (`Option::take`) und ersetzt nur die Anzeige — der Modell-Turn selbst
-    /// bekommt weiterhin den vollen Text.
-    pending_turn_user_cell_override: Option<String>,
     /// Vormerkung für [`TerminalGuard::reassert_terminal_modes`] (Register
     /// "CSI-Sicherheitsnetz und Paste-Platzhalter", Punkt 7): `true`, sobald
     /// ein Ereignis eingetreten ist, nach dem Raw-Mode/Alternate-Screen/Bracketed-Paste/
@@ -1579,17 +1574,16 @@ fn subcommand_query_is_empty(text: &str) -> bool {
 /// Hängt per `@pfad` erwähnte Projektdateien an eine Chat-Nachricht an.
 ///
 /// # Rückgabe
-/// `(modelltext, hinweis)`: der Text für das Modell (Original plus
-/// `<datei>`-Blöcke) und optional eine Systemzeile mit angehängten und
-/// abgelehnten Dateien. Ohne Projektwurzel bleibt der Text unverändert.
-fn expand_mentions_for_turn(project_root: &str, text: &str) -> (String, Option<String>) {
+/// Original text, separate file snapshot data, and optional user notice.
+/// Without a project root, no file data is read.
+fn expand_mentions_for_turn(project_root: &str, text: &str) -> (String, String, Option<String>) {
     if project_root.is_empty() {
-        return (text.to_owned(), None);
+        return (text.to_owned(), String::new(), None);
     }
     let root = std::path::Path::new(project_root);
     let expanded = expand_file_mentions(text, root, MentionLimits::default());
     if expanded.attached.is_empty() && expanded.rejected.is_empty() {
-        return (expanded.text, None);
+        return (expanded.text, expanded.file_context, None);
     }
     let mut lines = Vec::new();
     if !expanded.attached.is_empty() {
@@ -1609,7 +1603,7 @@ fn expand_mentions_for_turn(project_root: &str, text: &str) -> (String, Option<S
     for (token, reason) in &expanded.rejected {
         lines.push(format!("Nicht angehängt: @{token} — {reason}"));
     }
-    (expanded.text, Some(lines.join("\n")))
+    (expanded.text, expanded.file_context, Some(lines.join("\n")))
 }
 
 /// `true` für jede `/workbench …`-Zeile (Werkbank danach neu laden).
@@ -2532,6 +2526,7 @@ fn hydrate_visible_history_scoped(app: &mut ChatApp, history: &ConversationHisto
                     app.live_reasoning.clear();
                 }
             }
+            TurnItem::BackgroundResult(item) => app.push_background_result(&item.result),
             TurnItem::Error(error) => {
                 app.push_line(Role::System, format!("⚠ {}", error.message));
                 app.export_entries
@@ -2831,6 +2826,7 @@ pub(crate) async fn run_loop(
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
+    work_driver_launcher: Option<crate::WorkDriverLauncher>,
 ) -> Result<TuiRunOutcome, TuiError> {
     // Seitenkanäle der Turn-Ereignisverarbeitung: Werkzeugnamen-Korrelation und
     // die eine Verlaufszelle je Kind-Session.
@@ -2842,6 +2838,7 @@ pub(crate) async fn run_loop(
 
     let mut spinner = Spinner::new();
     let mut provider_error_streak = 0_u32;
+    let mut work_driver_start = work_driver_start::StartState::new(work_driver_launcher);
     // Ein fertiger Busy-Auftrag weckt die Schleife über einen Frame, auch
     // wenn sein Turn schon vorbei ist (Runde 4, Teil H).
     app.busy_jobs.set_waker(frame_req.clone());
@@ -2939,7 +2936,14 @@ pub(crate) async fn run_loop(
 
         // Eine während des vorherigen Turns abgeschickte Eingabe hat Vorrang.
         // Sie passiert denselben Pfad wie eine frische `HarwEvent::Submit`.
-        let mut submitted: Option<String> = app.pending_turns.pop_front();
+        if work_driver_start.poll(app, gateway, approval_driver.handler()).await {
+            frame_req.schedule_frame();
+        }
+        let mut submitted: Option<String> = if work_driver_start.is_open() {
+            None
+        } else {
+            app.pending_turns.pop_front()
+        };
         // Runde 6, Teil B: fertige `!`-Befehle (Host) anzeigen und erst
         // jetzt, nach ihrem Ende, den Folge-Turn einreihen.
         if operator_shell::poll_idle(app, &mut submitted) {
@@ -2947,8 +2951,14 @@ pub(crate) async fn run_loop(
         }
         // Runde 5, Teil K: im Leerlauf startet eine Hintergrund-Meldung
         // selbst einen UIA-Turn.
-        if submitted.is_none() {
+        let mut _automatic = false;
+        if work_driver_start.is_open() {
+            if let Some(text) = submitted.take() {
+                app.pending_turns.push_front(text);
+            }
+        } else if submitted.is_none() {
             submitted = background_agents::take_auto_turn(app);
+            _automatic = submitted.is_some();
         }
 
         if submitted.is_none() {
@@ -2963,13 +2973,20 @@ pub(crate) async fn run_loop(
             // Plan R9, Teil F: Wecker für Job-Ereignisse und ein Takt für
             // Laufzeit/Fortschritt, solange Jobs laufen.
             let jobs_wake = jobs_glue::waker(app);
-            let jobs_tick = jobs_glue::has_running(app);
+            let jobs_tick = jobs_glue::needs_refresh(app);
+            let work_driver_tick = work_driver_start.is_open();
             // PL-100 Phase 4 (B22): Wecker zum Ablauf einer gespeicherten
             // Host-Arbeitsphase (Restlaufzeit, höchstens alle 30 s).
             let host_lease_wake = app.host_lease_poll_delay();
             tokio::select! {
                 maybe_tev = async { match app.deferred_input.pop_front() { Some(event) => Some(event), None => tui_rx.recv().await } } => {
                     let Some(tev) = maybe_tev else { return Ok(TuiRunOutcome::Quit) };
+                    if let TuiEvent::Key(key) = &tev
+                        && work_driver_start.route_key(app, gateway, *key).await
+                    {
+                        frame_req.schedule_frame();
+                        continue;
+                    }
 
                     // Abgelaufenen Beenden-Hinweis verwerfen.
                     if let Some(arm) = app.pending_quit
@@ -3051,7 +3068,7 @@ pub(crate) async fn run_loop(
                         }
                     }
                 }
-                maybe_hev = harw_rx.recv() => {
+                maybe_hev = harw_rx.recv(), if !work_driver_start.is_open() => {
                     let Some(hev) = maybe_hev else { return Ok(TuiRunOutcome::Quit) };
                     match hev {
                         // Runde 5, Teil K: bei laufenden Hintergrund-Agenten
@@ -3342,7 +3359,7 @@ pub(crate) async fn run_loop(
                                 // Fehler, `!!` ohne Vorgänger, nicht-Shell-Command) →
                                 // kein Turn.
                                 if let Some(shell) = shell_result {
-                                    queue_shell_follow_up_turn(app, &mut submitted, shell);
+                                    queue_shell_result(app, shell, harw_types::ItemId::new(), true);
                                 }
                                 // AP W5-05: Eine `/command`-Zeile läuft **zwischen**
                                 // Turns. Das ist eine gültige Turn-Grenze, also darf
@@ -3459,6 +3476,11 @@ pub(crate) async fn run_loop(
                 _ = jobs_glue::wait_for_event(jobs_wake) => {
                     frame_req.schedule_frame();
                 }
+                _ = tokio::time::sleep(Duration::from_millis(250)), if work_driver_tick => {
+                    if work_driver_start.is_open() {
+                        frame_req.schedule_frame();
+                    }
+                }
                 _ = tokio::time::sleep(jobs_glue::JOBS_REFRESH_INTERVAL), if jobs_tick => {
                     if jobs_glue::refresh(app, true) {
                         frame_req.schedule_frame();
@@ -3476,27 +3498,15 @@ pub(crate) async fn run_loop(
             continue;
         };
 
-        // Nutzerzelle in die interne History. Plan Teil F: eine kompakte
-        // Anzeige-Überschreibung (gesetzt von `queue_shell_follow_up_turn`)
-        // ersetzt einmalig nur die ANGEZEIGTE Nutzerzelle — das Modell
-        // bekommt weiterhin `text` in voller Länge (siehe `run_turn_streaming`
-        // unten). Ohne Überschreibung (jede normal getippte Nachricht):
-        // unverändertes Verhalten.
-        let display_override = app.pending_turn_user_cell_override.take();
-        // `@pfad`-Anhänge nur für getippte Nachrichten expandieren — ein
-        // automatischer `!`-Folge-Turn (mit Anzeige-Überschreibung) trägt
-        // fremde Ausgabe, deren `@` keine Erwähnung ist.
-        let (turn_text, attachment_note) = if display_override.is_none() && text.contains('@') {
+        let (turn_text, file_context, attachment_note) = if !_automatic && text.contains('@') {
             expand_mentions_for_turn(&app.project_root, &text)
         } else {
-            (text.clone(), None)
+            (text.clone(), String::new(), None)
         };
-        // Runde 5, Teil K: wartende Hintergrund-Meldungen gehen dem Turn als
-        // Kontext voran (auch einem normal getippten).
-        let turn_text = background_agents::attach_queued_notices(app, turn_text);
-        let displayed_text = display_override.unwrap_or_else(|| text.clone());
-        app.push_line(Role::User, displayed_text);
-        let attached_images = app.images.len();
+        if !_automatic {
+            app.push_line(Role::User, text.clone());
+        }
+        let attached_images = if _automatic { 0 } else { app.images.len() };
         if attached_images > 0 {
             app.push_system_text_exported(&tr_args_for(
                 app.language,
@@ -3511,7 +3521,8 @@ pub(crate) async fn run_loop(
         }
         // Auto-Correction-Detection (harw-memory M3): reine Textregel,
         // kein LLM-Call. Bei Match: Signal explizit an das Backend geben.
-        if let Some(mem) = app.memory()
+        if !_automatic
+            && let Some(mem) = app.memory()
             && let Some(sig) =
                 harw_memory::detect_correction(&text, Some(format!("session:{}", app.session_id())))
         {
@@ -3527,14 +3538,15 @@ pub(crate) async fn run_loop(
         // Chat offen und der Fehler wird als System-Zeile angezeigt.
         // `TuiError::Io` bleibt fatal und propagiert weiterhin nach
         // oben, da er einen nicht behebbaren Terminalfehler anzeigt.
-        let turn_images = app.images.take();
+        let turn_images = if _automatic { Vec::new() } else { app.images.take() };
         let turn_result = run_turn_streaming(
             guard,
             app,
             &mut spinner,
             gateway,
-            &turn_text,
+            (!_automatic).then_some(turn_text.as_str()),
             turn_images,
+            file_context,
             approval_driver,
             approvals,
             host_permit_prompts,
@@ -3543,6 +3555,9 @@ pub(crate) async fn run_loop(
             &mut turn_state,
         )
         .await;
+        if turn_result.is_ok() {
+            background_agents::acknowledge_persisted(app, gateway.session_mut().history());
+        }
         // Werkzeuge des Turns können die Werkbank verändert haben.
         app.workbench.mark_stale();
 
@@ -3720,8 +3735,9 @@ async fn run_turn_streaming(
     app: &mut ChatApp,
     spinner: &mut Spinner,
     gateway: &mut dyn crate::gateway::ChatGateway,
-    text: &str,
+    text: Option<&str>,
     images: Vec<harw_protocol::MediaRef>,
+    file_context: String,
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
@@ -3740,7 +3756,7 @@ async fn run_turn_streaming(
     }
     // Runde 5, Teil L: Gesprächsstand für `/btw` während dieses Turns (die
     // Sitzung ist danach bis zum Turn-Ende ausgeliehen).
-    app.capture_btw_snapshot(gateway.session_mut(), Some(text));
+    app.capture_btw_snapshot(gateway.session_mut(), text);
 
     // Keep a clone in the UI so Ctrl+C can cancel the core turn at its
     // cooperative checkpoints instead of merely queuing a character.
@@ -3782,7 +3798,9 @@ async fn run_turn_streaming(
     {
         // Runde 6, Teil A: `set_goal` ist ein Ringpuffer der letzten drei
         // Nachrichten; die Sitzungs-Id bestimmt, wessen Host-Lease zählt.
-        auto.context().set_goal(text);
+        if let Some(text) = text {
+            auto.context().set_goal(text);
+        }
         auto.set_lease_session(app.session_id().to_string());
         // Runde 5 (Integration E/F): der angeheftete, freigegebene Plan ist
         // Kontext für den Klassifizierer (gekürzt, ohne Geheimnis-Pfad —
@@ -3800,15 +3818,22 @@ async fn run_turn_streaming(
         });
         auto.context().set_plan(plan);
     }
+    let input = TurnInput {
+        user_text: text.map(str::to_owned),
+        user_images: images,
+        file_context,
+        background_results: background_agents::pending_notices(app),
+        background_only: text.is_none(),
+        control: TurnControl::new().with_cancel(cancel),
+        ..TurnInput::default()
+    };
     spinner.start();
     let reply = drive_turn_animated(
         guard,
         app,
         spinner,
         gateway,
-        TurnInput::user(text)
-            .with_images(images)
-            .with_control(TurnControl::new().with_cancel(cancel)),
+        input,
         approval_driver,
         approvals,
         host_permit_prompts,

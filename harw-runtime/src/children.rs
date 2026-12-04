@@ -3618,10 +3618,10 @@ impl AgentSpawner for DeferredManagedSpawner {
     fn acknowledge_background_notices(
         &self,
         parent: &harw_types::SessionId,
-        children: &[harw_types::SessionId],
+        ids: &[harw_types::ItemId],
     ) {
         if let Some(spawner) = self.slot.get().and_then(Weak::upgrade) {
-            spawner.acknowledge_background_notices(parent, children);
+            spawner.acknowledge_background_notices(parent, ids);
         }
     }
 

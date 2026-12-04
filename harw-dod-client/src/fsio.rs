@@ -10,6 +10,7 @@
 //! step, so nothing can be swapped between a check and the open.
 
 use std::fs::File;
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
@@ -32,9 +33,35 @@ pub(crate) struct OpenedFile {
 ///
 /// Returns `Ok(None)` when the path does not exist.
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<Option<OpenedFile>, DodClientError> {
+    open_regular(
+        path,
+        |flags| rustix::fs::open(path, flags, Mode::empty()),
+        None,
+    )
+}
+
+/// The same descriptor check, additionally requiring the Sentinel owner and mode.
+pub(crate) fn open_sentinel_file(
+    directory: BorrowedFd<'_>,
+    name: &Path,
+    display_path: &Path,
+    uid: u32,
+) -> Result<Option<OpenedFile>, DodClientError> {
+    open_regular(
+        display_path,
+        |flags| rustix::fs::openat(directory, name, flags, Mode::empty()),
+        Some(uid),
+    )
+}
+
+fn open_regular(
+    path: &Path,
+    mut open: impl FnMut(OFlags) -> rustix::io::Result<std::os::fd::OwnedFd>,
+    sentinel_uid: Option<u32>,
+) -> Result<Option<OpenedFile>, DodClientError> {
     let flags =
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let fd = match retry_on_intr(|| rustix::fs::open(path, flags, Mode::empty())) {
+    let fd = match retry_on_intr(|| open(flags)) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(None),
         // `O_NOFOLLOW` on a final symlink.
@@ -61,6 +88,17 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<Option<OpenedFile>, D
         return Err(DodClientError::NotRegularFile {
             path: path.to_path_buf(),
         });
+    }
+    if sentinel_uid
+        .is_some_and(|uid| meta.uid() != uid || meta.mode() & 0o022 != 0 || meta.nlink() != 1)
+    {
+        return Err(DodClientError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "export file does not have the expected Sentinel owner and private write permissions",
+            ),
+        ));
     }
     // Regular files ignore `O_NONBLOCK`; clear it anyway so the descriptor
     // behaves like a plain `File::open`.

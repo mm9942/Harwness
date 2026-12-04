@@ -2,6 +2,54 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Content-free, provider-neutral request accounting. Values are estimated
+/// payload bytes, not exact serialized wire bytes or tokenizer counts.
+/// Media uses the existing estimated-token-to-byte equivalent. Legacy
+/// context is reported separately because the HTTP builders do not send it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestSizeBreakdown {
+    pub system_bytes: u64,
+    pub instruction_bytes: u64,
+    pub data_bytes: u64,
+    pub history_bytes: u64,
+    pub media_bytes: u64,
+    pub tool_schema_bytes: u64,
+    pub legacy_context_bytes: u64,
+}
+
+impl RequestSizeBreakdown {
+    /// Estimated model-visible payload; excludes the compatibility-only field.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        [
+            self.system_bytes,
+            self.instruction_bytes,
+            self.data_bytes,
+            self.history_bytes,
+            self.media_bytes,
+            self.tool_schema_bytes,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+}
+
+/// Redacted diagnostics for one completed model request, not session totals.
+/// Estimates reflect the provider-neutral payload rather than the precise
+/// provider tokenizer. Missing observed usage remains unknown, not zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestDiagnostics {
+    pub size: RequestSizeBreakdown,
+    pub estimated_prompt_tokens: u64,
+    pub offered_tools: u32,
+    pub included_fragments: u32,
+    pub omitted_fragments: u32,
+    pub history_items_dropped: u32,
+    pub observed_usage: Option<TokenUsage>,
+}
+
 /// Aggregierte Token-Nutzung für einen Turn oder eine Session.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

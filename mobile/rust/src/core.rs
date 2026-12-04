@@ -1899,6 +1899,8 @@ impl MobileCore {
         if !link.backend.features().iter().any(|f| f == feature) {
             let detail = if feature == features::STEPUP {
                 crate::manage::NO_STEPUP_DETAIL
+            } else if feature == features::DOD_READ_V1 {
+                "DoD read was not granted"
             } else {
                 crate::manage::NO_MANAGE_DETAIL
             };
@@ -2448,6 +2450,11 @@ fn requested_features() -> Vec<String> {
         features::EXACT_REWIND_RECEIPT_V1,
         features::EXACT_TURN_INTERRUPT_V1,
         features::CLOUD_LIBRARY_V1,
+        features::DOD_READ_V1,
+        features::DOD_VERDICTS_V1,
+        features::DOD_FEED_V1,
+        features::DOD_INBOX_V1,
+        features::DOD_ANSWER_V1,
         features::MANUAL_CLOUD_WORK_V1,
     ]
     .iter()
@@ -2572,7 +2579,7 @@ fn start_attachment(
     id: SessionId,
     link: Arc<Link>,
 ) {
-    session.begin_attach("Attaching to session");
+    session.begin_worker();
     shared.notifier.session(id.as_str());
     let from = session.resume(link.backend.host_epoch());
     let stop = link.stop.child_token();
@@ -2610,6 +2617,7 @@ async fn drive_attachment(
     stop: CancellationToken,
     mut from: Option<Cursor>,
 ) {
+    let worker = tokio::task::id();
     let mut stalled = 0_u8;
     let mut recovery = AttachmentRecovery::default();
     'attach: while !stop.is_cancelled() {
@@ -2628,11 +2636,18 @@ async fn drive_attachment(
         let (mut ack, mut source) = match link.request(link.backend.port().attach(params)).await {
             Ok(attachment) => attachment,
             Err(error) => {
-                end_attachment(&shared, &id, &link, &error.to_string());
+                end_attachment(&shared, &id, &link, worker, &error.to_string());
                 return;
             }
         };
         drop(permit);
+        if ack.session.session_id != id || ack.host_epoch != link.backend.host_epoch() {
+            end_attachment(
+                &shared, &id, &link, worker,
+                "The attachment belongs to a different session source",
+            );
+            return;
+        }
         ack.granted = ack.granted.intersect(link.backend.granted());
         // A host restart leaves sessions `Interrupted`; the app is not read-only
         // for that, so resume them right away (needs steer) and show them idle.
@@ -2645,7 +2660,7 @@ async fn drive_attachment(
         {
             ack.session.state = HostedState::Idle;
         }
-        if with_session(&shared, &id, &link, |session| {
+        if with_attachment_worker(&shared, &id, &link, worker, |session| {
             session.attached(&ack, from.is_none())
         })
         .is_none()
@@ -2678,7 +2693,7 @@ async fn drive_attachment(
                     return;
                 }
                 Some(Err(error)) => {
-                    end_attachment(&shared, &id, &link, &error.to_string());
+                    end_attachment(&shared, &id, &link, worker, &error.to_string());
                     return;
                 }
                 Some(Ok(None)) => {
@@ -2692,11 +2707,13 @@ async fn drive_attachment(
                         .after_eof()
                         .filter(|_| ack.session.state != HostedState::Closed)
                     else {
-                        end_attachment(&shared, &id, &link, "The server ended this attachment");
+                        end_attachment(
+                            &shared, &id, &link, worker, "The server ended this attachment",
+                        );
                         return;
                     };
                     let Some(resume) =
-                        with_session(&shared, &id, &link, SessionState::recover_stream)
+                        with_attachment_worker(&shared, &id, &link, worker, SessionState::recover_stream)
                     else {
                         return;
                     };
@@ -2707,7 +2724,7 @@ async fn drive_attachment(
                     {
                         Some(Ok(())) => {}
                         Some(Err(error)) => {
-                            end_attachment(&shared, &id, &link, &error.to_string());
+                            end_attachment(&shared, &id, &link, worker, &error.to_string());
                             return;
                         }
                         None => return,
@@ -2724,6 +2741,12 @@ async fn drive_attachment(
                 }
                 None => return,
             };
+            if envelope.session_id != id {
+                end_attachment(
+                    &shared, &id, &link, worker, "The stream sent a frame for a different session",
+                );
+                return;
+            }
             // Merely seeing replay or handshake frames is not evidence that a
             // broken stream recovered; let three rapid replay-only EOFs stop.
             if envelope.cursor > ack.head
@@ -2738,7 +2761,7 @@ async fn drive_attachment(
                 }
             }
             let Some(action) =
-                with_session(&shared, &id, &link, |session| session.observe(&envelope))
+                with_attachment_worker(&shared, &id, &link, worker, |session| session.observe(&envelope))
             else {
                 return;
             };
@@ -2787,7 +2810,7 @@ async fn drive_attachment(
                     return;
                 }
                 FrameAction::Closed => {
-                    end_attachment(&shared, &id, &link, "Session closed");
+                    end_attachment(&shared, &id, &link, worker, "Session closed");
                     return;
                 }
             }
@@ -2803,37 +2826,47 @@ async fn drive_attachment(
                 &shared,
                 &id,
                 &link,
+                worker,
                 "The server could not complete session replay",
             );
             return;
         }
         if let Err(error) = link.request(link.backend.port().detach(id.clone())).await {
-            end_attachment(&shared, &id, &link, &error.to_string());
+            end_attachment(&shared, &id, &link, worker, &error.to_string());
             return;
         }
         from = next_from;
     }
 }
 
-fn with_session<T>(
+fn with_attachment_worker<T>(
     shared: &Shared,
     id: &SessionId,
     link: &Arc<Link>,
+    worker: tokio::task::Id,
     operation: impl FnOnce(&mut SessionState) -> T,
 ) -> Option<T> {
     let mut state = shared.state();
     if !state.same_link(link) {
         return None;
     }
-    let result = state.sessions.get_mut(id).map(operation);
-    if result.is_some() {
-        shared.notifier.session(id.as_str());
+    let session = state.sessions.get_mut(id)?;
+    if !session.owns_worker(worker) {
+        return None;
     }
-    result
+    let result = operation(session);
+    shared.notifier.session(id.as_str());
+    Some(result)
 }
 
-fn end_attachment(shared: &Shared, id: &SessionId, link: &Arc<Link>, detail: &str) {
-    with_session(shared, id, link, |session| session.worker_ended(detail));
+fn end_attachment(
+    shared: &Shared,
+    id: &SessionId,
+    link: &Arc<Link>,
+    worker: tokio::task::Id,
+    detail: &str,
+) {
+    with_attachment_worker(shared, id, link, worker, |session| session.worker_ended(detail));
 }
 
 enum SubmitRoute {

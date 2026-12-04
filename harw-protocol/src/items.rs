@@ -1,7 +1,7 @@
 //! Item-/Message-Modelle: ein `TurnItem` ist ein einzelnes inhaltliches
 //! Element innerhalb eines Turns (intern getaggtes Enum).
 
-use harw_types::{ItemId, MessagePhase, ToolCallId};
+use harw_types::{ItemId, MessagePhase, ToolCallId, TurnId, background_result::BackgroundResult};
 use serde::{Deserialize, Serialize};
 
 /// Ein einzelnes inhaltliches Element innerhalb eines Turns.
@@ -9,11 +9,35 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
 pub enum TurnItem {
     UserMessage(UserMessageItem),
+    BackgroundResult(BackgroundResultItem),
     AssistantMessage(AssistantMessageItem),
     ToolCall(ToolCallItem),
     ToolResult(ToolResultItem),
     Reasoning(ReasoningItem),
     Error(ErrorItem),
+}
+
+impl TurnItem {
+    #[must_use]
+    pub fn id(&self) -> &ItemId {
+        match self {
+            Self::UserMessage(item) => &item.id,
+            Self::BackgroundResult(item) => item.result.id(),
+            Self::AssistantMessage(item) => &item.id,
+            Self::ToolCall(item) => &item.id,
+            Self::ToolResult(item) => &item.id,
+            Self::Reasoning(item) => &item.id,
+            Self::Error(item) => &item.id,
+        }
+    }
+}
+
+/// Background data admitted into one actual turn's durable history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackgroundResultItem {
+    pub turn: TurnId,
+    pub result: BackgroundResult,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

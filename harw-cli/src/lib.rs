@@ -32,12 +32,17 @@ mod admin;
 mod onion_identity;
 mod agent_cmd;
 mod attach_cmd;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+mod terminal_cmd;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+mod operator_command_cmd;
 mod auth;
 mod auth_migrate;
 mod device_cmd;
 // #22: automatischer Artefakt-Build der aktiven UIA im Hintergrund.
 mod auto_build;
 mod chat;
+mod chat_work_driver;
 mod cli;
 mod cloud_policy_cmd;
 mod completions;
@@ -652,6 +657,17 @@ pub fn main_entry() -> ExitCode {
         // prüft `harw update --check` losgelöst im Hintergrund.
         update_cmd::on_start(cli.global.home.clone());
     }
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    if let Some(Command::OperatorCommand(args)) = &cli.command {
+        let code = match operator_command_cmd::run(args, cli.global.home.clone()) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("harw: {error}");
+                2
+            }
+        };
+        std::process::exit(i32::from(code));
+    }
     let code = match dispatch(cli) {
         Ok(()) => 0,
         Err(error) => {
@@ -697,6 +713,8 @@ fn starts_tui(cli: &Cli) -> bool {
     match &cli.command {
         None => cli.chat.prompt.is_none(),
         Some(Command::Chat(args)) => args.prompt.is_none(),
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(args)) => args.action.is_interactive(),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => true,
@@ -717,6 +735,10 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Analyze(_) => "analyze",
             Command::Session { .. } => "session",
             Command::Attach(_) => "attach",
+            #[cfg(all(unix, feature = "onion-terminal-client"))]
+            Command::Terminal(_) => "terminal",
+            #[cfg(all(unix, feature = "onion-operator-command-client"))]
+            Command::OperatorCommand(_) => "command",
             Command::Config { .. } => "config",
             Command::Provider { .. } => "provider",
             Command::Model { .. } => "model",
@@ -733,6 +755,7 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Cloud { .. } => "cloud",
             Command::Gateway { .. } => "gateway",
             Command::Serve { .. } => "serve",
+            Command::LocalWorkDriver { .. } => "__local-work-driver",
             Command::Web { .. } => "web",
             Command::Service { .. } => "service",
             Command::Mcp { .. } => "mcp",
@@ -876,6 +899,14 @@ fn legacy_hint(old: &str, new: &str) {
 /// Ein `String` bei Home-, Config-, Modus- oder Ziel-Fehlern sowie aus dem
 /// Chat selbst.
 fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String> {
+    run_chat_entry_with_workspace(global, chat_args, None)
+}
+
+fn run_chat_entry_with_workspace(
+    global: &GlobalArgs,
+    chat_args: ChatArgs,
+    remote_workspace: Option<PathBuf>,
+) -> Result<(), String> {
     let (entry, surface) = if chat_args.prompt.is_some() {
         (EntryKind::OneShot, IngressSurface::Cli)
     } else {
@@ -903,6 +934,7 @@ fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String
             all_projects: chat_args.all,
             verbose: global.verbose,
             add_dirs: global.add_dir.clone(),
+            remote_workspace,
         },
     )
 }
@@ -940,13 +972,17 @@ fn dispatch(cli: Cli) -> Result<(), String> {
     match command {
         None => run_chat_entry(&global, root_chat),
         Some(Command::Chat(args)) => run_chat_entry(&global, args),
-        Some(Command::Exec(args)) => run_chat_entry(
+        Some(Command::Exec(args)) => run_chat_entry_with_workspace(
             &global,
             ChatArgs {
                 prompt: Some(args.prompt.join(" ")),
                 resume: None,
                 all: false,
             },
+            #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+            args.remote_workspace,
+            #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
+            None,
         ),
         Some(Command::Session { action }) => match session_cmd::run(&global, action)? {
             Some(id) => run_chat_entry(
@@ -960,6 +996,13 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             None => Ok(()),
         },
         Some(Command::Attach(args)) => attach_cmd::run(&args, home_override),
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(args)) => terminal_cmd::run(&args, home_override),
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        Some(Command::OperatorCommand(args)) => match operator_command_cmd::run(&args, home_override)? {
+            0 => Ok(()),
+            code => Err(format!("operator command exited with status {code}")),
+        },
         Some(Command::Init) => cmd_init(home_override),
         Some(Command::Onboard) => {
             let home = home::resolve_home(home_override)?;
@@ -1021,6 +1064,9 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Serve { config_dir }) => {
             let (layers, storage_root, home) = resolve_serve_paths(home_override, config_dir)?;
             serve_mcp(layers, storage_root, home)
+        }
+        Some(Command::LocalWorkDriver { work_id }) => {
+            chat_work_driver::run_detached(home_override, &work_id)
         }
         Some(Command::Mcp { action }) => mcp::run(home_override, action),
         Some(Command::Web {
@@ -1178,6 +1224,10 @@ fn run_startup_migrations(
     home_override: Option<PathBuf>,
 ) -> Result<(), String> {
     let layers = match command {
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(_)) => return Ok(()),
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        Some(Command::OperatorCommand(_)) => return Ok(()),
         // The dedicated Hub does not read or migrate ordinary application config.
         #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
         Some(Command::Gateway {
@@ -1268,6 +1318,7 @@ fn run_startup_migrations(
             | Command::Classify { .. }
             | Command::Run { .. }
             | Command::Debug { .. }
+            | Command::LocalWorkDriver { .. }
             | Command::Completions(_)
             | Command::Device { .. }
             | Command::Node { .. }
@@ -2795,7 +2846,15 @@ fn build_plan_node_services(
 ) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
     let project = harw_home::project::discover_project(project_root, &[])
         .map_err(|error| error.to_string())?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
+    build_plan_worker_services(config, &project, project_root)
+}
+
+fn build_plan_worker_services(
+    config: &PlanToolConfig,
+    project: &harw_home::project::ProjectRoot,
+    project_root: &Path,
+) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
+    let project_home = harw_home::project::ProjectHome::at(project);
     let services = build_plan_services(
         &project_home,
         config,

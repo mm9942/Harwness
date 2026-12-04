@@ -1477,6 +1477,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more 2.1.1",
  "document-features",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix 1.1.5",
@@ -3234,12 +3235,15 @@ dependencies = [
  "harw-session-store",
  "harw-session-ws",
  "harw-tailscale",
+ "harw-terminal",
  "harw-tool-doc",
  "harw-tool-lens",
+ "harw-tool-remote",
  "harw-tools",
  "harw-tui",
  "harw-types",
  "harw-web",
+ "harwness-sdk",
  "hmac 0.12.1",
  "http",
  "http-body-util",
@@ -4096,6 +4100,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-escalator"
+version = "0.10.0"
+dependencies = [
+ "harw-dod-ladder",
+ "harw-dod-rules",
+ "harw-dod-sentinel",
+ "harw-dod-signals",
+ "harw-dod-warden",
+ "harw-dod-warden-proto",
+ "harw-escalator-audit",
+ "harw-fsutil",
+ "harw-types",
+ "jiff 0.2.37",
+ "nix 0.31.3",
+ "rustix 1.1.5",
+ "sd-listen-fds",
+ "serde",
+ "serde_json",
+ "toml 1.2.2+spec-1.1.0",
+]
+
+[[package]]
+name = "harw-escalator-audit"
+version = "0.10.0"
+dependencies = [
+ "harw-dod-sentinel",
+ "harw-dod-warden-proto",
+ "harw-fsutil",
+ "harw-types",
+ "jiff 0.2.37",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harw-extension-api"
 version = "0.10.0"
 dependencies = [
@@ -4229,7 +4269,11 @@ dependencies = [
  "harw-job-core",
  "harw-job-linux",
  "harw-test-support",
+ "landlock",
+ "libc",
+ "nix 0.31.3",
  "rustix 1.1.5",
+ "seccompiler",
  "serde",
  "serde_json",
  "tempfile",
@@ -4761,6 +4805,7 @@ dependencies = [
  "harw-session-host",
  "harw-session-remote",
  "harw-session-ws",
+ "harw-terminal",
  "harw-types",
  "http",
  "http-body-util",
@@ -5109,6 +5154,7 @@ dependencies = [
 name = "harw-protocol"
 version = "0.10.0"
 dependencies = [
+ "blake3",
  "harw-test-support",
  "harw-types",
  "jiff 0.2.37",
@@ -5251,6 +5297,7 @@ dependencies = [
  "harw-core",
  "harw-core-bridge",
  "harw-dod-client",
+ "harw-dod-dispatch",
  "harw-explorer",
  "harw-extension-api",
  "harw-fsutil",
@@ -5471,6 +5518,7 @@ dependencies = [
  "harw-session-host",
  "harw-session-store",
  "harw-types",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5490,6 +5538,7 @@ dependencies = [
  "getrandom 0.4.3",
  "harw-authority",
  "harw-cloud-files",
+ "harw-extension-api",
  "harw-fsutil",
  "harw-job-core",
  "harw-media",
@@ -5497,6 +5546,8 @@ dependencies = [
  "harw-protocol",
  "harw-sandbox",
  "harw-session-store",
+ "harw-tool-fs",
+ "harw-tool-plan",
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",
@@ -5513,8 +5564,10 @@ dependencies = [
 name = "harw-session-remote"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "futures-util",
+ "getrandom 0.4.3",
  "harw-fsutil",
  "harw-node-transport",
  "harw-onion",
@@ -5522,6 +5575,7 @@ dependencies = [
  "harw-session-host",
  "harw-session-ws",
  "harw-types",
+ "hex",
  "http",
  "http-body-util",
  "hyper",
@@ -5531,6 +5585,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
+ "tower-service",
  "tracing",
 ]
 
@@ -5571,6 +5627,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff 0.2.37",
+ "log",
  "serde",
  "serde_json",
  "tempfile",
@@ -5596,6 +5653,26 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "harw-terminal"
+version = "0.10.0"
+dependencies = [
+ "blake3",
+ "cap-std",
+ "harw-job-core",
+ "harw-job-exec",
+ "harw-job-linux",
+ "harw-protocol",
+ "harw-types",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -5987,6 +6064,7 @@ name = "harw-tui"
 version = "0.10.0"
 dependencies = [
  "crossterm 0.29.0",
+ "futures-util",
  "harw-activity",
  "harw-agent-artifact",
  "harw-agent-dsl",
@@ -6013,6 +6091,7 @@ dependencies = [
  "harw-registry-defaults",
  "harw-runtime",
  "harw-sandbox",
+ "harw-session-remote",
  "harw-session-store",
  "harw-step-list",
  "harw-test-support",
@@ -6022,6 +6101,7 @@ dependencies = [
  "harw-tools",
  "harw-tui-layout",
  "harw-types",
+ "harwness-sdk",
  "jiff 0.2.37",
  "ratatui",
  "rustix 1.1.5",
@@ -6034,6 +6114,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "unicode-width 0.2.0",
+ "vt100",
  "zeroize",
 ]
 
@@ -6095,6 +6176,7 @@ dependencies = [
  "rustix 1.1.5",
  "sd-listen-fds",
  "seccompiler",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",
@@ -6132,7 +6214,9 @@ dependencies = [
 name = "harwness-sdk"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
  "futures-core",
+ "futures-util",
  "harw-agent-artifact",
  "harw-agent-dsl",
  "harw-config",
@@ -6140,6 +6224,7 @@ dependencies = [
  "harw-extension-api",
  "harw-home",
  "harw-media",
+ "harw-node-transport",
  "harw-protocol",
  "harw-provider-http",
  "harw-runtime",
@@ -6148,14 +6233,19 @@ dependencies = [
  "harw-session-host",
  "harw-session-remote",
  "harw-session-store",
+ "harw-session-ws",
  "harw-tools",
  "harw-types",
+ "hex",
+ "http-body-util",
+ "hyper",
  "jiff 0.2.37",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
  "tokio-stream",
+ "tower-service",
  "tracing",
 ]
 
@@ -10715,6 +10805,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -12326,6 +12417,39 @@ name = "void"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
+
+[[package]]
+name = "vt100"
+version = "0.15.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84cd863bf0db7e392ba3bd04994be3473491b31e66340672af5d11943c6274de"
+dependencies = [
+ "itoa",
+ "log",
+ "unicode-width 0.1.14",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5022b5fbf9407086c180e9557be968742d839e68346af7792b8592489732197"
+dependencies = [
+ "arrayvec",
+ "utf8parse",
+ "vte_generate_state_changes",
+]
+
+[[package]]
+name = "vte_generate_state_changes"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e369bee1b05d510a7b4ed645f5faa90619e05437111783ea5848f28d97d3c2e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
 
 [[package]]
 name = "walkdir"

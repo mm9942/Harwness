@@ -20,11 +20,10 @@
 //!
 //! Slow consumers (R6): each attachment has a bounded frame queue. When a
 //! consumer lets it fill up, the queue ends with a [`SessionFrame::Lagged`]
-//! marker whose `resume_from` is the cursor of the first frame that was not
-//! queued, and the client stops delivering to that attachment. The reader
-//! never blocks on a consumer, so the host is never back-pressured by it. The
-//! client never invents a position: the marker carries a cursor the host sent
-//! and re-attaching from it replays the dropped frames from the transcript.
+//! marker, and the client stops delivering to that attachment. The reader
+//! never blocks on a consumer. The initial approval roster and readiness
+//! controls have their own bounded queue allowance. When the dropped frame
+//! advanced durable state, the marker resumes at the last queued checkpoint.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -36,15 +35,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use futures_util::{SinkExt, StreamExt};
 #[cfg(feature = "onion-files")]
 pub use harw_onion::DialedOnionStream;
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::cloud_files::{ChunkRequest, FileChunk};
 use harw_node_transport::{
-    ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, empty_body,
+    ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, UpgradedIo, empty_body,
 };
 use harw_protocol::methods::{METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME};
-use harw_protocol::session_wire::{HelloAck, HelloParams, SESSION_WIRE_MINOR, features};
+use harw_protocol::session_wire::{
+    HelloAck, HelloParams, INITIAL_ATTACH_CONTROL_MAX_BYTES, INITIAL_ATTACH_CONTROL_MAX_FRAMES,
+    SESSION_WIRE_MINOR, features,
+};
 use harw_protocol::{
     ClientCaps, Cursor, FrameEnvelope, FrameSource, PortError, PortFuture, ProtocolVersion,
-    RequestEnvelope, ResponseEnvelope, SessionFrame,
+    RequestEnvelope, ResponseEnvelope, SessionEvent, SessionFrame,
 };
 use harw_session_ws::codec::{Inbound, decode, decode_frame_notification, encode_request};
 use harw_session_ws::{Role, WebSocketStream, WsLimits, upgrade};
@@ -56,6 +59,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::RemoteError;
 
@@ -250,20 +254,23 @@ impl Shared {
             tracing::trace!(session = %session.as_str(), "frame for a session without attachment");
             return;
         };
-        if sub.push(envelope) == Push::Open {
-            // h19: only a frame handed to a live subscription advances the
-            // resume cursor; dropped or lagged frames must be replayed.
-            self.record_resume_cursor(&session, cursor);
-        } else {
-            let mut state = lock(&self.state);
-            if state
-                .subs
-                .get(&session)
-                .is_some_and(|current| Arc::ptr_eq(current, &sub))
-            {
-                state.subs.remove(&session);
-                // The attachment ended: do not keep its cursor around.
-                state.resume_cursors.remove(&session);
+        match sub.push(envelope) {
+            Push::Open => {
+                // Only an accepted replay or live frame advances the checkpoint.
+                self.record_resume_cursor(&session, cursor);
+            }
+            Push::Control => {}
+            Push::Closed => {
+                let mut state = lock(&self.state);
+                if state
+                    .subs
+                    .get(&session)
+                    .is_some_and(|current| Arc::ptr_eq(current, &sub))
+                {
+                    state.subs.remove(&session);
+                    // The attachment ended: do not keep its cursor around.
+                    state.resume_cursors.remove(&session);
+                }
             }
         }
     }
@@ -311,14 +318,24 @@ enum StreamEnd {
 #[derive(Debug, PartialEq, Eq)]
 enum Push {
     Open,
+    Control,
     Closed,
 }
 
 #[derive(Default)]
 struct SubState {
-    queue: VecDeque<FrameEnvelope>,
+    queue: VecDeque<QueuedFrame>,
     end: Option<StreamEnd>,
     consumer_gone: bool,
+    initial_ready: bool,
+    queued_controls: usize,
+    queued_control_bytes: usize,
+    last_checkpoint: Option<Cursor>,
+}
+
+struct QueuedFrame {
+    envelope: FrameEnvelope,
+    control_bytes: usize,
 }
 
 /// Bounded frame queue of one attachment.
@@ -340,31 +357,73 @@ impl Subscription {
         if state.consumer_gone || state.end.is_some() {
             return Push::Closed;
         }
-        let result = if state.queue.len() >= FRAME_QUEUE_CAP {
-            // Lossy for the live stream only: mark where the consumer must
-            // resume from (a cursor the host sent) and stop delivering.
+        let terminal = matches!(
+            &envelope.frame,
+            SessionFrame::Lagged { .. }
+                | SessionFrame::Revoked
+                | SessionFrame::HostDraining { .. }
+        );
+        let readiness = !state.initial_ready
+            && matches!(&envelope.frame, SessionFrame::Presence { .. });
+        let initial_control = !state.initial_ready
+            && matches!(
+                &envelope.frame,
+                SessionFrame::ApprovalRequested(_)
+                    | SessionFrame::Holder { .. }
+                    | SessionFrame::Session(SessionEvent::SessionError { .. })
+                    | SessionFrame::Presence { .. }
+            );
+        let control_bytes = if initial_control {
+            serde_json::to_vec(&envelope).map_or(0, |bytes| bytes.len())
+        } else {
+            0
+        };
+        let fits = if initial_control {
+            control_bytes > 0
+                && state.queued_controls < INITIAL_ATTACH_CONTROL_MAX_FRAMES
+                && state.queued_control_bytes.saturating_add(control_bytes)
+                    <= INITIAL_ATTACH_CONTROL_MAX_BYTES
+        } else {
+            state.queue.len() - state.queued_controls < FRAME_QUEUE_CAP
+        };
+
+        // Terminal frames use the same extra slot as a locally generated Lagged.
+        let result = if !fits && !terminal {
+            let resume_from = state
+                .last_checkpoint
+                .filter(|last| envelope.cursor.is_durably_ahead_of(last))
+                .unwrap_or(envelope.cursor);
             let marker = FrameEnvelope {
-                session_id: envelope.session_id.clone(),
-                cursor: envelope.cursor,
-                frame: SessionFrame::Lagged {
-                    resume_from: envelope.cursor,
-                },
+                session_id: envelope.session_id,
+                cursor: resume_from,
+                frame: SessionFrame::Lagged { resume_from },
             };
-            state.queue.push_back(marker);
+            state.queue.push_back(QueuedFrame { envelope: marker, control_bytes: 0 });
             state.end = Some(StreamEnd::Clean);
             Push::Closed
         } else {
-            let terminal = matches!(
-                envelope.frame,
-                SessionFrame::Lagged { .. }
-                    | SessionFrame::Revoked
-                    | SessionFrame::HostDraining { .. }
+            let approval_notice = matches!(
+                &envelope.frame,
+                SessionFrame::Session(SessionEvent::SessionError { message, .. })
+                    if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE
             );
-            state.queue.push_back(envelope);
+            if initial_control {
+                state.initial_ready |= readiness;
+                state.queued_controls += 1;
+                state.queued_control_bytes += control_bytes;
+            }
+            let cursor = envelope.cursor;
+            state.queue.push_back(QueuedFrame { envelope, control_bytes });
             if terminal {
                 state.end = Some(StreamEnd::Clean);
                 Push::Closed
+            } else if (initial_control && !readiness) || approval_notice {
+                // The roster can carry the host's head ahead of replayed state.
+                Push::Control
             } else {
+                if state.last_checkpoint.is_none_or(|last| cursor >= last) {
+                    state.last_checkpoint = Some(cursor);
+                }
                 Push::Open
             }
         };
@@ -387,7 +446,11 @@ impl Subscription {
             {
                 let mut state = lock(&self.state);
                 if let Some(frame) = state.queue.pop_front() {
-                    return Ok(Some(frame));
+                    if frame.control_bytes > 0 {
+                        state.queued_controls -= 1;
+                        state.queued_control_bytes -= frame.control_bytes;
+                    }
+                    return Ok(Some(frame.envelope));
                 }
                 match state.end.clone() {
                     Some(StreamEnd::Clean) => return Ok(None),
@@ -449,6 +512,7 @@ pub struct RemoteConnection {
     offered_direct_owner_status: bool,
     offered_onion_files: bool,
     max_message_bytes: usize,
+    driver: tokio::task::AbortHandle,
 }
 
 impl fmt::Debug for RemoteConnection {
@@ -464,6 +528,12 @@ impl RemoteConnection {
     #[must_use]
     pub fn hello_ack(&self) -> &HelloAck {
         &self.hello
+    }
+
+    /// The peer identity authenticated before the node transport upgraded.
+    #[must_use]
+    pub fn authenticated_node(&self) -> Option<&NodeId> {
+        self.authenticated_node.as_ref()
     }
 
     pub(crate) fn require_cloud_files(&self) -> Result<(), PortError> {
@@ -504,6 +574,12 @@ impl RemoteConnection {
             Some(error) => Err(error.clone()),
             None => Ok(()),
         }
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn abort_transport(&self, error: &PortError) {
+        self.shared.finish(error);
+        self.driver.abort();
     }
 
     /// Cursor to resume `session` from, if one was recorded (h19: the
@@ -590,12 +666,12 @@ impl RemoteConnection {
 
 /// Take over an upgraded client socket: start the supervisor and complete
 /// `session.hello`.
-async fn start<S>(
+pub(crate) async fn start<S>(
     ws: WebSocketStream<S>,
     options: &ConnectOptions,
     authenticated_node: Option<NodeId>,
     pinned_onion: bool,
-) -> Result<RemoteConnection, RemoteError>
+) -> Result<RemoteConnection, PortError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -607,7 +683,7 @@ where
     let offered_onion_files = pinned_onion && authenticated_node.is_some()
         && options.features.iter().any(|f| f == features::CLOUD_FILES_V1);
     let task_shared = Arc::clone(&shared);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let reader = async {
             loop {
                 let Some(item) = stream.next().await else {
@@ -682,6 +758,7 @@ where
         };
         task_shared.finish(&end);
     });
+    let supervisor = AbortOnDropHandle::new(task);
 
     let mut connection = RemoteConnection {
         shared,
@@ -698,6 +775,7 @@ where
             feature == features::DIRECT_OWNER_STATUS_V1
         }),
         max_message_bytes: limits.max_message_bytes,
+        driver: supervisor.abort_handle(),
     };
     let params = HelloParams {
         client_label: options.client_label.clone(),
@@ -709,12 +787,18 @@ where
     };
     connection.hello = connection
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)
-        .await
-        .map_err(|error| RemoteError::Connect(format!("session.hello failed: {error}")))?;
+        .await?;
     if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR {
         connection.hello.features.retain(|f| f != features::CLOUD_FILES_V1);
     }
+    // After hello the socket supervisor has the normal connection lifetime.
+    // Before then a dropped or refused attempt must tear down the transport.
+    drop(supervisor.detach());
     Ok(connection)
+}
+
+fn hello_error(error: PortError) -> RemoteError {
+    RemoteError::Connect(format!("session.hello failed: {error}"))
 }
 
 fn upgrade_error(error: UpgradeError) -> RemoteError {
@@ -762,7 +846,7 @@ where
             Some(limits.tungstenite_config()),
         )
         .await;
-        start(ws, &options, None, false).await
+        start(ws, &options, None, false).await.map_err(hello_error)
     };
     match tokio::time::timeout(limits.hello_timeout, attempt).await {
         Ok(result) => result,
@@ -868,9 +952,26 @@ pub async fn connect_node_onion_over(
     options: ConnectOptions,
     transport: &ClientOptions,
 ) -> Result<RemoteConnection, RemoteError> {
+    connect_verified_node_onion(
+        io.into_io(), expected_node, None, local, verifier, options, transport,
+    ).await
+}
+
+/// Shared authenticated Onion handshake. The caller selected the Onion locator
+/// and, when provided, the exact selected listener fingerprint.
+#[cfg(feature = "onion-files")]
+pub(crate) async fn connect_verified_node_onion(
+    io: harw_onion::OnionStream,
+    expected_node: &NodeId,
+    expected_fingerprint: Option<[u8; 32]>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+) -> Result<RemoteConnection, RemoteError> {
     let attempt = async {
         let client = NodeTransportClient::connect_over(
-            io.into_io(), local, expected_node, verifier, transport,
+            io, local, expected_node, verifier, transport,
         ).await.map_err(|error| match error {
             harw_node_transport::TransportError::Handshake(
                 harw_node_transport::HandshakeError::PeerMismatch { .. }
@@ -878,15 +979,23 @@ pub async fn connect_node_onion_over(
             ) => RemoteError::SourceIdentity,
             other => RemoteError::Connect(format!("node transport: {other}")),
         })?;
-        let binding = client.owner_process_channel_binding()
-            .ok_or(RemoteError::SourceIdentity)?;
-        if !binding.is_live() || !binding.is_dialer() || &binding.peer().node_id != expected_node
-            || !binding.verified_peer_key_fingerprint().is_some_and(|key| key != [0; 32]) {
+        let actual = verified_node_key(&client, expected_node).ok_or(RemoteError::SourceIdentity)?;
+        if expected_fingerprint.is_some_and(|expected| actual != expected) {
             return Err(RemoteError::SourceIdentity);
         }
         upgrade_authenticated_node(client, &options, true).await
     };
     bounded(options.limits.hello_timeout, attempt).await
+}
+
+/// Read the exact sealed verification result while the authenticated HTTP
+/// channel is live. A successful upgrade intentionally expires that witness.
+pub(crate) fn verified_node_key(client: &NodeTransportClient, expected: &NodeId) -> Option<[u8; 32]> {
+    let binding = client.owner_process_channel_binding()?;
+    if !binding.is_live() || !binding.is_dialer() || &binding.peer().node_id != expected {
+        return None;
+    }
+    binding.verified_peer_key_fingerprint().filter(|key| *key != [0; 32])
 }
 
 /// Shared tail of the node connects: upgrade request, response check,
@@ -901,11 +1010,30 @@ pub(crate) async fn upgrade_node(
 async fn upgrade_authenticated_node(
     client: NodeTransportClient, options: &ConnectOptions, pinned_onion: bool,
 ) -> Result<RemoteConnection, RemoteError> {
+    let (ws, node) = open_node_socket(client, options).await.map_err(|error| match error {
+        NodeUpgradeError::Wire(error) => error,
+        NodeUpgradeError::Transport(error) => upgrade_error(error),
+    })?;
+    start(ws, options, Some(node), pinned_onion).await.map_err(hello_error)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NodeUpgradeError {
+    #[error(transparent)]
+    Wire(RemoteError),
+    #[error(transparent)]
+    Transport(UpgradeError),
+}
+
+pub(crate) async fn open_node_socket(
+    client: NodeTransportClient,
+    options: &ConnectOptions,
+) -> Result<(WebSocketStream<UpgradedIo>, NodeId), NodeUpgradeError> {
     let (request, key) = upgrade::client_request("localhost")
-        .map_err(|error| RemoteError::Connect(format!("upgrade request: {error}")))?;
+        .map_err(|error| NodeUpgradeError::Wire(RemoteError::Connect(format!("upgrade request: {error}"))))?;
     let request = request.map(|_| empty_body());
-    let upgraded = client.upgrade(request).await.map_err(upgrade_error)?;
-    verify(&upgraded.response, &key)?;
+    let upgraded = client.upgrade(request).await.map_err(NodeUpgradeError::Transport)?;
+    verify(&upgraded.response, &key).map_err(NodeUpgradeError::Wire)?;
     let authenticated_node = upgraded.peer.node_id;
     let ws = WebSocketStream::from_raw_socket(
         upgraded.io,
@@ -913,7 +1041,7 @@ async fn upgrade_authenticated_node(
         Some(options.limits.tungstenite_config()),
     )
     .await;
-    start(ws, options, Some(authenticated_node), pinned_onion).await
+    Ok((ws, authenticated_node))
 }
 
 /// Bounds a node connect attempt by the hello timeout.
@@ -1066,6 +1194,131 @@ mod tests {
                 .await
                 .map_err(|error| error.to_string())?
                 .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_frame_queue_preserves_the_hosts_terminal_frame() -> Result<(), String> {
+        let session = SessionId::try_from_str("s-terminal").map_err(|error| error.to_string())?;
+        let total = u32::try_from(FRAME_QUEUE_CAP).map_err(|error| error.to_string())?;
+        for frame in [
+            SessionFrame::Revoked,
+            SessionFrame::HostDraining { retry_after_ms: 9_000 },
+            SessionFrame::Lagged { resume_from: heartbeat(&session, 17).cursor },
+        ] {
+            let sub = Subscription::new();
+            for live in 0..total {
+                assert_eq!(sub.push(heartbeat(&session, live)), Push::Open);
+            }
+            let expected = serde_json::to_value(&frame).map_err(|error| error.to_string())?;
+            let mut terminal = heartbeat(&session, total);
+            terminal.frame = frame;
+            assert_eq!(sub.push(terminal), Push::Closed);
+            for live in 0..total {
+                let queued = sub.next().await.map_err(|error| error.to_string())?;
+                assert_eq!(queued.map(|frame| frame.cursor.live), Some(live));
+            }
+            let final_frame = sub.next().await.map_err(|error| error.to_string())?
+                .ok_or("missing terminal frame")?;
+            assert_eq!(
+                serde_json::to_value(final_frame.frame).map_err(|error| error.to_string())?,
+                expected,
+            );
+            assert!(sub.next().await.map_err(|error| error.to_string())?.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_replay_keeps_pending_approval_and_initial_presence() -> Result<(), String> {
+        use harw_protocol::{ApprovalRequest, approvals::ApprovalKind};
+        use harw_types::{ApprovalId, ReviewDecision, RiskLevel, TurnId, WorkId};
+
+        let session = SessionId::try_from_str("s-attach").map_err(|error| error.to_string())?;
+        let sub = Subscription::new();
+        let total = u32::try_from(FRAME_QUEUE_CAP).map_err(|error| error.to_string())?;
+        let now = "2026-01-01T00:00:00Z".parse().map_err(|_| "fixture timestamp")?;
+        let id = ApprovalId::new();
+        let request = ApprovalRequest {
+            id: id.clone(),
+            work_id: WorkId::new(),
+            kind: ApprovalKind::DynamicTool {
+                turn_id: TurnId::new(),
+                tool_name: "ask_user".into(),
+                arguments: Value::Null,
+            },
+            summary: "Agent question".into(),
+            risk: RiskLevel::Low,
+            requested_at: now,
+            timeout_at: ApprovalRequest::default_timeout_at(now),
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        };
+        for live in 0..total {
+            assert_eq!(sub.push(heartbeat(&session, live)), Push::Open);
+        }
+        let mut approval = heartbeat(&session, total);
+        approval.frame = SessionFrame::ApprovalRequested(request);
+        assert_eq!(sub.push(approval), Push::Control);
+        let mut notice = heartbeat(&session, total);
+        notice.frame = SessionFrame::Session(SessionEvent::SessionError {
+            session_id: session.clone(),
+            message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.to_owned(),
+            retryable: true,
+        });
+        assert_eq!(sub.push(notice), Push::Control);
+        let mut presence = heartbeat(&session, total);
+        presence.frame = SessionFrame::Presence { attached: Vec::new() };
+        assert_eq!(sub.push(presence), Push::Open);
+
+        // Only the first Presence uses the attach-control budget.
+        let mut live_presence = heartbeat(&session, total);
+        live_presence.frame = SessionFrame::Presence { attached: Vec::new() };
+        assert_eq!(sub.push(live_presence), Push::Closed);
+        let next = || async { sub.next().await.map_err(|error| error.to_string()) };
+        for live in 0..total {
+            assert_eq!(next().await?.map(|frame| frame.cursor.live), Some(live));
+        }
+        assert!(matches!(next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::ApprovalRequested(request)) if request.id == id));
+        assert!(matches!(next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::Session(SessionEvent::SessionError { message, .. }))
+                if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE));
+        assert!(matches!(next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::Presence { .. })));
+        assert!(matches!(next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::Lagged { .. })));
+        assert!(next().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overflowing_on_a_durable_frame_resumes_before_its_record() -> Result<(), String> {
+        let session = SessionId::try_from_str("s-1").map_err(|error| error.to_string())?;
+        let sub = Subscription::new();
+        let total = u32::try_from(FRAME_QUEUE_CAP).map_err(|error| error.to_string())?;
+        for live in 0..total {
+            assert_eq!(sub.push(heartbeat(&session, live)), Push::Open);
+        }
+        let mut dropped = heartbeat(&session, total);
+        dropped.cursor.durable = 1;
+        assert_eq!(sub.push(dropped), Push::Closed);
+        for _ in 0..total {
+            assert!(
+                sub.next()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+            );
+        }
+        let marker = sub
+            .next()
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("no marker")?;
+        let expected = heartbeat(&session, total - 1).cursor;
+        assert!(
+            matches!(marker.frame, SessionFrame::Lagged { resume_from } if resume_from == expected)
         );
         Ok(())
     }

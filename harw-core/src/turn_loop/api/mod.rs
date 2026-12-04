@@ -11,7 +11,15 @@ pub struct TurnInput {
     /// (siehe `harw-media`). Leer = kein Bild.
     pub user_images: Vec<harw_protocol::MediaRef>,
     pub files: Vec<harw_protocol::session_wire::SessionFileRef>,
+    /// Bounded host-built file snapshot data, separate from user intent.
+    /// The history renderer treats it as untrusted; this does not authorize
+    /// filesystem access or create uploaded file references.
     pub file_context: String,
+    /// Immutable data captured by the native local producers. Hosted requests
+    /// do not deserialize into this field.
+    pub background_results: Vec<harw_types::background_result::BackgroundResult>,
+    /// An existing local session reacting only to a newly delivered result.
+    pub background_only: bool,
     /// Metadaten, die dem `TurnInputContext` mitgegeben werden.
     pub metadata: serde_json::Value,
     /// Steuerblock (Abbruch, Grenzwerte, Uhr, Zähler) dieses Turns.
@@ -29,6 +37,8 @@ impl TurnInput {
             user_images: Vec::new(),
             files: Vec::new(),
             file_context: String::new(),
+            background_results: Vec::new(),
+            background_only: false,
             metadata: serde_json::Value::Null,
             control: TurnControl::new(),
             rewind_before: None,
@@ -52,6 +62,13 @@ impl TurnInput {
         images: impl IntoIterator<Item = harw_protocol::MediaRef>,
     ) -> Self {
         self.user_images.extend(images);
+        self
+    }
+
+    /// Attach host-built file snapshot data without modifying the user text.
+    #[must_use]
+    pub fn with_file_context(mut self, file_context: String) -> Self {
+        self.file_context = file_context;
         self
     }
 

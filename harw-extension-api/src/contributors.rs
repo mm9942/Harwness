@@ -91,6 +91,10 @@ pub type ExtFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait ToolProvider: Send + Sync {
     fn tools(&self) -> Vec<ToolSpec>;
     fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>>;
+    /// A separately registered alias may inherit its original tool's activation ceiling.
+    fn activation_name(&self, _name: &ToolName) -> Option<&str> {
+        None
+    }
     /// Whether independent calls to this tool may run concurrently. Defaults
     /// to false: tool side effects are presumed non-commutative unless a
     /// provider explicitly proves otherwise.
@@ -102,6 +106,14 @@ pub trait ToolProvider: Send + Sync {
 /// Reichert Turn-Input mit Kontext an.
 pub trait ContextProvider: Send + Sync {
     fn contribute<'a>(&'a self, ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>>;
+
+    /// Complete set of possible output labels, when statically known.
+    /// The caller may skip this provider if every declared label is disabled.
+    /// None means unknown/dynamic; callers must retain the existing behavior.
+    /// Providers declaring labels must not emit anything outside this set.
+    fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
+        None
+    }
 
     /// Der Namensraum, unter dem dieser Provider Kontext liefert.
     ///
@@ -282,6 +294,18 @@ pub trait ContextProvider: Send + Sync {
 /// Lädt System-Instructions.
 pub trait InstructionsProvider: Send + Sync {
     fn load<'a>(&'a self) -> ExtFuture<'a, LoadedInstructions>;
+
+    /// Render against the actual, activation-filtered tool surface of a round.
+    /// The default preserves existing providers and their original contract.
+    fn load_for_tools<'a>(&'a self, _tools: &'a [&str]) -> ExtFuture<'a, LoadedInstructions> {
+        self.load()
+    }
+
+    /// Stable semantic fragment identity, independent of registry order.
+    /// Providers may opt in; old index-based activation remains supported.
+    fn fragment_id(&self, _index: usize) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Grobe Einordnung, welche Art von Freigabe-Entscheider ein

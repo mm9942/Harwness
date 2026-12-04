@@ -99,6 +99,7 @@
 //! # Ok::<(), harw_dod_sentinel::spool::SpoolError>(())
 //! ```
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{DirBuilder, File};
 use std::io::{self, Read};
@@ -112,8 +113,9 @@ use harw_dod_rules::finding::FindingRecord;
 use harw_dod_rules::{Finding, RuleChecked};
 use harw_dod_signals::{SecurityEvent, SecurityEvidence, SignalsError};
 use harw_fsutil::{
-    AtomicWriteOptions, EntryType, OpenMode, WalkLimits, WalkStop, open_beneath, open_dir_nofollow,
-    walk_beneath, write_atomic,
+    AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, WalkLimits, WalkStop,
+    open_beneath, open_dir_nofollow, unlink_at, walk_beneath, write_atomic,
+    write_atomic_at_with_outcome,
 };
 use harw_types::ContentDigest;
 use jiff::Timestamp;
@@ -637,6 +639,26 @@ pub fn slice_record(
     captured_at: Timestamp,
     max_record_bytes: u64,
 ) -> SpoolResult<FindingRecord> {
+    slice_record_with_trigger_coverage(
+        finding,
+        triggers,
+        context,
+        captured_at,
+        max_record_bytes,
+        false,
+    )
+}
+
+/// Preserves the collector's trigger coverage attestation only when every trigger is retained.
+/// An oversized prefix falls back to a displayable record without an enforcement origin.
+pub fn slice_record_with_trigger_coverage(
+    finding: &Finding<RuleChecked>,
+    triggers: &[SecurityEvent],
+    context: &[SecurityEvent],
+    captured_at: Timestamp,
+    max_record_bytes: u64,
+    complete: bool,
+) -> SpoolResult<FindingRecord> {
     let newest_start = context.len().saturating_sub(MAX_CONTEXT_EVENTS);
     let context = context.get(newest_start..).unwrap_or(&[]);
     let mut trigger_count = triggers.len();
@@ -651,7 +673,11 @@ pub fn slice_record(
         events.extend_from_slice(kept_context);
         let evidence = SecurityEvidence::capture(Vec::new(), events, captured_at)
             .map_err(SpoolError::Evidence)?;
-        let record = finding.record(evidence);
+        let record = if complete && trigger_count == triggers.len() {
+            finding.record_with_complete_triggers(evidence, trigger_count)
+        } else {
+            finding.record(evidence)
+        };
         let encoded = serde_json::to_vec(&record).map_err(SpoolError::Encode)?;
         let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
         if len <= max_record_bytes {
@@ -685,6 +711,7 @@ pub struct FindingSpool {
     dir: PathBuf,
     dev: u64,
     ino: u64,
+    shared_owner: Option<(u32, u32)>,
     limits: SpoolLimits,
     next_seq: AtomicU64,
     count: AtomicUsize,
@@ -759,6 +786,26 @@ impl FindingSpool {
         limits: SpoolLimits,
         consumed: Option<&SpoolCursor>,
     ) -> SpoolResult<Self> {
+        Self::open_inner(dir, limits, consumed, None)
+    }
+
+    /// Opens an existing setgid spool under the expected Sentinel owner and
+    /// dedicated Escalator read group. The writer never creates or widens it.
+    pub fn open_provisioned_shared(
+        dir: &Path,
+        limits: SpoolLimits,
+        uid: u32,
+        gid: u32,
+    ) -> SpoolResult<Self> {
+        Self::open_inner(dir, limits, None, Some((uid, gid)))
+    }
+
+    fn open_inner(
+        dir: &Path,
+        limits: SpoolLimits,
+        consumed: Option<&SpoolCursor>,
+        shared_owner: Option<(u32, u32)>,
+    ) -> SpoolResult<Self> {
         match std::fs::symlink_metadata(dir) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(SpoolError::SymlinkRejected {
@@ -771,7 +818,7 @@ impl FindingSpool {
                 });
             }
             Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if shared_owner.is_none() && err.kind() == io::ErrorKind::NotFound => {
                 match DirBuilder::new().mode(SPOOL_DIR_MODE).create(dir) {
                     Ok(()) => {}
                     // Wettlauf mit einem anderen Anleger: das folgende
@@ -789,7 +836,11 @@ impl FindingSpool {
             .metadata()
             .map_err(io_err("stat spool directory", dir))?;
         let mode = meta.mode() & 0o7777;
-        if mode & 0o002 != 0 {
+        let allowed = match shared_owner {
+            Some((uid, gid)) => meta.uid() == uid && meta.gid() == gid && mode == 0o2750,
+            None => mode & 0o002 == 0,
+        };
+        if !allowed {
             return Err(SpoolError::InsecurePermissions {
                 path: dir.to_path_buf(),
                 mode,
@@ -800,6 +851,7 @@ impl FindingSpool {
             dir: dir.to_path_buf(),
             dev: meta.dev(),
             ino: meta.ino(),
+            shared_owner,
             limits,
             next_seq: AtomicU64::new(1),
             count: AtomicUsize::new(0),
@@ -929,9 +981,11 @@ impl FindingSpool {
         }
 
         let apply = self.limits.retention_apply;
-        if apply && doomed.iter().any(|d| *d) {
-            self.verified_dir()?;
-        }
+        let removal_directory = if apply && doomed.iter().any(|d| *d) {
+            Some(self.verified_dir()?)
+        } else {
+            None
+        };
         for (item, doom) in items.iter().zip(&doomed) {
             let keep = |report: &mut SweepReport| {
                 report.kept += 1;
@@ -952,8 +1006,13 @@ impl FindingSpool {
                 keep(&mut report);
                 continue;
             }
-            let path = self.dir.join(item.id.file_name());
-            match std::fs::remove_file(&path) {
+            let name = item.id.file_name();
+            let path = self.dir.join(&name);
+            let removed = match (self.shared_owner, &removal_directory) {
+                (Some(_), Some(dir)) => unlink_at(dir.as_fd(), Path::new(&name)),
+                _ => std::fs::remove_file(&path),
+            };
+            match removed {
                 Ok(()) => {
                     report.removed += 1;
                     report.removed_bytes = report.removed_bytes.saturating_add(item.size);
@@ -1046,6 +1105,14 @@ impl FindingSpool {
     /// Threadsicher innerhalb eines Prozesses; siehe Moduldoku für mehrere
     /// Prozesse.
     pub fn put(&self, record: &FindingRecord) -> SpoolResult<SpoolId> {
+        if self.shared_owner.is_some() && record.complete_trigger_origin().is_none() {
+            return Err(io_err("write shared spool record", &self.dir)(
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "complete trigger origin required",
+                ),
+            ));
+        }
         let bytes = serde_json::to_vec(record).map_err(SpoolError::Encode)?;
         let len = bytes.len() as u64;
         if len > self.limits.max_record_bytes {
@@ -1069,7 +1136,7 @@ impl FindingSpool {
             }
         }
 
-        self.verified_dir()?;
+        let directory = self.verified_dir()?;
         // Compare-and-swap von Hand: `fetch_update` ist auf der aktuellen
         // Toolchain veraltet, das neue `try_update` erst ab Rust 1.95 stabil —
         // die MSRV des Projekts ist 1.85. Ein Überlauf beendet die Vergabe
@@ -1095,19 +1162,30 @@ impl FindingSpool {
             seq,
             digest: record.digest(),
         };
-        let path = self.dir.join(id.file_name());
+        let name = id.file_name();
+        let path = self.dir.join(&name);
         match std::fs::symlink_metadata(&path) {
             Ok(_) => return Err(SpoolError::IdCollision { id }),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(io_err("inspect spool record", &path)(err)),
         }
-        write_atomic(
-            &path,
-            &bytes,
-            AtomicWriteOptions::with_mode(RECORD_FILE_MODE),
-        )
-        .map_err(io_err("write spool record", &path))?;
-        self.count.fetch_add(1, Ordering::SeqCst);
+        let options = AtomicWriteOptions::with_mode(RECORD_FILE_MODE);
+        if self.shared_owner.is_some() {
+            let outcome =
+                write_atomic_at_with_outcome(directory.as_fd(), OsStr::new(&name), &bytes, options)
+                    .map_err(io_err("write shared spool record", &path))?;
+            self.count.fetch_add(1, Ordering::SeqCst);
+            match outcome {
+                AtomicWriteOutcome::Committed => {}
+                AtomicWriteOutcome::DurabilityUncertain(error) => {
+                    return Err(io_err("sync shared spool record", &path)(error));
+                }
+            }
+            self.verified_dir()?;
+        } else {
+            write_atomic(&path, &bytes, options).map_err(io_err("write spool record", &path))?;
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(id)
     }
 
@@ -1215,6 +1293,15 @@ impl FindingSpool {
                 path: self.dir.clone(),
             });
         }
+        if let Some((uid, gid)) = self.shared_owner {
+            let mode = meta.mode() & 0o7777;
+            if meta.uid() != uid || meta.gid() != gid || mode != 0o2750 {
+                return Err(SpoolError::InsecurePermissions {
+                    path: self.dir.clone(),
+                    mode,
+                });
+            }
+        }
         Ok(handle)
     }
 
@@ -1280,30 +1367,117 @@ impl FindingSpool {
         if !meta.is_file() {
             return Err(SpoolError::NotARegularFile { id: id.clone() });
         }
-        let limit = self.limits.max_record_bytes;
-        if meta.len() > limit {
-            return Err(SpoolError::RecordTooLarge {
-                len: meta.len(),
-                limit,
+        decode_record(file, &meta, self.limits.max_record_bytes, id, &path)
+    }
+}
+
+fn decode_record(
+    file: File,
+    meta: &std::fs::Metadata,
+    limit: u64,
+    id: &SpoolId,
+    path: &Path,
+) -> SpoolResult<Option<FindingRecord>> {
+    if meta.len() > limit {
+        return Err(SpoolError::RecordTooLarge {
+            len: meta.len(),
+            limit,
+        });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_err("read spool record", path))?;
+    let read = bytes.len() as u64;
+    if read > limit {
+        return Err(SpoolError::RecordTooLarge { len: read, limit });
+    }
+    let record: FindingRecord =
+        serde_json::from_slice(&bytes).map_err(|source| SpoolError::Decode {
+            id: id.clone(),
+            source,
+        })?;
+    if record.digest() != id.digest {
+        return Err(SpoolError::DigestMismatch { id: id.clone() });
+    }
+    Ok(Some(record))
+}
+
+/// Reader-only admission for the independent Escalator, bound to the provisioned
+/// Sentinel UID and dedicated group. It has no create, sweep or write methods.
+pub struct VerifiedSpoolReader {
+    path: PathBuf,
+    directory: File,
+    uid: u32,
+    gid: u32,
+}
+
+impl VerifiedSpoolReader {
+    /// Pin the group-readable spool directory. A missing directory is an error.
+    pub fn open(path: &Path, uid: u32, gid: u32) -> SpoolResult<Self> {
+        let directory =
+            File::from(open_dir_nofollow(path).map_err(io_err("open Escalator spool", path))?);
+        let reader = Self {
+            path: path.to_owned(),
+            directory,
+            uid,
+            gid,
+        };
+        reader.confirm()?;
+        Ok(reader)
+    }
+
+    /// Read and verify the exact canonical spool ID from the pinned directory.
+    pub fn get(&self, id: &SpoolId) -> SpoolResult<Option<FindingRecord>> {
+        self.confirm()?;
+        let name = id.file_name();
+        let path = self.path.join(&name);
+        let file = match open_beneath(
+            self.directory.as_fd(),
+            Path::new(&name),
+            OpenMode::read_only(),
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_err("open Escalator spool record", &path)(error)),
+        };
+        let meta = file
+            .metadata()
+            .map_err(io_err("stat Escalator spool record", &path))?;
+        let mode = meta.mode() & 0o7777;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != self.uid
+            || meta.gid() != self.gid
+            || mode != RECORD_FILE_MODE
+        {
+            return Err(SpoolError::InsecurePermissions { path, mode });
+        }
+        let record = decode_record(file, &meta, MAX_SLICE_RECORD_BYTES, id, &path)?;
+        self.confirm()?;
+        Ok(record)
+    }
+
+    fn confirm(&self) -> SpoolResult<()> {
+        let pinned = self
+            .directory
+            .metadata()
+            .map_err(io_err("stat pinned Escalator spool", &self.path))?;
+        let current = std::fs::symlink_metadata(&self.path)
+            .map_err(io_err("stat current Escalator spool", &self.path))?;
+        if !current.is_dir() || (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(SpoolError::DirectoryReplaced {
+                path: self.path.clone(),
             });
         }
-        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(io_err("read spool record", &path))?;
-        let read = bytes.len() as u64;
-        if read > limit {
-            return Err(SpoolError::RecordTooLarge { len: read, limit });
+        let mode = pinned.mode() & 0o7777;
+        if pinned.uid() != self.uid || pinned.gid() != self.gid || mode != 0o2750 {
+            return Err(SpoolError::InsecurePermissions {
+                path: self.path.clone(),
+                mode,
+            });
         }
-        let record: FindingRecord =
-            serde_json::from_slice(&bytes).map_err(|source| SpoolError::Decode {
-                id: id.clone(),
-                source,
-            })?;
-        if record.digest() != id.digest {
-            return Err(SpoolError::DigestMismatch { id: id.clone() });
-        }
-        Ok(Some(record))
+        Ok(())
     }
 }
 
@@ -1383,6 +1557,28 @@ mod tests {
         assert_eq!(id.digest(), record.digest());
         let back = spool.get(&id).map_err(ctx("get succeeds"))?;
         assert_eq!(back, Some(record));
+        Ok(())
+    }
+
+    #[test]
+    fn privileged_reader_refuses_writable_records_and_spool_replacement() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("fixture root"))?;
+        let path = spool_dir(&root);
+        let spool = FindingSpool::open(&path).map_err(ctx("writer"))?;
+        let id = spool.put(&one_record()?).map_err(ctx("record"))?;
+        let metadata = std::fs::metadata(&path).map_err(ctx("directory metadata"))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2750))
+            .map_err(ctx("provision dedicated reader group"))?;
+        let reader = VerifiedSpoolReader::open(&path, metadata.uid(), metadata.gid())
+            .map_err(ctx("pin reader"))?;
+        assert!(reader.get(&id).map_err(ctx("trusted read"))?.is_some());
+        let file = path.join(id.file_name());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o660))
+            .map_err(ctx("make record group-writable"))?;
+        assert!(reader.get(&id).is_err());
+        std::fs::rename(&path, root.path().join("old")).map_err(ctx("replace directory"))?;
+        std::fs::create_dir(&path).map_err(ctx("create replacement"))?;
+        assert!(reader.get(&id).is_err());
         Ok(())
     }
 
@@ -1997,6 +2193,54 @@ mod tests {
     fn encoded_len(record: &FindingRecord) -> TestResult<u64> {
         let bytes = serde_json::to_vec(record).map_err(ctx("record encodes"))?;
         u64::try_from(bytes.len()).map_err(ctx("length fits u64"))
+    }
+
+    #[test]
+    fn test_complete_origin_requires_all_triggers_to_survive_spool_bounding() -> TestResult {
+        use harw_dod_signals::Actor;
+        let finding = one_finding()?;
+        let mut event = write_event(1, 40_000);
+        event.actor = Some(Actor {
+            uid: 1000,
+            auid: None,
+            cgroup: Actor::raw_cgroup(42),
+            process: None,
+        });
+        let bounds = |triggers: &[SecurityEvent], complete| {
+            slice_record_with_trigger_coverage(
+                &finding,
+                triggers,
+                &[write_event(2, 40_000)],
+                Timestamp::UNIX_EPOCH,
+                MAX_SLICE_RECORD_BYTES,
+                complete,
+            )
+            .map_err(ctx("slice fits"))
+        };
+        let full = bounds(std::slice::from_ref(&event), true)?;
+        assert_eq!(
+            full.complete_trigger_origin().map(|origin| origin.cgroup_kid()),
+            Some(42)
+        );
+        assert_eq!(full.evidence().events.len(), 1);
+        let json = serde_json::to_value(&full).map_err(ctx("encode V2"))?;
+        let roundtrip: FindingRecord =
+            serde_json::from_value(json.clone()).map_err(ctx("decode V2"))?;
+        assert_eq!(roundtrip, full);
+        let mut tampered = json;
+        tampered["trigger_origin"]["cgroup_kid"] = 77.into();
+        assert!(serde_json::from_value::<FindingRecord>(tampered).is_err());
+        assert!(
+            bounds(std::slice::from_ref(&event), false)?
+                .complete_trigger_origin()
+                .is_none()
+        );
+        assert!(
+            bounds(&[event.clone(), event], true)?
+                .complete_trigger_origin()
+                .is_none()
+        );
+        Ok(())
     }
 
     /// PL-100 WP0.12: bei vollem Ring bleibt der Record unter 64 KiB, trägt

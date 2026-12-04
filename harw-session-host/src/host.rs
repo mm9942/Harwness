@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::methods::{
     METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
     METHOD_JOBS_RETRY, METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
@@ -62,20 +63,20 @@ use harw_protocol::{
 use harw_session_store::{
     HolderKind, LastOrigin, SessionLease, SessionStoreError, TitleSource, TranscriptStore, meta, peek_holder,
 };
-use harw_types::{DeviceId, SessionId, TenantId};
+use harw_types::{APPROVAL_TIMEOUT_REASON, ApprovalId, DeviceId, ReviewDecision, SessionId, TenantId};
 use harw_protocol::session_wire::{
     ARCHIVE_CHECKPOINT_WIRE_MINOR, ArchiveCheckpointDescribeV1, ArchiveCheckpointInfoV1,
     ArchiveCheckpointIssueV1, ArchiveCheckpointPageV1, ArchiveCheckpointPreviousV1,
     ArchiveCheckpointRowsV1, ArchiveRetainedRevisionV1, ForkInclusiveV1,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use harw_protocol::cloud_library::{
     CLOUD_LIBRARY_WIRE_MINOR, CloudLibraryCommandV1, CloudLibraryReplyV1,
 };
 use crate::cloud_library::{self, CloudLibrary};
 use crate::agents::{AgentRegistry, rights_of};
-use crate::approvals::{ApprovalBackend, ResolveOutcome};
+use crate::approvals::{ApprovalBackend, ApprovalReplay, ResolveOutcome, same_approval};
 use crate::arbiter::{Arbiter, ArbiterLimits};
 use crate::driver::{
     DriverEvent, EventSink, MAX_NOTICE_CHARS, Setting, TurnDriver, TurnInput, TurnOutcome,
@@ -163,6 +164,12 @@ const HOST_FEATURES: &[&str] = &[
     features::EXACT_REWIND_RECEIPT_V1,
     features::EXACT_TURN_INTERRUPT_V1,
     features::CLOUD_FILES_V1,
+    features::DOD_READ_V1,
+    features::DOD_VERDICTS_V1,
+    features::DOD_FEED_V1,
+    features::DOD_INBOX_V1,
+    features::DOD_ANSWER_V1,
+    features::DOD_ANSWER_RECEIPT_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
@@ -225,6 +232,10 @@ struct SlotState {
     pending_settings: Vec<Setting>,
     /// A turn is parked on an approval.
     parked: bool,
+    /// The exact request emitted by the current driver leg.
+    driver_approval: Option<ApprovalRequest>,
+    /// Dropped when the exact request resolves or the slot closes.
+    approval_deadline: Option<oneshot::Sender<()>>,
     /// Profile session read without a hosted record: `record` is a
     /// synthetic in-memory view and is never saved.
     ephemeral: bool,
@@ -249,6 +260,8 @@ impl SlotState {
             cancel: None,
             pending_settings: Vec::new(),
             parked: false,
+            driver_approval: None,
+            approval_deadline: None,
             ephemeral,
             lease: None,
             driver_head: None,
@@ -282,6 +295,7 @@ struct HostInner {
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
     cloud_library: std::sync::OnceLock<Arc<CloudLibrary>>,
+    dod_read: std::sync::OnceLock<crate::dod_read::DodReadService>,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     revoked_devices: Mutex<HashSet<DeviceId>>,
     revoked_connections: Mutex<HashSet<ConnectionId>>,
@@ -396,6 +410,7 @@ impl SessionHost {
                 #[cfg(all(target_os = "linux", feature = "onion-files"))]
                 cloud_files: std::sync::OnceLock::new(),
                 cloud_library: std::sync::OnceLock::new(),
+                dod_read: std::sync::OnceLock::new(),
                 slots: Mutex::new(HashMap::new()),
                 revoked_devices: Mutex::new(HashSet::new()),
                 revoked_connections: Mutex::new(HashSet::new()),
@@ -549,6 +564,8 @@ impl SessionHost {
             return Err(HostError::Denied("host is draining".into()));
         }
         if let Some(agent) = &identity.agent {
+            #[cfg(feature = "read-only-workspace-tools")]
+            self.inner.tools.check_read_only_agent(&identity)?;
             self.inner
                 .check_agent_registration(agent, identity.tenant.as_ref())?;
         }
@@ -571,6 +588,8 @@ impl SessionHost {
             host: Arc::clone(&self.inner),
             identity,
             granted: Mutex::new(None),
+            #[cfg(feature = "read-only-workspace-tools")]
+            workspace_tool_transport_retired: AtomicBool::new(false),
             wire_minor: AtomicU32::new(0),
             projects: AtomicBool::new(false),
             manage: AtomicBool::new(false),
@@ -594,6 +613,13 @@ impl SessionHost {
             #[cfg(all(target_os = "linux", feature = "onion-files"))]
             files_session: None,
             cloud_files: AtomicBool::new(false),
+            dod_read_negotiated: AtomicBool::new(false),
+            dod_verdicts_negotiated: AtomicBool::new(false),
+            dod_feed_negotiated: AtomicBool::new(false),
+            dod_inbox_negotiated: AtomicBool::new(false),
+            dod_answer_negotiated: AtomicBool::new(false),
+            dod_receipt_negotiated: AtomicBool::new(false),
+            dod_read_current: None,
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
             direct_owner_status: None,
@@ -1615,8 +1641,7 @@ impl EventSink for SlotSink {
                 },
             ),
             DriverEvent::ApprovalRequested(request) => {
-                state.set_state(HostedState::WaitingForApproval);
-                state.publish(id, SessionFrame::ApprovalRequested(request));
+                state.driver_approval = Some(request);
             }
         }
     }
@@ -1702,7 +1727,7 @@ const INTERRUPTED_DENIED: &str = "session interrupted by a host restart; session
 
 /// Apply a turn outcome. Returns `true` when the pump should continue with
 /// the next queued input.
-fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
+fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> bool {
     let Ok(mut state) = slot.lock() else {
         return false;
     };
@@ -1710,18 +1735,24 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
         state.durable_head = head;
     }
     state.cancel = None;
+    state.approval_deadline = None;
     // The driver's state now reflects the transcript up to here (head check
     // before the next leased turn).
     state.driver_head = Some(state.durable_head);
     match outcome {
-        TurnOutcome::AwaitingApproval => {
+        TurnOutcome::AwaitingApproval if !state.record.state.is_terminal() => {
             // The lease stays through the approval pause (plan §3.5).
             state.parked = true;
             state.set_state(HostedState::WaitingForApproval);
             host.save(&mut state);
+            if let Some(request) = state.driver_approval.clone() {
+                state.publish(&slot.id, SessionFrame::ApprovalRequested(request.clone()));
+                state.approval_deadline = Some(schedule_approval_deadline(host, slot, request));
+            }
             false
         }
-        TurnOutcome::Completed
+        TurnOutcome::AwaitingApproval
+        | TurnOutcome::Completed
         | TurnOutcome::Interrupted
         | TurnOutcome::Failed(_)
         | TurnOutcome::FailedWith { .. } => {
@@ -1746,6 +1777,7 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
                 );
             }
             state.parked = false;
+            state.driver_approval = None;
             state.arbiter.finish();
             state.ring.end_turn();
             let closed = state.record.state.is_terminal();
@@ -1767,15 +1799,88 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
     }
 }
 
+/// Schedule only the request advertised by a completed parking transition.
+/// The task does not retain the host or session while waiting.
+fn schedule_approval_deadline(
+    host: &Arc<HostInner>,
+    slot: &Arc<Slot>,
+    request: ApprovalRequest,
+) -> oneshot::Sender<()> {
+    let (cancel, mut retired) = oneshot::channel();
+    let host = Arc::downgrade(host);
+    let slot = Arc::downgrade(slot);
+    tokio::spawn(async move {
+        let remaining = || Duration::try_from(
+            request.timeout_at.duration_since(jiff::Timestamp::now()),
+        ).unwrap_or_default();
+        let mut delay = remaining();
+        let mut retry = Duration::from_secs(1);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut retired => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+            let now = jiff::Timestamp::now();
+            if !request.is_expired(now) {
+                delay = remaining();
+                continue;
+            }
+            let (Some(host), Some(slot)) = (host.upgrade(), slot.upgrade()) else { return };
+            match expire_parked_approval(&host, &slot, &request, now) {
+                Ok(true) => {
+                    resume_parked(host, slot, request.id);
+                    return;
+                }
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(%error, session = %slot.id.as_str(), "could not record hosted approval timeout");
+                    delay = retry;
+                    retry = (retry * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+    });
+    cancel
+}
+
+fn expire_parked_approval(
+    host: &HostInner,
+    slot: &Slot,
+    request: &ApprovalRequest,
+    now: jiff::Timestamp,
+) -> Result<bool, HostError> {
+    let mut state = slot.lock()?;
+    if !state.parked || state.approval_deadline.is_none()
+        || state.record.state.is_terminal() || host.is_draining()
+        || !state.driver_approval.as_ref().is_some_and(|pending| same_approval(pending, request))
+        || !host.approvals.expire(&slot.id, request, now)?
+    {
+        return Ok(false);
+    }
+    state.approval_deadline = None;
+    state.publish(&slot.id, SessionFrame::ApprovalResolved {
+        request_id: request.id.clone(),
+        decision: ReviewDecision::Rejected,
+        by: "approval timeout".into(),
+    });
+    Ok(true)
+}
+
 /// Resume a parked turn after its approval was resolved.
-fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>) {
+fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>, request_id: ApprovalId) {
     tokio::spawn(async move {
         let cancel_rx = {
             let Ok(mut state) = slot.lock() else { return };
-            if !state.parked {
+            if !state.parked
+                || state.record.state.is_terminal()
+                || !state.driver_approval.as_ref().is_some_and(|request| request.id == request_id)
+            {
                 return;
             }
             state.parked = false;
+            state.driver_approval = None;
+            state.approval_deadline = None;
             let (cancel_tx, cancel_rx) = watch::channel(false);
             state.cancel = Some(cancel_tx);
             state.set_state(HostedState::Running);
@@ -1850,6 +1955,8 @@ pub struct HostConnection {
     host: Arc<HostInner>,
     identity: ClientIdentity,
     granted: Mutex<Option<ClientCaps>>,
+    #[cfg(feature = "read-only-workspace-tools")]
+    workspace_tool_transport_retired: AtomicBool,
     /// Negotiated wire minor (0 before hello).
     wire_minor: AtomicU32,
     /// Feature `projects` was granted at hello.
@@ -1879,6 +1986,13 @@ pub struct HostConnection {
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
     files_session: Option<FilesSession>,
     cloud_files: AtomicBool,
+    dod_read_negotiated: AtomicBool,
+    dod_verdicts_negotiated: AtomicBool,
+    dod_feed_negotiated: AtomicBool,
+    dod_inbox_negotiated: AtomicBool,
+    dod_answer_negotiated: AtomicBool,
+    dod_receipt_negotiated: AtomicBool,
+    dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
     direct_owner_status: Option<owner_relay::DirectOwnerStatus>,
@@ -1931,9 +2045,29 @@ impl HostConnection {
         &self.identity
     }
 
+    /// Recheck this admitted identity against connection and device revocation.
+    /// Separate application routes must also apply their own grants.
+    #[must_use]
+    pub fn identity_is_current(&self) -> bool {
+        #[cfg(feature = "read-only-workspace-tools")]
+        if self.workspace_tool_transport_retired.load(Ordering::Acquire) {
+            return false;
+        }
+        !self.host.is_revoked(&self.identity)
+    }
+
+    /// Retire the exact read-only agent socket and cancel its admitted calls.
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub fn retire_workspace_tool_transport(&self) {
+        if self.identity.agent.is_some() && self.host.tools.read_only_workspace_scope().is_some() {
+            self.workspace_tool_transport_retired.store(true, Ordering::Release);
+            self.host.tools.cancel_connection(self.identity.connection, "workspace tool transport retired");
+        }
+    }
+
     /// Caps granted at hello; hello is required before anything else.
     fn granted(&self) -> Result<ClientCaps, HostError> {
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         self.granted
@@ -2021,6 +2155,42 @@ impl HostConnection {
         let tenant = slot.lock()?.record.tenant.clone();
         admit(&self.identity, granted, tenant.as_ref(), need)?;
         Ok(slot)
+    }
+
+    /// Bind an explicit DoD read grant only on a verified accepted Onion stream.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn bind_dod_read(&mut self, _ingress: &harw_onion::AcceptedOnionIngress,
+        current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        if self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity)) && current() {
+            self.dod_read_current = Some(current);
+        }
+    }
+
+    fn dod_read_admitted(&self) -> bool {
+        self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity))
+            && self.dod_read_current.as_ref().is_some_and(|current| current())
+    }
+
+    fn dod_answer_authority(&self) -> Result<(&crate::dod_read::DodAnswerService, crate::dod_read::DodAuthority), PortError> {
+        let caps = self.granted()?;
+        if !caps.observe || !self.dod_read_admitted()
+            || !self.dod_read_negotiated.load(Ordering::Acquire)
+            || !self.dod_inbox_negotiated.load(Ordering::Acquire)
+            || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
+            return Err(PortError::Denied("DoD answer unavailable".into()));
+        }
+        let service = self.host.dod_read.get().and_then(|service| service.answer.as_ref())
+            .ok_or_else(|| PortError::Denied("DoD answer unavailable".into()))?;
+        if !service.grant.admits(&self.identity) { return Err(PortError::Revoked); }
+        let mapper = self.dod_read_current.as_ref().cloned().ok_or(PortError::Revoked)?;
+        let host = Arc::clone(&self.host);
+        let identity = self.identity.clone();
+        let current = Arc::new(move || {
+            !host.is_draining() && !host.is_revoked(&identity) && mapper()
+                && host.dod_read.get().and_then(|service| service.answer.as_ref())
+                    .is_some_and(|service| service.grant.admits(&identity))
+        });
+        Ok((service, current))
     }
 
     /// Bind only the session derived from this exact accepted Onion stream.
@@ -2129,7 +2299,7 @@ impl HostConnection {
 
     fn hello_sync(&self, params: HelloParams) -> Result<HelloAck, HostError> {
         self.identity.validate()?;
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         let mut granted = self
@@ -2234,6 +2404,24 @@ impl HostConnection {
                         && caps.observe && self.host.direct_owner_placement.get().is_none()
                         && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::is_live)
                         && self.host.user_memberships.get().is_some(),
+                    features::DOD_READ_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
+                        && caps.observe && self.dod_read_admitted(),
+                    features::DOD_VERDICTS_V1 | features::DOD_FEED_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
+                        && caps.observe && self.dod_read_admitted()
+                        && params.features.iter().any(|name| name == features::DOD_READ_V1),
+                    features::DOD_INBOX_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
+                        && caps.observe && self.dod_read_admitted()
+                        && self.host.dod_read.get().is_some_and(|service| service.inbox)
+                        && params.features.iter().any(|name| name == features::DOD_READ_V1),
+                    features::DOD_ANSWER_V1 | features::DOD_ANSWER_RECEIPT_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
+                        && caps.observe && self.dod_read_admitted()
+                        && self.host.dod_read.get().and_then(|service| service.answer.as_ref())
+                            .is_some_and(|service| service.grant.admits(&self.identity)
+                                && (feature.as_str() == features::DOD_ANSWER_V1
+                                    || (service.receipt.is_some()
+                                        && params.features.iter().any(|name| name == features::DOD_ANSWER_V1))))
+                        && params.features.iter().any(|name| name == features::DOD_READ_V1)
+                        && params.features.iter().any(|name| name == features::DOD_INBOX_V1),
                     features::CLOUD_FILES_V1 => wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
                         && self.cloud_files_admitted(),
                     features::CLOUD_LIBRARY_V1 => wire_minor >= CLOUD_LIBRARY_WIRE_MINOR
@@ -2319,6 +2507,18 @@ impl HostConnection {
             .any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1), Ordering::SeqCst);
         self.manual_cloud_work.store(granted_features.iter()
             .any(|feature| feature == features::MANUAL_CLOUD_WORK_V1), Ordering::SeqCst);
+        self.dod_read_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_READ_V1), Ordering::Release);
+        self.dod_verdicts_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_VERDICTS_V1), Ordering::Release);
+        self.dod_feed_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_FEED_V1), Ordering::Release);
+        self.dod_inbox_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_INBOX_V1), Ordering::Release);
+        self.dod_answer_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_ANSWER_V1), Ordering::Release);
+        self.dod_receipt_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_ANSWER_RECEIPT_V1), Ordering::Release);
         self.cloud_files.store(granted_features.iter()
             .any(|feature| feature == features::CLOUD_FILES_V1), Ordering::SeqCst);
         self.cloud_library.store(granted_features.iter()
@@ -2460,8 +2660,8 @@ impl HostConnection {
         state.durable_head = head;
         let (queue, stream) = attachment(slot.id.clone(), params.profile, self.host.config.queue);
 
-        // Durable replay, at most half a queue so the stream starts healthy;
-        // the rest arrives through `Lagged` + re-attach from the cursor.
+        // Bound both the durable replay records and their serialized bytes.
+        // The remainder arrives through `Lagged` and re-attach at the cursor.
         // h19: `params.from` comes from the client's recorded resume cursor
         // (`ResumeCursors`, see harw-session-remote reconnect.rs) — the
         // client never fabricates a cursor. A generation change forces a
@@ -2480,15 +2680,18 @@ impl HostConnection {
             durable: start,
             live: 0,
         };
-        if resync {
-            queue.push(FrameEnvelope {
+        let no_room = || HostError::Busy("session attachment exceeds the configured delivery budget".into());
+        if resync
+            && !queue.try_attach([FrameEnvelope {
                 session_id: slot.id.clone(),
                 cursor: replay_from,
                 frame: SessionFrame::Resync {
                     reason: "transcript generation or history changed".into(),
                     head: state.head_cursor(),
                 },
-            });
+            }])
+        {
+            return Err(no_room());
         }
         let page = replay_page(
             self.host.transcripts.as_ref(),
@@ -2497,146 +2700,169 @@ impl HostConnection {
             start,
             budget,
         )?;
-        let last_visible = page
-            .frames
-            .last()
-            .map_or(start, |frame| frame.cursor.durable);
-        for frame in page.frames {
-            queue.push(frame);
-        }
-        if page.next_sequence < head {
-            let resume_from = Cursor {
-                generation,
-                durable: page.next_sequence,
-                live: 0,
-            };
-            if page.next_sequence > last_visible {
-                // A cursor is acknowledged by applying a frame, not by
-                // reading Lagged. Checkpoint hidden records on the wire so
-                // conservative clients can advance without skipping a visible item.
-                queue.push(FrameEnvelope {
-                    session_id: slot.id.clone(),
-                    cursor: resume_from,
-                    frame: SessionFrame::Heartbeat,
-                });
+        let mut next_sequence = page.next_sequence.min(head);
+        let mut last_visible = start;
+        for frame in page.frames.into_iter().take_while(|frame| frame.cursor.durable <= head) {
+            let after = frame.cursor.durable;
+            if !queue.try_attach([frame]) {
+                next_sequence = after.saturating_sub(1);
+                break;
             }
-            // Finish this replay page. A later Presence push must not evict
-            // the checkpoint (or an item) before the client receives it.
-            queue.close(Some(FrameEnvelope {
-                session_id: slot.id.clone(),
-                cursor: resume_from,
-                frame: SessionFrame::Lagged { resume_from },
-            }));
-        } else {
-            // Pending approvals come from the approval store, never from the
-            // transcript (PL-65 §3.4 step 3).
-            for request in self.host.approvals.pending(&slot.id)? {
-                queue.push(FrameEnvelope {
-                    session_id: slot.id.clone(),
-                    cursor: state.head_cursor(),
-                    frame: SessionFrame::ApprovalRequested(request),
-                });
-            }
-            // Live tail of the running turn.
-            let live_from = params
-                .from
-                .filter(|c| c.generation == generation)
-                .map(|c| c.live);
-            if let Some(turn_id) = state.ring.active_turn().cloned() {
-                match live_from.and_then(|live| state.ring.since(live)) {
-                    Some(frames) => {
-                        for (live, frame) in frames {
-                            queue.push(FrameEnvelope {
-                                session_id: slot.id.clone(),
-                                cursor: Cursor {
-                                    generation,
-                                    durable: head,
-                                    live,
-                                },
-                                frame,
-                            });
-                        }
-                    }
-                    None => {
-                        let mut frame = state.ring.snapshot().unwrap_or(SessionFrame::Snapshot {
-                            turn_id,
-                            assistant_text: String::new(),
-                            reasoning_collapsed: false,
-                            reasoning_text: None,
-                        });
-                        if params.profile == StreamProfile::Compact
-                            && let SessionFrame::Snapshot { reasoning_text, .. } = &mut frame
-                        {
-                            *reasoning_text = None;
-                        }
-                        queue.push(FrameEnvelope {
-                            session_id: slot.id.clone(),
-                            cursor: state.head_cursor(),
-                            frame,
-                        });
-                    }
-                }
-            }
+            last_visible = after;
         }
-
-        if state.record.state == HostedState::Interrupted {
-            // The host restarted while a turn was in flight: tell the
-            // attaching client why submits are refused and how to continue.
-            queue.push(FrameEnvelope {
-                session_id: slot.id.clone(),
-                cursor: state.head_cursor(),
-                frame: SessionFrame::Session(SessionEvent::SessionError {
-                    session_id: slot.id.clone(),
-                    message: INTERRUPTED_NOTICE.to_owned(),
-                    retryable: true,
-                }),
-            });
-        }
-
+        let complete = next_sequence == head;
+        let connection = self.identity.connection;
+        let projects = self.has_projects();
         let presence = PresenceEntry {
             label: self.identity.label.clone(),
             device: self.identity.device.clone(),
             caps: granted,
             since: jiff::Timestamp::now(),
         };
+        let control = |frame| FrameEnvelope {
+            session_id: slot.id.clone(),
+            cursor: state.head_cursor(),
+            frame,
+        };
+        let presence_frame = if !complete {
+            let mut resume_from = Cursor {
+                generation,
+                durable: next_sequence,
+                live: 0,
+            };
+            if next_sequence > last_visible
+                && !queue.try_attach([FrameEnvelope {
+                    session_id: slot.id.clone(),
+                    cursor: resume_from,
+                    frame: SessionFrame::Heartbeat,
+                }])
+            {
+                // Lagged alone does not acknowledge hidden records.
+                resume_from.durable = last_visible;
+            }
+            if resume_from.durable <= start {
+                return Err(no_room());
+            }
+            // Presence signals the end of replay, so only the last page
+            // sends it and the authoritative attachment controls.
+            queue.close(Some(FrameEnvelope {
+                session_id: slot.id.clone(),
+                cursor: resume_from,
+                frame: SessionFrame::Lagged { resume_from },
+            }));
+            None
+        } else {
+            // Pending approvals come from the approval store, never from the
+            // transcript (PL-65 §3.4 step 3).
+            let replay = self.host.approvals.pending_for_attachment(&slot.id).unwrap_or_else(|error| {
+                tracing::debug!(session = %slot.id, %error, "approval store could not be replayed");
+                ApprovalReplay { incomplete: true, ..ApprovalReplay::default() }
+            });
+            let pending = replay.requests.into_iter().filter(|request| {
+                !state.arbiter.is_running()
+                    || (state.parked && state.driver_approval.as_ref().is_some_and(|active| active.id == request.id))
+                    || self.host.tools.is_approval_waiting(&request.id)
+            }).map(|request| control(SessionFrame::ApprovalRequested(request)));
+            let replay_frames = queue.len();
+            let live_from = params
+                .from
+                .filter(|c| c.generation == generation)
+                .map(|c| c.live);
+            if let Some(turn_id) = state.ring.active_turn().cloned() {
+                let resumed = live_from.and_then(|live| state.ring.since(live)).is_some_and(|frames| {
+                    queue.try_attach(frames.into_iter().map(|(live, frame)| FrameEnvelope {
+                        session_id: slot.id.clone(),
+                        cursor: Cursor { generation, durable: head, live },
+                        frame,
+                    }))
+                });
+                if !resumed {
+                    let mut frame = state.ring.snapshot().unwrap_or(SessionFrame::Snapshot {
+                        turn_id,
+                        assistant_text: String::new(),
+                        reasoning_collapsed: false,
+                        reasoning_text: None,
+                    });
+                    if params.profile == StreamProfile::Compact
+                        && let SessionFrame::Snapshot { reasoning_text, .. } = &mut frame
+                    {
+                        *reasoning_text = None;
+                    }
+                    if queue.try_attach([control(frame)]) {
+                        // These redacted observations share the authenticated
+                        // snapshot cursor and never advance the live replay head.
+                        for frame in state.ring.snapshot_context() {
+                            let _ = queue.try_attach([control(frame)]);
+                        }
+                    }
+                }
+            }
+            let mut trailing = Vec::new();
+            if state.record.state == HostedState::Interrupted {
+                trailing.push(control(SessionFrame::Session(SessionEvent::SessionError {
+                    session_id: slot.id.clone(),
+                    message: INTERRUPTED_NOTICE.to_owned(),
+                    retryable: true,
+                })));
+            }
+            if projects && let Some(share) = self.host.share() {
+                match peek_holder(share.index.sessions_root(), &slot.id) {
+                    Ok(Some(holder)) => trailing.push(control(SessionFrame::Holder {
+                        session_id: slot.id.clone(),
+                        holder: Some(wire_holder(&holder)),
+                    })),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, session = %slot.id.as_str(), "session host: lease peek failed");
+                    }
+                }
+            }
+            let mut attached = state.attachments.iter()
+                .filter(|entry| entry.connection != connection && !entry.queue.is_closed())
+                .map(|entry| entry.presence.clone())
+                .collect::<Vec<_>>();
+            attached.push(presence.clone());
+            let ready = control(SessionFrame::Presence { attached });
+            let incomplete_notice = control(SessionFrame::Session(SessionEvent::SessionError {
+                session_id: slot.id.clone(),
+                message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.to_owned(),
+                retryable: true,
+            }));
+            if !queue.finish_attach(
+                replay_frames,
+                pending,
+                trailing,
+                ready.clone(),
+                incomplete_notice,
+                replay.incomplete,
+            ) {
+                return Err(HostError::Protocol("session attachment controls exceed the delivery budget".into()));
+            }
+            Some(ready)
+        };
         // Replace an older attachment of the same connection.
-        let connection = self.identity.connection;
         state.attachments.retain(|entry| {
             if entry.connection == connection {
                 entry.queue.close(None);
                 false
             } else {
-                true
+                !entry.queue.is_closed()
             }
         });
-        let projects = self.has_projects();
-        if projects && let Some(share) = self.host.share() {
-            // Current lease holder, so the client starts with the right badge.
-            match peek_holder(share.index.sessions_root(), &slot.id) {
-                Ok(Some(holder)) => {
-                    let _ = queue.push(FrameEnvelope {
-                        session_id: slot.id.clone(),
-                        cursor: state.head_cursor(),
-                        frame: SessionFrame::Holder {
-                            session_id: slot.id.clone(),
-                            holder: Some(wire_holder(&holder)),
-                        },
-                    });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(%error, session = %slot.id.as_str(), "session host: lease peek failed");
-                }
+        if let Some(ready) = presence_frame {
+            for entry in &state.attachments {
+                entry.queue.push(ready.clone());
             }
+            state.attachments.push(AttachEntry {
+                connection,
+                device: self.identity.device.clone(),
+                queue,
+                presence,
+                projects,
+            });
+        } else {
+            state.broadcast_presence(&slot.id);
         }
-        state.attachments.push(AttachEntry {
-            connection,
-            device: self.identity.device.clone(),
-            queue,
-            presence,
-            projects,
-        });
-        state.broadcast_presence(&slot.id);
         let ack = AttachAck {
             session: self.host.summary(&state),
             granted,
@@ -2981,6 +3207,7 @@ impl HostConnection {
             ));
         }
         state.arbiter.clear();
+        state.approval_deadline = None;
         if let Some(cancel) = &state.cancel {
             let _ = cancel.send(true);
         }
@@ -3017,8 +3244,19 @@ impl HostConnection {
             return Err(HostError::NotFound);
         };
         let slot = self.host.slot(&session)?;
-        let tenant = slot.lock()?.record.tenant.clone();
-        admit(&self.identity, granted, tenant.as_ref(), Need::Approve)?;
+        let mut state = slot.lock()?;
+        admit(&self.identity, granted, state.record.tenant.as_ref(), Need::Approve)?;
+        let driver_request = state.driver_approval.as_ref().is_some_and(|request| {
+            request.id == params.request_id
+        });
+        if driver_request && !state.parked {
+            return Err(HostError::Busy("The turn is still preparing the request".into()));
+        }
+        if params.decision == ReviewDecision::Rejected
+            && params.reason.as_deref() == Some(APPROVAL_TIMEOUT_REASON)
+        {
+            return Err(HostError::Protocol("approval timeout is host-managed".into()));
+        }
         let outcome = self.host.approvals.resolve(
             &params.request_id,
             params.decision,
@@ -3034,7 +3272,6 @@ impl HostConnection {
                     .host
                     .tools
                     .resolve_approval(&params.request_id, params.decision);
-                let mut state = slot.lock()?;
                 state.publish(
                     &slot.id,
                     SessionFrame::ApprovalResolved {
@@ -3043,7 +3280,11 @@ impl HostConnection {
                         by: self.identity.actor_label(),
                     },
                 );
-                let resume = state.parked && !tool_approval;
+                let resume = state.parked && driver_request && !tool_approval
+                    && !state.record.state.is_terminal();
+                if resume {
+                    state.approval_deadline = None;
+                }
                 drop(state);
                 return Ok((RespondResult::Resolved, resume.then_some(slot)));
             }
@@ -3901,10 +4142,22 @@ impl HostConnection {
         tool: Option<&str>,
     ) -> Result<ToolAdmission, HostError> {
         let granted = self.granted()?;
+        #[cfg(feature = "read-only-workspace-tools")]
+        self.host.tools.check_read_only_agent(&self.identity)?;
         let slot = self.host.slot(session_id)?;
         let record = slot.lock()?.record.clone();
+        #[cfg(feature = "read-only-workspace-tools")]
+        if record.state.is_terminal() && self.host.tools.read_only_workspace_scope().is_some() {
+            return Err(HostError::NotFound);
+        }
         let tenant = record.tenant.clone();
         let workspace = record.workspace.clone();
+        #[cfg(feature = "read-only-workspace-tools")]
+        self.host.tools.check_read_only_scope(&SessionScope {
+            session_id,
+            tenant: tenant.as_ref(),
+            workspace: workspace.as_deref(),
+        })?;
         let live = match &self.identity.agent {
             Some(agent) => match self.host.tools.agents().state(&agent.id) {
                 Ok(state) => Some(state),
@@ -3982,7 +4235,7 @@ impl HostConnection {
         )?;
         // A revocation between step 6 and the reservation found nothing to
         // cancel; re-check now that the call is visible to revocation.
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         let events = SlotEvents {
@@ -4621,6 +4874,93 @@ fn port<T: Send + 'static>(result: Result<T, HostError>) -> PortFuture<'static, 
 }
 
 impl SessionPort for HostConnection {
+    fn dod_snapshot(&self, request: harw_protocol::dod::SnapshotRequest)
+        -> PortFuture<'_, harw_protocol::dod::Snapshot> {
+        Box::pin(async move {
+            let caps = self.granted()?;
+            if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
+                || !self.dod_read_admitted() || self.host.is_draining() {
+                return Err(PortError::Denied("DoD read unavailable".into()));
+            }
+            request.validate()?;
+            if request.include_inbox && !self.dod_inbox_negotiated.load(Ordering::Acquire) {
+                return Err(PortError::Denied("DoD inbox not negotiated".into()));
+            }
+            if request.feed.is_some() && !self.dod_feed_negotiated.load(Ordering::Acquire) {
+                return Err(PortError::Denied("DoD feed not negotiated".into()));
+            }
+            if request.include_verdicts && !self.dod_verdicts_negotiated.load(Ordering::Acquire) {
+                return Err(PortError::Denied("DoD verdicts not negotiated".into()));
+            }
+            // Fixed global limit; no unbounded blocking workers on slow exports.
+            static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD read busy".into()))?;
+            let service = self.host.dod_read.get().ok_or(PortError::NotFound)?;
+            let read = Arc::clone(&service.read);
+            let snapshot = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                read(request)
+            }).await.map_err(|_| PortError::Busy("DoD read failed".into()))??;
+            self.granted()?;
+            if !self.dod_read_admitted() || self.host.is_draining() {
+                return Err(PortError::Denied("DoD read no longer admitted".into()));
+            }
+            snapshot.validate()?;
+            Ok(snapshot)
+        })
+    }
+
+    fn dod_answer(&self, request: harw_protocol::dod::AnswerRequest)
+        -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
+        Box::pin(async move {
+            let (service, current) = self.dod_answer_authority()?;
+            request.validate()?;
+            static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD answer busy".into()))?;
+            let actor = service.grant.answer_actor();
+            let answer = Arc::clone(&service.answer);
+            let check = Arc::clone(&current);
+            let expected = request.clone();
+            let receipt = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                answer(&actor, request, check)
+            }).await.map_err(|_| PortError::Busy("DoD answer outcome unknown".into()))??;
+            if !current() { return Err(PortError::Revoked); }
+            receipt.validate()?;
+            if receipt.request != expected { return Err(PortError::Protocol("DoD receipt mismatch".into())); }
+            Ok(receipt)
+        })
+    }
+
+    fn dod_answer_receipt(&self, request: harw_protocol::dod::AnswerRequest)
+        -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
+        Box::pin(async move {
+            let (service, current) = self.dod_answer_authority()?;
+            let lookup = service.receipt.as_ref()
+                .filter(|_| self.dod_receipt_negotiated.load(Ordering::Acquire))
+                .cloned()
+                .ok_or_else(|| PortError::Denied("DoD answer receipt unavailable".into()))?;
+            request.validate()?;
+            static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD receipt lookup busy".into()))?;
+            let actor = service.grant.answer_actor();
+            let check = Arc::clone(&current);
+            let expected = request.clone();
+            let receipt = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                lookup(&actor, &request, check)
+            }).await.map_err(|_| PortError::Busy("DoD receipt lookup failed".into()))??;
+            if !current() { return Err(PortError::Revoked); }
+            if let Some(receipt) = &receipt {
+                receipt.validate()?;
+                if receipt.request != expected {
+                    return Err(PortError::Protocol("DoD receipt mismatch".into()));
+                }
+            }
+            Ok(receipt)
+        })
+    }
+
     fn manual_cloud_work(
         &self, command: harw_protocol::session_wire::ManualCloudWorkCommandV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::ManualCloudWorkReplyV1> {
@@ -4878,7 +5218,7 @@ impl SessionPort for HostConnection {
     fn respond(&self, params: ApprovalRespondParams) -> PortFuture<'_, RespondResult> {
         let result = self.respond_sync(&params).map(|(result, resume)| {
             if let Some(slot) = resume {
-                resume_parked(Arc::clone(&self.host), slot);
+                resume_parked(Arc::clone(&self.host), slot, params.request_id);
             }
             result
         });
@@ -5963,5 +6303,38 @@ mod share_tests {
         assert_eq!(files_below(fx.state.path())?, before);
         assert!(files_below(fx.profile.path())?.is_empty());
         Ok(())
+    }
+}
+
+impl SessionHost {
+    /// Install one explicitly scoped read provider; never grants execution.
+    pub fn install_dod_read(&self, grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider) -> Result<(), HostError> {
+        self.install_dod_owner(grant, read, false, None)
+    }
+
+    /// Optional inbox and independent answer grant. Read-only and older
+    /// clients remain unchanged. A different identity needs its own read
+    /// grant; one startup grant cannot silently widen to another tenant.
+    pub fn install_dod_owner(&self, grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider, inbox: bool,
+        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>) -> Result<(), HostError> {
+        self.install_dod_owner_with_receipts(grant, read, inbox, answer, None)
+    }
+
+    /// Add read-only recovery under the same exact answer grant.
+    pub fn install_dod_owner_with_receipts(&self, grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider, inbox: bool,
+        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>,
+        receipt: Option<crate::dod_read::DodReceiptProvider>) -> Result<(), HostError> {
+        if answer.as_ref().is_some_and(|(other, _)| !inbox || other != &grant) {
+            return Err(HostError::Denied("DoD answer grant does not match read identity".into()));
+        }
+        if receipt.is_some() && answer.is_none() {
+            return Err(HostError::Denied("DoD receipt requires the exact answer grant".into()));
+        }
+        let answer = answer.map(|(grant, answer)| crate::dod_read::DodAnswerService { grant, answer, receipt });
+        self.inner.dod_read.set(crate::dod_read::DodReadService { grant, read, inbox, answer })
+            .map_err(|_| HostError::Denied("DoD read already installed".into()))
     }
 }
