@@ -1391,20 +1391,20 @@ pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
     let activation = session.activation();
     let mut specs = Vec::new();
     let mut names = BTreeSet::new();
-    for provider in session.registry().tool_providers() {
+    let providers = session.registry().tool_providers();
+    for provider in providers {
         for spec in provider.tools() {
-            let name = match &spec {
-                ToolSpec::Function(function) => function.name.as_str(),
+            let tool_name = match &spec {
+                ToolSpec::Function(function) => &function.name,
             };
-            if !names.insert(name.to_owned()) {
+            let conflicting_alias = matching_tool_providers(providers, tool_name)
+                .all(|candidate| !Arc::ptr_eq(candidate, provider));
+            if conflicting_alias || !names.insert(tool_name.as_str().to_owned()) {
                 return Err(CoreError::DuplicateTool {
-                    name: name.to_owned(),
+                    name: tool_name.as_str().to_owned(),
                 });
             }
-            let tool_name = match &spec {
-                ToolSpec::Function(f) => &f.name,
-            };
-            if activation.is_tool_enabled(tool_name) {
+            if tool_enabled(activation, provider.as_ref(), tool_name) {
                 specs.push(spec);
             }
         }
@@ -1419,6 +1419,27 @@ pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
         specs = specs.into_iter().map(compact_tool_spec).collect();
     }
     Ok(specs)
+}
+
+fn tool_enabled(
+    activation: &crate::activation::SessionActivation,
+    provider: &dyn harw_extension_api::ToolProvider,
+    name: &ToolName,
+) -> bool {
+    match provider.activation_name(name) {
+        Some(original) => activation.is_tool_enabled_as(name, original),
+        None => activation.is_tool_enabled(name),
+    }
+}
+
+fn matching_tool_providers<'a>(
+    providers: &'a [Arc<dyn harw_extension_api::ToolProvider>],
+    name: &ToolName,
+) -> impl Iterator<Item = &'a Arc<dyn harw_extension_api::ToolProvider>> + 'a {
+    // An alias remains reserved while its source is disconnected. A local
+    // provider that refreshes its catalog cannot take over a remote call.
+    let scoped = providers.iter().find(|provider| provider.activation_name(name).is_some());
+    providers.iter().filter(move |provider| scoped.is_none_or(|owner| Arc::ptr_eq(owner, provider)))
 }
 
 /// Höchstlänge (Zeichen) einer Werkzeugbeschreibung im kompakten Schema.
@@ -1520,14 +1541,9 @@ fn compact_schema_descriptions(schema: &mut JsonSchema) {
 /// Synchronous; safe to call from any thread while holding a shared reference
 /// to the session.
 pub fn find_executor(session: &AgentSession, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
-    if !session.activation().is_tool_enabled(name) {
-        return None;
-    }
-    session
-        .registry()
-        .tool_providers()
-        .iter()
-        .find_map(|p| p.executor(name))
+    matching_tool_providers(session.registry().tool_providers(), name)
+        .find_map(|p| tool_enabled(session.activation(), p.as_ref(), name)
+            .then(|| p.executor(name)).flatten())
 }
 
 /// Entfernt Top-Level-Argumente mit dem String `"null"`, die im Schema des
@@ -1573,13 +1589,8 @@ const NULL_STRING_ARGUMENT: &str = "null";
 
 /// Das Parameterschema eines aktivierten Werkzeugs (Runde 7, Teil B3).
 fn tool_parameters_schema(session: &AgentSession, name: &ToolName) -> Option<JsonSchema> {
-    if !session.activation().is_tool_enabled(name) {
-        return None;
-    }
-    session
-        .registry()
-        .tool_providers()
-        .iter()
+    matching_tool_providers(session.registry().tool_providers(), name)
+        .filter(|provider| tool_enabled(session.activation(), provider.as_ref(), name))
         .flat_map(|provider| provider.tools())
         .find_map(|spec| match spec {
             ToolSpec::Function(function) if &function.name == name => Some(function.parameters),
@@ -1644,16 +1655,9 @@ pub fn find_parallel_executor(
     session: &AgentSession,
     name: &ToolName,
 ) -> Option<Arc<dyn ToolExecutor>> {
-    if !session.activation().is_tool_enabled(name) {
-        return None;
-    }
-    session
-        .registry()
-        .tool_providers()
-        .iter()
+    matching_tool_providers(session.registry().tool_providers(), name)
         .find_map(|provider| {
-            provider
-                .parallel_safe(name)
+            (tool_enabled(session.activation(), provider.as_ref(), name) && provider.parallel_safe(name))
                 .then(|| provider.executor(name))
                 .flatten()
         })

@@ -1470,6 +1470,7 @@ pub struct RuntimeAssemblyBuilder {
     /// R18 D-A: der entfernte Werkzeugsatz eines an ein Gateway angebundenen
     /// Laufs ([`Self::remote_tools`]); `None` ist der lokale Lauf.
     remote_tools: Option<Arc<harw_tool_remote::RemoteToolProvider>>,
+    mixed_workspace: Option<harw_tool_remote::RemoteWorkspaceProvider>,
     /// R18 D-B: der Gateway-Port eines mit dem Gateway verbundenen Laufs
     /// ([`Self::gateway_port`]); `None` heißt „nicht verbunden".
     gateway_port: Option<Arc<dyn harw_protocol::GatewayPort>>,
@@ -1739,6 +1740,13 @@ impl RuntimeAssemblyBuilder {
         self
     }
 
+    /// Add one explicitly selected read-only remote workspace beside local tools.
+    #[must_use]
+    pub fn mixed_workspace(mut self, provider: harw_tool_remote::RemoteWorkspaceProvider) -> Self {
+        self.mixed_workspace = Some(provider);
+        self
+    }
+
     /// R18 D-B: bindet den Gateway-Port eines mit dem Gateway verbundenen
     /// Laufs.
     ///
@@ -1813,8 +1821,17 @@ impl RuntimeAssemblyBuilder {
             extra_lifecycle_hooks,
             agent_events,
             remote_tools,
+            mixed_workspace,
             gateway_port,
         } = self;
+        if mixed_workspace.is_some()
+            && (spec.entry != EntryKind::OneShot || spec.embedded.is_some()
+                || remote_tools.is_some() || !matches!(&model, Some(ModelSource::Configured)))
+        {
+            return Err(RuntimeError::Config {
+                detail: "a mixed workspace requires a configured local one-shot runtime".into(),
+            });
+        }
         let agent_events = agent_events.unwrap_or_default();
 
         let model_source = model.ok_or_else(|| RuntimeError::Provider {
@@ -3662,7 +3679,88 @@ impl RuntimeAssemblyBuilder {
                 .tool_provider(Arc::clone(remote) as Arc<dyn harw_extension_api::ToolProvider>),
             None => registry_builder,
         };
-        let registry = registry_builder.build();
+        let registry = if let Some(mut remote) = mixed_workspace {
+            use harw_extension_api::ToolProvider as _;
+
+            let model_id = model.pinned_model_id();
+            let provider_id = model.pinned_provider_id()
+                .or_else(|| effective_root_provider_id(&config, uia_ir.is_some()));
+            let selected = model_id.as_deref().or(root_model_id.as_deref())
+                .zip(provider_id.as_deref())
+                .and_then(|(id, provider)| {
+                    let mut matches = config.models.iter().filter(|(alias, entry)| {
+                        entry.provider == provider
+                            && (alias.as_str() == id || entry.id == id
+                                || entry.aliases.iter().any(|alias| alias == id))
+                    });
+                    let (_, entry) = matches.next()?;
+                    matches.next().is_none().then_some(entry)
+                })
+                .filter(|entry| entry.capabilities.tool_calling == Some(true))
+                .and_then(|entry| entry.context_window)
+                .filter(|window| *window != 0)
+                .ok_or_else(|| RuntimeError::Provider {
+                    detail: "remote workspaces require an explicitly tool-capable model and context window".into(),
+                })?;
+            let schema_budget = usize::try_from(selected / 16).unwrap_or(4096).min(4096);
+            let allowed = registry_profile.tool_names_for(sandbox.permissions());
+            let mode = spec.mode_override.unwrap_or_default();
+            let mode_profile = SessionActivation::new(mode.tool_profile());
+            let rules = allow_rules.snapshot();
+            remote.retain(|original, alias| {
+                allowed.contains(&original)
+                    && activation.is_tool_enabled_as(&ToolName::new(alias), original)
+                    && mode.allowed_tools().map_or_else(
+                        || mode_profile.is_tool_enabled(&ToolName::new(original)),
+                        |names| names.contains(&original),
+                    )
+                    && !config.harness.policy.require_approval_for.iter()
+                        .any(|name| name == original || name == alias)
+                    && !rules.iter().any(|rule| rule.decision == RuleDecision::Deny
+                        && [original, alias].iter().any(|name|
+                            rule.tool == *name || rule.tool.strip_suffix('*')
+                                .is_some_and(|prefix| name.starts_with(prefix))))
+            });
+            let remote_specs = remote.tools();
+            if remote_specs.is_empty() || approval_mode.get() == ApprovalMode::AlwaysAsk {
+                return Err(RuntimeError::Config {
+                    detail: "the current workspace and approval policy admit no remote reads for one-shot execution".into(),
+                });
+            }
+            let schema_bytes = serde_json::to_vec(&remote_specs)
+                .map_err(|error| RuntimeError::Config { detail: error.to_string() })?.len();
+            if schema_bytes > schema_budget {
+                return Err(RuntimeError::Config {
+                    detail: "remote workspace schemas exceed the selected model's budget".into(),
+                });
+            }
+            let mut collision = None;
+            let builder = registry_builder.map_tool_providers(|existing| {
+                for (_, alias) in remote.names() {
+                    if existing.tools().iter().any(|spec| spec.name() == alias)
+                        || existing.executor(&ToolName::new(alias)).is_some()
+                    {
+                        collision = Some(alias.to_owned());
+                        break;
+                    }
+                }
+                existing
+            });
+            if let Some(alias) = collision {
+                return Err(RuntimeError::Config { detail: format!("remote workspace tool name is already registered: {alias}") });
+            }
+            for (_, alias) in remote.names() {
+                allow_rules.add(ApprovalRule {
+                    tool: alias.into(),
+                    pattern: None,
+                    decision: RuleDecision::Allow,
+                    scope: RuleScope::Session,
+                });
+            }
+            builder.tool_provider(Arc::new(remote)).build()
+        } else {
+            registry_builder.build()
+        };
         let tools = registered_tool_names(&registry);
 
         Ok(RuntimeAssembly {
@@ -7070,6 +7168,7 @@ impl RuntimeAssembly {
             extra_lifecycle_hooks: Vec::new(),
             agent_events: None,
             remote_tools: None,
+            mixed_workspace: None,
             gateway_port: None,
         }
     }

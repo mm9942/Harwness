@@ -21,7 +21,7 @@ use crate::cli::{GlobalArgs, ToolAction};
 use crate::output::Printer;
 
 #[cfg(all(unix, feature = "onion-agent-tools-client"))]
-mod remote;
+pub(crate) mod remote;
 
 /// Exit-Code für eine unbekannte Familie bzw. ein unbekanntes Werkzeug.
 const NOT_FOUND_EXIT: i32 = 1;

@@ -897,6 +897,14 @@ fn legacy_hint(old: &str, new: &str) {
 /// Ein `String` bei Home-, Config-, Modus- oder Ziel-Fehlern sowie aus dem
 /// Chat selbst.
 fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String> {
+    run_chat_entry_with_workspace(global, chat_args, None)
+}
+
+fn run_chat_entry_with_workspace(
+    global: &GlobalArgs,
+    chat_args: ChatArgs,
+    remote_workspace: Option<PathBuf>,
+) -> Result<(), String> {
     let (entry, surface) = if chat_args.prompt.is_some() {
         (EntryKind::OneShot, IngressSurface::Cli)
     } else {
@@ -924,6 +932,7 @@ fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String
             all_projects: chat_args.all,
             verbose: global.verbose,
             add_dirs: global.add_dir.clone(),
+            remote_workspace,
         },
     )
 }
@@ -961,13 +970,17 @@ fn dispatch(cli: Cli) -> Result<(), String> {
     match command {
         None => run_chat_entry(&global, root_chat),
         Some(Command::Chat(args)) => run_chat_entry(&global, args),
-        Some(Command::Exec(args)) => run_chat_entry(
+        Some(Command::Exec(args)) => run_chat_entry_with_workspace(
             &global,
             ChatArgs {
                 prompt: Some(args.prompt.join(" ")),
                 resume: None,
                 all: false,
             },
+            #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+            args.remote_workspace,
+            #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
+            None,
         ),
         Some(Command::Session { action }) => match session_cmd::run(&global, action)? {
             Some(id) => run_chat_entry(

@@ -100,6 +100,11 @@ impl AgentToolConnection {
         &self.session
     }
 
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.wire.require_live().is_ok()
+    }
+
     /// Stop this connection and fail its outstanding requests.
     pub fn retire(&self) {
         self.wire.abort_transport(&PortError::Transport("workspace agent connection retired".into()));
