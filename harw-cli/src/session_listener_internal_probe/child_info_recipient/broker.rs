@@ -205,23 +205,23 @@ fn prepare_offer<O: ChildInfoOwner>(
     receiver.owner.with_live_attempt(&receiver.grant, || {
         let admitted = || !cancellation.is_cancelled();
         let time = receiver.time().filter(|_| admitted())?;
-        if deliver {
-            let (sender, recipient) = receiver.resolve_credentials(time).ok()?;
-            let endpoint_deadline = receiver.grant.valid_until_ms.get()
-                .min(sender.credential().not_after_ms).min(recipient.credential().not_after_ms);
-            receiver.ledger.reconcile_child_info_head(time, endpoint_deadline, RECEIPT_GRACE_MS).ok()?;
-            match receiver.ledger.child_info_evidence(wire, time).ok()? {
-                Some(evidence) => return Some(evidence),
-                None => {
-                    let mode = match receiver.ledger.staged_child_info(time).ok()? {
-                        Some(ref staged) if staged.as_slice() == &wire[..] => SealedChildInfoIntake::RecoverStaged,
-                        Some(_) => return None,
-                        None => SealedChildInfoIntake::New,
-                    };
-                    receiver.deliver(wire, mode, &admitted);
-                }
-            }
+        let (sender, recipient) = receiver.resolve_credentials(time).ok()?;
+        let endpoint_deadline = receiver.grant.valid_until_ms.get()
+            .min(sender.credential().not_after_ms)
+            .min(recipient.credential().not_after_ms);
+        receiver.ledger.reconcile_child_info_head(time, endpoint_deadline, RECEIPT_GRACE_MS).ok()?;
+        if let Some(evidence) = receiver.ledger.child_info_evidence(wire, time).ok()? {
+            return Some(evidence);
         }
+        if !deliver {
+            return None;
+        }
+        let mode = match receiver.ledger.staged_child_info(time).ok()? {
+            Some(ref staged) if staged.as_slice() == wire.as_ref() => SealedChildInfoIntake::RecoverStaged,
+            Some(_) => return None,
+            None => SealedChildInfoIntake::New,
+        };
+        receiver.deliver(wire, mode, &admitted);
         receiver.ledger_evidence(wire, admitted).ok()
     }).flatten()
 }
