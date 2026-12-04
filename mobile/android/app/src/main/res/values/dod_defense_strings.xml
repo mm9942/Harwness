@@ -1,0 +1,22 @@
+<resources>
+    <string name="dod_defense_audit">Defense audit</string>
+    <string name="dod_defense_missing">No defense audit supplied by this node.</string>
+    <string name="dod_defense_invalid">The defense audit could not be verified.</string>
+    <string name="dod_defense_stale">Historical audit. The last publication is outside the current observation window.</string>
+    <string name="dod_defense_verified">Verified journal history</string>
+    <string name="dod_defense_written">Published %1$s</string>
+    <string name="dod_defense_truncated">Partial history. Older outcomes may be missing.</string>
+    <string name="dod_defense_empty">This audit contains no retained outcomes.</string>
+    <string name="dod_defense_freeze">Freeze</string>
+    <string name="dod_defense_thaw">Thaw</string>
+    <string name="dod_defense_action_time">%1$s · %2$s</string>
+    <string name="dod_defense_record">Record digest %1$s</string>
+    <string name="dod_defense_denied">Denied</string>
+    <string name="dod_defense_observed_frozen">Frozen state observed</string>
+    <string name="dod_defense_observed_thawed">Thawed state observed</string>
+    <string name="dod_defense_recorded_execution">Execution recorded</string>
+    <string name="dod_defense_recorded_failure">Failure recorded</string>
+    <string name="dod_defense_no_effect">No effect recorded</string>
+    <string name="dod_defense_unresolved">Outcome unresolved</string>
+    <string name="dod_defense_retired_unresolved">Unresolved outcome retired</string>
+</resources>
