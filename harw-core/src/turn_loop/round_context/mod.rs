@@ -1,6 +1,8 @@
 //! Round request assembly, budgeting and compaction.
 
 use super::*;
+use harw_extension_api::InstructionsProvider;
+use harw_instructions::WorkflowInstructionsProvider;
 
 /// Prüft die [`crate::auto_compact::AutoCompactPolicy`] der Session und
 /// verdichtet bei Bedarf die Historie an einer sicheren Grenze.
@@ -322,12 +324,17 @@ pub(super) async fn assemble_round_request(
             .map(ToolSpec::name)
             .filter(|name| *name != "delegate_wave" || workflow_delegation_available)
             .collect();
-        let workflow = harw_instructions::workflow_capabilities(
+        let workflow = WorkflowInstructionsProvider::new(
             &names,
             session.mode() == crate::mode::InteractionMode::Plan,
         );
-        if !workflow.is_empty() {
-            instructions.fragments.push(workflow);
+        if workflow
+            .fragment_id(0)
+            .is_some_and(|id| session.activation().is_instructions_enabled(id))
+        {
+            instructions
+                .fragments
+                .extend(workflow.load().await.fragments);
         }
     }
 
