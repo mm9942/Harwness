@@ -139,6 +139,17 @@ pub fn run() -> Result<()> {
     if effective != policy.ids.escalator || rustix::process::getuid().as_raw() != effective {
         return Err(denied().into());
     }
+    drop(VerifiedSpoolReader::open(
+        Path::new(SPOOL),
+        policy.ids.sentinel,
+        policy.file.spool_gid,
+    ).map_err(|error| {
+        io::Error::other(format!(
+            "cannot open Escalator spool {SPOOL}; expected a directory without a symlink, owned by Sentinel UID {} and spool GID {} with mode 2750: {error}",
+            policy.ids.sentinel,
+            policy.file.spool_gid,
+        ))
+    })?);
     let base = journal_directory()?;
     let meta = base.metadata()?;
     if meta.uid() != effective || meta.mode() & 0o7777 != 0o700 {
@@ -162,10 +173,15 @@ pub fn run() -> Result<()> {
     if !same_file_at(base.as_fd(), lock_name, &lease)? {
         return Err(denied().into());
     }
+    let audit_state = base.try_clone()?;
+    let mut audit = harw_escalator_audit::AuditPublisher::attach_active_owner(&audit_state, &lease)
+        .map_err(|error| {
+            io::Error::other(format!(
+                "cannot attach Escalator audit at /run/harw-escalator/audit; check the tmpfiles setup, root-owned parent directories, and Escalator ownership with mode 2750: {error}"
+            ))
+        })?;
     let socket = active_listener()?;
     let key = proof_key(effective)?;
-    let audit_state = base.try_clone()?;
-    let mut audit = harw_escalator_audit::AuditPublisher::attach_active_owner(&audit_state, &lease).ok();
     let journal = Journal::new(base);
     let recover_until = Instant::now() + Duration::from_secs(3);
     for (key, entry) in journal.entries()? {
@@ -175,9 +191,7 @@ pub fn run() -> Result<()> {
         reconcile(&journal, key, &entry, &policy);
         settle_hold(&journal, key, &entry, &policy);
     }
-    if let Some(publisher) = &mut audit {
-        journal.publish_audit(publisher);
-    }
+    journal.publish_audit(&mut audit);
     for incoming in socket.incoming() {
         let stream = incoming?;
         if wire::bind_timeouts(&stream).is_err() {
@@ -186,9 +200,7 @@ pub fn run() -> Result<()> {
         if let Ok(Outcome::Unresolved) = serve(&stream, effective, &key, &journal) {
             eprintln!("harw-escalator: outcome unresolved in its private ledger");
         }
-        if let Some(publisher) = &mut audit {
-            journal.publish_audit(publisher);
-        }
+        journal.publish_audit(&mut audit);
     }
     Ok(())
 }
