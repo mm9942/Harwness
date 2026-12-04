@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use harwness_sdk::{
-    DodAnswerIntent, DodChoice, DodQuestion, DodReceipt, DodRecovery, DodSnapshot,
+    DodAnswerIntent, DodChoice, DodDefenseAuditState, DodQuestion, DodReceipt, DodRecovery,
+    DodSnapshot,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -717,6 +718,22 @@ impl HostedDod {
                 "bounded or incomplete view"
             }
         ));
+        let audit_state = match view.defense_audit_state {
+            DodDefenseAuditState::Missing => "unavailable",
+            DodDefenseAuditState::Invalid => "verification failed",
+            DodDefenseAuditState::Stale => "older verified history",
+            DodDefenseAuditState::Verified => "recent verified history",
+        };
+        let mut audit_line = format!("Defense audit · {audit_state}");
+        if let Some(audit) = &view.defense_audit {
+            let coverage = if audit.truncated { " · bounded history" } else { "" };
+            audit_line.push_str(&format!(
+                " · {} recorded outcomes · published {}{coverage}",
+                audit.rows.len(),
+                audit.written_unix
+            ));
+        }
+        lines.push(audit_line);
         if view.verified_empty {
             lines.push("The worker verified an empty findings export.".into());
         }

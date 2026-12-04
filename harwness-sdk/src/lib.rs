@@ -127,7 +127,8 @@ pub use terminal::{
     TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
 };
 #[cfg(feature = "dod-shared-carrier")]
-pub use dod::{DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDisposition, DodError,
+pub use dod::{DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDefenseAuditState,
+    DodDisposition, DodError,
     DodFinding, DodInbox, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor,
     DodSnapshot, DodSourceIdentity, DodVerdict};
 
