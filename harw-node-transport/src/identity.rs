@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use harw_types::{ContentDigest, NodeId};
@@ -132,8 +132,14 @@ pub trait NodeVerifier: Send + Sync {
 /// that accepts a verdict or a fingerprint.
 #[doc(hidden)]
 pub struct SealedPeerVerifier<'a> {
-    pins: &'a PinnedPeers,
+    pins: SealedPins<'a>,
     purpose: Option<SignPurpose>,
+}
+
+#[derive(Clone, Copy)]
+enum SealedPins<'a> {
+    Fixed(&'a PinnedPeers),
+    Live(&'a LivePinnedPeers),
 }
 
 impl SealedPeerVerifier<'_> {
@@ -141,7 +147,13 @@ impl SealedPeerVerifier<'_> {
     /// pin. This comparison conveys no live authentication or enrollment.
     #[must_use]
     pub fn matches_pin(&self, node: &NodeId, expected: &[u8]) -> bool {
-        self.pins.keys.get(node).is_some_and(|key| key == expected)
+        match self.pins {
+            SealedPins::Fixed(pins) => pins.keys.get(node).is_some_and(|key| key == expected),
+            SealedPins::Live(pins) => pins
+                .pins
+                .read()
+                .is_ok_and(|pins| pins.keys.get(node).is_some_and(|key| key == expected)),
+        }
     }
 
     pub(crate) fn with_transcript_wrapper(mut self, purpose: SignPurpose) -> Option<Self> {
@@ -169,10 +181,22 @@ impl SealedPeerVerifier<'_> {
         } else {
             transcript
         };
-        let verifying_key = self.pins.verify_key(node, input, signature)?;
-        // Hash the exact borrowed raw key that just passed verification,
-        // not a second lookup or a digest supplied by the peer.
-        node_key_fingerprint(verifying_key).ok_or_else(|| VerifyError::BadSignature(node.clone()))
+        let fingerprint = |pins: &PinnedPeers| {
+            let verifying_key = pins.verify_key(node, input, signature)?;
+            // Hold the same pin snapshot through verification and hashing.
+            node_key_fingerprint(verifying_key)
+                .ok_or_else(|| VerifyError::BadSignature(node.clone()))
+        };
+        match self.pins {
+            SealedPins::Fixed(pins) => fingerprint(pins),
+            SealedPins::Live(pins) => {
+                let pins = pins
+                    .pins
+                    .read()
+                    .map_err(|_| VerifyError::UnknownPeer(node.clone()))?;
+                fingerprint(&pins)
+            }
+        }
     }
 }
 
@@ -330,8 +354,115 @@ impl NodeVerifier for PinnedPeers {
 
     fn sealed_peer_verifier(&self) -> Option<SealedPeerVerifier<'_>> {
         Some(SealedPeerVerifier {
-            pins: self,
+            pins: SealedPins::Fixed(self),
             purpose: None,
         })
+    }
+}
+
+/// Owner-updated pins with the same sealed verification as fixed pins.
+/// A key cannot replace an admitted identity or alias another one.
+#[derive(Clone)]
+pub struct LivePinnedPeers {
+    pins: Arc<RwLock<PinnedPeers>>,
+}
+
+impl LivePinnedPeers {
+    #[must_use]
+    pub fn new(pins: PinnedPeers) -> Self {
+        Self {
+            pins: Arc::new(RwLock::new(pins)),
+        }
+    }
+
+    pub fn pin_new(&self, node: NodeId, key: Vec<u8>) -> bool {
+        let Some(fingerprint) = node_key_fingerprint(&key) else {
+            return false;
+        };
+        let Ok(mut pins) = self.pins.write() else {
+            return false;
+        };
+        if pins.keys.contains_key(&node)
+            || pins
+                .keys
+                .values()
+                .any(|key| node_key_fingerprint(key) == Some(fingerprint))
+        {
+            return false;
+        }
+        pins.keys.insert(node, key);
+        true
+    }
+
+    pub fn unpin_exact(&self, node: &NodeId, fingerprint: [u8; 32]) -> bool {
+        let Ok(mut pins) = self.pins.write() else {
+            return false;
+        };
+        if pins
+            .keys
+            .get(node)
+            .and_then(|key| node_key_fingerprint(key))
+            != Some(fingerprint)
+        {
+            return false;
+        }
+        pins.keys.remove(node).is_some()
+    }
+}
+
+impl NodeVerifier for LivePinnedPeers {
+    fn is_known(&self, node: &NodeId) -> bool {
+        self.pins.read().is_ok_and(|pins| pins.is_known(node))
+    }
+
+    fn verify(
+        &self,
+        node: &NodeId,
+        transcript: &[u8],
+        signature: &[u8],
+    ) -> Result<(), VerifyError> {
+        let pins = self
+            .pins
+            .read()
+            .map_err(|_| VerifyError::UnknownPeer(node.clone()))?;
+        pins.verify(node, transcript, signature)
+    }
+
+    fn sealed_peer_verifier(&self) -> Option<SealedPeerVerifier<'_>> {
+        Some(SealedPeerVerifier {
+            pins: SealedPins::Live(self),
+            purpose: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod live_pin_tests {
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+    use super::*;
+
+    #[test]
+    fn live_pin_produces_only_the_fingerprint_of_the_verified_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32])?;
+        let public = key.public_key().as_ref();
+        let fingerprint = node_key_fingerprint(public).ok_or("key fingerprint unavailable")?;
+        let pinned = LivePinnedPeers::new(PinnedPeers::new());
+        let node = NodeId::try_from_str("live-peer")?;
+        let alias = NodeId::try_from_str("alias")?;
+        let message = b"sealed verifier proof";
+        let mut signature = [0; ML_DSA_65_SIGNATURE_LEN];
+        assert_eq!(key.sign(message, &mut signature)?, signature.len());
+        assert!(pinned.pin_new(node.clone(), public.to_vec()));
+        assert!(!pinned.pin_new(alias, public.to_vec()));
+        assert_eq!(
+            verify_peer_signature(&pinned, &node, message, &signature)?,
+            Some(fingerprint)
+        );
+        assert!(!pinned.unpin_exact(&node, [9; 32]));
+        assert!(pinned.unpin_exact(&node, fingerprint));
+        assert!(verify_peer_signature(&pinned, &node, message, &signature).is_err());
+        Ok(())
     }
 }

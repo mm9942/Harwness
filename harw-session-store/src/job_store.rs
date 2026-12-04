@@ -39,7 +39,7 @@ use harw_job_store::{
     Conflict, LEASE_EXPIRED_EXHAUSTED_REASON, RecordLock, RecordStore, StaleLease, StoreError,
     mechanics, validate_id,
 };
-use harw_types::{ApprovalActor, WorkId};
+use harw_types::{ApprovalActor, ContentDigest, WorkId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -375,6 +375,28 @@ impl JobStore {
                 work_id: work_id.clone(),
             }),
         }
+    }
+
+    /// Protect one short endpoint admission with the live job record lock
+    /// without renewing the lease or rewriting the record.
+    pub fn with_admitted_endpoint_attempt<T>(
+        &self,
+        work_id: &WorkId,
+        attempt: u32,
+        lease_epoch: u64,
+        commitment: ContentDigest,
+        effect: impl FnOnce(&StoredJob) -> T,
+    ) -> SessionStoreResult<Option<T>> {
+        let id = validate_id(work_id.as_str())?;
+        let Some(store) = self.existing_store()? else {
+            return Ok(None);
+        };
+        let _lock = store.lock(id)?;
+        let record = store.load(id)?;
+        if !record.admits_endpoint_attempt(attempt, lease_epoch, commitment, Timestamp::now()) {
+            return Ok(None);
+        }
+        Ok(Some(effect(&record)))
     }
 
     /// Lists an eventually-consistent snapshot. Point mutations take a

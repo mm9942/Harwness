@@ -6,10 +6,14 @@ impl ManagedOnionRollover {
         &self,
         deadline: Instant,
         cancellation: &ConnectCancellation,
+        expected_record: Option<Digest>,
     ) -> Result<TerminalConnection> {
         let enrollment = self.store.enrollment();
         require_pins(&self.connector, enrollment)?;
         let (snapshot, fence) = self.active_route()?;
+        if expected_record.is_some_and(|expected| expected != snapshot.active_record()) {
+            return Err(RolloverError::Stale);
+        }
         let network = self.connector.network_generation();
         let (lease, _permit) = self
             .connector
@@ -63,7 +67,7 @@ impl ManagedOnionRollover {
         }
         let mut connection = result?;
         require_pins(&self.connector, enrollment)?;
-        connection.retain_route(lifetime);
+        connection.retain_route(lifetime, snapshot.active_record());
         Ok(connection)
     }
 }

@@ -1,4 +1,4 @@
-//! Read-only authenticated readiness probe for a pinned internal Onion service.
+//! Authenticated readiness and explicitly granted ChildInfo on an internal Onion service.
 //! There is no session, tool, job or upgrade handler on this inlet.
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -9,28 +9,37 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use harw_node_transport::{
-    AuthHubNodeSigner, AuthHubSign, LocalNode, NodeBody, NodeIdentity, NodeTransportServer, OwnerProcessChannelBinding,
+    AuthHubNodeSigner, AuthHubSign, LivePinnedPeers, LocalNode, NodeBody, NodeIdentity, NodeTransportServer, OwnerProcessChannelBinding,
     PinnedPeers, ServerOptions, TranscriptWrappedVerifier, node_key_fingerprint,
     owner_process_channel_binding_of, peer_of,
 };
 use harw_onion::rotation::LocatorVersion;
 use harw_onion::{AcceptedOnionStream, OnionPlane, OnionPublication, OnionServiceId};
 use harw_protocol::internal_probe::{InternalProbeReply, MAX_INTERNAL_PROBE_RESPONSE};
-use harw_types::NodeId;
+use harw_types::{ContentDigest, NodeId};
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Limited};
+use http_body_util::BodyExt as _;
 use tokio::sync::watch;
 use hyper::body::{Body as _, Incoming};
 
 use crate::{ListenerError, box_response, status};
 
+mod attempt_child_info;
+mod child_info;
 mod rollover;
+pub use attempt_child_info::ChildInfoAttemptRegistration;
+pub use child_info::{
+    InternalPeerAdmission, InternalSealedChildInfoHandler, SealedChildInfoIntakeOutcome,
+    SealedChildInfoReceiptOutcome,
+};
+use attempt_child_info::Attempts;
 pub use rollover::{InternalCandidateOwner, InternalCandidateRoute, InternalCommitRequest, InternalStageRequest};
 
-/// The only path accepted by the internal proof inlet.
+/// The authenticated readiness path.
 pub use harw_protocol::internal_probe::INTERNAL_PROBE_PATH;
 const MAX_PEERS: usize = 64;
 const MAX_CONNECTION_TIME: Duration = Duration::from_secs(30);
+const PIN_RECHECK: Duration = Duration::from_secs(1);
 
 type PinCurrent = dyn Fn(&NodeId, [u8; 32]) -> bool + Send + Sync;
 
@@ -53,6 +62,8 @@ pub struct InternalProbeIntake {
     expected: LocatorVersion,
     peers: Arc<PeerPolicy>,
     transport: NodeTransportServer,
+    attempts: Arc<Attempts>,
+    client_node: NodeId,
     local_key: [u8; 32],
     draining: watch::Sender<bool>,
 }
@@ -97,9 +108,11 @@ impl InternalProbeIntake {
         let signer = AuthHubNodeSigner::for_service(hub, &identity.node_id)
             .and_then(|signer| signer.with_self_check(identity.public_key.clone()))
             .map_err(|_| ListenerError::Host("internal service signer unavailable".into()))?;
+        let transport_pins = LivePinnedPeers::new(peers);
+        let attempts = Arc::new(Attempts::new(transport_pins.clone(), Some(client_key), pinned.len()));
         let transport = NodeTransportServer::new(
             LocalNode::new(identity, Arc::new(signer)),
-            Arc::new(TranscriptWrappedVerifier::for_service(peers)),
+            Arc::new(TranscriptWrappedVerifier::for_service(transport_pins)),
             ServerOptions { max_connections: 8, ..ServerOptions::default() },
         )
         .map_err(|_| ListenerError::Host("internal transport initialization refused".into()))?;
@@ -108,6 +121,8 @@ impl InternalProbeIntake {
             expected,
             peers: Arc::new(PeerPolicy { pinned, current: Arc::new(current) }),
             transport,
+            attempts,
+            client_node: client.node_id.clone(),
             local_key: local,
             draining: watch::channel(false).0,
         })
@@ -123,6 +138,26 @@ impl InternalProbeIntake {
 
     pub fn admits_peer_pin(&self, node: &NodeId, key: [u8; 32]) -> bool {
         self.peers.admits(node, key)
+    }
+
+    /// Register a single ChildInfo operation context after the owner has
+    /// verified the runtime credential and durably admitted its attempt.
+    /// Dropping the registration revokes this route.
+    pub fn register_child_info_attempt(
+        &self,
+        node: NodeId,
+        public_key: Vec<u8>,
+        context: ContentDigest,
+        handler: Arc<dyn InternalSealedChildInfoHandler>,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<ChildInfoAttemptRegistration, ListenerError> {
+        if node == self.client_node
+            || &node == self.local_node_id()
+            || node_key_fingerprint(&public_key) == Some(self.local_key)
+        {
+            return Err(ListenerError::UnknownPeer);
+        }
+        self.attempts.register(node, public_key, context, handler, current)
     }
 
     pub fn retire_publication(&self) {
@@ -160,6 +195,13 @@ impl InternalProbeIntake {
             publication: publication.clone(),
             peers: self.peers.clone(),
             draining: draining.clone(),
+            child_info: route.is_none().then(|| child_info::Service::new(
+                self.attempts.clone(),
+                publication.clone(),
+                draining.clone(),
+                self.local_node_id().clone(),
+                self.local_key,
+            )),
             rollover: route.map(|route| rollover::CandidateService::new(route, publication.clone())),
         };
         tokio::select! {
@@ -184,6 +226,7 @@ struct Probe {
     publication: OnionPublication,
     peers: Arc<PeerPolicy>,
     draining: watch::Receiver<bool>,
+    child_info: Option<child_info::Service>,
     rollover: Option<rollover::CandidateService>,
 }
 
@@ -198,7 +241,8 @@ impl Probe {
     }
 
     fn respond(&self, request: Request<Incoming>) -> Response<NodeBody> {
-        if !self.admitted(&request) {
+        let child_admission = self.child_info.as_ref().and_then(|route| route.authenticate(&request));
+        if child_admission.is_none() && !self.admitted(&request) {
             return box_response(status(StatusCode::FORBIDDEN, ""));
         }
         if request.uri().path() != INTERNAL_PROBE_PATH || request.uri().query().is_some() {
@@ -216,7 +260,10 @@ impl Probe {
             publication_generation: self.publication.generation(),
         };
         let bytes = match serde_json::to_vec(&body) {
-            Ok(bytes) if bytes.len() <= MAX_INTERNAL_PROBE_RESPONSE && self.admitted(&request) => bytes,
+            Ok(bytes) if bytes.len() <= MAX_INTERNAL_PROBE_RESPONSE
+                && child_admission.as_ref().map_or_else(
+                    || self.admitted(&request), InternalPeerAdmission::is_live,
+                ) => bytes,
             _ => return box_response(status(StatusCode::SERVICE_UNAVAILABLE, "")),
         };
         let body = http_body_util::Full::new(bytes::Bytes::from(bytes))
@@ -227,6 +274,11 @@ impl Probe {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
+        if let Some(admission) = child_admission {
+            if let Some(route) = &self.child_info {
+                route.record_probe(&admission);
+            }
+        }
         response
     }
 }
@@ -243,6 +295,12 @@ impl tower_service::Service<Request<Incoming>> for Probe {
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
         let service = self.clone();
         Box::pin(async move {
+            if child_info::Service::matches(request.uri().path()) {
+                return Ok(match service.child_info {
+                    Some(route) => route.receive(request).await,
+                    None => box_response(status(StatusCode::NOT_FOUND, "")),
+                });
+            }
             if matches!(request.uri().path(), harw_protocol::onion_rollover::PROBE_PATH | harw_protocol::onion_rollover::COMMITTED_PATH) {
                 if let Some(rollover) = service.rollover.as_ref() {
                     return Ok(rollover.handle(request).await);

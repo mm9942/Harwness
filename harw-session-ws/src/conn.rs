@@ -158,6 +158,21 @@ async fn drive_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    // A detached admission denial can precede observable external retirement.
+    // Keep the first denial visible to the driver and every detached check.
+    let (retirement, mut detached_retirement) = watch::channel(None);
+    let shutdown = async {
+        tokio::select! {
+            biased;
+            reason = shutdown => reason,
+            reason = async {
+                let Ok(reason) = detached_retirement.wait_for(Option::is_some).await else {
+                    return CloseReason::Draining;
+                };
+                reason.unwrap_or(CloseReason::Draining)
+            } => reason,
+        }
+    };
     tokio::pin!(shutdown);
     let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
     let (done_tx, mut done_rx) = mpsc::channel::<Finished>(limits.response_buffer.max(1));
@@ -236,6 +251,7 @@ where
                             &limits,
                             &in_flight,
                             &done_tx,
+                            &retirement,
                             &mut in_flight_ids,
                             &mut hello_pending,
                             hello_done,
@@ -374,6 +390,7 @@ fn admit_request(
     limits: &WsLimits,
     in_flight: &Arc<Semaphore>,
     done_tx: &mpsc::Sender<Finished>,
+    retirement: &watch::Sender<Option<CloseReason>>,
     in_flight_ids: &mut HashSet<String>,
     hello_pending: &mut Option<String>,
     hello_done: bool,
@@ -425,33 +442,54 @@ fn admit_request(
     }
     let ports = ports.clone();
     let done_tx = done_tx.clone();
+    let retirement = retirement.clone();
     let admission = admission.cloned();
     tokio::spawn(async move {
-        if admission
-            .as_ref()
-            .is_some_and(|scope| scope.admit_request().is_err())
+        if let Some(scope) = &admission
+            && !admit_detached(&retirement, || scope.admit_request())
         {
             return;
         }
-        // After the operation enters its domain owner, it keeps that owner's
-        // lifecycle. Transport retirement neither replays it nor fabricates an outcome.
+        // A dispatched operation keeps its domain owner's lifecycle.
         let dispatched = dispatch_ports(&ports, granted, request).await;
-        if admission
-            .as_ref()
-            .is_some_and(|scope| scope.admit_reply().is_err())
+        let Ok(delivery) = done_tx.reserve().await else {
+            return;
+        };
+        if let Some(scope) = &admission
+            && !admit_detached(&retirement, || scope.admit_reply())
         {
             return;
         }
         // Detach of an unknown session still answers; the writer ignores it.
-        let _ = done_tx
-            .send(Finished {
-                request_id: id,
-                dispatched,
-            })
-            .await;
+        delivery.send(Finished {
+            request_id: id,
+            dispatched,
+        });
         drop(permit);
     });
     None
+}
+
+fn admit_detached(
+    retirement: &watch::Sender<Option<CloseReason>>,
+    check: impl FnOnce() -> Result<(), CloseReason>,
+) -> bool {
+    if retirement.borrow().is_some() {
+        return false;
+    }
+    match check() {
+        Ok(()) => retirement.borrow().is_none(),
+        Err(reason) => {
+            retirement.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(reason);
+                true
+            });
+            false
+        }
+    }
 }
 
 /// Forward frames of one attachment into the shared outbound channel. Each

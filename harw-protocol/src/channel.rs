@@ -68,3 +68,8 @@ pub fn is_dod_method(method: &str) -> bool {
             | crate::methods::METHOD_DOD_ASK_RECEIPT
     )
 }
+
+pub const INTERNAL_SEALED_CHILD_INFO_PATH: &str = "/harw/agent-internal/v1/child-info";
+pub const INTERNAL_SEALED_CHILD_INFO_CONTENT_TYPE: &str = "application/vnd.harw.sealed-child-info";
+pub const INTERNAL_CHILD_INFO_RECEIPT_PATH: &str = "/harw/agent-internal/v1/child-info/receipt";
+pub const INTERNAL_CHILD_INFO_RECEIPT_CONTENT_TYPE: &str = "application/vnd.harw.child-info-receipt";

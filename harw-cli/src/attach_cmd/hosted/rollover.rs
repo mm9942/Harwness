@@ -258,18 +258,33 @@ impl ManagedTarget {
     pub(crate) async fn connect_terminal(
         &self,
     ) -> Result<harw_session_remote::terminal::TerminalConnection, String> {
+        self.connect_terminal_at(None).await
+    }
+
+    #[cfg(feature = "onion-terminal-client")]
+    pub(crate) async fn connect_terminal_at(
+        &self,
+        expected_record: Option<Digest>,
+    ) -> Result<harw_session_remote::terminal::TerminalConnection, String> {
         self.verify().await?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let cancellation = ConnectCancellation::new();
         self.owner.synchronize_channel_before(deadline, &cancellation).await
             .map_err(|error| error.to_string())?;
-        let connection = self.owner.connect_monitored_terminal(deadline, &cancellation).await
+        let connection = self.owner.connect_monitored_terminal_at(deadline, &cancellation, expected_record).await
             .map_err(|error| error.to_string())?;
         self.verify().await?;
         if connection.route_retired() {
             return Err("The managed Onion route retired during the terminal handshake".into());
         }
         Ok(connection)
+    }
+
+    #[cfg(feature = "onion-terminal-client")]
+    pub(crate) async fn terminal_receipt_identity(&self) -> Result<(PathBuf, String, String, String, String), String> {
+        self.verify().await?;
+        Ok((self.binding.home.clone(), self.binding.profile_name.clone(), self.binding.custody.node.clone(),
+            self.owner.recipient_key_digest().to_string(), self.owner.enrollment_digest().to_string()))
     }
 
     pub(in crate::attach_cmd) async fn preflight(&self) -> Result<RolloverStatus, String> {

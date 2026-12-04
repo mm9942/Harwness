@@ -1,6 +1,8 @@
 use std::time::Instant;
 
 use harw_protocol::dod as wire;
+pub use harw_protocol::dod::DefenseAuditState as DodDefenseAuditState;
+use harw_types::dod_audit::DefenseAudit;
 use serde_json::{Value, json};
 
 use super::{DodError, DodSourceIdentity};
@@ -161,6 +163,10 @@ pub struct DodSnapshot {
     pub findings_state: String,
     /// Whether this findings view covers the complete export.
     pub findings_complete: bool,
+    /// Availability and recency of the independently verified Escalator journal.
+    pub defense_audit_state: DodDefenseAuditState,
+    /// Bounded historical outcomes when the journal could be read.
+    pub defense_audit: Option<DefenseAudit>,
     /// Whether an empty findings export was verified by descriptor.
     pub verified_empty: bool,
     /// Current dispatcher owner status when supplied.
@@ -182,6 +188,7 @@ impl DodSnapshot {
         caller: Option<&str>,
     ) -> Self {
         let verified_source = view.source == wire::ExportSource::System;
+        let defense_audit_state = view.defense_audit_state(super::MAX_VIEW_AGE);
         let inbox = view.inbox.map(|inbox| {
             let current = inbox.source_current;
             let recipient = caller.filter(|_| verified_source && view.health_stale == Some(false) && current);
@@ -233,6 +240,8 @@ impl DodSnapshot {
             probes: None,
             findings_state: status(view.findings_state),
             findings_complete: view.findings_complete,
+            defense_audit_state,
+            defense_audit: view.defense_audit,
             verified_empty: false,
             owner_status: None,
             findings: view

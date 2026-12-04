@@ -207,6 +207,8 @@ pub struct TerminalConnection<S = UpgradedIo> {
     #[cfg(feature = "onion")]
     route: Option<crate::ChannelLiveness>,
     #[cfg(feature = "onion")]
+    managed_route_record: Option<harw_protocol::onion_rollover::Digest>,
+    #[cfg(feature = "onion")]
     _rollover: Option<(
         std::sync::Arc<crate::rollover::MountedRollover>,
         std::sync::Arc<crate::rollover::RolloverMonitor>,
@@ -247,6 +249,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
                             #[cfg(feature = "onion")]
                             route: None,
                             #[cfg(feature = "onion")]
+                            managed_route_record: None,
+                            #[cfg(feature = "onion")]
                             _rollover: None,
                         });
                     }
@@ -262,8 +266,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     }
 
     #[cfg(feature = "onion")]
-    pub(crate) fn retain_route(&mut self, route: crate::ChannelLiveness) {
+    pub(crate) fn retain_route(&mut self, route: crate::ChannelLiveness, record: harw_protocol::onion_rollover::Digest) {
         self.route = Some(route);
+        self.managed_route_record = Some(record);
+    }
+
+    /// Signed active locator record selected for this authenticated terminal socket.
+    #[cfg(feature = "onion")]
+    #[must_use]
+    pub fn managed_route_record(&self) -> Option<harw_protocol::onion_rollover::Digest> {
+        self.managed_route_record
     }
 
     #[cfg(feature = "onion")]

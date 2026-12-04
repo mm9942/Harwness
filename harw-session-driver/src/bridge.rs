@@ -1046,6 +1046,22 @@ impl HarwCoreRuntime {
         }
     }
 
+    /// Check the existing in-memory child lease under the specified hosted
+    /// session. Ingress must never hydrate a controller from peer data.
+    #[must_use]
+    pub fn admits_sealed_child_info(
+        &self,
+        session: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+    ) -> bool {
+        self.spawners.lock().is_ok_and(|spawners| {
+            spawners
+                .get(session)
+                .is_some_and(|spawner| spawner.admits_sealed_child_info(session, child, parent))
+        })
+    }
+
     /// The shared live-sink cell of `session` (fresh and unshared when the
     /// table is poisoned).
     fn live_sink(&self, session: &SessionId) -> LiveSink {

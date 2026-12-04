@@ -598,8 +598,19 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::terminal::TerminalConnection> {
+        self.connect_monitored_terminal_at(deadline, cancellation, None).await
+    }
+
+    /// Connect only on the requested signed active locator record, if supplied.
+    #[cfg(feature = "terminal")]
+    pub async fn connect_monitored_terminal_at(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+        expected_record: Option<Digest>,
+    ) -> Result<crate::terminal::TerminalConnection> {
         let mut connection = self
-            .acquire_verified(deadline, cancellation, self.carrier.terminal(deadline, cancellation))
+            .acquire_verified(deadline, cancellation, self.carrier.terminal(deadline, cancellation, expected_record))
             .await?;
         connection.monitor_rollover(Arc::clone(self));
         if connection.route_retired() {

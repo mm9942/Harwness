@@ -127,11 +127,10 @@ pub use terminal::{
     TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
 };
 #[cfg(feature = "dod-shared-carrier")]
-pub use dod::{
-    DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDisposition, DodError, DodFinding,
-    DodInbox, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor, DodSnapshot,
-    DodSourceIdentity, DodVerdict,
-};
+pub use dod::{DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDefenseAuditState,
+    DodDisposition, DodError,
+    DodFinding, DodInbox, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor,
+    DodSnapshot, DodSourceIdentity, DodVerdict};
 
 /// `serde_json`, in der Fassung, die die SDK-Signaturen verwenden.
 pub use serde_json;

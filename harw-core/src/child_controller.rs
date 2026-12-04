@@ -4321,6 +4321,37 @@ impl ManagedAgentSpawner {
             .and_then(|active| active.get(child.as_str()).cloned())
     }
 
+    fn admits_sealed_child_info_locked(
+        &self,
+        active: &BTreeMap<String, ChildRecord>,
+        root: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+    ) -> bool {
+        active.get(child.as_str()).is_some_and(|record| {
+            &record.parent == parent
+                && record.status == ChildStatus::Running
+                && Timestamp::now() < record.lease_expires_at
+                && Self::root_from_active(active, child).as_ref() == Some(root)
+                && self
+                    .child_cancel_token(child)
+                    .is_some_and(|token| !token.is_cancelled())
+        })
+    }
+
+    /// Check the controller's current lease for informational ingress.
+    #[must_use]
+    pub fn admits_sealed_child_info(
+        &self,
+        root: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+    ) -> bool {
+        self.active
+            .lock()
+            .is_ok_and(|active| self.admits_sealed_child_info_locked(&active, root, child, parent))
+    }
+
     /// Friert die minimalen, nicht-autorisierenden Rekonstruktionsdaten eines
     /// bereits admittierten Kindes ein.
     ///
