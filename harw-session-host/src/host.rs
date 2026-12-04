@@ -581,6 +581,8 @@ impl SessionHost {
             host: Arc::clone(&self.inner),
             identity,
             granted: Mutex::new(None),
+            #[cfg(feature = "read-only-workspace-tools")]
+            workspace_tool_transport_retired: AtomicBool::new(false),
             wire_minor: AtomicU32::new(0),
             projects: AtomicBool::new(false),
             manage: AtomicBool::new(false),
@@ -1867,6 +1869,8 @@ pub struct HostConnection {
     host: Arc<HostInner>,
     identity: ClientIdentity,
     granted: Mutex<Option<ClientCaps>>,
+    #[cfg(feature = "read-only-workspace-tools")]
+    workspace_tool_transport_retired: AtomicBool,
     /// Negotiated wire minor (0 before hello).
     wire_minor: AtomicU32,
     /// Feature `projects` was granted at hello.
@@ -1959,12 +1963,25 @@ impl HostConnection {
     /// Separate application routes must also apply their own grants.
     #[must_use]
     pub fn identity_is_current(&self) -> bool {
+        #[cfg(feature = "read-only-workspace-tools")]
+        if self.workspace_tool_transport_retired.load(Ordering::Acquire) {
+            return false;
+        }
         !self.host.is_revoked(&self.identity)
+    }
+
+    /// Retire the exact read-only agent socket and cancel its admitted calls.
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub fn retire_workspace_tool_transport(&self) {
+        if self.identity.agent.is_some() && self.host.tools.read_only_workspace_scope().is_some() {
+            self.workspace_tool_transport_retired.store(true, Ordering::Release);
+            self.host.tools.cancel_connection(self.identity.connection, "workspace tool transport retired");
+        }
     }
 
     /// Caps granted at hello; hello is required before anything else.
     fn granted(&self) -> Result<ClientCaps, HostError> {
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         self.granted
@@ -2196,7 +2213,7 @@ impl HostConnection {
 
     fn hello_sync(&self, params: HelloParams) -> Result<HelloAck, HostError> {
         self.identity.validate()?;
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         let mut granted = self
@@ -4100,7 +4117,7 @@ impl HostConnection {
         )?;
         // A revocation between step 6 and the reservation found nothing to
         // cancel; re-check now that the call is visible to revocation.
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         let events = SlotEvents {

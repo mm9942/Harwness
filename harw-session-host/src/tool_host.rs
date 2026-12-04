@@ -508,6 +508,13 @@ impl ToolHost {
         Ok(host)
     }
 
+    /// Scope configured by trusted workspace-tool composition, if installed.
+    #[cfg(feature = "read-only-workspace-tools")]
+    #[must_use]
+    pub fn read_only_workspace_scope(&self) -> Option<&ReadOnlyWorkspaceToolScope> {
+        self.read_only_scope.as_ref()
+    }
+
     #[cfg(feature = "read-only-workspace-tools")]
     pub(crate) fn check_read_only_agent(&self, identity: &ClientIdentity) -> Result<(), HostError> {
         if let Some(scope) = &self.read_only_scope
