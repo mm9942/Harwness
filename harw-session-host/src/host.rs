@@ -292,6 +292,7 @@ struct HostInner {
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     revoked_devices: Mutex<HashSet<DeviceId>>,
     revoked_connections: Mutex<HashSet<ConnectionId>>,
+    owner_epoch_effect: Mutex<()>,
     draining: std::sync::atomic::AtomicBool,
     /// R18 gateway tool host (tools, agent registry, in-flight calls).
     tools: ToolHost,
@@ -407,6 +408,7 @@ impl SessionHost {
                 slots: Mutex::new(HashMap::new()),
                 revoked_devices: Mutex::new(HashSet::new()),
                 revoked_connections: Mutex::new(HashSet::new()),
+                owner_epoch_effect: Mutex::new(()),
                 draining: std::sync::atomic::AtomicBool::new(false),
                 tools,
                 connections: Mutex::new(BTreeMap::new()),
@@ -530,6 +532,31 @@ impl SessionHost {
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.inner.epoch
+    }
+
+    /// Point-in-time liveness of a locally composed owner grant.
+    #[must_use]
+    pub fn admits_owner_epoch(&self, expected: std::num::NonZeroU64) -> bool {
+        self.epoch() == expected.get()
+            && !self.is_draining()
+            && self.inner.records.is_current_epoch(expected.get())
+    }
+
+    /// Commit one immediate owner effect under the durable epoch and drain
+    /// fences. The caller must enforce the grant, endpoint and job lease.
+    /// The effect must not call drain or reacquire this fence.
+    pub fn with_live_owner_epoch<T>(
+        &self,
+        expected: std::num::NonZeroU64,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _decision = self.inner.owner_epoch_effect.lock().ok()?;
+        if self.epoch() != expected.get() || self.is_draining() {
+            return None;
+        }
+        self.inner
+            .records
+            .with_current_epoch(expected.get(), effect)
     }
 
     /// Install the operations backend of the minor-4 `manage`/`stepup`
@@ -1097,8 +1124,11 @@ impl HostInner {
     }
 
     fn drain(&self, retry_after_ms: u64) {
-        self.draining
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let _effect = self.owner_epoch_effect.lock();
+            self.draining
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(assistant) = self.cloud_assistant.get() {
             assistant.cancel_all();
         }

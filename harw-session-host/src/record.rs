@@ -27,6 +27,7 @@ use crate::error::HostError;
 const DIR_NAME: &str = "hosted-sessions";
 /// Name of the host epoch counter file inside the record directory.
 const EPOCH_FILE: &str = "epoch";
+const EPOCH_LOCK: &str = ".epoch.lock";
 /// File extension of a record file.
 const RECORD_EXT: &str = "json";
 /// Longest session id accepted as a file name.
@@ -537,24 +538,94 @@ impl RecordStore {
     /// Bump the persistent host epoch and return the new value (first call on
     /// a fresh store returns 1).
     pub fn next_epoch(&self) -> Result<u64, HostError> {
-        let path = self.root.join(EPOCH_FILE);
-        let current = match std::fs::read_to_string(&path) {
-            Ok(text) => text.trim().parse::<u64>().map_err(|error| {
-                HostError::Storage(format!("{}: corrupt epoch: {error}", path.display()))
-            })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
-        let next = current
-            .checked_add(1)
-            .ok_or_else(|| HostError::Storage(format!("{}: epoch overflow", path.display())))?;
         self.ensure_root()?;
-        harw_fsutil::write_atomic(
-            &path,
+        let dir = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&dir, true, File::lock)?;
+        let next = Self::epoch_at(&dir)?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| HostError::Storage("host epoch overflow".into()))?;
+        match harw_fsutil::write_atomic_at_with_outcome(
+            dir.as_fd(),
+            std::ffi::OsStr::new(EPOCH_FILE),
             format!("{next}\n").as_bytes(),
             harw_fsutil::AtomicWriteOptions::private(),
+        )? {
+            harw_fsutil::AtomicWriteOutcome::Committed => Ok(next),
+            harw_fsutil::AtomicWriteOutcome::DurabilityUncertain(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn is_current_epoch(&self, expected: u64) -> bool {
+        self.epoch_directory()
+            .and_then(|dir| Self::epoch_at(&dir))
+            .is_ok_and(|epoch| epoch == Some(expected))
+    }
+
+    pub(crate) fn with_current_epoch<T>(
+        &self,
+        expected: u64,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let dir = self.epoch_directory().ok()?;
+        let _lock = Self::lock_epoch(&dir, false, |file| file.try_lock().map_err(io::Error::other)).ok()?;
+        if Self::epoch_at(&dir).ok().flatten() != Some(expected) {
+            return None;
+        }
+        Some(effect())
+    }
+
+    fn epoch_directory(&self) -> std::io::Result<File> {
+        let dir = File::from(harw_fsutil::open_dir_nofollow(&self.root)?);
+        harw_fsutil::ensure_owned_directory(&dir)?;
+        Ok(dir)
+    }
+
+    fn lock_epoch(
+        dir: &File,
+        starting: bool,
+        lock: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> std::io::Result<File> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let name = Path::new(EPOCH_LOCK);
+        let file = harw_fsutil::open_beneath(
+            dir.as_fd(),
+            name,
+            harw_fsutil::OpenMode {
+                create: starting,
+                ..harw_fsutil::OpenMode::read_write()
+            },
         )?;
-        Ok(next)
+        harw_fsutil::ensure_private_regular(&file)?;
+        lock(&file)?;
+        if file.metadata()?.nlink() != 1 || !harw_fsutil::same_file_at(dir.as_fd(), name, &file)? {
+            return Err(io::Error::other("host epoch lock changed"));
+        }
+        Ok(file)
+    }
+
+    fn epoch_at(dir: &File) -> std::io::Result<Option<u64>> {
+        let name = Path::new(EPOCH_FILE);
+        let file = match harw_fsutil::open_beneath(
+            dir.as_fd(),
+            name,
+            harw_fsutil::OpenMode::read_only(),
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        harw_fsutil::ensure_private_regular(&file)?;
+        let mut text = String::new();
+        file.take(32).read_to_string(&mut text)?;
+        if text.len() >= 32 {
+            return Err(io::Error::other("invalid host epoch length"));
+        }
+        text.trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| io::Error::other("invalid host epoch"))
     }
 
     /// Restart recovery (PL-65 §2.2 "Reclaim and restart recovery"): no turn

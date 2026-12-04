@@ -446,6 +446,24 @@ impl TranscriptStore {
         Ok(snapshot.matches_snapshot(&std::fs::symlink_metadata(path)?))
     }
 
+    /// Certify the caller's validated snapshot under the transcript writer
+    /// lock, including after a restart without an in-memory commit cursor.
+    /// A concurrent append or replacement requires a fresh read.
+    pub fn confirm_snapshot_durable(
+        &self,
+        sid: &SessionId,
+        snapshot: &TranscriptReader,
+    ) -> SessionStoreResult<bool> {
+        let path = self.transcript_path(sid)?;
+        let _lock = lock_transcript(&path, sid)?;
+        if !self.snapshot_is_current(sid, snapshot)? {
+            return Ok(false);
+        }
+        snapshot.sync_snapshot_data()?;
+        sync_parent_directory(transcript_parent(&path)?)?;
+        self.snapshot_is_current(sid, snapshot)
+    }
+
     /// Cuts off a torn final JSONL line under the exclusive transcript lock.
     ///
     /// # Description
@@ -1093,6 +1111,31 @@ mod tests {
         assert!(!store.snapshot_is_current(&sid, &snapshot)?);
         assert_eq!(store.reader(&sid)?.count(), 2);
         assert!(store.snapshot_is_current(&sid, &store.snapshot_reader(&sid, 4096)?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_certification_requires_an_unchanged_unlocked_transcript() -> SessionStoreResult<()> {
+        let repo = tempfile::tempdir()?;
+        let store = TranscriptStore::new(repo.path());
+        let sid = SessionId::from_str("certification-test");
+        store.append(&record(sid.as_str(), 0))?;
+
+        let mut snapshot = store.snapshot_reader(&sid, 4096)?;
+        assert_eq!(snapshot.next().transpose()?.map(|row| row.sequence), Some(0));
+        assert!(snapshot.next().is_none());
+
+        let path = store.transcript_path(&sid)?;
+        let writer = lock_transcript(&path, &sid)?;
+        assert!(matches!(
+            store.confirm_snapshot_durable(&sid, &snapshot),
+            Err(SessionStoreError::LockContended { session }) if session == sid
+        ));
+        drop(writer);
+        assert!(store.confirm_snapshot_durable(&sid, &snapshot)?);
+
+        store.append(&record(sid.as_str(), 1))?;
+        assert!(!store.confirm_snapshot_durable(&sid, &snapshot)?);
         Ok(())
     }
 
