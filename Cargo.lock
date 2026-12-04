@@ -6155,6 +6155,7 @@ dependencies = [
  "rustix 1.1.5",
  "sd-listen-fds",
  "seccompiler",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",
