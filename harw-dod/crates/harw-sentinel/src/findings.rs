@@ -230,7 +230,7 @@ use harw_authority::{EgressTarget, NetworkScope};
 use harw_dod_config::ResolvedObservationProfile;
 use harw_dod_rules::rule::RuleContext;
 use harw_dod_rules::{FindingKind, ListenerHistory, RuleConfig, run_rules, run_rules_checked};
-use harw_dod_sentinel::spool::{MAX_CONTEXT_EVENTS, slice_record};
+use harw_dod_sentinel::spool::{MAX_CONTEXT_EVENTS, slice_record_with_trigger_coverage};
 use harw_dod_sentinel::{BufferMark, EvidenceBuffer};
 use harw_dod_signals::{
     EventKind, Hardness, HostSample, SecurityEvent, SecurityEvidence, Severity,
@@ -761,7 +761,7 @@ impl RuleCycle {
                     rule_config: self.rule_config.as_ref(),
                     ..RuleInputs::scope_only(&self.network_scope)
                 };
-                let reported = report_findings(
+                let reported = report_findings_with_coverage(
                     sink,
                     &delta.evidence,
                     &rate_samples,
@@ -774,6 +774,7 @@ impl RuleCycle {
                         spool: self.spool.as_ref(),
                         context: &ring,
                     },
+                    delta.events_lost == 0,
                 );
                 // PL-100 WP1.6: erst ausgewertet, dann gelernt — ein neuer
                 // Listener wird in seinem ersten Zyklus gemeldet.
@@ -901,8 +902,25 @@ pub fn report_findings(
     now: Timestamp,
     inputs: RuleInputs<'_>,
     cgroup_kids: &CgroupKids,
+    throttle: Option<&mut FindingThrottle>,
+    outputs: ReportOutputs<'_>,
+) -> usize {
+    report_findings_with_coverage(
+        sink, evidence, rate_samples, now, inputs, cgroup_kids, throttle, outputs, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_findings_with_coverage(
+    sink: &dyn TelemetrySink,
+    evidence: &SecurityEvidence,
+    rate_samples: &[HostSample],
+    now: Timestamp,
+    inputs: RuleInputs<'_>,
+    cgroup_kids: &CgroupKids,
     mut throttle: Option<&mut FindingThrottle>,
     mut outputs: ReportOutputs<'_>,
+    coverage_intact: bool,
 ) -> usize {
     let samples = with_rates(&evidence.samples, rate_samples);
     let ctx = inputs.context(now, &samples, &evidence.events);
@@ -915,8 +933,14 @@ pub fn report_findings(
     let provenance = attribute_provenance(&findings, &evidence.events, now, inputs, cgroup_kids);
 
     let mut reported = 0_usize;
-    for ((finding, finding_scope), Provenance { origin, triggers }) in
-        findings.iter().zip(&scopes).zip(&provenance)
+    for (
+        (finding, finding_scope),
+        Provenance {
+            origin,
+            triggers,
+            complete,
+        },
+    ) in findings.iter().zip(&scopes).zip(&provenance)
     {
         sink.record(
             &SECURITY_FINDING_TOTAL,
@@ -983,13 +1007,27 @@ pub fn report_findings(
             .iter()
             .filter_map(|index| evidence.events.get(*index))
             .collect();
-        let record_digest = outputs
-            .spool
-            .and_then(|spool| spool_record(spool, finding, &trigger_events, outputs.context, now));
+        let complete = coverage_intact && *complete && trigger_events.len() == triggers.len();
+        let attested = complete
+            && origin.cgroup_kid.is_some_and(|kid| {
+                trigger_events.iter().all(|event| cgroup_kids.attests(event, kid))
+            });
+        let record_digest = outputs.spool.and_then(|spool| {
+            spool_record(
+                spool,
+                finding,
+                &trigger_events,
+                outputs.context,
+                now,
+                attested.then_some(origin),
+            )
+        });
         // Export v3 (PL-100 WP0.12): Stempel, Herkunft, Record und Karte.
         if let Some(exporter) = outputs.exporter.as_deref_mut() {
             let card = EvidenceCard::from_events(&trigger_events);
-            let dispatch = DispatchOrigin::from_events(&trigger_events);
+            let dispatch = complete
+                .then(|| DispatchOrigin::from_events(&trigger_events))
+                .flatten();
             let fields = LineFields {
                 scope: finding_scope.as_deref(),
                 cgroup_kid: origin.cgroup_kid,
@@ -1012,7 +1050,7 @@ pub fn report_findings(
 /// # Description
 /// Ausschnitt: `triggers` plus die jüngsten höchstens
 /// [`MAX_CONTEXT_EVENTS`] Ereignisse aus `ring`, die kein auslösendes sind
-/// ([`slice_record`], Grenze [`SpoolWriter::max_record_bytes`]). Ein
+/// ([`slice_record_with_trigger_coverage`], Grenze [`SpoolWriter::max_record_bytes`]). Ein
 /// Record, der schon beim Zuschneiden scheitert, wird beim Schreiber
 /// gezählt (`RecordTooLarge` und andere; `health.json`).
 ///
@@ -1025,11 +1063,34 @@ fn spool_record(
     triggers: &[&SecurityEvent],
     ring: &[&SecurityEvent],
     now: Timestamp,
+    complete_origin: Option<&FindingOrigin>,
 ) -> Option<ContentDigest> {
     if !spool.is_available() {
         return None;
     }
-    let trigger_events: Vec<SecurityEvent> = triggers.iter().copied().cloned().collect();
+    let mut trigger_events: Vec<SecurityEvent> = triggers.iter().copied().cloned().collect();
+    // Materialize the independently witnessed kernel ID in the trigger prefix.
+    let complete = complete_origin.is_some_and(|origin| {
+        let Some((uid, kid)) = origin.uid.zip(origin.cgroup_kid) else {
+            return false;
+        };
+        let Some(raw) = harw_dod_signals::Actor::raw_cgroup(kid) else {
+            return false;
+        };
+        if trigger_events
+            .iter()
+            .any(|event| event.actor.as_ref().is_none_or(|actor| actor.uid != uid))
+        {
+            return false;
+        }
+        for actor in trigger_events
+            .iter_mut()
+            .filter_map(|event| event.actor.as_mut())
+        {
+            actor.cgroup = Some(raw.clone());
+        }
+        true
+    });
     let mut context: Vec<SecurityEvent> = ring
         .iter()
         .rev()
@@ -1040,12 +1101,13 @@ fn spool_record(
         .collect();
     // Jüngste zuerst gesammelt; der Record trägt sie in Ring-Reihenfolge.
     context.reverse();
-    match slice_record(
+    match slice_record_with_trigger_coverage(
         finding,
         &trigger_events,
         &context,
         now,
         spool.max_record_bytes(),
+        complete,
     ) {
         Ok(record) => {
             let digest = record.digest();
@@ -1099,6 +1161,8 @@ struct Provenance {
     /// Indices into the delta's events whose single-event run produces the
     /// finding's signature, in delta order, at most [`MAX_TRIGGER_EVENTS`].
     triggers: Vec<usize>,
+    /// Whether this bounded trigger list covers the whole unambiguous set.
+    complete: bool,
 }
 
 /// Derives the [`Provenance`] of each finding (see the module
@@ -1140,10 +1204,12 @@ fn attribute_provenance(
                     let (count, pooled) = slot.get_mut();
                     *count = count.saturating_add(1);
                     pooled.origin.merge(&origin, raw.summary());
-                    if pooled.triggers.len() < MAX_TRIGGER_EVENTS
-                        && pooled.triggers.last() != Some(&index)
-                    {
-                        pooled.triggers.push(index);
+                    if pooled.triggers.last() != Some(&index) {
+                        if pooled.triggers.len() < MAX_TRIGGER_EVENTS {
+                            pooled.triggers.push(index);
+                        } else {
+                            pooled.complete = false;
+                        }
                     }
                 }
                 Entry::Vacant(slot) => {
@@ -1152,6 +1218,7 @@ fn attribute_provenance(
                         Provenance {
                             origin: origin.clone(),
                             triggers: vec![index],
+                            complete: true,
                         },
                     ));
                 }
@@ -1177,12 +1244,14 @@ fn attribute_provenance(
                 if in_full_run.get(signature) != Some(count) {
                     provenance.origin.uid = None;
                     provenance.origin.cgroup_kid = None;
+                    provenance.complete = false;
                 }
                 provenance
             }
             None => Provenance {
                 origin: FindingOrigin::unattributed(finding.summary()),
                 triggers: Vec::new(),
+                complete: false,
             },
         })
         .collect()
@@ -2253,14 +2322,39 @@ mod tests {
         let mut buffer = EvidenceBuffer::new(16, 16);
         buffer.push_event(listener_event(8080));
         buffer.push_event(listener_event(8081));
-        let trigger = egress_by_process(1000);
+        let mut trigger = egress_by_process(1000);
+        let cgroup_path = "/sys/fs/cgroup/harw.slice/job";
+        if let Some(actor) = trigger.actor.as_mut() {
+            actor.cgroup = Some(
+                harw_types::CgroupId::try_from_str(cgroup_path).map_err(ctx("cgroup"))?,
+            );
+        }
+        let mut kids = CgroupKids::default();
+        kids.record(cgroup_path, 42);
+        assert!(
+            !kids.attests(&trigger, 42),
+            "a matching path alone cannot attest an event"
+        );
+        kids.record_probe_event(&trigger, 42);
+        assert!(kids.attests(&trigger, 42));
+        let mut ambiguous = kids.clone();
+        ambiguous.record(cgroup_path, 77);
+        assert!(!ambiguous.attests(&trigger, 42));
+        let mut unrelated = trigger.clone();
+        if let Some(actor) = unrelated.actor.as_mut() {
+            actor.uid = 1001;
+        }
+        assert!(!kids.attests(&unrelated, 42));
         buffer.push_event(trigger.clone());
+        if let Some(actor) = trigger.actor.as_mut() {
+            actor.cgroup = harw_dod_signals::Actor::raw_cgroup(42);
+        }
 
         let reported = rules.evaluate(
             &buffer,
             &harw_observe::NullSink,
             Timestamp::UNIX_EPOCH,
-            &CgroupKids::default(),
+            &kids,
             Some(&mut exporter),
         );
         assert_eq!(reported, 1, "only the egress flow is a finding");
@@ -2283,6 +2377,10 @@ mod tests {
             .map_err(|error| TestError::Unexpected(error.to_string()))?;
         let events = &record.evidence().events;
         assert_eq!(
+            record.complete_trigger_origin().map(|origin| origin.cgroup_kid()),
+            Some(42)
+        );
+        assert_eq!(
             events.as_slice(),
             [trigger, listener_event(8080), listener_event(8081)].as_slice(),
             "trigger first, then the ring context in ring order"
@@ -2292,7 +2390,11 @@ mod tests {
         assert_eq!(line["schema_version"], 4);
         assert_eq!(line["dispatch"]["uid"], 1000);
         assert_eq!(line["dispatch"]["loopback"], false);
-        assert!(line["dispatch"]["sensor"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            line["dispatch"]["sensor"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         assert_eq!(line["record_digest"], record.digest().to_string());
         assert_eq!(line["finding_id"], record.finding_id().as_str());
         assert_eq!(line["seq"], 1);

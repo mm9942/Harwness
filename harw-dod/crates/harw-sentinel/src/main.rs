@@ -2085,10 +2085,20 @@ fn drain_external_events(
         // keine cgroup (PL-97 E4, siehe `cgroup_resolve`).
         // Die Kernel-ID bleibt für diesen Zyklus neben dem Pfad erhalten
         // (`cgroup_kid` der Befunde, PL-100 WP0.4/WP0.9).
-        if let Some(actor) = item.event.actor.as_mut() {
-            let kid = cgroup_resolve::resolve_actor_cgroup(actor, resolver.as_deref_mut());
-            if let (Some(kid), Some(path)) = (kid, actor.cgroup.as_ref()) {
+        let kid = item.event.actor.as_mut().and_then(|actor| {
+            cgroup_resolve::resolve_actor_cgroup(actor, resolver.as_deref_mut())
+        });
+        if let Some(kid) = kid {
+            if let Some(path) = item
+                .event
+                .actor
+                .as_ref()
+                .and_then(|actor| actor.cgroup.as_ref())
+            {
                 cgroup_kids.record(path.as_str(), kid);
+            }
+            if dropped == 0 {
+                cgroup_kids.record_probe_event(&item.event, kid);
             }
         }
         tracing::debug!(
