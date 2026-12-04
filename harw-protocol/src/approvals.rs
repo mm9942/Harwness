@@ -84,6 +84,19 @@ pub enum ApprovalKind {
 }
 
 impl ApprovalKind {
+    /// Structured question payload in the existing dynamic-tool wire shape.
+    #[must_use]
+    pub fn question_arguments(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::DynamicTool {
+                tool_name,
+                arguments,
+                ..
+            } if tool_name == "ask_user" => Some(arguments),
+            _ => None,
+        }
+    }
+
     /// Gibt die `TurnId` zurück, der diese Anfrage entstammt.
     ///
     /// # Returns

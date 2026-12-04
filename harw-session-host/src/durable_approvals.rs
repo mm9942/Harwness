@@ -32,7 +32,7 @@ use harw_types::{
 };
 use jiff::SignedDuration;
 
-use crate::approvals::{ApprovalBackend, ApprovalReplay, ResolveOutcome};
+use crate::approvals::{ApprovalBackend, ApprovalReplay, ResolveOutcome, validate_response};
 use crate::error::HostError;
 use crate::identity::actor_label;
 
@@ -216,9 +216,11 @@ impl ApprovalBackend for DurableApprovals {
         if let Some(done) = self.already_resolved(&session, &id)? {
             return Ok(done);
         }
-        if self.load_request(&session, &id)?.is_expired(now) {
+        let request = self.load_request(&session, &id)?;
+        if request.is_expired(now) {
             return Ok(ResolveOutcome::Expired);
         }
+        validate_response(&request, decision, reason.as_deref())?;
         let clock = At(now);
         for attempt in 0..=LOCK_RETRIES {
             match self.store.resolve_any_actor(

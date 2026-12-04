@@ -38,11 +38,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use harw_core::cancel::{CancelReason, CancelToken};
 use harw_core::dod_taint::pending_ask_reason;
 use harw_core::mode::InteractionMode;
-use harw_core::turn_loop::TurnControl;
+use harw_core::turn_loop::{TurnControl, resume_after_resolved_approval, resume_after_resolved_question};
 use harw_core::{
     AgentEvent, AgentEventKind, AgentSession, ApprovalResolution, ModelProvider, StateStore,
-    TurnInput as CoreTurnInput, TurnOutcome as CoreOutcome, resume_after_approval,
-    run_turn_durable,
+    TurnInput as CoreTurnInput, TurnOutcome as CoreOutcome, run_turn_durable,
 };
 use harw_protocol::approvals::ApprovalKind;
 use harw_protocol::{AgentOrchestrationStatus, ApprovalRequest, SessionEvent, TurnEvent};
@@ -188,6 +187,18 @@ pub trait CoreRuntime: Send + Sync + 'static {
         resolution: ApprovalResolution,
         events: CoreEvents,
     ) -> CoreFuture<'a, CoreOutcome>;
+
+    /// Continue the exact parked question from an answer the host has validated.
+    fn resume_after_question<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _actor: ApprovalActor,
+        _decision: &'a ApprovalResolutionRecord,
+        _result: serde_json::Value,
+        _events: CoreEvents,
+    ) -> CoreFuture<'a, CoreOutcome> {
+        Box::pin(async { Err(DriverBridgeError::Runtime("runtime does not support structured questions".into())) })
+    }
 
     /// The approval the session is parked on, if any.
     fn parked_approval<'a>(
@@ -544,6 +555,13 @@ impl CoreTurnDriver {
                 )
             })?;
         let mut wire = parked.request;
+        if matches!(&wire.kind, ApprovalKind::DynamicTool { tool_name, .. } if tool_name == "ask_user")
+            && wire.id.as_str() != request.as_str()
+        {
+            return Err(DriverBridgeError::Approval(
+                "core outcome does not match the parked question".into(),
+            ));
+        }
         wire.id = ApprovalId::from_str(request.as_str());
         match self.approvals.pending(session, request) {
             Ok(record) => {
@@ -625,6 +643,7 @@ fn require_same_wire_request(saved: &ApprovalRequest, parked: &ApprovalRequest) 
     };
     if saved.id != parked.id || kind(saved)? != kind(parked)?
         || saved.requested_at != parked.requested_at || saved.timeout_at != parked.timeout_at
+        || saved.decisions != parked.decisions
     {
         return Err(DriverBridgeError::Approval("saved approval does not match the parked request".into()));
     }
@@ -911,15 +930,32 @@ impl TurnDriver for CoreTurnDriver {
             // The core only accepts the actor bound when it parked; the
             // resolver (`record.actor`) stays in the durable record as audit.
             // Who may resolve is decided by the host (caps), not here.
-            let bound = match self.runtime.parked_approval(&session_id).await? {
-                Some(parked) => parked.actor,
-                None => record.actor,
+            let parked = self.runtime.parked_approval(&session_id).await?;
+            if record.session != session_id {
+                return Err(DriverBridgeError::Approval(
+                    "approval decision belongs to another parked request".into(),
+                ).into());
+            }
+            let answer = if let Some(parked) = &parked
+                && resolution == ApprovalResolution::Approve
+                && matches!(&parked.request.kind, ApprovalKind::DynamicTool { tool_name, .. } if tool_name == "ask_user")
+            {
+                let request = self.stored_wire(&session_id, &record.request)?
+                    .ok_or_else(|| DriverBridgeError::Approval("resolved question has no saved payload".into()))?;
+                require_same_wire_request(&request, &parked.request)?;
+                Some(harw_session_host::approvals::question_result(&request, record.comment.as_deref())?
+                    .ok_or_else(|| DriverBridgeError::Approval("saved approval is not a structured question".into()))?)
+            } else {
+                None
             };
+            let bound = parked.map_or_else(|| record.actor.clone(), |parked| parked.actor);
             let (tx, rx) = mpsc::unbounded_channel();
             self.runtime.bind_live_sink(&session_id, Arc::clone(&sink));
-            let leg = self
-                .runtime
-                .resume_after_approval(&session_id, bound, resolution, tx);
+            let leg = if let Some(result) = answer {
+                self.runtime.resume_after_question(&session_id, bound, &record, result, tx)
+            } else {
+                self.runtime.resume_after_approval(&session_id, bound, resolution, tx)
+            };
             let result = Self::pump(leg, rx, &mut cancel, &token, &sink).await;
             self.settle(&session_id, &sink, result)
                 .await
@@ -1438,12 +1474,35 @@ impl CoreRuntime for HarwCoreRuntime {
             } = &mut *guard;
             // Non-consuming entry point: the host's backend already resolved
             // the durable request (see the module docs).
-            let leg = resume_after_approval(
+            let leg = resume_after_resolved_approval(
                 &mut core.session,
                 core.model.as_ref(),
                 core.store.as_ref(),
+                &self.approvals,
                 actor,
                 resolution,
+            );
+            drive(leg, session_events, turn_events, &events)
+                .await
+                .map_err(|error| DriverBridgeError::Core(error.to_string()))
+        })
+    }
+
+    fn resume_after_question<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        actor: ApprovalActor,
+        decision: &'a ApprovalResolutionRecord,
+        result: serde_json::Value,
+        events: CoreEvents,
+    ) -> CoreFuture<'a, CoreOutcome> {
+        Box::pin(async move {
+            let slot = self.existing_slot(session_id).await?;
+            let mut guard = slot.lock().await;
+            let Slot { core, session_events, turn_events, .. } = &mut *guard;
+            let leg = resume_after_resolved_question(
+                &mut core.session, core.model.as_ref(), core.store.as_ref(), &self.approvals,
+                actor, &decision.request, &decision.call_id, result,
             );
             drive(leg, session_events, turn_events, &events)
                 .await

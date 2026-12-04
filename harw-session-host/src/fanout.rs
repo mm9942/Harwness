@@ -15,15 +15,18 @@
 //! - Above half fill (frames or bytes) the full profile merges consecutive
 //!   `AssistantDelta`/`ReasoningDelta` of the same turn and keeps only the
 //!   latest `UsageUpdated` of a turn.
-//! - On overflow the queue is cleared and replaced by a single
+//! - On overflow the live queue is cleared and replaced by a single
 //!   [`SessionFrame::Lagged`] whose `resume_from` is the cursor of the oldest
-//!   undelivered frame; the attachment then ends and the client re-attaches
-//!   from that cursor.
+//!   undelivered live frame. The client drains the initial replay and controls
+//!   before re-attaching from that cursor.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use harw_protocol::session_wire::{Cursor, FrameEnvelope, SessionFrame, StreamProfile};
+use harw_protocol::session_wire::{
+    Cursor, FrameEnvelope, INITIAL_ATTACH_CONTROL_MAX_BYTES, INITIAL_ATTACH_CONTROL_MAX_FRAMES,
+    SessionFrame, StreamProfile,
+};
 use harw_protocol::{FrameSource, PortFuture, TurnEvent};
 use harw_types::SessionId;
 use tokio::sync::Notify;
@@ -63,8 +66,20 @@ struct Entry {
     first: Cursor,
 }
 
+impl Entry {
+    fn initial(envelope: FrameEnvelope) -> Option<Self> {
+        let bytes = frame_bytes(&envelope);
+        (bytes > 0 && bytes <= MAX_ATTACH_ENVELOPE_BYTES).then_some(Self {
+            first: envelope.cursor,
+            envelope,
+            bytes,
+        })
+    }
+}
+
 #[derive(Default)]
 struct State {
+    initial: VecDeque<Entry>,
     queue: VecDeque<Entry>,
     bytes: usize,
     closed: bool,
@@ -123,6 +138,9 @@ pub fn attachment(
 fn frame_bytes(envelope: &FrameEnvelope) -> usize {
     serde_json::to_vec(envelope).map_or(0, |bytes| bytes.len())
 }
+
+// Leave space for the JSON-RPC notification wrapper beneath the socket limit.
+const MAX_ATTACH_ENVELOPE_BYTES: usize = 1024 * 1024 - 128;
 
 /// True when the compact profile drops this frame outright.
 fn compact_drops(frame: &SessionFrame) -> bool {
@@ -223,19 +241,114 @@ fn is_usage_of(frame: &SessionFrame, turn: &harw_types::TurnId) -> bool {
 }
 
 impl AttachmentQueue {
-    /// Queue a supplemental snapshot frame only if it leaves room for live traffic.
-    pub(crate) fn push_snapshot_context(&self, envelope: FrameEnvelope) {
-        let size = frame_bytes(&envelope);
-        let limits = self.inner.limits;
-        let Some(mut state) = self.inner.lock() else { return };
-        if state.closed || state.queue.len() >= limits.max_frames / 2
-            || state.bytes.saturating_add(size) > limits.max_bytes / 2
-        {
-            return;
+    /// Append an initial replay batch. A failed fit preserves what was queued.
+    pub(crate) fn try_attach(&self, envelopes: impl IntoIterator<Item = FrameEnvelope>) -> bool {
+        let Some(mut state) = self.inner.lock() else {
+            return false;
+        };
+        if state.closed || !state.initial.is_empty() {
+            return false;
         }
-        Self::append(&mut state, envelope, size, None, limits);
+        let limits = self.inner.limits;
+        let frames_left = limits.max_frames.saturating_sub(state.queue.len());
+        let bytes_left = limits.max_bytes.saturating_sub(state.bytes);
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        for envelope in envelopes {
+            if profile_drops(self.inner.profile, &envelope.frame) {
+                continue;
+            }
+            let Some(entry) = Entry::initial(envelope) else {
+                return false;
+            };
+            bytes = bytes.saturating_add(entry.bytes);
+            if batch.len() == frames_left || bytes > bytes_left {
+                return false;
+            }
+            batch.push(entry);
+        }
+        state.bytes += bytes;
+        state.queue.extend(batch);
         drop(state);
         self.inner.notify.notify_one();
+        true
+    }
+
+    /// Seal the replay, optional live tail and mandatory controls before the
+    /// attachment is visible to live producers.
+    pub(crate) fn finish_attach(
+        &self,
+        replay_frames: usize,
+        pending: impl IntoIterator<Item = FrameEnvelope>,
+        trailing: impl IntoIterator<Item = FrameEnvelope>,
+        ready: FrameEnvelope,
+        incomplete_notice: FrameEnvelope,
+        mut incomplete: bool,
+    ) -> bool {
+        let (Some(ready), Some(notice)) = (Entry::initial(ready), Entry::initial(incomplete_notice)) else {
+            return false;
+        };
+        let Some(mut after_tail) = trailing.into_iter().map(Entry::initial).collect::<Option<VecDeque<_>>>() else {
+            return false;
+        };
+        let trailing_count = after_tail.len() + 1;
+        let mut control_bytes = after_tail.iter().fold(ready.bytes, |total, entry| {
+            total.saturating_add(entry.bytes)
+        });
+        let fits = |frames, bytes| {
+            frames <= INITIAL_ATTACH_CONTROL_MAX_FRAMES && bytes <= INITIAL_ATTACH_CONTROL_MAX_BYTES
+        };
+        if !fits(trailing_count, control_bytes) {
+            return false;
+        }
+        let mut before_tail = VecDeque::new();
+        for envelope in pending {
+            let count = trailing_count + before_tail.len();
+            if count == INITIAL_ATTACH_CONTROL_MAX_FRAMES {
+                incomplete = true;
+                break;
+            }
+            let Some(entry) = Entry::initial(envelope) else {
+                incomplete = true;
+                continue;
+            };
+            let bytes = control_bytes.saturating_add(entry.bytes);
+            if !fits(count + 1, bytes) {
+                incomplete = true;
+                continue;
+            }
+            control_bytes = bytes;
+            before_tail.push_back(entry);
+        }
+        if incomplete {
+            while !fits(
+                trailing_count + before_tail.len() + 1,
+                control_bytes.saturating_add(notice.bytes),
+            ) {
+                let Some(removed) = before_tail.pop_back() else {
+                    return false;
+                };
+                control_bytes -= removed.bytes;
+            }
+            after_tail.push_back(notice);
+        }
+        after_tail.push_back(ready);
+        let Some(mut state) = self.inner.lock() else {
+            return false;
+        };
+        if state.closed || !state.initial.is_empty() || replay_frames > state.queue.len() {
+            return false;
+        }
+        let mut live_tail = state.queue.split_off(replay_frames);
+        let mut initial = std::mem::take(&mut state.queue);
+        initial.append(&mut before_tail);
+        initial.append(&mut live_tail);
+        initial.append(&mut after_tail);
+        state.initial = initial;
+        state.bytes = 0;
+        drop(state);
+        self.inner.notify.notify_one();
+        true
     }
 
     /// Queue one frame. Never blocks and never awaits.
@@ -418,7 +531,7 @@ impl AttachmentQueue {
     /// Frames queued and not yet delivered.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock().map_or(0, |state| state.queue.len())
+        self.inner.lock().map_or(0, |state| state.initial.len() + state.queue.len())
     }
 
     /// True when no frame is waiting for delivery.
@@ -446,6 +559,9 @@ impl AttachmentStream {
         let Some(mut state) = self.inner.lock() else {
             return Next::Ended;
         };
+        if let Some(entry) = state.initial.pop_front() {
+            return Next::Frame(Box::new(entry.envelope));
+        }
         if let Some(entry) = state.queue.pop_front() {
             state.bytes = state.bytes.saturating_sub(entry.bytes);
             return Next::Frame(Box::new(entry.envelope));
@@ -485,6 +601,7 @@ impl Drop for AttachmentStream {
         // Consumer gone: stop queueing and release the buffered frames.
         if let Some(mut state) = self.inner.lock() {
             state.closed = true;
+            state.initial.clear();
             state.queue.clear();
             state.bytes = 0;
         }
@@ -610,6 +727,57 @@ mod tests {
             PushOutcome::Queued
         );
         assert_eq!(ctx(consumer.await, "join consumer")?, Some(7));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_overflow_preserves_initial_approval_and_presence() -> TestResult {
+        use harw_protocol::approvals::{ApprovalKind, ApprovalRequest};
+        use harw_types::{ApprovalId, ReviewDecision, RiskLevel, WorkId};
+
+        let (queue, mut stream) = attachment(sid()?, StreamProfile::Full, big_limits(1));
+        let requested_at = jiff::Timestamp::UNIX_EPOCH;
+        let approval = ApprovalRequest {
+            id: ApprovalId::new(),
+            work_id: WorkId::new(),
+            kind: ApprovalKind::Exec {
+                turn_id: tid("turn-approval")?,
+                command: vec!["true".into()],
+                cwd: "/workspace".into(),
+                reasoning: None,
+            },
+            summary: "Run true".into(),
+            risk: RiskLevel::Low,
+            requested_at,
+            timeout_at: ApprovalRequest::default_timeout_at(requested_at),
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        };
+        let approval_id = approval.id.clone();
+        assert!(queue.try_attach([env(1, SessionFrame::Heartbeat)?]));
+        assert!(queue.finish_attach(
+            1,
+            [env(2, SessionFrame::ApprovalRequested(approval))?],
+            [],
+            env(2, SessionFrame::Presence { attached: Vec::new() })?,
+            env(2, SessionFrame::Heartbeat)?,
+            false,
+        ));
+        assert_eq!(queue.push(env(3, SessionFrame::Heartbeat)?), PushOutcome::Queued);
+        assert_eq!(queue.push(env(4, SessionFrame::Heartbeat)?), PushOutcome::Lagged);
+        assert_eq!(next_live(&mut stream).await?.0, 1);
+        assert!(matches!(
+            next_live(&mut stream).await?.1,
+            SessionFrame::ApprovalRequested(request) if request.id == approval_id,
+        ));
+        assert!(matches!(
+            next_live(&mut stream).await?.1,
+            SessionFrame::Presence { .. },
+        ));
+        assert!(matches!(
+            next_live(&mut stream).await?.1,
+            SessionFrame::Lagged { resume_from } if resume_from == at(3),
+        ));
+        assert!(stream.recv().await.is_none());
         Ok(())
     }
 

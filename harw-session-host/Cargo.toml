@@ -33,6 +33,7 @@ zeroize = "1.9.0"
 harw-tools = { path = "../harw-tools" }
 harw-extension-api = { path = "../harw-extension-api", optional = true }
 harw-tool-fs = { path = "../harw-tool-fs", optional = true }
+harw-tool-plan = { path = "../harw-tool-plan" }
 harw-authority = { path = "../harw-authority" }
 harw-sandbox = { path = "../harw-sandbox" }
 # stepup: Nonce und Hash.
