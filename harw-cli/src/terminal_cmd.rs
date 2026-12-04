@@ -74,6 +74,7 @@ impl TerminalTarget {
     }
 
     fn require_same_identity(&self) -> Result<(), String> {
+        crate::attach_cmd::require_unmanaged_alias(&self.home, self.profile.label())?;
         if harw_home::active_profile_name(&self.home) != self.local_profile
             || read_pins(&self.pin_directory)? != self.pins
         {
@@ -120,11 +121,14 @@ pub(crate) fn run(args: &TerminalArgs, home_override: Option<PathBuf>) -> Result
         host: Some(args.host.clone()),
         socket: None,
         session: None,
+        rollover_preflight: false,
+        rollover_recover: None,
     })?;
     if args.action.is_interactive() {
         remote_terminal::local_size().map_err(|error| error.to_string())?;
     }
     let home = crate::home::resolve_home(home_override)?;
+    crate::attach_cmd::require_unmanaged_alias(&home, &args.host)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

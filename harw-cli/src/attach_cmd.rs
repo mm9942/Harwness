@@ -140,6 +140,23 @@ impl Target {
         home_override: Option<PathBuf>,
         options: ConnectOptions,
     ) -> Result<RemotePort, String> {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if matches!(&self, Self::Node { .. }) {
+            let home = crate::home::resolve_home(home_override.clone())?;
+            if let Some(managed) = hosted::rollover::ManagedTarget::load(
+                &self, home, hosted::rollover::Mount::Configured,
+            ).await? {
+                return managed.connect(options).await;
+            }
+        }
+        self.connect_unmanaged(home_override, options).await
+    }
+
+    async fn connect_unmanaged(
+        self,
+        home_override: Option<PathBuf>,
+        options: ConnectOptions,
+    ) -> Result<RemotePort, String> {
         let connection = match self {
             Self::Unix(path) => connect_unix(path.clone(), options)
                 .await
@@ -167,18 +184,36 @@ pub(crate) fn resolve_target(args: &AttachArgs) -> Result<Target, String> {
         return Ok(Target::Unix(socket.clone()));
     }
     if let Some(alias) = &args.host {
-        let dir = state_dir(
-            env("HARW_STATE_DIR").as_deref(),
-            env("XDG_STATE_HOME").as_deref(),
-            env("HOME").as_deref(),
-        )?;
-        let record = AliasStore::new(&dir)
-            .get(alias)
-            .map_err(|e| format!("Host-Alias `{alias}`: {e}"))?
-            .ok_or_else(|| format!("Host-Alias `{alias}` ist unbekannt"))?;
-        return target_from_record(&record);
+        return resolve_alias(alias);
     }
     default_socket(env("XDG_RUNTIME_DIR").as_deref()).map(Target::Unix)
+}
+
+pub(crate) fn resolve_alias(alias: &str) -> Result<Target, String> {
+    let dir = state_dir(
+        env("HARW_STATE_DIR").as_deref(),
+        env("XDG_STATE_HOME").as_deref(),
+        env("HOME").as_deref(),
+    )?;
+    let record = AliasStore::new(&dir)
+        .get(alias)
+        .map_err(|e| format!("Host-Alias `{alias}`: {e}"))?
+        .ok_or_else(|| format!("Host-Alias `{alias}` ist unbekannt"))?;
+    target_from_record(&record)
+}
+
+/// Keep dedicated tools without a managed route from silently dialing genesis.
+pub(crate) fn require_unmanaged_alias(home: &Path, alias: &str) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    {
+        let directory = crate::session_serve_remote::remote_state_dir(home)?;
+        if hosted::rollover::present(&directory, alias)? {
+            return Err("This action is unavailable on the enrolled managed Onion route".into());
+        }
+    }
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let _ = (home, alias);
+    Ok(())
 }
 
 /// Führt `harw attach` aus.
@@ -193,12 +228,75 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
         .build()
         .map_err(|e| format!("Runtime konnte nicht gestartet werden: {e}"))?;
     runtime.block_on(async move {
+        let rollover_action = args.rollover_preflight || args.rollover_recover.is_some();
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        if rollover_action {
+            return Err("This build has no managed Onion rollover client".into());
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let managed = {
+            use hosted::rollover::{ManagedTarget, Mount};
+            let mount = if args.rollover_recover.is_some() {
+                Mount::Recover
+            } else if args.rollover_preflight {
+                Mount::Preflight
+            } else {
+                Mount::Configured
+            };
+            let managed = if let Some(alias) = args.host.as_deref() {
+                if matches!(&target, Target::Unix(_)) {
+                    if let Ok(home) = crate::home::resolve_home(home_override.clone()) {
+                        require_unmanaged_alias(&home, alias)?;
+                    }
+                    None
+                } else {
+                    let home = crate::home::resolve_home(home_override.clone())?;
+                    ManagedTarget::load(&target, home, mount).await?
+                }
+            } else {
+                None
+            };
+            if rollover_action {
+                let source = managed.as_ref()
+                    .ok_or("This alias has no explicitly enrolled managed Onion route")?;
+                let status = match args.rollover_recover.as_deref() {
+                    Some(path) => source.recover(path).await?,
+                    None => source.preflight().await?,
+                };
+                println!(
+                    "Onion rollover {:?}, active generation {}, reserved high-water {}",
+                    status.phase, status.active_generation.get(), status.reserved_high_water.get(),
+                );
+                if let Some(progress) = status.progress {
+                    println!(
+                        "Required peers {}, durably staged {}, committed and confirmed {}",
+                        progress.required, progress.staged, progress.committed,
+                    );
+                }
+                if let Some(deadline) = status.drain_until_ms {
+                    println!("Signed drain deadline {deadline} ms since Unix epoch");
+                }
+                return Ok(());
+            }
+            managed.map(Arc::new)
+        };
         #[cfg(all(unix, feature = "onion"))]
         let dod = {
             use std::io::IsTerminal as _;
             if matches!(&target, Target::Node { route: NodeRoute::OnionOnly, .. })
                 && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
             {
+                #[cfg(target_os = "linux")]
+                if let Some(owner) = &managed {
+                    let home = crate::home::resolve_home(home_override.clone())?;
+                    Some(hosted::dod::Connector::load_managed(home, &target, owner.clone()).await?)
+                } else {
+                    match crate::home::resolve_home(home_override.clone()) {
+                        Ok(home) => hosted::dod::Connector::load(home, &target).await.ok(),
+                        Err(_) => None,
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
                 match crate::home::resolve_home(home_override.clone()) {
                     Ok(home) => hosted::dod::Connector::load(home, &target).await.ok(),
                     Err(_) => None,
@@ -208,7 +306,14 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
             }
         };
         let options = ConnectOptions::new("harw attach");
-        let port: Arc<dyn SessionPort> = Arc::new(target.connect(home_override, options).await?);
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let connection = match managed {
+            Some(owner) => owner.connect(options).await?,
+            None => target.connect_unmanaged(home_override, options).await?,
+        };
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        let connection = target.connect_unmanaged(home_override, options).await?;
+        let port: Arc<dyn SessionPort> = Arc::new(connection);
         let session = match &args.session {
             Some(query) => Some(
                 resolve_session(port.as_ref(), query)
@@ -265,8 +370,9 @@ async fn connect_node_target(
     if crate::session_serve_remote::remote_state_dir(&home)? != profile {
         return Err("Aktives Profil hat sich während des Verbindungsaufbaus geändert".into());
     }
+    require_unmanaged_alias(&home, alias)?;
     let verifier = TranscriptWrappedVerifier::new(peers);
-    match route {
+    let connection = match route {
         NodeRoute::DirectOptIn => {
             connect_authenticated_node(alias, endpoint, expected_node, &local, &verifier, options).await
         }
@@ -293,7 +399,20 @@ async fn connect_node_target(
         }
         #[cfg(not(feature = "onion"))]
         NodeRoute::OnionOnly => Err(format!("Host-Alias `{alias}`: dieses harw enthält keinen Tor-Client")),
+    }?;
+    let current = crate::session_serve_remote::remote_state_dir(&home)
+        .and_then(|current| {
+            if current == profile {
+                require_unmanaged_alias(&home, alias)
+            } else {
+                Err("Aktives Profil hat sich während des Verbindungsaufbaus geändert".into())
+            }
+        });
+    if let Err(error) = current {
+        connection.abort_transport();
+        return Err(error);
     }
+    Ok(connection)
 }
 
 /// Use the existing active-profile AuthHub credential, never a new key.
@@ -349,10 +468,11 @@ pub(crate) async fn fenced_owner_status(
     use harw_onion::{OnionClient, OnionClientConfig, OnionLocator};
     use harw_session_remote::OwnerStatusDevice;
 
-    fn target(target: Target) -> Result<(OnionLocator, NodeId), String> {
-        let Target::Node { endpoint, expected_node, route: NodeRoute::OnionOnly, .. } = target else {
+    fn target(target: Target, home: &Path) -> Result<(OnionLocator, NodeId), String> {
+        let Target::Node { alias, endpoint, expected_node, route: NodeRoute::OnionOnly } = target else {
             return Err("Fenced owner status requires two pinned Onion aliases; no direct fallback".into());
         };
+        require_unmanaged_alias(home, &alias)?;
         let locator = endpoint.parse::<OnionLocator>().map_err(|_| "Invalid pinned v3 Onion locator")?;
         let node = NodeId::try_from_str(expected_node).map_err(|_| "Invalid pinned node identity")?;
         Ok((locator, node))
@@ -368,13 +488,13 @@ pub(crate) async fn fenced_owner_status(
         crate::session_listener::decode_hex(hex.trim())
     }
 
-    let (owner_locator, owner_node) = target(owner)?;
-    let (hub_locator, hub_node) = target(hub)?;
+    let home = crate::home::resolve_home(home_override)?;
+    let (owner_locator, owner_node) = target(owner, &home)?;
+    let (hub_locator, hub_node) = target(hub, &home)?;
     if owner_node == hub_node || owner_locator.host() == hub_locator.host() {
         return Err("Fenced owner status requires distinct owner and Hub identities and Onion services".into());
     }
 
-    let home = crate::home::resolve_home(home_override)?;
     let profile = crate::session_serve_remote::remote_state_dir(&home)?;
     let pins = crate::session_serve_remote::read_private_peer_pins(&profile)
         .map_err(|_| "Fenced owner status: profile peer pins unavailable or ambiguous")?;
@@ -491,6 +611,8 @@ mod tests {
             session: None,
             socket: socket.map(PathBuf::from),
             host: host.map(str::to_owned),
+            rollover_preflight: false,
+            rollover_recover: None,
         }
     }
 

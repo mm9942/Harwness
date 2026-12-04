@@ -22,6 +22,8 @@ pub mod alias;
 pub mod channel_manager;
 pub mod conn;
 mod connector;
+#[cfg(feature = "endpoint-credentials")]
+pub mod endpoint_credentials;
 mod owner_status;
 pub mod port;
 mod profile;

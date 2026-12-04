@@ -1,10 +1,15 @@
-//! Draft E2EE sealed-control header shape. No cryptography, credentials,
-//! authorization, replay ledger, transport or feature advertisement here.
-//! A parsed header is untrusted metadata, never a verified endpoint identity.
+//! Draft bounded E2EE wire records and canonical commitments.
+//! Endpoint proof, authorization, replay admission and transport live in
+//! the endpoint implementation. Parsed records are untrusted metadata.
 
 use core::fmt;
 
 use harw_types::ContentDigest;
+
+pub mod child_info;
+pub mod context;
+pub mod credential;
+pub mod receipt;
 
 /// Draft header version. This is not a negotiated feature.
 pub const SEALED_CONTROL_VERSION: u16 = 1;
@@ -24,6 +29,7 @@ pub const MAX_SEALED_CONTROL_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 
 const MAGIC: [u8; 4] = *b"HWE1";
 const SIGNATURE_DOMAIN: &[u8] = b"harw:sealed-control:signature:blake3-256:v1\0";
+const HPKE_INFO_DOMAIN: &[u8] = b"harw:sealed-control:hpke-info:v1\0";
 
 /// Claimed plane, to be compared to an independently admitted context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +98,18 @@ impl fmt::Debug for SealedControlHeader {
 }
 
 impl SealedControlHeader {
+    /// Ordered, versioned HPKE info. The full header is supplied separately
+    /// as AAD. These digests do not confer authority.
+    #[must_use]
+    pub fn hpke_info(&self) -> Vec<u8> {
+        let mut info = Vec::with_capacity(HPKE_INFO_DOMAIN.len() + 96);
+        info.extend_from_slice(HPKE_INFO_DOMAIN);
+        info.extend_from_slice(&self.sender_credential);
+        info.extend_from_slice(&self.recipient_credential);
+        info.extend_from_slice(&self.context_commitment);
+        info
+    }
+
     /// Structural checks only. The receiver must separately verify freshness
     /// with its trusted clock, current grants, signatures, key versions,
     /// context and replay state before any decryption or domain effect.
