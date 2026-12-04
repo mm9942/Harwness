@@ -145,8 +145,12 @@ impl DurableApprovals {
             .store
             .resolution(session, id)
             .map_err(storage)?
-            .map(|resolution| ResolveOutcome::AlreadyResolved {
-                by: actor_label(&resolution.actor),
+            .map(|resolution| {
+                if resolution.is_timeout() {
+                    ResolveOutcome::Expired
+                } else {
+                    ResolveOutcome::AlreadyResolved { by: actor_label(&resolution.actor) }
+                }
             }))
     }
 
@@ -251,5 +255,26 @@ impl ApprovalBackend for DurableApprovals {
             }
         }
         Err(HostError::Storage("approval lock stayed contended".into()))
+    }
+
+    fn expire(
+        &self,
+        session: &SessionId,
+        request: &ApprovalRequest,
+        now: jiff::Timestamp,
+    ) -> Result<bool, HostError> {
+        if !request.is_expired(now) {
+            return Ok(false);
+        }
+        let id = item_id(&request.id)?;
+        let payload = serde_json::to_value(request)
+            .map_err(|error| HostError::Storage(format!("approval payload: {error}")))?;
+        match self.store.record_host_timeout(session, &id, &payload, &At(now)) {
+            Ok(_) => Ok(true),
+            Err(SessionStoreError::ApprovalAlreadyResolved { .. }) =>
+                Ok(self.already_resolved(session, &id)? == Some(ResolveOutcome::Expired)),
+            Err(SessionStoreError::ApprovalNotFound { .. }) => Ok(false),
+            Err(error) => Err(storage(error)),
+        }
     }
 }
