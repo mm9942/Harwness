@@ -415,6 +415,9 @@ pub struct Snapshot {
     pub findings_state: ReadState,
     /// False for truncated/rotated tails or a bounded recent page.
     pub findings_complete: bool,
+    /// Historical Escalator outcomes from the independent verified export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defense_audit: Option<harw_types::dod_audit::DefenseAudit>,
     pub findings: Vec<FindingRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdicts: Option<VerdictPage>,
@@ -426,12 +429,45 @@ pub struct Snapshot {
     pub inbox: Option<InboxPage>,
 }
 
+/// Availability and recency of the independent journal projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefenseAuditState {
+    Missing,
+    Invalid,
+    Stale,
+    Verified,
+}
+
 impl Snapshot {
+    /// Assess recency against the caller's observation window. Older audit
+    /// history remains visible because the publisher writes on journal activity.
+    #[must_use]
+    pub fn defense_audit_state(&self, max_age: std::time::Duration) -> DefenseAuditState {
+        let Some(audit) = &self.defense_audit else {
+            return DefenseAuditState::Missing;
+        };
+        if !audit.validate_at(self.as_of_unix) {
+            return DefenseAuditState::Invalid;
+        }
+        let age_secs = self.as_of_unix.abs_diff(audit.written_unix);
+        if std::time::Duration::from_secs(age_secs) > max_age {
+            DefenseAuditState::Stale
+        } else {
+            DefenseAuditState::Verified
+        }
+    }
+
     /// Check bounds and state consistency at both ends of the wire.
     pub fn validate(&self) -> Result<(), crate::PortError> {
         let invalid = || crate::PortError::Protocol("invalid DoD snapshot".into());
         let label = |s: &str| !s.is_empty() && s.len() <= MAX_LABEL_BYTES;
-        if self.sensors.len() > MAX_SENSORS || self.findings.len() > MAX_FINDINGS {
+        if self.sensors.len() > MAX_SENSORS
+            || self.findings.len() > MAX_FINDINGS
+            || self
+                .defense_audit
+                .as_ref()
+                .is_some_and(|audit| !audit.validate_at(self.as_of_unix))
+        {
             return Err(invalid());
         }
         if self.health != ReadState::Readable
@@ -517,7 +553,7 @@ mod tests {
             warden: WardenState::Unknown, health: ReadState::Missing,
             health_written_unix: None, health_stale: None, sensors: Vec::new(),
             probes: None, findings_state: ReadState::Missing,
-            findings_complete: false, findings: Vec::new(), verdicts: None,
+            findings_complete: false, defense_audit: None, findings: Vec::new(), verdicts: None,
             feed_head: None, feed: None, inbox: None,
         }
     }

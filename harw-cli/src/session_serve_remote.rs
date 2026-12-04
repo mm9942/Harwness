@@ -2911,6 +2911,7 @@ fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::Snap
             else if status.findings_export == ExportState::Readable { wire::ReadState::Unreadable }
             else { state(&status.findings_export) },
         findings_complete: snapshot.findings.as_ref().is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
+        defense_audit: harw_runtime::dod_watch::checked_defense_audit(now.unix_timestamp()).ok(),
         findings,
         verdicts,
         feed_head,

@@ -1,11 +1,13 @@
 //! Unprivileged, durable owner of the dispatcher for one configured Harw home.
 //!
-//! The installed Sentinel export is the only input. No raw spool, Warden,
+//! The installed Sentinel export is the only dispatcher input. No raw spool, Warden,
 //! generic command, model approval, or privileged dependency is admitted.
 //! The ingest cursor acknowledges durable routing state, NOT a completed
 //! model verdict. The opt-in advisory worker owns its separate terminal outcome.
 mod advisory;
+mod defense_audit;
 pub use advisory::DodAdvisoryWorker;
+pub use defense_audit::checked_defense_audit;
 
 use std::fs::{self, File};
 use std::io::{self, Read};

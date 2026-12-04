@@ -328,17 +328,6 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 Ok(box_response(route.upgrade(&handler, ingress, request).await))
             });
         }
-        #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
-        if request.uri().path() == harw_protocol::operator_command::PATH {
-            let route = self.operator_command.clone().zip(self.onion.clone());
-            let handler = Arc::clone(&self.handler);
-            return Box::pin(async move {
-                let Some((route, ingress)) = route else {
-                    return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
-                };
-                Ok(box_response(route.upgrade(&handler, ingress, request).await))
-            });
-        }
         if request.uri().path() == OWNER_PROOF_PATH {
             let proof = self.owner_observe_proof.clone();
             let lifetime = Arc::clone(&self.proof_lifetime);
@@ -361,6 +350,17 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
         }
         let peer = peer_of(&request);
         let handler = Arc::clone(&self.handler);
+        #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+        if request.uri().path() == harw_protocol::operator_command::PATH {
+            let route = self.operator_command.clone().zip(self.onion.clone());
+            let handler = Arc::clone(&self.handler);
+            return Box::pin(async move {
+                let Some((route, ingress)) = route else {
+                    return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
+                };
+                Ok(box_response(route.upgrade(&handler, ingress, request).await))
+            });
+        }
         if request.uri().path() == "/v1/provider-link/chatgpt" {
             let link = self.provider_link.clone();
             return Box::pin(async move {
