@@ -20,11 +20,10 @@
 //!
 //! Slow consumers (R6): each attachment has a bounded frame queue. When a
 //! consumer lets it fill up, the queue ends with a [`SessionFrame::Lagged`]
-//! marker whose `resume_from` is the cursor of the first frame that was not
-//! queued, and the client stops delivering to that attachment. The reader
-//! never blocks on a consumer, so the host is never back-pressured by it. The
-//! client never invents a position: the marker carries a cursor the host sent
-//! and re-attaching from it replays the dropped frames from the transcript.
+//! marker, and the client stops delivering to that attachment. The reader
+//! never blocks on a consumer. The initial approval roster and readiness
+//! controls have their own bounded queue allowance. When the dropped frame
+//! advanced durable state, the marker resumes at the last queued checkpoint.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -42,7 +41,10 @@ use harw_node_transport::{
     ClientOptions, LocalNode, NodeTransportClient, NodeVerifier, UpgradeError, UpgradedIo, empty_body,
 };
 use harw_protocol::methods::{METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME};
-use harw_protocol::session_wire::{HelloAck, HelloParams, SESSION_WIRE_MINOR, features};
+use harw_protocol::session_wire::{
+    HelloAck, HelloParams, INITIAL_ATTACH_CONTROL_MAX_BYTES, INITIAL_ATTACH_CONTROL_MAX_FRAMES,
+    SESSION_WIRE_MINOR, features,
+};
 use harw_protocol::{
     ClientCaps, Cursor, FrameEnvelope, FrameSource, PortError, PortFuture, ProtocolVersion,
     RequestEnvelope, ResponseEnvelope, SessionEvent, SessionFrame,
@@ -255,28 +257,23 @@ impl Shared {
             tracing::trace!(session = %session.as_str(), "frame for a session without attachment");
             return;
         };
-        let approval_notice = matches!(
-            &envelope.frame,
-            SessionFrame::Session(SessionEvent::SessionError { message, .. })
-                if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE
-        );
-        if sub.push(envelope) == Push::Open {
-            // h19: only a frame handed to a live subscription advances the
-            // resume cursor; dropped or lagged frames must be replayed.
-            // A roster notice may carry the host's head ahead of the transcript.
-            if !approval_notice {
+        match sub.push(envelope) {
+            Push::Open => {
+                // Only an accepted replay or live frame advances the checkpoint.
                 self.record_resume_cursor(&session, cursor);
             }
-        } else {
-            let mut state = lock(&self.state);
-            if state
-                .subs
-                .get(&session)
-                .is_some_and(|current| Arc::ptr_eq(current, &sub))
-            {
-                state.subs.remove(&session);
-                // The attachment ended: do not keep its cursor around.
-                state.resume_cursors.remove(&session);
+            Push::Control => {}
+            Push::Closed => {
+                let mut state = lock(&self.state);
+                if state
+                    .subs
+                    .get(&session)
+                    .is_some_and(|current| Arc::ptr_eq(current, &sub))
+                {
+                    state.subs.remove(&session);
+                    // The attachment ended: do not keep its cursor around.
+                    state.resume_cursors.remove(&session);
+                }
             }
         }
     }
@@ -324,14 +321,24 @@ enum StreamEnd {
 #[derive(Debug, PartialEq, Eq)]
 enum Push {
     Open,
+    Control,
     Closed,
 }
 
 #[derive(Default)]
 struct SubState {
-    queue: VecDeque<FrameEnvelope>,
+    queue: VecDeque<QueuedFrame>,
     end: Option<StreamEnd>,
     consumer_gone: bool,
+    initial_ready: bool,
+    queued_controls: usize,
+    queued_control_bytes: usize,
+    last_checkpoint: Option<Cursor>,
+}
+
+struct QueuedFrame {
+    envelope: FrameEnvelope,
+    control_bytes: usize,
 }
 
 /// Bounded frame queue of one attachment.
@@ -353,31 +360,73 @@ impl Subscription {
         if state.consumer_gone || state.end.is_some() {
             return Push::Closed;
         }
-        let result = if state.queue.len() >= FRAME_QUEUE_CAP {
-            // Lossy for the live stream only: mark where the consumer must
-            // resume from (a cursor the host sent) and stop delivering.
+        let terminal = matches!(
+            &envelope.frame,
+            SessionFrame::Lagged { .. }
+                | SessionFrame::Revoked
+                | SessionFrame::HostDraining { .. }
+        );
+        let readiness = !state.initial_ready
+            && matches!(&envelope.frame, SessionFrame::Presence { .. });
+        let initial_control = !state.initial_ready
+            && matches!(
+                &envelope.frame,
+                SessionFrame::ApprovalRequested(_)
+                    | SessionFrame::Holder { .. }
+                    | SessionFrame::Session(SessionEvent::SessionError { .. })
+                    | SessionFrame::Presence { .. }
+            );
+        let control_bytes = if initial_control {
+            serde_json::to_vec(&envelope).map_or(0, |bytes| bytes.len())
+        } else {
+            0
+        };
+        let fits = if initial_control {
+            control_bytes > 0
+                && state.queued_controls < INITIAL_ATTACH_CONTROL_MAX_FRAMES
+                && state.queued_control_bytes.saturating_add(control_bytes)
+                    <= INITIAL_ATTACH_CONTROL_MAX_BYTES
+        } else {
+            state.queue.len() - state.queued_controls < FRAME_QUEUE_CAP
+        };
+
+        // Terminal frames use the same extra slot as a locally generated Lagged.
+        let result = if !fits && !terminal {
+            let resume_from = state
+                .last_checkpoint
+                .filter(|last| envelope.cursor.is_durably_ahead_of(last))
+                .unwrap_or(envelope.cursor);
             let marker = FrameEnvelope {
-                session_id: envelope.session_id.clone(),
-                cursor: envelope.cursor,
-                frame: SessionFrame::Lagged {
-                    resume_from: envelope.cursor,
-                },
+                session_id: envelope.session_id,
+                cursor: resume_from,
+                frame: SessionFrame::Lagged { resume_from },
             };
-            state.queue.push_back(marker);
+            state.queue.push_back(QueuedFrame { envelope: marker, control_bytes: 0 });
             state.end = Some(StreamEnd::Clean);
             Push::Closed
         } else {
-            let terminal = matches!(
-                envelope.frame,
-                SessionFrame::Lagged { .. }
-                    | SessionFrame::Revoked
-                    | SessionFrame::HostDraining { .. }
+            let approval_notice = matches!(
+                &envelope.frame,
+                SessionFrame::Session(SessionEvent::SessionError { message, .. })
+                    if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE
             );
-            state.queue.push_back(envelope);
+            if initial_control {
+                state.initial_ready |= readiness;
+                state.queued_controls += 1;
+                state.queued_control_bytes += control_bytes;
+            }
+            let cursor = envelope.cursor;
+            state.queue.push_back(QueuedFrame { envelope, control_bytes });
             if terminal {
                 state.end = Some(StreamEnd::Clean);
                 Push::Closed
+            } else if (initial_control && !readiness) || approval_notice {
+                // The roster can carry the host's head ahead of replayed state.
+                Push::Control
             } else {
+                if state.last_checkpoint.is_none_or(|last| cursor >= last) {
+                    state.last_checkpoint = Some(cursor);
+                }
                 Push::Open
             }
         };
@@ -400,7 +449,11 @@ impl Subscription {
             {
                 let mut state = lock(&self.state);
                 if let Some(frame) = state.queue.pop_front() {
-                    return Ok(Some(frame));
+                    if frame.control_bytes > 0 {
+                        state.queued_controls -= 1;
+                        state.queued_control_bytes -= frame.control_bytes;
+                    }
+                    return Ok(Some(frame.envelope));
                 }
                 match state.end.clone() {
                     Some(StreamEnd::Clean) => return Ok(None),
@@ -1336,6 +1389,131 @@ mod tests {
                 .await
                 .map_err(|error| error.to_string())?
                 .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_frame_queue_preserves_the_hosts_terminal_frame() -> Result<(), String> {
+        let session = SessionId::try_from_str("s-terminal").map_err(|error| error.to_string())?;
+        let total = u32::try_from(FRAME_QUEUE_CAP).map_err(|error| error.to_string())?;
+        for frame in [
+            SessionFrame::Revoked,
+            SessionFrame::HostDraining { retry_after_ms: 9_000 },
+            SessionFrame::Lagged { resume_from: heartbeat(&session, 17).cursor },
+        ] {
+            let sub = Subscription::new();
+            for live in 0..total {
+                assert_eq!(sub.push(heartbeat(&session, live)), Push::Open);
+            }
+            let expected = serde_json::to_value(&frame).map_err(|error| error.to_string())?;
+            let mut terminal = heartbeat(&session, total);
+            terminal.frame = frame;
+            assert_eq!(sub.push(terminal), Push::Closed);
+            for live in 0..total {
+                let queued = sub.next().await.map_err(|error| error.to_string())?;
+                assert_eq!(queued.map(|frame| frame.cursor.live), Some(live));
+            }
+            let final_frame = sub.next().await.map_err(|error| error.to_string())?
+                .ok_or("missing terminal frame")?;
+            assert_eq!(
+                serde_json::to_value(final_frame.frame).map_err(|error| error.to_string())?,
+                expected,
+            );
+            assert!(sub.next().await.map_err(|error| error.to_string())?.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_replay_keeps_pending_approval_and_initial_presence() -> Result<(), String> {
+        use harw_protocol::{ApprovalRequest, approvals::ApprovalKind};
+        use harw_types::{ApprovalId, ReviewDecision, RiskLevel, TurnId, WorkId};
+
+        let session = SessionId::try_from_str("s-attach").map_err(|error| error.to_string())?;
+        let sub = Subscription::new();
+        let total = u32::try_from(FRAME_QUEUE_CAP).map_err(|error| error.to_string())?;
+        let now = "2026-01-01T00:00:00Z".parse().map_err(|_| "fixture timestamp")?;
+        let id = ApprovalId::new();
+        let request = ApprovalRequest {
+            id: id.clone(),
+            work_id: WorkId::new(),
+            kind: ApprovalKind::DynamicTool {
+                turn_id: TurnId::new(),
+                tool_name: "ask_user".into(),
+                arguments: Value::Null,
+            },
+            summary: "Agent question".into(),
+            risk: RiskLevel::Low,
+            requested_at: now,
+            timeout_at: ApprovalRequest::default_timeout_at(now),
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        };
+        for live in 0..total {
+            assert_eq!(sub.push(heartbeat(&session, live)), Push::Open);
+        }
+        let mut approval = heartbeat(&session, total);
+        approval.frame = SessionFrame::ApprovalRequested(request);
+        assert_eq!(sub.push(approval), Push::Control);
+        let mut notice = heartbeat(&session, total);
+        notice.frame = SessionFrame::Session(SessionEvent::SessionError {
+            session_id: session.clone(),
+            message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.to_owned(),
+            retryable: true,
+        });
+        assert_eq!(sub.push(notice), Push::Control);
+        let mut presence = heartbeat(&session, total);
+        presence.frame = SessionFrame::Presence { attached: Vec::new() };
+        assert_eq!(sub.push(presence), Push::Open);
+
+        // Only the first Presence uses the attach-control budget.
+        let mut live_presence = heartbeat(&session, total);
+        live_presence.frame = SessionFrame::Presence { attached: Vec::new() };
+        assert_eq!(sub.push(live_presence), Push::Closed);
+        let next = || async { sub.next().await.map_err(|error| error.to_string()) };
+        for live in 0..total {
+            assert_eq!(next().await?.map(|frame| frame.cursor.live), Some(live));
+        }
+        assert!(matches!(next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::ApprovalRequested(request)) if request.id == id));
+        assert!(matches!(next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::Session(SessionEvent::SessionError { message, .. }))
+                if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE));
+        assert!(matches!(next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::Presence { .. })));
+        assert!(matches!(next().await?.map(|frame| frame.frame),
+            Some(SessionFrame::Lagged { .. })));
+        assert!(next().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overflowing_on_a_durable_frame_resumes_before_its_record() -> Result<(), String> {
+        let session = SessionId::try_from_str("s-1").map_err(|error| error.to_string())?;
+        let sub = Subscription::new();
+        let total = u32::try_from(FRAME_QUEUE_CAP).map_err(|error| error.to_string())?;
+        for live in 0..total {
+            assert_eq!(sub.push(heartbeat(&session, live)), Push::Open);
+        }
+        let mut dropped = heartbeat(&session, total);
+        dropped.cursor.durable = 1;
+        assert_eq!(sub.push(dropped), Push::Closed);
+        for _ in 0..total {
+            assert!(
+                sub.next()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+            );
+        }
+        let marker = sub
+            .next()
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("no marker")?;
+        let expected = heartbeat(&session, total - 1).cursor;
+        assert!(
+            matches!(marker.frame, SessionFrame::Lagged { resume_from } if resume_from == expected)
         );
         Ok(())
     }

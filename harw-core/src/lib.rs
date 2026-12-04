@@ -150,6 +150,6 @@ pub use testing::RecordingModelProvider;
 pub use tool_call_meter::{ToolCallAdmissionFuture, ToolCallMeter, ToolCallPermit};
 pub use turn_loop::{
     ApprovalResolution, TurnInput, TurnOutcome, TurnTokenBudget, resume_after_approval,
-    resume_after_approval_durable, resume_after_child, resume_after_child_durable, run_turn,
-    run_turn_durable,
+    resume_after_approval_durable, resume_after_child, resume_after_child_durable,
+    resume_after_resolved_approval, resume_after_resolved_question, run_turn, run_turn_durable,
 };

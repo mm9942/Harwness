@@ -2745,10 +2745,9 @@ impl HostConnection {
         let head = self.host.transcripts.head(&slot.id)?;
         state.durable_head = head;
         let (queue, stream) = attachment(slot.id.clone(), params.profile, self.host.config.queue);
-        let mut replayed_snapshot = false;
 
-        // Durable replay, at most half a queue so the stream starts healthy;
-        // the rest arrives through `Lagged` + re-attach from the cursor.
+        // Bound both the durable replay records and their serialized bytes.
+        // The remainder arrives through `Lagged` and re-attach at the cursor.
         // h19: `params.from` comes from the client's recorded resume cursor
         // (`ResumeCursors`, see harw-session-remote reconnect.rs) — the
         // client never fabricates a cursor. A generation change forces a
@@ -2767,15 +2766,18 @@ impl HostConnection {
             durable: start,
             live: 0,
         };
-        if resync {
-            queue.push(FrameEnvelope {
+        let no_room = || HostError::Busy("session attachment exceeds the configured delivery budget".into());
+        if resync
+            && !queue.try_attach([FrameEnvelope {
                 session_id: slot.id.clone(),
                 cursor: replay_from,
                 frame: SessionFrame::Resync {
                     reason: "transcript generation or history changed".into(),
                     head: state.head_cursor(),
                 },
-            });
+            }])
+        {
+            return Err(no_room());
         }
         let page = replay_page(
             self.host.transcripts.as_ref(),
@@ -2784,36 +2786,57 @@ impl HostConnection {
             start,
             budget,
         )?;
-        let last_visible = page
-            .frames
-            .last()
-            .map_or(start, |frame| frame.cursor.durable);
-        for frame in page.frames {
-            queue.push(frame);
+        let mut next_sequence = page.next_sequence.min(head);
+        let mut last_visible = start;
+        for frame in page.frames.into_iter().take_while(|frame| frame.cursor.durable <= head) {
+            let after = frame.cursor.durable;
+            if !queue.try_attach([frame]) {
+                next_sequence = after.saturating_sub(1);
+                break;
+            }
+            last_visible = after;
         }
-        if page.next_sequence < head {
-            let resume_from = Cursor {
+        let complete = next_sequence == head;
+        let connection = self.identity.connection;
+        let projects = self.has_projects();
+        let presence = PresenceEntry {
+            label: self.identity.label.clone(),
+            device: self.identity.device.clone(),
+            caps: granted,
+            since: jiff::Timestamp::now(),
+        };
+        let control = |frame| FrameEnvelope {
+            session_id: slot.id.clone(),
+            cursor: state.head_cursor(),
+            frame,
+        };
+        let presence_frame = if !complete {
+            let mut resume_from = Cursor {
                 generation,
-                durable: page.next_sequence,
+                durable: next_sequence,
                 live: 0,
             };
-            if page.next_sequence > last_visible {
-                // A cursor is acknowledged by applying a frame, not by
-                // reading Lagged. Checkpoint hidden records on the wire so
-                // conservative clients can advance without skipping a visible item.
-                queue.push(FrameEnvelope {
+            if next_sequence > last_visible
+                && !queue.try_attach([FrameEnvelope {
                     session_id: slot.id.clone(),
                     cursor: resume_from,
                     frame: SessionFrame::Heartbeat,
-                });
+                }])
+            {
+                // Lagged alone does not acknowledge hidden records.
+                resume_from.durable = last_visible;
             }
-            // Finish this replay page. A later Presence push must not evict
-            // the checkpoint (or an item) before the client receives it.
+            if resume_from.durable <= start {
+                return Err(no_room());
+            }
+            // Presence signals the end of replay, so only the last page
+            // sends it and the authoritative attachment controls.
             queue.close(Some(FrameEnvelope {
                 session_id: slot.id.clone(),
                 cursor: resume_from,
                 frame: SessionFrame::Lagged { resume_from },
             }));
+            None
         } else {
             // Pending approvals come from the approval store, never from the
             // transcript (PL-65 §3.4 step 3).
@@ -2821,139 +2844,110 @@ impl HostConnection {
                 tracing::debug!(session = %slot.id, %error, "approval store could not be replayed");
                 ApprovalReplay { incomplete: true, ..ApprovalReplay::default() }
             });
-            for request in replay.requests.into_iter().filter(|request| {
+            let pending = replay.requests.into_iter().filter(|request| {
                 !state.arbiter.is_running()
                     || (state.parked && state.driver_approval.as_ref().is_some_and(|active| active.id == request.id))
                     || self.host.tools.is_approval_waiting(&request.id)
-            }) {
-                queue.push(FrameEnvelope {
-                    session_id: slot.id.clone(),
-                    cursor: state.head_cursor(),
-                    frame: SessionFrame::ApprovalRequested(request),
-                });
-            }
-            if replay.incomplete {
-                queue.push(FrameEnvelope {
-                    session_id: slot.id.clone(),
-                    cursor: state.head_cursor(),
-                    frame: SessionFrame::Session(SessionEvent::SessionError {
-                        session_id: slot.id.clone(),
-                        message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.into(),
-                        retryable: true,
-                    }),
-                });
-            }
-            // Live tail of the running turn.
+            }).map(|request| control(SessionFrame::ApprovalRequested(request)));
+            let replay_frames = queue.len();
             let live_from = params
                 .from
                 .filter(|c| c.generation == generation)
                 .map(|c| c.live);
             if let Some(turn_id) = state.ring.active_turn().cloned() {
-                match live_from.and_then(|live| state.ring.since(live)) {
-                    Some(frames) => {
-                        for (live, frame) in frames {
-                            queue.push(FrameEnvelope {
-                                session_id: slot.id.clone(),
-                                cursor: Cursor {
-                                    generation,
-                                    durable: head,
-                                    live,
-                                },
-                                frame,
-                            });
-                        }
+                let resumed = live_from.and_then(|live| state.ring.since(live)).is_some_and(|frames| {
+                    queue.try_attach(frames.into_iter().map(|(live, frame)| FrameEnvelope {
+                        session_id: slot.id.clone(),
+                        cursor: Cursor { generation, durable: head, live },
+                        frame,
+                    }))
+                });
+                if !resumed {
+                    let mut frame = state.ring.snapshot().unwrap_or(SessionFrame::Snapshot {
+                        turn_id,
+                        assistant_text: String::new(),
+                        reasoning_collapsed: false,
+                        reasoning_text: None,
+                    });
+                    if params.profile == StreamProfile::Compact
+                        && let SessionFrame::Snapshot { reasoning_text, .. } = &mut frame
+                    {
+                        *reasoning_text = None;
                     }
-                    None => {
-                        replayed_snapshot = true;
-                        let mut frame = state.ring.snapshot().unwrap_or(SessionFrame::Snapshot {
-                            turn_id,
-                            assistant_text: String::new(),
-                            reasoning_collapsed: false,
-                            reasoning_text: None,
-                        });
-                        if params.profile == StreamProfile::Compact
-                            && let SessionFrame::Snapshot { reasoning_text, .. } = &mut frame
-                        {
-                            *reasoning_text = None;
+                    if queue.try_attach([control(frame)]) {
+                        // These redacted observations share the authenticated
+                        // snapshot cursor and never advance the live replay head.
+                        for frame in state.ring.snapshot_context() {
+                            let _ = queue.try_attach([control(frame)]);
                         }
-                        queue.push(FrameEnvelope {
-                            session_id: slot.id.clone(),
-                            cursor: state.head_cursor(),
-                            frame,
-                        });
                     }
                 }
             }
-        }
-
-        if state.record.state == HostedState::Interrupted {
-            // The host restarted while a turn was in flight: tell the
-            // attaching client why submits are refused and how to continue.
-            queue.push(FrameEnvelope {
-                session_id: slot.id.clone(),
-                cursor: state.head_cursor(),
-                frame: SessionFrame::Session(SessionEvent::SessionError {
+            let mut trailing = Vec::new();
+            if state.record.state == HostedState::Interrupted {
+                trailing.push(control(SessionFrame::Session(SessionEvent::SessionError {
                     session_id: slot.id.clone(),
                     message: INTERRUPTED_NOTICE.to_owned(),
                     retryable: true,
-                }),
-            });
-        }
-
-        let presence = PresenceEntry {
-            label: self.identity.label.clone(),
-            device: self.identity.device.clone(),
-            caps: granted,
-            since: jiff::Timestamp::now(),
+                })));
+            }
+            if projects && let Some(share) = self.host.share() {
+                match peek_holder(share.index.sessions_root(), &slot.id) {
+                    Ok(Some(holder)) => trailing.push(control(SessionFrame::Holder {
+                        session_id: slot.id.clone(),
+                        holder: Some(wire_holder(&holder)),
+                    })),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, session = %slot.id.as_str(), "session host: lease peek failed");
+                    }
+                }
+            }
+            let mut attached = state.attachments.iter()
+                .filter(|entry| entry.connection != connection && !entry.queue.is_closed())
+                .map(|entry| entry.presence.clone())
+                .collect::<Vec<_>>();
+            attached.push(presence.clone());
+            let ready = control(SessionFrame::Presence { attached });
+            let incomplete_notice = control(SessionFrame::Session(SessionEvent::SessionError {
+                session_id: slot.id.clone(),
+                message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.to_owned(),
+                retryable: true,
+            }));
+            if !queue.finish_attach(
+                replay_frames,
+                pending,
+                trailing,
+                ready.clone(),
+                incomplete_notice,
+                replay.incomplete,
+            ) {
+                return Err(HostError::Protocol("session attachment controls exceed the delivery budget".into()));
+            }
+            Some(ready)
         };
         // Replace an older attachment of the same connection.
-        let connection = self.identity.connection;
         state.attachments.retain(|entry| {
             if entry.connection == connection {
                 entry.queue.close(None);
                 false
             } else {
-                true
+                !entry.queue.is_closed()
             }
         });
-        let projects = self.has_projects();
-        if projects && let Some(share) = self.host.share() {
-            // Current lease holder, so the client starts with the right badge.
-            match peek_holder(share.index.sessions_root(), &slot.id) {
-                Ok(Some(holder)) => {
-                    let _ = queue.push(FrameEnvelope {
-                        session_id: slot.id.clone(),
-                        cursor: state.head_cursor(),
-                        frame: SessionFrame::Holder {
-                            session_id: slot.id.clone(),
-                            holder: Some(wire_holder(&holder)),
-                        },
-                    });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(%error, session = %slot.id.as_str(), "session host: lease peek failed");
-                }
+        if let Some(ready) = presence_frame {
+            for entry in &state.attachments {
+                entry.queue.push(ready.clone());
             }
-        }
-        state.attachments.push(AttachEntry {
-            connection,
-            device: self.identity.device.clone(),
-            queue: queue.clone(),
-            presence,
-            projects,
-        });
-        state.broadcast_presence(&slot.id);
-        if replayed_snapshot {
-            // These observations belong to the authenticated snapshot and
-            // share its cursor. They never advance the live replay head.
-            for frame in state.ring.snapshot_context() {
-                queue.push_snapshot_context(FrameEnvelope {
-                    session_id: slot.id.clone(),
-                    cursor: state.head_cursor(),
-                    frame,
-                });
-            }
+            state.attachments.push(AttachEntry {
+                connection,
+                device: self.identity.device.clone(),
+                queue,
+                presence,
+                projects,
+            });
+        } else {
+            state.broadcast_presence(&slot.id);
         }
         let ack = AttachAck {
             session: self.host.summary(&state),
