@@ -27,9 +27,10 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
+use harw_protocol::methods::{METHOD_TOOL_CALL, METHOD_TOOL_CANCEL, METHOD_TOOL_LIST};
 use harw_protocol::session_wire::{HelloAck, error_codes};
 use harw_protocol::{
-    ClientCaps, FrameEnvelope, FrameSource, RequestEnvelope, SessionFrame, SessionPort,
+    ClientCaps, FrameEnvelope, FrameSource, RequestEnvelope, SessionFrame, SessionPort, ToolPort,
 };
 use harw_types::SessionId;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -108,6 +109,65 @@ where
         let _ = shutdown.wait_for(|requested| *requested).await;
         CloseReason::Draining
     }).await
+}
+
+/// Mount only the tool lifecycle methods on a separately authenticated agent socket.
+pub async fn serve_tool_connection<S, P>(
+    ws: WebSocketStream<S>,
+    port: Arc<P>,
+    limits: WsLimits,
+    shutdown: watch::Receiver<bool>,
+    current: impl Fn() -> bool + Send + Sync + 'static,
+) -> ConnectionEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    P: SessionPort + ToolPort + 'static,
+{
+    let ports = Ports { session: port.clone(), tools: Some(port), gateway: None };
+    serve_admitted_connection_until(
+        ws, ports, limits, Arc::new(AgentToolAdmission { shutdown, current }),
+    ).await
+}
+
+struct AgentToolAdmission<F> {
+    shutdown: watch::Receiver<bool>,
+    current: F,
+}
+
+impl<F: Fn() -> bool + Send + Sync + 'static> ConnectionAdmission for AgentToolAdmission<F> {
+    fn admit_request(&self) -> Result<(), CloseReason> {
+        if *self.shutdown.borrow() {
+            Err(CloseReason::Draining)
+        } else if !(self.current)() {
+            Err(CloseReason::Revoked)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn admit_reply(&self) -> Result<(), CloseReason> {
+        self.admit_request()
+    }
+
+    fn retired(&self) -> Pin<Box<dyn Future<Output = CloseReason> + Send + '_>> {
+        Box::pin(async move {
+            let mut shutdown = self.shutdown.clone();
+            let mut refresh = interval(Duration::from_millis(250));
+            loop {
+                if let Err(reason) = self.admit_request() {
+                    return reason;
+                }
+                tokio::select! {
+                    _ = shutdown.wait_for(|requested| *requested) => return CloseReason::Draining,
+                    _ = refresh.tick() => {}
+                }
+            }
+        })
+    }
+
+    fn method_allowed(&self, method: &str) -> bool {
+        is_hello(method) || matches!(method, METHOD_TOOL_LIST | METHOD_TOOL_CALL | METHOD_TOOL_CANCEL)
+    }
 }
 
 /// Drive a connection until its independently controlled scope retires.

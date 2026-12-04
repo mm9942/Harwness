@@ -641,6 +641,8 @@ impl SessionHost {
             identity,
             transport_admission: None,
             granted: Mutex::new(None),
+            #[cfg(feature = "read-only-workspace-tools")]
+            workspace_tool_transport_retired: AtomicBool::new(false),
             wire_minor: AtomicU32::new(0),
             projects: AtomicBool::new(false),
             manage: AtomicBool::new(false),
@@ -1933,6 +1935,8 @@ pub struct HostConnection {
     identity: ClientIdentity,
     transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     granted: Mutex<Option<ClientCaps>>,
+    #[cfg(feature = "read-only-workspace-tools")]
+    workspace_tool_transport_retired: AtomicBool,
     /// Negotiated wire minor (0 before hello).
     wire_minor: AtomicU32,
     /// Feature `projects` was granted at hello.
@@ -2025,26 +2029,25 @@ impl HostConnection {
     /// Separate application routes must also apply their own grants.
     #[must_use]
     pub fn identity_is_current(&self) -> bool {
+        #[cfg(feature = "read-only-workspace-tools")]
+        if self.workspace_tool_transport_retired.load(Ordering::Acquire) {
+            return false;
+        }
         !self.host.is_revoked(&self.identity)
     }
 
-    /// Tie new request effects to the exact trusted listener connection.
-    /// Existing accepted work continues under its domain owner's authority.
-    #[doc(hidden)]
-    pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
-        self.transport_admission = Some(current);
-    }
-
-    fn require_transport_admission(&self) -> Result<(), HostError> {
-        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
-            return Err(HostError::Busy("listener is draining".into()));
+    /// Retire the exact read-only agent socket and cancel its admitted calls.
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub fn retire_workspace_tool_transport(&self) {
+        if self.identity.agent.is_some() && self.host.tools.read_only_workspace_scope().is_some() {
+            self.workspace_tool_transport_retired.store(true, Ordering::Release);
+            self.host.tools.cancel_connection(self.identity.connection, "workspace tool transport retired");
         }
-        Ok(())
     }
 
     /// Caps granted at hello; hello is required before anything else.
     fn granted(&self) -> Result<ClientCaps, HostError> {
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         self.require_transport_admission()?;
@@ -2201,6 +2204,20 @@ impl HostConnection {
         });
     }
 
+    /// Tie new request effects to the exact trusted listener connection.
+    /// Existing accepted work continues under its domain owner's authority.
+    #[doc(hidden)]
+    pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.transport_admission = Some(current);
+    }
+
+    fn require_transport_admission(&self) -> Result<(), HostError> {
+        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
+            return Err(HostError::Busy("listener is draining".into()));
+        }
+        Ok(())
+    }
+
     fn cloud_files_admitted(&self) -> bool {
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         { self.files_session.is_some() }
@@ -2282,7 +2299,7 @@ impl HostConnection {
 
     fn hello_sync(&self, params: HelloParams) -> Result<HelloAck, HostError> {
         self.identity.validate()?;
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         let mut granted = self
@@ -4190,7 +4207,7 @@ impl HostConnection {
         )?;
         // A revocation between step 6 and the reservation found nothing to
         // cancel; re-check now that the call is visible to revocation.
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         let events = SlotEvents {

@@ -61,6 +61,11 @@ pub use identity::{
 };
 pub use revoke::{HostRevoker, LiveConnections, RevocationReport, RevocationSink};
 
+#[cfg(feature = "read-only-workspace-tools")]
+mod agent_tool_intake;
+#[cfg(feature = "read-only-workspace-tools")]
+pub use agent_tool_intake::AgentToolIntake;
+
 #[cfg(any(feature = "onion-files", feature = "onion-terminal", feature = "onion-operator-command"))]
 type OnionIngress = harw_onion::AcceptedOnionIngress;
 #[cfg(not(any(feature = "onion-files", feature = "onion-terminal", feature = "onion-operator-command")))]
