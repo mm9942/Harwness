@@ -1825,8 +1825,10 @@ impl RuntimeAssemblyBuilder {
             gateway_port,
         } = self;
         if mixed_workspace.is_some()
-            && (spec.entry != EntryKind::OneShot || spec.embedded.is_some()
-                || remote_tools.is_some() || !matches!(&model, Some(ModelSource::Configured)))
+            && (spec.entry != EntryKind::OneShot
+                || spec.embedded.is_some()
+                || remote_tools.is_some()
+                || !matches!(&model, Some(ModelSource::Configured)))
         {
             return Err(RuntimeError::Config {
                 detail: "a mixed workspace requires a configured local one-shot runtime".into(),
@@ -3683,7 +3685,8 @@ impl RuntimeAssemblyBuilder {
             use harw_extension_api::ToolProvider as _;
 
             let model_id = model.pinned_model_id();
-            let provider_id = model.pinned_provider_id()
+            let provider_id = model
+                .pinned_provider_id()
                 .or_else(|| effective_root_provider_id(&config, uia_ir.is_some()));
             let selected = model_id.as_deref().or(root_model_id.as_deref())
                 .zip(provider_id.as_deref())
@@ -3714,12 +3717,22 @@ impl RuntimeAssemblyBuilder {
                         || mode_profile.is_tool_enabled(&ToolName::new(original)),
                         |names| names.contains(&original),
                     )
-                    && !config.harness.policy.require_approval_for.iter()
+                    && !config
+                        .harness
+                        .policy
+                        .require_approval_for
+                        .iter()
                         .any(|name| name == original || name == alias)
-                    && !rules.iter().any(|rule| rule.decision == RuleDecision::Deny
-                        && [original, alias].iter().any(|name|
-                            rule.tool == *name || rule.tool.strip_suffix('*')
-                                .is_some_and(|prefix| name.starts_with(prefix))))
+                    && !rules.iter().any(|rule| {
+                        rule.decision == RuleDecision::Deny
+                            && [original, alias].iter().any(|name| {
+                                rule.tool == *name
+                                    || rule
+                                        .tool
+                                        .strip_suffix('*')
+                                        .is_some_and(|prefix| name.starts_with(prefix))
+                            })
+                    })
             });
             let remote_specs = remote.tools();
             if remote_specs.is_empty() || approval_mode.get() == ApprovalMode::AlwaysAsk {
@@ -3728,7 +3741,10 @@ impl RuntimeAssemblyBuilder {
                 });
             }
             let schema_bytes = serde_json::to_vec(&remote_specs)
-                .map_err(|error| RuntimeError::Config { detail: error.to_string() })?.len();
+                .map_err(|error| RuntimeError::Config {
+                    detail: error.to_string(),
+                })?
+                .len();
             if schema_bytes > schema_budget {
                 return Err(RuntimeError::Config {
                     detail: "remote workspace schemas exceed the selected model's budget".into(),
@@ -3747,7 +3763,9 @@ impl RuntimeAssemblyBuilder {
                 existing
             });
             if let Some(alias) = collision {
-                return Err(RuntimeError::Config { detail: format!("remote workspace tool name is already registered: {alias}") });
+                return Err(RuntimeError::Config {
+                    detail: format!("remote workspace tool name is already registered: {alias}"),
+                });
             }
             for (_, alias) in remote.names() {
                 allow_rules.add(ApprovalRule {

@@ -9,7 +9,10 @@ use std::sync::Arc;
 use harw_authority::{PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry};
 use harw_extension_api::ToolProvider;
 use harw_onion::{OnionClient, OnionClientConfig};
-use harw_session_remote::{AgentToolConnection, AgentToolTarget, ConnectCancellation, OnionConnectBudgets, connect_agent_tools};
+use harw_session_remote::{
+    AgentToolConnection, AgentToolTarget, ConnectCancellation, OnionConnectBudgets,
+    connect_agent_tools,
+};
 use harw_tool_remote::{RemoteToolProvider, RemoteWorkspaceProvider};
 use harw_tools::{ExecutionPlacement, ToolCall, ToolExecutionContext, ToolName, ToolOutput};
 use harw_types::cancel::{CancelReason, CancelToken};
@@ -43,8 +46,12 @@ pub(super) fn run(g: &GlobalArgs, action: &RemoteToolAction) -> Result<(), Strin
         RemoteToolAction::ListDir { workspace, path } => (workspace, Some(("fs.list", workspace_path(path)?))),
     };
     let home = crate::home::resolve_home(g.home.clone())?;
-    let name = g.profile.clone().unwrap_or_else(|| harw_home::active_profile_name(&home));
-    let (target, agent_node, fingerprint, client_state) = load_target(&home, &name, &workspace.target)?;
+    let name = g
+        .profile
+        .clone()
+        .unwrap_or_else(|| harw_home::active_profile_name(&home));
+    let (target, agent_node, fingerprint, client_state) =
+        load_target(&home, &name, &workspace.target)?;
     let printer = Printer::new(g.output());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -56,8 +63,15 @@ pub(super) fn run(g: &GlobalArgs, action: &RemoteToolAction) -> Result<(), Strin
         let tool_cancel = CancelToken::new();
         let command = async {
             let (_connection, provider) = connect_target(
-                &home, &name, &client_state, &target, agent_node, fingerprint, &connection_cancel,
-            ).await?;
+                &home,
+                &name,
+                &client_state,
+                &target,
+                agent_node,
+                fingerprint,
+                &connection_cancel,
+            )
+            .await?;
             match operation {
                 Some((tool, path)) => execute(
                     &provider, &target, &client_state, tool, path, tool_cancel.clone(), printer,
@@ -96,25 +110,40 @@ pub(crate) async fn connect_catalog(
     let profile = harw_home::active_profile_name(home);
     let (target, agent_node, fingerprint, client_state) = load_target(home, &profile, path)?;
     let (connection, provider) = connect_target(
-        home, &profile, &client_state, &target, agent_node, fingerprint, cancellation,
-    ).await?;
-    RemoteWorkspaceProvider::new(&provider, target.node(), target.fingerprint(), move || connection.is_live())
-        .map_err(|error| error.to_string())
+        home,
+        &profile,
+        &client_state,
+        &target,
+        agent_node,
+        fingerprint,
+        cancellation,
+    )
+    .await?;
+    RemoteWorkspaceProvider::new(&provider, target.node(), target.fingerprint(), move || {
+        connection.is_live()
+    })
+    .map_err(|error| error.to_string())
 }
 
 fn load_target(
-    home: &Path, name: &str, path: &Path,
+    home: &Path,
+    name: &str,
+    path: &Path,
 ) -> Result<(AgentToolTarget, NodeId, [u8; 32], PathBuf), String> {
     let text = read_private_target(path)?;
     let profile: WorkspaceTarget =
         toml::from_str(&text).map_err(|_| "Ungültiges Remote-Workspace-Profil".to_owned())?;
     let target = AgentToolTarget::new(
-        profile.onion.parse().map_err(|_| "Ungültige Onion-Adresse im Workspace-Profil")?,
+        profile
+            .onion
+            .parse()
+            .map_err(|_| "Ungültige Onion-Adresse im Workspace-Profil")?,
         profile.gateway_node,
         crate::session_listener::decode_hex(&profile.gateway_public_key_hex)
             .ok_or("Ungültiger Gateway-Schlüssel im Workspace-Profil")?,
         profile.session,
-    ).map_err(|error| error.to_string())?;
+    )
+    .map_err(|error| error.to_string())?;
     let agent_fingerprint: [u8; 32] =
         crate::session_listener::decode_hex(&profile.agent_fingerprint_hex)
             .and_then(|bytes| bytes.try_into().ok())
@@ -153,11 +182,24 @@ async fn connect_target(
             home, name, agent_node, fingerprint,
         ) => identity?,
     };
-    let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(client_state.join("state"), client_state.join("cache")))
-        .map_err(|error| error.to_string())?);
-    let connection = Arc::new(connect_agent_tools(
-        target, &local, &client, OnionConnectBudgets::default(), connection_cancel,
-    ).await.map_err(|error| error.to_string())?);
+    let client = Arc::new(
+        OnionClient::launch(&OnionClientConfig::new(
+            client_state.join("state"),
+            client_state.join("cache"),
+        ))
+        .map_err(|error| error.to_string())?,
+    );
+    let connection = Arc::new(
+        connect_agent_tools(
+            target,
+            &local,
+            &client,
+            OnionConnectBudgets::default(),
+            connection_cancel,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+    );
     let provider = tokio::select! {
         biased;
         () = connection_cancel.cancelled() => {
