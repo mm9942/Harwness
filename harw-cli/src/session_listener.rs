@@ -457,10 +457,22 @@ pub async fn start_from_config(
     if terminal_config.is_some() && (!plan.onion || !cfg!(all(target_os = "linux", feature = "onion-terminal"))) {
         return Err("HARW_ONION_TERMINAL_CONFIG requires the Linux onion-terminal build and Onion listener".into());
     }
+    let operator_command_config = std::env::var_os("HARW_ONION_OPERATOR_COMMAND_CONFIG");
+    if operator_command_config.is_some()
+        && (!plan.onion || !cfg!(all(target_os = "linux", feature = "onion-operator-command")))
+    {
+        return Err(
+            "HARW_ONION_OPERATOR_COMMAND_CONFIG requires the Linux onion-operator-command build and Onion listener".into()
+        );
+    }
     let mut config = RemoteServeConfig::new(state_dir, home, cwd);
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     {
         config.terminal_config = terminal_config.map(PathBuf::from);
+    }
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    {
+        config.operator_command_config = operator_command_config.map(PathBuf::from);
     }
     config.tier = plan.tier;
     config.approval_device = plan.approval_device;

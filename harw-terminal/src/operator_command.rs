@@ -1,0 +1,1011 @@
+//! Durable admission and bounded output for independently granted fixed commands.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use harw_job_core::ExitOutcome;
+use harw_protocol::operator_command::{
+    Channel, CommandSpec, CommandState, CommandStatus, MAX_BLOCK_BYTES, MAX_OUTPUT_BYTES,
+    MAX_PROFILES, OutputBlock, ProfileInfo, Receipt, Refusal,
+};
+use harw_types::{DeviceId, NodeId, TenantId};
+use serde::{Deserialize, Serialize};
+
+use crate::broker::{TerminalGrantTable, TerminalIdentity, load_trusted};
+use crate::state;
+
+use self::journal::{DirectoryIdentity, State};
+
+mod journal;
+mod local;
+
+const MAX_SOCKETS: usize = 32;
+const MAX_DEVICE_SOCKETS: usize = 4;
+const MAX_JOBS: usize = 8;
+const MAX_DEVICE_JOBS: usize = 2;
+const MAX_RECEIPTS: usize = 4096;
+const TURN: Duration = Duration::from_millis(25);
+const CLEANUP_GRACE: Duration = Duration::from_secs(4);
+
+/// Human identity proved by the accepted Onion stream and enrollment mapper.
+pub struct OperatorCommandIdentity {
+    pub tenant: TenantId,
+    pub device: DeviceId,
+    pub peer_node: NodeId,
+    pub key_fingerprint: [u8; 32],
+    pub node: NodeId,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    info: ProfileInfo,
+    launcher_uid: u32,
+    socket: PathBuf,
+    custody: [u8; 32],
+}
+
+impl Profile {
+    fn fingerprint(&self) -> Result<[u8; 32], Refusal> {
+        self.info.fingerprint()
+    }
+
+    fn probe(&self) -> Result<[u8; 32], Refusal> {
+        let custody = local::probe(&self.socket, self.launcher_uid, &self.fingerprint()?)
+            .map_err(|_| Refusal::Unavailable)?;
+        if custody != self.custody {
+            return Err(Refusal::Unavailable);
+        }
+        Ok(custody)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    node: NodeId,
+    state_dir: PathBuf,
+    state_dir_identity: DirectoryIdentity,
+    grant_file: PathBuf,
+    profiles: Vec<Profile>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Recovery {
+    profile: [u8; 32],
+    custody: [u8; 32],
+    id: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    owner: TerminalIdentity,
+    revision: u64,
+    status: CommandStatus,
+    recovery: Option<Recovery>,
+}
+
+#[derive(Default)]
+struct Table {
+    active: BTreeMap<String, Arc<OperatorCommandRun>>,
+    sockets: HashMap<DeviceId, usize>,
+    receipts: usize,
+}
+
+/// Service composed only from a root-owned startup file and separate grants.
+pub struct OperatorCommandService {
+    node: NodeId,
+    profiles: BTreeMap<String, Profile>,
+    grants: TerminalGrantTable,
+    journal: State,
+    journal_unavailable: AtomicBool,
+    table: Mutex<Table>,
+}
+
+impl OperatorCommandService {
+    pub fn from_file(path: &std::path::Path) -> io::Result<Arc<Self>> {
+        let config: Config = load_trusted(path)?;
+        let uid = rustix::process::geteuid().as_raw();
+        if uid == 0
+            || rustix::process::getuid().as_raw() != uid
+            || config.profiles.is_empty()
+            || config.profiles.len() > MAX_PROFILES
+        {
+            return Err(io::Error::other(
+                "invalid operator command gateway identity or profiles",
+            ));
+        }
+        let profiles = indexed_profiles(config.profiles, uid)?;
+        let grants = TerminalGrantTable::from_command_file(config.grant_file)?;
+        let journal = State::open(config.state_dir, config.state_dir_identity)?;
+        let receipts = recover(&journal, &profiles, &config.node)?;
+        Ok(Arc::new(Self {
+            node: config.node,
+            profiles,
+            grants,
+            journal,
+            journal_unavailable: AtomicBool::new(false),
+            table: Mutex::new(Table {
+                receipts,
+                ..Table::default()
+            }),
+        }))
+    }
+
+    fn check_journal(&self) -> Result<(), Refusal> {
+        if self.journal_unavailable.load(Ordering::Acquire) {
+            return Err(Refusal::Unavailable);
+        }
+        self.journal.check_path().map_err(|_| Refusal::Unavailable)
+    }
+
+    fn persist(&self, key: &str, record: &Record) -> Result<(), Refusal> {
+        self.journal.put(key, record).map_err(|_| {
+            // A partially durable receipt cannot authorize another attempt.
+            self.journal_unavailable.store(true, Ordering::Release);
+            Refusal::Unavailable
+        })
+    }
+
+    pub fn node(&self) -> &NodeId {
+        &self.node
+    }
+
+    pub fn admit(
+        self: &Arc<Self>,
+        identity: OperatorCommandIdentity,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<OperatorCommandAccess, Refusal> {
+        let identity = TerminalIdentity {
+            tenant: identity.tenant,
+            device: identity.device,
+            peer_node: identity.peer_node,
+            key_fingerprint: identity.key_fingerprint,
+            node: identity.node,
+        };
+        if identity.node != self.node
+            || identity.key_fingerprint == [0; 32]
+            || !current()
+            || !self
+                .profiles
+                .keys()
+                .any(|id| self.grants.revision(&identity, id).is_some())
+        {
+            return Err(Refusal::Denied);
+        }
+        self.check_journal()?;
+        let mut table = self.table.lock().map_err(|_| Refusal::Unavailable)?;
+        if table.sockets.values().sum::<usize>() >= MAX_SOCKETS
+            || table
+                .sockets
+                .get(&identity.device)
+                .copied()
+                .unwrap_or_default()
+                >= MAX_DEVICE_SOCKETS
+        {
+            return Err(Refusal::Busy);
+        }
+        let device = identity.device.clone();
+        *table.sockets.entry(device.clone()).or_default() += 1;
+        Ok(OperatorCommandAccess {
+            authority: CommandAuthority {
+                service: Arc::clone(self),
+                identity,
+                current,
+            },
+            _permit: Arc::new(SocketPermit {
+                service: Arc::clone(self),
+                device,
+            }),
+        })
+    }
+}
+
+fn indexed_profiles(
+    configured: Vec<Profile>,
+    gateway_uid: u32,
+) -> io::Result<BTreeMap<String, Profile>> {
+    let mut profiles = BTreeMap::new();
+    let mut sockets = BTreeSet::new();
+    let mut launcher_uids = BTreeSet::new();
+    for profile in configured {
+        if !profile.info.is_valid()
+            || profile.custody == [0; 32]
+            || !profile.socket.is_absolute()
+            || profile.launcher_uid == 0
+            || profile.launcher_uid == gateway_uid
+            || !sockets.insert(profile.socket.clone())
+            || !launcher_uids.insert(profile.launcher_uid)
+            || profiles.insert(profile.info.id.clone(), profile).is_some()
+        {
+            return Err(io::Error::other(
+                "invalid or duplicate operator command profile",
+            ));
+        }
+    }
+    Ok(profiles)
+}
+
+struct SocketPermit {
+    service: Arc<OperatorCommandService>,
+    device: DeviceId,
+}
+
+impl Drop for SocketPermit {
+    fn drop(&mut self) {
+        if let Ok(mut table) = self.service.table.lock()
+            && let Some(sockets) = table.sockets.get_mut(&self.device)
+        {
+            *sockets -= 1;
+            if *sockets == 0 {
+                table.sockets.remove(&self.device);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct OperatorCommandAccess {
+    authority: CommandAuthority,
+    _permit: Arc<SocketPermit>,
+}
+
+impl OperatorCommandAccess {
+    pub fn ready(&self) -> Result<Vec<ProfileInfo>, Refusal> {
+        self.authority.ready()
+    }
+
+    pub fn submit_on_ingress(
+        &self,
+        spec: CommandSpec,
+        receipt: Receipt,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<OperatorCommandSubmission, Refusal> {
+        self.authority.submit(spec, receipt, ingress_current)
+    }
+
+    pub fn status(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
+        self.authority.status(receipt)
+    }
+
+    pub fn cancel_on_ingress(
+        &self,
+        receipt: &Receipt,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<CommandStatus, Refusal> {
+        self.authority.lookup(receipt, true, ingress_current)
+    }
+
+    pub fn progress(
+        &self,
+        run: &OperatorCommandRun,
+        stdout: u64,
+        stderr: u64,
+    ) -> Result<OperatorCommandProgress, Refusal> {
+        self.authority.progress(run, stdout, stderr)
+    }
+}
+
+/// A detached execution owns its policy/recovery and job quota, never the
+/// socket admission permit belonging to the actual WebSocket handler.
+#[derive(Clone)]
+struct CommandAuthority {
+    service: Arc<OperatorCommandService>,
+    identity: TerminalIdentity,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl CommandAuthority {
+    fn revision(&self, profile: &str) -> Result<u64, Refusal> {
+        if !(self.current)() || !self.service.profiles.contains_key(profile) {
+            return Err(Refusal::Denied);
+        }
+        self.service.check_journal()?;
+        self.service
+            .grants
+            .revision(&self.identity, profile)
+            .ok_or(Refusal::Denied)
+    }
+
+    pub fn ready(&self) -> Result<Vec<ProfileInfo>, Refusal> {
+        let mut profiles = Vec::new();
+        for profile in self.service.profiles.values() {
+            if let Ok(revision) = self.revision(&profile.info.id)
+                && profile.probe().is_ok()
+            {
+                profiles.push((profile.info.clone(), revision));
+            }
+        }
+        profiles.retain(|(profile, revision)| self.revision(&profile.id) == Ok(*revision));
+        // Metadata reconciliation stays available even if execution is offline.
+        if !self
+            .service
+            .profiles
+            .keys()
+            .any(|id| self.revision(id).is_ok())
+        {
+            return Err(Refusal::Denied);
+        }
+        Ok(profiles.into_iter().map(|(profile, _)| profile).collect())
+    }
+
+    pub fn submit(
+        &self,
+        spec: CommandSpec,
+        receipt: Receipt,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<OperatorCommandSubmission, Refusal> {
+        if spec.node != self.identity.node
+            || !receipt.is_valid()
+            || spec.digest()? != receipt.digest
+        {
+            return Err(Refusal::Invalid);
+        }
+        let revision = self.revision(&spec.profile)?;
+        let key = record_key(&self.identity, &receipt).map_err(|_| Refusal::Unavailable)?;
+        if !ingress_current() {
+            return Err(Refusal::Unavailable);
+        }
+        let Some(profile) = self.service.profiles.get(&spec.profile) else {
+            return Err(Refusal::Denied);
+        };
+        let available = profile.info.matches(&spec) && profile.probe().is_ok();
+        let mut table = self
+            .service
+            .table
+            .lock()
+            .map_err(|_| Refusal::Unavailable)?;
+        if !ingress_current() {
+            return Err(Refusal::Unavailable);
+        }
+        if let Some(record) = self
+            .service
+            .journal
+            .get::<Record>(&key)
+            .map_err(|_| Refusal::Unavailable)?
+        {
+            self.check_record(&receipt, &record)?;
+            let status = if let Some(job) = table.active.get(&key) {
+                let data = job.inner.lock().map_err(|_| Refusal::Unavailable)?;
+                self.check_record(&receipt, &data.record)?;
+                data.snapshot()
+            } else {
+                record.status
+            };
+            return Ok(OperatorCommandSubmission { status, run: None });
+        }
+        if !profile.info.matches(&spec) {
+            return Err(Refusal::Denied);
+        }
+        if !available {
+            return Err(Refusal::Unavailable);
+        }
+        if table.receipts >= MAX_RECEIPTS
+            || table.active.len() >= MAX_JOBS
+            || table
+                .active
+                .values()
+                .filter(|job| job.device == self.identity.device)
+                .count()
+                >= MAX_DEVICE_JOBS
+        {
+            return Err(Refusal::Busy);
+        }
+        if !ingress_current() {
+            return Err(Refusal::Unavailable);
+        }
+        let status = CommandStatus {
+            receipt,
+            profile: spec.profile,
+            cwd: spec.cwd,
+            state: CommandState::Pending,
+            exit_code: None,
+            signal: None,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let record = Record {
+            owner: self.identity.clone(),
+            revision,
+            status: status.clone(),
+            recovery: None,
+        };
+        self.service.persist(&key, &record)?;
+        table.receipts += 1;
+        let run = Arc::new(OperatorCommandRun {
+            device: self.identity.device.clone(),
+            inner: Mutex::new(RunData {
+                record,
+                stop: None,
+                capture: Capture::default(),
+            }),
+        });
+        table.active.insert(key.clone(), Arc::clone(&run));
+        let task = Arc::clone(&run);
+        let access = self.clone();
+        let profile = profile.clone();
+        let task_key = key.clone();
+        if std::thread::Builder::new()
+            .name("harw-operator-command".into())
+            .spawn(move || {
+                access.execute(&task_key, &task, &profile, revision);
+            })
+            .is_err()
+        {
+            self.finish(&key, &run, CommandState::Refused, None, true);
+            table.active.remove(&key);
+            return Ok(OperatorCommandSubmission {
+                status: run.status()?,
+                run: None,
+            });
+        }
+        Ok(OperatorCommandSubmission {
+            status,
+            run: Some(run),
+        })
+    }
+
+    fn check_record(&self, receipt: &Receipt, record: &Record) -> Result<(), Refusal> {
+        if record.owner != self.identity || record.status.receipt.request_id != receipt.request_id {
+            return Err(Refusal::NotFound);
+        }
+        if self.revision(&record.status.profile)? != record.revision {
+            return Err(Refusal::Denied);
+        }
+        if record.status.receipt.digest != receipt.digest {
+            return Err(Refusal::Conflict);
+        }
+        Ok(())
+    }
+
+    pub fn status(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
+        self.lookup(receipt, false, &|| true)
+    }
+
+    fn lookup(
+        &self,
+        receipt: &Receipt,
+        cancel: bool,
+        ingress_current: &dyn Fn() -> bool,
+    ) -> Result<CommandStatus, Refusal> {
+        if !receipt.is_valid() {
+            return Err(Refusal::Invalid);
+        }
+        let key = record_key(&self.identity, receipt).map_err(|_| Refusal::Unavailable)?;
+        let table = self
+            .service
+            .table
+            .lock()
+            .map_err(|_| Refusal::Unavailable)?;
+        let record: Record = self
+            .service
+            .journal
+            .get(&key)
+            .map_err(|_| Refusal::Unavailable)?
+            .ok_or(Refusal::NotFound)?;
+        self.check_record(receipt, &record)?;
+        if let Some(run) = table.active.get(&key) {
+            let mut data = run.inner.lock().map_err(|_| Refusal::Unavailable)?;
+            self.check_record(receipt, &data.record)?;
+            if cancel && !data.record.status.state.is_final() {
+                if !ingress_current() {
+                    return Err(Refusal::Unavailable);
+                }
+                data.stop.get_or_insert(CommandState::Cancelled);
+                data.record.status.state = CommandState::Cancelling;
+                self.service.persist(&key, &data.record)?;
+            }
+            Ok(data.snapshot())
+        } else {
+            Ok(record.status)
+        }
+    }
+
+    pub fn progress(
+        &self,
+        run: &OperatorCommandRun,
+        stdout: u64,
+        stderr: u64,
+    ) -> Result<OperatorCommandProgress, Refusal> {
+        let data = run.inner.lock().map_err(|_| Refusal::Unavailable)?;
+        if data.record.owner != self.identity
+            || self.revision(&data.record.status.profile)? != data.record.revision
+        {
+            return Err(Refusal::Denied);
+        }
+        Ok(OperatorCommandProgress {
+            stdout: data.capture.block(Channel::Stdout, stdout),
+            stderr: data.capture.block(Channel::Stderr, stderr),
+            status: data.snapshot(),
+        })
+    }
+
+    fn execute(&self, key: &str, run: &OperatorCommandRun, profile: &Profile, revision: u64) {
+        let done = self.execute_inner(key, run, profile, revision);
+        self.finish(key, run, done.0, done.1, done.2);
+        // An unknown cleanup still owns its node/device quota. The launcher
+        // independently fences and reaps this exact custody/lease; never
+        // interpret a lost reply as proof that its process has disappeared.
+        while !self.retire_cleaned(key, run, profile) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    fn retire_cleaned(&self, key: &str, run: &OperatorCommandRun, profile: &Profile) -> bool {
+        self.retire_cleaned_with(key, run, |recovery| try_recover(profile, recovery))
+    }
+
+    fn retire_cleaned_with(
+        &self,
+        key: &str,
+        run: &OperatorCommandRun,
+        cleanup: impl FnOnce(&Recovery) -> bool,
+    ) -> bool {
+        if !self.reconcile_cleanup(key, run, cleanup) {
+            return false;
+        }
+        let Ok(mut table) = self.service.table.lock() else {
+            self.service
+                .journal_unavailable
+                .store(true, Ordering::Release);
+            return false;
+        };
+        if table
+            .active
+            .get(key)
+            .is_some_and(|active| !std::ptr::eq(active.as_ref(), run))
+        {
+            self.service
+                .journal_unavailable
+                .store(true, Ordering::Release);
+            return false;
+        }
+        table.active.remove(key);
+        true
+    }
+
+    fn reconcile_cleanup(
+        &self,
+        key: &str,
+        run: &OperatorCommandRun,
+        cleanup: impl FnOnce(&Recovery) -> bool,
+    ) -> bool {
+        let recovery = match run.inner.lock() {
+            Ok(data) => data.record.recovery.clone(),
+            Err(_) => {
+                self.service
+                    .journal_unavailable
+                    .store(true, Ordering::Release);
+                return false;
+            }
+        };
+        let Some(recovery) = recovery else {
+            return true;
+        };
+        if !cleanup(&recovery) {
+            return false;
+        }
+        let Ok(mut data) = run.inner.lock() else {
+            self.service
+                .journal_unavailable
+                .store(true, Ordering::Release);
+            return false;
+        };
+        // Keep the uncertain command outcome. Cleanup confirmation proves
+        // containment completion, never that the command had no effects.
+        let retained = data.record.recovery.take();
+        if self.service.persist(key, &data.record).is_err() {
+            data.record.recovery = retained;
+            return false;
+        }
+        true
+    }
+
+    fn execute_inner(
+        &self,
+        key: &str,
+        run: &OperatorCommandRun,
+        profile: &Profile,
+        revision: u64,
+    ) -> (CommandState, Option<ExitOutcome>, bool) {
+        let finish = |state, clean| (state, None, clean);
+        if let Some(stop) = self.stop_state(run, profile, revision) {
+            return finish(stop, true);
+        }
+        let prepared = (|| {
+            let fingerprint = profile.fingerprint()?;
+            let custody = profile.probe()?;
+            let lease = local::Prepared::open(
+                &profile.socket,
+                profile.launcher_uid,
+                &fingerprint,
+                &custody,
+            )
+            .map_err(|_| Refusal::Unavailable)?;
+            let recovery = Recovery {
+                profile: fingerprint,
+                custody,
+                id: lease.id.clone(),
+            };
+            Ok::<_, Refusal>((lease, recovery))
+        })();
+        let Ok((prepared, recovery)) = prepared else {
+            return finish(CommandState::Refused, true);
+        };
+        let persist_recovery = (|| {
+            let mut data = run.inner.lock().map_err(|_| Refusal::Unavailable)?;
+            data.record.recovery = Some(recovery.clone());
+            self.service.persist(key, &data.record)
+        })();
+        let denial = || {
+            self.stop_state(run, profile, revision)
+                .unwrap_or(CommandState::Refused)
+        };
+        if persist_recovery
+            .and_then(|()| self.authorize_gate(run, profile, revision, || prepared.stage_exec()))
+            .is_err()
+        {
+            return finish(denial(), prepared.abort().is_ok());
+        }
+        let staged = match prepared.staged() {
+            Ok(staged) => staged,
+            Err(_) => return finish(denial(), try_recover(profile, &recovery)),
+        };
+        match self.authorize_gate(run, profile, revision, || staged.release()) {
+            Ok(()) => {}
+            Err(Refusal::Denied | Refusal::Busy) => {
+                return finish(denial(), staged.abort().is_ok());
+            }
+            Err(_) => {
+                drop(staged);
+                return finish(
+                    CommandState::OutcomeUnknown,
+                    try_recover(profile, &recovery),
+                );
+            }
+        }
+        let lease = match staged.started() {
+            Ok(lease) => lease,
+            Err(_) => {
+                return finish(
+                    CommandState::OutcomeUnknown,
+                    try_recover(profile, &recovery),
+                );
+            }
+        };
+        if let Ok(mut data) = run.inner.lock()
+            && data.record.status.state == CommandState::Pending
+        {
+            data.record.status.state = CommandState::Running;
+        }
+        // The launcher alone measures execution from release. The broker bounds
+        // how long it waits for an outcome with confirmed cleanup.
+        let confirmation_deadline = Instant::now() + local::MAX_RUNTIME + CLEANUP_GRACE;
+        match self.await_completion(run, profile, revision, lease, confirmation_deadline) {
+            Some((state, outcome)) => (state, Some(outcome), true),
+            None => finish(
+                CommandState::OutcomeUnknown,
+                try_recover(profile, &recovery),
+            ),
+        }
+    }
+
+    fn await_completion(
+        &self,
+        run: &OperatorCommandRun,
+        profile: &Profile,
+        revision: u64,
+        mut lease: local::Lease,
+        confirmation_deadline: Instant,
+    ) -> Option<(CommandState, ExitOutcome)> {
+        let mut stopping = None;
+        let mut stdout_eof = false;
+        let mut stderr_eof = false;
+        let mut outcome = None;
+        loop {
+            let now = Instant::now();
+            if stopping.is_none()
+                && let Some(reason) = self.stop_state(run, profile, revision)
+            {
+                let _ = lease.stop();
+                stopping = Some((reason, now + Duration::from_secs(3)));
+            }
+            let polled = (|| {
+                let mut data = run
+                    .inner
+                    .lock()
+                    .map_err(|_| io::Error::other("command run state unavailable"))?;
+                if !stdout_eof {
+                    stdout_eof = data.capture.drain(Channel::Stdout, &mut lease.stdout)?;
+                }
+                if !stderr_eof {
+                    stderr_eof = data.capture.drain(Channel::Stderr, &mut lease.stderr)?;
+                }
+                if outcome.is_none() {
+                    outcome = lease.outcome()?;
+                }
+                Ok::<_, io::Error>(())
+            })();
+            if polled.is_ok()
+                && stdout_eof
+                && stderr_eof
+                && let Some(completion) = outcome.take()
+            {
+                let state = match completion.cause {
+                    local::CompletionCause::Observed => {
+                        stopping.map_or(CommandState::Exited, |(reason, _)| reason)
+                    }
+                    local::CompletionCause::TimedOut => CommandState::TimedOut,
+                };
+                return Some((state, completion.outcome));
+            }
+            if polled.is_err()
+                || stopping.is_some_and(|(_, deadline)| now >= deadline)
+                || now >= confirmation_deadline
+            {
+                return None;
+            }
+            std::thread::sleep(TURN);
+        }
+    }
+
+    fn authorize_gate(
+        &self,
+        run: &OperatorCommandRun,
+        profile: &Profile,
+        revision: u64,
+        send: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), Refusal> {
+        use harw_protocol::terminal::TerminalErrorCode as PolicyRefusal;
+        let data = run.inner.lock().map_err(|_| Refusal::Unavailable)?;
+        if data.stop.is_some() {
+            return Err(Refusal::Busy);
+        }
+        self.service
+            .grants
+            .commit_at_revision(
+                &self.identity,
+                &profile.info.id,
+                revision,
+                || (self.current)() && self.service.check_journal().is_ok(),
+                || send().map_err(|_| PolicyRefusal::Unavailable),
+            )
+            .map_err(|error| match error {
+                PolicyRefusal::Denied => Refusal::Denied,
+                _ => Refusal::Unavailable,
+            })
+    }
+
+    fn stop_state(
+        &self,
+        run: &OperatorCommandRun,
+        profile: &Profile,
+        revision: u64,
+    ) -> Option<CommandState> {
+        if self.revision(&profile.info.id) != Ok(revision) {
+            return Some(CommandState::Revoked);
+        }
+        run.inner
+            .lock()
+            .map_or(Some(CommandState::Revoked), |data| data.stop)
+    }
+
+    fn finish(
+        &self,
+        key: &str,
+        run: &OperatorCommandRun,
+        state: CommandState,
+        outcome: Option<ExitOutcome>,
+        clean: bool,
+    ) {
+        let Ok(mut data) = run.inner.lock() else {
+            return;
+        };
+        let mut status = data.snapshot();
+        status.state = state;
+        match outcome {
+            Some(ExitOutcome::Exited(code)) => status.exit_code = Some(code),
+            Some(ExitOutcome::Signaled { signal, .. }) => status.signal = Some(signal),
+            _ => {}
+        }
+        data.record.status = status;
+        if clean {
+            data.record.recovery = None;
+        }
+        if self.service.persist(key, &data.record).is_err() {
+            data.record.status.state = CommandState::OutcomeUnknown;
+            data.record.status.exit_code = None;
+            data.record.status.signal = None;
+        }
+    }
+}
+
+fn try_recover(profile: &Profile, recovery: &Recovery) -> bool {
+    local::recovered(
+        &profile.socket,
+        profile.launcher_uid,
+        &recovery.profile,
+        &recovery.custody,
+        &recovery.id,
+    )
+    .is_ok()
+}
+
+fn record_key(owner: &TerminalIdentity, receipt: &Receipt) -> io::Result<String> {
+    let data = serde_json::to_vec(&(owner, &receipt.request_id))?;
+    Ok(blake3::Hasher::new_derive_key("harw command ledger key v1")
+        .update(&data)
+        .finalize()
+        .to_hex()[..32]
+        .to_owned())
+}
+
+fn recover(
+    journal: &State,
+    profiles: &BTreeMap<String, Profile>,
+    node: &NodeId,
+) -> io::Result<usize> {
+    recover_with(journal, profiles, node, try_recover)
+}
+
+fn recover_with(
+    journal: &State,
+    profiles: &BTreeMap<String, Profile>,
+    node: &NodeId,
+    mut cleanup: impl FnMut(&Profile, &Recovery) -> bool,
+) -> io::Result<usize> {
+    let mut rows = Vec::new();
+    let mut unresolved = false;
+    for (index, row) in journal.records::<Record>()?.enumerate() {
+        if index >= MAX_RECEIPTS {
+            unresolved = true;
+            break;
+        }
+        let (key, record) = match row {
+            Ok(row) => row,
+            Err(_) => {
+                unresolved = true;
+                continue;
+            }
+        };
+        if record.owner.node != *node
+            || record.revision == 0
+            || !record.status.is_valid()
+            || key != record_key(&record.owner, &record.status.receipt)?
+            || record
+                .recovery
+                .as_ref()
+                .is_some_and(|lease| !state::valid_id(&lease.id))
+        {
+            unresolved = true;
+            continue;
+        }
+        rows.push((key, record));
+    }
+    let count = rows.len();
+    for (key, mut record) in rows {
+        if !record.status.state.is_final() {
+            record.status.state = CommandState::OutcomeUnknown;
+            unresolved |= journal.put(&key, &record).is_err();
+        }
+        if let Some(lease) = &record.recovery {
+            match profiles.get(&record.status.profile) {
+                Some(profile) if cleanup(profile, lease) => {
+                    record.recovery = None;
+                    unresolved |= journal.put(&key, &record).is_err();
+                }
+                _ => unresolved = true,
+            }
+        }
+    }
+    if unresolved {
+        Err(io::Error::other(
+            "operator command recovery remains unconfirmed",
+        ))
+    } else {
+        Ok(count)
+    }
+}
+
+pub struct OperatorCommandSubmission {
+    pub status: CommandStatus,
+    pub run: Option<Arc<OperatorCommandRun>>,
+}
+
+pub struct OperatorCommandRun {
+    device: DeviceId,
+    inner: Mutex<RunData>,
+}
+
+impl OperatorCommandRun {
+    fn status(&self) -> Result<CommandStatus, Refusal> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| Refusal::Unavailable)?
+            .snapshot())
+    }
+}
+
+pub struct OperatorCommandProgress {
+    pub stdout: Option<OutputBlock>,
+    pub stderr: Option<OutputBlock>,
+    pub status: CommandStatus,
+}
+
+struct RunData {
+    record: Record,
+    stop: Option<CommandState>,
+    capture: Capture,
+}
+
+impl RunData {
+    fn snapshot(&self) -> CommandStatus {
+        let mut status = self.record.status.clone();
+        status.stdout_bytes = self.capture.stdout.len() as u64;
+        status.stderr_bytes = self.capture.stderr.len() as u64;
+        status.stdout_truncated = self.capture.stdout_truncated;
+        status.stderr_truncated = self.capture.stderr_truncated;
+        status
+    }
+}
+
+#[derive(Default)]
+struct Capture {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+impl Capture {
+    fn push(&mut self, channel: Channel, bytes: &[u8]) {
+        let (output, truncated) = match channel {
+            Channel::Stdout => (&mut self.stdout, &mut self.stdout_truncated),
+            Channel::Stderr => (&mut self.stderr, &mut self.stderr_truncated),
+        };
+        let retain = (MAX_OUTPUT_BYTES - output.len()).min(bytes.len());
+        output.extend_from_slice(&bytes[..retain]);
+        *truncated |= retain < bytes.len();
+    }
+
+    fn block(&self, channel: Channel, offset: u64) -> Option<OutputBlock> {
+        let output = match channel {
+            Channel::Stdout => &self.stdout,
+            Channel::Stderr => &self.stderr,
+        };
+        let start = usize::try_from(offset).ok()?;
+        if start >= output.len() {
+            return None;
+        }
+        let end = (start + MAX_BLOCK_BYTES).min(output.len());
+        Some(OutputBlock {
+            channel,
+            offset,
+            bytes: output[start..end].to_vec(),
+        })
+    }
+
+    fn drain(&mut self, channel: Channel, pipe: &mut File) -> io::Result<bool> {
+        let mut buffer = [0; MAX_BLOCK_BYTES];
+        for _ in 0..16 {
+            match pipe.read(&mut buffer) {
+                Ok(0) => return Ok(true),
+                Ok(read) => self.push(channel, &buffer[..read]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+}

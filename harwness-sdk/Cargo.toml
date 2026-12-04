@@ -27,6 +27,8 @@ onion = ["remote", "harw-session-remote/onion"]
 # Independent authenticated Onion terminal v1 capability and I/O.
 terminal = ["onion", "harw-session-remote/terminal"]
 dod-shared-carrier = ["remote", "harw-session-remote/onion"]
+# Separately admitted, fixed-profile human commands over Onion.
+operator-command = ["onion", "harw-session-remote/operator-command", "dep:hex"]
 # Rohe Erweiterungspunkte (eigene `ToolProvider`/`ContextProvider`/
 # `ModelProvider`, `secrets:`-Resolver). KEINE semver-Zusage.
 unstable-internals = ["dep:harw-provider-http"]
@@ -47,6 +49,7 @@ harw-session-remote = { path = "../harw-session-remote", optional = true }
 harw-session-store = { path = "../harw-session-store" }
 harw-tools = { path = "../harw-tools" }
 harw-types = { path = "../harw-types" }
+hex = { version = "0.4.3", optional = true }
 # Öffentlich: Werkzeug-Argumente/-Ergebnisse und Ereignis-Nutzdaten sind JSON.
 serde_json = { workspace = true }
 # `Stream`-Trait für `EventStream` (identisch zu `tokio_stream::Stream`).

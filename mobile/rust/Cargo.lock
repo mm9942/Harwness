@@ -3755,6 +3755,7 @@ dependencies = [
 name = "harw-protocol"
 version = "0.10.0"
 dependencies = [
+ "blake3",
  "harw-types",
  "jiff 0.2.37",
  "serde",

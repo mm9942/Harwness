@@ -8,6 +8,9 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+operator-command = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 blake3 = { workspace = true }
 cap-std = { workspace = true }

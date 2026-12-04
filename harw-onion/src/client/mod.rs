@@ -226,6 +226,15 @@ impl OnionClient {
             })
     }
 
+    /// Dial the pinned client-plane service on its separate operator command circuit group.
+    pub async fn dial_operator_command_retaining_client(
+        self: &Arc<Self>, locator: &OnionLocator, bootstrap_timeout: Duration, dial_timeout: Duration,
+    ) -> Result<crate::DialedOperatorCommandOnionStream, OnionError> {
+        self.dial_inner(locator, isolation::Purpose::OperatorCommand, bootstrap_timeout, true, Some(dial_timeout))
+            .await
+            .map(|io| crate::DialedOperatorCommandOnionStream { io: self.retain_stream(io), locator: locator.clone() })
+    }
+
     fn retain_stream(self: &Arc<Self>, io: OnionStream) -> OnionStream {
         Box::pin(RetainedOnionStream { io, _client: Arc::clone(self) })
     }

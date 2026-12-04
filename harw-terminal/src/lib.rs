@@ -6,6 +6,8 @@
 mod broker;
 pub mod launcher;
 mod local;
+#[cfg(feature = "operator-command")]
+pub mod operator_command;
 mod state;
 
 pub use broker::{

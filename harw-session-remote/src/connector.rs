@@ -11,6 +11,12 @@ use harw_node_transport::{
     ClientOptions, HandshakeError, LocalNode, NodeTransportClient, NodeVerifier, TransportError,
     UpgradeError, VerifyError, node_key_fingerprint,
 };
+#[cfg(feature = "operator-command")]
+use harw_onion::DialedOperatorCommandOnionStream;
+#[cfg(feature = "operator-command")]
+use harw_protocol::operator_command as command_wire;
+#[cfg(feature = "operator-command")]
+use crate::operator_command::{CommandError, Connection as OperatorCommandConnection};
 #[cfg(feature = "terminal")]
 use harw_onion::DialedTerminalOnionStream;
 #[cfg(feature = "onion")]
@@ -23,7 +29,7 @@ use harw_protocol::PortError;
 use harw_protocol::terminal::{
     MAX_TERMINAL_BINARY_BYTES, TERMINAL_WS_OFFER, TERMINAL_WS_PATH, TerminalVersion,
 };
-#[cfg(feature = "terminal")]
+#[cfg(any(feature = "terminal", feature = "operator-command"))]
 use harw_session_ws::{Role, WebSocketStream, WsLimits, upgrade};
 use harw_types::NodeId;
 use tokio::net::TcpStream;
@@ -60,6 +66,7 @@ pub enum ConnectStage {
     Upgrade,
     SessionHello,
     TerminalHello,
+    OperatorCommandHello,
 }
 
 /// Stable failure classification for callers that need to decide whether to redial.
@@ -344,6 +351,26 @@ impl OnionConnector {
             .await
     }
 
+    /// Connects the pinned client-plane operator command port without opening a session.
+    #[cfg(feature = "operator-command")]
+    pub async fn connect_operator_command(
+        &self, profile: &ConnectionProfile, cancellation: &ConnectCancellation,
+    ) -> Result<OperatorCommandConnection, ConnectFailure> {
+        check_cancelled(cancellation, ConnectStage::Configuration)?;
+        let locator = profile.onion().ok_or_else(missing_route)?;
+        let peer = self.node.profile_peer(profile)?;
+        let OnionConnectBudgets { bootstrap, dial, node_handshake } = self.budgets;
+        checked_deadline(checked_deadline(Instant::now(), bootstrap)?, dial)?;
+        let attempt = Box::pin(self.client.dial_operator_command_retaining_client(locator, bootstrap, dial));
+        let stream = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(cancelled(ConnectStage::Dial)),
+            result = attempt => result.map_err(onion_failure)?,
+        };
+        let transport = ClientOptions { handshake_timeout: node_handshake, ..ClientOptions::default() };
+        operator_command_over(stream, &self.node.local, self.node.verifier.as_ref(), peer, &transport, cancellation).await
+    }
+
     /// Opens a terminal socket on a separate retained Onion circuit.
     /// A matching explicit profile pin and a current terminal grant are required.
     #[cfg(feature = "terminal")]
@@ -625,6 +652,73 @@ fn terminal_hello_failure(error: TerminalError) -> ConnectFailure {
         _ => ConnectFailureKind::Protocol,
     };
     ConnectFailure::caused_by(ConnectStage::TerminalHello, kind, error)
+}
+
+/// Bind a protected Tor client's command-only stream to the exact selected locator and pin.
+#[cfg(feature = "operator-command")]
+pub async fn connect_operator_command_over(
+    stream: DialedOperatorCommandOnionStream,
+    profile: &ConnectionProfile,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+) -> Result<OperatorCommandConnection, ConnectFailure> {
+    check_cancelled(cancellation, ConnectStage::Configuration)?;
+    if profile.onion() != Some(stream.locator()) {
+        return Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::PinMismatch));
+    }
+    let peer = profile_peer(verifier, profile)?;
+    operator_command_over(stream, local, verifier, peer, transport, cancellation).await
+}
+
+#[cfg(feature = "operator-command")]
+async fn operator_command_over(
+    stream: DialedOperatorCommandOnionStream,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    peer: SelectedPeer<'_>,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+) -> Result<OperatorCommandConnection, ConnectFailure> {
+    let handshake_end = checked_deadline(Instant::now(), transport.handshake_timeout)?;
+    let attempt = NodeTransportClient::connect_over(stream.into_io(), local, peer.node, verifier, transport);
+    let client = during(ConnectStage::NodeHandshake, handshake_end, cancellation, attempt)
+        .await?.map_err(node_failure)?;
+    if !verified_node_key(&client, peer.node).is_some_and(|key| Some(key) == peer.fingerprint) {
+        return Err(ConnectFailure::new(ConnectStage::NodeHandshake, ConnectFailureKind::PinMismatch));
+    }
+    let deadline = checked_deadline(Instant::now(), Duration::from_secs(30))?;
+    let upgraded = during(ConnectStage::Upgrade, deadline, cancellation, async {
+        let (request, key) = upgrade::client_request_for("localhost", command_wire::PATH, command_wire::SUBPROTOCOL)
+            .map_err(|_| ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol))?;
+        let upgraded = client.upgrade(request.map(|_| harw_node_transport::empty_body())).await
+            .map_err(|error| match error {
+                UpgradeError::NotSwitched(404) => ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Unavailable),
+                error => upgrade_failure(NodeUpgradeError::Transport(error)),
+            })?;
+        upgrade::verify_client_response_for(&upgraded.response, &key, command_wire::SUBPROTOCOL)
+            .map_err(|_| ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol))?;
+        Ok::<_, ConnectFailure>(upgraded)
+    }).await??;
+    let limits = WsLimits { max_message_bytes: command_wire::MAX_CONTROL_BYTES,
+        max_frame_bytes: command_wire::MAX_CONTROL_BYTES, ..WsLimits::default() }
+        .tungstenite_config().read_buffer_size(command_wire::MAX_CONTROL_BYTES)
+        .write_buffer_size(0).max_write_buffer_size(command_wire::MAX_CONTROL_BYTES + 1024);
+    let socket = WebSocketStream::from_raw_socket(upgraded.io, Role::Client, Some(limits)).await;
+    let deadline = checked_deadline(Instant::now(), Duration::from_secs(20))?;
+    during(ConnectStage::OperatorCommandHello, deadline, cancellation,
+        OperatorCommandConnection::negotiate(socket, upgraded.peer.node_id)).await?
+        .map_err(|error| {
+            let kind = match error {
+                CommandError::Refused(command_wire::Refusal::Denied) => ConnectFailureKind::AuthorityDenied,
+                CommandError::Refused(command_wire::Refusal::Busy | command_wire::Refusal::Unavailable)
+                    | CommandError::Transport => ConnectFailureKind::Unavailable,
+                CommandError::Timeout => ConnectFailureKind::Timeout,
+                _ => ConnectFailureKind::Protocol,
+            };
+            ConnectFailure::caused_by(ConnectStage::OperatorCommandHello, kind, error)
+        })
 }
 
 #[cfg(feature = "onion")]
