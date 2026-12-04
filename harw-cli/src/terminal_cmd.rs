@@ -1,5 +1,6 @@
 //! Composition of terminal CLI commands with the selected enrolled profile.
 
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,6 +16,9 @@ use harw_tui::app::remote_terminal;
 use crate::attach_cmd::{NodeRoute, Target, load_node_identity_for_profile, resolve_target};
 use crate::cli::{AttachArgs, TerminalAction, TerminalArgs};
 
+mod open_receipts;
+use open_receipts::{Binding, Caller, Record, Store, TerminalOpenRequest, store_error};
+
 struct TerminalTarget {
     home: PathBuf,
     local_profile: String,
@@ -22,6 +26,7 @@ struct TerminalTarget {
     pins: String,
     profile: ConnectionProfile,
     connector: OnionConnector,
+    binding: Binding,
 }
 
 impl TerminalTarget {
@@ -40,10 +45,10 @@ impl TerminalTarget {
         let profile = ConnectionProfile::from_json(
             &serde_json::json!({
                 "version": 1,
-                "label": alias,
-                "server_node_id": expected_node,
+                "label": &alias,
+                "server_node_id": &expected_node,
                 "server_public_key_hex": pin,
-                "onion": endpoint,
+                "onion": &endpoint,
             })
             .to_string(),
         )
@@ -52,6 +57,17 @@ impl TerminalTarget {
             return Err("selected host has an invalid pinned key".into());
         }
         let local = load_node_identity_for_profile(&home, &local_profile).await?;
+        let binding = Binding {
+            alias,
+            endpoint: digest(endpoint.as_bytes()),
+            node: expected_node,
+            pin: digest(profile.public_key()),
+            caller: Caller {
+                profile: local_profile.clone(),
+                node: local.node_id().as_str().to_owned(),
+                pin: digest(&local.identity.public_key),
+            },
+        };
         let (peers, _) = crate::session_listener::parse_peers(&pins);
         let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
         let tor_root = pin_directory.join("terminal-tor-client");
@@ -70,6 +86,7 @@ impl TerminalTarget {
             pins,
             profile,
             connector,
+            binding,
         })
     }
 
@@ -95,6 +112,69 @@ impl TerminalTarget {
         self.require_same_identity()?;
         Ok(connection)
     }
+
+    async fn require_receipt_binding(&self) -> Result<(), String> {
+        self.require_same_identity()?;
+        let (alias, endpoint, node) = require_onion(resolve_target(&AttachArgs {
+            host: Some(self.binding.alias.clone()), socket: None, session: None,
+        })?)?;
+        let local = load_node_identity_for_profile(&self.home, &self.local_profile).await?;
+        self.require_same_identity()?;
+        if alias != self.binding.alias || node != self.binding.node
+            || digest(endpoint.as_bytes()) != self.binding.endpoint
+            || local.node_id().as_str() != self.binding.caller.node
+            || digest(&local.identity.public_key) != self.binding.caller.pin
+        {
+            return Err("The terminal receipt's alias, route or enrolled caller changed.".into());
+        }
+        Ok(())
+    }
+
+    fn receipt_store(&self, create: bool) -> Result<Option<Store>, String> {
+        Store::open(&self.home, &self.local_profile, create).map_err(store_error)
+    }
+
+    fn saved_request(&self, id: &str) -> Result<Option<Record>, String> {
+        let Some(store) = self.receipt_store(false)? else { return Ok(None); };
+        match store.get(id) {
+            Ok(receipt) => Ok(Some(receipt)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(store_error(error)),
+        }
+    }
+
+    async fn lookup_saved(&self, receipt: &Record) -> Result<bool, String> {
+        receipt.require_binding(&self.binding)?;
+        self.require_receipt_binding().await?;
+        let mut connection = self.connect().await?;
+        if !receipt.permits_profile(connection.profiles()) {
+            return Err("The saved execution profile and account are no longer granted.".into());
+        }
+        let sessions = listed(&mut connection).await?;
+        self.require_receipt_binding().await?;
+        if let Some(session) = sessions.iter().find(|row| receipt.matches_snapshot(row)) {
+            self.confirm_receipt(&receipt.request_id);
+            print_session(self, session);
+            return Ok(true);
+        }
+        println!("{}: no visible receipt for {}; the bounded List is inconclusive",
+            self.profile.label(), receipt.request_id);
+        Ok(false)
+    }
+
+    fn confirm_receipt(&self, id: &str) {
+        let result = self.receipt_store(false).and_then(|store| {
+            store.ok_or_else(|| "Terminal receipt journal disappeared".to_owned())?
+                .confirm(id, &self.binding)
+        });
+        if let Err(error) = result {
+            eprintln!("Open {id}: local receipt confirmation could not be saved ({error}).");
+        }
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
 }
 
 fn read_pins(directory: &Path) -> Result<String, String> {
@@ -132,6 +212,12 @@ pub(crate) fn run(args: &TerminalArgs, home_override: Option<PathBuf>) -> Result
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
         let target = TerminalTarget::new(target, home).await?;
+        if let TerminalAction::List { request_id: Some(id) } = &args.action
+            && let Some(receipt) = target.saved_request(id)?
+        {
+            target.lookup_saved(&receipt).await?;
+            return Ok(());
+        }
         let mut connection = target.connect().await?;
         match &args.action {
             TerminalAction::List { request_id } => {
@@ -231,15 +317,33 @@ async fn open(
 ) -> Result<(), String> {
     let size = remote_terminal::local_size().map_err(|error| error.to_string())?;
     let mut intent = OpenIntent::new(profile, size).map_err(display_error)?;
+    let account = connection.profiles().iter().find(|entry| entry.id == profile)
+        .ok_or("Terminal grant refused for the selected execution profile.")?.account.clone();
+    target.require_receipt_binding().await?;
+    let request = TerminalOpenRequest {
+        request_id: intent.request_id().to_owned(), profile: profile.to_owned(), account, size,
+    };
+    let receipt = Record::new(target.binding.clone(), &request);
+    target.receipt_store(true)?.ok_or("Could not create the terminal receipt journal")?
+        .reserve(&receipt).map_err(store_error)?;
+    {
+        let mut output = io::stderr().lock();
+        writeln!(output, "Terminal Open request {} on host {} as local profile {}",
+            request.request_id, target.profile.label(), target.local_profile)
+            .and_then(|()| output.flush())
+            .map_err(|error| format!("could not display the saved terminal Open request ID: {error}"))?;
+    }
     let event = match connection.begin_open(&mut intent).await {
         Ok(()) => connection.next_event().await,
         Err(error) => Err(error),
     };
     match event {
         Ok(TerminalEvent::Opened(session)) => {
+            target.confirm_receipt(&request.request_id);
             interactive(target, &mut connection, session, 0).await
         }
         Ok(TerminalEvent::OpenReceipt(session)) => {
+            target.confirm_receipt(&request.request_id);
             print_session(target, &session);
             Ok(())
         }
@@ -247,29 +351,11 @@ async fn open(
         Ok(_) => Err("unexpected terminal open reply".into()),
         Err(error @ TerminalError::OutcomeUnknown(_)) => {
             drop(connection);
-            let request_id = intent.request_id();
-            Ok(match target.connect().await {
-                Ok(mut fresh) => match listed(&mut fresh).await {
-                    Ok(sessions) => match intent.reconcile(&sessions) {
-                        Some(session) => print_session(target, session),
-                        None => {
-                            return Err(format!(
-                                "{error} (Open request {request_id}; receipt absent from bounded List)"
-                            ));
-                        }
-                    },
-                    Err(reconcile) => {
-                        return Err(format!(
-                            "{error} (Open request {request_id}; List: {reconcile})"
-                        ));
-                    }
-                },
-                Err(reconcile) => {
-                    return Err(format!(
-                        "{error} (Open request {request_id}; reconciliation: {reconcile})"
-                    ));
-                }
-            })
+            match target.lookup_saved(&receipt).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(format!("{error} (saved Open request {} remains unresolved)", request.request_id)),
+                Err(lookup) => Err(format!("{error} (saved Open request {}; lookup: {lookup})", request.request_id)),
+            }
         }
         Err(error) => Err(error.to_string()),
     }
@@ -288,11 +374,12 @@ async fn interactive(
         .map(|profile| profile.account.as_str())
         .ok_or("selected terminal account is unavailable")?;
     let caption = format!(
-        "{} / {} · {}@{}",
+        "{} / {} · {}@{} · Open {}",
         target.profile.label(),
         connection.authenticated_node().as_str(),
         account,
-        session.profile
+        session.profile,
+        session.open_request_id,
     );
     match remote_terminal::run(connection, &session, &caption, &mut offset).await {
         Ok(outcome) => {
