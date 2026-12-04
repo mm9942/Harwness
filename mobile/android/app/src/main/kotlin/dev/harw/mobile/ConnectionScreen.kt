@@ -70,6 +70,8 @@ internal fun ConnectionScreen(
     canGoBack: Boolean,
     onBack: () -> Unit,
     onImport: () -> Unit,
+    onRolloverImport: () -> Unit,
+    onRolloverRecovery: () -> Unit,
     onExport: () -> Unit,
     onShowEnrollmentQr: () -> Unit,
     scanning: Boolean,
@@ -294,6 +296,14 @@ internal fun ConnectionScreen(
                             ) {
                                 Icon(Icons.Outlined.Description, contentDescription = null, Modifier.size(17.dp))
                                 Text(if (saved == null) "Profil importieren" else "Profil ersetzen", Modifier.padding(start = 7.dp))
+                            }
+                            if (saved?.onion != null && !state.hasConnection && !state.stopping) {
+                                OutlinedButton(enabled = state.canSetUp, onClick = onRolloverImport) {
+                                    Text(stringResource(R.string.harw_onion_role_import))
+                                }
+                                OutlinedButton(enabled = state.canSetUp, onClick = onRolloverRecovery) {
+                                    Text(stringResource(R.string.harw_onion_recovery_action))
+                                }
                             }
                             if (state.hasConnection || state.stopping) {
                                 Button(onClick = onDisconnect, enabled = !state.stopping) { Text("Trennen") }

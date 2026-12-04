@@ -47,19 +47,52 @@ use harw_protocol::session_wire::{
     ArchiveRetainedRevisionV1, ForkInclusiveV1, features,
 };
 
+use std::sync::Arc;
+
 use crate::conn::{Effect, RemoteConnection, RemoteFrames, Subscription};
 
 /// A [`SessionPort`] that talks to a remote host over one connection.
-#[derive(Debug)]
 pub struct RemotePort {
-    connection: RemoteConnection,
+    connection: Arc<RemoteConnection>,
+    #[cfg(feature = "onion")]
+    _rollover: Option<Arc<crate::rollover::MountedRollover>>,
+    #[cfg(feature = "onion")]
+    _rollover_monitor: Option<Arc<crate::rollover::RolloverMonitor>>,
+}
+
+impl std::fmt::Debug for RemotePort {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("RemotePort").field("connection", &self.connection).finish()
+    }
 }
 
 impl RemotePort {
     /// Wrap an established connection.
     #[must_use]
     pub fn new(connection: RemoteConnection) -> Self {
-        Self { connection }
+        Self::from_shared(Arc::new(connection))
+    }
+
+    /// Retain the exact connection issued by a channel manager.
+    #[must_use]
+    pub fn from_shared(connection: Arc<RemoteConnection>) -> Self {
+        Self {
+            connection,
+            #[cfg(feature = "onion")]
+            _rollover: None,
+            #[cfg(feature = "onion")]
+            _rollover_monitor: None,
+        }
+    }
+
+    /// Keep the mounted owner and handover watcher alive for this session-wire connection.
+    #[cfg(feature = "onion")]
+    pub fn from_rollover_session(
+        connection: Arc<RemoteConnection>,
+        owner: Arc<crate::rollover::MountedRollover>,
+    ) -> Self {
+        let monitor = owner.monitor_session();
+        Self { connection, _rollover: Some(owner), _rollover_monitor: Some(monitor) }
     }
 
     /// The underlying connection (hello acknowledgement, etc.).
@@ -245,7 +278,7 @@ impl SessionPort for RemotePort {
                     Effect::Subscribe(params.session_id.clone(), sub.clone()),
                 )
                 .await?;
-            let frames: Box<dyn FrameSource> = Box::new(RemoteFrames::new(sub));
+            let frames: Box<dyn FrameSource> = Box::new(RemoteFrames::new(sub, &self.connection));
             Ok((ack, frames))
         })
     }
@@ -364,15 +397,18 @@ impl SessionPort for RemotePort {
         })
     }
 
-    fn dod_answer_receipt(&self, request: harw_protocol::dod::AnswerRequest)
-        -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
+    fn dod_answer_receipt(
+        &self,
+        request: harw_protocol::dod::AnswerRequest,
+    ) -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
         Box::pin(async move {
             if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_RECEIPT_V1) {
                 return Err(harw_protocol::PortError::Denied("DoD receipt lookup not negotiated".into()));
             }
             request.validate()?;
             let receipt: Option<harw_protocol::dod::AnswerReceipt> = self.connection.call(
-                harw_protocol::methods::METHOD_DOD_ASK_RECEIPT, &request, Effect::None).await?;
+                harw_protocol::methods::METHOD_DOD_ASK_RECEIPT, &request, Effect::None,
+            ).await?;
             if let Some(receipt) = &receipt {
                 receipt.validate()?;
                 if receipt.request != request {

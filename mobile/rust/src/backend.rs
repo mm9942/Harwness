@@ -39,6 +39,22 @@ impl Backend {
         }
     }
 
+    #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+    pub(crate) fn remote_managed(
+        connection: Arc<RemoteConnection>,
+        owner: Arc<harw_session_remote::rollover::MountedRollover>,
+    ) -> Self {
+        let ack = connection.hello_ack().clone();
+        Self {
+            port: Arc::new(RemotePort::from_rollover_session(connection, owner)),
+            ack,
+            kind: BackendKind::Remote,
+            #[cfg(feature = "local-host")]
+            hybrid_model: None,
+            _guard: None,
+        }
+    }
+
     /// Wraps an on-device host port. `guard` keeps the host alive until the
     /// backend drops.
     #[cfg_attr(not(feature = "local-host"), allow(dead_code))]

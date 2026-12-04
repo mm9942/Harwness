@@ -1,0 +1,1140 @@
+//! Descriptor-anchored route state and a write-ahead uncertainty marker.
+
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    fs::File,
+    io::{ErrorKind, Read},
+    os::{fd::AsFd, unix::fs::MetadataExt},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use harw_fsutil::{
+    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
+    ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow, same_file_at,
+    unlink_at, write_atomic_at_with_outcome,
+};
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+const STATE: &str = "routes-v1.json";
+const WRITE_AHEAD: &str = "transition-v1.pending";
+const LOCK: &str = "writer.lock";
+const CARRIER: &str = "carrier.lock";
+const MAX_STATE: u64 = 2 * 1024 * 1024;
+
+/// Canonical pin owner initialized by trusted enrollment. Connecting through
+/// a managed carrier reads this store before admitting a physical route.
+pub struct RoutePinStore {
+    root: PathBuf,
+    dir: File,
+    lock: File,
+    carrier: File,
+    enrollment: RolloverEnrollment,
+    observed: Mutex<Option<PinCheckpoint>>,
+    uncertain: AtomicBool,
+}
+
+/// Retain this checkpoint in an independent trusted store when preserving a
+/// rollback floor across restoration of this directory or another process.
+/// It contains no secrets, and carries no ability to change a route.
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinCheckpoint {
+    root: Digest,
+    commitment: Digest,
+}
+
+impl PinCheckpoint {
+    /// Public checkpoint bytes for a platform-owned independent retention store.
+    #[must_use]
+    pub fn retained_bytes(self) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        bytes[..32].copy_from_slice(&self.root);
+        bytes[32..].copy_from_slice(&self.commitment);
+        bytes
+    }
+
+    /// Decode a previously retained commitment. Opening the signed journal
+    /// verifies both this checkpoint and its exact enrolled root.
+    #[must_use]
+    pub fn from_retained_bytes(bytes: [u8; 64]) -> Self {
+        let mut root = [0; 32];
+        let mut commitment = [0; 32];
+        root.copy_from_slice(&bytes[..32]);
+        commitment.copy_from_slice(&bytes[32..]);
+        Self { root, commitment }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    version: u16,
+    root: Digest,
+    history: Vec<Completed>,
+    pending: Option<SignedOffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<Vec<Completed>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completed {
+    offer: SignedOffer,
+    decision: SignedDecision,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteAhead {
+    root: Digest,
+    before: Digest,
+    after: Digest,
+}
+
+impl RoutePinStore {
+    /// A new role directory is created exclusively. Existing state, including
+    /// incomplete provisioning, is never initialized again by this operation.
+    pub fn provision(root: &Path, enrollment: RolloverEnrollment) -> Result<Self> {
+        if !root.is_absolute() || enrollment.minimum_observed != LocatorGeneration::FIRST {
+            return Err(RolloverError::Scope);
+        }
+        let parent = Path::new(root.parent().ok_or(RolloverError::Storage)?);
+        let name = Path::new(root.file_name().ok_or(RolloverError::Storage)?);
+        let parent = File::from(open_dir_nofollow(parent).map_err(|_| RolloverError::Storage)?);
+        ensure_owned_directory(&parent).map_err(|_| RolloverError::Storage)?;
+        if !mkdir_at(parent.as_fd(), name, 0o700).map_err(|_| RolloverError::Storage)? {
+            return Err(RolloverError::Conflict);
+        }
+        let dir = open_dir_at(parent.as_fd(), name).map_err(|_| RolloverError::Storage)?;
+        let store = Self::handles(root, dir, enrollment, None, true)?;
+        {
+            let _guard = store.lock()?;
+            store.lock.sync_all().map_err(|_| RolloverError::Storage)?;
+            store
+                .carrier
+                .sync_all()
+                .map_err(|_| RolloverError::Storage)?;
+            let initial = Document {
+                version: 1,
+                root: store.enrollment.root_digest,
+                history: Vec::new(),
+                pending: None,
+                recovery: None,
+            };
+            store.write(STATE, &encode(&initial)?)?;
+            parent
+                .sync_all()
+                .map_err(|_| RolloverError::OutcomeUncertain)?;
+        }
+        store.current()?;
+        Ok(store)
+    }
+
+    /// The caller's independently retained trusted checkpoint must appear in
+    /// this signed chain. A divergent or older restored image is refused.
+    /// Open does not clear an interrupted writer marker.
+    pub fn open(
+        root: &Path,
+        enrollment: RolloverEnrollment,
+        retained: PinCheckpoint,
+    ) -> Result<Self> {
+        if !root.is_absolute() {
+            return Err(RolloverError::Storage);
+        }
+        let dir = File::from(open_dir_nofollow(root).map_err(|_| RolloverError::Storage)?);
+        let store = Self::handles(root, dir, enrollment, Some(retained), false)?;
+        {
+            let _guard = store.lock()?;
+            let (_, _, snapshot) = store.load()?;
+            if store.read_marker()?.is_none() {
+                store.remember(&snapshot)?;
+            }
+        }
+        Ok(store)
+    }
+
+    pub fn current(&self) -> Result<PinSnapshot> {
+        let _guard = self.lock()?;
+        self.require_clean()?;
+        let (_, _, snapshot) = self.load()?;
+        self.remember(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Clear a write-ahead marker only when the actual durable image is the
+    /// exact originally staged before/after record. No transition or network
+    /// effect is retried, and checksum mismatch leaves the role fail-closed.
+    pub fn reconcile(&self) -> Result<PinSnapshot> {
+        let _guard = self.lock()?;
+        let (_, bytes, snapshot) = self.load()?;
+        if let Some(marker) = self.read_marker()? {
+            let current = digest(&bytes);
+            if marker.root != self.enrollment.root_digest
+                || (current != marker.before && current != marker.after)
+            {
+                return Err(RolloverError::OutcomeUncertain);
+            }
+            let file = self.file(STATE)?.ok_or(RolloverError::Storage)?;
+            file.sync_all()
+                .map_err(|_| RolloverError::OutcomeUncertain)?;
+            self.dir
+                .sync_all()
+                .map_err(|_| RolloverError::OutcomeUncertain)?;
+            self.clear_marker()?;
+        } else if self.uncertain.load(Ordering::Acquire) {
+            self.dir
+                .sync_all()
+                .map_err(|_| RolloverError::OutcomeUncertain)?;
+        }
+        self.remember(&snapshot)?;
+        self.uncertain.store(false, Ordering::Release);
+        Ok(snapshot)
+    }
+
+    /// Stage one signed next reservation by CAS. The current primary route
+    /// remains intact, including after a later signed abort.
+    pub fn stage(&self, expected: PinRevision, offer: SignedOffer) -> Result<PinSnapshot> {
+        self.stage_at(expected, offer, now_ms()?)
+    }
+
+    pub(super) fn stage_at(
+        &self,
+        expected: PinRevision,
+        offer: SignedOffer,
+        now_ms: u64,
+    ) -> Result<PinSnapshot> {
+        self.edit(
+            expected,
+            |document, _| {
+                if document.history.len() >= HISTORY_LIMIT {
+                    return Err(RolloverError::Capacity);
+                }
+                self.enrollment.verify_offer(&offer)?;
+                if !offer.offer.is_live(now_ms) {
+                    return Err(RolloverError::Expired);
+                }
+                if let Some(current) = &document.pending {
+                    return if current.offer == offer.offer {
+                        Ok(())
+                    } else {
+                        Err(RolloverError::Conflict)
+                    };
+                }
+                document.pending = Some(offer);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// Catch up from a signed commit that was decided while its exact offer
+    /// was live. The original route remains active until fresh candidate proof.
+    #[cfg(feature = "onion")]
+    pub(crate) fn stage_committed(
+        &self,
+        expected: PinRevision,
+        offer: SignedOffer,
+        decision: &SignedDecision,
+    ) -> Result<PinSnapshot> {
+        if !matches!(decision.decision.kind, DecisionKind::Commit { .. }) {
+            return Err(RolloverError::Invalid);
+        }
+        self.enrollment.verify_decision(&offer, decision)?;
+        check_decision_time(decision, now_ms()?)?;
+        self.stage_at(expected, offer, decision.decision.decided_at_ms)
+    }
+
+    /// Close an exact staged reservation without granting its candidate a
+    /// route. Its signed id, generation and locator remain consumed.
+    pub fn abort(&self, expected: PinRevision, decision: SignedDecision) -> Result<PinSnapshot> {
+        self.abort_at(expected, decision, now_ms()?)
+    }
+
+    pub(super) fn abort_at(
+        &self,
+        expected: PinRevision,
+        decision: SignedDecision,
+        now_ms: u64,
+    ) -> Result<PinSnapshot> {
+        if !matches!(decision.decision.kind, DecisionKind::Abort) {
+            return Err(RolloverError::Invalid);
+        }
+        self.finish(expected, decision, now_ms, |_| Ok(()))
+    }
+
+    /// Recover missed signed cancellations in order. A committed generation
+    /// requires the separate live-proof path before becoming the primary.
+    pub fn replay_aborted(
+        &self,
+        expected: PinRevision,
+        chain: &[(SignedOffer, SignedDecision)],
+    ) -> Result<PinSnapshot> {
+        self.replay_aborted_at(expected, chain, now_ms()?)
+    }
+
+    pub(super) fn replay_aborted_at(
+        &self,
+        expected: PinRevision,
+        chain: &[(SignedOffer, SignedDecision)],
+        now_ms: u64,
+    ) -> Result<PinSnapshot> {
+        self.edit(
+            expected,
+            |document, _| {
+                if chain.len() > HISTORY_LIMIT - document.history.len() {
+                    return Err(RolloverError::Capacity);
+                }
+                for (offer, decision) in chain {
+                    if !matches!(decision.decision.kind, DecisionKind::Abort) {
+                        return Err(RolloverError::Invalid);
+                    }
+                    if decision.decision.decided_at_ms > now_ms {
+                        return Err(RolloverError::Expired);
+                    }
+                    if document
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.offer != offer.offer)
+                    {
+                        return Err(RolloverError::Conflict);
+                    }
+                    if document.pending.is_some() {
+                        self.enrollment.verify_offer(offer)?;
+                    }
+                    let offer = document.pending.take().unwrap_or_else(|| offer.clone());
+                    document.history.push(Completed {
+                        offer,
+                        decision: decision.clone(),
+                    });
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// Validate independently supplied history before any route write or dial.
+    /// A longer chain may extend a pending plan through its exact signed prefix.
+    #[cfg(feature = "onion")]
+    pub(crate) fn recovery_suffix<'a>(
+        &self,
+        expected: PinRevision,
+        chain: &'a [(SignedOffer, SignedDecision)],
+    ) -> Result<&'a [(SignedOffer, SignedDecision)]> {
+        if chain.len() > HISTORY_LIMIT {
+            return Err(RolloverError::Capacity);
+        }
+        let _guard = self.lock()?;
+        self.require_clean()?;
+        let (mut document, _, current) = self.load()?;
+        if current.revision() != expected {
+            return Err(RolloverError::Stale);
+        }
+        let now = now_ms()?;
+        for (offer, decision) in chain {
+            self.enrollment.verify_offer(offer)?;
+            self.enrollment.verify_decision(offer, decision)?;
+            check_decision_time(decision, now)?;
+        }
+
+        let mut suffix = chain;
+        if let Some((first_offer, first_decision)) = chain.first()
+            && let Some(start) = document.history.iter().position(|known| {
+                &known.offer == first_offer && &known.decision == first_decision
+            })
+        {
+            for known in &document.history[start..] {
+                let Some(((offer, decision), rest)) = suffix.split_first() else {
+                    return Ok(&[]);
+                };
+                if &known.offer != offer || &known.decision != decision {
+                    return Err(RolloverError::Conflict);
+                }
+                suffix = rest;
+            }
+        }
+        if suffix.len() > HISTORY_LIMIT - document.history.len() {
+            return Err(RolloverError::Capacity);
+        }
+        if let Some(recovery) = document.recovery.as_ref() {
+            if !matches_recovery_overlap(recovery, suffix) {
+                return Err(RolloverError::Conflict);
+            }
+            if suffix.len() <= recovery.len() {
+                return Ok(&[]);
+            }
+            document.recovery = Some(recovery_rows(suffix));
+        } else {
+            for (offer, decision) in suffix {
+                let pending = document.pending.take();
+                if pending.as_ref().is_some_and(|known| known.offer != offer.offer) {
+                    return Err(RolloverError::Conflict);
+                }
+                document.history.push(Completed {
+                    offer: pending.unwrap_or_else(|| offer.clone()),
+                    decision: decision.clone(),
+                });
+            }
+        }
+        let encoded = encode(&document)?;
+        self.verify(&document, &encoded)?;
+        Ok(suffix)
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn stage_recovery(
+        &self,
+        expected: PinRevision,
+        suffix: &[(SignedOffer, SignedDecision)],
+        fence: impl FnOnce(),
+    ) -> Result<PinSnapshot> {
+        let now = now_ms()?;
+        self.edit_recovery(expected, true, |document, _| {
+            if document.recovery.as_ref().is_some_and(|recovery| {
+                suffix.len() < recovery.len() || !matches_recovery_overlap(recovery, suffix)
+            }) {
+                return Err(RolloverError::Conflict);
+            }
+            if suffix.len() > HISTORY_LIMIT - document.history.len() {
+                return Err(RolloverError::Capacity);
+            }
+            for (offer, decision) in suffix {
+                self.enrollment.verify_offer(offer)?;
+                self.enrollment.verify_decision(offer, decision)?;
+                check_decision_time(decision, now)?;
+            }
+            document.recovery = Some(recovery_rows(suffix));
+            Ok(())
+        }, |_| {
+            fence();
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn recovery_transition(
+        &self,
+        expected: PinRevision,
+    ) -> Result<(SignedOffer, SignedDecision)> {
+        let _guard = self.lock()?;
+        self.require_clean()?;
+        let (document, _, current) = self.load()?;
+        if current.revision() != expected {
+            return Err(RolloverError::Stale);
+        }
+        let recovery = document.recovery.ok_or(RolloverError::Stale)?;
+        recovery.into_iter().rev()
+            .find(|row| matches!(row.decision.decision.kind, DecisionKind::Commit { .. }))
+            .map(|row| (row.offer, row.decision))
+            .ok_or(RolloverError::Invalid)
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn finish_recovery(
+        &self,
+        expected: PinRevision,
+        proof: crate::connector::rollover::ClientCommitProof,
+        check_checkpoint: impl FnOnce(PinCheckpoint) -> Result<()>,
+        fence: impl FnOnce() -> Result<()>,
+    ) -> Result<PinSnapshot> {
+        if self.enrollment.scope().plane != harw_protocol::onion_rollover::RolloverPlane::Client {
+            return Err(RolloverError::Scope);
+        }
+        let (offer, decision) = self.recovery_transition(expected)?;
+        let offer = offer.offer.commitment()?;
+        let decision = decision.decision.commitment()?;
+        self.finish_recovery_plan(expected, |previous| {
+            check_checkpoint(previous.checkpoint())?;
+            proof.require_live(self.enrollment.root_digest, expected, offer, decision)?;
+            fence()
+        })
+    }
+
+    #[cfg(feature = "onion")]
+    fn finish_recovery_plan(
+        &self,
+        expected: PinRevision,
+        before_write: impl FnOnce(&PinSnapshot) -> Result<()>,
+    ) -> Result<PinSnapshot> {
+        self.edit_recovery(expected, true, |document, _| install_recovery(document), before_write)
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn commit(
+        &self,
+        expected: PinRevision,
+        decision: SignedDecision,
+        proof: crate::connector::rollover::ClientCommitProof,
+        check_checkpoint: impl FnOnce(PinCheckpoint) -> Result<()>,
+        fence: impl FnOnce() -> Result<()>,
+    ) -> Result<PinSnapshot> {
+        if !matches!(decision.decision.kind, DecisionKind::Commit { .. }) {
+            return Err(RolloverError::Invalid);
+        }
+        let offer = decision.decision.offer_digest;
+        let record = decision.decision.commitment()?;
+        self.finish(expected, decision, now_ms()?, |previous| {
+            check_checkpoint(previous.checkpoint())?;
+            proof.require_live(self.enrollment.root_digest, expected, offer, record)?;
+            fence()
+        })
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn enrollment(&self) -> &RolloverEnrollment {
+        &self.enrollment
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn pending_commit(
+        &self,
+        expected: PinRevision,
+        decision: &SignedDecision,
+    ) -> Result<SignedOffer> {
+        if !matches!(decision.decision.kind, DecisionKind::Commit { .. }) {
+            return Err(RolloverError::Invalid);
+        }
+        let view = self.current()?;
+        if view.is_recovering() {
+            return Err(RolloverError::RecoveryPending);
+        }
+        if view.revision != expected {
+            return Err(RolloverError::Stale);
+        }
+        let offer = view.pending.ok_or(RolloverError::Stale)?;
+        self.enrollment.verify_decision(&offer, decision)?;
+        check_decision_time(decision, now_ms()?)?;
+        Ok(offer)
+    }
+
+    fn finish(
+        &self,
+        expected: PinRevision,
+        decision: SignedDecision,
+        now_ms: u64,
+        before_write: impl FnOnce(&PinSnapshot) -> Result<()>,
+    ) -> Result<PinSnapshot> {
+        self.edit(
+            expected,
+            |document, _| {
+                let offer = document.pending.take().ok_or(RolloverError::Stale)?;
+                self.enrollment.verify_decision(&offer, &decision)?;
+                check_decision_time(&decision, now_ms)?;
+                document.history.push(Completed { offer, decision });
+                Ok(())
+            },
+            before_write,
+        )
+    }
+
+    fn edit(
+        &self,
+        expected: PinRevision,
+        change: impl FnOnce(&mut Document, &PinSnapshot) -> Result<()>,
+        before_write: impl FnOnce(&PinSnapshot) -> Result<()>,
+    ) -> Result<PinSnapshot> {
+        self.edit_recovery(expected, false, change, before_write)
+    }
+
+    fn edit_recovery(
+        &self,
+        expected: PinRevision,
+        allow_recovery: bool,
+        change: impl FnOnce(&mut Document, &PinSnapshot) -> Result<()>,
+        before_write: impl FnOnce(&PinSnapshot) -> Result<()>,
+    ) -> Result<PinSnapshot> {
+        let _guard = self.lock()?;
+        self.require_clean()?;
+        let (mut document, before, previous) = self.load()?;
+        if expected != previous.revision {
+            return Err(RolloverError::Stale);
+        }
+        if document.recovery.is_some() && !allow_recovery {
+            return Err(RolloverError::RecoveryPending);
+        }
+        change(&mut document, &previous)?;
+        let after = encode(&document)?;
+        let snapshot = self.verify(&document, &after)?;
+        if before == after {
+            return Ok(snapshot);
+        }
+        before_write(&previous)?;
+        let marker = WriteAhead {
+            root: self.enrollment.root_digest,
+            before: digest(&before),
+            after: digest(&after),
+        };
+        self.uncertain.store(true, Ordering::Release);
+        self.write(WRITE_AHEAD, &encode(&marker)?)
+            .map_err(|_| RolloverError::OutcomeUncertain)?;
+        self.write(STATE, &after)
+            .map_err(|_| RolloverError::OutcomeUncertain)?;
+        self.clear_marker()?;
+        self.remember(&snapshot)?;
+        self.uncertain.store(false, Ordering::Release);
+        Ok(snapshot)
+    }
+
+    fn write(&self, name: &str, data: &[u8]) -> Result<()> {
+        match write_atomic_at_with_outcome(
+            self.dir.as_fd(),
+            OsStr::new(name),
+            data,
+            AtomicWriteOptions::private(),
+        ) {
+            Ok(AtomicWriteOutcome::Committed) => Ok(()),
+            Ok(AtomicWriteOutcome::DurabilityUncertain(_)) => Err(RolloverError::OutcomeUncertain),
+            Err(_) => Err(RolloverError::Storage),
+        }
+    }
+
+    fn clear_marker(&self) -> Result<()> {
+        unlink_at(self.dir.as_fd(), Path::new(WRITE_AHEAD))
+            .map_err(|_| RolloverError::OutcomeUncertain)?;
+        self.dir
+            .sync_all()
+            .map_err(|_| RolloverError::OutcomeUncertain)
+    }
+
+    fn require_clean(&self) -> Result<()> {
+        if self.uncertain.load(Ordering::Acquire) || self.read_marker()?.is_some() {
+            return Err(RolloverError::OutcomeUncertain);
+        }
+        Ok(())
+    }
+
+    fn read_marker(&self) -> Result<Option<WriteAhead>> {
+        self.file(WRITE_AHEAD)?
+            .map(|file| {
+                let bytes = read_bounded(file, 512)?;
+                serde_json::from_slice(&bytes).map_err(|_| RolloverError::OutcomeUncertain)
+            })
+            .transpose()
+    }
+
+    fn load(&self) -> Result<(Document, Vec<u8>, PinSnapshot)> {
+        let file = self.file(STATE)?.ok_or(RolloverError::Storage)?;
+        let contents = read_bounded(file, MAX_STATE)?;
+        let document: Document =
+            serde_json::from_slice(&contents).map_err(|_| RolloverError::Invalid)?;
+        if encode(&document)? != contents {
+            return Err(RolloverError::Invalid);
+        }
+        let view = self.verify(&document, &contents)?;
+        Ok((document, contents, view))
+    }
+
+    fn verify(&self, doc: &Document, contents: &[u8]) -> Result<PinSnapshot> {
+        let retained = *self.observed.lock().map_err(|_| RolloverError::Storage)?;
+        let enrollment = &self.enrollment;
+        if doc.version != 1
+            || doc.root != enrollment.root_digest
+            || doc.history.len() > HISTORY_LIMIT
+        {
+            return Err(RolloverError::Scope);
+        }
+        let mut replay = Replay::new(enrollment)?;
+        let mut retains = retained.is_none_or(|value| value == replay.checkpoint());
+        let mut commits = 0;
+        let mut completed = vec![(replay.checkpoint(), commits)];
+        #[cfg(feature = "onion")]
+        let mut committed = None;
+        for row in &doc.history {
+            replay.reserve(enrollment, &row.offer)?;
+            retains |= retained.is_some_and(|value| value == replay.checkpoint());
+            replay.decide(enrollment, &row.offer, &row.decision)?;
+            if matches!(row.decision.decision.kind, DecisionKind::Commit { .. }) {
+                commits += 1;
+            }
+            #[cfg(feature = "onion")]
+            if matches!(row.decision.decision.kind, DecisionKind::Commit { .. }) {
+                committed = Some(
+                    harw_protocol::onion_rollover::CommittedAck::from_transition(
+                        &row.offer.offer,
+                        &row.decision.decision,
+                        enrollment.root_digest,
+                    )?,
+                );
+            }
+            retains |= retained.is_some_and(|value| value == replay.checkpoint());
+            completed.push((replay.checkpoint(), commits));
+        }
+        let mut forecast = doc.recovery.as_ref().map(|_| replay.clone());
+        if let Some(pending) = &doc.pending {
+            replay.reserve(enrollment, pending)?;
+        }
+        retains |= retained.is_some_and(|value| value == replay.checkpoint());
+        if !retains && let Some(floor) = retained {
+            retains = retains_installed_recovery(&completed, floor);
+        }
+        let mut checkpoint = replay.checkpoint();
+        let mut high_water = replay.high_water;
+        if let Some((recovery, forecast)) = doc.recovery.as_ref().zip(forecast.as_mut()) {
+            if recovery.len() > HISTORY_LIMIT - doc.history.len()
+                || doc.pending.as_ref().is_some_and(|pending| {
+                    recovery.first().is_none_or(|first| first.offer.offer != pending.offer)
+                })
+            {
+                return Err(RolloverError::Invalid);
+            }
+            let before = forecast.checkpoint();
+            let mut has_commit = false;
+            for row in recovery {
+                forecast.reserve(enrollment, &row.offer)?;
+                forecast.decide(enrollment, &row.offer, &row.decision)?;
+                has_commit |= matches!(row.decision.decision.kind, DecisionKind::Commit { .. });
+                if has_commit {
+                    // After an extension reaches disk, the external owner may
+                    // still retain the previous plan's exact prefix checkpoint.
+                    checkpoint = recovery_checkpoint(before, forecast.checkpoint());
+                    retains |= retained == Some(checkpoint);
+                }
+            }
+            if !has_commit {
+                return Err(RolloverError::Invalid);
+            }
+            high_water = forecast.high_water;
+        }
+        if !retains || high_water < enrollment.minimum_observed {
+            return Err(RolloverError::Stale);
+        }
+        Ok(PinSnapshot {
+            revision: PinRevision(digest(contents)),
+            active: replay.active,
+            active_record: replay.record,
+            lineage: replay.lineage,
+            high_water,
+            pending: doc.pending.clone(),
+            recovering: doc.recovery.is_some(),
+            #[cfg(feature = "onion")]
+            committed,
+            checkpoint,
+        })
+    }
+
+    fn remember(&self, snapshot: &PinSnapshot) -> Result<()> {
+        *self.observed.lock().map_err(|_| RolloverError::Storage)? = Some(snapshot.checkpoint);
+        Ok(())
+    }
+
+    fn handles(
+        root: &Path,
+        dir: File,
+        enrollment: RolloverEnrollment,
+        retained: Option<PinCheckpoint>,
+        create: bool,
+    ) -> Result<Self> {
+        ensure_owned_directory(&dir).map_err(|_| RolloverError::Storage)?;
+        if dir.metadata().map_err(|_| RolloverError::Storage)?.mode() & 0o077 != 0 {
+            return Err(RolloverError::Storage);
+        }
+        let mode = if create {
+            OpenMode {
+                read: true,
+                ..OpenMode::write_create_new(0o600)
+            }
+        } else {
+            OpenMode::read_write()
+        };
+        let lock =
+            open_beneath(dir.as_fd(), Path::new(LOCK), mode).map_err(|_| RolloverError::Storage)?;
+        ensure_private_regular(&lock).map_err(|_| RolloverError::Storage)?;
+        let carrier = open_beneath(dir.as_fd(), Path::new(CARRIER), mode)
+            .map_err(|_| RolloverError::Storage)?;
+        ensure_private_regular(&carrier).map_err(|_| RolloverError::Storage)?;
+        Ok(Self {
+            dir,
+            root: root.into(),
+            lock,
+            carrier,
+            enrollment,
+            observed: Mutex::new(retained),
+            uncertain: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn lease_carrier_snapshot(&self, reconcile: bool) -> Result<(File, PinSnapshot)> {
+        let lease = self.lease_carrier()?;
+        // A competing mount must fail before clearing an uncertain write.
+        let snapshot = if reconcile { self.reconcile()? } else { self.current()? };
+        Ok((lease, snapshot))
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn lease_carrier(&self) -> Result<File> {
+        let _guard = self.lock()?;
+        // An exclusive flock requires a writable descriptor on some mounts.
+        let lease = open_beneath(self.dir.as_fd(), Path::new(CARRIER), OpenMode::read_write())
+            .map_err(|_| RolloverError::Storage)?;
+        ensure_private_regular(&lease).map_err(|_| RolloverError::Storage)?;
+        if !same_file_at(self.dir.as_fd(), Path::new(CARRIER), &lease)
+            .map_err(|_| RolloverError::Storage)?
+            || !same_file_at(self.dir.as_fd(), Path::new(CARRIER), &self.carrier)
+                .map_err(|_| RolloverError::Storage)?
+        {
+            return Err(RolloverError::Storage);
+        }
+        lease.try_lock().map_err(|_| RolloverError::Conflict)?;
+        Ok(lease)
+    }
+
+    fn lock(&self) -> Result<File> {
+        let current =
+            File::from(open_dir_nofollow(&self.root).map_err(|_| RolloverError::Storage)?);
+        let found = current.metadata().map_err(|_| RolloverError::Storage)?;
+        let prior = self.dir.metadata().map_err(|_| RolloverError::Storage)?;
+        if found.ino() != prior.ino() || found.dev() != prior.dev() || found.mode() & 0o077 != 0 {
+            return Err(RolloverError::Storage);
+        }
+        let lock = open_beneath(self.dir.as_fd(), Path::new(LOCK), OpenMode::read_write())
+            .map_err(|_| RolloverError::Storage)?;
+        ensure_private_regular(&lock).map_err(|_| RolloverError::Storage)?;
+        lock.try_lock().map_err(|_| RolloverError::Conflict)?;
+        if !same_file_at(self.dir.as_fd(), Path::new(LOCK), &self.lock)
+            .map_err(|_| RolloverError::Storage)?
+            || !same_file_at(self.dir.as_fd(), Path::new(LOCK), &lock)
+                .map_err(|_| RolloverError::Storage)?
+            || !same_file_at(self.dir.as_fd(), Path::new(CARRIER), &self.carrier)
+                .map_err(|_| RolloverError::Storage)?
+        {
+            return Err(RolloverError::Storage);
+        }
+        Ok(lock)
+    }
+
+    fn file(&self, name: &str) -> Result<Option<File>> {
+        match open_beneath(self.dir.as_fd(), Path::new(name), OpenMode::read_only()) {
+            Ok(file) => {
+                ensure_private_regular(&file).map_err(|_| RolloverError::Storage)?;
+                Ok(Some(file))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(RolloverError::Storage),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+fn matches_recovery_overlap(recovery: &[Completed], chain: &[(SignedOffer, SignedDecision)]) -> bool {
+    recovery.iter().zip(chain).all(|(stored, (offer, decision))| {
+        &stored.offer == offer && &stored.decision == decision
+    })
+}
+
+#[cfg(feature = "onion")]
+fn recovery_rows(chain: &[(SignedOffer, SignedDecision)]) -> Vec<Completed> {
+    chain.iter().map(|(offer, decision)| Completed {
+        offer: offer.clone(),
+        decision: decision.clone(),
+    }).collect()
+}
+
+#[cfg(feature = "onion")]
+fn install_recovery(document: &mut Document) -> Result<()> {
+    let recovery = document.recovery.take().ok_or(RolloverError::Stale)?;
+    document.pending = None;
+    document.history.extend(recovery);
+    Ok(())
+}
+
+fn recovery_checkpoint(before: PinCheckpoint, after: PinCheckpoint) -> PinCheckpoint {
+    let mut transcript = b"harw:onion-rollover:recovery-checkpoint:v1\0".to_vec();
+    transcript.extend(before.retained_bytes());
+    transcript.extend(after.retained_bytes());
+    PinCheckpoint { root: before.root, commitment: digest(&transcript) }
+}
+
+fn retains_installed_recovery(completed: &[(PinCheckpoint, usize)], floor: PinCheckpoint) -> bool {
+    completed.iter().enumerate().any(|(start, &(before, before_commits))| {
+        completed[start + 1..].iter().any(|&(after, after_commits)| {
+            after_commits > before_commits && recovery_checkpoint(before, after) == floor
+        })
+    })
+}
+
+fn check_decision_time(decision: &SignedDecision, now_ms: u64) -> Result<()> {
+    if decision.decision.decided_at_ms > now_ms {
+        return Err(RolloverError::Expired);
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Replay {
+    root: Digest,
+    active: LocatorVersion,
+    record: Digest,
+    lineage: Digest,
+    high_water: LocatorGeneration,
+    decision_epoch: u64,
+    reservations: HashSet<[u8; 16]>,
+    hosts: HashSet<String>,
+    pending: Option<Digest>,
+}
+
+impl Replay {
+    fn new(enrollment: &RolloverEnrollment) -> Result<Self> {
+        let active = locator(&enrollment.root)?;
+        let root = enrollment.root_digest;
+        Ok(Self {
+            root,
+            record: root,
+            lineage: root,
+            high_water: active.generation(),
+            decision_epoch: 0,
+            reservations: HashSet::new(),
+            hosts: HashSet::from([active.locator().host().to_owned()]),
+            active,
+            pending: None,
+        })
+    }
+
+    fn reserve(&mut self, enrollment: &RolloverEnrollment, signed: &SignedOffer) -> Result<()> {
+        enrollment.verify_offer(signed)?;
+        let offer = &signed.offer;
+        let candidate = locator(&offer.candidate)?;
+        if locator(&offer.prior)? != self.active
+            || offer.prior_record != self.record
+            || offer.prior_high_water != self.high_water.get()
+            || offer.prior_lineage != self.lineage
+            || self.high_water.next().ok() != Some(candidate.generation())
+        {
+            return Err(RolloverError::Stale);
+        }
+        if !self.reservations.insert(offer.rotation_id)
+            || !self.hosts.insert(candidate.locator().host().into())
+        {
+            return Err(RolloverError::Conflict);
+        }
+        self.high_water = candidate.generation();
+        self.pending = Some(offer.commitment()?);
+        Ok(())
+    }
+
+    fn decide(
+        &mut self,
+        enrollment: &RolloverEnrollment,
+        offer: &SignedOffer,
+        decision: &SignedDecision,
+    ) -> Result<()> {
+        enrollment.verify_decision(offer, decision)?;
+        if self.pending != Some(decision.decision.offer_digest)
+            || decision.decision.decision_epoch <= self.decision_epoch
+        {
+            return Err(RolloverError::Stale);
+        }
+        self.lineage = decision.decision.commitment()?;
+        self.decision_epoch = decision.decision.decision_epoch;
+        if matches!(decision.decision.kind, DecisionKind::Commit { .. }) {
+            self.active = locator(&offer.offer.candidate)?;
+            self.record = self.lineage;
+        }
+        self.pending = None;
+        Ok(())
+    }
+
+    fn checkpoint(&self) -> PinCheckpoint {
+        PinCheckpoint {
+            root: self.root,
+            commitment: harw_protocol::onion_rollover::pin_checkpoint(
+                self.root,
+                self.record,
+                self.lineage,
+                self.high_water.get(),
+                self.pending,
+            ),
+        }
+    }
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(value).map_err(|_| RolloverError::Invalid)?;
+    if bytes.len() as u64 > MAX_STATE {
+        return Err(RolloverError::Capacity);
+    }
+    Ok(bytes)
+}
+
+fn read_bounded(file: File, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| RolloverError::Storage)?;
+    if bytes.len() as u64 > limit {
+        return Err(RolloverError::Capacity);
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(test, feature = "onion"))]
+mod recovery_tests {
+    use super::*;
+    use crate::rollover::tests::{TestResult, fixture, sign, signed_offer};
+    use harw_protocol::onion_rollover::RouteDecision;
+
+    const INTERMEDIATE: &str =
+        "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
+    const TERMINAL: &str =
+        "ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambqoyyd.onion:443";
+
+    fn signed_commit(
+        offer: &SignedOffer,
+        signer: &aws_lc_rs::signature::PqdsaKeyPair,
+    ) -> TestResult<SignedDecision> {
+        let decided_at_ms = offer.offer.not_before_ms + 25;
+        let decision = RouteDecision {
+            version: offer.offer.version,
+            offer_digest: offer.offer.commitment()?,
+            rotation_id: offer.offer.rotation_id,
+            candidate_generation: offer.offer.candidate.generation,
+            decided_at_ms,
+            decision_epoch: offer.offer.candidate.generation,
+            kind: DecisionKind::Commit { drain_until_ms: decided_at_ms + 25 },
+        };
+        Ok(SignedDecision {
+            signature: sign(signer, &decision.transcript()?)?,
+            decision,
+        })
+    }
+
+    #[test]
+    fn rejected_commit_checkpoint_leaves_pending_journal_unchanged() -> TestResult {
+        let (enrollment, signer) = fixture()?;
+        let parent = tempfile::tempdir()?;
+        let path = parent.path().join("pins");
+        let store = RoutePinStore::provision(&path, enrollment.clone())?;
+        let genesis = store.current()?;
+        let offer = signed_offer(&enrollment, &genesis, 2, INTERMEDIATE, &signer)?;
+        let staged = store.stage_at(genesis.revision(), offer.clone(), 150)?;
+        let before = std::fs::read(path.join(STATE))?;
+        let result = store.finish(staged.revision(), signed_commit(&offer, &signer)?, 150, |previous| {
+            assert!(previous.checkpoint() == staged.checkpoint());
+            Err(RolloverError::Checkpoint)
+        });
+        assert!(matches!(result, Err(RolloverError::Checkpoint)));
+        assert_eq!(std::fs::read(path.join(STATE))?, before);
+        assert!(store.read_marker()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn recovering_two_commits_fences_intermediates_and_retains_the_plan_floor() -> TestResult {
+        let (enrollment, signer) = fixture()?;
+        exercise_two_commit_recovery(enrollment, &signer)
+    }
+
+    fn exercise_two_commit_recovery(
+        enrollment: RolloverEnrollment,
+        signer: &aws_lc_rs::signature::PqdsaKeyPair,
+    ) -> TestResult {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("recovering");
+        let older_path = fixture.path().join("older");
+        let shorter_path = fixture.path().join("shorter-plan");
+        let store = RoutePinStore::provision(&path, enrollment.clone())?;
+        let older = RoutePinStore::provision(&older_path, enrollment.clone())?;
+        let shorter = RoutePinStore::provision(&shorter_path, enrollment.clone())?;
+        let genesis = store.current()?;
+        let first = signed_offer(&enrollment, &genesis, 2, INTERMEDIATE, signer)?;
+        let first_commit = signed_commit(&first, signer)?;
+        let older_state = older.edit(older.current()?.revision(), |document, _| {
+            document.history.push(Completed { offer: first.clone(), decision: first_commit.clone() });
+            Ok(())
+        }, |_| Ok(()))?;
+        let terminal = signed_offer(&enrollment, &older_state, 3, TERMINAL, signer)?;
+        let terminal_commit = signed_commit(&terminal, signer)?;
+        let chain = [(first, first_commit), (terminal.clone(), terminal_commit)];
+        assert_eq!(store.recovery_suffix(genesis.revision(), &chain)?.len(), 2);
+
+        let first = store.stage_recovery(genesis.revision(), &chain[..1], || {})?;
+        let first_floor = first.checkpoint();
+        shorter.stage_recovery(shorter.current()?.revision(), &chain[..1], || {})?;
+        let first_bytes = std::fs::read(path.join(STATE))?;
+        let fork = signed_offer(&enrollment, &genesis, 2, TERMINAL, signer)?;
+        let fork_commit = signed_commit(&fork, signer)?;
+        let fork = [(fork, fork_commit)];
+        assert!(matches!(
+            store.recovery_suffix(first.revision(), &fork),
+            Err(RolloverError::Conflict)
+        ));
+        assert!(matches!(
+            store.stage_recovery(first.revision(), &fork, || {}),
+            Err(RolloverError::Conflict)
+        ));
+        assert!(store.current()?.revision() == first.revision());
+
+        let extension = store.recovery_suffix(first.revision(), &chain)?;
+        assert_eq!(extension.len(), 2);
+        let staged = store.stage_recovery(first.revision(), extension, || {})?;
+        assert!(staged.is_recovering());
+        assert_eq!(staged.active(), genesis.active());
+        assert_eq!(staged.high_water().get(), 3);
+        let terminal_transition = store.recovery_transition(staged.revision())?;
+        assert!(terminal_transition == chain[1]);
+        let floor = staged.checkpoint();
+        assert!(floor != first_floor);
+        assert!(store.recovery_suffix(staged.revision(), &chain[..1])?.is_empty());
+        assert!(matches!(
+            store.stage_recovery(staged.revision(), &chain[..1], || {}),
+            Err(RolloverError::Conflict)
+        ));
+        assert!(matches!(
+            RoutePinStore::open(&shorter_path, enrollment.clone(), floor),
+            Err(RolloverError::Stale)
+        ));
+        assert!(matches!(
+            RoutePinStore::open(&older_path, enrollment.clone(), floor),
+            Err(RolloverError::Stale)
+        ));
+
+        // The extended state is durable but the independent owner still retains
+        // the first plan. Recover the exact after-image from the marked write.
+        let after = std::fs::read(path.join(STATE))?;
+        let marker = WriteAhead {
+            root: enrollment.root_digest,
+            before: digest(&first_bytes),
+            after: digest(&after),
+        };
+        store.write(WRITE_AHEAD, &encode(&marker)?)?;
+        let interrupted = RoutePinStore::open(&path, enrollment.clone(), first_floor)?;
+        assert!(matches!(
+            interrupted.current(),
+            Err(RolloverError::OutcomeUncertain)
+        ));
+        let recovered = interrupted.reconcile()?;
+        assert!(recovered.checkpoint() == floor);
+        assert!(interrupted.recovery_transition(recovered.revision())?.0 == terminal);
+
+        let restarted = RoutePinStore::open(&path, enrollment.clone(), floor)?;
+        let pending = restarted.current()?;
+        assert!(pending.is_recovering());
+        assert_eq!(pending.active(), genesis.active());
+        assert!(restarted.recovery_transition(pending.revision())?.0 == terminal);
+        assert!(matches!(
+            restarted.stage_at(pending.revision(), terminal.clone(), 150),
+            Err(RolloverError::RecoveryPending)
+        ));
+
+        // Model the completed WAL image before the independent owner records
+        // the new active checkpoint. The actual path also requires live proof.
+        let installed = restarted.edit_recovery(
+            pending.revision(), true, |document, _| install_recovery(document), |_| Ok(()),
+        )?;
+        assert!(!installed.is_recovering());
+        let old_owner = RoutePinStore::open(&path, enrollment.clone(), first_floor)?.current()?;
+        assert_eq!(old_owner.active().generation().get(), 3);
+        let reopened = RoutePinStore::open(&path, enrollment, floor)?.current()?;
+        assert_eq!(reopened.active().generation().get(), 3);
+        assert_eq!(reopened.active().locator().to_string(), TERMINAL);
+        assert!(reopened.checkpoint() != floor);
+        Ok(())
+    }
+}

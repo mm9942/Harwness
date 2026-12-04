@@ -1,8 +1,5 @@
 //! Grammatik von `harw attach` (W00 W04/W06, Scope S09).
 //!
-//! Skelett: nur die Argumentform ist eingefroren; `attach_cmd::run` meldet
-//! noch „nicht implementiert“.
-
 use std::path::PathBuf;
 
 use clap::{Args, ValueHint};
@@ -20,4 +17,10 @@ pub struct AttachArgs {
     /// Alias eines Own-Cloud-Hosts aus dem lokalen Host-Alias-Speicher.
     #[arg(long, value_name = "ALIAS", value_hint = ValueHint::Other)]
     pub host: Option<String>,
+    /// Liest den Rotationsstand des ausdrücklich verwalteten Onion-Alias.
+    #[arg(long, requires = "host", conflicts_with = "session")]
+    pub rollover_preflight: bool,
+    /// Übernimmt signierte Onion-Rotationsschritte aus einer lokalen Datei.
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, requires = "host", conflicts_with_all = ["session", "rollover_preflight"])]
+    pub rollover_recover: Option<PathBuf>,
 }

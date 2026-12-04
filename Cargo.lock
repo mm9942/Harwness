@@ -4797,7 +4797,9 @@ version = "0.10.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "chacha20poly1305 0.11.0",
  "futures-util",
+ "getrandom 0.4.3",
  "harw-fsutil",
  "harw-node-transport",
  "harw-onion",
@@ -4811,6 +4813,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -5566,6 +5569,7 @@ version = "0.10.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "crypt_guard",
  "futures-util",
  "getrandom 0.4.3",
  "harw-fsutil",
@@ -5588,6 +5592,7 @@ dependencies = [
  "tokio-util",
  "tower-service",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

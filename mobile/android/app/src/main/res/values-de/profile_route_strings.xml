@@ -18,4 +18,10 @@
     <string name="harw_route_profile_changed">Das gespeicherte Profil hat sich geändert. Prüfe das neue Profil vor der Auswahl.</string>
     <string name="harw_route_save_failed">Der Verbindungsweg konnte nicht gespeichert werden.</string>
     <string name="harw_route_unavailable">Der gewählte Verbindungsweg ist in diesem Profil nicht verfügbar. Es wurde kein anderer Weg verwendet.</string>
+    <string name="harw_onion_recovery_action">Onion-Route wiederherstellen</string>
+    <string name="harw_onion_recovery_enrollment_required">Für dieses Serverprofil muss ein Onion-Rotationsschlüssel hinterlegt sein.</string>
+    <string name="harw_onion_recovery_invalid_file">Wähle eine nicht leere Onion-Wiederherstellungsdatei mit höchstens 2 MiB.</string>
+    <string name="harw_onion_recovery_done">Onion-Route für Generation %1$s verifiziert.</string>
+    <string name="harw_onion_role_import">Onion-Rotationsrolle importieren</string>
+    <string name="harw_onion_role_requires_onion">Dieses eingerichtete Profil erfordert seine verwaltete Onion-Route.</string>
 </resources>

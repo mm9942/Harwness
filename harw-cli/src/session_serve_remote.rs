@@ -700,6 +700,8 @@ impl IdentityMapper for PolicyIdentityMapper {
 /// A running remote ingress.
 pub struct RemoteIngress {
     pub(crate) host: SessionHost,
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    pub(crate) child_info_core: Option<Arc<harw_session_driver::HarwCoreRuntime>>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
     watcher: JoinHandle<()>,
@@ -761,7 +763,33 @@ impl RemoteIngress {
             ..
         } = self;
         let _ = shutdown.send(true);
-        drop(guards);
+        for guard in guards {
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            let guard = match guard.downcast::<crate::onion_rollover::RunningRollover>() {
+                Ok(controller) => {
+                    (*controller).stop_and_join().await;
+                    continue;
+                }
+                Err(guard) => guard,
+            };
+            #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+            let guard = match guard.downcast::<crate::session_listener::ManagedProbePair>() {
+                Ok(pair) => {
+                    (*pair).stop_and_join().await;
+                    continue;
+                }
+                Err(guard) => guard,
+            };
+            #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+            let guard = match guard.downcast::<harw_onion::IsolatedOnionPair>() {
+                Ok(pair) => {
+                    (*pair).shutdown().await;
+                    continue;
+                }
+                Err(guard) => guard,
+            };
+            drop(guard);
+        }
         #[cfg(all(unix, feature = "direct-owner-placement"))]
         if let Some(reporter) = owner_reporter {
             let _ = reporter.await;
@@ -830,11 +858,26 @@ pub async fn start_remote(
             .with_session_cwd(workdir_resolver(shared.index.clone())),
         None => factory,
     };
-    let driver =
-        CoreTurnDriver::with_factory(CoreDriverConfig::new(sessions_root), Arc::new(factory))
-            .and_then(|driver| driver.with_media_root(&config.home.join("media")))
-            .map_err(|error| format!("remote session driver: {error}"))?;
-    start_remote_composed(config, share, Arc::new(driver), Some(model), local, verifier, listener).await
+    let driver_config = CoreDriverConfig::new(sessions_root);
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let (driver, child_info_core) = {
+        let core = Arc::new(harw_session_driver::HarwCoreRuntime::new(
+            Arc::new(factory), &driver_config.sessions_root,
+        ));
+        let driver = CoreTurnDriver::with_runtime(driver_config, core.clone());
+        (driver, core)
+    };
+    #[cfg(not(all(target_os = "linux", feature = "onion-internal-probe")))]
+    let driver = CoreTurnDriver::with_factory(driver_config, Arc::new(factory));
+    let driver = driver.and_then(|driver| driver.with_media_root(&config.home.join("media")))
+        .map_err(|error| format!("remote session driver: {error}"))?;
+    start_remote_composed(config, share, Arc::new(driver), Some(model), local, verifier, listener)
+        .await
+        .map(|ingress| {
+            #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+            let ingress = RemoteIngress { child_info_core: Some(child_info_core), ..ingress };
+            ingress
+        })
 }
 
 struct GatewayAssistantModel(Arc<dyn ModelProvider>, Vec<String>);
@@ -1326,6 +1369,7 @@ async fn start_remote_composed(
         })),
         None => node_listener,
     };
+    let activation = node_listener.activate_tcp(&listener).map_err(|error| error.to_string())?;
     let intake = node_listener.intake();
     let revoker = node_listener.revoker().with_registry(&remote_dir);
     let (shutdown, mut rx) = watch::channel(false);
@@ -1340,7 +1384,7 @@ async fn start_remote_composed(
         let stop = async move {
             let _ = rx.wait_for(|stop| *stop).await;
         };
-        if let Err(error) = node_listener.serve(listener, stop).await {
+        if let Err(error) = node_listener.serve_activated(Some(listener), activation, stop).await {
             tracing::warn!(%error, "remote session ingress ended with an error");
         }
     });
@@ -1355,6 +1399,8 @@ async fn start_remote_composed(
     }
     Ok(RemoteIngress {
         host: host.as_ref().clone(),
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        child_info_core: None,
         shutdown,
         task,
         watcher,

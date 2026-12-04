@@ -4,6 +4,9 @@
 //! Start des Onion-Dienstes gesichert (neben `<onion_dir>`, nicht darin) und beim Start zurückgespielt,
 //! falls der Zustandsordner fehlt. Nur `harw admin onion-rotate --yes` ändert die Adresse absichtlich.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod publication_fence;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

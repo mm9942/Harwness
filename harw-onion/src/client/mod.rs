@@ -200,6 +200,16 @@ impl OnionClient {
             .map(|io| self.retain_stream(io))
     }
 
+    /// Dial within a local purpose/scope without reusing the terminal group.
+    pub async fn dial_isolated(
+        &self,
+        locator: &OnionLocator,
+        scope: crate::IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_inner(locator, isolation::Purpose::from_scope(scope), timeout, true, None).await
+    }
+
     /// Dial the pinned service on its separate Terminal circuit group.
     pub async fn dial_terminal(
         &self,

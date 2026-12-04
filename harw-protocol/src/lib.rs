@@ -15,6 +15,8 @@ pub mod events;
 pub mod items;
 pub mod media;
 pub mod methods;
+pub mod onion_rollover;
+pub mod channel;
 pub mod orchestration;
 pub mod owner_placement;
 pub mod session_port;
@@ -50,3 +52,5 @@ pub use wire::{
 // Test-Fehlertyp (Bible R087/R165/R182), nur für Tests.
 #[cfg(test)]
 mod test_support;
+
+pub mod internal_probe;

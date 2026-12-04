@@ -27,7 +27,7 @@ use tokio::time::{interval, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-use crate::{LiveGuard, OnionIngress, UpgradeHandler, node_ingress_enabled, status};
+use crate::{ClientStreamScope, LiveGuard, UpgradeHandler, status};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,9 +47,15 @@ impl TerminalRoute {
     pub(crate) async fn upgrade<B: Send + 'static>(
         self,
         handler: &UpgradeHandler,
-        _onion: Arc<OnionIngress>,
+        scope: Arc<ClientStreamScope>,
         request: Request<B>,
     ) -> Response<Full<Bytes>> {
+        let Some(onion) = scope.onion.as_ref() else {
+            return status(StatusCode::NOT_FOUND, "");
+        };
+        if !onion.is_client() || !scope.current() || handler.host.is_draining() {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "");
+        }
         let Ok(peer) = peer_of(&request) else {
             return status(StatusCode::UNAUTHORIZED, "");
         };
@@ -109,12 +115,14 @@ impl TerminalRoute {
             connection,
         };
         let host = Arc::clone(&handler.host);
+        let access_host = Arc::clone(&host);
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
+        let carrier = Arc::clone(&scope);
         let current = Arc::new(move || {
-            !*revoked.borrow()
-                && !host.is_draining()
-                && node_ingress_enabled(&host)
+            carrier.current()
+                && !*revoked.borrow()
+                && !access_host.is_draining()
                 && port.identity_is_current()
                 && mapper.terminal_identity_current(port.identity())
         });
@@ -144,18 +152,44 @@ impl TerminalRoute {
             .max_write_buffer_size(MAX_TERMINAL_BINARY_BYTES + 1024)
             .max_message_size(Some(MAX_TERMINAL_BINARY_BYTES))
             .max_frame_size(Some(MAX_TERMINAL_BINARY_BYTES));
-        match upgrade::upgrade_server_for(
-            request,
-            config,
-            TERMINAL_WS_PATH,
-            version.subprotocol(),
-            move |socket| async move {
-                let _guard = guard;
-                run(socket, access, closed, slot, version).await;
-            },
-        ) {
-            Ok(response) => response.map(|_| Full::new(Bytes::new())),
-            Err(error) => upgrade::rejection_response(&error),
+        #[cfg(feature = "onion-rollover")]
+        let publication = scope.is_managed().then(|| onion.publication().clone());
+        let carrier = Arc::clone(&scope);
+        let response = scope
+            .with_terminal_upgrade(|| {
+                if host.is_draining()
+                    || *closed.borrow()
+                    || witness.verified_peer_key_fingerprint() != Some(key_fingerprint)
+                {
+                    return None;
+                }
+                Some(upgrade::upgrade_server_for(
+                    request,
+                    config,
+                    TERMINAL_WS_PATH,
+                    version.subprotocol(),
+                    move |socket| async move {
+                        let _guard = guard;
+                        tokio::select! {
+                            biased;
+                            () = carrier.terminal_retired() => {},
+                            () = run(socket, access, closed, slot, version) => {},
+                        }
+                    },
+                ))
+            })
+            .flatten();
+        match response {
+            Some(Ok(response)) => {
+                #[cfg(feature = "onion-rollover")]
+                let response = match publication {
+                    Some(publication) => crate::channel_publication_headers(response, &publication),
+                    None => response,
+                };
+                response.map(|_| Full::new(Bytes::new()))
+            }
+            Some(Err(error)) => upgrade::rejection_response(&error),
+            None => status(StatusCode::SERVICE_UNAVAILABLE, ""),
         }
     }
 }

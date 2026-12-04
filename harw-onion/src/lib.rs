@@ -27,8 +27,15 @@
 use std::fmt;
 use std::str::FromStr;
 mod error;
+mod scope;
+mod publication;
+pub mod rotation;
 
-pub use error::{OnionError, OnionStage};
+pub use publication::{OnionPlane, OnionPublication, OnionServiceId};
+
+pub use scope::IsolationScope;
+
+pub use error::{OnionError, OnionFailureKind, OnionStage};
 
 #[cfg(feature = "client")]
 mod client;
@@ -42,7 +49,9 @@ pub use client::vpn::{ProtectedOnionClient, RelaySocketProtector};
 #[cfg(feature = "service")]
 pub use server::{
     AcceptLimits, DEFAULT_NICKNAME, OnionServer, OnionServerConfig, OnionServiceStatus,
-    OnionSupervisor,
+    IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, OnionSupervisor, PublisherBudget,
+    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateTurn, OnionPublisherStatus,
+    OnionServiceManager, OnionServiceSpec,
 };
 
 /// Virtual port an onion service listens on unless configured otherwise.
@@ -264,15 +273,28 @@ impl DialedOperatorCommandOnionStream {
 }
 
 /// Delivered by the embedded Onion service after accepting a rendezvous.
-pub struct AcceptedOnionStream(OnionStream);
+pub struct AcceptedOnionStream(OnionStream, AcceptedOnionIngress);
 
 /// Provenance passed internally from the accepted stream to its upgraded session.
-pub struct AcceptedOnionIngress(());
+/// Only the publisher's actual accept path constructs it.
+pub struct AcceptedOnionIngress(OnionPublication);
+
+impl AcceptedOnionIngress {
+    #[must_use]
+    pub fn publication(&self) -> &OnionPublication {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_client(&self) -> bool {
+        self.0.plane() == OnionPlane::Client && self.0.is_live()
+    }
+}
 
 impl AcceptedOnionStream {
     #[must_use]
     pub fn into_parts(self) -> (OnionStream, AcceptedOnionIngress) {
-        (self.0, AcceptedOnionIngress(()))
+        (self.0, self.1)
     }
 }
 

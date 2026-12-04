@@ -9,6 +9,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+onion-internal-probe = ["dep:harw-onion", "dep:serde_json", "dep:aws-lc-rs"]
+onion-child-info-broker = ["onion-internal-probe", "dep:chacha20poly1305", "dep:getrandom", "dep:serde"]
+onion-rollover = ["onion-files", "dep:aws-lc-rs", "dep:serde_json"]
 live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion"]
 onion-files = ["dep:harw-onion", "harw-session-host/onion-files"]
 onion-terminal = ["harw-session-ws/terminal-wire", "dep:harw-onion", "dep:harw-terminal", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
@@ -33,10 +36,15 @@ thiserror = "2"
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+chacha20poly1305 = { version = "0.11.0", optional = true }
+getrandom = { version = "0.4.3", features = ["std"], optional = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 harw-terminal = { path = "../harw-terminal", optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 
 [dev-dependencies]
 harw-session-remote = { path = "../harw-session-remote" }
