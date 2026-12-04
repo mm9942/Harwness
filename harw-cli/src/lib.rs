@@ -45,6 +45,7 @@ mod device_cmd;
 // #22: automatischer Artefakt-Build der aktiven UIA im Hintergrund.
 mod auto_build;
 mod chat;
+mod chat_work_driver;
 mod cli;
 mod cloud_policy_cmd;
 mod completions;
@@ -757,6 +758,7 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Cloud { .. } => "cloud",
             Command::Gateway { .. } => "gateway",
             Command::Serve { .. } => "serve",
+            Command::LocalWorkDriver { .. } => "__local-work-driver",
             Command::Web { .. } => "web",
             Command::Service { .. } => "service",
             Command::Mcp { .. } => "mcp",
@@ -1066,6 +1068,9 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             let (layers, storage_root, home) = resolve_serve_paths(home_override, config_dir)?;
             serve_mcp(layers, storage_root, home)
         }
+        Some(Command::LocalWorkDriver { work_id }) => {
+            chat_work_driver::run_detached(home_override, &work_id)
+        }
         Some(Command::Mcp { action }) => mcp::run(home_override, action),
         Some(Command::Web {
             socket,
@@ -1316,6 +1321,7 @@ fn run_startup_migrations(
             | Command::Classify { .. }
             | Command::Run { .. }
             | Command::Debug { .. }
+            | Command::LocalWorkDriver { .. }
             | Command::Completions(_)
             | Command::Device { .. }
             | Command::Node { .. }
@@ -2843,7 +2849,15 @@ fn build_plan_node_services(
 ) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
     let project = harw_home::project::discover_project(project_root, &[])
         .map_err(|error| error.to_string())?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
+    build_plan_worker_services(config, &project, project_root)
+}
+
+fn build_plan_worker_services(
+    config: &PlanToolConfig,
+    project: &harw_home::project::ProjectRoot,
+    project_root: &Path,
+) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
+    let project_home = harw_home::project::ProjectHome::at(project);
     let services = build_plan_services(
         &project_home,
         config,

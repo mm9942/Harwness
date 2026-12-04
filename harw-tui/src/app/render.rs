@@ -629,6 +629,10 @@ fn render_live_window(
     focused: bool,
 ) {
     if let Some(agent) = app.mission.live_detail_agent() {
+        // Keep the WorkDriver footer when the pane shows an agent's detail.
+        // Leave enough height for the detail border and one content line.
+        let activity = content.work_driver.as_deref().filter(|_| area.height > 3);
+        let area = live_window::reserve_activity_row(area, activity, buf, app.theme);
         app.agent_monitor.render_agent_detail(
             &harw_types::SessionId(agent.to_owned()),
             area,

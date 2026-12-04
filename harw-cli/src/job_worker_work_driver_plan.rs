@@ -9,6 +9,7 @@ fn admitted_plan(input: &WorkDriverPlanJobInput, ports: &DrivePorts<'_>) -> Resu
     let plan = ports.goals.plan(Some(&input.target.plan_id))?
         .ok_or("work-driver: admitted plan unavailable")?;
     input.validate_snapshot(&plan)?;
+    ports.goals.require_plan_unbound(&plan)?;
     let ids: BTreeSet<_> = plan.nodes.iter().map(|node| &node.id).collect();
     if ids.len() != plan.nodes.len() {
         return Err("work-driver: admitted plan has duplicate node IDs".into());

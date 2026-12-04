@@ -1,0 +1,327 @@
+//! Starts one approved local WorkDriver job in a separate process. The
+//! private entry point neither listens on a socket nor polls unrelated jobs.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use harw_core::ModelProvider;
+use harw_job_runtime::{JobState, StoredJob};
+use harw_job_store::{RecordLock, RecordStore, StoreError};
+use harw_runtime::EntryKind;
+use harw_session_store::{JobStore, SessionStoreError};
+use harw_tui::WorkDriverLaunchPhase;
+use harw_types::{ApprovalActor, ContentDigest, IngressSurface, WorkId};
+
+use crate::job_worker::{
+    JobRuntimeRoot, JobWorkerContext, JobWorkerOptions, run_admitted_work_driver,
+};
+
+const COMMAND: &str = "__local-work-driver";
+const LAUNCHES: &str = "work-driver-launches";
+const STARTUP_PROBE: Duration = Duration::from_millis(150);
+const OWNER_CHECK: Duration = Duration::from_millis(250);
+const WORKER_OWNER: &str = "durable-job-worker-owner-v1";
+
+pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::WorkDriverLauncher {
+    let home = home.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    Arc::new(move |work_id, phase| {
+        validate_proposal_id(work_id.as_str())?;
+        let root = harw_home::profile_dir(&home, &profile).map_err(|error| error.to_string())?;
+        let jobs = JobStore::new(&root);
+        match phase {
+            WorkDriverLaunchPhase::Prepare => prepare(&jobs, &cwd, work_id),
+            WorkDriverLaunchPhase::Launch => launch(&jobs, &home, &profile, &cwd, work_id),
+        }
+    })
+}
+
+fn prepare(jobs: &JobStore, cwd: &Path, work_id: &WorkId) -> Result<(), String> {
+    let metadata =
+        RecordStore::<StoredJob>::create_ambient(jobs.root()).map_err(|error| error.to_string())?;
+    let _lock = metadata
+        .lock(&launch_lock_id(work_id))
+        .map_err(|error| error.to_string())?;
+    let binding = workspace_digest(cwd);
+    if let Some(existing) = metadata
+        .read_sidecar(LAUNCHES, work_id.as_str())
+        .map_err(|error| error.to_string())?
+    {
+        return if existing.as_slice() == binding.as_bytes().as_slice() {
+            Ok(())
+        } else {
+            Err("the approved WorkDriver launch belongs to another workspace".to_owned())
+        };
+    }
+    match jobs.get(work_id) {
+        Err(SessionStoreError::JobNotFound { .. }) => {}
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => {
+            return Err("an existing WorkDriver job cannot be rebound to a workspace".to_owned());
+        }
+    }
+    metadata
+        .write_sidecar_checked::<StoreError>(LAUNCHES, work_id.as_str(), binding.as_bytes(), || {
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn launch(
+    jobs: &JobStore,
+    home: &Path,
+    profile: &str,
+    cwd: &Path,
+    work_id: &WorkId,
+) -> Result<(), String> {
+    let metadata = launch_store(jobs)?;
+    require_launch_binding(&metadata, cwd, work_id)?;
+    let record = jobs.get(work_id).map_err(|error| error.to_string())?;
+    check_local_record(&record, cwd)?;
+    if record.job.state != JobState::Ready {
+        return Ok(());
+    }
+
+    let log_path = harw_home::paths::logs_dir(home).join("work-driver.log");
+    let log = open_worker_log(&log_path)?;
+    let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command
+        .arg("--home")
+        .arg(home)
+        .arg("--profile")
+        .arg(profile)
+        .arg(COMMAND)
+        .arg(work_id.as_str())
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    crate::lifecycle::detach_command(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start WorkDriver: {error}"))?;
+    std::thread::sleep(STARTUP_PROBE);
+    match child.try_wait() {
+        Ok(Some(status)) if status.success() => return Ok(()),
+        Ok(Some(status)) => {
+            return Err(format!(
+                "WorkDriver exited during startup ({status}). Log: {}",
+                log_path.display(),
+            ));
+        }
+        _ => {}
+    }
+    // Reap while the TUI is alive. Dropping the handle does not stop the child;
+    // on TUI exit the detached process is reparented and continues normally.
+    std::thread::Builder::new()
+        .name("harw-workdriver-reaper".to_owned())
+        .spawn(move || {
+            if let Err(error) = child.wait() {
+                tracing::debug!(%error, "could not reap local WorkDriver process");
+            }
+        })
+        .map_err(|error| format!("could not register WorkDriver process reaper: {error}"))?;
+    Ok(())
+}
+
+pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(), String> {
+    let work_id = validate_proposal_id(raw_work_id)?;
+    let home = crate::home::resolve_home(home)?;
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|error| error.to_string())?;
+    let profile = harw_home::active_profile_name(&home);
+    let profile_root =
+        harw_home::profile_dir(&home, &profile).map_err(|error| error.to_string())?;
+    let jobs = Arc::new(JobStore::new(&profile_root));
+    let metadata = launch_store(&jobs)?;
+    // The local owner lock suppresses duplicate subprocesses for this ID.
+    // The actual job claim remains fenced even against another worker that
+    // doesn't use this launcher (for example one attached to `harw serve`).
+    let _owner = match metadata.lock(&launch_lock_id(&work_id)) {
+        Ok(lock) => lock,
+        Err(StoreError::Contended { .. }) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    require_launch_binding(&metadata, &cwd, &work_id)?;
+    let (record, profile_owner) = loop {
+        let record = jobs.get(&work_id).map_err(|error| error.to_string())?;
+        check_local_record(&record, &cwd)?;
+        if record.job.state != JobState::Ready {
+            return Ok(());
+        }
+        if record.not_before <= jiff::Timestamp::now()
+            && let Some(owner) = try_worker_owner(&jobs)?
+        {
+            break (record, owner);
+        }
+        // Wait for this exact job without reserving or claiming anything else.
+        std::thread::sleep(OWNER_CHECK);
+    };
+
+    let spec = crate::runtime_entry::runtime_spec(
+        EntryKind::Tui,
+        &home,
+        &cwd,
+        crate::runtime_entry::local_principal(IngressSurface::Tui),
+    );
+    let (config, _) = harw_runtime::load_config(&spec).map_err(|error| error.to_string())?;
+    let plan_config = crate::plan_tool_config_from_section(&config.harness.tools.plan)?;
+    if !plan_config.enabled || !plan_config.persist {
+        return Err("detached WorkDriver requires persisted plan and goal stores".to_owned());
+    }
+    let markers = config
+        .harness
+        .project_root_markers
+        .as_deref()
+        .unwrap_or(&[]);
+    let project =
+        harw_home::project::discover_project(&cwd, markers).map_err(|error| error.to_string())?;
+    if project.root != cwd {
+        return Err("the configured project root changed since the WorkDriver approval".to_owned());
+    }
+    let plans = crate::build_plan_worker_services(&plan_config, &project, &cwd)?;
+    let resolver = crate::runtime_entry::configured_secret_resolver(&home, &config)?;
+    let provider: Arc<dyn ModelProvider> = harw_provider_http::build_provider_with_home(
+        &config,
+        &home,
+        resolver
+            .as_deref()
+            .map(|resolver| resolver as &dyn harw_provider_http::SecretResolver),
+    )
+    .map_err(|error| format!("could not construct configured model provider: {error}"))?
+    .into();
+    let transcript_root = jobs.root().join("transcripts");
+    std::fs::create_dir_all(&transcript_root).map_err(|error| error.to_string())?;
+    let verify_runner = crate::verify_sandbox::build(&home, &cwd);
+    let context = Arc::new(JobWorkerContext {
+        transcript_root,
+        configured_submitters: Arc::new(BTreeSet::new()),
+        runtime_root: Some(JobRuntimeRoot { home, cwd }),
+        knowledge: None,
+        verify_runner,
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let options = JobWorkerOptions::from_config(&config);
+    runtime.block_on(run_admitted_work_driver(
+        jobs,
+        provider,
+        plans,
+        context,
+        record,
+        options,
+        profile_owner,
+    ))
+}
+
+fn validate_proposal_id(raw: &str) -> Result<WorkId, String> {
+    raw.strip_prefix("work-driver-")
+        .and_then(|digest| digest.parse::<ContentDigest>().ok())
+        .map(|digest| WorkId::from_str(format!("work-driver-{digest}")))
+        .filter(|id| id.as_str() == raw)
+        .ok_or_else(|| "invalid local WorkDriver proposal ID".to_owned())
+}
+
+fn launch_store(jobs: &JobStore) -> Result<RecordStore<StoredJob>, String> {
+    RecordStore::open_existing_ambient(jobs.root())
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "approved WorkDriver job store is unavailable".to_owned())
+}
+
+/// Shared by `serve` and the local one-job worker while either is using the
+/// WorkDriver lane. This cap-relative lock releases on normal exit or crash.
+pub(crate) fn try_worker_owner(jobs: &JobStore) -> Result<Option<RecordLock>, String> {
+    let store =
+        RecordStore::<StoredJob>::create_ambient(jobs.root()).map_err(|error| error.to_string())?;
+    match store.lock(WORKER_OWNER) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(StoreError::Contended { .. }) => Ok(None),
+        Err(error) => Err(format!(
+            "could not reserve the profile worker owner: {error}"
+        )),
+    }
+}
+
+/// The profile-wide poll honors exact roots for new local launches. WorkDriver
+/// records without local launch metadata keep their existing serve path.
+pub(crate) fn serve_can_claim(jobs: &JobStore, cwd: Option<&Path>, work_id: &WorkId) -> bool {
+    if validate_proposal_id(work_id.as_str()).is_err() {
+        return true;
+    }
+    let result = launch_store(jobs).and_then(|store| {
+        store
+            .read_sidecar(LAUNCHES, work_id.as_str())
+            .map_err(|error| error.to_string())
+    });
+    match result {
+        Ok(None) => true,
+        Ok(Some(binding)) => cwd
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .is_some_and(|canonical| {
+                binding.as_slice() == workspace_digest(&canonical).as_bytes().as_slice()
+            }),
+        Err(error) => {
+            tracing::debug!(%work_id, %error, "could not validate the WorkDriver workspace binding");
+            false
+        }
+    }
+}
+
+fn require_launch_binding(
+    metadata: &RecordStore<StoredJob>,
+    cwd: &Path,
+    work_id: &WorkId,
+) -> Result<(), String> {
+    let binding = metadata
+        .read_sidecar(LAUNCHES, work_id.as_str())
+        .map_err(|error| error.to_string())?;
+    if binding.as_deref() != Some(workspace_digest(cwd).as_bytes().as_slice()) {
+        return Err("no approved local launch in this workspace".to_owned());
+    }
+    Ok(())
+}
+
+fn launch_lock_id(work_id: &WorkId) -> String {
+    format!("local-launch-{}", work_id.as_str())
+}
+
+fn workspace_digest(cwd: &Path) -> ContentDigest {
+    let mut bytes = b"harw/work-driver/local-launch-workspace/v1\0".to_vec();
+    bytes.extend_from_slice(cwd.as_os_str().as_encoded_bytes());
+    ContentDigest::of(&bytes)
+}
+
+fn check_local_record(record: &StoredJob, cwd: &Path) -> Result<(), String> {
+    let sandbox =
+        harw_runtime::root_sandbox(EntryKind::Tui, cwd).map_err(|error| error.to_string())?;
+    let workspace = sandbox.workspace();
+    let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
+    if !harw_ops::work_driver::is_work_driver_job(record)
+        || record.scope.tenant() != workspace.tenant()
+        || record.scope.workspace() != workspace.workspace()
+        || !matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == local.id())
+    {
+        return Err("the approved WorkDriver job is outside the local operator scope".to_owned());
+    }
+    Ok(())
+}
+
+fn open_worker_log(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    #[cfg(unix)]
+    let file = harw_fsutil::open_nofollow(path, harw_fsutil::OpenMode::append_create(0o600));
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path);
+    file.map_err(|error| format!("could not open WorkDriver log {}: {error}", path.display()))
+}

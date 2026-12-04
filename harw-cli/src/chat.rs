@@ -303,34 +303,41 @@ pub fn run_chat(
             let open_picker_at_start = bare_resume && existing_session_id.is_none();
             let factory = ChatTuiFactory::new(inputs, configured_model_source, add_dirs);
             let (assembly, wiring) = factory.assemble(existing_session_id)?;
-            harw_tui::run_tui(
-                assembly,
-                TuiRunOptions {
-                    wiring,
-                    keybindings_path: harw_home::profile_dir(
-                        &home,
-                        &harw_home::active_profile_name(&home),
-                    )
-                    .ok()
-                    .map(|dir| dir.join(&config.harness.tui.keybindings_file)),
-                    verbose_tools: factory.verbose_tools(),
-                    resume: Some(TuiResume {
-                        selector: Box::new(ProfileResumeSelector::new(
-                            sessions_root.clone(),
-                            cwd.clone(),
-                            all_projects,
-                        )),
-                        // Wurzel der Transcript-/Meta-Sidecars für den Picker
-                        // (Nachbar-Slice, `harw-tui/src/runtime_root.rs`); dieselbe
-                        // Wurzel, die `ProfileResumeSelector`/`discover_sessions`
-                        // schon für dieses Profil verwenden.
-                        session_store_root: sessions_root,
-                        open_picker_at_start,
-                        factory: Box::new(factory),
-                    }),
-                    fixed_agent: None,
-                },
-            )
+            let options = TuiRunOptions {
+                wiring,
+                keybindings_path: harw_home::profile_dir(
+                    &home,
+                    &harw_home::active_profile_name(&home),
+                )
+                .ok()
+                .map(|dir| dir.join(&config.harness.tui.keybindings_file)),
+                verbose_tools: factory.verbose_tools(),
+                resume: Some(TuiResume {
+                    selector: Box::new(ProfileResumeSelector::new(
+                        sessions_root.clone(),
+                        cwd.clone(),
+                        all_projects,
+                    )),
+                    // Wurzel der Transcript-/Meta-Sidecars für den Picker
+                    // (Nachbar-Slice, `harw-tui/src/runtime_root.rs`); dieselbe
+                    // Wurzel, die `ProfileResumeSelector`/`discover_sessions`
+                    // schon für dieses Profil verwenden.
+                    session_store_root: sessions_root,
+                    open_picker_at_start,
+                    factory: Box::new(factory),
+                }),
+                fixed_agent: None,
+            };
+            if config.harness.tools.plan.persist {
+                let launcher = crate::chat_work_driver::launcher(
+                    &home,
+                    harw_home::active_profile_name(&home),
+                    assembly.sandbox().workspace().canonical_root(),
+                );
+                harw_tui::run_tui_with_work_driver(assembly, options, launcher)
+            } else {
+                harw_tui::run_tui(assembly, options)
+            }
             .map_err(|error| error.to_string())
         }
     }
