@@ -400,6 +400,15 @@ impl SealedChildInfoOutbox {
         Ok(state.status())
     }
 
+    /// Whether this scope has ever staged a frame. Its authenticated
+    /// checkpoint keeps the distinction even after a slot is retired.
+    pub fn has_staged_history(&self) -> Result<bool, Error> {
+        let _floor = self.floor.lock()?;
+        let _journal = self.journal.lock()?;
+        let (state, _) = self.current()?;
+        Ok(state.revision != 0)
+    }
+
     /// Identify the previously staged operation only when the retained slot
     /// still proves no submission could have reached its destination.
     #[cfg(any(feature = "onion", test))]

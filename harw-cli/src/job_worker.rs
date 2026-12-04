@@ -226,6 +226,10 @@ mod usage_tests;
 #[path = "job_worker_tool_call_tests.rs"]
 mod tool_call_tests;
 
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[path = "job_worker/child_info_sender.rs"]
+mod child_info_sender;
+
 const WORKER_ID: &str = "harw-serve-job-worker";
 const LEASE_TTL_SECONDS: i64 = 120;
 const MAX_REASON_BYTES: usize = 160;
@@ -1261,6 +1265,13 @@ async fn run_prompt_turn(
         ledger: Arc::clone(&ledger),
     });
 
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let child_info = if claim.job.kind == JobKind::Worker {
+        child_info_sender::mount(&claim, Arc::clone(&job_store), control.cancellation()).await
+    } else {
+        None
+    };
+
     let assembled = assemble_job_turn(
         JobAssemblyInputs {
             entry: JobEntry::Prompt,
@@ -1319,7 +1330,12 @@ async fn run_prompt_turn(
         }
     };
     // Letzter Stand vor dem Festschreiben des Ausgangs durch den Runner.
-    ledger.finish(outcome).await
+    let outcome = ledger.finish(outcome).await;
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    if let Some(sender) = child_info {
+        sender.publish_completed(&outcome).await;
+    }
+    outcome
 }
 
 /// Sicherheitsabstand zwischen dem Ende des Wanduhr-Fensters eines Prompt-Jobs

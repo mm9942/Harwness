@@ -1,0 +1,571 @@
+//! Worker-owned, explicitly provisioned sealed completion information.
+
+use std::{
+    fs::File,
+    io::Read as _,
+    num::{NonZeroU32, NonZeroU64},
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use harw_config::infrastructure_toml::InfrastructureSection;
+use harw_fsutil::{OpenMode, ensure_owned_directory, ensure_private_regular, open_beneath, open_dir_nofollow};
+use harw_job_runtime::{JobClaim, JobOutcome, StoredJob};
+use harw_node_transport::{AuthHubNodeSigner, LocalNode, NodeIdentity, node_key_fingerprint};
+use harw_onion::{OnionClient, OnionClientConfig, OnionLocator, OnionServiceId, rotation::{LocatorGeneration, LocatorVersion}};
+use harw_protocol::e2ee::{
+    SealedControlPlane,
+    child_info::{CHILD_INFO_MAX_TEXT_BYTES, SEALED_CHILD_INFO_CHANNEL, SEALED_CHILD_INFO_OPERATION, SealedChildInfo},
+    context::{ControlFence, SealedControlContext},
+    credential::{EndpointRole, MESSAGE_PUBLIC_KEY_BYTES},
+};
+use harw_session_remote::{
+    ConnectCancellation,
+    endpoint_credentials::{
+        ChildInfoDestination, EndpointEnrollment, EndpointIssuerPin, EndpointScope, EndpointUse,
+        SealedChildInfoOutbox, SealedChildInfoOutboxStatus, SealedMessageSigner, VerifiedEndpointCredential,
+    },
+    internal_probe::{BrokerChildInfoSender, ChildInfoBrokerTarget, DirectChildInfoSender, InternalProbeDialer, InternalProbeTarget},
+};
+use harw_session_store::JobStore;
+use harw_types::{ContentDigest, NodeId, SessionId};
+use serde::Deserialize;
+use tokio::{sync::{Mutex, watch}, time::Instant};
+use zeroize::Zeroizing;
+
+const CONFIG_ENV: &str = "HARW_WORKER_CHILD_INFO_CONFIG";
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const FINAL_SEND_WINDOW: Duration = Duration::from_secs(2);
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_FRAME_LIFETIME_MS: u64 = 10 * 60 * 1000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    infrastructure: InfrastructureSection,
+    issuer: String,
+    issuer_version: NonZeroU32,
+    deployment: String,
+    tenant: String,
+    workspace: String,
+    execution_session: SessionId,
+    context_id: ContentDigest,
+    work_id: String,
+    attempt: NonZeroU32,
+    owner_epoch: NonZeroU64,
+    grant_revision: NonZeroU64,
+    policy_revision: NonZeroU64,
+    lease_commitment: ContentDigest,
+    valid_until_ms: NonZeroU64,
+    outbox: PathBuf,
+    checkpoint_floor: PathBuf,
+    outbound_directory: PathBuf,
+    sender: Enrollment,
+    recipient: Enrollment,
+    route: RouteSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Enrollment {
+    session: SessionId,
+    node: NodeId,
+    transport_key: ContentDigest,
+    credential: ContentDigest,
+    signing_version: NonZeroU32,
+    recipient_version: NonZeroU32,
+    revision: NonZeroU64,
+    role: Role,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Role {
+    Owner,
+    Runtime { instance: String, work_id: String, attempt: NonZeroU32 },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteSettings {
+    mode: RouteMode,
+    service: String,
+    locator: String,
+    generation: u64,
+    node: NodeId,
+    fingerprint: ContentDigest,
+    mailbox: Option<ContentDigest>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RouteMode {
+    Direct,
+    Broker,
+}
+
+enum Route {
+    Direct(InternalProbeTarget),
+    Broker(ChildInfoBrokerTarget),
+}
+
+impl Grant {
+    fn scope(&self) -> EndpointScope<'_> {
+        EndpointScope {
+            deployment: &self.deployment,
+            tenant: &self.tenant,
+            plane: SealedControlPlane::AgentInternal,
+        }
+    }
+
+    fn context(&self) -> SealedControlContext<'_> {
+        SealedControlContext {
+            context_id: *self.context_id.as_bytes(),
+            plane: SealedControlPlane::AgentInternal,
+            deployment: &self.deployment,
+            tenant: &self.tenant,
+            workspace: &self.workspace,
+            channel: SEALED_CHILD_INFO_CHANNEL,
+            operation: SEALED_CHILD_INFO_OPERATION,
+            sender_credential: self.sender.credential,
+            recipient_credential: self.recipient.credential,
+            sender_signing_version: self.sender.signing_version,
+            recipient_kem_version: self.recipient.recipient_version,
+            grant_revision: self.grant_revision,
+            policy_revision: self.policy_revision,
+            fence: ControlFence::Work {
+                work_id: &self.work_id,
+                attempt: self.attempt,
+                owner_epoch: self.owner_epoch,
+            },
+        }
+    }
+
+    fn matches_claim(&self, claim: &JobClaim) -> bool {
+        let work = match &self.recipient.role {
+            Role::Owner => &self.sender.role,
+            role @ Role::Runtime { .. } => role,
+        };
+        matches!(self.sender.role, Role::Runtime { .. })
+            && matches!(work, Role::Runtime { work_id, attempt, .. }
+                if work_id == &self.work_id && *attempt == self.attempt)
+            && self.execution_session == super::durable_session_id(claim)
+            && self.work_id == claim.job.id.as_str()
+            && claim.job.attempts.checked_add(1) == Some(self.attempt.get())
+            && self.grant_revision.get() == claim.token.epoch
+            && self.lease_commitment == claim.token.endpoint_commitment()
+            && self.tenant == claim.scope.tenant().as_str()
+            && self.workspace == claim.scope.workspace().as_str()
+    }
+
+    fn matches_record(&self, record: &StoredJob) -> bool {
+        self.work_id == record.job.id.as_str()
+            && self.tenant == record.scope.tenant().as_str()
+            && self.workspace == record.scope.workspace().as_str()
+    }
+}
+
+impl Enrollment {
+    fn verify<'wire>(
+        &self, grant: &Grant, issuer: &EndpointIssuerPin<'_>, wire: &'wire [u8], now: u64,
+    ) -> Option<VerifiedEndpointCredential<'wire>> {
+        let owner_epoch = grant.owner_epoch.get();
+        let role = match &self.role {
+            Role::Owner => EndpointRole::Owner { epoch: owner_epoch },
+            Role::Runtime { instance, work_id, attempt } => EndpointRole::Runtime {
+                instance: instance.clone(),
+                work_id: work_id.clone(),
+                attempt: attempt.get(),
+                owner_epoch,
+            },
+        };
+        issuer.verify(wire, &EndpointEnrollment {
+            scope: grant.scope(),
+            credential_digest: self.credential,
+            logical_id: self.session.as_str(),
+            node_id: &self.node,
+            transport_fingerprint: *self.transport_key.as_bytes(),
+            role: &role,
+            recipient_version: self.recipient_version,
+            signing_version: self.signing_version,
+            enrollment_revision: self.revision.get(),
+            policy_revision: grant.policy_revision.get(),
+            valid_until_ms: grant.valid_until_ms.get(),
+        }, EndpointUse::SealedControl, now).ok()
+    }
+}
+
+impl RouteSettings {
+    fn target(&self, grant: &Grant, public: Vec<u8>) -> Option<Route> {
+        let fingerprint = node_key_fingerprint(&public)?;
+        if fingerprint != *self.fingerprint.as_bytes()
+            || self.node == grant.sender.node
+            || self.fingerprint == grant.sender.transport_key
+        {
+            return None;
+        }
+        let target = InternalProbeTarget::new(
+            OnionServiceId::new(self.service.clone()).ok()?,
+            LocatorVersion::new(LocatorGeneration::new(self.generation).ok()?, self.locator.parse::<OnionLocator>().ok()?),
+            self.node.clone(), public,
+        ).ok()?;
+        match (&self.mode, self.mailbox) {
+            (RouteMode::Direct, None)
+                if self.node == grant.recipient.node && self.fingerprint == grant.recipient.transport_key =>
+            {
+                Some(Route::Direct(target))
+            }
+            (RouteMode::Broker, Some(mailbox))
+                if self.node != grant.recipient.node && self.fingerprint != grant.recipient.transport_key =>
+            {
+                ChildInfoBrokerTarget::new(target, *mailbox.as_bytes()).ok().map(Route::Broker)
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Pin {
+    path: PathBuf,
+    revision: (u64, u64, u64, i64, i64, i64, i64),
+}
+
+impl Pin {
+    fn read(path: &Path, limit: u64) -> Option<(Self, Zeroizing<Vec<u8>>)> {
+        let file = Self::open(path)?;
+        let revision = Self::revision(&file)?;
+        let pin = Self { path: path.to_owned(), revision };
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= limit && pin.current()).then_some((pin, bytes))
+    }
+
+    fn open(path: &Path) -> Option<File> {
+        let root = open_dir_nofollow(Path::new("/")).ok()?;
+        let file = open_beneath(root.as_fd(), path.strip_prefix("/").ok()?, OpenMode::read_only()).ok()?;
+        ensure_private_regular(&file).ok()?;
+        (file.metadata().ok()?.nlink() == 1).then_some(file)
+    }
+
+    fn revision(file: &File) -> Option<(u64, u64, u64, i64, i64, i64, i64)> {
+        let m = file.metadata().ok()?;
+        Some((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+    }
+
+    fn current(&self) -> bool {
+        Self::open(&self.path).and_then(|file| Self::revision(&file)) == Some(self.revision)
+    }
+}
+
+fn private_directory(path: &Path) -> Option<(u64, u64)> {
+    let dir = File::from(open_dir_nofollow(path).ok()?);
+    ensure_owned_directory(&dir).ok()?;
+    let data = dir.metadata().ok()?;
+    (path.is_absolute() && data.mode() & 0o077 == 0).then_some((data.dev(), data.ino()))
+}
+
+struct Policy {
+    grant: Grant,
+    pins: [Pin; 7],
+    claim: JobClaim,
+    jobs: Arc<JobStore>,
+    jobs_identity: (u64, u64),
+    cancellation: watch::Receiver<bool>,
+    withdrawn: AtomicBool,
+    observed_ms: u64,
+    observed_at: Instant,
+}
+
+impl Policy {
+    fn time(&self) -> Option<u64> {
+        let elapsed = u64::try_from(self.observed_at.elapsed().as_millis()).ok()?;
+        let now = unix_ms()?.max(self.observed_ms.saturating_add(elapsed));
+        (now < self.grant.valid_until_ms.get()).then_some(now)
+    }
+
+    fn custody_current(&self) -> bool {
+        !self.withdrawn.load(Ordering::Acquire)
+            && !*self.cancellation.borrow()
+            && self.cancellation.has_changed().is_ok()
+            && self.time().is_some()
+            && private_directory(self.jobs.root()) == Some(self.jobs_identity)
+            && self.pins.iter().all(Pin::current)
+    }
+
+    fn current(&self) -> bool {
+        let current = self.custody_current() && self.jobs.get(&self.claim.job.id).is_ok_and(|record| {
+            self.grant.matches_record(&record)
+                && record.admits_endpoint_attempt(
+                    self.grant.attempt.get(), self.grant.grant_revision.get(),
+                    self.grant.lease_commitment, jiff::Timestamp::now(),
+                )
+        }) && self.custody_current();
+        if !current {
+            self.withdrawn.store(true, Ordering::Release);
+        }
+        current
+    }
+
+    fn with_lease<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        if !self.custody_current() {
+            return None;
+        }
+        self.jobs.with_admitted_endpoint_attempt(
+            &self.claim.job.id, self.grant.attempt.get(), self.grant.grant_revision.get(),
+            self.grant.lease_commitment,
+            |record| (self.custody_current() && self.grant.matches_record(record)).then(effect),
+        ).ok().flatten().flatten()
+    }
+}
+
+struct Credentials {
+    issuer: [u8; MESSAGE_PUBLIC_KEY_BYTES],
+    sender: Vec<u8>,
+    recipient: Vec<u8>,
+    signer: SealedMessageSigner,
+}
+
+impl Credentials {
+    fn resolve(&self, grant: &Grant, now: u64) -> Option<(VerifiedEndpointCredential<'_>, VerifiedEndpointCredential<'_>)> {
+        let issuer = EndpointIssuerPin::from_public_key(grant.scope(), &grant.issuer, grant.issuer_version, &self.issuer).ok()?;
+        Some((grant.sender.verify(grant, &issuer, &self.sender, now)?, grant.recipient.verify(grant, &issuer, &self.recipient, now)?))
+    }
+}
+
+struct Sender {
+    policy: Arc<Policy>,
+    credentials: Credentials,
+    local: LocalNode,
+    route: Route,
+    onion: OnionClient,
+    outbox: Arc<SealedChildInfoOutbox>,
+    operation: [u8; 16],
+    had_prior: bool,
+    dispatch: Mutex<()>,
+}
+
+pub(super) struct Mounted {
+    sender: Arc<Sender>,
+    stop: ConnectCancellation,
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+pub(super) async fn mount(
+    claim: &JobClaim,
+    jobs: Arc<JobStore>,
+    cancellation: watch::Receiver<bool>,
+) -> Option<Mounted> {
+    let path = PathBuf::from(std::env::var_os(CONFIG_ENV)?);
+    let claim = claim.clone();
+    let sender = Arc::new(tokio::task::spawn_blocking(move || {
+        Sender::open(&path, claim, jobs, cancellation)
+    }).await.ok()??);
+    let stop = ConnectCancellation::new();
+    tokio::spawn({
+        let sender = sender.clone();
+        let stop = stop.clone();
+        async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    settled = sender.retry(&stop, REQUEST_TIMEOUT) => {
+                        if !settled {
+                            return;
+                        }
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(RECOVERY_INTERVAL) => {}
+                }
+            }
+        }
+    });
+    Some(Mounted { sender, stop })
+}
+
+impl Mounted {
+    /// Stage only the existing, persisted final assistant text for this
+    /// configured worker. Delivery cannot change the job outcome.
+    pub(super) async fn publish_completed(&self, outcome: &JobOutcome) {
+        let JobOutcome::Succeeded { result } = outcome else { return; };
+        let Some(text) = result.get("assistant").and_then(serde_json::Value::as_str) else { return; };
+        let text = text.trim();
+        if text.is_empty() || text.len() > CHILD_INFO_MAX_TEXT_BYTES || self.sender.had_prior {
+            return;
+        }
+        let text = text.to_owned();
+        let sender = self.sender.clone();
+        let completion = self.stop.child_token();
+        let stop = completion.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            if stop.is_cancelled() {
+                return false;
+            }
+            sender.stage(&text, &stop)
+        });
+        let until = Instant::now() + FINAL_SEND_WINDOW;
+        if matches!(tokio::time::timeout_at(until, staged).await, Ok(Ok(true))) {
+            let timeout = until.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout_at(until, self.sender.retry(&completion, timeout)).await;
+        }
+        completion.cancel();
+    }
+}
+
+impl Sender {
+    fn open(
+        path: &Path, claim: JobClaim, jobs: Arc<JobStore>, cancellation: watch::Receiver<bool>,
+    ) -> Option<Self> {
+        let directory = path.parent()?;
+        private_directory(directory)?;
+        let (config_pin, raw) = Pin::read(path, MAX_CONFIG_BYTES)?;
+        let grant: Grant = toml::from_str(std::str::from_utf8(&raw).ok()?).ok()?;
+        if !grant.matches_claim(&claim) {
+            return None;
+        }
+        let (transport_pin, transport) = Pin::read(
+            &directory.join("sender-transport.pub"), harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN as u64,
+        )?;
+        let (route_pin, route_key) = Pin::read(
+            &directory.join("route-transport.pub"), harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN as u64,
+        )?;
+        let (issuer_pin, issuer) = Pin::read(&directory.join("issuer.pub"), MESSAGE_PUBLIC_KEY_BYTES as u64)?;
+        let (sender_pin, sender) = Pin::read(&directory.join("sender.credential"), 8192)?;
+        let (recipient_pin, recipient) = Pin::read(&directory.join("recipient.credential"), 8192)?;
+        let (signer_pin, signer_seed) = Pin::read(&directory.join("sender-signing.seed"), 32)?;
+        if node_key_fingerprint(&transport) != Some(*grant.sender.transport_key.as_bytes()) {
+            return None;
+        }
+        let credentials = Credentials {
+            issuer: issuer.as_slice().try_into().ok()?,
+            sender: sender.to_vec(), recipient: recipient.to_vec(),
+            signer: SealedMessageSigner::from_seed(grant.sender.signing_version, signer_seed.as_slice().try_into().ok()?).ok()?,
+        };
+        let now = unix_ms()?;
+        let _ = credentials.resolve(&grant, now)?;
+        let context = grant.context().commitment().ok()?;
+        let mut operation = [0; 16];
+        operation.copy_from_slice(&ContentDigest::of(
+            &[b"harw:worker:sealed-completion:v1\0".as_slice(), context.as_bytes()].concat(),
+        ).as_bytes()[..16]);
+        let route = grant.route.target(&grant, route_key.to_vec())?;
+        let hub = crate::secret_store::authhub_client(&grant.infrastructure).ok()?;
+        let signer = AuthHubNodeSigner::for_service(Arc::new(crate::session_listener::HubSign(hub)), &grant.sender.node)
+            .ok()?.with_self_check(transport.to_vec()).ok()?;
+        let local = LocalNode::new(NodeIdentity {
+            node_id: grant.sender.node.clone(),
+            key_ref: format!("{}/{}", AuthHubNodeSigner::service_key_namespace(), grant.sender.node.as_str()),
+            public_key: transport.to_vec(),
+        }, Arc::new(signer));
+        let state = grant.outbound_directory.join("state");
+        let cache = grant.outbound_directory.join("cache");
+        for directory in [&grant.outbound_directory, &state, &cache] {
+            private_directory(directory)?;
+        }
+        let policy = Arc::new(Policy {
+            pins: [config_pin, transport_pin, route_pin, issuer_pin, sender_pin, recipient_pin, signer_pin],
+            jobs_identity: private_directory(jobs.root())?,
+            grant, claim, jobs, cancellation, withdrawn: AtomicBool::new(false),
+            observed_ms: now, observed_at: Instant::now(),
+        });
+        let outbox = policy.with_lease(|| {
+            SealedChildInfoOutbox::reconcile_interrupted(&policy.grant.outbox, &policy.grant.checkpoint_floor, context)
+        })?.ok()?;
+        let had_prior = outbox.has_staged_history().ok()?;
+        let onion = OnionClient::launch(&OnionClientConfig::new(state, cache)).ok()?;
+        Some(Self { policy, credentials, local, route, onion, outbox: Arc::new(outbox), operation, had_prior, dispatch: Mutex::new(()) })
+    }
+
+    fn stage(&self, text: &str, stop: &ConnectCancellation) -> bool {
+        self.policy.with_lease(|| {
+            if stop.is_cancelled() || self.outbox.has_staged_history().ok()? {
+                return None;
+            }
+            let grant = &self.policy.grant;
+            let now = self.policy.time()?;
+            let (sender, recipient) = self.credentials.resolve(grant, now)?;
+            let context = grant.context();
+            let destination = ChildInfoDestination {
+                child: &grant.sender.session, parent: &grant.recipient.session, sender: &sender, recipient: &recipient, context: &context,
+            };
+            let info = SealedChildInfo::new(self.operation, text).ok()?;
+            let expires = now.saturating_add(MAX_FRAME_LIFETIME_MS)
+                .min(sender.valid_until_ms()).min(recipient.valid_until_ms()).min(grant.valid_until_ms.get());
+            self.outbox.stage(&destination, &self.credentials.signer, &info, self.operation, now, expires).ok()
+        }).flatten().is_some()
+    }
+
+    async fn retry(&self, stop: &ConnectCancellation, timeout: Duration) -> bool {
+        let _serial = self.dispatch.lock().await;
+        let status = {
+            let policy = self.policy.clone();
+            let outbox = self.outbox.clone();
+            let stop = stop.clone();
+            let operation = self.operation;
+            tokio::task::spawn_blocking(move || {
+                if stop.is_cancelled() || !policy.current() {
+                    return None;
+                }
+                policy.with_lease(|| {
+                    let status = outbox.status_after_unsent_expiry(policy.time()?).ok()?;
+                    let id = (status == SealedChildInfoOutboxStatus::Ready)
+                        .then(|| outbox.ready_message_id().ok()).flatten()
+                        .filter(|id| *id == operation);
+                    Some((status, id))
+                }).flatten()
+            }).await
+        };
+        let Ok(Some((status, id))) = status else { return false; };
+        if status == SealedChildInfoOutboxStatus::Empty {
+            return true;
+        }
+        let Some(now) = self.policy.time() else { return false; };
+        let grant = &self.policy.grant;
+        let Some((sender, recipient)) = self.credentials.resolve(grant, now) else { return false; };
+        let context = grant.context();
+        let destination = ChildInfoDestination {
+            child: &grant.sender.session, parent: &grant.recipient.session, sender: &sender, recipient: &recipient, context: &context,
+        };
+        let endpoint_deadline = sender.valid_until_ms().min(recipient.valid_until_ms());
+        let policy = self.policy.clone();
+        let cancellation = stop.clone();
+        let current = move || {
+            !cancellation.is_cancelled() && policy.time().is_some_and(|now| now < endpoint_deadline) && policy.current()
+        };
+        let dialer = InternalProbeDialer::Onion(&self.onion);
+        match &self.route {
+            Route::Direct(target) => {
+                let Ok(sender) = DirectChildInfoSender::new(&dialer, target, &self.local) else { return false; };
+                if let Some(id) = id {
+                    let _ = sender.submit_pending(&self.outbox, &destination, id, timeout, stop, current).await;
+                } else if status == SealedChildInfoOutboxStatus::Uncertain {
+                    let _ = sender.reconcile_pending(self.outbox.clone(), &destination, timeout, stop, current).await;
+                }
+            }
+            Route::Broker(target) => {
+                let Ok(sender) = BrokerChildInfoSender::new(&dialer, target, &self.local) else { return false; };
+                if let Some(id) = id {
+                    let _ = sender.submit_pending(&self.outbox, &destination, id, timeout, stop, current).await;
+                } else if status == SealedChildInfoOutboxStatus::Uncertain {
+                    let _ = sender.reconcile_pending(self.outbox.clone(), &destination, timeout, stop, current).await;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn unix_ms() -> Option<u64> {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis().try_into().ok()
+}
