@@ -1,6 +1,6 @@
 //! The read side of the Escalator's durable approval journal schema.
 //!
-//! The publisher shares the deployed owner's lock. It never writes the journal.
+//! Audit reads and exact recovery share the deployed owner's lock.
 
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -9,13 +9,13 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use harw_dod_sentinel::spool::SpoolId;
-use harw_dod_warden_types::{CgroupTarget, EscalationStage, WardenAction};
-use harw_fsutil::{OpenMode, open_beneath, same_file_at};
+use harw_dod_warden_proto::{AuthorizationBody, WardenAction};
+use harw_fsutil::{AtomicWriteOptions, OpenMode, open_beneath, same_file_at, write_atomic_at_with_outcome};
 use harw_types::dod_audit::{DefenseAction, DefenseAudit, DefenseAuditRow, DefenseOutcome};
-use harw_types::{ApprovalActor, ContentDigest, FindingId};
+use harw_types::{ContentDigest, FindingId};
 use jiff::Timestamp;
 use rustix::fs::{Dir, FlockOperation, flock};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAX_APPROVALS: usize = 256;
 const MAX_RECORD_BYTES: u64 = 8192;
@@ -23,9 +23,9 @@ const RETIRED_RECEIPTS: usize = 32;
 const FLOOR: &str = "retired-through";
 const LOCK: &str = "owner.lock";
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
+pub(super) struct Entry {
     spool_id: String,
     proposal: Proposal,
     #[serde(rename = "policy_digest")]
@@ -40,20 +40,20 @@ struct Entry {
     _authentication: Authentication,
     #[serde(rename = "administrator_uid")]
     _administrator_uid: Option<u32>,
-    authorization: Authorization,
-    submission_started: bool,
-    outcome: DefenseOutcome,
-    #[serde(default, rename = "hold_settled")]
-    _hold_settled: bool,
+    pub(super) authorization: AuthorizationBody,
+    pub(super) submission_started: bool,
+    pub(super) outcome: DefenseOutcome,
+    #[serde(default)]
+    pub(super) hold_settled: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Authentication {
     PolkitAuthAdmin,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Proposal {
     #[serde(rename = "digest")]
@@ -75,7 +75,7 @@ struct Proposal {
     original: Option<OriginalFreeze>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct OriginalFreeze {
     #[serde(rename = "approval_digest")]
@@ -84,27 +84,6 @@ struct OriginalFreeze {
     _nonce: String,
     #[serde(rename = "thaw_at")]
     _thaw_at: Timestamp,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Authorization {
-    finding_id: FindingId,
-    #[serde(rename = "approver")]
-    _approver: ApprovalActor,
-    action: WardenAction,
-    #[serde(rename = "stage")]
-    _stage: EscalationStage,
-    target: CgroupTarget,
-    #[serde(rename = "hold_secs")]
-    _hold_secs: Option<u32>,
-    #[serde(rename = "irreversible_ack")]
-    _irreversible_ack: bool,
-    #[serde(rename = "nonce")]
-    _nonce: [u8; 16],
-    issued_at: Timestamp,
-    #[serde(rename = "expires_at")]
-    _expires_at: Timestamp,
 }
 
 #[derive(Deserialize)]
@@ -173,8 +152,8 @@ impl<'owner> Journal<'owner> {
         Ok(())
     }
 
-    pub(super) fn snapshot(&self) -> io::Result<DefenseAudit> {
-        let mut rows = Vec::new();
+    pub(super) fn entries(&self) -> io::Result<Vec<(String, Entry)>> {
+        let mut entries = Vec::new();
         for (index, item) in Dir::read_from(self.directory)?.enumerate() {
             if index > MAX_APPROVALS * 4 + 8 {
                 return Err(invalid());
@@ -187,7 +166,7 @@ impl<'owner> Journal<'owner> {
                 }
                 continue;
             };
-            if rows.len() == MAX_APPROVALS * 2 {
+            if entries.len() == MAX_APPROVALS * 2 {
                 return Err(invalid());
             }
             let (digest, action) = stem.strip_suffix(".thaw")
@@ -197,8 +176,20 @@ impl<'owner> Journal<'owner> {
                 return Err(invalid());
             }
             let entry = self.read::<Entry>(name)?.ok_or_else(invalid)?;
-            rows.push(project(entry, record_digest, action)?);
+            project(&entry, record_digest, action)?;
+            entries.push((name.to_owned(), entry));
         }
+        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        Ok(entries)
+    }
+
+    pub(super) fn snapshot(&self) -> io::Result<DefenseAudit> {
+        let rows = self.entries()?.into_iter().map(|(_, entry)| DefenseAuditRow {
+            record_digest: entry.proposal.record_digest,
+            issued_unix: entry.authorization.issued_at.as_second(),
+            action: entry.proposal.action,
+            outcome: entry.outcome,
+        }).collect();
         let retired = match self.read::<RetirementWire>(FLOOR)? {
             Some(RetirementWire::Legacy(observed)) => observed != i64::MIN,
             Some(RetirementWire::Current(retirement)) => {
@@ -211,6 +202,49 @@ impl<'owner> Journal<'owner> {
         };
         let report = DefenseAudit::capture(Timestamp::now().as_second(), retired, rows);
         Ok(report)
+    }
+
+    pub(super) fn record_reconciliation(
+        &self,
+        name: &str,
+        expected: &Entry,
+        outcome: DefenseOutcome,
+        hold_settled: bool,
+    ) -> io::Result<()> {
+        self.confirm_owner()?;
+        let current = self.read::<Entry>(name)?.ok_or_else(invalid)?;
+        let outcome_is_valid = outcome == expected.outcome
+            || expected.outcome == DefenseOutcome::Unresolved
+                && if expected.submission_started {
+                    matches!(outcome, DefenseOutcome::RecordedExecution | DefenseOutcome::RecordedFailure)
+                } else {
+                    outcome == DefenseOutcome::Denied
+                };
+        let settling = hold_settled && !expected.hold_settled;
+        if &current != expected
+            || !outcome_is_valid
+            || expected.hold_settled && !hold_settled
+            || settling && !(expected.proposal.action == DefenseAction::Freeze
+                && matches!(outcome, DefenseOutcome::ObservedFrozen | DefenseOutcome::RecordedExecution))
+        {
+            return Err(invalid());
+        }
+        let entry = Entry { outcome, hold_settled, ..current };
+        let bytes = serde_json::to_vec(&entry)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(invalid());
+        }
+        let result = write_atomic_at_with_outcome(
+            self.directory.as_fd(),
+            Path::new(name).as_os_str(),
+            &bytes,
+            AtomicWriteOptions::private(),
+        )?;
+        if let harw_fsutil::AtomicWriteOutcome::DurabilityUncertain(error) = result {
+            // Recover the visible result only after directory durability is proven.
+            self.directory.sync_all().map_err(|_| error)?;
+        }
+        Ok(())
     }
 
     fn read<T: DeserializeOwned>(&self, name: &str) -> io::Result<Option<T>> {
@@ -250,10 +284,10 @@ fn check_private_file(file: &File, uid: u32) -> io::Result<()> {
 }
 
 fn project(
-    entry: Entry,
+    entry: &Entry,
     record_digest: ContentDigest,
     action: DefenseAction,
-) -> io::Result<DefenseAuditRow> {
+) -> io::Result<()> {
     if entry.proposal.record_digest != record_digest
         || SpoolId::parse(&entry.spool_id).is_none_or(|id| id.digest() != record_digest)
         || entry.authorization.finding_id != entry.proposal.finding
@@ -271,12 +305,7 @@ fn project(
     {
         return Err(invalid());
     }
-    Ok(DefenseAuditRow {
-        record_digest,
-        issued_unix: entry.authorization.issued_at.as_second(),
-        action,
-        outcome: entry.outcome,
-    })
+    Ok(())
 }
 
 fn invalid() -> io::Error {

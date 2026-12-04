@@ -1,7 +1,8 @@
 //! Discovers WorkDriver proposals and routes each through the root tool
 //! policy and the existing one-shot TUI approval channel.
 
-use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harw_authority::Permission;
@@ -10,8 +11,12 @@ use harw_core::turn_loop::{check_approval, find_executor};
 use harw_extension_api::ApprovalDecision;
 use harw_ops::work_driver::{WorkDriverProposal, proposed_starts};
 use harw_runtime::ServiceSurface;
+use harw_session_store::JobStore;
 use harw_tools::{ToolCall, ToolExecutionContext, ToolName, ToolOutput, TracedToolExecutor};
-use harw_types::{ApprovalActor, IngressSurface, PrincipalKind, ToolCallId, TurnId, WorkId};
+use harw_types::{
+    ApprovalActor, IngressSurface, PermissionTier, Principal, PrincipalKind, ToolCallId, TurnId,
+    WorkId,
+};
 use tokio::sync::oneshot;
 
 use super::{ChatApp, Role, approval_dialog_key_is_armed, child_approvals};
@@ -20,13 +25,14 @@ use crate::approval_dialog::{ApprovalChoice, ApprovalDialog, ApprovalDialogReque
 use crate::gateway::ChatGateway;
 
 const OBSERVE_INTERVAL: Duration = Duration::from_secs(4);
+const MAX_RECENT_SESSION_PROPOSALS: usize = 64;
 const ENQUEUE: &str = "work_driver.enqueue";
 
 #[derive(Default)]
 pub(super) struct StartState {
     last_read: Option<Instant>,
     read: Option<oneshot::Receiver<Vec<WorkDriverProposal>>>,
-    seen: HashSet<WorkId>,
+    seen: VecDeque<WorkId>,
     pending: Option<Pending>,
     result: Option<oneshot::Receiver<String>>,
 }
@@ -35,8 +41,18 @@ struct Pending {
     shown: Instant,
     deadline: Instant,
     prompt: ApprovalPrompt,
-    handler: std::sync::Arc<TuiApprovalHandler>,
+    handler: Arc<TuiApprovalHandler>,
     context: ToolExecutionContext,
+    store: Arc<JobStore>,
+    principal: Principal,
+    proposal_id: WorkId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartDecision {
+    Approve,
+    Decline,
+    Expire,
 }
 
 impl StartState {
@@ -64,7 +80,7 @@ impl StartState {
             }
         }
         if self.pending.as_ref().is_some_and(|pending| Instant::now() >= pending.deadline) {
-            self.finish(app, gateway, false).await;
+            self.finish(app, gateway, StartDecision::Expire).await;
             return true;
         }
         if self.pending.is_some()
@@ -75,6 +91,10 @@ impl StartState {
             return changed;
         }
         let Some(runtime) = local_runtime(app) else { return changed };
+        let Some(store) = runtime.job_store().cloned() else {
+            return changed;
+        };
+        let principal = runtime.principal().clone();
         let session = gateway.session_mut();
         let name = ToolName::new(ENQUEUE);
         let Some(spawn) = session.spawn_context() else { return changed };
@@ -129,8 +149,20 @@ impl StartState {
                     deadline,
                     reason_input_enabled: false,
                 }));
-                self.seen.insert(proposal.id);
-                self.pending = Some(Pending { shown, deadline, prompt, handler: local_handler, context });
+                if self.seen.len() == MAX_RECENT_SESSION_PROPOSALS {
+                    self.seen.pop_front();
+                }
+                self.seen.push_back(proposal.id.clone());
+                self.pending = Some(Pending {
+                    shown,
+                    deadline,
+                    prompt,
+                    handler: local_handler,
+                    context,
+                    store,
+                    principal,
+                    proposal_id: proposal.id,
+                });
                 return true;
             }
         }
@@ -147,11 +179,24 @@ impl StartState {
         self.read = Some(receive);
         self.last_read = Some(Instant::now());
         tokio::task::spawn_blocking(move || {
-            let proposal = proposed_starts(&ctx).unwrap_or_else(|error| {
+            let workspace = ctx.sandbox().workspace();
+            let discovered = store
+                .read_work_driver_declines(
+                    &principal,
+                    workspace.tenant(),
+                    workspace.workspace(),
+                )
+                .map_err(|error| error.to_string())
+                .and_then(|declines| {
+                    let mut proposals = proposed_starts(&ctx).map_err(|error| error.to_string())?;
+                    proposals.retain(|proposal| !declines.contains(&proposal.id));
+                    Ok(proposals)
+                });
+            let proposals = discovered.unwrap_or_else(|error| {
                 tracing::debug!(%error, "could not inspect WorkDriver proposals");
                 Vec::new()
             });
-            let _ = send.send(proposal);
+            let _ = send.send(proposals);
         });
         changed
     }
@@ -167,8 +212,13 @@ impl StartState {
         if let Some(dialog) = app.pending_approval_dialog.as_mut()
             && let DialogAction::Decided(choice) = dialog.handle_key(key, armed)
         {
-            let approve = matches!(choice, ApprovalChoice::Approve) && Instant::now() < pending.deadline;
-            self.finish(app, gateway, approve).await;
+            let in_time = Instant::now() < pending.deadline;
+            let decision = match (choice, in_time) {
+                (ApprovalChoice::Approve, true) => StartDecision::Approve,
+                (ApprovalChoice::Reject { .. }, true) => StartDecision::Decline,
+                _ => StartDecision::Expire,
+            };
+            self.finish(app, gateway, decision).await;
         }
         true
     }
@@ -177,18 +227,45 @@ impl StartState {
         &mut self,
         app: &mut ChatApp,
         gateway: &mut dyn ChatGateway,
-        approve: bool,
+        decision: StartDecision,
     ) {
         let Some(pending) = self.pending.take() else { return };
         app.pending_approval_dialog = None;
         let request = pending.prompt.request().clone();
         let call = pending.prompt.call().clone();
-        if approve {
-            pending.prompt.approve();
-        } else {
-            pending.prompt.reject("WorkDriver start declined");
+        let delivered = match decision {
+            StartDecision::Approve => pending.prompt.approve(),
+            StartDecision::Decline => pending.prompt.reject("WorkDriver start declined"),
+            StartDecision::Expire => pending.prompt.reject("WorkDriver approval expired"),
+        };
+        let resolution = pending.handler.await_resolution(&request).await;
+        if delivered
+            && decision == StartDecision::Decline
+            && matches!(resolution, harw_core::ApprovalResolution::Reject { .. })
+        {
+            let result = tokio::task::spawn_blocking(move || {
+                let workspace = pending.context.sandbox().workspace();
+                pending.store.record_work_driver_decline(
+                    &pending.principal,
+                    workspace.tenant(),
+                    workspace.workspace(),
+                    &pending.proposal_id,
+                )
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::debug!(?result, "could not store WorkDriver decline");
+                app.push_line(
+                    Role::System,
+                    "WorkDriver decline could not be saved for future sessions.".to_owned(),
+                );
+            }
+            return;
         }
-        if !matches!(pending.handler.await_resolution(&request).await, harw_core::ApprovalResolution::Approve) {
+        if !delivered
+            || decision != StartDecision::Approve
+            || !matches!(resolution, harw_core::ApprovalResolution::Approve)
+        {
             return;
         }
         let session = gateway.session_mut();
@@ -215,11 +292,11 @@ impl StartState {
 }
 
 fn local_runtime(app: &ChatApp) -> Option<&harw_runtime::RuntimeAssembly> {
-    app.runtime().map(std::sync::Arc::as_ref).filter(|runtime| {
+    app.runtime().map(Arc::as_ref).filter(|runtime| {
         let principal = runtime.principal();
         principal.kind() == PrincipalKind::Human
             && principal.surface() == IngressSurface::Tui
-            && runtime.job_store().is_some()
+            && principal.tier() >= PermissionTier::Operator
             && runtime.operations().find_by_name(ENQUEUE).is_some()
     })
 }

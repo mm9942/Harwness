@@ -4103,7 +4103,7 @@ name = "harw-escalator-audit"
 version = "0.10.0"
 dependencies = [
  "harw-dod-sentinel",
- "harw-dod-warden-types",
+ "harw-dod-warden-proto",
  "harw-fsutil",
  "harw-types",
  "jiff 0.2.37",

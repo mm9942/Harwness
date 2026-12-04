@@ -5,11 +5,16 @@
 fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     {
-        if std::env::args_os().len() != 1 {
-            eprintln!("usage: harw-escalator-audit");
-            return std::process::ExitCode::FAILURE;
-        }
-        match harw_escalator_audit::publish_quiescent() {
+        let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
+        let outcome = match args.as_slice() {
+            [] => harw_escalator_audit::publish_quiescent(),
+            [mode] if mode == "--reconcile" => harw_escalator_audit::reconcile_installed(),
+            _ => {
+                eprintln!("usage: harw-escalator-audit [--reconcile]");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        match outcome {
             Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(error) => eprintln!("harw-escalator-audit: {error}"),
         }
