@@ -33,7 +33,8 @@ onion = ["dep:aws-lc-rs", "harw-node-listener/onion-rollover", "harw-session-rem
 onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
 # Terminal client over a separate pinned Tor circuit, without gateway ingress.
 onion-terminal-client = ["harw-session-remote/onion", "harw-session-remote/terminal", "harw-tui/onion-terminal"]
-onion-agent-tools = ["onion", "harw-node-listener/read-only-workspace-tools"]
+onion-agent-tools = ["onion", "onion-agent-tools-client", "harw-node-listener/read-only-workspace-tools"]
+onion-agent-tools-client = ["harw-session-remote/onion", "dep:harw-onion", "harw-onion/client", "dep:harw-tool-remote"]
 # Fixed-profile Linux command gateway and its pinned Onion CLI.
 onion-operator-command = ["onion", "onion-operator-command-client", "harw-terminal/operator-command", "harw-node-listener/onion-operator-command"]
 # Fixed-profile human command client through the pinned Onion SDK.
@@ -108,6 +109,7 @@ harw-types = { path = "../harw-types" }
 harw-extension-api = { path = "../harw-extension-api" }
 # Exact-source WorkDriver collection tool and retained execution context.
 harw-tools = { path = "../harw-tools" }
+harw-tool-remote = { path = "../harw-tool-remote", optional = true }
 harw-registry-defaults = { path = "../harw-registry-defaults" }
 harw-mcp-server = { path = "../harw-mcp-server" }
 harw-mcp-client = { path = "../harw-mcp-client" }

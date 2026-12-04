@@ -470,6 +470,32 @@ pub(crate) async fn load_node_identity_for_profile(home: &Path, profile: &str) -
         .infrastructure
         .as_ref()
         .ok_or_else(|| "[infrastructure] AuthHub fehlt".to_owned())?;
+    authhub_node_identity(infrastructure, node, None).await
+}
+
+/// Load a separately provisioned AuthHub agent key from trusted profile
+/// configuration and verify the exact public key expected by the target.
+#[cfg(all(unix, feature = "onion-agent-tools-client"))]
+pub(crate) async fn load_agent_identity_for_profile(
+    home: &Path,
+    profile: &str,
+    node: NodeId,
+    fingerprint: [u8; 32],
+) -> Result<LocalNode, String> {
+    let config = load_node_config(home, profile, home)?;
+    if config.harness.session_listener.node_id.as_deref() == Some(node.as_str()) {
+        return Err("Der Agentenzugang benötigt einen eigenen AuthHub-Knoten".into());
+    }
+    let infrastructure = config.infrastructure.as_ref()
+        .ok_or_else(|| "[infrastructure] AuthHub fehlt".to_owned())?;
+    authhub_node_identity(infrastructure, node, Some(fingerprint)).await
+}
+
+async fn authhub_node_identity(
+    infrastructure: &harw_config::infrastructure_toml::InfrastructureSection,
+    node: NodeId,
+    fingerprint: Option<[u8; 32]>,
+) -> Result<LocalNode, String> {
     let client = crate::secret_store::authhub_client(infrastructure)?;
     let key = KeyRef::latest("harw.node-identity", node.as_str())
         .map_err(|e| format!("node identity key: {e}"))?;
@@ -478,6 +504,11 @@ pub(crate) async fn load_node_identity_for_profile(home: &Path, profile: &str) -
         .await
         .map_err(|_| "AuthHub node identity public key nicht lesbar".to_owned())?
         .into_vec();
+    if fingerprint.is_some_and(|expected|
+        harw_node_transport::node_key_fingerprint(&public_key) != Some(expected))
+    {
+        return Err("Der AuthHub-Agentenschlüssel stimmt nicht mit dem Profil überein".into());
+    }
     let signer = AuthHubNodeSigner::new(Arc::new(crate::session_listener::HubSign(client)), &node)
         .and_then(|signer| signer.with_self_check(public_key.clone()))
         .map_err(|e| format!("node signer: {e}"))?;

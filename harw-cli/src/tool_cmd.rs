@@ -20,6 +20,9 @@ use harw_ops::tool_index_op::{IndexView, build_index, cli_operations, describe_v
 use crate::cli::{GlobalArgs, ToolAction};
 use crate::output::Printer;
 
+#[cfg(all(unix, feature = "onion-agent-tools-client"))]
+mod remote;
+
 /// Exit-Code für eine unbekannte Familie bzw. ein unbekanntes Werkzeug.
 const NOT_FOUND_EXIT: i32 = 1;
 
@@ -30,6 +33,10 @@ const NOT_FOUND_EXIT: i32 = 1;
 /// (Exit-Code 2). Eine unbekannte Familie bzw. ein unbekanntes Werkzeug
 /// beendet den Prozess nach der Meldung mit Exit-Code 1.
 pub fn run(g: &GlobalArgs, a: ToolAction) -> Result<(), String> {
+    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+    if let ToolAction::Remote { action } = &a {
+        return remote::run(g, action);
+    }
     let printer = Printer::new(g.output());
     let operations = cli_operations();
     match view(&operations, &a) {
@@ -56,6 +63,8 @@ fn view(operations: &OperationRegistry, a: &ToolAction) -> Result<IndexView, Str
         ToolAction::Describe { name } => describe_view(name, Some(operations)).ok_or_else(|| {
             format!("unknown tool '{name}'; `harw tool list` shows the tool families")
         }),
+        #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+        ToolAction::Remote { .. } => Err("remote tools require an authenticated workspace".into()),
     }
 }
 
