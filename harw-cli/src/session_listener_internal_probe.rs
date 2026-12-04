@@ -13,7 +13,7 @@ use harw_node_listener::{StreamIntake, internal_probe::InternalProbeIntake};
 use harw_node_transport::{AuthHubNodeSigner, NodeIdentity};
 use harw_onion::rotation::{LocatorGeneration, LocatorVersion};
 use harw_onion::{
-    AcceptLimits, IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, OnionLocator,
+    AcceptLimits, IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, OnionLocator, OnionPlane,
     OnionServerConfig, OnionServiceId, PublisherBudget,
 };
 use harw_types::NodeId;
@@ -160,6 +160,29 @@ fn owned_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn private_publisher_paths(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    for path in [dir, state.as_path(), cache.as_path()] {
+        owned_directory(path)?;
+    }
+    Ok((state, cache))
+}
+
+async fn pinned_client_paths(
+    dir: &Path,
+    missing_pin: &'static str,
+) -> Result<(OnionLocator, PathBuf, PathBuf), String> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let locator = crate::onion_identity::expected_locator(&dir)?.ok_or(missing_pin)?;
+        let (state, cache) = private_publisher_paths(&dir)?;
+        Ok((locator, state, cache))
+    })
+    .await
+    .map_err(|_| "pinned client Onion setup interrupted".to_owned())?
+}
+
 pub(super) struct Prepared {
     spec: IsolatedOnionSpec,
     intake: InternalProbeIntake,
@@ -172,16 +195,22 @@ pub(super) async fn prepare(
     infrastructure: &InfrastructureSection,
     client: &NodeIdentity,
 ) -> Result<Prepared, String> {
-    let pin = ConfigPin::open(path)?;
-    let mut raw = Vec::new();
-    (&pin.file).take(MAX_CONFIG + 1).read_to_end(&mut raw)
-        .map_err(|_| "internal probe config unavailable")?;
-    if raw.len() as u64 > MAX_CONFIG || !pin.current() {
-        return Err("internal probe config changed while reading".into());
-    }
-    let settings: Settings = toml::from_str(std::str::from_utf8(&raw)
-        .map_err(|_| "invalid internal probe config")?)
-        .map_err(|_| "invalid internal probe config")?;
+    let path = path.to_owned();
+    let (pin, settings) = tokio::task::spawn_blocking(move || {
+        let pin = ConfigPin::open(&path)?;
+        let mut raw = Vec::new();
+        (&pin.file).take(MAX_CONFIG + 1).read_to_end(&mut raw)
+            .map_err(|_| "internal probe config unavailable")?;
+        if raw.len() as u64 > MAX_CONFIG || !pin.current() {
+            return Err("internal probe config changed while reading".into());
+        }
+        let settings: Settings = toml::from_str(std::str::from_utf8(&raw)
+            .map_err(|_| "invalid internal probe config")?)
+            .map_err(|_| "invalid internal probe config")?;
+        Ok::<_, String>((pin, settings))
+    })
+    .await
+    .map_err(|_| "internal probe settings read interrupted".to_owned())??;
     if settings.peers.is_empty() || settings.peers.len() > MAX_PEERS {
         return Err("internal probe peer list out of bounds".into());
     }
@@ -191,11 +220,11 @@ pub(super) async fn prepare(
     let service = OnionServiceId::new(settings.service_id).map_err(|e| e.to_string())?;
     let generation = LocatorGeneration::new(settings.locator_generation).map_err(|e| e.to_string())?;
     let locator = settings.locator.parse::<OnionLocator>().map_err(|_| "invalid internal locator pin")?;
-    let state = settings.directory.join("state");
-    let cache = settings.directory.join("cache");
-    for dir in [&settings.directory, &state, &cache] {
-        owned_directory(dir)?;
-    }
+    let directory = settings.directory.clone();
+    let (state, cache) =
+        tokio::task::spawn_blocking(move || private_publisher_paths(&directory))
+            .await
+            .map_err(|_| "internal probe directory validation interrupted".to_owned())??;
     let mut publisher = OnionServerConfig::new(state, cache);
     publisher.nickname = INTERNAL_NICKNAME.into();
     publisher.virtual_port = locator.port();
@@ -217,23 +246,30 @@ pub(super) async fn prepare(
         node_id: settings.node,
         public_key,
     };
-    let intake = InternalProbeIntake::new(
-        service.clone(), LocatorVersion::new(generation, locator), identity,
-        Arc::new(HubSign(hub)), client, pins,
-        move |_, _| pin.current(),
-    ).map_err(|e| e.to_string())?;
-    let trial = AgentProbeTrial::load(
-        settings.rollover_probe_policy.as_ref(),
-        peer_registry,
-        &intake,
-        &harw_onion::OnionServiceSpec {
-            id: service.clone(),
-            plane: OnionPlane::Internal,
-            locator_generation: generation,
-            config: publisher.clone(),
-        },
-        &settings.directory,
-    )?;
+    let client = client.clone();
+    let trial_spec = harw_onion::OnionServiceSpec {
+        id: service.clone(),
+        plane: OnionPlane::Internal,
+        locator_generation: generation,
+        config: publisher.clone(),
+    };
+    let (intake, trial) = tokio::task::spawn_blocking(move || {
+        let intake = InternalProbeIntake::new(
+            trial_spec.id.clone(), LocatorVersion::new(generation, locator), identity,
+            Arc::new(HubSign(hub)), &client, pins,
+            move |_, _| pin.current(),
+        ).map_err(|e| e.to_string())?;
+        let trial = AgentProbeTrial::load(
+            settings.rollover_probe_policy.as_ref(),
+            peer_registry,
+            &intake,
+            &trial_spec,
+            &settings.directory,
+        )?;
+        Ok::<_, String>((intake, trial))
+    })
+    .await
+    .map_err(|_| "internal probe rollover setup interrupted".to_owned())??;
     Ok(Prepared {
         spec: IsolatedOnionSpec { id: service, locator_generation: generation, publisher },
         intake,
@@ -249,13 +285,9 @@ pub(super) async fn launch_pair(
 ) -> Result<IsolatedOnionPair, String> {
     // The existing client must already have an independently pinned identity.
     // Opting in cannot provision a replacement or silently fall back.
-    let locator = crate::onion_identity::expected_locator(dir)?
-        .ok_or("internal probe requires an existing pinned client Onion locator")?;
-    let state = dir.join("state");
-    let cache = dir.join("cache");
-    for dir in [dir, state.as_path(), cache.as_path()] {
-        owned_directory(dir)?;
-    }
+    let (locator, state, cache) = pinned_client_paths(
+        dir, "internal probe requires an existing pinned client Onion locator",
+    ).await?;
     let mut client = OnionServerConfig::new(state, cache);
     client.virtual_port = locator.port();
     client.expected_locator = Some(locator.clone());
@@ -442,13 +474,9 @@ pub(super) async fn launch_managed_internal_pair(
 ) -> Result<ManagedProbePair, String> {
     use super::{InitialOnionDispatch, ONION_STARTUP_TIMEOUT, release_initial_onion_pair};
 
-    let locator = crate::onion_identity::expected_locator(dir)?
-        .ok_or("Internal rollover requires an existing pinned Client Onion locator")?;
-    let state = dir.join("state");
-    let cache = dir.join("cache");
-    for path in [dir, state.as_path(), cache.as_path()] {
-        owned_directory(path)?;
-    }
+    let (locator, state, cache) = pinned_client_paths(
+        dir, "Internal rollover requires an existing pinned Client Onion locator",
+    ).await?;
     let mut config = OnionServerConfig::new(state, cache);
     config.virtual_port = locator.port();
     config.expected_locator = Some(locator);

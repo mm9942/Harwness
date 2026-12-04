@@ -76,15 +76,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let node_id = next()?
         .into_string()
         .map_err(|_| "invalid enrolled node ID")?;
-    let public_key = std::fs::read(next()?)?;
+    let public_key_path = next()?;
+    let public_key = tokio::task::spawn_blocking(move || std::fs::read(public_key_path)).await??;
     let helper = CustodianHelper(next()?.into());
-    let profiles = args
-        .map(|path| {
-            Ok(ConnectionProfile::from_json(&std::fs::read_to_string(
-                path,
-            )?)?)
-        })
-        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    let mut profiles = Vec::new();
+    for path in args {
+        let json = tokio::task::spawn_blocking(move || std::fs::read_to_string(path)).await??;
+        profiles.push(ConnectionProfile::from_json(&json)?);
+    }
     let [first, second] = profiles.as_slice() else {
         return Err("supply exactly two reviewed profiles".into());
     };
