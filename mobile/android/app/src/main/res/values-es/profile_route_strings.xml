@@ -5,8 +5,8 @@
     <string name="harw_route_direct">Solo IP directa</string>
     <string name="harw_route_auto">Primero Tor, luego IP directa</string>
     <string name="harw_route_direct_address">IP directa: %1$s</string>
-    <string name="harw_route_onion_address">Onion del chat: %1$s</string>
-    <string name="harw_route_status_hub_address">Hub de estado Onion: %1$s</string>
+    <string name="harw_route_onion_address">Onion del chat</string>
+    <string name="harw_route_status_hub_address">Hub de estado Onion</string>
     <string name="harw_route_status_hub_unconfigured">El hub de estado Onion no está configurado</string>
     <string name="harw_route_hint_onion_only">Perfil solo Onion. No hay una IP directa guardada y Harw nunca cambia a una conexión directa.</string>
     <string name="harw_route_hint_no_onion">Este perfil no tiene dirección Onion. Importa una dirección Onion o autoriza explícitamente la IP directa para este perfil antes de conectarte.</string>

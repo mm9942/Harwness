@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -232,7 +233,7 @@ internal fun ConnectionScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (saved.endpoint.isNotBlank()) {
                                     Text(
                                         stringResource(R.string.harw_route_direct_address, saved.endpoint),
@@ -242,12 +243,7 @@ internal fun ConnectionScreen(
                                     )
                                 }
                                 saved.onion?.let { chatOnion ->
-                                    Text(
-                                        stringResource(R.string.harw_route_onion_address, shortOnion(chatOnion)),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                                    StoredOnionAddress(R.string.harw_route_onion_address, chatOnion)
                                     val statusHub = saved.ownerStatusHub
                                     if (statusHub == null) {
                                         Text(
@@ -256,12 +252,7 @@ internal fun ConnectionScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     } else {
-                                        Text(
-                                            stringResource(R.string.harw_route_status_hub_address, shortOnion(statusHub.onion)),
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                                        StoredOnionAddress(R.string.harw_route_status_hub_address, statusHub.onion)
                                     }
                                 }
                             }
@@ -662,6 +653,21 @@ private fun SetupCard(icon: ImageVector, title: String, content: @Composable () 
     }
 }
 
+@Composable
+private fun StoredOnionAddress(label: Int, address: String) {
+    Column {
+        Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
+        SelectionContainer {
+            Text(
+                address,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
 private val ROUTE_CHOICES = listOf(
     RoutePreference.ONION to R.string.harw_route_onion,
     RoutePreference.DIRECT to R.string.harw_route_direct,
@@ -710,8 +716,4 @@ internal fun torProgressText(tor: TorBootstrap?, phase: ConnectionPhase, route: 
     val dialing = phase == ConnectionPhase.CONNECTING || phase == ConnectionPhase.RECONNECTING
     return if (route == ConnectionRoute.ONION && dialing) "Tor bereit · erreiche den .onion-Dienst" else null
 }
-
-/** Shortened display form of an onion locator: first 6 characters, then the port. */
-internal fun shortOnion(locator: String): String =
-    locator.take(6) + "….onion:" + locator.substringAfterLast(':')
 
