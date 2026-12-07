@@ -241,13 +241,28 @@ internal fun ConnectionScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                saved.onion?.let {
+                                saved.onion?.let { chatOnion ->
                                     Text(
-                                        stringResource(R.string.harw_route_onion_address, shortOnion(it)),
+                                        stringResource(R.string.harw_route_onion_address, shortOnion(chatOnion)),
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    val statusHub = saved.ownerStatusHub
+                                    if (statusHub == null) {
+                                        Text(
+                                            stringResource(R.string.harw_route_status_hub_unconfigured),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    } else {
+                                        Text(
+                                            stringResource(R.string.harw_route_status_hub_address, shortOnion(statusHub.onion)),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                             }
                             Text(
