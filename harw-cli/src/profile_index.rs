@@ -18,7 +18,6 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -37,8 +36,6 @@ use jiff::Timestamp;
 const JSONL_SUFFIX: &str = ".jsonl";
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-/// Obergrenze beim Lesen der ersten Zeile (Herkunft).
-const FIRST_LINE_CAP: u64 = 8 * 1024 * 1024;
 const NO_PROJECT_LABEL: &str = "Ohne Projekt";
 
 /// Optionen aus `SharePlan` (session_listener.rs).
@@ -178,10 +175,10 @@ impl FsProfileIndex {
             return Some(Arc::clone(prev));
         }
 
-        let origin = match &previous {
-            Some(prev) if sig.1 >= prev.jsonl_sig.1 => prev.origin,
-            _ => read_origin(&jsonl),
-        };
+        let origin = previous
+            .as_ref()
+            .filter(|prev| sig.1 >= prev.jsonl_sig.1)
+            .map(|prev| prev.origin);
         let entry = Arc::new(self.build_entry(id, sig, meta_mtime, origin));
         cache.entries.insert(id.clone(), Arc::clone(&entry));
         Some(entry)
@@ -192,37 +189,45 @@ impl FsProfileIndex {
         id: &SessionId,
         sig: FileSig,
         meta_mtime: Option<SystemTime>,
-        origin: ThreadOrigin,
+        known_origin: Option<ThreadOrigin>,
     ) -> Entry {
+        let Ok(opening) = TranscriptStore::new(&self.sessions_root)
+            .catalog_session_opening(id, known_origin.is_none())
+        else {
+            return Entry {
+                jsonl_sig: sig,
+                meta_mtime,
+                origin: known_origin.unwrap_or(ThreadOrigin::Other),
+                row: None,
+                project_root: None,
+                visible: false,
+            };
+        };
+        let origin = known_origin.unwrap_or_else(|| {
+            opening
+                .thread
+                .as_deref()
+                .map_or(ThreadOrigin::Other, ThreadOrigin::from_thread)
+        });
         // System metadata is constructed without consulting or deriving any
         // first-message preview. Other internal purposes stay fully hidden.
-        match TranscriptStore::new(&self.sessions_root).catalog_session_purpose(id) {
-            Ok(Some(purpose)) => {
-                let archived = meta::load(&self.sessions_root, id)
-                    .ok().flatten().is_some_and(|saved| saved.archived);
-                let updated_at = Timestamp::try_from(sig.0).unwrap_or(Timestamp::UNIX_EPOCH);
-                let row = ProfileRow::system_metadata(id.clone(), updated_at, archived, purpose);
-                let visible = row.is_some() && self.options.since.is_none_or(|since| updated_at >= since);
-                return Entry {
-                    jsonl_sig: sig,
-                    meta_mtime,
-                    origin,
-                    row,
-                    project_root: None,
-                    visible,
-                };
-            }
-            Ok(None) => {}
-            Err(_) => {
-                return Entry {
-                    jsonl_sig: sig,
-                    meta_mtime,
-                    origin,
-                    row: None,
-                    project_root: None,
-                    visible: false,
-                };
-            }
+        if let Some(purpose) = opening.purpose {
+            let archived = meta::load(&self.sessions_root, id)
+                .ok()
+                .flatten()
+                .is_some_and(|saved| saved.archived);
+            let updated_at = Timestamp::try_from(sig.0).unwrap_or(Timestamp::UNIX_EPOCH);
+            let row = ProfileRow::system_metadata(id.clone(), updated_at, archived, purpose);
+            let visible = row.is_some()
+                && self.options.since.is_none_or(|since| updated_at >= since);
+            return Entry {
+                jsonl_sig: sig,
+                meta_mtime,
+                origin,
+                row,
+                project_root: None,
+                visible,
+            };
         }
         let Ok(session_meta) = meta::peek(&self.sessions_root, id) else {
             return Entry {
@@ -645,26 +650,6 @@ fn clamp_limit(limit: Option<u32>) -> usize {
 /// Nur ein einzelner, harmloser Dateiname (kein Pfadtrick).
 fn is_plain_component(value: &str) -> bool {
     !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\\', '\0'])
-}
-
-/// Thread des ersten Datensatzes -> Herkunft. Alles Unlesbare -> `Other`.
-fn read_origin(path: &Path) -> ThreadOrigin {
-    #[derive(serde::Deserialize)]
-    struct First {
-        thread: String,
-    }
-    let Ok(file) = std::fs::File::open(path) else {
-        return ThreadOrigin::Other;
-    };
-    let mut line = String::new();
-    let mut reader = BufReader::new(file.take(FIRST_LINE_CAP));
-    if reader.read_line(&mut line).is_err() {
-        return ThreadOrigin::Other;
-    }
-    match serde_json::from_str::<First>(line.trim_end()) {
-        Ok(first) => ThreadOrigin::from_thread(&first.thread),
-        Err(_) => ThreadOrigin::Other,
-    }
 }
 
 /// Anzeige-Name: Basename von `project_root`, sonst Teil vor dem letzten `-<12 hex>` im Schlüssel.

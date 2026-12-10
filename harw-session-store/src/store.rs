@@ -77,6 +77,18 @@ use crate::record::{RecordKind, SessionPurpose, TranscriptRecord};
 
 /// A purpose marker is a tiny header; never scan text/history for classification.
 const SESSION_PURPOSE_READ_BYTES: u64 = 4096;
+// Historical Dream opening messages include their context.
+const LEGACY_OPENING_LIMIT: u64 = 128 * 1024;
+// Preserve the profile index's existing allowance for reading thread provenance.
+const CATALOG_THREAD_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The independently interpreted purpose and display provenance of the first record.
+pub struct CatalogSessionOpening {
+    /// A recognized typed marker or an exact historical Dream opening.
+    pub purpose: Option<SessionPurpose>,
+    /// The opening record's thread, when requested and readable.
+    pub thread: Option<String>,
+}
 
 /// File extension used for every session transcript.
 const TRANSCRIPT_EXT: &str = "jsonl";
@@ -326,7 +338,6 @@ impl TranscriptStore {
         }
         // The original Dream user item includes context and can exceed the
         // marker limit. The larger read applies only to an exact producer ID.
-        const LEGACY_OPENING_LIMIT: u64 = 128 * 1024;
         let path = self.transcript_path(session_id)?;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() => {}
@@ -344,6 +355,19 @@ impl TranscriptStore {
         };
         let record = opening_record_bounded(file, LEGACY_OPENING_LIMIT)?;
         Ok(record.filter(|row| legacy_dream_opening(session_id, row)).map(|_| SessionPurpose::Dream))
+    }
+
+    /// Read purpose and optional thread provenance from one opening record.
+    /// The thread can be available in older records that cannot establish a purpose.
+    /// # Errors
+    /// Returns a store error for an invalid path or an unreadable or non-regular file.
+    pub fn catalog_session_opening(
+        &self,
+        session_id: &SessionId,
+        include_thread: bool,
+    ) -> SessionStoreResult<CatalogSessionOpening> {
+        let path = self.transcript_path(session_id)?;
+        read_catalog_opening(&path, session_id, include_thread)
     }
 
     /// Reserve a new typed internal transcript under the same writer fences
@@ -667,15 +691,87 @@ fn opening_record_bounded(
     source: impl Read,
     max_bytes: u64,
 ) -> SessionStoreResult<Option<TranscriptRecord>> {
+    let line = read_opening_line(source, max_bytes)?;
+    Ok(decode_complete_opening(&line))
+}
+
+fn read_opening_line(source: impl Read, max_bytes: u64) -> SessionStoreResult<Vec<u8>> {
     let mut reader = BufReader::new(source.take(max_bytes));
     let mut line = Vec::new();
-    if reader.read_until(b'\n', &mut line)? == 0 || line.last() != Some(&b'\n') {
-        return Ok(None);
+    reader.read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+
+fn decode_complete_opening(line: &[u8]) -> Option<TranscriptRecord> {
+    if line.last() != Some(&b'\n') {
+        return None;
     }
-    let record = std::str::from_utf8(&line)
-        .ok()
-        .and_then(|text| TranscriptRecord::from_jsonl_line(text).ok());
-    Ok(record)
+    let text = std::str::from_utf8(line).ok()?;
+    TranscriptRecord::from_jsonl_line(text).ok()
+}
+
+fn read_catalog_opening(
+    path: &Path,
+    session_id: &SessionId,
+    include_thread: bool,
+) -> SessionStoreResult<CatalogSessionOpening> {
+    #[cfg(not(unix))]
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other("catalog opening requires a regular transcript").into());
+    }
+    let file = open_without_following_symlinks(OpenMode::read_only(), path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("catalog opening requires a regular transcript").into());
+    }
+    let legacy = legacy_dream_id(session_id.as_str());
+    let purpose_limit = if legacy {
+        LEGACY_OPENING_LIMIT
+    } else {
+        SESSION_PURPOSE_READ_BYTES
+    };
+    let limit = if include_thread {
+        CATALOG_THREAD_READ_BYTES
+    } else {
+        purpose_limit
+    };
+    let line = read_opening_line(file, limit)?;
+    let bytes = line.len() as u64;
+    let record = if bytes <= purpose_limit {
+        decode_complete_opening(&line)
+    } else {
+        None
+    };
+    let purpose = record.as_ref().and_then(|record| {
+        if record.session_id != *session_id {
+            return None;
+        }
+        let typed = if bytes <= SESSION_PURPOSE_READ_BYTES {
+            SessionPurpose::from_opening_record(record)
+        } else {
+            None
+        };
+        typed.or_else(|| {
+            (legacy && legacy_dream_opening(session_id, record)).then_some(SessionPurpose::Dream)
+        })
+    });
+    let thread = if include_thread {
+        record
+            .map(|record| record.thread.0)
+            .or_else(|| decode_catalog_thread(&line))
+    } else {
+        None
+    };
+    Ok(CatalogSessionOpening { purpose, thread })
+}
+
+fn decode_catalog_thread(line: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct First {
+        thread: String,
+    }
+    let text = std::str::from_utf8(line).ok()?;
+    let first = serde_json::from_str::<First>(text.trim_end()).ok()?;
+    Some(first.thread)
 }
 
 // Exact historical allocation grammar of harw-ops::dream_run:
@@ -1088,6 +1184,49 @@ mod tests {
             RecordKind::Turn,
             serde_json::json!({ "sequence": sequence }),
         )
+    }
+
+    #[test]
+    fn catalog_opening_preserves_thin_provenance_without_granting_a_purpose() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = TranscriptStore::new(dir.path());
+        let missing = SessionId::from_str("missing");
+        assert_eq!(store.catalog_session_purpose(&missing)?, None);
+        assert!(store.catalog_session_opening(&missing, true).is_err());
+
+        let thin = SessionId::from_str("thin");
+        std::fs::write(store.transcript_path(&thin)?, br#"{"thread":"web:older"}"#)?;
+        let opening = store.catalog_session_opening(&thin, true)?;
+        assert_eq!(opening.thread.as_deref(), Some("web:older"));
+        assert_eq!(opening.purpose, None);
+
+        let marker = SessionId::from_str("dream-20261123T193501");
+        let record = TranscriptRecord::new(
+            marker.clone(),
+            ThreadRef::from_str("gateway-dream:older"),
+            0,
+            jiff::Timestamp::now(),
+            RecordKind::Lifecycle,
+            serde_json::json!({"marker": "harw_session_purpose", "version": 1, "purpose": "dream"}),
+        );
+        let line = record.to_jsonl_line()?;
+        let path = store.transcript_path(&marker)?;
+        let no_newline = line.trim_end_matches('\n');
+        for invalid in [
+            no_newline.to_owned(),
+            format!("{}{}", " ".repeat(SESSION_PURPOSE_READ_BYTES as usize), line),
+        ] {
+            std::fs::write(&path, invalid)?;
+            let opening = store.catalog_session_opening(&marker, true)?;
+            assert_eq!(opening.thread.as_deref(), Some("gateway-dream:older"));
+            assert_eq!(opening.purpose, None);
+            assert_eq!(store.catalog_session_purpose(&marker)?, None);
+        }
+        std::fs::write(&path, line)?;
+        let opening = store.catalog_session_opening(&marker, false)?;
+        assert_eq!(opening.thread, None);
+        assert_eq!(opening.purpose, Some(SessionPurpose::Dream));
+        Ok(())
     }
 
     #[test]
