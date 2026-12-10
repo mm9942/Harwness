@@ -68,7 +68,8 @@ check: ## Fast type check of the whole workspace
 # rlimits; PL-97 E1). The job runtime looks for it next to the running
 # harw, so it is built and installed next to harw; it only works on Linux.
 HOST_IS_ANDROID := $(filter Android,$(shell uname -o 2>/dev/null))
-HOST_BINS = --bin harw $(if $(HOST_IS_ANDROID),,--bin killer --bin harw-job-exec)
+HOST_IS_LINUX := $(if $(HOST_IS_ANDROID),,$(filter Linux,$(shell uname -s 2>/dev/null)))
+HOST_BINS = --bin harw $(if $(HOST_IS_ANDROID),,--bin killer --bin harw-job-exec) $(addprefix --bin ,$(HOST_ONION_LAUNCHERS))
 # A literal comma inside $(if ...) arguments.
 comma := ,
 
@@ -76,10 +77,17 @@ comma := ,
 # gateway publish a Tor onion service for the phone's "Tor (.onion)" route; it is on
 # by default off Android. `make install HARW_FEATURES=` builds without it.
 HARW_FEATURES ?= $(if $(HOST_IS_ANDROID),,onion)
-HARW_FEATURE_FLAGS = $(if $(strip $(HARW_FEATURES)),--features $(subst $(space),$(comma),$(foreach f,$(strip $(HARW_FEATURES)),harw-cli/$(f))))
 space := $() $()
+HARW_FEATURE_NAMES = $(strip $(subst $(comma),$(space),$(HARW_FEATURES)))
+HARW_FEATURE_FLAGS = $(if $(HARW_FEATURE_NAMES),--features $(subst $(space),$(comma),$(addprefix harw-cli/,$(HARW_FEATURE_NAMES))))
 
-build: ## Release-build harw (HARW_FEATURES, default onion), killer, harw-job-exec and the agent runner
+# These launchers are available only with their matching Linux gateway features.
+# Installing the executable alone does not configure or start a service.
+HOST_ONION_LAUNCHERS = $(strip $(if $(HOST_IS_LINUX), \
+	$(if $(filter onion-terminal,$(HARW_FEATURE_NAMES)),harw-terminal-launcher) \
+	$(if $(filter onion-operator-command,$(HARW_FEATURE_NAMES)),harw-operator-command-launcher)))
+
+build: ## Release-build harw, the agent runner, and binaries selected by HARW_FEATURES
 	$(CARGO) build --release $(HOST_BINS) $(HARW_FEATURE_FLAGS)
 	$(CARGO) build --profile release-runner --bin harw-agent-runner
 
@@ -104,14 +112,16 @@ HARW_VERSION = $(shell awk -F'"' '/^version = /{print $$2; exit}' Cargo.toml)
 release-apk: ## Build the Android app, bump the version (VERSION=x.y.z to pin) and push a changed APK to the update channel
 	mobile/scripts/release-apk $(if $(VERSION),--version $(VERSION)) $(if $(NOTES),--notes "$(NOTES)") $(RELEASE_ARGS)
 
-install: build ## Install harw, killer, harw-job-exec and the agent runner into BINDIR (default ~/.local/bin)
+install: build ## Install the host binaries and agent runner into BINDIR (default ~/.local/bin)
 	install -Dm755 target/release/harw $(BINDIR)/harw
 	$(if $(HOST_IS_ANDROID),,install -Dm755 target/release/killer $(BINDIR)/killer)
 	$(if $(HOST_IS_ANDROID),,install -Dm755 target/release/harw-job-exec $(BINDIR)/harw-job-exec)
+	$(if $(HOST_ONION_LAUNCHERS),install -m 755 $(addprefix target/release/,$(HOST_ONION_LAUNCHERS)) "$(BINDIR)/")
 	install -Dm755 target/release-runner/harw-agent-runner $(BINDIR)/harw-agent-runner
 	install -Dm755 target/release-runner/harw-agent-runner \
 		"$(HARW_HOME)/bin/.runners/$(HARW_HOST_TARGET)/$(HARW_VERSION)/harw-agent-runner"
 	@echo "Installed $(BINDIR)/harw, $(if $(HOST_IS_ANDROID),,$(BINDIR)/killer$(comma) $(BINDIR)/harw-job-exec and )$(BINDIR)/harw-agent-runner"
+	$(if $(HOST_ONION_LAUNCHERS),@echo "Installed Onion launchers: $(addprefix $(BINDIR)/,$(HOST_ONION_LAUNCHERS))")
 	@echo "Runner copy: $(HARW_HOME)/bin/.runners/$(HARW_HOST_TARGET)/$(HARW_VERSION)/harw-agent-runner"
 	@case ":$$PATH:" in \
 		*":$(BINDIR):"*) ;; \
@@ -141,8 +151,9 @@ release-publish: ## Refuse unverified publication; use the guarded Release workf
 	@echo "Publication disabled here: use Release workflow_dispatch with publish=true and exact-commit CI evidence." >&2
 	@exit 1
 
-uninstall: ## Remove harw, killer, harw-job-exec and the agent runner from BINDIR, plus the regenerable agent-build cache
+uninstall: ## Remove installed host binaries and the agent runner from BINDIR, plus the regenerable agent-build cache
 	rm -f $(BINDIR)/harw $(BINDIR)/killer $(BINDIR)/harw-job-exec $(BINDIR)/harw-agent-runner
+	$(if $(HOST_IS_LINUX),rm -f "$(BINDIR)/harw-terminal-launcher" "$(BINDIR)/harw-operator-command-launcher")
 	rm -rf "$${HARW_HOME:-$$HOME/.harw}/cache/agent-builds"
 	rm -f "$${HARW_HOME:-$$HOME/.harw}/install.toml"
 	@echo "Removed $(BINDIR)/harw, killer, harw-job-exec, harw-agent-runner and the agent-build cache (the rest of ~/.harw was left untouched)"

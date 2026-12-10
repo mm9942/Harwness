@@ -2,6 +2,8 @@
 
 The Linux terminal requires explicit composition. A gateway built with the `onion-terminal` feature selects a root-owned terminal broker configuration through `HARW_ONION_TERMINAL_CONFIG` and an enabled embedded Onion listener. The broker binds to the node ID proved by that listener. It accepts a session only through an authenticated Onion connection with a current separate terminal grant.
 
+From a Linux source checkout, `make install HARW_FEATURES=onion-terminal` builds and installs the gateway and `harw-terminal-launcher` together. Select `onion-operator-command` for the gateway and `harw-operator-command-launcher`, or pass both feature names to install both launchers. `BINDIR` selects the destination. The launchers still require the account, delegated cgroup and explicit trusted configuration described below.
+
 ## Trusted startup configuration
 
 The broker configuration is a JSON object with `node`, `state_dir`, `grant_file` and `profiles`. Each entry in `profiles` supplies `id`, `account` (the displayed OS account), `launcher_uid` and `socket`. Use a distinct non-root UID per profile, separate from the gateway's UID. The gateway state directory must already exist, be canonical, be owned by the gateway UID, and grant no group or other access.
