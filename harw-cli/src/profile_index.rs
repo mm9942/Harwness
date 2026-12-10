@@ -37,6 +37,7 @@ const JSONL_SUFFIX: &str = ".jsonl";
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
 const NO_PROJECT_LABEL: &str = "Ohne Projekt";
+const PARALLEL_COLD_SCAN_MIN_SESSIONS: usize = 1024;
 
 /// Optionen aus `SharePlan` (session_listener.rs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,8 +126,7 @@ impl FsProfileIndex {
             Err(_) => return Err(HostError::Storage("sessions root unreadable".to_owned())),
         };
         let mut cache = self.lock();
-        let mut seen: HashSet<SessionId> = HashSet::new();
-        let mut out = Vec::new();
+        let mut ids = Vec::new();
         for item in dir.flatten() {
             let name = item.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -136,14 +136,48 @@ impl FsProfileIndex {
             if stem.is_empty() || name.contains(".corrupt-") || !is_plain_component(stem) {
                 continue;
             }
-            let id = SessionId::from_str(stem);
-            if let Some(entry) = self.refresh(&mut cache, &id) {
-                seen.insert(id.clone());
-                out.push((id, entry));
-            }
+            ids.push(SessionId::from_str(stem));
         }
+        if cache.entries.is_empty() {
+            if ids.len() >= PARALLEL_COLD_SCAN_MIN_SESSIONS
+                && std::thread::available_parallelism().is_ok_and(|count| count.get() > 1)
+            {
+                return Ok(self.scan_cold_parallel(&mut cache, &ids));
+            }
+            return Ok(self.refresh_batch(&mut cache, &ids));
+        }
+        let out = self.refresh_batch(&mut cache, &ids);
+        let seen: HashSet<_> = out.iter().map(|(id, _)| id).collect();
         cache.entries.retain(|id, _| seen.contains(id));
         Ok(out)
+    }
+
+    fn scan_cold_parallel(&self, cache: &mut Cache, ids: &[SessionId]) -> Vec<(SessionId, Arc<Entry>)> {
+        let (first, second) = ids.split_at(ids.len() / 2);
+        // The worker has a disjoint cache while both halves read the same profile.
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                let mut worker_cache = Cache::default();
+                let entries = self.refresh_batch(&mut worker_cache, second);
+                (worker_cache, entries)
+            });
+            let Ok(worker) = worker else {
+                return self.refresh_batch(cache, ids);
+            };
+            let mut out = self.refresh_batch(cache, first);
+            let (worker_cache, entries) = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            cache.entries.extend(worker_cache.entries);
+            out.extend(entries);
+            out
+        })
+    }
+
+    fn refresh_batch(&self, cache: &mut Cache, ids: &[SessionId]) -> Vec<(SessionId, Arc<Entry>)> {
+        ids.iter()
+            .filter_map(|id| self.refresh(cache, id).map(|entry| (id.clone(), entry)))
+            .collect()
     }
 
     /// Eintrag einer Session auffrischen (stat je Datei) oder aus dem Cache nehmen.
