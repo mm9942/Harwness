@@ -375,7 +375,7 @@ impl ManagedOnionRollover {
                 }
                 let state = verify_handover_response(response, enrollment).await?;
                 if matches_handover_query(&state, wanted, lineage, targeted)? {
-                    return Ok(Some(state));
+                    return Ok::<_, RolloverError>(Some(state));
                 }
             }
             Ok(None)

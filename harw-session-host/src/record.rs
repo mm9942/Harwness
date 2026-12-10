@@ -10,12 +10,13 @@
 
 use std::fs::File;
 use std::io::{self, Read as _};
+use std::num::NonZeroU64;
 use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 
 use harw_protocol::HostedState;
 use harw_types::{
-    ApprovalActor, AuthStrength, DeviceId, IngressSurface, PermissionTier, PrincipalKind,
+    ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, PermissionTier, PrincipalKind,
     SessionId, TenantId, TrustZone,
 };
 use serde::{Deserialize, Serialize};
@@ -434,9 +435,22 @@ impl RecordStore {
         &self,
         id: &SessionId,
     ) -> Result<Option<HostedSessionRecord>, HostError> {
+        validate_file_id(id.as_str())?;
+        let dir = match self.epoch_directory() {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        self.load_for_owner_observation_at(&dir, id)
+    }
+
+    fn load_for_owner_observation_at(
+        &self,
+        dir: &File,
+        id: &SessionId,
+    ) -> Result<Option<HostedSessionRecord>, HostError> {
         use harw_fsutil::{
-            OpenMode, ensure_owned_directory, ensure_private_regular, entry_type_at,
-            open_beneath, open_dir_nofollow, same_file_at,
+            OpenMode, ensure_private_regular, entry_type_at, open_beneath, same_file_at,
         };
 
         let record_path = self.record_path(id)?;
@@ -447,12 +461,6 @@ impl RecordStore {
         let intent = intent_path.file_name().ok_or_else(|| {
             HostError::Storage("owner observation intent has no filename".into())
         })?;
-        let dir = match open_dir_nofollow(&self.root) {
-            Ok(fd) => File::from(fd),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        ensure_owned_directory(&dir)?;
         let file = match open_beneath(dir.as_fd(), Path::new(record), OpenMode::read_only()) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -472,6 +480,79 @@ impl RecordStore {
         }
         let row = decode(&bytes, &record_path)?;
         Ok((row.session_id == *id).then_some(row))
+    }
+
+    /// Read the current durable epoch of one selected existing creator-bound session.
+    ///
+    /// For local provisioning only. The caller must fence the existing writer
+    /// and exclude gateway startup through the provisioning operation, and must
+    /// independently resolve the supplied device and key from current enrollment.
+    /// The inputs are local record constraints and confer no live authority.
+    /// Returns only the existing epoch, without reading the session transcript.
+    ///
+    /// # Errors
+    /// Refuses missing, stale, terminal, ambiguous or differently bound records.
+    pub fn owner_provisioning_epoch(
+        &self,
+        session: &SessionId,
+        tenant: &TenantId,
+        device: &DeviceId,
+        node: &NodeId,
+        key_fingerprint: [u8; 32],
+    ) -> Result<NonZeroU64, HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        use harw_fsutil::{entry_type_at, same_file_at};
+
+        let unavailable = || HostError::Denied("selected owner provisioning scope is unavailable".into());
+        if key_fingerprint == [0; 32] {
+            return Err(unavailable());
+        }
+        let dir = self.epoch_directory()?;
+        let lock_name = Path::new(EPOCH_LOCK);
+        let lock = match Self::lock_epoch(&dir, false, |file| file.try_lock().map_err(io::Error::other)) {
+            Ok(lock) => Some(lock),
+            // Legacy stores have no lock file until the next normal start.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let epoch = Self::epoch_at(&dir)?.and_then(NonZeroU64::new).ok_or_else(unavailable)?;
+        let record = self.load_for_owner_observation_at(&dir, session)?.ok_or_else(unavailable)?;
+        let request = record.creator_execution.as_ref().ok_or_else(unavailable)?;
+        let principal = format!("device:{}", device.as_str());
+        let binding = CreatorExecutionBinding {
+            kind: PrincipalKind::Human,
+            surface: IngressSurface::Gateway,
+            device: Some(device.clone()),
+            authenticated_node: Some(node.clone()),
+            authenticated_key_fingerprint: Some(key_fingerprint),
+            zone: TrustZone::Remote,
+            strength: AuthStrength::MutualTls,
+        };
+        if record.host_epoch != epoch.get()
+            || record.tenant.as_ref() != Some(tenant)
+            || record.state.is_terminal()
+            || record.owner_agent.is_some()
+            || record.owner_principal != principal
+            || request.approval_actor != (ApprovalActor::Operator { id: principal })
+            || request.binding.as_ref() != Some(&binding)
+        {
+            return Err(unavailable());
+        }
+
+        let lock_is_current = match lock.as_ref() {
+            Some(lock) => same_file_at(dir.as_fd(), lock_name, lock)?,
+            None => entry_type_at(dir.as_fd(), lock_name)?.is_none(),
+        };
+        let original = dir.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if !lock_is_current
+            || (original.dev(), original.ino()) != (current.dev(), current.ino())
+            || Self::epoch_at(&dir)? != Some(epoch.get())
+        {
+            return Err(unavailable());
+        }
+        Ok(epoch)
     }
 
     /// Every readable record, sorted by `created_at`, then id. A missing
@@ -900,6 +981,60 @@ mod tests {
         assert!(!owned.admits_tool_agent(&["agent:uia-b".to_owned()]));
         let decoded: HostedSessionRecord = serde_json::from_value(serde_json::to_value(&owned)?)?;
         assert_eq!(decoded, owned);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_provisioning_requires_exact_creator_at_current_legacy_epoch() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        let tenant = TenantId::try_from_str("tenant")?;
+        let device = DeviceId::try_from_str("phone")?;
+        let node = NodeId::try_from_str("node")?;
+        let key = [7; 32];
+        let mut row = record("session", HostedState::Idle, 100)?;
+        row.tenant = Some(tenant.clone());
+        row.owner_principal = "device:phone".into();
+        row.host_epoch = 42;
+        row.creator_execution = Some(CreatorExecutionRequest {
+            binding: Some(CreatorExecutionBinding {
+                kind: PrincipalKind::Human,
+                surface: IngressSurface::Gateway,
+                device: Some(device.clone()),
+                authenticated_node: Some(node.clone()),
+                authenticated_key_fingerprint: Some(key),
+                zone: TrustZone::Remote,
+                strength: AuthStrength::MutualTls,
+            }),
+            maximum_tier: PermissionTier::Operator,
+            approval_actor: ApprovalActor::Operator { id: "device:phone".into() },
+        });
+        let check = |key| {
+            store.owner_provisioning_epoch(&row.session_id, &tenant, &device, &node, key)
+        };
+        store.save(&row)?;
+        harw_fsutil::write_atomic(
+            &store.root().join(EPOCH_FILE),
+            b"42\n",
+            harw_fsutil::AtomicWriteOptions::private(),
+        )?;
+        assert_eq!(check(key)?.get(), 42);
+        assert!(!store.root().join(EPOCH_LOCK).exists());
+        assert!(check([8; 32]).is_err());
+
+        let mut wrong_actor = row.clone();
+        let request = wrong_actor.creator_execution.as_mut().ok_or("test fixture lacks approval actor")?;
+        request.approval_actor = ApprovalActor::Operator { id: "device:other".into() };
+        store.save(&wrong_actor)?;
+        assert!(check(key).is_err());
+
+        assert_eq!(store.next_epoch()?, 43);
+        store.save(&row)?;
+        assert!(check(key).is_err());
+        row.host_epoch = 43;
+        row.state = HostedState::Closed;
+        store.save(&row)?;
+        assert!(check(key).is_err());
         Ok(())
     }
 

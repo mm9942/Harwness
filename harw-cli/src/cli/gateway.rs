@@ -90,6 +90,26 @@ pub enum GatewayAction {
         #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
         config: PathBuf,
     },
+    /// Prepare a single initial Owner Hub assignment during local writer maintenance.
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+    OwnerHubPrepareSession {
+        /// Absolute path to a private, exact session selection.
+        #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+        config: PathBuf,
+    },
+    /// Provision or show the separate Owner Hub Onion identity offline.
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+    OwnerHubOnionIdentity {
+        /// Existing private directory for the Hub service state.
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        service_state: PathBuf,
+        /// Existing private directory for the Hub service cache.
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        service_cache: PathBuf,
+        /// Virtual port clients will use to reach the Hub.
+        #[arg(long, default_value_t = harw_onion::DEFAULT_VIRTUAL_PORT, value_parser = value_parser!(u16).range(1..))]
+        port: u16,
+    },
 }
 
 /// The same pinned host aliases and local socket selection as `harw attach`.

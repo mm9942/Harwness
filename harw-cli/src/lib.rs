@@ -1055,6 +1055,16 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             action: Some(cli::GatewayAction::OwnerPlacementHub { config }),
             ..
         }) => owner_hub::run(home_override, &config),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubPrepareSession { config }),
+            ..
+        }) => owner_hub::prepare_session(home_override, &config),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubOnionIdentity { service_state, service_cache, port }),
+            ..
+        }) => owner_hub::print_onion_identity(&service_state, &service_cache, port),
         Some(Command::Gateway {
             action: Some(action),
             ..
@@ -1245,7 +1255,13 @@ fn run_startup_migrations(
         }) => return Ok(()),
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
         Some(Command::Gateway {
-            action: Some(cli::GatewayAction::OwnerPlacementHub { .. }),
+            action: Some(cli::GatewayAction::OwnerPlacementHub { .. }
+                | cli::GatewayAction::OwnerHubPrepareSession { .. }),
+            ..
+        }) => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubOnionIdentity { .. }),
             ..
         }) => return Ok(()),
         // Der Modell-Katalog und der Wissensindex lesen keine Konfiguration.

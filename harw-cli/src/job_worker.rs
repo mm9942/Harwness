@@ -598,6 +598,7 @@ struct WorkDriverLane {
     // claimed yet is never spawned a second time.
     in_flight: Arc<Mutex<BTreeSet<String>>>,
     driver_owner: Weak<harw_job_store::RecordLock>,
+    ready_cursor: Option<WorkId>,
 }
 
 // Removes a run's work ID from the lane's in-flight set when its task ends,
@@ -630,6 +631,7 @@ impl WorkDriverLane {
             runs: tokio::task::JoinSet::new(),
             in_flight: Arc::new(Mutex::new(BTreeSet::new())),
             driver_owner: Weak::new(),
+            ready_cursor: None,
         }
     }
 
@@ -790,6 +792,7 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
     }
     let page = match services.store.list(&JobListQuery {
         states: Some(vec![JobState::Ready]),
+        cursor: lane.ready_cursor.take(),
         ..JobListQuery::default()
     }) {
         Ok(page) => page,
@@ -798,6 +801,9 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
             return completed;
         }
     };
+    // Keep each poll bounded and wrap to the start after the last page. A
+    // page of jobs this worker cannot claim must never hide later jobs.
+    lane.ready_cursor = page.next_cursor;
 
     for record in page.jobs {
         if record.not_before > Timestamp::now() || !is_supported_kind(&record.job.kind) {
@@ -6848,6 +6854,39 @@ mod tests {
                     release,
                 },
             )
+        }
+
+        #[tokio::test]
+        async fn test_work_driver_poll_advances_past_unsupported_ready_jobs() -> TestResult {
+            let temp = temp_dir()?;
+            let store = Arc::new(JobStore::new(temp.path()));
+            let executions = Arc::new(JobExecutionRegistry::new());
+            for index in 0..JobListQuery::default().limit {
+                let record = ready_record_of_kind(
+                    &format!("a-unsupported-{index:04}"),
+                    JobKind::Custom("other-worker-only".to_owned()),
+                    serde_json::json!({}),
+                )?;
+                admit(&store, &record)?;
+            }
+            admit(&store, &driver_record("b-driver")?)?;
+            let (services, drivers) =
+                gated_services(&store, &executions, job_context(temp.path())?);
+            let mut lane = WorkDriverLane::new(MAX_CONCURRENT_WORK_DRIVER_RUNS);
+
+            let _ = poll_ready_jobs(&services, &mut lane).await;
+            assert_eq!(state_of(&store, "b-driver")?, JobState::Ready);
+            let _ = poll_ready_jobs(&services, &mut lane).await;
+            drivers.wait_started(1).await?;
+            assert_eq!(state_of(&store, "b-driver")?, JobState::Running);
+            assert_eq!(state_of(&store, "a-unsupported-0000")?, JobState::Ready);
+
+            drivers.release.send_replace(true);
+            let drained = tokio::time::timeout(WAIT, lane.drain())
+                .await
+                .map_err(ctx("driver run did not finish"))?;
+            assert_eq!(drained, 1);
+            Ok(())
         }
 
         #[tokio::test]

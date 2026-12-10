@@ -279,6 +279,7 @@ impl ConfiguredRollover {
                 &mut probe_owner,
                 &mut receipts,
                 &publication_fence,
+                startup,
             );
             let result = tokio::select! {
                 biased;
@@ -354,6 +355,7 @@ impl ConfiguredRollover {
         probe_owner: &mut Option<RolloverProbeOwner>,
         receipts: &mut mpsc::Receiver<CommitReceiptRequest>,
         publication_fence: &Arc<ClientPublicationFence>,
+        startup: crate::session_listener::InitialOnionDispatch,
     ) -> Result<()> {
         let view = self.journal.current()?;
         let Some(proposal) = self.proposal.clone() else {
@@ -473,6 +475,7 @@ impl ConfiguredRollover {
                 gate,
                 Some(route),
                 publication_fence,
+                startup,
             ),
         ) {
             Ok(publisher) => publisher,

@@ -10,7 +10,8 @@ use bytes::Bytes;
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::methods::NOTIF_EVENT_FRAME;
 use harw_protocol::{
-    FrameEnvelope, NotificationEnvelope, RequestEnvelope, ResponseEnvelope, WireError, WireMessage,
+    FrameEnvelope, NotificationEnvelope, RequestEnvelope, ResponseEnvelope, SessionEvent,
+    SessionFrame, WireError, WireMessage,
 };
 use serde::Serialize;
 use serde_json::Value;

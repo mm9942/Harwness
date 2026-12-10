@@ -265,6 +265,27 @@ impl Registry {
         self.current_policy(device).map(|(binding, _)| binding)
     }
 
+    #[cfg(feature = "owner-placement-hub")]
+    pub(crate) fn owner_provisioning_membership(&self, device: &DeviceId) -> Result<VerifiedUserMembership> {
+        let _reader = self.read_lock().map_err(|error| error.to_string())?.ok_or_else(policy_error)?;
+        let enrolled = self.current_device(device)?;
+        let state = self.load()?;
+        let row = state.bindings.iter()
+            .find(|row| row.revoked_revision.is_none() && row.device == enrolled)
+            .ok_or_else(policy_error)?;
+        if self.current_device(device)? != enrolled {
+            return Err(policy_error());
+        }
+        Ok(VerifiedUserMembership {
+            user_id: row.user.clone(),
+            tenant: enrolled.tenant,
+            device: enrolled.device,
+            node: enrolled.node,
+            key_fingerprint: enrolled.fingerprint,
+            issued_revision: row.issued_revision,
+        })
+    }
+
     fn current_policy(&self, device: &DeviceId) -> Result<(DeviceBinding, DeviceRecord)> {
         self.require_pinned_path()?;
         let registry = DeviceRegistry::new(&self.path);

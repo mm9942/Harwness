@@ -250,7 +250,7 @@ impl ConfiguredPlacementAuthority {
         let (client, ingress) = match (pin.onion_locator, pin.loopback_address) {
             (Some(locator), None) if onion_ingress => (
                 prepare_onion_lookup(directory, &locator, local, hub)?,
-                OwnerProofIngress::EstablishedStreamOnly,
+                OwnerProofIngress::OnionOnly,
             ),
             (Some(_), None) => return Err("Onion owner placement needs [session_listener] onion = true".into()),
             (None, Some(address)) if node_bind.ip().is_loopback() => (

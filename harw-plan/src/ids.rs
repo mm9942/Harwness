@@ -209,7 +209,7 @@ impl PartialEq<String> for PlanId {
 /// let id: TaskId = "task-42".parse().unwrap();
 /// assert_eq!(id.as_str(), "task-42");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, harw_macros::HarwId)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, harw_macros::HarwId)]
 // `infallible` erhaelt den unvalidierten `new(impl Into<String>)`, den der
 // Bestand ueberall benutzt. `try_new` kommt zusaetzlich dazu und weist leere
 // oder nur aus Steuerzeichen bestehende Bezeichner ab — das Derive liefert

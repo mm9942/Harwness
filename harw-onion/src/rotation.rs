@@ -68,7 +68,7 @@ impl LocatorGeneration {
 
 /// A locator with a logical service's generation. This is data, not a pin
 /// or authentication witness. The locator's Debug implementation is redacted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LocatorVersion {
     generation: LocatorGeneration,
     locator: OnionLocator,

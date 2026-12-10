@@ -643,7 +643,7 @@ impl RemoteConnection {
     }
 
     #[cfg(feature = "onion")]
-    pub(crate) fn abort_transport(&self, error: &PortError) {
+    pub(crate) fn abort_transport_with(&self, error: &PortError) {
         self.shared.finish(error);
         self.driver.abort();
     }

@@ -1,5 +1,3 @@
-/root/harw-wt/pr177-delivery/harw-tool-remote/src/workspace.rs:
-
 //! Model-facing aliases for one independently selected read-only workspace.
 
 use std::sync::Arc;
