@@ -61,6 +61,10 @@ import uniffi.harw_mobile_ffi.MobileCloudLibraryScope
 import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.SessionCursor
 
+private const val JsonMimeType = "application/json"
+
+private fun serverProfileImportMimeTypes() = arrayOf(JsonMimeType, "text/plain", "application/octet-stream")
+
 private typealias GatewayLibraryTarget = CloudLibraryTarget<ServerProfile, MobileCloudLibraryScope>
 private typealias GatewayLibraryVisit = CloudLibraryVisit<ServerProfile, MobileCloudLibraryScope>
 
@@ -740,7 +744,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 cloud.installOnionRollover(reviewed)
             }
         }
-        val enrollmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
+        val enrollmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(JsonMimeType)) {
             if (it != null) cloud.exportEnrollment(it)
         }
         val selectedProfileKey = remember(cloudState.profile) { cloudState.profile?.windowKey() }
@@ -1100,15 +1104,15 @@ internal open class MainActivity : HarwLocaleActivity() {
                         (localState.online || cloudState.online || cloudState.sessions.isNotEmpty() || sessionId != null),
                     onBack = { openSettings(SettingsRoute.Hub) },
                     onImport = {
-                        profilePicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                        profilePicker.launch(serverProfileImportMimeTypes())
                     },
                     onRolloverImport = {
-                        rolloverPicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                        rolloverPicker.launch(serverProfileImportMimeTypes())
                     },
                     onRolloverRecovery = {
                         cloud.prepareOnionRolloverRecovery { target ->
                             rolloverRecovery = target
-                            recoveryPicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                            recoveryPicker.launch(serverProfileImportMimeTypes())
                         }
                     },
                     onExport = { enrollmentPicker.launch("harw-device-enrollment.json") },
