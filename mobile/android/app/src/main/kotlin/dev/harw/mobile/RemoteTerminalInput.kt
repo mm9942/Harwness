@@ -1,5 +1,35 @@
 package dev.harw.mobile
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
+/** Local presentation authority; the service's attachment has a separate lifetime. */
+internal class TerminalPresentationOwner {
+    var presenter by mutableStateOf<Any?>(null)
+        private set
+    var focused = false
+        private set
+
+    fun bind(owner: Any) {
+        presenter = owner
+        focused = false
+    }
+
+    fun focus(owner: Any, focused: Boolean): Boolean {
+        if (presenter !== owner || this.focused == focused) return false
+        this.focused = focused
+        return true
+    }
+
+    fun release(owner: Any): Boolean {
+        if (presenter !== owner) return false
+        presenter = null
+        focused = false
+        return true
+    }
+}
+
 internal class RemoteTerminalInputGate<T : Any> {
     class Ticket<T : Any>(val window: T, val epoch: ULong, val lease: ULong)
 

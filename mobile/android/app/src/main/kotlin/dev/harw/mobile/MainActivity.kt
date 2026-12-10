@@ -76,6 +76,8 @@ private typealias GatewayLibraryVisit = CloudLibraryVisit<ServerProfile, MobileC
 
 internal open class MainActivity : HarwLocaleActivity() {
     private val window by viewModels<HarwWindowModel>()
+    private val terminalPresentation = Any()
+    private val terminalService get() = (application as HarwApplication).terminalService
     private var terminalVolumeHandler: ((Int) -> Boolean)? = null
     private val handledVolumeKeys = mutableSetOf<Int>()
 
@@ -220,7 +222,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onPause() {
         handledVolumeKeys.clear()
-        window.retireRemoteTerminal()
+        window.pauseRemoteTerminal(terminalPresentation)
         window.retireOperatorCommands()
         window.discardPreparedCloudFiles()
         cloudLibrary = cloudLibrary.pause()
@@ -230,6 +232,11 @@ internal open class MainActivity : HarwLocaleActivity() {
             hideAssistantDevForActivity()
         }
         super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        window.setTerminalWindowFocus(terminalPresentation, hasFocus && canPrepareRemoteTerminal())
     }
 
     override fun onStop() {
@@ -265,6 +272,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         // A notification is never a source of window-model initial arguments.
         if (dodIntent != null) setIntent(Intent(Intent.ACTION_MAIN))
         super.onCreate(savedInstanceState)
+        if (window.remoteTerminal != null) preparePrivateWindow()
         viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey) ?: false
         viewChosen = savedInstanceState?.getBoolean("home.backend.chosen") == true
         refreshStartupPin()
@@ -309,14 +317,17 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         lifecycleScope.launch {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                combine(snapshotFlow { startupPin == null || startupAuthenticated }, cloud.state) { unlocked, state ->
-                    if (unlocked) PinnedOnionAnchor.of(state) else null
-                }.distinctUntilChanged().collect { anchor ->
-                    if (anchor == null) {
-                        window.retireRemoteTerminal()
+                combine(snapshotFlow { startupPin == null || startupAuthenticated }, cloud.state, terminalService) { unlocked, state, service ->
+                    Triple(unlocked, PinnedOnionAnchor.of(state), service)
+                }.distinctUntilChanged().collect { (unlocked, anchor, service) ->
+                    if (!unlocked || anchor == null) {
+                        window.pauseRemoteTerminal(terminalPresentation)
                         window.retireOperatorCommands()
                     } else cloud.pinnedOnionAccess()?.let {
-                        window.prepareRemoteTerminal(it, ::canPrepareRemoteTerminal)
+                        if (service != null && canPrepareRemoteTerminal()) {
+                            val prepared = window.prepareRemoteTerminal(service, it, terminalPresentation, hasWindowFocus())
+                            if (prepared?.isPresented == true) preparePrivateWindow()
+                        }
                         window.prepareOperatorCommands(it, ::canPrepareRemoteTerminal, commandTemplates)
                     }
                 }
@@ -366,13 +377,14 @@ internal open class MainActivity : HarwLocaleActivity() {
                     } else {
                         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                             val commands = window.operatorCommands
-                            val terminal = window.remoteTerminal
+                            val terminal = window.remoteTerminal?.takeIf { it.isPresentedBy(terminalPresentation) }
                             if (terminal != null) {
                                 RemoteTerminalScreen(
                                     terminal,
+                                    terminalPresentation,
                                     volumeAction = { readTerminalVolumeAction(this@MainActivity, it) },
                                     onVolumeHandler = { terminalVolumeHandler = it },
-                                    onBack = window::closeRemoteTerminal,
+                                    onBack = { window.closeRemoteTerminal(terminalPresentation) },
                                 )
                             } else if (commands == null) {
                                 Workspace()
@@ -422,7 +434,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     private fun closeExternalSurfaces() {
-        window.closeRemoteTerminal()
+        window.closeRemoteTerminal(terminalPresentation)
         window.closeOperatorCommands()
         window.closeCloudFiles()
         cloudLibrary = cloudLibrary.close()
@@ -514,7 +526,8 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onDestroy() {
-        window.retireRemoteTerminal()
+        window.pauseRemoteTerminal(terminalPresentation)
+        if (isFinishing) window.retireRemoteTerminal()
         window.retireOperatorCommands()
         window.discardPreparedCloudFiles()
         cloudLibrary = CloudLibraryNavigation()
@@ -619,8 +632,9 @@ internal open class MainActivity : HarwLocaleActivity() {
         fun openRemoteTerminal() {
             if (viewLocal || !canPrepareRemoteTerminal() || window.newChat != null) return
             val access = cloud.pinnedOnionAccess() ?: return
+            val service = terminalService.value ?: return
             preparePrivateWindow()
-            window.openRemoteTerminal(access, ::canPrepareRemoteTerminal)
+            window.openRemoteTerminal(service, access, terminalPresentation, hasWindowFocus())
         }
         var availableCloudAssistant by remember(cloudEligible, cloudProfile, cloudGeneration) {
             mutableStateOf<CloudAssistantTarget?>(null)
@@ -1677,41 +1691,48 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     var dodRoute by mutableStateOf<DodRoute?>(null)
     var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
         private set
-    var remoteTerminal by mutableStateOf<RemoteTerminalVisit?>(null)
-        private set
-
-    private var preparedTerminal: RemoteTerminalVisit? = null
+    private var preparedTerminal by mutableStateOf<RemoteTerminalVisit?>(null)
+    val remoteTerminal get() = preparedTerminal?.takeIf { it.isPresented }
+    private val terminalWindowKey = savedState.get<String>("terminal.window") ?: UUID.randomUUID().toString().also {
+        savedState["terminal.window"] = it
+    }
     private var lastRemoteTerminal: RemoteTerminalVisit.ResumeTarget? = null
 
-    fun prepareRemoteTerminal(access: PinnedOnionAccess, foreground: () -> Boolean) {
-        if (!access.current() || !foreground()) return
-        if (preparedTerminal?.matches(access.anchor) == true) return
-        retireRemoteTerminal()
-        preparedTerminal = RemoteTerminalVisit(viewModelScope, access, foreground, ::retireRemoteTerminal)
-    }
-
-    fun openRemoteTerminal(access: PinnedOnionAccess, foreground: () -> Boolean) {
-        if (!access.current() || !foreground()) return
-        prepareRemoteTerminal(access, foreground)
-        val visit = preparedTerminal ?: return
-        if (visit.present(lastRemoteTerminal)) {
-            lastRemoteTerminal = null
-            remoteTerminal = visit
+    fun prepareRemoteTerminal(
+        service: RemoteTerminalServiceOwner,
+        access: PinnedOnionAccess,
+        presentation: Any,
+        focused: Boolean,
+    ): RemoteTerminalVisit? {
+        val visit = service.prepare(terminalWindowKey, access) ?: return null
+        if (preparedTerminal !== visit) {
+            retireRemoteTerminal()
+            preparedTerminal = visit
         }
+        visit.resumePresentation(presentation, focused)
+        return visit
     }
 
-    fun closeRemoteTerminal() {
-        val previous = remoteTerminal
-        lastRemoteTerminal = previous?.resumeTarget() ?: lastRemoteTerminal
-        remoteTerminal = null
-        previous?.hide()
+    fun openRemoteTerminal(service: RemoteTerminalServiceOwner, access: PinnedOnionAccess, presentation: Any, focused: Boolean) {
+        val visit = prepareRemoteTerminal(service, access, presentation, focused) ?: return
+        if (!visit.isPresented && visit.present(lastRemoteTerminal)) lastRemoteTerminal = null
     }
+
+    fun closeRemoteTerminal(presentation: Any) {
+        val previous = remoteTerminal?.takeIf { it.isPresentedBy(presentation) } ?: return
+        lastRemoteTerminal = previous.resumeTarget() ?: lastRemoteTerminal
+        previous.hide()
+    }
+
+    fun pauseRemoteTerminal(presentation: Any) = preparedTerminal?.pausePresentation(presentation)
+
+    fun setTerminalWindowFocus(presentation: Any, focused: Boolean) =
+        preparedTerminal?.setWindowFocus(presentation, focused)
 
     fun retireRemoteTerminal() {
         val previous = preparedTerminal
-        lastRemoteTerminal = remoteTerminal?.resumeTarget() ?: lastRemoteTerminal
+        lastRemoteTerminal = previous?.resumeTarget() ?: lastRemoteTerminal
         preparedTerminal = null
-        remoteTerminal = null
         previous?.close()
     }
 
@@ -1786,7 +1807,6 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         val text: String, val owner: ChatFileOwner, val images: List<DraftImage>,
     )
     override fun onCleared() {
-        retireRemoteTerminal()
         retireOperatorCommands()
         closeCloudFiles()
         chatFileRequests.discardWhere { true }
@@ -1913,7 +1933,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         dodRoute = null
         closeCloudFiles()
         closeOperatorCommands()
-        closeRemoteTerminal()
+        retireRemoteTerminal()
     }
 
     fun observeSessionReset(epoch: Long): Boolean {

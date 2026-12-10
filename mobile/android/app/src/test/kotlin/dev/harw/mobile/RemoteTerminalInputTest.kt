@@ -5,6 +5,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteTerminalInputTest {
+    @Test fun rotatedPresenterDoesNotInheritTheWriterOrLoseItToALatePause() {
+        val presentation = TerminalPresentationOwner()
+        val input = RemoteTerminalInputGate<Any>()
+        val oldActivity = Any()
+        val newActivity = Any()
+        val sameTerminal = Any()
+
+        presentation.bind(oldActivity)
+        assertTrue(presentation.focus(oldActivity, true))
+        val oldTicket = input.focus(sameTerminal, 7uL, 10uL)
+        assertTrue(input.displayed(oldTicket))
+
+        assertTrue(presentation.release(oldActivity))
+        input.clear(oldTicket)
+        presentation.bind(newActivity)
+        assertFalse(presentation.focused)
+        assertFalse(presentation.focus(oldActivity, true))
+        assertTrue(presentation.focus(newActivity, true))
+        val nextTicket = input.focus(sameTerminal, 7uL, 11uL)
+
+        assertFalse(presentation.release(oldActivity))
+        assertSame(newActivity, presentation.presenter)
+        assertFalse(input.displayed(oldTicket))
+        assertFalse(input.permits(nextTicket))
+        assertTrue(input.displayed(nextTicket))
+        assertTrue(input.permits(nextTicket))
+    }
+
     @Test fun anImeRebindDiscardsTheOldCompositionAndRejectsLateClose() {
         val sessions = TerminalImeSessions()
         val old = sessions.bind()

@@ -2081,7 +2081,8 @@ internal class HarwConnection(private val context: Context, private val localBac
             target.profile.ownerStatusHub != null && now.profile == target.profile &&
             now.deviceNodeId == target.deviceNodeId && now.generation == target.generation &&
             gate.generation == target.generation && now.sessionResetEpoch == target.resetEpoch &&
-            chat?.generation == target.generation && chat?.snapshot?.online == true
+            chat?.generation == target.generation && chat?.snapshot?.online == true &&
+            core?.canReadFencedOwnerStatus(target.profile, target.sessionId) == true
     }
 
     /** An explicit specialist read, with no local, direct IP or V1 fallback. */

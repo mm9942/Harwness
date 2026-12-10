@@ -8,6 +8,36 @@ use super::{MobileCore, MobileError, ServerProfile};
 
 #[uniffi::export]
 impl MobileCore {
+    /// Local availability for offering an explicit read in the current chat.
+    /// This does not open a transport or start Tor.
+    pub fn can_read_fenced_owner_status(&self, expected: ServerProfile, session_id: String) -> bool {
+        #[cfg(feature = "onion")]
+        {
+            let Ok(session) = parse_session_id(session_id) else {
+                return false;
+            };
+            let profile = {
+                let state = self.shared.state();
+                let Some(profile) = state.profile.as_ref().filter(|profile| profile.profile == expected) else {
+                    return false;
+                };
+                if profile.onion.is_none()
+                    || profile.owner_status_hub.is_none()
+                    || !state.active().is_ok_and(|link| current(&state, &link, profile, &session))
+                {
+                    return false;
+                }
+                profile.clone()
+            };
+            self.require_owner_status_route(&profile).is_ok()
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected, session_id);
+            false
+        }
+    }
+
     /// Read coarse status once following an explicit user request. Require the
     /// exact current saved pair and the open Onion session before using Tor.
     /// No V1, direct, ordinary RPC, or background retry fallback.
@@ -19,12 +49,7 @@ impl MobileCore {
         #[cfg(feature = "onion")]
         {
             let profile = ValidatedProfile::new(expected)?;
-            #[cfg(all(unix, feature = "android-vpn"))]
-            if self.shared.dialer.managed_for(&profile, &self.local).is_some() {
-                return Err(MobileError::Denied {
-                    detail: "Owner status is unavailable on the managed client route".into(),
-                });
-            }
+            self.require_owner_status_route(&profile)?;
             let session = parse_session_id(session_id)?;
             let hub = profile.owner_status_hub.clone().ok_or_else(not_configured)?;
             let owner = profile.onion.as_ref().ok_or_else(not_configured)?.clone();
@@ -123,6 +148,28 @@ impl MobileCore {
             let _ = (expected, session_id);
             Err(MobileError::Denied { detail: "Owner status requires Tor support".into() })
         }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl MobileCore {
+    fn require_owner_status_route(&self, profile: &ValidatedProfile) -> Result<(), MobileError> {
+        #[cfg(all(unix, feature = "android-vpn"))]
+        {
+            if self.shared.dialer.managed_for(profile, &self.local).is_some() {
+                return Err(MobileError::Denied {
+                    detail: "Owner status is unavailable on the managed client route".into(),
+                });
+            }
+            if crate::android_vpn_jni::hub_is_held() {
+                return Err(MobileError::Denied {
+                    detail: "Owner status is unavailable on the protected VPN route".into(),
+                });
+            }
+        }
+        #[cfg(not(all(unix, feature = "android-vpn")))]
+        let _ = profile;
+        Ok(())
     }
 }
 

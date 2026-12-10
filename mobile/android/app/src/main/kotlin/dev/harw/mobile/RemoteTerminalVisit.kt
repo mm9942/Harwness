@@ -45,24 +45,55 @@ private fun MobileTerminalStatus.terminalTarget() = RemoteTerminalVisit.Terminal
     nodeId, account, profile, terminalId, requestId, writerEpoch,
 )
 
-/** Foreground terminal directory and up to four displayed client windows. */
+/** Terminal attachments owned by the connection service, independently of their views. */
+internal class RemoteTerminalServiceOwner(private val scope: CoroutineScope) {
+    private val visits = mutableMapOf<String, RemoteTerminalVisit>()
+    private var closed = false
+
+    fun prepare(window: String, access: PinnedOnionAccess): RemoteTerminalVisit? {
+        if (closed || !access.current()) return null
+        visits[window]?.let { previous ->
+            if (previous.matches(access.anchor)) return previous
+            previous.close()
+        }
+        val visit = RemoteTerminalVisit(scope, access) { retired ->
+            if (visits[window] === retired) visits.remove(window)
+        }
+        return visit.takeUnless { it.isClosed }?.also { visits[window] = it }
+    }
+
+    fun retireVisits() {
+        visits.values.toList().forEach(RemoteTerminalVisit::close)
+    }
+
+    fun close() {
+        closed = true
+        retireVisits()
+    }
+}
+
+/** Terminal directory and up to four attached client windows. */
 internal class RemoteTerminalVisit(
     parent: CoroutineScope,
     private val access: PinnedOnionAccess,
-    private val foreground: () -> Boolean,
-    private val exit: () -> Unit,
+    private val onClosed: (RemoteTerminalVisit) -> Unit,
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
     private val known = mutableListOf<Source>()
     private val input = RemoteTerminalInputGate<Tab>()
-    private var closed = false
-    private var presenting = false
+    var isClosed by mutableStateOf(false)
+        private set
+    private var presenting by mutableStateOf(false)
+    private val presentation = TerminalPresentationOwner()
+    val isPresented get() = presenting && !isClosed
+    fun isPresentedBy(owner: Any) = presentation.presenter === owner && visible()
     private var nextTab = 0
     private var navigationEpoch = 0L
     private var pendingOperation: Job? = null
     private var pendingOperationId: Any? = null
     private var selected by mutableStateOf<Source?>(null)
     private var resumeTarget: ResumeTarget? = null
+    private var closedTarget: ResumeTarget? = null
     private var resumeRetries = 0
     private var resumeRetry: Job? = null
     private var replacementAttempt: ResumeTarget? = null
@@ -230,7 +261,7 @@ internal class RemoteTerminalVisit(
 
     init {
         scope.launch {
-            access.states.collect { if (!access.current() && !closed) exit() }
+            access.states.collect { if (!access.current()) close() }
         }
         scope.launch {
             access.pinChanges.collect {
@@ -240,12 +271,7 @@ internal class RemoteTerminalVisit(
                     if (authorized()) {
                         pins = available
                         removeClosedTabs()
-                        if (selected == null) {
-                            val resumePin = available.firstOrNull { it.chatgptGatewayScope() == resumeTarget?.sourceScope }
-                            (resumePin ?: available.firstOrNull())?.let {
-                                selectSource(it, continuingResume = resumePin != null)
-                            }
-                        }
+                        prepareFirstSource()
                     }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
@@ -255,18 +281,52 @@ internal class RemoteTerminalVisit(
         }
     }
 
-    private fun authorized() = !closed && foreground() && access.current()
-    private fun visible() = presenting && authorized()
+    private fun authorized() = !isClosed && access.current()
+    private fun foreground() = presentation.presenter != null && authorized()
+    private fun visible() = presenting && foreground()
     private fun pinnedSourceCurrent(source: Source) =
-        !closed && foreground() && !source.retired && access.current(source.pin)
+        !isClosed && !source.retired && access.current(source.pin)
     private fun live(source: Source) = pinnedSourceCurrent(source) && source.native.isCurrent()
     private fun selectedCurrent(source: Source) = selected === source && live(source)
-    private fun current(source: Source) = presenting && selectedCurrent(source)
+    private fun current(source: Source) = visible() && selectedCurrent(source)
 
     fun matches(anchor: PinnedOnionAnchor) = authorized() && access.anchor == anchor
 
+    private fun prepareFirstSource() {
+        if (!foreground() || selected != null) return
+        val resumePin = pins.firstOrNull { it.chatgptGatewayScope() == resumeTarget?.sourceScope }
+        (resumePin ?: pins.firstOrNull())?.let { selectSource(it, continuingResume = resumePin != null) }
+    }
+
+    fun resumePresentation(owner: Any, focused: Boolean) {
+        if (!authorized()) return
+        if (presentation.presenter !== owner) {
+            presentation.presenter?.let(::pausePresentation)
+            presentation.bind(owner)
+            prepareFirstSource()
+            if (resumeTarget != null && !busy) resumeFromDirectory()
+        }
+        setWindowFocus(owner, focused)
+    }
+
+    fun setWindowFocus(owner: Any, focused: Boolean) {
+        if (!presentation.focus(owner, focused)) return
+        if (focused && visible()) active?.let(::bindWriter) else blur()
+    }
+
+    fun pausePresentation(owner: Any) {
+        if (!presentation.release(owner)) return
+        navigationEpoch++
+        blur()
+        cancelOperation()
+        resumeRetry?.cancel()
+        resumeRetry = null
+        dismissOpen()
+        dismissEnd()
+    }
+
     fun present(target: ResumeTarget?): Boolean {
-        if (!authorized()) return false
+        if (!foreground()) return false
         presenting = true
         cancelResume()
         resumeTarget = target?.takeIf {
@@ -282,7 +342,7 @@ internal class RemoteTerminalVisit(
     }
 
     fun resumeTarget(): ResumeTarget? =
-        resumeTarget ?: (active ?: tabs.lastOrNull { it.window != null } ?: tabs.lastOrNull())?.let(::captureResume)
+        resumeTarget ?: closedTarget ?: (active ?: tabs.lastOrNull { it.window != null } ?: tabs.lastOrNull())?.let(::captureResume)
 
     private fun recoverable(tab: Tab): Boolean =
         tab.window == null && tab.status.phase == MobileTerminalPhase.UNKNOWN && access.current(tab.source.pin)
@@ -404,7 +464,7 @@ internal class RemoteTerminalVisit(
     fun selectSource(pin: ServerProfile) = selectSource(pin, continuingResume = false)
 
     private fun selectSource(pin: ServerProfile, continuingResume: Boolean) {
-        if (!authorized() || busy || pins.none { it === pin } || !access.current(pin)) return
+        if (!foreground() || busy || pins.none { it === pin } || !access.current(pin)) return
         if (!continuingResume) cancelResume()
         moveToSources()
         clearDirectory()
@@ -422,7 +482,7 @@ internal class RemoteTerminalVisit(
                     known.add(source)
                     source.scope.launch {
                         native.awaitRetired()
-                        if (!closed) retire(source)
+                        if (!isClosed) retire(source)
                     }
                 }
             }
@@ -449,7 +509,7 @@ internal class RemoteTerminalVisit(
 
     fun refresh() {
         val source = selected ?: return
-        if (!selectedCurrent(source) || busy) return
+        if (!foreground() || !selectedCurrent(source) || busy) return
         resumeRetry?.cancel()
         resumeRetry = null
         clearDirectory()
@@ -857,6 +917,11 @@ internal class RemoteTerminalVisit(
         blur()
         active = tab
         removeClosedTabs()
+        bindWriter(tab)
+    }
+
+    private fun bindWriter(tab: Tab) {
+        if (!presentation.focused) return
         if (!live(tab.source) || tab.status.phase != MobileTerminalPhase.ATTACHED) return
         val epoch = tab.status.writerEpoch
         val lease = tab.window?.focusWriter(epoch) ?: return
@@ -865,7 +930,7 @@ internal class RemoteTerminalVisit(
 
     fun displayed(ticket: RemoteTerminalInputGate.Ticket<Tab>, exact: MobileTerminalStatus) {
         val tab = ticket.window
-        if (writer !== ticket || active !== tab || !live(tab.source) ||
+        if (!visible() || !presentation.focused || writer !== ticket || active !== tab || !live(tab.source) ||
             !tab.receiptTarget.matches(exact) || !tab.receiptTarget.matches(tab.status) ||
             exact.phase != MobileTerminalPhase.ATTACHED || tab.status.phase != MobileTerminalPhase.ATTACHED
         ) return
@@ -981,7 +1046,7 @@ internal class RemoteTerminalVisit(
     }
 
     fun canRead(tab: Tab): Boolean =
-        active === tab && live(tab.source) && tab.window?.canReadScreen() == true
+        visible() && active === tab && live(tab.source) && tab.window?.canReadScreen() == true
 
     fun canReadSelection(ticket: RemoteTerminalInputGate.Ticket<Tab>?, screen: Screen): Boolean =
         ticket != null && permits(ticket) &&
@@ -996,7 +1061,7 @@ internal class RemoteTerminalVisit(
 
     // The Rust writer checks the native source lifetime and exact lease before queueing.
     private fun permits(ticket: RemoteTerminalInputGate.Ticket<Tab>) =
-        presenting && active === ticket.window && writer === ticket && inputReady &&
+        visible() && presentation.focused && active === ticket.window && writer === ticket && inputReady &&
             input.permits(ticket) && pinnedSourceCurrent(ticket.window.source)
 
     private fun blur() {
@@ -1015,13 +1080,13 @@ internal class RemoteTerminalVisit(
     }
 
     fun detach(tab: Tab) {
-        if (active !== tab || !live(tab.source)) return
+        if (!visible() || active !== tab || !live(tab.source)) return
         if (tab.window?.detachTerminal() == true) blur()
         else tab.notice = "Detach is busy. Wait before requesting it again."
     }
 
     fun disconnect(tab: Tab) {
-        if (tabs.none { it === tab }) return
+        if (!visible() || tabs.none { it === tab }) return
         if (active === tab) showSources()
         scrub(tab)
         tabs = tabs.filterNot { it === tab }
@@ -1068,9 +1133,9 @@ internal class RemoteTerminalVisit(
         val waitingOnDirectory = pendingReplacement?.takeIf {
             wasSelected && activeTab == null && it.directorySource === source &&
                 it.view == navigationEpoch && resumeTarget === it.target &&
-                !closed && presenting && (!access.current() || access.current(it.pin))
+                isPresented && (!access.current() || access.current(it.pin))
         }
-        val target = if (!closed && presenting && (wasSelected || activeTab != null) &&
+        val target = if (isPresented && (wasSelected || activeTab != null) &&
             (!access.current() || access.current(source.pin))
         ) {
             resumeTarget?.takeIf { it.sourceScope == source.pin.chatgptGatewayScope() }
@@ -1134,12 +1199,15 @@ internal class RemoteTerminalVisit(
     }
 
     fun close() {
-        if (closed) return
-        closed = true
+        if (isClosed) return
+        closedTarget = resumeTarget()
+        isClosed = true
+        presentation.presenter?.let(presentation::release)
         showSources()
         known.toList().forEach(::retire)
         tabs = emptyList()
         scope.cancel()
+        onClosed(this)
     }
 }
 

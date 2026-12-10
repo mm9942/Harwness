@@ -791,6 +791,7 @@ async fn network_available_is_noop_when_connected() -> TestResult {
 }
 
 const ONION_VECTOR: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443";
+const HUB_ONION_VECTOR: &str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
 
 fn host_profile(onion: Option<&str>) -> Result<ServerProfile, MobileError> {
     let enrollment = generate_identity("Host".into())?.enrollment;
@@ -825,17 +826,16 @@ fn onion_profile_round_trips_lowercased_and_none_is_omitted() -> TestResult {
 
 #[test]
 fn imported_owner_status_hub_preserves_both_addresses_and_requires_independent_pins() -> TestResult {
-    const HUB_ONION: &str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
     let hub = generate_identity("Status Hub".into())?.enrollment;
     let mut profile = host_profile(Some(ONION_VECTOR))?;
     profile.owner_status_hub = Some(OwnerStatusHubPin {
         node_id: hub.node_id,
         public_key_hex: hub.public_key_hex,
-        onion: HUB_ONION.to_owned(),
+        onion: HUB_ONION_VECTOR.to_owned(),
     });
     let parsed = parse_server_profile(profile_json(&profile))?;
     assert_eq!(parsed.onion.as_deref(), Some(ONION_VECTOR));
-    assert_eq!(parsed.owner_status_hub.as_ref().map(|pin| pin.onion.as_str()), Some(HUB_ONION));
+    assert_eq!(parsed.owner_status_hub.as_ref().map(|pin| pin.onion.as_str()), Some(HUB_ONION_VECTOR));
     assert_eq!(parsed, profile);
 
     let mut invalid = profile_json(&profile).parse::<serde_json::Value>()?;
@@ -850,6 +850,29 @@ fn imported_owner_status_hub_preserves_both_addresses_and_requires_independent_p
     }
     invalid["onion"] = serde_json::Value::Null;
     assert!(matches!(parse_server_profile(invalid.to_string()), Err(MobileError::InvalidProfile { .. })));
+    Ok(())
+}
+
+#[cfg(feature = "onion")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_status_offer_requires_an_onion_attachment_even_with_both_pins() -> TestResult {
+    let fixture = HostFixture::start().await?;
+    let core = &fixture.core;
+    let hub = generate_identity("Status Hub".into())?.enrollment;
+    let mut profile = fixture.profile.clone();
+    profile.onion = Some(ONION_VECTOR.to_owned());
+    profile.owner_status_hub = Some(OwnerStatusHubPin {
+        node_id: hub.node_id,
+        public_key_hex: hub.public_key_hex,
+        onion: HUB_ONION_VECTOR.to_owned(),
+    });
+    core.set_profile_route_preference(profile.clone(), RoutePreference::Direct)?;
+    core.connect(profile.clone())?;
+    let session = core.create_session(None)?.session_id;
+    core.open_session(session.clone())?;
+    wait_for(core, &session, |view| view.online).await?;
+
+    assert!(!core.can_read_fenced_owner_status(profile, session));
     Ok(())
 }
 
