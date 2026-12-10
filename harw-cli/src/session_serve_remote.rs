@@ -1725,6 +1725,24 @@ mod tests {
         let remote = config.remote_dir();
         private_dir(&remote)?;
         enroll(&config, &phone, &tenant)?;
+        let hub_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let hub_addr = hub_listener.local_addr()?;
+        let phone_key = harw_node_transport::node_key_fingerprint(&phone.identity.public_key)
+            .ok_or("fixture phone key")?;
+        fixture_key(&remote.join("user-device-membership-v1.lock"), b"")?;
+        fixture_key(
+            &remote.join("user-device-membership-v1.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "revision": 1,
+                "bindings": [{
+                    "user": "u_10000000000000000000000000000000",
+                    "device": {"device": "dev-test-1", "node": phone.id, "tenant": tenant, "fingerprint": phone_key},
+                    "issued_revision": 1,
+                    "revoked_revision": null
+                }]
+            }))?,
+        )?;
 
         let hex_key = |identity: &NodeIdentity| -> String {
             identity
@@ -1746,7 +1764,7 @@ mod tests {
         )?;
         config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
         let pin = format!(
-            "loopback_address = \"127.0.0.1:9\"\nnode_id = \"{}\"\npublic_key_hex = \"{}\"\n\
+            "loopback_address = \"{hub_addr}\"\nnode_id = \"{}\"\npublic_key_hex = \"{}\"\n\
              owner_epoch = 1\nprocess_public_key_hex = \"{}\"\n\
              [[report_assignments]]\ntenant = \"{}\"\nsession = \"fixture-session\"\ngeneration = 1\n",
             hub.id,
@@ -1801,7 +1819,23 @@ mod tests {
                 .any(|name| name == features::DIRECT_OWNER_STATUS_FENCED_V1)
         );
         assert!(current.pending_owner_reporter.is_some());
-        drop(phone_connection);
+        let status_session = RemotePort::new(phone_connection)
+            .create(CreateParams::default())
+            .await?
+            .session_id;
+        read_fixture_owner_status(
+            root,
+            hub_listener,
+            current.addr(),
+            &gateway,
+            &hub,
+            &phone,
+            &process,
+            &tenant,
+            &status_session,
+            phone_key,
+        )
+        .await?;
         current.shutdown().await;
 
         let stale = start().await?;
@@ -1866,6 +1900,174 @@ mod tests {
         drop(frames);
         drop(phone_port);
         stale.shutdown().await;
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    async fn read_fixture_owner_status(
+        root: &Path,
+        listener: TcpListener,
+        owner_addr: SocketAddr,
+        owner: &TestNode,
+        hub: &TestNode,
+        phone: &TestNode,
+        process: &TestNode,
+        tenant: &TenantId,
+        session: &SessionId,
+        phone_key: [u8; 32],
+    ) -> TestResult {
+        use harw_cloud_gateway::owner_direct_link::{ConfiguredOwnerDirectLink, OwnerDirectLinks};
+        use harw_cloud_gateway::owner_directory::{InitialOwner, OwnerDirectory};
+        use harw_cloud_gateway::owner_ingress::{
+            GrantFuture, HubSessionGrants, HubTransportIngress,
+        };
+        use harw_cloud_gateway::owner_liveness::HubOwnerRoutes;
+        use harw_cloud_gateway::owner_placement::OwnerPlacementLookupClient;
+        use harw_cloud_gateway::owner_placement_listener::serve_owner_placement_listener;
+        use harw_cloud_gateway::owner_process_proof::{
+            DestinationProcessKeyPin, OwnerProcessTrustSet,
+        };
+        use harw_cloud_gateway::owner_proof_exchange::PinnedOwnerPlacementProofExchange;
+        use harw_cloud_gateway::route_admission::{AttachKind, CallerGrant};
+        use harw_node_transport::{
+            AuthenticatedPeer, ClientOptions, NodeTransportServer, ServerOptions,
+        };
+        use harw_session_remote::OwnerStatusDevice;
+        use std::num::NonZeroU64;
+
+        struct ExactGrant {
+            grant: CallerGrant,
+            key: [u8; 32],
+        }
+        impl HubSessionGrants for ExactGrant {
+            fn resolve<'a>(
+                &'a self,
+                _: &'a AuthenticatedPeer,
+                _: &'a str,
+                _: AttachKind,
+            ) -> GrantFuture<'a> {
+                Box::pin(async { None })
+            }
+            fn resolve_direct_observe<'a>(
+                &'a self,
+                peer: &'a AuthenticatedPeer,
+                key: [u8; 32],
+                session: &'a str,
+            ) -> GrantFuture<'a> {
+                Box::pin(async move {
+                    (peer.node_id.as_str() == self.grant.authenticated_node
+                        && key == self.key
+                        && session == self.grant.session_id)
+                        .then(|| self.grant.clone())
+                })
+            }
+        }
+
+        let directory = OwnerDirectory::provision(&root.join("fixture-owners"))?;
+        let epoch = NonZeroU64::MIN;
+        let owner_instance = "fixture-owner";
+        let placement = directory.assign_initial(InitialOwner {
+            tenant: tenant.as_str(),
+            session_id: session.as_str(),
+            node_id: owner.id.as_str(),
+            host_instance: owner_instance,
+            owner_epoch: epoch.get(),
+        })?;
+        let enrolled_owner = owner.id.clone();
+        let routes = HubOwnerRoutes::new(directory, move |node: &str| {
+            (node == enrolled_owner.as_str()).then_some(epoch)
+        });
+        let grant = ExactGrant {
+            grant: CallerGrant {
+                tenant: tenant.as_str().into(),
+                device_id: "dev-test-1".into(),
+                authenticated_node: phone.id.as_str().into(),
+                policy_revision: 1,
+                session_id: session.as_str().into(),
+                may_observe: true,
+                may_control: false,
+            },
+            key: phone_key,
+        };
+        let trust = OwnerProcessTrustSet::new(vec![DestinationProcessKeyPin::new(
+            owner.id.as_str(),
+            owner_instance,
+            epoch,
+            &process.identity.public_key,
+            &owner.identity.public_key,
+        )?])?;
+        let links = OwnerDirectLinks::new(vec![ConfiguredOwnerDirectLink::new(
+            owner_addr,
+            owner.identity.clone(),
+        )?])?;
+        let ingress = Arc::new(
+            HubTransportIngress::new(routes, grant)
+                .with_owner_process_trust(trust)
+                .with_owner_direct_links(links),
+        );
+        let mut peers = pinned(&phone.identity)?;
+        peers.pin_identity(&owner.identity)?;
+        let transport = NodeTransportServer::new(
+            hub.local.clone(),
+            Arc::new(TranscriptWrappedVerifier::new(peers)),
+            ServerOptions::default(),
+        )?;
+        let exchange = Arc::new(PinnedOwnerPlacementProofExchange::new(hub.local.clone()));
+        let hub_addr = listener.local_addr()?;
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            serve_owner_placement_listener(&transport, listener, ingress, Some(exchange), async {
+                let _ = shutdown.await;
+            })
+            .await
+        });
+
+        OwnerPlacementLookupClient::new_loopback(
+            hub_addr,
+            owner.local.clone(),
+            hub.identity.clone(),
+        )?
+        .publish_owner_report_once(&placement, || async { true })
+        .await
+        .map_err(|error| format!("fixture owner report: {error}"))?;
+        let device = OwnerStatusDevice::from_enrolled_node(&phone.local)?;
+        let owner_verifier = TranscriptWrappedVerifier::new(pinned(&owner.identity)?);
+        let hub_verifier = TranscriptWrappedVerifier::new(pinned(&hub.identity)?);
+        let mut owner_link = device
+            .connect_owner(
+                NodeEndpoint {
+                    addr: owner_addr,
+                    expected_node: owner.id.clone(),
+                },
+                &owner_verifier,
+                ConnectOptions::new("fixture status"),
+            )
+            .await
+            .map_err(|error| format!("fixture owner connection: {error}"))?;
+        let mut hub_link = device
+            .connect_hub(
+                NodeEndpoint {
+                    addr: hub_addr,
+                    expected_node: hub.id.clone(),
+                },
+                &hub_verifier,
+                &ClientOptions::default(),
+            )
+            .await?;
+        let reservation = owner_link
+            .reserve(session.clone())
+            .await
+            .map_err(|error| format!("fixture reservation: {error}"))?;
+        let status = reservation
+            .read(&mut hub_link)
+            .await
+            .map_err(|error| format!("fixture status read: {error}"))?;
+        assert_eq!(
+            status,
+            harw_protocol::session_wire::OwnerObservationStatus::Idle
+        );
+        let _ = stop.send(());
+        task.await??;
         Ok(())
     }
 
