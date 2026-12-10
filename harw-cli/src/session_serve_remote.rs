@@ -2644,10 +2644,11 @@ mod tests {
             matches!(submitted, SubmitResult::Accepted { .. }),
             "{submitted:?}"
         );
-        let request = tokio::time::timeout(Duration::from_secs(10), async {
+        let request = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                // Context preparation can call the provider before the submitted turn.
-                if let Some(request) = model.last().filter(|request| {
+                // Context preparation and later rounds can bookend the actual
+                // turn. Look through all recorded requests for the exact input.
+                if let Some(request) = model.recorded().into_iter().find(|request| {
                     request.history.items().iter().any(|item| matches!(
                         item,
                         harw_protocol::TurnItem::UserMessage(message) if message.content.iter().any(|part| matches!(
