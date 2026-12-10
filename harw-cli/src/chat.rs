@@ -328,7 +328,13 @@ pub fn run_chat(
                 }),
                 fixed_agent: None,
             };
-            if config.harness.tools.plan.persist {
+            if config.harness.tools.plan.enabled
+                && config.harness.tools.plan.persist
+                && assembly
+                    .sandbox()
+                    .permissions()
+                    .contains(harw_authority::Permission::ExecuteProcess)
+            {
                 let launcher = crate::chat_work_driver::launcher(
                     &home,
                     harw_home::active_profile_name(&home),
