@@ -201,6 +201,26 @@ impl ApprovalBackend for DurableApprovals {
         self.store.find_session(&id).map_err(storage)
     }
 
+    fn is_pending_hosted_turn(
+        &self,
+        session: &SessionId,
+        request: &ApprovalId,
+    ) -> Result<bool, HostError> {
+        let id = item_id(request)?;
+        if self.store.resolution(session, &id).map_err(storage)?.is_some() {
+            return Ok(false);
+        }
+        if self.store.is_hosted_turn(session, &id).map_err(storage)? {
+            return Ok(true);
+        }
+        // The old driver stored the actual tool call ID and generated a
+        // separate wire WorkId. Independently issued approvals store the
+        // wire WorkId as their call ID. Keep those resolvable on restart.
+        let record = self.store.pending(session, &id).map_err(storage)?;
+        let wire = self.load_request(session, &id)?;
+        Ok(record.call_id.as_str() != wire.work_id.as_str())
+    }
+
     fn resolve(
         &self,
         request: &ApprovalId,

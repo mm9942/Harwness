@@ -168,8 +168,8 @@ mod tests {
         assert!(collect_parent_messages(&mut app));
         assert_eq!(app.cells_len(), cells_before + 1, "eine Zeile im Verlauf");
         assert!(!collect_parent_messages(&mut app), "nur einmal zugestellt");
-        assert!(take_auto_turn(&mut app));
-        assert!(!take_auto_turn(&mut app));
+        assert!(take_auto_turn(&mut app).is_some());
+        assert!(take_auto_turn(&mut app).is_none());
         let notices = comms.pending_results(&root);
         assert!(notices[0].body().contains("3 von 5 Dateien"));
         // Runde 6, Teil C: die Meldung steht als Agenten-Eintrag im Export.
@@ -220,7 +220,7 @@ mod tests {
         comms.close_journal(&child);
         assert!(collect_parent_messages(&mut app));
         assert!(
-            !take_auto_turn(&mut app),
+            take_auto_turn(&mut app).is_none(),
             "veraltete Meldung löst keinen Auto-Turn aus"
         );
         let lines = app.cells.last().unwrap().display_lines(100, app.theme);

@@ -1106,8 +1106,9 @@ mod tests {
 
         let frames = replay(&source, &session(), 0, 0, 100)?;
         assert_eq!(durables(&frames), vec![1, 3, 4]);
+        // Backward pagination uses the canonical suffix after the rewrite.
         let older = history_before(&source, &session(), 0, 3, 10)?;
-        assert_eq!(durables(&older), vec![1, 3]);
+        assert_eq!(durables(&older), vec![3]);
         Ok(())
     }
 

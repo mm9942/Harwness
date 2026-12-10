@@ -463,6 +463,46 @@ impl ApprovalStore {
         outcome.and(unlock)
     }
 
+    /// Marks an exact pending request as waiting on an in-process hosted turn.
+    /// Call before making its wire payload available for attachment replay.
+    pub fn mark_hosted_turn(&self, session: &SessionId, request: &ItemId) -> SessionStoreResult<()> {
+        let path = self.pending_path(session, request)?;
+        let directory = path.parent().ok_or_else(|| {
+            SessionStoreError::Io(std::io::Error::other("approval path has no parent"))
+        })?;
+        let lock = self.lock_session(session)?;
+        let outcome = (|| {
+            self.pending(session, request)?;
+            let mut record: serde_json::Value = serde_json::from_slice(&read_pending(&path)?)?;
+            let fields = record.as_object_mut().ok_or_else(|| SessionStoreError::ApprovalCorrupt {
+                session: session.clone(),
+                request: request.clone(),
+                detail: "pending approval is not an object".into(),
+            })?;
+            if fields.get("hosted_turn") != Some(&serde_json::Value::Bool(true)) {
+                fields.insert("hosted_turn".to_owned(), serde_json::Value::Bool(true));
+                Self::persist_payload(&path, directory, &record)?;
+            }
+            Ok(())
+        })();
+        let unlock = FileExt::unlock(&lock).map_err(SessionStoreError::Io);
+        outcome.and(unlock)
+    }
+
+    /// Whether this request was issued for a live hosted turn. Legacy rows
+    /// have no such marker and retain their existing approval behavior.
+    pub fn is_hosted_turn(&self, session: &SessionId, request: &ItemId) -> SessionStoreResult<bool> {
+        #[derive(Deserialize)]
+        struct Origin {
+            #[serde(default)]
+            hosted_turn: bool,
+        }
+
+        let path = self.pending_path(session, request)?;
+        let origin: Origin = serde_json::from_slice(&read_pending(&path)?)?;
+        Ok(origin.hosted_turn)
+    }
+
     fn persist_payload(
         path: &Path,
         directory: &Path,
