@@ -555,6 +555,31 @@ impl RecordStore {
         Ok(epoch)
     }
 
+    /// Run one maintenance operation while a competing host startup is excluded.
+    /// The caller still needs to stop the previous owner and verify live membership.
+    /// A legacy store receives the same private epoch lock used by normal startup.
+    ///
+    /// # Errors
+    /// Refuses lock contention, a replaced store directory, or a stale epoch.
+    pub fn with_owner_provisioning_epoch<T>(
+        &self,
+        expected: NonZeroU64,
+        effect: impl FnOnce() -> T,
+    ) -> Result<T, HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&dir, true, |file| file.try_lock().map_err(io::Error::other))?;
+        let original = dir.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino())
+            || Self::epoch_at(&dir)? != Some(expected.get())
+        {
+            return Err(HostError::Denied("selected owner provisioning epoch changed".into()));
+        }
+        Ok(effect())
+    }
+
     /// Every readable record, sorted by `created_at`, then id. A missing
     /// directory is an empty store; a corrupt file is skipped with a warning
     /// so one bad record does not hide all others.
@@ -1021,6 +1046,16 @@ mod tests {
         assert_eq!(check(key)?.get(), 42);
         assert!(!store.root().join(EPOCH_LOCK).exists());
         assert!(check([8; 32]).is_err());
+        let epoch = check(key)?;
+        store.with_owner_provisioning_epoch(epoch, || {
+            let competing_store = RecordStore::new(dir.path());
+            let competing_dir = competing_store.epoch_directory()?;
+            assert!(RecordStore::lock_epoch(&competing_dir, true, |file| {
+                file.try_lock().map_err(io::Error::other)
+            }).is_err());
+            Ok::<_, io::Error>(())
+        })??;
+        assert_eq!(check(key)?, epoch);
 
         let mut wrong_actor = row.clone();
         let request = wrong_actor.creator_execution.as_mut().ok_or("test fixture lacks approval actor")?;
@@ -1029,6 +1064,7 @@ mod tests {
         assert!(check(key).is_err());
 
         assert_eq!(store.next_epoch()?, 43);
+        assert!(store.with_owner_provisioning_epoch(epoch, || ()).is_err());
         store.save(&row)?;
         assert!(check(key).is_err());
         row.host_epoch = 43;

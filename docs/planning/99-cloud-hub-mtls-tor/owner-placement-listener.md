@@ -64,9 +64,9 @@ As the Owner profile's operator, run `harw gateway owner-hub-prepare-session
 `version` (1), `profile`, `device`, `session`, `owner_node`, `owner_instance`,
 `owner_directory`, `netsec_socket`, and `netsec_peer_uid`. The command checks
 the exact stored creator, live enrollment and membership, and the pinned
-NetSec epoch. It creates an initial assignment or returns the identical
-initial assignment on a retry. Existing assignments to other incarnations
-require a separately reconciled refresh.
+NetSec epoch. It holds the local host epoch lock while creating the initial
+assignment or checking an identical retry. Existing assignments to other
+incarnations require a separately reconciled refresh.
 
 The command prints the selected `owner_epoch`, `report_assignment` and
 `observe_grant` as private operator output. Put the report assignment in the
@@ -116,7 +116,8 @@ pairing and online enrollment cannot supply this second trust anchor.
 In an already open Onion chat, **Verify owner status** in chat settings
 runs the one read, not a background check, and does not change that
 chat's normal connection route. Old profiles need no change and do
-not show the action. This describes source, not a released APK.
+not show the action. Beta 70 displays both saved Onion addresses in the
+Android connection settings. The live device acceptance is still pending.
 
 The owner may set up to four distinct `[[report_assignments]]` rows in its
 private `owner-placement-hub.toml`: `tenant`, exact `session`, and nonzero

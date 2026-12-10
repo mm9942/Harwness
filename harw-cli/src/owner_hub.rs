@@ -334,32 +334,35 @@ pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Re
         .map_err(|_| "Owner Hub: runtime unavailable")?;
     let active_epoch = runtime.block_on(netsec.active_epoch(selected.owner_node.as_str()))
         .map_err(|_| "Owner Hub: could not read the pinned NetSec activation epoch")?;
-    if active_epoch != Some(next_epoch) || read_previous_epoch()? != previous_epoch
-        || member != registry.owner_provisioning_membership(&selected.device)?
-    {
+    if active_epoch != Some(next_epoch) || read_previous_epoch()? != previous_epoch {
         return Err("Owner Hub: live NetSec epoch, stopped owner state or membership changed".into());
     }
 
-    let directory = match std::fs::symlink_metadata(&selected.owner_directory) {
-        Ok(_) => OwnerDirectory::open(&selected.owner_directory),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            OwnerDirectory::provision(&selected.owner_directory)
-        }
-        Err(error) => return Err(format!("Owner Hub: cannot inspect owner directory: {error}")),
-    }.map_err(|error| error.to_string())?;
     let tenant = member.tenant.as_str();
     let session = selected.session.as_str();
     let owner = selected.owner_node.as_str();
     let instance = selected.owner_instance.as_str();
-    let fence = match directory.current(tenant, session).map_err(|error| error.to_string())? {
-        Some(fence) if fence.node_id == owner && fence.host_instance == instance
-            && fence.owner_epoch == next_epoch.get() && fence.generation == NonZeroU64::MIN => fence,
-        Some(_) => return Err("Owner Hub: an independently assigned owner already exists".into()),
-        None => directory.assign_initial(InitialOwner {
-            tenant, session_id: session, node_id: owner, host_instance: instance,
-            owner_epoch: next_epoch.get(),
-        }).map_err(|error| error.to_string())?,
-    };
+    let fence = records.with_owner_provisioning_epoch(previous_epoch, || {
+        if member != registry.owner_provisioning_membership(&selected.device)? {
+            return Err("Owner Hub: selected membership changed".into());
+        }
+        let directory = match std::fs::symlink_metadata(&selected.owner_directory) {
+            Ok(_) => OwnerDirectory::open(&selected.owner_directory),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                OwnerDirectory::provision(&selected.owner_directory)
+            }
+            Err(error) => return Err(format!("Owner Hub: cannot inspect owner directory: {error}")),
+        }.map_err(|error| error.to_string())?;
+        match directory.current(tenant, session).map_err(|error| error.to_string())? {
+            Some(fence) if fence.node_id == owner && fence.host_instance == instance
+                && fence.owner_epoch == next_epoch.get() && fence.generation == NonZeroU64::MIN => Ok(fence),
+            Some(_) => Err("Owner Hub: an independently assigned owner already exists".into()),
+            None => directory.assign_initial(InitialOwner {
+                tenant, session_id: session, node_id: owner, host_instance: instance,
+                owner_epoch: next_epoch.get(),
+            }).map_err(|error| error.to_string()),
+        }
+    }).map_err(|error| format!("Owner Hub: cannot lock the selected stopped owner epoch: {error}"))??;
     println!("{}", serde_json::json!({
         "owner_epoch": next_epoch,
         "report_assignment": { "tenant": tenant, "session": session, "generation": fence.generation },
