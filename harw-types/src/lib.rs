@@ -14,10 +14,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod background_result;
 pub mod cancel;
 pub mod clock;
 pub mod confidence;
 pub mod digest;
+pub mod dod_audit;
 pub mod error;
 pub mod ids;
 pub mod impact;
@@ -53,7 +55,7 @@ pub use security::{
     AuthStrength, SecurityClaims, SecurityContext, SecurityContextError, SecurityContextIssuer,
     SecurityContextSummary, TrustZone,
 };
-pub use usage::TokenUsage;
+pub use usage::{RequestDiagnostics, RequestSizeBreakdown, TokenUsage};
 
 #[cfg(test)]
 mod tests {

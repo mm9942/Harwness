@@ -810,6 +810,68 @@ fn make_session(
 // collect_tools filter tests
 // ------------------------------------------------------------------
 
+struct CountingContextSource {
+    calls: Arc<AtomicUsize>,
+}
+
+impl harw_extension_api::ContextProvider for CountingContextSource {
+    fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
+        Some(&["test.first", "test.second"])
+    }
+
+    fn contribute<'a>(
+        &'a self,
+        _ctx: &'a TurnInputContext,
+    ) -> harw_extension_api::ExtFuture<'a, Vec<harw_extension_api::ContextFragment>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ["test.first", "test.second"]
+                .into_iter()
+                .map(|label| harw_extension_api::ContextFragment {
+                    label: label.to_owned(),
+                    content: "fixture".to_owned(),
+                })
+                .collect()
+        })
+    }
+}
+
+#[tokio::test]
+async fn context_provider_skips_only_when_all_declared_labels_are_disabled() -> TestResult {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut activation = SessionActivation::new(ToolProfile::Full);
+    activation.disable_context("test.first");
+    for fully_disabled in [false, true] {
+        let mut current = activation.clone();
+        if fully_disabled {
+            current.disable_context("test.second");
+        }
+        let registry = ExtensionRegistryBuilder::default()
+            .context_provider(Arc::new(CountingContextSource {
+                calls: Arc::clone(&calls),
+            }))
+            .map_err(ctx("register context source"))?
+            .build();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let session =
+            AgentSession::new(AgentRole::Assistant, None, registry, tx).with_activation(current);
+        let input = TurnInputContext {
+            session_id: session.id().clone(),
+            turn_id: harw_types::TurnId::new(),
+            metadata: serde_json::Value::Null,
+        };
+        let fragments = gather_context(&session, &input).await;
+        if fully_disabled {
+            assert!(fragments.is_empty());
+        } else {
+            assert_eq!(fragments.len(), 1);
+            assert_eq!(fragments[0].label.as_str(), "test.second");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
+
 async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
     let turn_id = harw_types::TurnId::new();
     let input = TurnInputContext {
@@ -4300,6 +4362,7 @@ impl AgentSpawner for LimitRejectingSpawner {
 struct BackgroundResultSpawner {
     polls: AtomicUsize,
     ready_after: usize,
+    notice_id: harw_types::ItemId,
     child: harw_types::SessionId,
     acknowledged: AtomicUsize,
     cancelled: AtomicUsize,
@@ -4310,6 +4373,7 @@ impl BackgroundResultSpawner {
         Arc::new(Self {
             polls: AtomicUsize::new(0),
             ready_after,
+            notice_id: harw_types::ItemId::new(),
             child: harw_types::SessionId::new(),
             acknowledged: AtomicUsize::new(0),
             cancelled: AtomicUsize::new(0),
@@ -4335,14 +4399,17 @@ impl AgentSpawner for BackgroundResultSpawner {
 
     fn pending_background_notices(
         &self,
-        _parent: &harw_types::SessionId,
+        parent: &harw_types::SessionId,
     ) -> Vec<harw_extension_api::PendingBackgroundNotice> {
         let polls = self.polls.fetch_add(1, Ordering::SeqCst);
         if polls >= self.ready_after && !self.done() {
-            vec![harw_extension_api::PendingBackgroundNotice {
-                child: self.child.clone(),
-                text: "[Hintergrund-Agent explorer k1 fertig nach 3 s]\nBefund X".to_owned(),
-            }]
+            harw_extension_api::PendingBackgroundNotice::capture_with_id(
+                self.notice_id.clone(), parent.clone(),
+                harw_types::background_result::BackgroundSource::ChildCompletion {
+                    child: self.child.clone(), handoff: None,
+                },
+                "[Hintergrund-Agent explorer k1 fertig nach 3 s]\nBefund X".to_owned(),
+            ).into_iter().collect()
         } else {
             Vec::new()
         }
@@ -4351,9 +4418,9 @@ impl AgentSpawner for BackgroundResultSpawner {
     fn acknowledge_background_notices(
         &self,
         _parent: &harw_types::SessionId,
-        children: &[harw_types::SessionId],
+        ids: &[harw_types::ItemId],
     ) {
-        if children.contains(&self.child) {
+        if ids.contains(&self.notice_id) {
             self.acknowledged.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -4388,13 +4455,13 @@ fn orchestrator_child_session(
     .with_spawn_context(test_spawn_context()?))
 }
 
-fn user_texts_containing(session: &AgentSession, needle: &str) -> usize {
+fn background_results_containing(session: &AgentSession, needle: &str) -> usize {
     session
         .history()
         .items()
         .iter()
         .filter(|item| match item {
-            TurnItem::UserMessage(message) => format!("{:?}", message.content).contains(needle),
+            TurnItem::BackgroundResult(item) => item.result.body().contains(needle),
             _ => false,
         })
         .count()
@@ -4418,7 +4485,7 @@ async fn an_orchestrator_child_waits_for_its_background_children_before_finishin
         .map_err(ctx("der Turn läuft durch"))?;
 
     assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
-    assert_eq!(user_texts_containing(&session, "Befund X"), 1);
+    assert_eq!(background_results_containing(&session, "Befund X"), 1);
     assert_eq!(spawner.acknowledged.load(Ordering::SeqCst), 1);
     assert_eq!(spawner.cancelled.load(Ordering::SeqCst), 0);
     Ok(())
@@ -4469,6 +4536,7 @@ async fn a_cancellation_while_waiting_is_a_cancel_not_a_success() -> TestResult 
 /// Ein Kind ist fertig (Meldung wartet, sobald `ready`), ein Geschwister
 /// läuft noch.
 struct TwoChildrenSpawner {
+    notice_id: harw_types::ItemId,
     finished: harw_types::SessionId,
     ready: std::sync::atomic::AtomicBool,
     acknowledged: AtomicUsize,
@@ -4478,6 +4546,7 @@ struct TwoChildrenSpawner {
 impl TwoChildrenSpawner {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            notice_id: harw_types::ItemId::new(),
             finished: harw_types::SessionId::new(),
             ready: std::sync::atomic::AtomicBool::new(false),
             acknowledged: AtomicUsize::new(0),
@@ -4499,13 +4568,16 @@ impl AgentSpawner for TwoChildrenSpawner {
 
     fn pending_background_notices(
         &self,
-        _parent: &harw_types::SessionId,
+        parent: &harw_types::SessionId,
     ) -> Vec<harw_extension_api::PendingBackgroundNotice> {
         if self.ready.load(Ordering::SeqCst) && self.acknowledged.load(Ordering::SeqCst) == 0 {
-            vec![harw_extension_api::PendingBackgroundNotice {
-                child: self.finished.clone(),
-                text: "[Hintergrund-Agent explorer k1 fertig nach 3 s]\nBefund Y".to_owned(),
-            }]
+            harw_extension_api::PendingBackgroundNotice::capture_with_id(
+                self.notice_id.clone(), parent.clone(),
+                harw_types::background_result::BackgroundSource::ChildCompletion {
+                    child: self.finished.clone(), handoff: None,
+                },
+                "[Hintergrund-Agent explorer k1 fertig nach 3 s]\nBefund Y".to_owned(),
+            ).into_iter().collect()
         } else {
             Vec::new()
         }
@@ -4514,9 +4586,9 @@ impl AgentSpawner for TwoChildrenSpawner {
     fn acknowledge_background_notices(
         &self,
         _parent: &harw_types::SessionId,
-        children: &[harw_types::SessionId],
+        ids: &[harw_types::ItemId],
     ) {
-        if children.contains(&self.finished) {
+        if ids.contains(&self.notice_id) {
             self.acknowledged.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -4583,7 +4655,7 @@ async fn a_cancelled_parent_keeps_a_finished_result_and_cancels_the_running_sibl
         1,
         "das fertige Ergebnis wird geschrieben und bestätigt"
     );
-    assert_eq!(user_texts_containing(&session, "Befund Y"), 1);
+    assert_eq!(background_results_containing(&session, "Befund Y"), 1);
     assert_eq!(
         spawner.cancelled.load(Ordering::SeqCst),
         1,
@@ -4641,7 +4713,7 @@ async fn a_failed_write_on_cancel_still_cancels_the_sibling_and_keeps_the_notice
         0,
         "die nicht geschriebene Meldung bleibt unbestätigt im Register"
     );
-    assert_eq!(user_texts_containing(&session, "Befund Y"), 0);
+    assert_eq!(background_results_containing(&session, "Befund Y"), 0);
     Ok(())
 }
 
@@ -4704,8 +4776,8 @@ impl StateStore for FailOnceStore {
         sid: &'a SessionId,
         item: &'a TurnItem,
     ) -> harw_extension_api::ExtFuture<'a, crate::state_store::StateStoreResult<()>> {
-        let hit = matches!(item, TurnItem::UserMessage(message)
-            if format!("{:?}", message.content).contains(self.needle));
+        let hit = matches!(item, TurnItem::BackgroundResult(item)
+            if item.result.body().contains(self.needle));
         if hit && !self.failed.swap(true, Ordering::SeqCst) {
             return Box::pin(async {
                 Err(crate::state_store::StateStoreError::PoisonedMutex {
@@ -4750,7 +4822,7 @@ async fn a_failed_write_keeps_the_notice_for_exactly_one_later_delivery() -> Tes
         0,
         "nicht geschriebene Meldungen werden nicht bestätigt"
     );
-    assert_eq!(user_texts_containing(&session, "Befund X"), 0);
+    assert_eq!(background_results_containing(&session, "Befund X"), 0);
 
     // Der reguläre Weg aus `Failed`: Recovery, dann der Neuversuch.
     session
@@ -4765,7 +4837,7 @@ async fn a_failed_write_keeps_the_notice_for_exactly_one_later_delivery() -> Tes
     .await
     .map_err(ctx("der Neuversuch läuft durch"))?;
     assert!(matches!(second, TurnOutcome::Completed), "{second:?}");
-    assert_eq!(user_texts_containing(&session, "Befund X"), 1);
+    assert_eq!(background_results_containing(&session, "Befund X"), 1);
     assert_eq!(spawner.acknowledged.load(Ordering::SeqCst), 1);
     Ok(())
 }

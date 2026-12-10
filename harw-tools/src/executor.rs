@@ -134,6 +134,7 @@ pub struct ToolExecutionContext {
     sandbox: SandboxSpec,
     cancel: Option<CancelToken>,
     lifetime_guard: Option<crate::ToolLifetimeGuard>,
+    workspace_only_reads: bool,
 }
 
 impl ToolExecutionContext {
@@ -145,7 +146,21 @@ impl ToolExecutionContext {
             sandbox,
             cancel: None,
             lifetime_guard: None,
+            workspace_only_reads: false,
         }
+    }
+
+    /// Constrain cooperating filesystem reads to the workspace descriptor.
+    /// A process-wide external symlink approval cannot expand this authority.
+    #[must_use]
+    pub fn with_workspace_only_reads(mut self) -> Self {
+        self.workspace_only_reads = true;
+        self
+    }
+
+    #[must_use]
+    pub fn workspace_only_reads(&self) -> bool {
+        self.workspace_only_reads
     }
 
     /// Attaches a [`CancelToken`] to this context, consuming and returning

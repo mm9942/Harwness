@@ -1,0 +1,22 @@
+<resources>
+    <string name="dod_defense_audit">Abwehrprotokoll</string>
+    <string name="dod_defense_missing">Dieser Knoten hat kein Abwehrprotokoll bereitgestellt.</string>
+    <string name="dod_defense_invalid">Das Abwehrprotokoll konnte nicht verifiziert werden.</string>
+    <string name="dod_defense_stale">Historisches Protokoll. Die letzte Veröffentlichung liegt außerhalb des aktuellen Beobachtungszeitraums.</string>
+    <string name="dod_defense_verified">Verifizierte Protokollhistorie</string>
+    <string name="dod_defense_written">Veröffentlicht %1$s</string>
+    <string name="dod_defense_truncated">Unvollständige Historie. Ältere Ergebnisse können fehlen.</string>
+    <string name="dod_defense_empty">Dieses Protokoll enthält keine gespeicherten Ergebnisse.</string>
+    <string name="dod_defense_freeze">Einfrieren</string>
+    <string name="dod_defense_thaw">Freigeben</string>
+    <string name="dod_defense_action_time">%1$s · %2$s</string>
+    <string name="dod_defense_record">Prüfsumme %1$s</string>
+    <string name="dod_defense_denied">Abgelehnt</string>
+    <string name="dod_defense_observed_frozen">Eingefrorener Zustand beobachtet</string>
+    <string name="dod_defense_observed_thawed">Freigegebener Zustand beobachtet</string>
+    <string name="dod_defense_recorded_execution">Ausführung protokolliert</string>
+    <string name="dod_defense_recorded_failure">Fehler protokolliert</string>
+    <string name="dod_defense_no_effect">Keine Wirkung protokolliert</string>
+    <string name="dod_defense_unresolved">Ausgang ungeklärt</string>
+    <string name="dod_defense_retired_unresolved">Ungeklärter Ausgang aus dem Journal entfernt</string>
+</resources>

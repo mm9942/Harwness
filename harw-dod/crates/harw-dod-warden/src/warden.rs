@@ -185,9 +185,11 @@
 use std::sync::Mutex;
 
 use harw_dod_warden_proto::{
-    CgroupKernelId, CgroupTarget, Denial, KeyRing, VerifiedAuthorization, WardenAction,
-    WardenActionAudit, WardenReply, WardenRequest, WardenResponse,
+    CgroupKernelId, CgroupTarget, Denial, FreezeReceipt, FreezeReceiptQuery, KeyRing,
+    TimedFreezeStatus, VerifiedAuthorization, WardenAction, WardenActionAudit, WardenReply,
+    WardenRequest, WardenResponse, thaw_binding,
 };
+use harw_types::ApprovalActor;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::action_ledger::{LedgerEntry, LedgerEvent};
@@ -541,6 +543,15 @@ impl Warden {
     /// # Concurrency
     /// Serialisiert über die Eingriffssperre.
     pub fn handle(&self, request: &WardenRequest, now: Timestamp) -> WardenOutcome {
+        self.handle_with_clock(request, || now)
+    }
+
+    /// Check freshness while holding the enforcement lock.
+    pub fn handle_with_clock(
+        &self,
+        request: &WardenRequest,
+        clock: impl Fn() -> Timestamp,
+    ) -> WardenOutcome {
         let Ok(_guard) = self.enforcement.lock() else {
             self.audit.record(AuditEvent::Unavailable {
                 action: request.action.clone(),
@@ -548,6 +559,7 @@ impl Warden {
             });
             return WardenOutcome::Unavailable;
         };
+        let now = clock();
         // Abgelaufene Nonces verwerfen; scheitert das, scheitert auch die
         // Nonce-Prüfung (fail closed).
         if self.state.nonces().prune(now).is_err() {
@@ -561,11 +573,129 @@ impl Warden {
         if self.policy.violation(verified.action()).is_some() {
             return self.deny(verified.action(), Denial::PolicyDenied);
         }
+        let early_thaw = Self::is_escalator_thaw(&verified);
+        if early_thaw && !self.valid_early_thaw(&verified, now) {
+            return self.deny(verified.action(), Denial::TargetChanged);
+        }
         match self.confirm_live_target(&verified) {
-            Ok(TargetPresence::Live | TargetPresence::VanishedLift) => self.execute(&verified, now),
+            Ok(TargetPresence::Live | TargetPresence::VanishedLift) => {
+                self.execute(&verified, now, &clock)
+            }
+            Ok(TargetPresence::StaleContainment) if early_thaw => {
+                self.deny(verified.action(), Denial::TargetChanged)
+            }
             Ok(TargetPresence::StaleContainment) => self.clear_stale_containment(&verified, now),
             Err(denial) => self.deny(verified.action(), denial),
         }
+    }
+
+    fn is_escalator_thaw(proof: &VerifiedAuthorization) -> bool {
+        matches!(proof.action(), WardenAction::ThawCgroup { .. })
+            && proof.key_id().as_str() == "escalator"
+    }
+
+    fn valid_early_thaw(&self, proof: &VerifiedAuthorization, now: Timestamp) -> bool {
+        let ApprovalActor::Operator { id } = proof.approver() else {
+            return false;
+        };
+        let Some((requester, freeze_nonce)) = thaw_binding::scope(id) else {
+            return false;
+        };
+        if now < proof.issued_at() || now >= proof.expires_at()
+            || proof.hold_secs().is_some() || proof.irreversible_ack()
+        {
+            return false;
+        }
+        let target = proof.target();
+        let finding = proof.finding_id();
+        self.state.actions().exact_freeze_executed(target, finding, freeze_nonce, requester)
+            == Ok(true)
+            && self.state.holds().durable_hold(&target.path).is_ok_and(|hold| {
+                hold.is_some_and(|hold| {
+                    hold.target == *target && hold.finding_id == *finding
+                        && hold.nonce == freeze_nonce && hold.attempts == 0
+                        && now < hold.thaw_at && proof.expires_at() <= hold.thaw_at
+                })
+            })
+            && self.state.containment().durable_entry(target.kernel_id).is_ok_and(|entry| {
+                entry.is_some_and(|entry| {
+                    entry.target == *target && entry.is_active() && entry.owns_freeze_bit()
+                })
+            })
+            && self.observer.kernel_id(&target.path).ok() == Some(target.kernel_id)
+            && self.markers.is_present(target.kernel_id).ok() == Some(true)
+            && self.freezer.freeze_requested(target).ok() == Some(true)
+    }
+
+    /// Return the durable result for an exact previously recorded Escalator request.
+    pub fn freeze_receipt(&self, query: &FreezeReceiptQuery) -> Result<FreezeReceipt, Denial> {
+        let expected = query.expected()
+            .filter(|_| !query.wants_timed_status())
+            .ok_or(Denial::Malformed)?;
+        Ok(self.state.actions().receipt_evidence(expected)?.receipt)
+    }
+
+    /// Read the current exact timed hold without writing to a cgroup or the ledger.
+    pub fn timed_freeze_status(
+        &self,
+        query: &FreezeReceiptQuery,
+        now: Timestamp,
+    ) -> Result<TimedFreezeStatus, Denial> {
+        let original = query.expected()
+            .filter(|_| query.wants_timed_status())
+            .ok_or(Denial::Malformed)?;
+        let _guard = self.enforcement.try_lock().map_err(|_| Denial::Unavailable)?;
+        if now < original.issued_at {
+            return Err(Denial::Unavailable);
+        }
+        let evidence = self.state.actions().receipt_evidence(original)?;
+        if evidence.receipt != FreezeReceipt::Executed {
+            return Ok(TimedFreezeStatus::Unknown);
+        }
+        let target = &original.target;
+        let row = self.state.containment().durable_entry(target.kernel_id)
+            .map_err(|_| Denial::Unavailable)?;
+        let marker = self.markers.is_present(target.kernel_id)
+            .map_err(|_| Denial::Unavailable)?;
+        let hold = self.state.holds().durable_hold(&target.path)
+            .map_err(|_| Denial::Unavailable)?;
+        let nonce = hex::encode(&original.nonce);
+        let exact_hold = hold.as_ref().filter(|hold| {
+            hold.target == *target && hold.finding_id == original.finding_id && hold.nonce == nonce
+        });
+        if evidence.timer_outcome == Some(LedgerEvent::Executed) {
+            return Ok(if exact_hold.is_none() {
+                TimedFreezeStatus::Released
+            } else {
+                TimedFreezeStatus::Unknown
+            });
+        }
+        let target_is_live = match self.observer.kernel_id(&target.path) {
+            Ok(id) => id == target.kernel_id,
+            Err(error) if error.is_target_gone() => false,
+            Err(_) => return Err(Denial::Unavailable),
+        };
+        if evidence.timer_outcome == Some(LedgerEvent::HoldDropped) {
+            let active = row.as_ref().is_some_and(|entry| entry.target == *target && entry.is_active());
+            return Ok(if !target_is_live && exact_hold.is_none() && !marker && !active {
+                TimedFreezeStatus::Dropped
+            } else {
+                TimedFreezeStatus::Unknown
+            });
+        }
+        let Some(hold) = exact_hold.filter(|hold| hold.attempts == 0 && now < hold.thaw_at) else {
+            // The older journal does not prove which signed request superseded a hold.
+            return Ok(TimedFreezeStatus::Unknown);
+        };
+        let owned = row.as_ref().is_some_and(|entry| {
+            entry.target == *target && entry.is_active() && entry.owns_freeze_bit()
+        });
+        if target_is_live && marker && owned
+            && self.freezer.freeze_requested(target).map_err(|_| Denial::Unavailable)?
+        {
+            return Ok(TimedFreezeStatus::Active { thaw_at: hold.thaw_at });
+        }
+        Ok(TimedFreezeStatus::Unknown)
     }
 
     /// Thaws every hold due at `now` (and nothing else), then sweeps stale containments.
@@ -746,7 +876,12 @@ impl Warden {
 
     // Ledger → Eindämmungsdatensatz → Hold → Ausführer → Ledger, mit Audit
     // an jeder Stelle.
-    fn execute(&self, verified: &VerifiedAuthorization, now: Timestamp) -> WardenOutcome {
+    fn execute(
+        &self,
+        verified: &VerifiedAuthorization,
+        now: Timestamp,
+        clock: &impl Fn() -> Timestamp,
+    ) -> WardenOutcome {
         let action = verified.action();
         let attempt = LedgerEntry::for_authorization(LedgerEvent::Attempt, verified);
         if self.state.actions().append(now, &attempt).is_err() {
@@ -787,6 +922,16 @@ impl Warden {
             }
         };
 
+        if Self::is_escalator_thaw(verified) {
+            let at = clock();
+            if !self.valid_early_thaw(verified, at) {
+                self.record_outcome(at, verified, LedgerEvent::Failed);
+                self.restore_hold(action, undo);
+                self.restore_containment(action, containment);
+                return self.deny(action, Denial::TargetChanged);
+            }
+        }
+
         match self.dispatch(verified, &containment) {
             // `freeze_was_set` ließ sich nicht dauerhaft buchen, oder die
             // Freigabe eines fremden Bits nicht: weder Freeze noch Thaw hat
@@ -816,9 +961,12 @@ impl Warden {
                     self.record_outcome(now, verified, LedgerEvent::Failed);
                     return self.deny(action, Denial::TargetChanged);
                 }
-                self.record_outcome(now, verified, LedgerEvent::Executed);
+                let outcome_durable = self.record_outcome(now, verified, LedgerEvent::Executed);
                 self.settle_hold_after_success(action);
                 self.settle_containment_after_success(action, verified.target());
+                if Self::is_escalator_thaw(verified) && !outcome_durable {
+                    return WardenOutcome::Unavailable;
+                }
                 let audit = WardenActionAudit::for_action(action.clone());
                 self.audit.record(AuditEvent::Executed {
                     audit: audit.clone(),
@@ -937,16 +1085,22 @@ impl Warden {
         false
     }
 
-    // Schreibt den Ergebniseintrag; ein Fehler wird gemeldet, ändert aber
-    // das (bereits eingetretene) Ergebnis nicht.
-    fn record_outcome(&self, now: Timestamp, verified: &VerifiedAuthorization, event: LedgerEvent) {
+    // Report whether the result of the action is durable.
+    fn record_outcome(
+        &self,
+        now: Timestamp,
+        verified: &VerifiedAuthorization,
+        event: LedgerEvent,
+    ) -> bool {
         let entry = LedgerEntry::for_authorization(event, verified);
         if self.state.actions().append(now, &entry).is_err() {
             self.audit.record(AuditEvent::Unavailable {
                 action: verified.action().clone(),
                 reason: "action ledger not writable; outcome not recorded",
             });
+            return false;
         }
+        true
     }
 
     // Vor einem Freeze: Hold stellen (mit Dauer) bzw. aufheben (bis zur
@@ -1683,7 +1837,8 @@ mod tests {
     use crate::test_support::{TestError, TestResult, ctx, private_tempdir};
     use harw_dod_warden_proto::{
         AuthorizationBody, CgroupKernelId, CgroupTarget, Denial, EscalationStage, KeyId, KeyRing,
-        ProofKey, ProofPolicy, SignedAuthorization, WardenAction, WardenRequest, WardenResponse,
+        FreezeReceipt, FreezeReceiptQuery, ProofKey, ProofPolicy, SignedAuthorization,
+        TimedFreezeStatus, WardenAction, WardenRequest, WardenResponse, thaw_binding,
     };
     use harw_types::{ApprovalActor, CgroupId, FindingId};
     use jiff::Timestamp;
@@ -2471,6 +2626,131 @@ mod tests {
                 LedgerEvent::Attempt,
                 LedgerEvent::Executed,
                 LedgerEvent::HoldDropped
+            ]
+        );
+        Ok(())
+    }
+
+    struct ObserveRecordedFreeze(RecordingExecutor);
+
+    impl CgroupFreezer for ObserveRecordedFreeze {
+        fn freeze(&self, target: &CgroupTarget) -> WardenResult<()> {
+            self.0.freeze(target)
+        }
+
+        fn freeze_requested(&self, target: &CgroupTarget) -> WardenResult<bool> {
+            Ok(self
+                .0
+                .calls()
+                .iter()
+                .rev()
+                .find_map(|call| match call {
+                    RecordedCall::Freeze(path) if path == &target.path => Some(true),
+                    RecordedCall::Thaw(path) if path == &target.path => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false))
+        }
+    }
+
+    fn escalator_warden(fixture: &Fixture) -> TestResult<Warden> {
+        let mut parts = fixture.parts(
+            ring(&[("escalator", KEY_OLD)])?,
+            all_actions_policy(&["harw.slice"], DenyList::builtin())?,
+        )?;
+        parts.freezer = Box::new(ObserveRecordedFreeze(fixture.calls.clone()));
+        Ok(Warden::new(parts))
+    }
+
+    fn signed_early_thaw(freeze_nonce: &str, nonce: u8) -> TestResult<AuthorizationBody> {
+        let action = thaw()?;
+        let mut release = body(&action, EscalationStage::RuleTriggered, None, nonce)?;
+        let id = thaw_binding::operator_id(1002, freeze_nonce, &"ab".repeat(32))
+            .ok_or(TestError::Missing("early thaw binding"))?;
+        release.approver = ApprovalActor::Operator { id };
+        release.expires_at = at(20)?;
+        Ok(release)
+    }
+
+    fn original_escrow_freeze() -> TestResult<AuthorizationBody> {
+        let mut original = body(&freeze()?, EscalationStage::RuleTriggered, Some(30), 42)?;
+        original.approver = ApprovalActor::Operator {
+            id: format!("polkit-requester:uid:1002:proposal:{}", "ab".repeat(32)),
+        };
+        Ok(original)
+    }
+
+    #[test]
+    fn test_early_thaw_releases_exact_durable_freeze_after_warden_restart() -> TestResult {
+        let fixture = Fixture::new()?;
+        let original = original_escrow_freeze()?;
+        let freeze = signed(KEY_OLD, "escalator", &original.action, original.clone())?;
+        let status = FreezeReceiptQuery::timed_status(original.clone());
+        {
+            let warden = escalator_warden(&fixture)?;
+            assert!(executed(&warden.handle(&freeze, at(0)?)));
+        }
+        let warden = escalator_warden(&fixture)?;
+        let now = at(1)?;
+        assert_eq!(
+            warden.timed_freeze_status(&status, now).map_err(ctx("timed freeze status"))?,
+            TimedFreezeStatus::Active { thaw_at: at(30)? }
+        );
+        let wrong = signed_early_thaw(&"2b".repeat(16), 61)?;
+        let wrong = signed(KEY_OLD, "escalator", &wrong.action, wrong.clone())?;
+        assert_eq!(
+            denied(&warden.handle(&wrong, now)),
+            Some(Denial::TargetChanged)
+        );
+        let generic = body(&thaw()?, EscalationStage::RuleTriggered, None, 63)?;
+        let generic = signed(KEY_OLD, "escalator", &generic.action, generic.clone())?;
+        assert_eq!(
+            denied(&warden.handle(&generic, now)),
+            Some(Denial::TargetChanged)
+        );
+        let mut wrong_requester = signed_early_thaw(&"2a".repeat(16), 64)?;
+        wrong_requester.approver = ApprovalActor::Operator {
+            id: thaw_binding::operator_id(1003, &"2a".repeat(16), &"ab".repeat(32))
+                .ok_or(TestError::Missing("other requester"))?,
+        };
+        let wrong_requester = signed(
+            KEY_OLD,
+            "escalator",
+            &wrong_requester.action,
+            wrong_requester.clone(),
+        )?;
+        assert_eq!(
+            denied(&warden.handle(&wrong_requester, now)),
+            Some(Denial::TargetChanged)
+        );
+        assert_eq!(
+            fixture.calls.calls(),
+            vec![RecordedCall::Freeze(cgroup(JOB)?)]
+        );
+
+        let release = signed_early_thaw(&"2a".repeat(16), 62)?;
+        let receipt = FreezeReceiptQuery::new(release.clone());
+        let approved = signed(KEY_OLD, "escalator", &release.action, release.clone())?;
+        assert!(executed(&warden.handle(&approved, now)));
+        assert_eq!(warden.freeze_receipt(&receipt).map_err(ctx("thaw receipt"))?, FreezeReceipt::Executed);
+        assert_eq!(
+            warden.timed_freeze_status(&status, now).map_err(ctx("timed freeze status"))?,
+            TimedFreezeStatus::Released
+        );
+        assert!(
+            warden
+                .state()
+                .holds()
+                .snapshot()
+                .map_err(ctx("hold removed"))?
+                .is_empty()
+        );
+        warden.expire_holds(at(31)?);
+        assert_eq!(
+            fixture.calls.calls(),
+            vec![
+                RecordedCall::Freeze(cgroup(JOB)?),
+                RecordedCall::Thaw(cgroup(JOB)?)
             ]
         );
         Ok(())

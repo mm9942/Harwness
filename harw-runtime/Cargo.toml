@@ -47,6 +47,7 @@ harw-core-bridge = { path = "../harw-core-bridge" }
 # fehlt er → `<home>/dod/export`). Der Client zieht weder Warden noch
 # Eskalation (S1).
 harw-dod-client = { path = "../harw-dod-client" }
+harw-dod-dispatch = { path = "../harw-dod-dispatch" }
 harw-extension-api = { path = "../harw-extension-api" }
 # `handoff.rs` (Agent OPS): symlinkfestes, atomares Schreiben der
 # `handoff.json` (Tempdatei im Zielverzeichnis + `rename`), analog zu

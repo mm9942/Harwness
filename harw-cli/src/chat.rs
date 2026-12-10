@@ -166,6 +166,7 @@ pub(crate) struct ChatOptions {
     /// Arbeitsverzeichnis-Wurzeln, registriert über
     /// `harw_sandbox::ExtraRootsCell` ([`apply_extra_dirs`]).
     pub(crate) add_dirs: Vec<PathBuf>,
+    pub(crate) remote_workspace: Option<PathBuf>,
 }
 
 /// Installs the process-wide command port (PL-93): `!`/`!!` and, as they
@@ -233,6 +234,7 @@ pub fn run_chat(
         all_projects,
         verbose,
         add_dirs,
+        remote_workspace,
     } = options;
 
     let (entry, surface) = if initial_prompt.is_some() {
@@ -276,7 +278,7 @@ pub fn run_chat(
             // One-shot path: reads the real `default_provider`/`default_model`
             // unmodified — the UIA model pin never applies here.
             let inputs = ChatRuntimeInputs::new(spec, &config, &agents, startup, verbose)?;
-            run_one_shot(&inputs, &prompt, &add_dirs)
+            run_one_shot(&inputs, &prompt, &add_dirs, remote_workspace.as_deref())
         }
         None => {
             // The interactive root receives its UIA provider/model selection
@@ -301,34 +303,47 @@ pub fn run_chat(
             let open_picker_at_start = bare_resume && existing_session_id.is_none();
             let factory = ChatTuiFactory::new(inputs, configured_model_source, add_dirs);
             let (assembly, wiring) = factory.assemble(existing_session_id)?;
-            harw_tui::run_tui(
-                assembly,
-                TuiRunOptions {
-                    wiring,
-                    keybindings_path: harw_home::profile_dir(
-                        &home,
-                        &harw_home::active_profile_name(&home),
-                    )
-                    .ok()
-                    .map(|dir| dir.join(&config.harness.tui.keybindings_file)),
-                    verbose_tools: factory.verbose_tools(),
-                    resume: Some(TuiResume {
-                        selector: Box::new(ProfileResumeSelector::new(
-                            sessions_root.clone(),
-                            cwd.clone(),
-                            all_projects,
-                        )),
-                        // Wurzel der Transcript-/Meta-Sidecars für den Picker
-                        // (Nachbar-Slice, `harw-tui/src/runtime_root.rs`); dieselbe
-                        // Wurzel, die `ProfileResumeSelector`/`discover_sessions`
-                        // schon für dieses Profil verwenden.
-                        session_store_root: sessions_root,
-                        open_picker_at_start,
-                        factory: Box::new(factory),
-                    }),
-                    fixed_agent: None,
-                },
-            )
+            let options = TuiRunOptions {
+                wiring,
+                keybindings_path: harw_home::profile_dir(
+                    &home,
+                    &harw_home::active_profile_name(&home),
+                )
+                .ok()
+                .map(|dir| dir.join(&config.harness.tui.keybindings_file)),
+                verbose_tools: factory.verbose_tools(),
+                resume: Some(TuiResume {
+                    selector: Box::new(ProfileResumeSelector::new(
+                        sessions_root.clone(),
+                        cwd.clone(),
+                        all_projects,
+                    )),
+                    // Wurzel der Transcript-/Meta-Sidecars für den Picker
+                    // (Nachbar-Slice, `harw-tui/src/runtime_root.rs`); dieselbe
+                    // Wurzel, die `ProfileResumeSelector`/`discover_sessions`
+                    // schon für dieses Profil verwenden.
+                    session_store_root: sessions_root,
+                    open_picker_at_start,
+                    factory: Box::new(factory),
+                }),
+                fixed_agent: None,
+            };
+            if config.harness.tools.plan.enabled
+                && config.harness.tools.plan.persist
+                && assembly
+                    .sandbox()
+                    .permissions()
+                    .contains(harw_authority::Permission::ExecuteProcess)
+            {
+                let launcher = crate::chat_work_driver::launcher(
+                    &home,
+                    harw_home::active_profile_name(&home),
+                    assembly.sandbox().workspace().canonical_root(),
+                );
+                harw_tui::run_tui_with_work_driver(assembly, options, launcher)
+            } else {
+                harw_tui::run_tui(assembly, options)
+            }
             .map_err(|error| error.to_string())
         }
     }
@@ -1334,8 +1349,16 @@ fn run_one_shot(
     inputs: &ChatRuntimeInputs,
     prompt: &str,
     add_dirs: &[PathBuf],
+    remote_workspace: Option<&Path>,
 ) -> Result<(), String> {
-    let runtime = Builder::new_current_thread()
+    let mut builder = if remote_workspace.is_some() {
+        let mut builder = Builder::new_multi_thread();
+        builder.worker_threads(2);
+        builder
+    } else {
+        Builder::new_current_thread()
+    };
+    let runtime = builder
         .enable_all()
         .build()
         .map_err(|error| format!("could not start local runtime: {error}"))?;
@@ -1345,6 +1368,29 @@ fn run_one_shot(
     let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
     let (turn_tx, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
 
+    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+    let assembly = if let Some(path) = remote_workspace {
+        let remote = runtime.block_on(async {
+            let cancellation = harw_session_remote::ConnectCancellation::new();
+            tokio::select! {
+                biased;
+                signal = tokio::signal::ctrl_c() => {
+                    cancellation.cancel();
+                    signal.map_err(|error| error.to_string())?;
+                    Err("Remote-Workspace-Auswahl abgebrochen".to_owned())
+                },
+                remote = crate::tool_cmd::remote::connect_catalog(&inputs.spec.home, path, &cancellation) => remote,
+            }
+        })?;
+        chat_builder(inputs, ModelSource::Configured)
+            .session_events(event_tx.clone())
+            .mixed_workspace(remote)
+            .build()
+            .map_err(|error| assembly_error(inputs, error))?
+    } else {
+        one_shot_assembly(inputs, ModelSource::Configured, event_tx.clone())?
+    };
+    #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
     let assembly = one_shot_assembly(inputs, ModelSource::Configured, event_tx.clone())?;
     apply_extra_dirs(&assembly, add_dirs);
     let root_id = assembly.root_session_id().clone();

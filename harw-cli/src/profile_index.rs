@@ -18,7 +18,6 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -37,9 +36,8 @@ use jiff::Timestamp;
 const JSONL_SUFFIX: &str = ".jsonl";
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-/// Obergrenze beim Lesen der ersten Zeile (Herkunft).
-const FIRST_LINE_CAP: u64 = 8 * 1024 * 1024;
 const NO_PROJECT_LABEL: &str = "Ohne Projekt";
+const PARALLEL_COLD_SCAN_MIN_SESSIONS: usize = 1024;
 
 /// Optionen aus `SharePlan` (session_listener.rs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -107,7 +105,7 @@ impl FsProfileIndex {
         index
     }
 
-    // Eine nicht auflösbare Wurzel (leerer Pfad) lässt `starts_with` nie zutreffen.
+    // Ein leerer Pfad markiert eine gesperrte Wurzel in `within_share_roots`.
     fn with_deny_all_roots(mut self) -> Self {
         self.options.share_roots = vec![PathBuf::new()];
         self
@@ -128,8 +126,7 @@ impl FsProfileIndex {
             Err(_) => return Err(HostError::Storage("sessions root unreadable".to_owned())),
         };
         let mut cache = self.lock();
-        let mut seen: HashSet<SessionId> = HashSet::new();
-        let mut out = Vec::new();
+        let mut ids = Vec::new();
         for item in dir.flatten() {
             let name = item.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -139,14 +136,48 @@ impl FsProfileIndex {
             if stem.is_empty() || name.contains(".corrupt-") || !is_plain_component(stem) {
                 continue;
             }
-            let id = SessionId::from_str(stem);
-            if let Some(entry) = self.refresh(&mut cache, &id) {
-                seen.insert(id.clone());
-                out.push((id, entry));
-            }
+            ids.push(SessionId::from_str(stem));
         }
+        if cache.entries.is_empty() {
+            if ids.len() >= PARALLEL_COLD_SCAN_MIN_SESSIONS
+                && std::thread::available_parallelism().is_ok_and(|count| count.get() > 1)
+            {
+                return Ok(self.scan_cold_parallel(&mut cache, &ids));
+            }
+            return Ok(self.refresh_batch(&mut cache, &ids));
+        }
+        let out = self.refresh_batch(&mut cache, &ids);
+        let seen: HashSet<_> = out.iter().map(|(id, _)| id).collect();
         cache.entries.retain(|id, _| seen.contains(id));
         Ok(out)
+    }
+
+    fn scan_cold_parallel(&self, cache: &mut Cache, ids: &[SessionId]) -> Vec<(SessionId, Arc<Entry>)> {
+        let (first, second) = ids.split_at(ids.len() / 2);
+        // The worker has a disjoint cache while both halves read the same profile.
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                let mut worker_cache = Cache::default();
+                let entries = self.refresh_batch(&mut worker_cache, second);
+                (worker_cache, entries)
+            });
+            let Ok(worker) = worker else {
+                return self.refresh_batch(cache, ids);
+            };
+            let mut out = self.refresh_batch(cache, first);
+            let (worker_cache, entries) = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            cache.entries.extend(worker_cache.entries);
+            out.extend(entries);
+            out
+        })
+    }
+
+    fn refresh_batch(&self, cache: &mut Cache, ids: &[SessionId]) -> Vec<(SessionId, Arc<Entry>)> {
+        ids.iter()
+            .filter_map(|id| self.refresh(cache, id).map(|entry| (id.clone(), entry)))
+            .collect()
     }
 
     /// Eintrag einer Session auffrischen (stat je Datei) oder aus dem Cache nehmen.
@@ -178,10 +209,10 @@ impl FsProfileIndex {
             return Some(Arc::clone(prev));
         }
 
-        let origin = match &previous {
-            Some(prev) if sig.1 >= prev.jsonl_sig.1 => prev.origin,
-            _ => read_origin(&jsonl),
-        };
+        let origin = previous
+            .as_ref()
+            .filter(|prev| sig.1 >= prev.jsonl_sig.1)
+            .map(|prev| prev.origin);
         let entry = Arc::new(self.build_entry(id, sig, meta_mtime, origin));
         cache.entries.insert(id.clone(), Arc::clone(&entry));
         Some(entry)
@@ -192,37 +223,45 @@ impl FsProfileIndex {
         id: &SessionId,
         sig: FileSig,
         meta_mtime: Option<SystemTime>,
-        origin: ThreadOrigin,
+        known_origin: Option<ThreadOrigin>,
     ) -> Entry {
+        let Ok(opening) = TranscriptStore::new(&self.sessions_root)
+            .catalog_session_opening(id, known_origin.is_none())
+        else {
+            return Entry {
+                jsonl_sig: sig,
+                meta_mtime,
+                origin: known_origin.unwrap_or(ThreadOrigin::Other),
+                row: None,
+                project_root: None,
+                visible: false,
+            };
+        };
+        let origin = known_origin.unwrap_or_else(|| {
+            opening
+                .thread
+                .as_deref()
+                .map_or(ThreadOrigin::Other, ThreadOrigin::from_thread)
+        });
         // System metadata is constructed without consulting or deriving any
         // first-message preview. Other internal purposes stay fully hidden.
-        match TranscriptStore::new(&self.sessions_root).catalog_session_purpose(id) {
-            Ok(Some(purpose)) => {
-                let archived = meta::load(&self.sessions_root, id)
-                    .ok().flatten().is_some_and(|saved| saved.archived);
-                let updated_at = Timestamp::try_from(sig.0).unwrap_or(Timestamp::UNIX_EPOCH);
-                let row = ProfileRow::system_metadata(id.clone(), updated_at, archived, purpose);
-                let visible = row.is_some() && self.options.since.is_none_or(|since| updated_at >= since);
-                return Entry {
-                    jsonl_sig: sig,
-                    meta_mtime,
-                    origin,
-                    row,
-                    project_root: None,
-                    visible,
-                };
-            }
-            Ok(None) => {}
-            Err(_) => {
-                return Entry {
-                    jsonl_sig: sig,
-                    meta_mtime,
-                    origin,
-                    row: None,
-                    project_root: None,
-                    visible: false,
-                };
-            }
+        if let Some(purpose) = opening.purpose {
+            let archived = meta::load(&self.sessions_root, id)
+                .ok()
+                .flatten()
+                .is_some_and(|saved| saved.archived);
+            let updated_at = Timestamp::try_from(sig.0).unwrap_or(Timestamp::UNIX_EPOCH);
+            let row = ProfileRow::system_metadata(id.clone(), updated_at, archived, purpose);
+            let visible = row.is_some()
+                && self.options.since.is_none_or(|since| updated_at >= since);
+            return Entry {
+                jsonl_sig: sig,
+                meta_mtime,
+                origin,
+                row,
+                project_root: None,
+                visible,
+            };
         }
         let Ok(session_meta) = meta::peek(&self.sessions_root, id) else {
             return Entry {
@@ -334,7 +373,7 @@ impl FsProfileIndex {
                 .options
                 .share_roots
                 .iter()
-                .any(|root| path.starts_with(root))
+                .any(|root| !root.as_os_str().is_empty() && path.starts_with(root))
     }
 }
 
@@ -645,26 +684,6 @@ fn clamp_limit(limit: Option<u32>) -> usize {
 /// Nur ein einzelner, harmloser Dateiname (kein Pfadtrick).
 fn is_plain_component(value: &str) -> bool {
     !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\\', '\0'])
-}
-
-/// Thread des ersten Datensatzes -> Herkunft. Alles Unlesbare -> `Other`.
-fn read_origin(path: &Path) -> ThreadOrigin {
-    #[derive(serde::Deserialize)]
-    struct First {
-        thread: String,
-    }
-    let Ok(file) = std::fs::File::open(path) else {
-        return ThreadOrigin::Other;
-    };
-    let mut line = String::new();
-    let mut reader = BufReader::new(file.take(FIRST_LINE_CAP));
-    if reader.read_line(&mut line).is_err() {
-        return ThreadOrigin::Other;
-    }
-    match serde_json::from_str::<First>(line.trim_end()) {
-        Ok(first) => ThreadOrigin::from_thread(&first.thread),
-        Err(_) => ThreadOrigin::Other,
-    }
 }
 
 /// Anzeige-Name: Basename von `project_root`, sonst Teil vor dem letzten `-<12 hex>` im Schlüssel.

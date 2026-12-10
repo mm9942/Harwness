@@ -171,6 +171,18 @@ impl Workspace {
         })
     }
 
+    /// Open every component of a registered root without following symlinks.
+    pub(crate) fn open_strict(canonical_root: &Path) -> io::Result<Self> {
+        let system_root = Path::new("/");
+        let relative = canonical_root.strip_prefix(system_root)
+            .map_err(|_| invalid("workspace root is not absolute"))?;
+        let dir = Self::open(system_root)?.open_dir(relative)?;
+        Ok(Self {
+            root: canonical_root.to_path_buf(),
+            dir,
+        })
+    }
+
     /// Öffnet `rel` (Datei oder Verzeichnis) symlinkfrei unterhalb der Wurzel.
     ///
     /// # Errors
@@ -291,19 +303,42 @@ pub fn read_dir_limited(
     max_entries: usize,
     deadline: Instant,
 ) -> io::Result<(Vec<WalkEntry>, Option<StopReason>)> {
-    let limits = WalkLimits {
+    Ok(collect_directory(harw_fsutil::walk_beneath(
+        &workspace.walk_path(dir, rel),
+        directory_limits(max_entries, deadline),
+    )?))
+}
+
+/// List the admitted directory descriptor directly, even without procfs.
+pub(crate) fn read_open_dir_limited(
+    dir: File,
+    max_entries: usize,
+    deadline: Instant,
+) -> io::Result<(Vec<WalkEntry>, Option<StopReason>)> {
+    Ok(collect_directory(harw_fsutil::walk_beneath_fd(
+        dir.into(),
+        directory_limits(max_entries, deadline),
+    )?))
+}
+
+fn directory_limits(max_entries: usize, deadline: Instant) -> WalkLimits {
+    WalkLimits {
         max_depth: 1,
         max_entries,
         deadline: Some(deadline),
-    };
-    let mut walk = harw_fsutil::walk_beneath(&workspace.walk_path(dir, rel), limits)?;
+    }
+}
+
+fn collect_directory(
+    mut walk: harw_fsutil::WalkBeneath,
+) -> (Vec<WalkEntry>, Option<StopReason>) {
     let entries: Vec<WalkEntry> = walk.by_ref().filter_map(Result::ok).collect();
     let stop = match walk.stopped() {
         Some(WalkStop::EntryLimit) => Some(StopReason::EntryLimit),
         Some(WalkStop::Deadline) => Some(StopReason::Deadline),
         Some(WalkStop::DepthLimit) | None => None,
     };
-    Ok((entries, stop))
+    (entries, stop)
 }
 
 /// Ausschlussregel: `(name, ist_verzeichnis) -> auslassen`.

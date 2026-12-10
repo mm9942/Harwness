@@ -39,6 +39,17 @@ pub struct ApprovalRequest {
     /// Werkzeugname darin ist bereits escapt. `None`, wenn ein anderer
     /// Handler gefragt hat; über eine Remote-Sitzung heute immer `None`.
     pub reason: Option<String>,
+    #[cfg(feature = "remote")]
+    pub(crate) remote_session: Option<crate::RemoteSessionRef>,
+}
+
+impl ApprovalRequest {
+    /// Source-bound session that requested approval, if remote.
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn remote_session(&self) -> Option<&crate::RemoteSessionRef> {
+        self.remote_session.as_ref()
+    }
 }
 
 /// Die Entscheidung über eine [`ApprovalRequest`].
@@ -192,6 +203,8 @@ mod tests {
             tool: tool.into(),
             arguments: serde_json::Value::Null,
             reason: None,
+            #[cfg(feature = "remote")]
+            remote_session: None,
         })
     }
 

@@ -71,6 +71,9 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     /** Welche Liste gezeigt wird; beide Verbindungen laufen unabhaengig davon weiter. */
     private var viewLocal by mutableStateOf(false)
+    // DoD is a destination, not a third execution backend.
+    private var showDod by mutableStateOf(false)
+    private var dodOpenInbox by mutableStateOf(false)
     private val connection get() = when (window.alertTarget?.scope?.backend) {
         SessionHomeBackend.Local -> onDevice
         SessionHomeBackend.Cloud -> cloud
@@ -220,6 +223,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey) ?: false
+        showDod = savedInstanceState?.getBoolean("home.dod") == true
         refreshStartupPin()
         approvalAuthorization.restoreCredentialState(savedInstanceState?.getBoolean(AwaitingCredentialKey) == true)
         lifecycleScope.launch {
@@ -342,6 +346,22 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     // Deep-Link und Benachrichtigungs-Extra sind unvertrauene Eingabe: nur geprueft navigieren.
     private fun handleLink(intent: Intent?) {
+        if (intent?.action == OpenDodAction) {
+            // Navigation only, and only for the current authenticated source.
+            // A stale notification must not select another profile or session.
+            val token = runCatching { intent.getStringExtra(ExtraDodScope) }.getOrNull()
+            val openInbox = runCatching { intent.getBooleanExtra(ExtraDodInbox, false) }.getOrDefault(false)
+            intent.removeExtra(ExtraDodScope)
+            intent.removeExtra(ExtraDodInbox)
+            intent.action = null
+            intent.data = null
+            if (token != null && token == dodAlertScope(cloud.state.value)?.token()) {
+                closeExternalSurfaces()
+                dodOpenInbox = openInbox
+                showDod = true
+            }
+            return
+        }
         if (intent?.action == HarwConnectionService.OpenSessionAlertAction) {
             val target = alertTargetFromIntent(intent)
             intent.removeExtra(HarwConnectionService.ExtraOpenSession)
@@ -356,6 +376,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     window.selectAlertSession(target.id)
                 ) {
                     viewLocal = local
+                    showDod = false
                     closeExternalSurfaces()
                 }
             }
@@ -373,6 +394,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         val link = linkFromIntent(intent)
         intent?.removeExtra(HarwConnectionService.ExtraOpenSession)
         if (link == null) return
+        showDod = false
         window.openLink(link)
         intent?.data = null
     }
@@ -394,6 +416,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean(SelectedLocalBackendKey, viewLocal)
+        outState.putBoolean("home.dod", showDod)
         outState.putBoolean(AwaitingCredentialKey, approvalAuthorization.awaitingCredential)
         super.onSaveInstanceState(outState)
     }
@@ -793,6 +816,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         BackHandler(window.newChat != null && settingsRoute == null) {
             if (!(if (window.newChat?.local == true) localState else cloudState).creating) window.closeNewChat()
         }
+        BackHandler(showDod) { showDod = false }
         DeviceApprovalHost()
         // Verwalten ist eine Server-Funktion: Hub, Modelle und Befehle sprechen immer mit der Cloud,
         // auch wenn gerade die Lokal-Ansicht offen ist (der On-Device-Host kennt keine Verwaltung).
@@ -833,6 +857,28 @@ internal open class MainActivity : HarwLocaleActivity() {
             )
         }
         when {
+            showDod -> {
+                // A notification may open DoD over a chat, a draft or Settings.
+                // Keep that work surface and its execution backend intact;
+                // return with Back rather than rebinding its session ID.
+                val interruptedWork = sessionId != null || projectKey != null ||
+                    window.newChat != null || settingsRoute != null
+                Column(Modifier.fillMaxSize()) {
+                    HarwHeader(title = "Security Center", onBack = { showDod = false }) {
+                        ConnectionBadge(cloudState)
+                    }
+                    if (!interruptedWork) {
+                        HomeDestinationSwitch(HomeDestination.Dod, !cloudState.stopping) { destination ->
+                            if (destination != HomeDestination.Dod) {
+                                showDod = false
+                                viewChosen = true
+                                viewLocal = destination == HomeDestination.Local
+                            }
+                        }
+                    }
+                    DodScreen(cloud, cloudState, approvalAuthorization, dodOpenInbox, Modifier.weight(1f))
+                }
+            }
             settingsRoute == SettingsRoute.Hub -> {
                 SettingsHub(
                     state = manageState,
@@ -1126,11 +1172,13 @@ internal open class MainActivity : HarwLocaleActivity() {
                             title = if (showInternal && internalOpen) "Internal"
                             else androidx.compose.ui.res.stringResource(R.string.unified_home_overview),
                         ) { ConnectionBadge(state) }
-                        BackendSwitch(
-                            local = state.local,
+                        HomeDestinationSwitch(
+                            selected = if (state.local) HomeDestination.Local else HomeDestination.Cloud,
                             enabled = !state.stopping,
-                            onSelect = { viewChosen = true; viewLocal = it },
-                        )
+                        ) { destination ->
+                            if (destination == HomeDestination.Dod) { dodOpenInbox = false; showDod = true }
+                            else { viewChosen = true; viewLocal = destination == HomeDestination.Local }
+                        }
                         if (showInternal && internalOpen) {
                             SystemSessionsScreen(state, connection, onBack = { internalOpen = false }, modifier = Modifier.weight(1f))
                         } else {

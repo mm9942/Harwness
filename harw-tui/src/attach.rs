@@ -6,8 +6,8 @@
 //! existing history cells ([`crate::history_cell`]), plain input lines are
 //! submitted as turns, and slash commands steer the session.
 //!
-//! Commands: `/approve [ID]`, `/once [ID]`, `/reject [ID]`, `/interrupt`,
-//! `/help`, `/detach` (also `/quit`, `/q`, EOF).
+//! Commands: `/approve [ID]`, `/once [ID]`, `/reject [ID]`,
+//! `/answer ID JSON`, `/interrupt`, `/help`, `/detach` (also `/quit`, `/q`, EOF).
 //!
 //! Live token deltas are not rendered; a finished item is printed when the
 //! host reports it (replay and live therefore look the same).
@@ -24,6 +24,7 @@ use harw_protocol::{
     ApprovalKind, ApprovalRequest, ContentPart, Cursor, FrameEnvelope, FrameSource, PortError,
     SessionEvent, SessionFrame, SessionPort, StreamProfile, ToolCallResult, TurnEvent, TurnItem,
 };
+use harw_tool_plan::ask_user::{self, AskUserArgs};
 use harw_types::{ApprovalId, ReviewDecision, SessionId};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
@@ -141,12 +142,32 @@ pub async fn run_attach(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
 ) -> Result<(), AttachError> {
+    run_stdio(port, session, #[cfg(feature = "onion-dod")] None).await
+}
+
+/// Mounts `/dod` on an interactive attachment to its already-selected source.
+#[cfg(feature = "onion-dod")]
+pub async fn run_attach_with_dod(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    dod: Arc<dyn crate::hosted_dod::HostedDodConnector>,
+) -> Result<(), AttachError> {
+    run_stdio(port, session, Some(dod)).await
+}
+
+async fn run_stdio(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    #[cfg(feature = "onion-dod")] dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+) -> Result<(), AttachError> {
     let (tx, rx) = mpsc::unbounded_channel();
-    // Blocking stdin reads live on their own thread; the view only sees lines.
+    let (advance, reader) = std::sync::mpsc::channel();
+    let _ = advance.send(());
+    // The alternate-screen DoD view takes input ownership between line reads.
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut line = String::new();
-        loop {
+        while reader.recv().is_ok() {
             line.clear();
             match stdin.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
@@ -162,7 +183,12 @@ pub async fn run_attach(
         }
     });
     let mut out = std::io::stdout();
-    attach_loop(port, session, rx, &mut out).await
+    attach_loop_inner(port, session, AttachInput {
+        lines: rx,
+        advance: Some(advance),
+        #[cfg(feature = "onion-dod")]
+        dod,
+    }, &mut out).await
 }
 
 fn render_cell(cell: &dyn HistoryCell, out: &mut dyn Write) -> Result<(), AttachError> {
@@ -235,6 +261,12 @@ fn render_turn(
                 };
                 writeln!(out, "{tag}  -> {status} ({} ms)", result.duration_ms)?;
             }
+            TurnItem::BackgroundResult(item) => {
+                if item.result.is_valid() {
+                    let text = crate::sanitize::sanitize_display(item.result.body());
+                    writeln!(out, "{tag}{}", text)?;
+                }
+            }
             TurnItem::Error(e) => {
                 writeln!(
                     out,
@@ -257,6 +289,9 @@ fn render_turn(
 }
 
 fn render_approval(request: &ApprovalRequest, out: &mut dyn Write) -> Result<(), AttachError> {
+    if let Some(arguments) = request.kind.question_arguments() {
+        return render_question(request, arguments, out);
+    }
     let what = match &request.kind {
         ApprovalKind::Exec { command, cwd, .. } => format!("exec `{}` in {cwd}", command.join(" ")),
         ApprovalKind::Patch { changes, .. } => format!("patch of {} file(s)", changes.len()),
@@ -268,6 +303,46 @@ fn render_approval(request: &ApprovalRequest, out: &mut dyn Write) -> Result<(),
         request.id.as_str(),
         crate::sanitize::sanitize_inline(&request.summary)
     )?;
+    Ok(())
+}
+
+fn render_question(
+    request: &ApprovalRequest,
+    arguments: &serde_json::Value,
+    out: &mut dyn Write,
+) -> Result<(), AttachError> {
+    let id = request.id.as_str();
+    writeln!(out, "? question {id}")?;
+    let Some(args) = serde_json::from_value::<AskUserArgs>(arguments.clone())
+        .ok()
+        .filter(|args| ask_user::validate(args).is_ok())
+    else {
+        writeln!(out, "  Question unavailable. /reject {id} to skip")?;
+        return Ok(());
+    };
+    for question in &args.questions {
+        let selection = if question.multi_select { "choose one or more" } else { "choose one" };
+        writeln!(
+            out,
+            "  {} ({selection})",
+            crate::sanitize::sanitize_inline(&question.question)
+        )?;
+        for option in &question.options {
+            let label = crate::sanitize::sanitize_inline(&option.label);
+            if let Some(description) = &option.description {
+                writeln!(out, "    {label} — {}", crate::sanitize::sanitize_inline(description))?;
+            } else {
+                writeln!(out, "    {label}")?;
+            }
+        }
+    }
+    let answers: Vec<_> = args.questions.iter().map(|question| {
+        serde_json::json!({ "question": question.question, "selected": [] })
+    }).collect();
+    let template = serde_json::json!({ "answers": answers });
+    writeln!(out, "  Fill in each selected list with exact labels, or add an other string for free text.")?;
+    writeln!(out, "  /answer {id} {template}")?;
+    writeln!(out, "  /reject {id} to skip")?;
     Ok(())
 }
 
@@ -284,7 +359,7 @@ struct View<'a> {
     head: Cursor,
     can_steer: bool,
     can_approve: bool,
-    pending: VecDeque<ApprovalId>,
+    pending: VecDeque<ApprovalRequest>,
     counter: u64,
     out: &'a mut dyn Write,
 }
@@ -320,8 +395,8 @@ impl View<'_> {
                 )?;
             }
             SessionFrame::ApprovalRequested(request) => {
-                if !self.pending.contains(&request.id) {
-                    self.pending.push_back(request.id.clone());
+                if !self.pending.iter().any(|pending| pending.id == request.id) {
+                    self.pending.push_back(request.clone());
                 }
                 render_approval(request, self.out)?;
             }
@@ -330,7 +405,7 @@ impl View<'_> {
                 decision,
                 by,
             } => {
-                self.pending.retain(|id| id != request_id);
+                self.pending.retain(|request| &request.id != request_id);
                 writeln!(
                     self.out,
                     "approval {} resolved ({decision:?}) by {by}",
@@ -387,15 +462,15 @@ impl View<'_> {
             return Ok(false);
         }
         if let Some(command) = line.strip_prefix('/') {
-            let mut words = command.split_whitespace();
-            let name = words.next().unwrap_or_default();
-            let arg = words.next();
+            let command = command.trim_start();
+            let (name, args) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+            let arg = args.split_whitespace().next();
             return match name {
                 "detach" | "quit" | "q" => Ok(true),
                 "help" => {
                     writeln!(
                         self.out,
-                        "/approve [ID]  /once [ID]  /reject [ID]  /interrupt  /detach; any other line is sent as a turn"
+                        "/approve [ID]  /once [ID]  /reject [ID]  /answer ID JSON  /interrupt  /detach; any other line is sent as a turn"
                     )?;
                     Ok(false)
                 }
@@ -422,6 +497,7 @@ impl View<'_> {
                     .decide(arg, ReviewDecision::ApprovedOnce)
                     .await
                     .map(|()| false),
+                "answer" => self.answer(args.trim()).await.map(|()| false),
                 "reject" => self
                     .decide(arg, ReviewDecision::Rejected)
                     .await
@@ -474,36 +550,77 @@ impl View<'_> {
             writeln!(self.out, "! not allowed: no approval capability")?;
             return Ok(());
         }
-        let id = match arg {
-            Some(text) => self
-                .pending
-                .iter()
-                .find(|id| id.as_str().starts_with(text))
-                .cloned(),
-            None => self.pending.front().cloned(),
+        let request = match arg {
+            Some(text) => self.pending.iter().find(|request| request.id.as_str().starts_with(text)),
+            None => self.pending.front(),
         };
-        let Some(id) = id else {
+        let Some(request) = request else {
             writeln!(self.out, "! no matching pending approval")?;
             return Ok(());
         };
+        let id = request.id.clone();
+        if request.kind.question_arguments().is_some() && decision != ReviewDecision::Rejected {
+            writeln!(
+                self.out,
+                "! this question needs /answer {} JSON or /reject {} to skip",
+                id.as_str(),
+                id.as_str()
+            )?;
+            return Ok(());
+        }
+        self.send_decision(id, decision, None).await
+    }
+
+    async fn answer(&mut self, args: &str) -> Result<(), AttachError> {
+        if !self.can_approve {
+            writeln!(self.out, "! not allowed: no approval capability")?;
+            return Ok(());
+        }
+        let Some((id, reply)) = args.split_once(char::is_whitespace) else {
+            writeln!(self.out, "! usage: /answer ID JSON")?;
+            return Ok(());
+        };
+        let Some(request) = self.pending.iter().find(|request| request.id.as_str() == id) else {
+            writeln!(self.out, "! no matching pending question; use its full request ID")?;
+            return Ok(());
+        };
+        let Some(arguments) = request.kind.question_arguments() else {
+            writeln!(self.out, "! this request is an approval; use /approve, /once, or /reject")?;
+            return Ok(());
+        };
+        let reply = reply.trim_start();
+        if let Err(error) = ask_user::parse_hosted_answer(arguments, reply) {
+            writeln!(self.out, "! {}", crate::sanitize::sanitize_inline(&error))?;
+            return Ok(());
+        }
+        self.send_decision(request.id.clone(), ReviewDecision::Approved, Some(reply.to_owned()))
+            .await
+    }
+
+    async fn send_decision(
+        &mut self,
+        id: ApprovalId,
+        decision: ReviewDecision,
+        reason: Option<String>,
+    ) -> Result<(), AttachError> {
         match self
             .port
             .respond(ApprovalRespondParams {
                 request_id: id.clone(),
                 decision,
-                reason: None,
+                reason,
             })
             .await
         {
             Ok(RespondResult::Resolved) => {
-                self.pending.retain(|p| p != &id);
+                self.pending.retain(|request| request.id != id);
             }
             Ok(RespondResult::AlreadyResolved { by }) => {
-                self.pending.retain(|p| p != &id);
+                self.pending.retain(|request| request.id != id);
                 writeln!(self.out, "-- already resolved by {by}")?;
             }
             Ok(RespondResult::Expired) => {
-                self.pending.retain(|p| p != &id);
+                self.pending.retain(|request| request.id != id);
                 writeln!(self.out, "-- approval expired")?;
             }
             Ok(RespondResult::Denied { reason }) => writeln!(self.out, "! denied: {reason}")?,
@@ -532,7 +649,28 @@ impl View<'_> {
 pub async fn attach_loop(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
-    mut input: mpsc::UnboundedReceiver<String>,
+    input: mpsc::UnboundedReceiver<String>,
+    out: &mut dyn Write,
+) -> Result<(), AttachError> {
+    attach_loop_inner(port, session, AttachInput {
+        lines: input,
+        advance: None,
+        #[cfg(feature = "onion-dod")]
+        dod: None,
+    }, out).await
+}
+
+struct AttachInput {
+    lines: mpsc::UnboundedReceiver<String>,
+    advance: Option<std::sync::mpsc::Sender<()>>,
+    #[cfg(feature = "onion-dod")]
+    dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+}
+
+async fn attach_loop_inner(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    mut input: AttachInput,
     out: &mut dyn Write,
 ) -> Result<(), AttachError> {
     let session_id = match session {
@@ -553,6 +691,10 @@ pub async fn attach_loop(
         session_id.as_str(),
         ack.session.title.as_deref().unwrap_or("untitled")
     )?;
+    #[cfg(feature = "onion-dod")]
+    if input.dod.is_some() {
+        writeln!(out, "/dod opens the security view for this pinned worker")?;
+    }
     let mut view = View {
         port: Arc::clone(&port),
         session: session_id.clone(),
@@ -579,13 +721,13 @@ enum Event {
 async fn pump(
     view: &mut View<'_>,
     mut frames: Box<dyn FrameSource>,
-    input: &mut mpsc::UnboundedReceiver<String>,
+    input: &mut AttachInput,
 ) -> Result<(), AttachError> {
     let mut reattaches = 0_u32;
     loop {
         let event = tokio::select! {
             frame = frames.next() => Event::Frame(Box::new(frame)),
-            line = input.recv() => Event::Line(line),
+            line = input.lines.recv() => Event::Line(line),
         };
         match event {
             Event::Frame(frame) => match *frame {
@@ -601,6 +743,7 @@ async fn pump(
                         let session = view.session.clone();
                         let (head, new_frames) = reattach(&view.port, &session, from).await?;
                         view.head = head;
+                        view.pending.clear();
                         frames = new_frames;
                     }
                 },
@@ -609,8 +752,26 @@ async fn pump(
             },
             Event::Line(None) => return Ok(()),
             Event::Line(Some(line)) => {
+                #[cfg(feature = "onion-dod")]
+                if line.trim() == "/dod" {
+                    if let Some(connector) = input.dod.clone() {
+                        view.out.flush()?;
+                        if let Err(error) = crate::app::hosted_dod::run(connector).await {
+                            writeln!(view.out, "! DoD view: {error}")?;
+                        }
+                    } else {
+                        writeln!(view.out, "! DoD requires an interactive pinned Onion attachment")?;
+                    }
+                    if let Some(advance) = &input.advance {
+                        let _ = advance.send(());
+                    }
+                    continue;
+                }
                 if view.on_input(&line).await? {
                     return Ok(());
+                }
+                if let Some(advance) = &input.advance {
+                    let _ = advance.send(());
                 }
             }
         }
@@ -927,6 +1088,78 @@ mod tests {
         assert!(out.contains("no matching pending approval"));
         assert!(out.contains("unknown command"));
         assert!(fake.responds.lock().map(|r| r.is_empty()).unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn hosted_question_requires_the_exact_id_and_structured_answer() {
+        let fake = Arc::new(Fake::default());
+        let mut out = Vec::new();
+        let mut view = View {
+            port: fake.clone(),
+            session: SessionId::from_str("s1"),
+            head: Cursor::default(),
+            can_steer: true,
+            can_approve: true,
+            pending: VecDeque::new(),
+            counter: 0,
+            out: &mut out,
+        };
+        let request = ApprovalRequest {
+            id: ApprovalId::from_str("ask-one"),
+            work_id: harw_types::WorkId::new(),
+            kind: ApprovalKind::DynamicTool {
+                turn_id: harw_types::TurnId::new(),
+                tool_name: "ask_user".into(),
+                arguments: serde_json::json!({ "questions": [{
+                    "question": "Choose a variant",
+                    "options": [{"label": "Version one"}, {"label": "Version two"}]
+                }] }),
+            },
+            summary: "Choose a variant".into(),
+            risk: harw_types::RiskLevel::Medium,
+            requested_at: jiff::Timestamp::UNIX_EPOCH,
+            timeout_at: ApprovalRequest::default_timeout_at(jiff::Timestamp::UNIX_EPOCH),
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        };
+        let mut frame = FrameEnvelope {
+            session_id: view.session.clone(),
+            cursor: Cursor::default(),
+            frame: SessionFrame::ApprovalRequested(request.clone()),
+        };
+        assert!(view.on_frame(&frame).is_ok());
+        let answer = r#"{"answers": [{"question": "Choose a variant", "selected": ["Version two"]}]}"#;
+        for input in [
+            "/approve ask-one".to_owned(),
+            "/once".to_owned(),
+            format!("/answer ask {answer}"),
+            "/answer ask-one {}".to_owned(),
+        ] {
+            assert!(view.on_input(&input).await.is_ok());
+        }
+        assert!(fake.responds.lock().map(|calls| calls.is_empty()).unwrap_or(false));
+        assert!(view.on_input(&format!("/answer ask-one {answer}")).await.is_ok());
+
+        let skip_id = ApprovalId::from_str("ask-skip");
+        frame.frame = SessionFrame::ApprovalRequested(ApprovalRequest {
+            id: skip_id.clone(),
+            ..request
+        });
+        assert!(view.on_frame(&frame).is_ok());
+        assert!(view.on_input("/reject ask-skip").await.is_ok());
+        let calls = fake.responds.lock().map(|calls| calls.clone()).unwrap_or_default();
+        assert_eq!(calls, [
+            ApprovalRespondParams {
+                request_id: ApprovalId::from_str("ask-one"),
+                decision: ReviewDecision::Approved,
+                reason: Some(answer.to_owned()),
+            },
+            ApprovalRespondParams {
+                request_id: skip_id,
+                decision: ReviewDecision::Rejected,
+                reason: None,
+            }
+        ]);
+        assert!(String::from_utf8_lossy(&out).contains("/answer ask-one"));
     }
 
     #[tokio::test]

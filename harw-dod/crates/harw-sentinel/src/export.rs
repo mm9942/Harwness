@@ -142,6 +142,8 @@ pub const HOSTNAME_PATH: &str = "/proc/sys/kernel/hostname";
 /// PL-100 WP0.12 fields. Every change is additive (see the module
 /// documentation).
 pub const EXPORT_SCHEMA_VERSION: u32 = 3;
+/// v4 adds complete dispatch attribution; otherwise the writer keeps v3.
+pub const DISPATCH_SCHEMA_VERSION: u32 = 4;
 
 /// Longest exported `scope` (cgroup path) in bytes; a longer value is
 /// withheld (`scope_obfuscated`) rather than truncated, because a cut path
@@ -204,6 +206,8 @@ struct ExportLine<'a> {
     scope_obfuscated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence_card: Option<&'a EvidenceCard>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch: Option<&'a DispatchOrigin>,
 }
 
 /// Alles, was eine Exportzeile über einen Befund trägt (Schema v3).
@@ -252,6 +256,37 @@ pub struct LineFields<'a> {
     pub record_digest: Option<ContentDigest>,
     /// Zusammenfassung der auslösenden Ereignisse.
     pub evidence_card: Option<&'a EvidenceCard>,
+    /// Complete trigger-set attribution, not inferred from a rule or summary.
+    pub dispatch: Option<&'a DispatchOrigin>,
+}
+
+/// A v4 attribution. Mixed/unknown sensors do not get a dispatch identity.
+/// An absent actor is not silently discarded when deciding the uid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DispatchOrigin {
+    sensor: String,
+    uid: Option<u32>,
+    loopback: bool,
+}
+
+impl DispatchOrigin {
+    #[must_use]
+    pub fn from_events(events: &[&SecurityEvent]) -> Option<Self> {
+        let sensor = agreed(events.iter().map(|event| event.sensor.as_str()))?;
+        if sensor.is_empty() || sensor.len() > 64
+            || !sensor.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        let uid = agreed(events.iter().map(|event| event.actor.as_ref().map(|actor| actor.uid))).flatten();
+        // True only when every trigger is an actual loopback egress event.
+        // Never derive an exemption from an evidence card's partial fields.
+        let loopback = events.iter().all(|event| match &event.kind {
+            EventKind::EgressFlow { destination, .. } => destination.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+            _ => false,
+        });
+        Some(Self { sensor: sensor.to_owned(), uid, loopback })
+    }
 }
 
 impl<'a> LineFields<'a> {
@@ -280,6 +315,7 @@ impl<'a> LineFields<'a> {
             stamp,
             record_digest: None,
             evidence_card: None,
+            dispatch: None,
         }
     }
 }
@@ -536,7 +572,7 @@ pub fn encode_line(
     let scope = sanitize_scope(fields.scope);
     let scope_obfuscated = scope.is_none() && fields.scope.is_some_and(|raw| !raw.is_empty());
     let line = ExportLine {
-        schema_version: EXPORT_SCHEMA_VERSION,
+        schema_version: if fields.dispatch.is_some() { DISPATCH_SCHEMA_VERSION } else { EXPORT_SCHEMA_VERSION },
         finding_id: fields.finding_id,
         host,
         rule_id: fields.rule_id,
@@ -555,6 +591,7 @@ pub fn encode_line(
         cgroup_kid: fields.cgroup_kid,
         scope_obfuscated,
         evidence_card: fields.evidence_card,
+        dispatch: fields.dispatch,
     };
     let mut encoded = serde_json::to_string(&line)?;
     encoded.push('\n');
@@ -1533,6 +1570,7 @@ mod tests {
             stamp: stamp_at(observed_at),
             record_digest: None,
             evidence_card: None,
+            dispatch: None,
         }
     }
 
@@ -1583,6 +1621,7 @@ mod tests {
             },
             record_digest: Some(record_digest),
             evidence_card: Some(card),
+            dispatch: None,
         };
         encode_line(&fields, &host()?, INSTANCE, 7).map_err(ctx("encode"))
     }
@@ -1926,6 +1965,22 @@ mod tests {
             serde_json::from_str(line.trim_end()).map_err(ctx("hub-shaped parse"))?;
         assert!(parsed.summary.len() <= MAX_SUMMARY_BYTES);
         assert!(parsed.summary.starts_with("evil\\u{000a}{"));
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_origin_requires_a_single_sensor_and_complete_loopback_evidence() -> TestResult {
+        let first = egress_event(Some(1000), "127.0.0.1", 443);
+        let second = egress_event(None, "::1", 443);
+        let origin = DispatchOrigin::from_events(&[&first, &second]).ok_or(TestError::Missing("origin"))?;
+        assert!(origin.loopback);
+        assert_eq!(origin.uid, None);
+        let remote = egress_event(Some(1000), "192.0.2.1", 443);
+        assert!(!DispatchOrigin::from_events(&[&first, &remote]).ok_or(TestError::Missing("mixed origin"))?.loopback);
+        let mut other = second.clone();
+        other.sensor = harw_types::SensorId::from_str("another-probe");
+        assert!(DispatchOrigin::from_events(&[&first, &other]).is_none());
+        assert!(DispatchOrigin::from_events(&[]).is_none());
         Ok(())
     }
 

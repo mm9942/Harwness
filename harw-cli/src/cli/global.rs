@@ -232,6 +232,10 @@ pub struct ChatArgs {
 /// Argumente für eine einmalige Anfrage ohne interaktive Oberfläche (`harw exec`).
 #[derive(Debug, Clone, Default, Args)]
 pub struct ExecArgs {
+    /// Ergänzt die lokalen Werkzeuge um lesende Aliasse für dieses private Remote-Workspace-Profil.
+    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+    #[arg(long, value_name = "DATEI", value_hint = ValueHint::FilePath)]
+    pub remote_workspace: Option<PathBuf>,
     /// Die Anfrage; mehrere Wörter werden mit Leerzeichen zusammengesetzt.
     #[arg(
         value_name = "PROMPT",

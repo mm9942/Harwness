@@ -510,6 +510,10 @@ impl WorkbenchContextProvider {
 }
 
 impl ContextProvider for WorkbenchContextProvider {
+    fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
+        Some(&[WORKBENCH_CONTEXT_NAMESPACE])
+    }
+
     fn contribute<'a>(&'a self, ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
         let session_id = ctx.session_id.as_str().to_owned();
         Box::pin(async move {

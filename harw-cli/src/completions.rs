@@ -20,7 +20,7 @@ use crate::cli::CompletionsCommand;
 /// Programmname, für den das `harw`-Vervollständigungsskript erzeugt wird.
 const BIN_NAME: &str = "harw";
 
-/// Weitere harw-Programme, an die `--all-binaries` Installation bzw. Entfernung weiterreicht.
+/// DoD-Programme mit einem `completions`-Unterbefehl.
 pub const DOD_BINARIES: [&str; 5] = [
     "harw-sentinel",
     "harw-probe-bpf",
@@ -150,17 +150,18 @@ mod tests {
     use super::DOD_BINARIES;
     use crate::test_support::TestResult;
 
-    /// `--all-binaries` reicht an genau die Programme weiter, die das
-    /// DoD-Paket installiert, in Manifest-Reihenfolge (PL-100 WP1.8:
-    /// inklusive `harw-probe-netlink`). Die einzige Quelle ist
-    /// `harw_install::DOD_PACKAGE_BINARIES`.
+    /// `--all-binaries` reicht an installierte DoD-Programme mit einem
+    /// `completions`-Unterbefehl weiter, in Manifest-Reihenfolge.
     #[test]
     fn test_dod_binaries_are_the_dod_package_binaries() -> TestResult {
-        assert_eq!(
-            DOD_BINARIES.as_slice(),
-            harw_install::DOD_PACKAGE_BINARIES,
-            "DOD_BINARIES weicht von harw_install::DOD_PACKAGE_BINARIES ab"
-        );
+        let (supported, unsupported): (Vec<_>, Vec<_>) = harw_install::DOD_PACKAGE_BINARIES
+            .iter()
+            .copied()
+            .partition(|binary| DOD_BINARIES.contains(binary));
+        assert_eq!(supported.as_slice(), DOD_BINARIES.as_slice());
+        // The socket-activated daemon and its operator client currently
+        // have no `completions` command.
+        assert_eq!(unsupported, ["harw-escalator", "harw-dod-approve"]);
         Ok(())
     }
 }

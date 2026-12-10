@@ -926,6 +926,13 @@ impl AgentMonitor {
                         None,
                     );
                 }
+                TurnItem::BackgroundResult(item) => {
+                    if item.result.is_valid() {
+                        if let Some(line) = item.result.body().lines().next() {
+                            live.trace.push_status(&crate::sanitize::sanitize_inline(line));
+                        }
+                    }
+                }
                 TurnItem::Error(error) => {
                     live.trace.push_status(&crate::i18n::tr_args(
                         "agents.error",
@@ -2918,6 +2925,7 @@ mod tests {
                 estimated_next_tokens: None,
                 threshold_tokens: None,
                 reserve_tokens: None,
+                diagnostics: None,
             },
         )?);
         monitor.apply(&ev(
@@ -3367,6 +3375,7 @@ mod tests {
                     estimated_next_tokens: None,
                     threshold_tokens: None,
                     reserve_tokens: None,
+                    diagnostics: None,
                 },
                 TurnEvent::ReasoningDelta {
                     turn_id: turn.clone(),
@@ -3546,6 +3555,7 @@ mod tests {
                 estimated_next_tokens: None,
                 threshold_tokens: None,
                 reserve_tokens: None,
+                diagnostics: None,
             },
         )
     }

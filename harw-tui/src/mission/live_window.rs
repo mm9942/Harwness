@@ -84,6 +84,28 @@ struct LiveLine {
     style: Style,
 }
 
+/// Renders a fixed activity row below the scrollable part of an activity pane.
+pub(crate) fn reserve_activity_row(
+    mut area: Rect,
+    activity: Option<&str>,
+    buf: &mut Buffer,
+    theme: Theme,
+) -> Rect {
+    if let Some(activity) = activity.filter(|_| area.height > 0) {
+        area.height -= 1;
+        let row = Rect::new(area.x, area.y.saturating_add(area.height), area.width, 1);
+        render_activity_row(activity, row, buf, theme);
+    }
+    area
+}
+
+pub(crate) fn render_activity_row(activity: &str, area: Rect, buf: &mut Buffer, theme: Theme) {
+    if area.width > 0 && area.height > 0 {
+        let text = fit_width(activity, usize::from(area.width));
+        Paragraph::new(text).style(style::dim_style(theme)).render(area, buf);
+    }
+}
+
 /// Content of the LIVE window for one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LiveView {
@@ -417,6 +439,7 @@ pub(crate) fn render_window(
     theme: Theme,
     scroll: &ChatScroll,
     focused: bool,
+    work_driver: Option<&str>,
 ) {
     let area = area.intersection(buf.area);
     if area.width < 3 || area.height < 3 {
@@ -441,6 +464,7 @@ pub(crate) fn render_window(
         .title(fit_width(&title, inner_width));
     let inner = block.inner(area);
     block.render(area, buf);
+    let inner = reserve_activity_row(inner, work_driver, buf, theme);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -732,7 +756,7 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                render_window(view, area, frame.buffer_mut(), Theme::Dark, scroll, true);
+                render_window(view, area, frame.buffer_mut(), Theme::Dark, scroll, true, None);
             })
             .map_err(ctx("draw"))?;
         let buffer = terminal.backend().buffer();

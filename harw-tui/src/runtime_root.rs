@@ -91,7 +91,7 @@ use harw_operations::session_control::UiaSelection;
 use harw_protocol::events::{SessionEvent, TurnEvent};
 use harw_runtime::{RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, ServiceSurface};
 use harw_session_store::meta::{self, SessionMeta};
-use harw_types::{Clock, SessionId, SystemClock};
+use harw_types::{Clock, SessionId, SystemClock, WorkId};
 
 use crate::app::{
     ChatApp, ResumeSessionSelector, TerminalGuard, TuiError, TuiPlanServices, TuiRunOutcome,
@@ -603,6 +603,42 @@ impl std::fmt::Debug for TuiRunOptions {
 /// # }
 /// ```
 pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result<(), TuiError> {
+    run_tui_inner(assembly, options, None)
+}
+
+/// The two steps of starting the operator's exact WorkDriver proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkDriverLaunchPhase {
+    /// Bind the approved location before publishing the durable job.
+    Prepare,
+    /// Start the exact worker once the job is admitted.
+    Launch,
+}
+
+/// Binds and starts a detached worker for an exact, approved WorkDriver job.
+pub type WorkDriverLauncher =
+    Arc<dyn Fn(&WorkId, WorkDriverLaunchPhase) -> Result<(), String> + Send + Sync>;
+
+/// Runs the local TUI with an optional process launcher supplied by its CLI.
+///
+/// The launcher binds the workspace after approval and starts the worker
+/// after durable admission. Both calls run off the UI thread.
+///
+/// # Errors
+/// Returns the same runtime and terminal errors as [`run_tui`].
+pub fn run_tui_with_work_driver(
+    assembly: Arc<RuntimeAssembly>,
+    options: TuiRunOptions,
+    launcher: WorkDriverLauncher,
+) -> Result<(), TuiError> {
+    run_tui_inner(assembly, options, Some(launcher))
+}
+
+fn run_tui_inner(
+    assembly: Arc<RuntimeAssembly>,
+    options: TuiRunOptions,
+    work_driver_launcher: Option<WorkDriverLauncher>,
+) -> Result<(), TuiError> {
     let TuiRunOptions {
         wiring,
         resume,
@@ -778,6 +814,7 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
                     &approval_driver,
                     &mut approvals,
                     &mut host_permit_prompts,
+                    work_driver_launcher.clone(),
                 ) => step,
             };
             match step? {

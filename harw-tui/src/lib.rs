@@ -16,6 +16,9 @@ pub mod app;
 pub mod approval;
 pub mod approval_dialog;
 pub mod attach;
+#[cfg(feature = "onion-dod")]
+#[path = "hosted/dod.rs"]
+pub mod hosted_dod;
 // Runde 5, Teil F: Auswahlfenster für `ask_user`.
 pub(crate) mod ask_user_dialog;
 pub(crate) mod chat_scroll;
@@ -133,7 +136,7 @@ pub use registry::{
 pub use relative_time::relative_time;
 pub use runtime_root::{
     FixedAgentUiRestrictions, TuiAssemblyFactory, TuiResume, TuiRunOptions, TuiSessionWiring,
-    run_tui,
+    WorkDriverLaunchPhase, WorkDriverLauncher, run_tui, run_tui_with_work_driver,
 };
 pub use session_picker::{PickerAction, SessionEntry, SessionPicker};
 pub use setup::{SetupApp, SetupOutcome, SetupStage, run_setup, run_setup_for};
