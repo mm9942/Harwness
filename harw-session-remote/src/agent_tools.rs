@@ -85,7 +85,7 @@ impl AgentToolConnection {
             || hello.wire_minor < TOOL_GATEWAY_WIRE_MINOR || !hello.features.is_empty()
         {
             let error = PortError::Denied("dedicated R18 tool capability was not negotiated".into());
-            wire.abort_transport(&error);
+            wire.abort_transport_with(&error);
             return Err(error);
         }
         Ok(Self {
@@ -107,7 +107,7 @@ impl AgentToolConnection {
 
     /// Stop this connection and fail its outstanding requests.
     pub fn retire(&self) {
-        self.wire.abort_transport(&PortError::Transport("workspace agent connection retired".into()));
+        self.wire.abort_transport_with(&PortError::Transport("workspace agent connection retired".into()));
     }
 
     fn admit(&self, session: &SessionId) -> Result<(), PortError> {
@@ -124,7 +124,7 @@ impl AgentToolConnection {
 
     fn invalid_reply(&self, message: &'static str) -> PortError {
         let error = PortError::Protocol(message.into());
-        self.wire.abort_transport(&error);
+        self.wire.abort_transport_with(&error);
         error
     }
 
@@ -136,7 +136,7 @@ impl AgentToolConnection {
             Ok(result) => result,
             Err(_) => {
                 let error = PortError::Transport("workspace agent request deadline expired".into());
-                self.wire.abort_transport(&error);
+                self.wire.abort_transport_with(&error);
                 Err(error)
             }
         }
