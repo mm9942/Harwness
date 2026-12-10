@@ -107,7 +107,7 @@ impl FsProfileIndex {
         index
     }
 
-    // Eine nicht auflösbare Wurzel (leerer Pfad) lässt `starts_with` nie zutreffen.
+    // Ein leerer Pfad markiert eine gesperrte Wurzel in `within_share_roots`.
     fn with_deny_all_roots(mut self) -> Self {
         self.options.share_roots = vec![PathBuf::new()];
         self
@@ -334,7 +334,7 @@ impl FsProfileIndex {
                 .options
                 .share_roots
                 .iter()
-                .any(|root| path.starts_with(root))
+                .any(|root| !root.as_os_str().is_empty() && path.starts_with(root))
     }
 }
 

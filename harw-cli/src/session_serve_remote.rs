@@ -2420,7 +2420,10 @@ mod tests {
         )?;
         std::fs::write(
             profile_dir.join("config.toml"),
-            "active_uia_definition = \"harwness.agent.fixture-uia@1\"\n",
+            // The recording provider is injected; the catalog entry supplies
+            // a context window large enough for the full gateway tool set.
+            "active_uia_definition = \"harwness.agent.fixture-uia@1\"\n\
+             default_model = \"claude-haiku-4-5-20251001\"\n",
         )?;
         Ok(())
     }
@@ -2592,6 +2595,7 @@ mod tests {
     #[tokio::test]
     async fn tui_session_continued_over_remote_host_sees_earlier_entries() -> TestResult {
         use harw_protocol::session_wire::{AttachParams, SubmitParams, SubmitResult};
+        use harw_protocol::{SessionEvent, SessionFrame, TurnEvent};
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         write_fixture_uia(dir)?;
@@ -2615,7 +2619,7 @@ mod tests {
         )
         .await?;
         let mobile = dial_projects(ingress.addr(), &gateway, &phone).await?;
-        let (ack, frames) = mobile
+        let (ack, mut frames) = mobile
             .attach(AttachParams {
                 session_id: id.clone(),
                 from: None,
@@ -2640,15 +2644,36 @@ mod tests {
             matches!(submitted, SubmitResult::Accepted { .. }),
             "{submitted:?}"
         );
-        let mut request = None;
-        for _ in 0..100 {
-            request = model.last();
-            if request.is_some() {
-                break;
+        let request = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                // Context preparation can call the provider before the submitted turn.
+                if let Some(request) = model.last().filter(|request| {
+                    request.history.items().iter().any(|item| matches!(
+                        item,
+                        harw_protocol::TurnItem::UserMessage(message) if message.content.iter().any(|part| matches!(
+                            part, harw_protocol::ContentPart::Text { text } if text == "continue-from-phone",
+                        )),
+                    ))
+                }) {
+                    return Ok(request);
+                }
+                match tokio::time::timeout(Duration::from_millis(100), frames.next()).await {
+                    Ok(Ok(Some(frame))) => match frame.frame {
+                        SessionFrame::Session(SessionEvent::SessionError { message, .. })
+                        | SessionFrame::Session(SessionEvent::SessionFailed { reason: message, .. })
+                        | SessionFrame::Turn(TurnEvent::TurnFailed { reason: message, .. }) => {
+                            return Err(message);
+                        }
+                        _ => {}
+                    },
+                    Ok(Ok(None)) => return Err("the attachment ended before the model call".into()),
+                    Ok(Err(error)) => return Err(error.to_string()),
+                    Err(_) => {}
+                }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let request = request.ok_or("the model was never called")?;
+        })
+        .await
+        .map_err(|_| "the model never received the submitted turn")??;
         let history = format!("{:?}", request.history.items());
         assert!(
             history.contains("earlier-entry-marker"),
