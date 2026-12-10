@@ -365,6 +365,14 @@ pub struct TerminalOutput {
     pub bytes: Vec<u8>,
 }
 
+impl TerminalOutput {
+    /// Constructs a block at the given attachment output offset.
+    #[must_use]
+    pub fn new(offset: u64, bytes: Vec<u8>) -> Self {
+        Self { offset, bytes }
+    }
+}
+
 impl fmt::Debug for TerminalOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TerminalOutput")
@@ -727,10 +735,9 @@ impl TerminalConnection {
             remote::TerminalEvent::Detached(session) => TerminalEvent::Detached(snapshot(session)),
             remote::TerminalEvent::Status(session) => TerminalEvent::Status(snapshot(session)),
             remote::TerminalEvent::State(session) => TerminalEvent::State(snapshot(session)),
-            remote::TerminalEvent::Output(block) => TerminalEvent::Output(TerminalOutput {
-                offset: block.offset,
-                bytes: block.bytes,
-            }),
+            remote::TerminalEvent::Output(block) => {
+                TerminalEvent::Output(TerminalOutput::new(block.offset, block.bytes))
+            }
             remote::TerminalEvent::OutputGap { from, to } => TerminalEvent::OutputGap { from, to },
             remote::TerminalEvent::InputConsumed { offset, bytes } => {
                 TerminalEvent::InputConsumed { offset, bytes }

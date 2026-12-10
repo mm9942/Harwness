@@ -21,7 +21,8 @@ use super::{
 
 const COMMAND_CAPACITY: usize = 64;
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
-const ECHO_WINDOW: Duration = Duration::from_millis(32);
+// The receipt and PTY output travel separately and can arrive further apart on Tor.
+const ECHO_WINDOW: Duration = Duration::from_millis(100);
 const ECHO_SLOTS: usize = 4;
 const CURSOR_KEY_BYTES: usize = 3;
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -1440,10 +1441,7 @@ mod tests {
     fn consecutive_receipts_give_separate_echo_frames_low_latency() {
         use FrameAfterEvent::{Coalesce, PublishNow};
 
-        let output = TerminalEvent::Output(harwness_sdk::TerminalOutput {
-            offset: 0,
-            bytes: vec![b'x'],
-        });
+        let output = TerminalEvent::Output(harwness_sdk::TerminalOutput::new(0, vec![b'x']));
         let receipt = |offset, bytes| TerminalEvent::InputConsumed { offset, bytes };
         let mut echo = VecDeque::new();
         let now = Instant::now();
@@ -1467,6 +1465,23 @@ mod tests {
             frame_after_event(&mut echo, &output, now + ECHO_WINDOW),
             Coalesce,
         );
+    }
+
+    #[test]
+    fn delayed_pty_echo_bypasses_the_frame_timer() {
+        use FrameAfterEvent::{Coalesce, PublishNow};
+
+        let now = Instant::now();
+        let mut echo = VecDeque::new();
+        let receipt = TerminalEvent::InputConsumed {
+            offset: 1,
+            bytes: 1,
+        };
+        let output = TerminalEvent::Output(harwness_sdk::TerminalOutput::new(0, vec![b'x']));
+        assert_eq!(frame_after_event(&mut echo, &receipt, now), Coalesce);
+        let arrival = now + Duration::from_millis(80);
+        assert_eq!(frame_after_event(&mut echo, &output, arrival), PublishNow);
+        assert_eq!(frame_after_event(&mut echo, &output, arrival), Coalesce);
     }
 
     #[test]
@@ -1496,7 +1511,7 @@ mod tests {
             PublishNow,
         );
         assert!(echo.is_empty());
-        let output = TerminalEvent::Output(harwness_sdk::TerminalOutput { offset: 5, bytes: vec![b'x'] });
+        let output = TerminalEvent::Output(harwness_sdk::TerminalOutput::new(5, vec![b'x']));
         assert_eq!(frame_after_event(&mut echo, &output, now), Coalesce);
     }
 
