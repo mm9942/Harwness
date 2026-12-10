@@ -330,6 +330,81 @@ async fn test_request_validation_and_limits() -> TestResult {
 }
 
 #[tokio::test]
+async fn test_exact_activation_epoch_commits_with_the_transition() -> TestResult {
+    let mut daemon = Daemon::start(BTreeSet::from([own_uid()?]), None).await?;
+    let socket = &daemon.socket;
+    let (status, _) = call(socket, "POST", "/v1/nodes", Some(REGISTER_N1)).await?;
+    assert_eq!(status, 201);
+
+    let state_path = daemon.state_dir.join("state.json");
+    let persisted = || -> TestResult<Value> {
+        Ok(serde_json::from_slice(&std::fs::read(&state_path)?)?)
+    };
+    let endpoints = [
+        ("activate", Some(r#"{"activation_epoch":0}"#), 400, Some("invalid_json"), "pending", 0),
+        (
+            "activate",
+            Some(r#"{"activation_epoch":18446744073709551615}"#),
+            400,
+            Some("invalid_request"),
+            "pending",
+            0,
+        ),
+        ("activate", Some(r#"{"activation_epoch":41}"#), 200, None, "active", 41),
+        ("drain", Some(r#"{"activation_epoch":42}"#), 400, Some("invalid_request"), "active", 41),
+        ("drain", None, 200, None, "draining", 41),
+        (
+            "undrain",
+            Some(r#"{"activation_epoch":40}"#),
+            409,
+            Some("activation_epoch_conflict"),
+            "draining",
+            41,
+        ),
+        (
+            "undrain",
+            Some(r#"{"activation_epoch":41}"#),
+            409,
+            Some("activation_epoch_conflict"),
+            "draining",
+            41,
+        ),
+        ("undrain", Some(r#"{"activation_epoch":50}"#), 200, None, "active", 50),
+        ("drain", None, 200, None, "draining", 50),
+        ("undrain", None, 200, None, "active", 51),
+    ];
+    for (action, body, status, code, state, epoch) in endpoints {
+        let path = format!("/v1/nodes/node-1:{action}");
+        let (actual_status, response) = call(socket, "POST", &path, body).await?;
+        assert_eq!(
+            (actual_status, error_code(&response)),
+            (status, code),
+            "{path} {body:?}"
+        );
+        let saved = persisted()?;
+        assert_eq!(
+            saved.pointer("/nodes/0/state").and_then(Value::as_str),
+            Some(state)
+        );
+        assert_eq!(
+            saved.get("activation_high_water").and_then(Value::as_u64),
+            Some(epoch)
+        );
+        if epoch > 0 {
+            assert_eq!(
+                saved.pointer("/activation_epochs/0/node").and_then(Value::as_str),
+                Some("node-1")
+            );
+            assert_eq!(
+                saved.pointer("/activation_epochs/0/epoch").and_then(Value::as_u64),
+                Some(epoch)
+            );
+        }
+    }
+    daemon.stop().await
+}
+
+#[tokio::test]
 async fn test_live_socket_is_not_replaced() -> TestResult {
     let mut daemon = Daemon::start(BTreeSet::from([own_uid()?]), None).await?;
     let second = bind_socket(&daemon.socket).await;
