@@ -7,6 +7,8 @@ use harw_session_remote::{ConnectCancellation, rollover::MountedRollover, termin
 
 use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
 
+pub use remote::PartialInputReceipt;
+
 /// One pinned node and enrolled identity for opening independent terminal sockets.
 #[derive(Clone)]
 pub struct TerminalClient {
@@ -363,6 +365,14 @@ pub struct TerminalOutput {
     pub bytes: Vec<u8>,
 }
 
+impl TerminalOutput {
+    /// Constructs a block at the given attachment output offset.
+    #[must_use]
+    pub fn new(offset: u64, bytes: Vec<u8>) -> Self {
+        Self { offset, bytes }
+    }
+}
+
 impl fmt::Debug for TerminalOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TerminalOutput")
@@ -386,6 +396,8 @@ pub enum TerminalEvent {
     Attached(TerminalSnapshot),
     /// The PTY accepted the requested dimensions.
     Resized(TerminalSize),
+    /// The PTY definitively refused these dimensions and kept the old size.
+    ResizeRefused(TerminalSize),
     /// This socket released its writer.
     Detached(TerminalSnapshot),
     /// A reply to a Status or Close operation on an administrative socket.
@@ -622,6 +634,20 @@ impl TerminalConnection {
             .map_err(TerminalError::from_remote)?)
     }
 
+    /// Whether this v2 terminal can resize before pending short input is acknowledged.
+    #[must_use]
+    pub fn can_send_immediate_resize(&self) -> bool {
+        self.connection.can_send_immediate_resize()
+    }
+
+    /// Queues a v2 resize in order behind the outstanding short input.
+    pub async fn send_immediate_resize(&mut self, size: TerminalSize) -> Result<(), TerminalError> {
+        self.connection
+            .send_immediate_resize(size.to_remote())
+            .await
+            .map_err(TerminalError::from_remote)
+    }
+
     /// Detaches the current writer and leaves the server-owned job to its grace period.
     pub async fn begin_detach(&mut self) -> Result<(), TerminalError> {
         Ok(self
@@ -663,6 +689,26 @@ impl TerminalConnection {
             .map_err(TerminalError::from_remote)?)
     }
 
+    /// Whether a short input block can be sent before earlier receipts arrive.
+    pub fn can_send_immediate_input(&self, len: usize) -> bool {
+        self.connection.can_send_immediate_input(len)
+    }
+
+    /// The last verified prefix if a partial receipt stopped an input burst.
+    #[must_use]
+    pub fn partial_input_receipt(&self) -> Option<PartialInputReceipt> {
+        self.connection.partial_input_receipt()
+    }
+
+    /// Sends short keyboard input without waiting for earlier receipts.
+    /// Treat transport loss or a broken input sequence as an unknown outcome.
+    pub async fn send_immediate_input(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
+        self.connection
+            .send_immediate_input(bytes)
+            .await
+            .map_err(TerminalError::from_remote)
+    }
+
     /// Reads the next reply or terminal event. A pending read can be cancelled.
     pub async fn next_event(&mut self) -> Result<TerminalEvent, TerminalError> {
         let event = self
@@ -683,13 +729,15 @@ impl TerminalConnection {
             remote::TerminalEvent::Resized(size) => {
                 TerminalEvent::Resized(TerminalSize::from_remote(size))
             }
+            remote::TerminalEvent::ResizeRefused(size) => {
+                TerminalEvent::ResizeRefused(TerminalSize::from_remote(size))
+            }
             remote::TerminalEvent::Detached(session) => TerminalEvent::Detached(snapshot(session)),
             remote::TerminalEvent::Status(session) => TerminalEvent::Status(snapshot(session)),
             remote::TerminalEvent::State(session) => TerminalEvent::State(snapshot(session)),
-            remote::TerminalEvent::Output(block) => TerminalEvent::Output(TerminalOutput {
-                offset: block.offset,
-                bytes: block.bytes,
-            }),
+            remote::TerminalEvent::Output(block) => {
+                TerminalEvent::Output(TerminalOutput::new(block.offset, block.bytes))
+            }
             remote::TerminalEvent::OutputGap { from, to } => TerminalEvent::OutputGap { from, to },
             remote::TerminalEvent::InputConsumed { offset, bytes } => {
                 TerminalEvent::InputConsumed { offset, bytes }

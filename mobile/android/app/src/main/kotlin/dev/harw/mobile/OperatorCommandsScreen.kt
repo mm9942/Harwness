@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import android.content.SharedPreferences
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -8,21 +9,28 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import java.security.MessageDigest
+import org.json.JSONArray
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -44,12 +52,15 @@ internal class OperatorCommandsVisit(
     parent: CoroutineScope,
     private val access: PinnedOnionAccess,
     private val foreground: () -> Boolean,
+    private val saved: SharedPreferences,
     private val exit: () -> Unit,
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
     private val approvals = OperatorCommandApprovals<MobileCommandCatalog>()
     private var selection by mutableStateOf<Selection?>(null)
     private var closed = false
+    private var presenting = false
+    private var savedKeys by mutableStateOf(saved.getStringSet("profiles", null).orEmpty().toSet())
     var sources by mutableStateOf<List<ServerProfile>>(emptyList())
         private set
     var sourceNotice by mutableStateOf<String?>(null)
@@ -128,20 +139,70 @@ internal class OperatorCommandsVisit(
     private suspend fun refreshSources() {
         try {
             val pinned = access.sources()
-            if (visible()) sources = pinned
+            if (authorized()) {
+                sources = pinned
+                if (selection == null) pinned.firstOrNull()?.let(::select)
+            }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
-            if (visible()) sourceNotice = "Could not read the pinned command sources."
+            if (authorized()) sourceNotice = "Could not read the pinned command sources."
         }
     }
 
-    private fun visible() = !closed && foreground() && access.current()
+    private fun authorized() = !closed && foreground() && access.current()
 
-    private fun current(expected: Selection): Boolean = visible() && selection === expected &&
+    private fun selectedCurrent(expected: Selection): Boolean = authorized() && selection === expected &&
         access.current(expected.pin) && expected.source?.isCurrent() == true
 
+    private fun current(expected: Selection) = presenting && selectedCurrent(expected)
+
+    fun matches(anchor: PinnedOnionAnchor) = authorized() && access.anchor == anchor
+
+    fun present(): Boolean {
+        if (!authorized()) return false
+        savedKeys = saved.getStringSet("profiles", null).orEmpty().toSet()
+        presenting = true
+        return true
+    }
+
+    fun hide() {
+        presenting = false
+        clearRunApproval()
+        clearCancelApproval()
+        display = null
+        val pin = selected
+        if (runBusy || receiptBusy) {
+            clearSelection()
+            pin?.let(::select)
+        } else {
+            runReceipt = null
+            runStatus = null
+            receiptStatus = null
+            runNotice = null
+            if (selection?.catalog == null) loadCatalog()
+        }
+    }
+
+    private fun templateKey(profile: MobileCommandProfile): String? {
+        val pin = selected ?: return null
+        val data = JSONArray(listOf(access.anchor.device, pin.chatgptGatewayScope(), profile.id,
+            profile.account, profile.cwd, JSONArray(profile.argv))).toString()
+        return MessageDigest.getInstance("SHA-256").digest(data.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+    fun isSaved(profile: MobileCommandProfile) = templateKey(profile)?.let(savedKeys::contains) == true
+
+    fun toggleSaved(profile: MobileCommandProfile) {
+        val expected = selection ?: return
+        if (!current(expected) || profiles.none { it === profile }) return
+        val key = templateKey(profile) ?: return
+        val currentKeys = saved.getStringSet("profiles", null).orEmpty()
+        savedKeys = if (key in currentKeys) currentKeys - key else currentKeys + key
+        saved.edit().putStringSet("profiles", savedKeys).apply()
+    }
+
     fun select(pin: ServerProfile) {
-        if (!visible() || !access.current(pin) || sources.none { it === pin }) return
+        if (!authorized() || !access.current(pin) || sources.none { it === pin }) return
         clearSelection()
         sourceNotice = null
         val next = Selection(pin, scope)
@@ -155,7 +216,7 @@ internal class OperatorCommandsVisit(
             return
         }
         val source = next.source
-        if (source == null || next.pinLease == null || !current(next)) {
+        if (source == null || next.pinLease == null || !selectedCurrent(next)) {
             clearSelection()
             sourceNotice = "The selected command source is unavailable."
             return
@@ -174,7 +235,7 @@ internal class OperatorCommandsVisit(
     fun loadCatalog() {
         val expected = selection ?: return
         val source = expected.source ?: return
-        if (!current(expected) || catalogBusy || runBusy) return
+        if (!selectedCurrent(expected) || catalogBusy || runBusy) return
         clearRunApproval()
         expected.catalog?.close()
         expected.catalog = null
@@ -184,7 +245,7 @@ internal class OperatorCommandsVisit(
         expected.scope.launch {
             try {
                 val catalog = source.catalog()
-                if (!current(expected)) {
+                if (!selectedCurrent(expected)) {
                     catalog.close()
                     return@launch
                 }
@@ -193,12 +254,12 @@ internal class OperatorCommandsVisit(
                 if (profiles.isEmpty()) catalogNotice = "No fixed execution profiles are granted. Saved receipts are still available."
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (current(expected)) {
+                if (selectedCurrent(expected)) {
                     withdrawOutputIfDenied(error)
                     catalogNotice = commandError(error)
                 }
             } finally {
-                if (current(expected)) catalogBusy = false
+                if (selectedCurrent(expected)) catalogBusy = false
             }
         }
     }
@@ -266,6 +327,7 @@ internal class OperatorCommandsVisit(
                 if (current(expected)) {
                     runBusy = false
                     refreshReceipts(expected, source)
+                    if (current(expected) && expected.outputAllowed) loadCatalog()
                 }
             }
         }
@@ -321,10 +383,10 @@ internal class OperatorCommandsVisit(
     private suspend fun refreshReceipts(expected: Selection, source: MobileCommandSource) {
         try {
             val saved = source.savedReceipts()
-            if (current(expected)) receipts = saved
+            if (selectedCurrent(expected)) receipts = saved
         } catch (error: Exception) {
             if (error is CancellationException) throw error
-            if (current(expected)) receiptNotice = commandError(error)
+            if (selectedCurrent(expected)) receiptNotice = commandError(error)
         }
     }
 
@@ -408,6 +470,14 @@ private fun commandError(error: Exception): String = when (error) {
     else -> "The command service is unavailable."
 }
 
+private val CommandWord = Regex("[A-Za-z0-9_@%+=:,./-]+")
+
+private fun MobileCommandProfile.commandLine(short: Boolean = false): String =
+    argv.mapIndexed { index, argument ->
+        val word = if (index == 0 && short) argument.substringAfterLast('/') else argument
+        if (CommandWord.matches(word)) word else "'" + word.replace("'", "'\\''") + "'"
+    }.joinToString(" ")
+
 @Composable
 internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> Unit, createDraft: (String) -> Unit) {
     BackHandler(onBack = onBack)
@@ -427,6 +497,41 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
             if (visit.selected == null) return@Column
 
             HorizontalDivider()
+            var command by remember(visit.selected) { mutableStateOf("") }
+            val entered = command.trim()
+            val selectedProfile = visit.profiles.firstOrNull { entered == it.id }
+                ?: visit.profiles.singleOrNull { entered == it.commandLine() || entered == it.commandLine(short = true) }
+            OutlinedTextField(
+                value = command,
+                onValueChange = { command = it },
+                label = { Text(stringResource(R.string.operator_command_input)) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { selectedProfile?.let(visit::requestRun) }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { selectedProfile?.let(visit::requestRun) },
+                    enabled = selectedProfile != null && !visit.runBusy && !visit.catalogBusy) {
+                    Text(stringResource(R.string.operator_command_review))
+                }
+                if (selectedProfile != null) {
+                    TextButton(onClick = { visit.toggleSaved(selectedProfile) }) {
+                        Text(stringResource(if (visit.isSaved(selectedProfile)) R.string.operator_command_unsave
+                            else R.string.operator_command_save))
+                    }
+                }
+            }
+            if (entered.isNotEmpty() && selectedProfile == null && !visit.catalogBusy && !visit.runBusy) {
+                Text(stringResource(R.string.operator_command_match))
+            }
+            val savedProfiles = visit.profiles.filter(visit::isSaved)
+            if (savedProfiles.isNotEmpty()) {
+                Text(stringResource(R.string.operator_command_saved), style = MaterialTheme.typography.titleMedium)
+                for (profile in savedProfiles) {
+                    OutlinedButton(onClick = { command = profile.id }) { Text(visibleOperatorCommandArgument(profile.commandLine())) }
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Fixed profiles", style = MaterialTheme.typography.titleMedium)
                 TextButton(onClick = visit::loadCatalog, enabled = !visit.catalogBusy && !visit.runBusy) { Text("Refresh") }
@@ -434,9 +539,7 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
             if (visit.catalogBusy) Text("Loading profiles…")
             visit.catalogNotice?.let { Text(it) }
             for (profile in visit.profiles) {
-                Text(profile.id, style = MaterialTheme.typography.titleSmall)
-                ProfileDetails(profile)
-                Button(onClick = { visit.requestRun(profile) }, enabled = !visit.runBusy) { Text("Review run") }
+                OutlinedButton(onClick = { command = profile.id }) { Text(visibleOperatorCommandArgument(profile.commandLine())) }
             }
 
             val active = visit.runReceipt

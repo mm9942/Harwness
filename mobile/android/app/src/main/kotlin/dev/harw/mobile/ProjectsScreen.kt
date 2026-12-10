@@ -17,7 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -388,14 +388,14 @@ internal fun ProjectRow(
     Surface(
         shape = RoundedCornerShape(15.dp),
         border = BorderStroke(1.dp, colors.outlineVariant),
-        color = colors.surfaceContainerLowest,
+        color = colors.surfaceContainerLow,
     ) {
         Row(
             Modifier.fillMaxWidth().clickable(onClick = onSelect).padding(start = 13.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Outlined.Forum, contentDescription = null, Modifier.size(18.dp), tint = colors.primary)
+            Icon(Icons.Outlined.FolderOpen, contentDescription = null, Modifier.size(18.dp), tint = colors.primary)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     label, style = MaterialTheme.typography.titleSmall,
@@ -420,3 +420,4 @@ internal fun ProjectRow(
         }
     }
 }
+

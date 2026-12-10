@@ -1,6 +1,8 @@
 package dev.harw.mobile
 
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -12,6 +14,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,12 +23,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -86,13 +94,16 @@ internal fun CloudFilesScreen(browser: CloudFileBrowser, onBack: () -> Unit) {
     val back = { browser.back(onBack) }
     BackHandler(onBack = back)
     DisposableEffect(browser, lifecycle) {
+        var firstResume = true
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> browser.cancel()
                 Lifecycle.Event.ON_RESUME -> {
-                    if (browser.saveRequest == null && !browser.awaitingProfile && browser.profileDocument == null && !browser.busy) {
-                        browser.refresh()
+                    if (browser.saveRequest == null && browser.treeRequest == null &&
+                        !browser.awaitingProfile && browser.profileDocument == null && !browser.busy) {
+                        if (firstResume) browser.prepare() else browser.refresh()
                     }
+                    firstResume = false
                 }
                 else -> Unit
             }
@@ -118,6 +129,13 @@ internal fun CloudFilesScreen(browser: CloudFileBrowser, onBack: () -> Unit) {
     }
     val save = rememberFilePicker(browser.pickerKey, SaveCloudDocument) { uri ->
         browser.receiveDestination(uri?.takeIf { it.scheme == "content" && DocumentsContract.isDocumentUri(app, it) })
+    }
+    val download = rememberFilePicker(browser.pickerKey + "-tree", remember { ActivityResultContracts.OpenDocumentTree() }, browser::receiveTree)
+    val treeRequest = browser.treeRequest
+    LaunchedEffect(browser, treeRequest, lifecycleState) {
+        if (treeRequest?.target != null && lifecycleState == Lifecycle.State.RESUMED) {
+            browser.download(treeRequest) { saved = true }
+        }
     }
     val request = browser.saveRequest
     LaunchedEffect(browser, request, lifecycleState) {
@@ -164,23 +182,60 @@ internal fun CloudFilesScreen(browser: CloudFileBrowser, onBack: () -> Unit) {
                 }
             }
         } else {
-            Text("${cloudDisplayName(folder.source.label)} · ${cloudDisplayName(folder.export.label)}",
-                Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleMedium)
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
-                folder.crumbs.forEachIndexed { index, crumb ->
-                    TextButton(onClick = { browser.breadcrumb(index) }, enabled = index != folder.crumbs.lastIndex) {
-                        Text(crumb.label)
-                    }
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("${cloudDisplayName(folder.source.label)} · ${cloudDisplayName(folder.export.label)}",
+                        style = MaterialTheme.typography.labelMedium)
+                    Text(folder.displayPath, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                IconButton(onClick = { saved = false; browser.refresh() }, enabled = !browser.busy) {
+                    Icon(Icons.Outlined.Refresh, stringResource(R.string.cloud_files_refresh))
                 }
             }
-            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.cloud_files_hidden), Modifier.weight(1f))
-                Switch(checked = browser.hidden, onCheckedChange = browser::toggleHidden)
+            if (browser.selection.isEmpty()) {
+                Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.cloud_files_hidden), Modifier.weight(1f))
+                    Switch(checked = browser.hidden, onCheckedChange = browser::toggleHidden)
+                }
+            } else {
+                val selected = browser.selectedEntries.singleOrNull()
+                CloudFileSelectionBar(browser, selected, download != null, onDownload = {
+                    if (download != null && browser.beginDownload()) {
+                        try {
+                            saved = false
+                            download.launch(null)
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            browser.receiveTree(null)
+                            browser.issue = CloudFileIssue.Storage
+                        }
+                    }
+                }, onCopyPath = { entry ->
+                    if (ownerCurrent()) {
+                        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
+                            ClipData.newPlainText(context.getString(R.string.cloud_files_copy_path), folder.copyPath(entry)),
+                        )
+                        browser.clearSelection()
+                    }
+                }, onCopyText = { entry ->
+                    browser.copyText(entry) { text ->
+                        if (ownerCurrent()) {
+                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
+                                ClipData.newPlainText(context.getString(R.string.cloud_files_copy_text), text),
+                            )
+                            browser.clearSelection()
+                        }
+                    }
+                })
             }
         }
         Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { saved = false; browser.refresh() }, enabled = !browser.busy) {
-                Text(stringResource(R.string.cloud_files_refresh))
+            if (folder == null) {
+                TextButton(onClick = { saved = false; browser.refresh() }, enabled = !browser.busy) {
+                    Text(stringResource(R.string.cloud_files_refresh))
+                }
             }
             if (browser.busy) {
                 TextButton(onClick = { browser.cancel(); browser.issue = CloudFileIssue.Cancelled }) {
@@ -215,15 +270,14 @@ internal fun CloudFilesScreen(browser: CloudFileBrowser, onBack: () -> Unit) {
         } else {
             val listing = browser.page
             LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-                item {
-                    TextButton(onClick = { browser.breadcrumb(folder.crumbs.lastIndex - 1) },
-                        enabled = folder.crumbs.size > 1) { Text("..") }
+                if (browser.hasParent && browser.selection.isEmpty()) item {
+                    TextButton(onClick = browser::up, modifier = Modifier.padding(start = 8.dp)) { Text("..") }
                 }
                 if (listing != null) {
                     if (listing.entries.isEmpty()) item {
                         Text(stringResource(R.string.cloud_files_empty_folder), Modifier.padding(16.dp))
                     }
-                    items(listing.entries, key = { it.reference }) { entry ->
+                    items(listing.entries, key = { "entry:${it.reference}" }) { entry ->
                         val name = cloudDisplayName(entry.label)
                         val open = {
                             saved = false
@@ -234,14 +288,22 @@ internal fun CloudFilesScreen(browser: CloudFileBrowser, onBack: () -> Unit) {
                                 CloudFileHandoff.view(context, local, name, folder.source.id, folder.export.id, ownerCurrent)
                             }
                         }
-                        Row(Modifier.fillMaxWidth().clickable(enabled = !browser.busy, onClick = open)
+                        val selectedEntry = entry.reference in browser.selection
+                        Row(Modifier.fillMaxWidth().combinedClickable(
+                            enabled = !browser.busy,
+                            onClick = { if (browser.selection.isEmpty()) open() else browser.toggleSelection(entry) },
+                            onLongClickLabel = stringResource(R.string.cloud_files_select),
+                            onLongClick = { browser.toggleSelection(entry) },
+                        )
+                            .semantics { selected = selectedEntry }
                             .padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(if (entry.isDirectory) Icons.Outlined.Folder else Icons.Outlined.Description, null)
+                            Icon(if (selectedEntry) Icons.Outlined.CheckCircle
+                                else if (entry.isDirectory) Icons.Outlined.Folder else Icons.Outlined.Description, null)
                             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                                 Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 entry.size?.let { Text(Formatter.formatFileSize(context, it), style = MaterialTheme.typography.labelSmall) }
                             }
-                            if (!entry.isDirectory) TextButton(enabled = !browser.busy && save != null && request == null, onClick = {
+                            if (!entry.isDirectory && browser.selection.isEmpty()) TextButton(enabled = !browser.busy && save != null && request == null, onClick = {
                                 val launcher = save
                                 if (launcher != null && browser.beginSave(entry)) {
                                     try {
@@ -255,16 +317,48 @@ internal fun CloudFilesScreen(browser: CloudFileBrowser, onBack: () -> Unit) {
                             }) { Text(stringResource(R.string.cloud_files_save)) }
                         }
                     }
-                    item {
-                        Row {
-                            if (browser.hasPrevious) TextButton(onClick = browser::previousPage) { Text(stringResource(R.string.cloud_files_previous)) }
-                            if (listing.nextCursor != null) TextButton(onClick = browser::nextPage) { Text(stringResource(R.string.cloud_files_next)) }
+                    val next = listing.nextCursor
+                    if (next != null) item(key = "next-page") {
+                        LaunchedEffect(folder, next, browser.busy, browser.issue) {
+                            browser.loadNextPage()
                         }
                     }
                 }
             }
             Text(stringResource(R.string.cloud_files_copy_notice), Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun CloudFileSelectionBar(
+    browser: CloudFileBrowser,
+    single: CloudFileEntry?,
+    downloadReady: Boolean,
+    onDownload: () -> Unit,
+    onCopyPath: (CloudFileEntry) -> Unit,
+    onCopyText: (CloudFileEntry) -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(R.string.cloud_files_selected, browser.selection.size), Modifier.weight(1f))
+        TextButton(onClick = browser::clearSelection) { Text(stringResource(R.string.cloud_files_cancel)) }
+        Box {
+            IconButton(onClick = { menu = true }, enabled = !browser.busy) {
+                Icon(Icons.Outlined.MoreVert, stringResource(R.string.cloud_files_actions))
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.cloud_files_download)) },
+                    enabled = downloadReady && browser.treeRequest == null,
+                    onClick = { menu = false; onDownload() })
+                if (single != null) {
+                    DropdownMenuItem(text = { Text(stringResource(R.string.cloud_files_copy_path)) },
+                        onClick = { menu = false; onCopyPath(single) })
+                    if (single.canCopyText()) DropdownMenuItem(text = { Text(stringResource(R.string.cloud_files_copy_text)) },
+                        onClick = { menu = false; onCopyText(single) })
+                }
+            }
         }
     }
 }
@@ -307,7 +401,7 @@ private fun CloudFilesCatalog(browser: CloudFileBrowser, modifier: Modifier) {
                 "$label · ${row.source.id.takeLast(12)}" else label
             val availability = row.issue?.message ?: if (row.exports.isEmpty()) R.string.cloud_files_not_shared else R.string.cloud_files_available
             if (profiles || (browser.tab == CloudFilesTab.Devices && device == null)) item(key = row.source.id) {
-                Row(Modifier.fillMaxWidth().clickable(enabled = !profiles && row.exports.isNotEmpty()) { browser.device = row.source }
+                Row(Modifier.fillMaxWidth().clickable(enabled = !profiles && row.exports.isNotEmpty()) { browser.openSource(row) }
                     .padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(sourceName, style = MaterialTheme.typography.titleMedium)

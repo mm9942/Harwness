@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "provision-owner-profile.py"
@@ -95,6 +96,26 @@ class PeerPinPolicyTests(unittest.TestCase):
         assert spec.loader is not None
         cls.provisioner = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.provisioner)
+
+    def test_owner_terminal_prefers_zsh_and_falls_back_only_when_missing(self):
+        for missing, name, args, probe_flags in (
+            (set(), "zsh", ["-i"], ["-f"]),
+            ({"zsh"}, "bash", ["--noprofile", "--norc", "-i"], ["--noprofile", "--norc"]),
+        ):
+            def resolve(path, *, strict):
+                self.assertTrue(strict)
+                if path.name in missing:
+                    raise FileNotFoundError(path)
+                return Path("/usr/bin") / path.name
+
+            with self.subTest(shell=name), patch.object(Path, "resolve", resolve), patch.object(
+                self.provisioner, "read_protected",
+            ) as protected:
+                profile = self.provisioner.owner_terminal_shell()
+                self.assertEqual(profile["program"], f"/usr/bin/{name}")
+                self.assertEqual(profile["args"], args)
+                self.assertEqual(profile["probe_args"][:-1], probe_flags + ["-c"])
+                protected.assert_called_once_with(Path("/usr/bin") / name, executable=True)
 
     def test_valid_unrelated_pin_and_comments_leave_phone_eligible(self):
         report = f"# peers\r\n {PHONE} | {'ab' * 1952}\r\nother|{'CD' * 1952}\r\n"

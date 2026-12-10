@@ -363,6 +363,26 @@ def setup_state(owner):
     return directory_ids
 
 
+def owner_terminal_shell():
+    for name, startup_flags, probe_flags in (
+        ("zsh", [], ["-f"]),
+        ("bash", ["--noprofile", "--norc"], ["--noprofile", "--norc"]),
+    ):
+        try:
+            executable = Path("/bin", name).resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        # The launcher requires a canonical, protected executable path.
+        with read_protected(executable, executable=True):
+            pass
+        return {
+            "program": str(executable),
+            "args": [*startup_flags, "-i"],
+            "probe_args": [*probe_flags, "-c", 'test "${UID}:${PWD}" = 0:/root'],
+        }
+    raise Refused("The Owner terminal requires /bin/zsh or /bin/bash")
+
+
 def deployment_files(pin, revision, expires, release, directory_ids, owner_uid):
     scope = {"execution_scope": "owner_host"}
     identity = {"tenant": TENANT, "device": PHONE, "peer_node": PHONE, "node": NODE,
@@ -376,8 +396,7 @@ def deployment_files(pin, revision, expires, release, directory_ids, owner_uid):
         launcher = {"uid": 0, "gateway_uid": 0, "socket": socket,
                     "cgroup_root": str(CGROUPS / name), "trampoline": str(release / "harw-job-exec")}
         if name == "terminal":
-            launcher.update(account="root", program="/usr/bin/bash", args=["-i"],
-                            probe_args=["--noprofile", "--norc", "-c", 'test "$UID:$PWD" = 0:/root'])
+            launcher.update(account="root", **owner_terminal_shell())
             profile = {"id": PROFILE, "account": "root"}
         else:
             launcher["profile"] = command

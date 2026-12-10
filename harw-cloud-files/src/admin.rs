@@ -45,6 +45,8 @@ enum Action {
     Init,
     /// Preview or share Home for selected devices.
     ShareDevice(Share),
+    /// Preview or grant a separate, read-only filesystem root to selected Owner devices.
+    ShareFilesystem(Share),
     /// Preview or share one selected folder within the publisher account's Home.
     ShareFolder {
         #[arg(long)]
@@ -117,6 +119,10 @@ pub fn run_admin() -> io::Result<()> {
     match args.command {
         Action::Init => unreachable!(),
         Action::ShareDevice(share) => publish(&account()?, &policy, &source, None, "Home", &share),
+        Action::ShareFilesystem(share) => {
+            let filesystem = account()?.owner_filesystem()?;
+            publish(&filesystem, &policy, &source, None, "Filesystem", &share)
+        }
         Action::ShareFolder { path, label, share } => {
             publish(&account()?, &policy, &source, Some(&path), &label, &share)
         }
@@ -181,10 +187,15 @@ fn publish(
     let normalized: PathBuf = rel.components().collect();
     let rel = normalized.as_path();
     let selected = account.open_root(rel)?;
+    let filesystem = account.home == Path::new("/");
     let e = Export {
         id: String::new(),
         label: label.into(),
-        relative: rel.into(),
+        relative: if filesystem {
+            account.home.clone()
+        } else {
+            rel.into()
+        },
         identity: root_identity(&selected)?,
         generation: String::new(),
     };
@@ -208,7 +219,13 @@ fn publish(
     }
     println!(
         "Read-only {} export {label:?} on {source}",
-        if folder.is_none() { "Home" } else { "folder" }
+        if filesystem {
+            "filesystem"
+        } else if folder.is_none() {
+            "Home"
+        } else {
+            "folder"
+        }
     );
     println!("Selected root {:?}", account.home.join(rel));
     println!(

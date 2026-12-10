@@ -13,6 +13,10 @@ pub mod controller;
 mod test_support;
 
 pub use controller::Controller;
+pub use harw_session_client::{
+    ApprovalRequestIdentity, ApprovalResponseAttempt, ApprovalRoster, PendingApprovalsV1,
+    allows_response,
+};
 
 use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::session_wire::{Cursor, FrameEnvelope, PresenceEntry, SessionFrame};

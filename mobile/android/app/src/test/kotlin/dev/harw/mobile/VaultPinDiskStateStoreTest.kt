@@ -19,6 +19,54 @@ import org.junit.Test
 
 class VaultPinDiskStateStoreTest {
     @Test
+    fun lengthHintBelongsToTheExactPinSlotAndSurvivesReopening() = directory { root ->
+        val store = VaultPinDiskStateStore.createNew(root, hostSync)
+        val initial = store.read()
+        val claiming = initial.copy(revision = 1, registration = VaultPinRegistration.Provisioning)
+        assertTrue(store.replace(initial, claiming))
+        val ciphertext = ByteArray(VaultPinSlotBytes) { 1 }
+        val slot = store.installNewUiaPinSlot { ciphertext.copyOf() }
+        store.rememberPinLength(slot, UiaRoomPinMode.ProvisionNew, 12)
+        assertTrue(store.replace(claiming, claiming.copy(revision = 2, registration = VaultPinRegistration.Ready())))
+        val reopened = VaultPinDiskStateStore.open(root, initial.scope, hostSync)
+        assertEquals(12, reopened.pinLength())
+        Files.write(vaultDir(root, initial).resolve("pin.v1"), ciphertext.apply { this[1] = 2 })
+        assertEquals(null, reopened.pinLength())
+    }
+
+    @Test
+    fun biometricRotationRequiresExactPinAndBiometricSlotsAndClearsTheDelay() = directory { root ->
+        val store = VaultPinDiskStateStore.createNew(root, hostSync)
+        val initial = store.read()
+        val claiming = initial.copy(revision = 1, registration = VaultPinRegistration.Provisioning)
+        assertTrue(store.replace(initial, claiming))
+        val original = store.installNewUiaPinSlot { ByteArray(VaultPinSlotBytes) { 1 } }
+        val ready = claiming.copy(revision = 2, registration = VaultPinRegistration.Ready())
+        assertTrue(store.replace(claiming, ready))
+        val delayed = ready.copy(revision = 3, registration = VaultPinRegistration.Ready(VaultPinDelay(1, VaultPinTime(7, 100))))
+        assertTrue(store.replace(ready, delayed))
+
+        val pin = store.readExistingUiaPinSlot()
+        val biometric = ByteArray(VaultBiometricSlotBytes) { 1 }
+        val claim = store.claimUiaBiometricOptIn { it.copyOf() }
+        store.publishUiaBiometricSlot(claim, pin, biometric)
+        val replacement = pin.ciphertext.copyOf().apply { this[1] = 2 }
+        assertThrows(IOException::class.java) { store.replaceUiaPinAfterBiometric(original, biometric, replacement, 10) }
+        assertThrows(IOException::class.java) {
+            store.replaceUiaPinAfterBiometric(pin, biometric.copyOf().apply { this[1] = 2 }, replacement, 10)
+        }
+        assertEquals(delayed, store.read())
+        assertTrue(store.readExistingUiaPinSlot().ciphertext.contentEquals(pin.ciphertext))
+
+        store.replaceUiaPinAfterBiometric(pin, biometric, replacement, 10)
+        val reopened = VaultPinDiskStateStore.open(root, initial.scope, hostSync)
+        assertEquals(VaultPinRegistration.Ready(), reopened.read().registration)
+        assertEquals(10, reopened.pinLength())
+        assertTrue(reopened.readExistingUiaPinSlot(UiaRoomPinMode.OpenExistingBiometric).ciphertext.contentEquals(replacement))
+        assertTrue(reopened.readUiaBiometricSlot().contentEquals(biometric))
+    }
+
+    @Test
     fun explicitCreationAndAtomicCasSurviveReopenWithoutAllowingStaleOrIllegalReset() = directory { root ->
         val new = VaultPinDiskStateStore.createNew(root, hostSync)
         val initial = new.read()

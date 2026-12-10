@@ -26,6 +26,31 @@ class CloudFileCatalogTest {
         assertNotEquals(child, requireNotNull(CloudFolder(b, books.single()).child(entry)))
     }
 
+    @Test fun copyPathUsesTheAdvertisedRootAndUnshortenedNames() {
+        val home = CloudFolder(a, CloudFileExport("home", "Home", "/root"))
+        val sub = CloudFileEntry("folder", " leading space", true, null, "revision")
+        val file = CloudFileEntry("file", "file with spaces.txt", false, 1, "revision")
+        val child = requireNotNull(home.child(sub))
+        assertEquals("/root", home.displayPath)
+        assertEquals("/root/ leading space/file with spaces.txt", child.copyPath(file))
+        assertNull(home.ancestor(-1))
+        assertNull(home.parent(listOf(home.export)))
+        val filesystem = CloudFileExport("filesystem", "Filesystem", "/")
+        assertEquals(CloudFolder(a, filesystem), home.parent(listOf(home.export, filesystem)))
+        assertNull(CloudFolder(a, filesystem).parent(listOf(home.export, filesystem)))
+        assertEquals("~", CloudFolder(a, CloudFileExport("home", "Home")).displayPath)
+    }
+
+    @Test fun directoryPagesAppendInOrderAndRejectCursorLoops() {
+        val first = CloudFileEntry("one", "A", true, null, "revision")
+        val second = CloudFileEntry("two", "B", false, 1, "revision")
+        val initial = CloudFilePage(listOf(first), "next")
+        assertEquals(CloudFilePage(listOf(first, second), null), initial.append(CloudFilePage(listOf(second), null), setOf("next")))
+        assertThrows(CloudFileException::class.java) {
+            initial.append(CloudFilePage(listOf(second), "next"), setOf("next"))
+        }
+    }
+
     @Test fun rotatedPickerAcceptsOnlyItsOriginalFolderEntryRevisionAndLiveOwner() {
         val folder = CloudFolder(a, books.single())
         val entry = CloudFileEntry("opaque", "Book.epub", false, 12, "revision")

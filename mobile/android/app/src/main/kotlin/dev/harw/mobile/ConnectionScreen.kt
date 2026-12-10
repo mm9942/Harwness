@@ -232,7 +232,7 @@ internal fun ConnectionScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (saved.endpoint.isNotBlank()) {
                                     Text(
                                         stringResource(R.string.harw_route_direct_address, saved.endpoint),
@@ -241,13 +241,18 @@ internal fun ConnectionScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                saved.onion?.let {
-                                    Text(
-                                        stringResource(R.string.harw_route_onion_address, shortOnion(it)),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                                saved.onion?.let { chatOnion ->
+                                    StoredOnionAddress(R.string.harw_route_onion_address, chatOnion)
+                                    val statusHub = saved.ownerStatusHub
+                                    if (statusHub == null) {
+                                        Text(
+                                            stringResource(R.string.harw_route_status_hub_unconfigured),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    } else {
+                                        StoredOnionAddress(R.string.harw_route_status_hub_address, statusHub.onion)
+                                    }
                                 }
                             }
                             Text(
@@ -555,6 +560,27 @@ internal fun HarwHeader(
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 }
 
+/** Shared, non-modal header for the Local, Cloud and DoD workspace tabs. */
+@Composable
+internal fun HarwWorkspaceHeader(title: String, actions: @Composable RowScope.() -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(shape = RoundedCornerShape(13.dp), color = colors.surfaceContainerHigh) {
+            Image(painterResource(R.drawable.harw_mark), contentDescription = null, Modifier.padding(7.dp).size(27.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text("harw", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(title, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        actions()
+    }
+}
+
 @Composable
 internal fun ConnectionBadge(state: WorkspaceState) {
     val label = connectionBadgeText(state.phase, state.stopping, state.activeRoute)
@@ -626,6 +652,19 @@ private fun SetupCard(icon: ImageVector, title: String, content: @Composable () 
     }
 }
 
+@Composable
+private fun StoredOnionAddress(label: Int, address: String) {
+    Column {
+        Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
+        Text(
+            address,
+            style = MaterialTheme.typography.bodyMedium,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 private val ROUTE_CHOICES = listOf(
     RoutePreference.ONION to R.string.harw_route_onion,
     RoutePreference.DIRECT to R.string.harw_route_direct,
@@ -675,6 +714,3 @@ internal fun torProgressText(tor: TorBootstrap?, phase: ConnectionPhase, route: 
     return if (route == ConnectionRoute.ONION && dialing) "Tor bereit · erreiche den .onion-Dienst" else null
 }
 
-/** Shortened display form of an onion locator: first 6 characters, then the port. */
-internal fun shortOnion(locator: String): String =
-    locator.take(6) + "….onion:" + locator.substringAfterLast(':')

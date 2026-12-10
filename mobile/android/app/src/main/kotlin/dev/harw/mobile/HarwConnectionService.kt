@@ -124,6 +124,7 @@ internal class HarwConnectionService : Service() {
     private val connection get() = (application as HarwApplication).connection
     private val localConnection get() = (application as HarwApplication).localConnection
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val terminalOwner = RemoteTerminalServiceOwner(scope)
     private lateinit var notifications: NotificationManager
     private var foreground = false
     private var latestStart = 0
@@ -191,6 +192,7 @@ internal class HarwConnectionService : Service() {
                 writeManualDisconnect(this, true)
                 PrivateAssistantAttemptAdmission.cancelOnProfileChange(null)
                 (application as HarwApplication).localAutostart.suppress()
+                terminalOwner.retireVisits()
                 connection.disconnect()
                 localConnection.disconnect()
                 if (!foreground) stopSelfResult(startId)
@@ -245,6 +247,7 @@ internal class HarwConnectionService : Service() {
         val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
         ServiceCompat.startForeground(this, NotificationId, notification(R.string.notification_connecting), type)
         foreground = true
+        (application as HarwApplication).exposeTerminalService(terminalOwner)
     }
 
     private fun finishForeground(startId: Int) {
@@ -259,6 +262,8 @@ internal class HarwConnectionService : Service() {
     override fun onDestroy() {
         // Runtime and commands are owned by HarwApplication, not this listener.
         // Only the explicit DisconnectAction should cancel their work.
+        (application as HarwApplication).removeTerminalService(terminalOwner)
+        terminalOwner.close()
         scope.cancel()
         super.onDestroy()
     }

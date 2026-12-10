@@ -88,7 +88,7 @@ pub use core::cloud_assistant::{
     MobileCloudAssistantSnapshot, MobileCloudAssistantStatus, MobileCloudAssistantTurn,
 };
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
-pub use core::MobileCore;
+pub use core::{MobileApprovalAuthorization, MobileCore};
 #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
 pub use core::route::managed::{
     MobileOnionRolloverCheckpointStore, MobileOnionRolloverReview, MobileOnionRolloverStorageError,
@@ -106,7 +106,9 @@ pub use core::operator_command::{
 pub use core::remote_terminal::{
     MobileTerminalChoice, MobileTerminalDirectory, MobileTerminalError, MobileTerminalFrame,
     MobileTerminalOpen, MobileTerminalPhase, MobileTerminalProfile, MobileTerminalReceipt,
-    MobileTerminalSource, MobileTerminalStart, MobileTerminalStatus, MobileTerminalStyle,
+    MobileTerminalPartialInput, MobileTerminalResizeReceipt, MobileTerminalRow, MobileTerminalRowChange,
+    MobileTerminalScreenUpdate, MobileTerminalSource, MobileTerminalStart, MobileTerminalStatus,
+    MobileTerminalStyle,
     MobileTerminalWindow,
 };
 pub use core::chat_files::{MobileChatFile, MobileChatFileScope, MobileStagedChatFile};

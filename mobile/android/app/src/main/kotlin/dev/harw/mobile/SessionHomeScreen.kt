@@ -294,7 +294,7 @@ internal fun SessionHomeScreen(
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp),
+            contentPadding = PaddingValues(start = 14.dp, top = 5.dp, end = 14.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (error) item(key = "refresh-error") {
@@ -306,13 +306,15 @@ internal fun SessionHomeScreen(
             }
             homeHeading("pinned", R.string.unified_home_favorites)
             if (projection.pinned.isEmpty()) item(key = "empty-favorites") {
-                Text(stringResource(R.string.unified_home_no_favorites), style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.unified_home_no_favorites), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(projection.pinned, key = { "session_${it.id.sessionId}" }) { rowContent(it) }
 
             homeHeading("recent", R.string.unified_home_recent)
             if (!loading && projection.recent.isEmpty()) item(key = "empty-recent") {
-                Text(stringResource(R.string.unified_home_no_recent), style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.unified_home_no_recent), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(projection.recent, key = { "session_${it.id.sessionId}" }) { rowContent(it) }
 

@@ -27,6 +27,10 @@ impl IsolationHelper for ServiceIsolation {
     }
 }
 
+pub(super) fn owner_status_scope() -> Result<IsolationScope, crate::OnionError> {
+    IsolationScope::from_label(b"harw.owner-status.observe")
+}
+
 pub(super) fn preferences(
     locator: &OnionLocator,
     scope: IsolationScope,
@@ -46,6 +50,19 @@ pub(super) fn preferences(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_status_circuit_is_isolated_from_chat_at_the_same_locator()
+    -> Result<(), crate::OnionError> {
+        let locator: OnionLocator =
+            "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
+        let chat = ServiceIsolation(locator.clone(), IsolationScope::SESSION);
+        let status = ServiceIsolation(locator.clone(), owner_status_scope()?);
+        let next_status = ServiceIsolation(locator, owner_status_scope()?);
+        assert!(status.compatible_same_type(&next_status));
+        assert!(chat.join_same_type(&status).is_none());
+        Ok(())
+    }
 
     #[test]
     fn custom_groups_do_not_join_compatibility_groups_or_other_targets()

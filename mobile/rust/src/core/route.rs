@@ -680,8 +680,8 @@ impl Dialer {
         }
     }
 
-    /// Prepare both explicitly selected status destinations on one existing
-    /// device's Arti client. No route planning, direct address, or retry.
+    /// Prepare both explicitly selected status destinations on the device's
+    /// Arti client, using circuit groups dedicated to Owner Status.
     #[cfg(feature = "onion")]
     pub(super) async fn dial_owner_status_pair(
         &self,
@@ -693,8 +693,8 @@ impl Dialer {
         };
         let client = self.tor_client().map_err(|_| unavailable())?;
         tokio::try_join!(
-            client.dial(owner, ONION_DIAL_TIMEOUT),
-            client.dial(hub, ONION_DIAL_TIMEOUT),
+            client.dial_owner_status(owner, ONION_DIAL_TIMEOUT),
+            client.dial_owner_status(hub, ONION_DIAL_TIMEOUT),
         ).map_err(|_| unavailable())
     }
 
