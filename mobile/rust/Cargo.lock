@@ -2947,6 +2947,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-dod-dispatch"
+version = "0.10.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harw-dod-encrypt"
 version = "0.10.0"
 dependencies = [
@@ -3875,6 +3883,7 @@ dependencies = [
  "harw-core",
  "harw-core-bridge",
  "harw-dod-client",
+ "harw-dod-dispatch",
  "harw-explorer",
  "harw-extension-api",
  "harw-fsutil",
@@ -4010,9 +4019,9 @@ dependencies = [
 name = "harw-session-remote"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "futures-util",
- "getrandom 0.4.3",
  "harw-fsutil",
  "harw-node-transport",
  "harw-onion",

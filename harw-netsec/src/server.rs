@@ -202,6 +202,9 @@ impl From<NetsecError> for ApiError {
             NetsecError::InvalidTransition { .. } => {
                 Self::new(StatusCode::CONFLICT, "invalid_transition", message)
             }
+            NetsecError::ActivationEpochConflict => {
+                Self::new(StatusCode::CONFLICT, "activation_epoch_conflict", message)
+            }
             NetsecError::NodeExists { .. } => {
                 Self::new(StatusCode::CONFLICT, "node_exists", message)
             }
@@ -451,7 +454,16 @@ impl NetsecService {
                 let now = self.clock.now();
                 let uid = peer.uid;
                 let record = self
-                    .run(move |store| store.apply_event(&id, event, now, Some(uid), action.reason))
+                    .run(move |store| {
+                        store.apply_event_with_epoch(
+                            &id,
+                            event,
+                            now,
+                            Some(uid),
+                            action.reason,
+                            action.activation_epoch,
+                        )
+                    })
                     .await?;
                 tracing::info!(
                     node = %record.id,

@@ -42,6 +42,12 @@
 //! Failure to start is a hard error of `harw gateway` (the option is explicit
 //! and global-only), never a silent fallback.
 
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[path = "session_listener_internal_probe.rs"]
+mod internal_probe;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub(crate) use internal_probe::ManagedProbePair;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,12 +82,19 @@ pub const ONION_LOCATOR_FILE: &str = "locator";
 /// Virtual `config.get` key that carries the gateway's onion locator (empty without onion).
 pub const ONION_LOCATOR_KEY: &str = "gateway.onion_locator";
 
-static ONION_LOCATOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static ONION_LOCATOR: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 /// The canonical locator of this process's onion service, once it is published.
 #[must_use]
 pub fn onion_locator() -> Option<String> {
-    ONION_LOCATOR.get().cloned()
+    ONION_LOCATOR.read().ok()?.clone()
+}
+
+#[cfg(feature = "onion")]
+pub(crate) fn project_onion_locator(locator: Option<&harw_onion::OnionLocator>) {
+    if let Ok(mut current) = ONION_LOCATOR.write() {
+        *current = locator.map(ToString::to_string);
+    }
 }
 
 /// How long to wait for the onion service to become reachable.
@@ -416,6 +429,35 @@ pub async fn start_from_config(
     model: Arc<dyn ModelProvider>,
 ) -> Result<RemoteIngress, String> {
     let plan = plan(section)?;
+    let internal_probe_config = std::env::var_os("HARW_INTERNAL_PROBE_CONFIG");
+    let child_info_config = std::env::var_os("HARW_SEALED_CHILD_INFO_CONFIG");
+    let child_info_broker_config = std::env::var_os("HARW_AGENT_INTERNAL_BROKER_CONFIG");
+    if child_info_broker_config.is_some()
+        && (!plan.onion || internal_probe_config.is_none()
+            || !cfg!(all(target_os = "linux", feature = "onion-child-info-broker")))
+    {
+        return Err("sealed ChildInfo broker requires the independent Internal Onion configuration".into());
+    }
+    if child_info_config.is_some()
+        && (!plan.onion || internal_probe_config.is_none()
+            || !cfg!(all(target_os = "linux", feature = "onion-internal-probe")))
+    {
+        return Err("sealed ChildInfo requires the independent Internal Onion probe configuration".into());
+    }
+    let configured_rollover = std::env::var_os("HARW_ONION_ROLLOVER_CONFIG").is_some();
+    if configured_rollover && (!plan.onion || !cfg!(all(target_os = "linux", feature = "onion"))) {
+        return Err("managed Client Onion rollover requires Linux with Onion enabled".into());
+    }
+    if internal_probe_config.is_some()
+        && (!plan.onion || !cfg!(all(target_os = "linux", feature = "onion-internal-probe")))
+    {
+        return Err("HARW_INTERNAL_PROBE_CONFIG requires Linux, onion-internal-probe and onion = true".into());
+    }
+    if std::env::var_os("HARW_AGENT_INTERNAL_ROLLOVER_CONFIG").is_some()
+        && internal_probe_config.is_none()
+    {
+        return Err("managed Internal Onion rollover requires its independent probe settings".into());
+    }
     let direct_owner_status_instance = DirectOwnerStatusInstance::from_gateway_environment()?;
     let direct_owner_placement = direct_owner_placement_requested()?;
     let private_remote_writer = private_remote_writer_requested()?;
@@ -523,26 +565,222 @@ pub async fn start_from_config(
         );
     }
     let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let rollover = crate::onion_rollover::ConfiguredRollover::load(&local.identity, verifier.as_ref())?;
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let mut internal_probe = match internal_probe_config {
+        Some(path) => {
+            Some(internal_probe::prepare(Path::new(&path), infrastructure, &local.identity).await?)
+        }
+        None => None,
+    };
+    #[cfg(all(target_os = "linux", feature = "onion-child-info-broker"))]
+    if let Some(path) = child_info_broker_config {
+        let prepared = internal_probe.take()
+            .ok_or("ChildInfo broker requires the configured Internal Onion owner")?;
+        internal_probe = Some(prepared.mount_broker(PathBuf::from(path)).await?);
+    }
+    #[cfg(target_os = "linux")]
+    let legacy_fence = if plan.onion && !configured_rollover {
+        Some(crate::onion_identity::publication_fence::ClientPublicationFence::legacy(&remote_dir)?)
+    } else {
+        None
+    };
     let listener = TcpListener::bind(plan.addr)
         .await
         .map_err(|error| format!("session listener bind {}: {error}", plan.addr))?;
     let mut ingress = start_remote(&config, model, local, verifier, listener).await?;
-    if plan.onion {
-        let dir = plan
-            .onion_dir
-            .clone()
-            .unwrap_or_else(|| state_dir.join(ONION_DIR));
-        match start_onion(&dir, ingress.intake()).await {
-            Ok(server) => ingress.attach(Box::new(server)),
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    if let Some(path) = child_info_config {
+        let result = match (internal_probe.as_ref(), ingress.child_info_core.clone()) {
+            (Some(probe), Some(core)) => {
+                probe.register_child_info(PathBuf::from(path), ingress.host.clone(), core).await
+            }
+            _ => Err("sealed ChildInfo requires its configured Internal Onion owner".into()),
+        };
+        match result {
+            Ok(registration) => ingress.attach(Box::new(registration)),
             Err(error) => {
                 ingress.shutdown().await;
                 return Err(error);
             }
         }
     }
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if let Some(rollover) = rollover {
+        let intake = ingress.intake();
+        let outcome: Result<Box<dyn std::any::Any + Send + Sync>, String> = async {
+            #[cfg(feature = "onion-internal-probe")]
+            if let Some(probe) = internal_probe.take() {
+                let pair = internal_probe::launch_managed_pair(rollover, intake, probe, &remote_dir).await?;
+                return Ok(Box::new(pair) as _);
+            }
+            let active = rollover.active_spec()?;
+            let manager = harw_onion::OnionServiceManager::new(
+                harw_onion::OnionAggregateLimits { circuits: 40, streams: 40 },
+                [active.clone()],
+            ).map_err(|_| "Client Onion publication inventory is invalid")?;
+            let controller = rollover.launch(manager, intake, active, &remote_dir, InitialOnionDispatch::default()).await?;
+            Ok(Box::new(controller) as _)
+        }.await;
+        match outcome {
+            Ok(controller) => ingress.attach(controller),
+            Err(error) => {
+                ingress.shutdown().await;
+                return Err(error.into());
+            }
+        }
+    }
+    if plan.onion && !configured_rollover {
+        let dir = plan
+            .onion_dir
+            .clone()
+            .unwrap_or_else(|| state_dir.join(ONION_DIR));
+        let intake = ingress.intake();
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        let result: Result<Box<dyn std::any::Any + Send + Sync>, String> = match internal_probe {
+            Some(probe) if probe.has_trial() => internal_probe::launch_managed_internal_pair(&dir, intake, probe)
+                .await
+                .map(|pair| Box::new(pair) as _),
+            Some(probe) => internal_probe::launch_pair(&dir, intake, probe)
+                .await
+                .map(|pair| Box::new(pair) as _),
+            None => start_onion(&dir, intake).await.map(|server| Box::new(server) as _),
+        };
+        #[cfg(not(all(target_os = "linux", feature = "onion-internal-probe")))]
+        let result: Result<Box<dyn std::any::Any + Send + Sync>, String> =
+            start_onion(&dir, intake).await.map(|server| Box::new(server) as _);
+        match result {
+            Ok(guard) => ingress.attach(guard),
+            Err(error) => {
+                ingress.shutdown().await;
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(fence) = legacy_fence {
+        ingress.attach(Box::new(fence));
+    }
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     ingress.start_owner_reporter();
     Ok(ingress)
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) type OnionPublicationStatus = tokio::sync::watch::Receiver<harw_onion::OnionPublisherStatus>;
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) const ONION_STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// A one-time gate for initial Onion publication.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Clone, Default)]
+pub(crate) struct InitialOnionDispatch(Option<tokio::sync::watch::Receiver<bool>>);
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl InitialOnionDispatch {
+    pub(crate) fn closed() -> (tokio::sync::watch::Sender<bool>, Self) {
+        let (release, ready) = tokio::sync::watch::channel(false);
+        (release, Self(Some(ready)))
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.as_ref().is_none_or(|ready| *ready.borrow())
+    }
+
+    pub(crate) async fn wait(&self) -> bool {
+        let Some(mut ready) = self.0.clone() else {
+            return true;
+        };
+        let opened = ready.wait_for(|ready| *ready).await.is_ok();
+        opened
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn publication_failed(status: &harw_onion::OnionPublisherStatus) -> bool {
+    use harw_onion::OnionPublisherStatus::{Failed, Stopped};
+    matches!(status, Failed(_) | Stopped)
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) async fn release_initial_internal_onion(
+    release: tokio::sync::watch::Sender<bool>,
+    mut status: OnionPublicationStatus,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    use harw_onion::OnionPublisherStatus::Published;
+
+    let current = tokio::time::timeout_at(
+        deadline,
+        status.wait_for(|state| {
+            publication_failed(state)
+                || matches!(state, Published(publication) if publication.is_live())
+        }),
+    )
+    .await
+    .map_err(|_| "internal Onion publisher did not become ready".to_owned())?
+    .map_err(|_| "internal Onion publisher stopped during startup".to_owned())?;
+    if matches!(&*current, Published(publication) if publication.is_live()) {
+        release.send_replace(true);
+        Ok(())
+    } else {
+        Err("internal Onion publisher stopped during startup".to_owned())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) async fn start_client_with_initial_peer<T, E: Into<String>>(
+    launch: impl std::future::Future<Output = Result<T, E>>,
+    internal: Option<&OnionPublicationStatus>,
+    deadline: tokio::time::Instant,
+) -> Result<T, String> {
+    let Some(mut internal) = internal.cloned() else {
+        return launch.await.map_err(Into::into);
+    };
+    tokio::select! {
+        biased;
+        _ = internal.wait_for(publication_failed) => Err("internal Onion publisher stopped during dual startup".into()),
+        () = tokio::time::sleep_until(deadline) => Err("dual Onion publishers did not become ready".into()),
+        result = launch => result.map_err(Into::into),
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) async fn release_initial_onion_pair(
+    release: tokio::sync::watch::Sender<bool>,
+    mut client: OnionPublicationStatus,
+    mut internal: OnionPublicationStatus,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    use harw_onion::OnionPublisherStatus::Published;
+
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            {
+                let client = client.borrow_and_update();
+                let internal = internal.borrow_and_update();
+                if publication_failed(&client) || publication_failed(&internal) {
+                    return Err("an Onion publisher stopped during dual startup".to_owned());
+                }
+                if let Published(client) = &*client
+                    && client.is_live()
+                    && matches!(&*internal, Published(publication) if publication.is_live())
+                {
+                    project_onion_locator(Some(client.locator()));
+                    release.send_replace(true);
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                result = client.changed() => result.map_err(|_| "client Onion publisher stopped during dual startup".to_owned())?,
+                result = internal.changed() => result.map_err(|_| "internal Onion publisher stopped during dual startup".to_owned())?,
+            }
+        }
+    })
+    .await
+    .map_err(|_| "dual Onion publishers did not become ready".to_owned())?
 }
 
 /// Unreachable in builds without the `onion` feature: `plan` rejects onion.
@@ -611,7 +849,7 @@ async fn start_onion(
         Ok(false) => {}
         Err(error) => eprintln!("  session onion  : Sicherung fehlgeschlagen: {error}"),
     }
-    let _ = ONION_LOCATOR.set(server.locator().to_string());
+    project_onion_locator(Some(server.locator()));
     tracing::info!(onion = %server.locator().redacted(), "embedded onion service started");
     Ok(OnionSupervisor::start_verified(server, config, on_progress, handler))
 }

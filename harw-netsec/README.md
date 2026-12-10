@@ -65,12 +65,18 @@ the creator of the activated socket instead of the serving daemon. This
 endpoint is internal and not listed as ordinary control capability.
 
 Action bodies are optional: `{}` or `{"reason":"…"}`. The reason and the
-peer uid are recorded in `last_transition`.
+peer uid are recorded in `last_transition`. On `activate` or `undrain`, a
+caller on the ordinary topology allowlist may request an exact nonzero
+`activation_epoch`, such as `{"activation_epoch":42}`. The epoch must
+exceed the global durable high-water mark. A stale or reused value returns
+`409 activation_epoch_conflict` without applying the transition. Explicit
+`u64::MAX` and epochs supplied to other actions return `400 invalid_request`.
+With the epoch omitted, NetSec allocates the next epoch as usual.
 
 Errors: `{"error":{"code":"…","message":"…"}}` with codes `not_found`,
 `method_not_allowed`, `peer_not_allowed`, `invalid_json`, `invalid_request`,
 `body_too_large`, `unsupported_media_type`, `body_timeout`, `node_exists`,
-`node_not_found`, `invalid_transition` (409), `unknown_zone`,
+`node_not_found`, `invalid_transition` (409), `activation_epoch_conflict` (409), `unknown_zone`,
 `capacity_exhausted`, `durability_unconfirmed` (500), `internal`.
 
 Register example:

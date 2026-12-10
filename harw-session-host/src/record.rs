@@ -10,12 +10,13 @@
 
 use std::fs::File;
 use std::io::{self, Read as _};
+use std::num::NonZeroU64;
 use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 
 use harw_protocol::HostedState;
 use harw_types::{
-    ApprovalActor, AuthStrength, DeviceId, IngressSurface, PermissionTier, PrincipalKind,
+    ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, PermissionTier, PrincipalKind,
     SessionId, TenantId, TrustZone,
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ use crate::error::HostError;
 const DIR_NAME: &str = "hosted-sessions";
 /// Name of the host epoch counter file inside the record directory.
 const EPOCH_FILE: &str = "epoch";
+const EPOCH_LOCK: &str = ".epoch.lock";
 /// File extension of a record file.
 const RECORD_EXT: &str = "json";
 /// Longest session id accepted as a file name.
@@ -433,9 +435,22 @@ impl RecordStore {
         &self,
         id: &SessionId,
     ) -> Result<Option<HostedSessionRecord>, HostError> {
+        validate_file_id(id.as_str())?;
+        let dir = match self.epoch_directory() {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        self.load_for_owner_observation_at(&dir, id)
+    }
+
+    fn load_for_owner_observation_at(
+        &self,
+        dir: &File,
+        id: &SessionId,
+    ) -> Result<Option<HostedSessionRecord>, HostError> {
         use harw_fsutil::{
-            OpenMode, ensure_owned_directory, ensure_private_regular, entry_type_at,
-            open_beneath, open_dir_nofollow, same_file_at,
+            OpenMode, ensure_private_regular, entry_type_at, open_beneath, same_file_at,
         };
 
         let record_path = self.record_path(id)?;
@@ -446,12 +461,6 @@ impl RecordStore {
         let intent = intent_path.file_name().ok_or_else(|| {
             HostError::Storage("owner observation intent has no filename".into())
         })?;
-        let dir = match open_dir_nofollow(&self.root) {
-            Ok(fd) => File::from(fd),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        ensure_owned_directory(&dir)?;
         let file = match open_beneath(dir.as_fd(), Path::new(record), OpenMode::read_only()) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -471,6 +480,104 @@ impl RecordStore {
         }
         let row = decode(&bytes, &record_path)?;
         Ok((row.session_id == *id).then_some(row))
+    }
+
+    /// Read the current durable epoch of one selected existing creator-bound session.
+    ///
+    /// For local provisioning only. The caller must fence the existing writer
+    /// and exclude gateway startup through the provisioning operation, and must
+    /// independently resolve the supplied device and key from current enrollment.
+    /// The inputs are local record constraints and confer no live authority.
+    /// Returns only the existing epoch, without reading the session transcript.
+    ///
+    /// # Errors
+    /// Refuses missing, stale, terminal, ambiguous or differently bound records.
+    pub fn owner_provisioning_epoch(
+        &self,
+        session: &SessionId,
+        tenant: &TenantId,
+        device: &DeviceId,
+        node: &NodeId,
+        key_fingerprint: [u8; 32],
+    ) -> Result<NonZeroU64, HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        use harw_fsutil::{entry_type_at, same_file_at};
+
+        let unavailable = || HostError::Denied("selected owner provisioning scope is unavailable".into());
+        if key_fingerprint == [0; 32] {
+            return Err(unavailable());
+        }
+        let dir = self.epoch_directory()?;
+        let lock_name = Path::new(EPOCH_LOCK);
+        let lock = match Self::lock_epoch(&dir, false, |file| file.try_lock().map_err(io::Error::other)) {
+            Ok(lock) => Some(lock),
+            // Legacy stores have no lock file until the next normal start.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let epoch = Self::epoch_at(&dir)?.and_then(NonZeroU64::new).ok_or_else(unavailable)?;
+        let record = self.load_for_owner_observation_at(&dir, session)?.ok_or_else(unavailable)?;
+        let request = record.creator_execution.as_ref().ok_or_else(unavailable)?;
+        let principal = format!("device:{}", device.as_str());
+        let binding = CreatorExecutionBinding {
+            kind: PrincipalKind::Human,
+            surface: IngressSurface::Gateway,
+            device: Some(device.clone()),
+            authenticated_node: Some(node.clone()),
+            authenticated_key_fingerprint: Some(key_fingerprint),
+            zone: TrustZone::Remote,
+            strength: AuthStrength::MutualTls,
+        };
+        if record.host_epoch != epoch.get()
+            || record.tenant.as_ref() != Some(tenant)
+            || record.state.is_terminal()
+            || record.owner_agent.is_some()
+            || record.owner_principal != principal
+            || request.approval_actor != (ApprovalActor::Operator { id: principal })
+            || request.binding.as_ref() != Some(&binding)
+        {
+            return Err(unavailable());
+        }
+
+        let lock_is_current = match lock.as_ref() {
+            Some(lock) => same_file_at(dir.as_fd(), lock_name, lock)?,
+            None => entry_type_at(dir.as_fd(), lock_name)?.is_none(),
+        };
+        let original = dir.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if !lock_is_current
+            || (original.dev(), original.ino()) != (current.dev(), current.ino())
+            || Self::epoch_at(&dir)? != Some(epoch.get())
+        {
+            return Err(unavailable());
+        }
+        Ok(epoch)
+    }
+
+    /// Run one maintenance operation while a competing host startup is excluded.
+    /// The caller still needs to stop the previous owner and verify live membership.
+    /// A legacy store receives the same private epoch lock used by normal startup.
+    ///
+    /// # Errors
+    /// Refuses lock contention, a replaced store directory, or a stale epoch.
+    pub fn with_owner_provisioning_epoch<T>(
+        &self,
+        expected: NonZeroU64,
+        effect: impl FnOnce() -> T,
+    ) -> Result<T, HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&dir, true, |file| file.try_lock().map_err(io::Error::other))?;
+        let original = dir.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino())
+            || Self::epoch_at(&dir)? != Some(expected.get())
+        {
+            return Err(HostError::Denied("selected owner provisioning epoch changed".into()));
+        }
+        Ok(effect())
     }
 
     /// Every readable record, sorted by `created_at`, then id. A missing
@@ -537,24 +644,94 @@ impl RecordStore {
     /// Bump the persistent host epoch and return the new value (first call on
     /// a fresh store returns 1).
     pub fn next_epoch(&self) -> Result<u64, HostError> {
-        let path = self.root.join(EPOCH_FILE);
-        let current = match std::fs::read_to_string(&path) {
-            Ok(text) => text.trim().parse::<u64>().map_err(|error| {
-                HostError::Storage(format!("{}: corrupt epoch: {error}", path.display()))
-            })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
-        let next = current
-            .checked_add(1)
-            .ok_or_else(|| HostError::Storage(format!("{}: epoch overflow", path.display())))?;
         self.ensure_root()?;
-        harw_fsutil::write_atomic(
-            &path,
+        let dir = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&dir, true, File::lock)?;
+        let next = Self::epoch_at(&dir)?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| HostError::Storage("host epoch overflow".into()))?;
+        match harw_fsutil::write_atomic_at_with_outcome(
+            dir.as_fd(),
+            std::ffi::OsStr::new(EPOCH_FILE),
             format!("{next}\n").as_bytes(),
             harw_fsutil::AtomicWriteOptions::private(),
+        )? {
+            harw_fsutil::AtomicWriteOutcome::Committed => Ok(next),
+            harw_fsutil::AtomicWriteOutcome::DurabilityUncertain(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn is_current_epoch(&self, expected: u64) -> bool {
+        self.epoch_directory()
+            .and_then(|dir| Self::epoch_at(&dir))
+            .is_ok_and(|epoch| epoch == Some(expected))
+    }
+
+    pub(crate) fn with_current_epoch<T>(
+        &self,
+        expected: u64,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let dir = self.epoch_directory().ok()?;
+        let _lock = Self::lock_epoch(&dir, false, |file| file.try_lock().map_err(io::Error::other)).ok()?;
+        if Self::epoch_at(&dir).ok().flatten() != Some(expected) {
+            return None;
+        }
+        Some(effect())
+    }
+
+    fn epoch_directory(&self) -> std::io::Result<File> {
+        let dir = File::from(harw_fsutil::open_dir_nofollow(&self.root)?);
+        harw_fsutil::ensure_owned_directory(&dir)?;
+        Ok(dir)
+    }
+
+    fn lock_epoch(
+        dir: &File,
+        starting: bool,
+        lock: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> std::io::Result<File> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let name = Path::new(EPOCH_LOCK);
+        let file = harw_fsutil::open_beneath(
+            dir.as_fd(),
+            name,
+            harw_fsutil::OpenMode {
+                create: starting,
+                ..harw_fsutil::OpenMode::read_write()
+            },
         )?;
-        Ok(next)
+        harw_fsutil::ensure_private_regular(&file)?;
+        lock(&file)?;
+        if file.metadata()?.nlink() != 1 || !harw_fsutil::same_file_at(dir.as_fd(), name, &file)? {
+            return Err(io::Error::other("host epoch lock changed"));
+        }
+        Ok(file)
+    }
+
+    fn epoch_at(dir: &File) -> std::io::Result<Option<u64>> {
+        let name = Path::new(EPOCH_FILE);
+        let file = match harw_fsutil::open_beneath(
+            dir.as_fd(),
+            name,
+            harw_fsutil::OpenMode::read_only(),
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        harw_fsutil::ensure_private_regular(&file)?;
+        let mut text = String::new();
+        file.take(32).read_to_string(&mut text)?;
+        if text.len() >= 32 {
+            return Err(io::Error::other("invalid host epoch length"));
+        }
+        text.trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| io::Error::other("invalid host epoch"))
     }
 
     /// Restart recovery (PL-65 §2.2 "Reclaim and restart recovery"): no turn
@@ -833,6 +1010,71 @@ mod tests {
     }
 
     #[test]
+    fn owner_provisioning_requires_exact_creator_at_current_legacy_epoch() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        let tenant = TenantId::try_from_str("tenant")?;
+        let device = DeviceId::try_from_str("phone")?;
+        let node = NodeId::try_from_str("node")?;
+        let key = [7; 32];
+        let mut row = record("session", HostedState::Idle, 100)?;
+        row.tenant = Some(tenant.clone());
+        row.owner_principal = "device:phone".into();
+        row.host_epoch = 42;
+        row.creator_execution = Some(CreatorExecutionRequest {
+            binding: Some(CreatorExecutionBinding {
+                kind: PrincipalKind::Human,
+                surface: IngressSurface::Gateway,
+                device: Some(device.clone()),
+                authenticated_node: Some(node.clone()),
+                authenticated_key_fingerprint: Some(key),
+                zone: TrustZone::Remote,
+                strength: AuthStrength::MutualTls,
+            }),
+            maximum_tier: PermissionTier::Operator,
+            approval_actor: ApprovalActor::Operator { id: "device:phone".into() },
+        });
+        let check = |key| {
+            store.owner_provisioning_epoch(&row.session_id, &tenant, &device, &node, key)
+        };
+        store.save(&row)?;
+        harw_fsutil::write_atomic(
+            &store.root().join(EPOCH_FILE),
+            b"42\n",
+            harw_fsutil::AtomicWriteOptions::private(),
+        )?;
+        assert_eq!(check(key)?.get(), 42);
+        assert!(!store.root().join(EPOCH_LOCK).exists());
+        assert!(check([8; 32]).is_err());
+        let epoch = check(key)?;
+        store.with_owner_provisioning_epoch(epoch, || {
+            let competing_store = RecordStore::new(dir.path());
+            let competing_dir = competing_store.epoch_directory()?;
+            assert!(RecordStore::lock_epoch(&competing_dir, true, |file| {
+                file.try_lock().map_err(io::Error::other)
+            }).is_err());
+            Ok::<_, io::Error>(())
+        })??;
+        assert_eq!(check(key)?, epoch);
+
+        let mut wrong_actor = row.clone();
+        let request = wrong_actor.creator_execution.as_mut().ok_or("test fixture lacks approval actor")?;
+        request.approval_actor = ApprovalActor::Operator { id: "device:other".into() };
+        store.save(&wrong_actor)?;
+        assert!(check(key).is_err());
+
+        assert_eq!(store.next_epoch()?, 43);
+        assert!(store.with_owner_provisioning_epoch(epoch, || ()).is_err());
+        store.save(&row)?;
+        assert!(check(key).is_err());
+        row.host_epoch = 43;
+        row.state = HostedState::Closed;
+        store.save(&row)?;
+        assert!(check(key).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn save_then_load_round_trips() -> TestResult {
         let dir = tempfile::tempdir()?;
         let store = RecordStore::new(dir.path());
@@ -918,6 +1160,46 @@ mod tests {
         assert_eq!(RecordStore::new(dir.path()).next_epoch()?, 1);
         assert_eq!(RecordStore::new(dir.path()).next_epoch()?, 2);
         assert_eq!(RecordStore::new(dir.path()).next_epoch()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_effects_share_the_epoch_lock_and_expire_on_restart() -> TestResult {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let store = RecordStore::new(root);
+        let epoch = store.next_epoch()?;
+        let timeout = Duration::from_secs(5);
+
+        thread::scope(|threads| -> TestResult {
+            let (entered, entered_rx) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let holder = threads.spawn(move || {
+                RecordStore::new(root).with_current_epoch(epoch, || {
+                    entered.send(()).is_ok() && release_rx.recv_timeout(timeout * 2).is_ok()
+                })
+            });
+            entered_rx.recv_timeout(timeout)?;
+
+            let (finished, finished_rx) = mpsc::channel();
+            threads.spawn(move || {
+                let effect = RecordStore::new(root).with_current_epoch(epoch, || ());
+                let _ = finished.send(effect);
+            });
+            let competing_effect = finished_rx.recv_timeout(timeout);
+            let _ = release.send(());
+            assert_eq!(holder.join().expect("owner effect thread"), Some(true));
+            assert_eq!(competing_effect?, None);
+            Ok(())
+        })?;
+
+        let next = RecordStore::new(root).next_epoch()?;
+        assert_eq!(next, epoch + 1);
+        assert!(!store.is_current_epoch(epoch));
+        assert_eq!(store.with_current_epoch(epoch, || ()), None);
+        assert_eq!(store.with_current_epoch(next, || ()), Some(()));
         Ok(())
     }
 

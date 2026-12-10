@@ -393,7 +393,10 @@ impl GatewayOp {
             #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
             GatewayAction::OwnerCreationReceipt { .. } => None,
             #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-            GatewayAction::OwnerPlacementHub { .. } | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. } => None,
+            GatewayAction::OwnerPlacementHub { .. } | GatewayAction::OwnerHubPrepareSession { .. }
+            | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. } => None,
+            #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+            GatewayAction::OwnerHubOnionIdentity { .. } => None,
         }
     }
 }
@@ -488,8 +491,13 @@ pub fn gateway_service(
     action: GatewayAction,
 ) -> Result<(), String> {
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-    if matches!(&action, GatewayAction::OwnerPlacementHub { .. } | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. }) {
+    if matches!(&action, GatewayAction::OwnerPlacementHub { .. } | GatewayAction::OwnerHubPrepareSession { .. }
+        | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. }) {
         return Err("Owner placement and verification are not local service actions".into());
+    }
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+    if matches!(&action, GatewayAction::OwnerHubOnionIdentity { .. }) {
+        return Err("Owner Hub Onion identity is not a local service action".into());
     }
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     if matches!(&action, GatewayAction::OwnerCreationReceipt { .. }) {

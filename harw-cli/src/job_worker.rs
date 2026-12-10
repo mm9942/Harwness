@@ -226,6 +226,10 @@ mod usage_tests;
 #[path = "job_worker_tool_call_tests.rs"]
 mod tool_call_tests;
 
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[path = "job_worker/child_info_sender.rs"]
+mod child_info_sender;
+
 const WORKER_ID: &str = "harw-serve-job-worker";
 const LEASE_TTL_SECONDS: i64 = 120;
 const MAX_REASON_BYTES: usize = 160;
@@ -990,6 +994,9 @@ async fn drive_worker_loop(
 ) {
     let mut lane =
         WorkDriverLane::with_lanes(JobLanes::new(options.lane_limit(), options.memory_limit()));
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let _child_info_receipt_recovery =
+        child_info_sender::recover_on_start(Arc::clone(&services.store), shutdown.clone());
     let mut published: Vec<harw_job_runtime::LaneStatus> = Vec::new();
     loop {
         if *shutdown.borrow() {
@@ -1375,6 +1382,13 @@ async fn run_prompt_turn(
         ledger: Arc::clone(&ledger),
     });
 
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let child_info = if claim.job.kind == JobKind::Worker {
+        child_info_sender::mount(&claim, Arc::clone(&job_store), control.cancellation()).await
+    } else {
+        None
+    };
+
     let assembled = assemble_job_turn(
         JobAssemblyInputs {
             entry: JobEntry::Prompt,
@@ -1433,7 +1447,12 @@ async fn run_prompt_turn(
         }
     };
     // Letzter Stand vor dem Festschreiben des Ausgangs durch den Runner.
-    ledger.finish(outcome).await
+    let outcome = ledger.finish(outcome).await;
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    if let Some(sender) = child_info {
+        sender.publish_completed(&outcome).await;
+    }
+    outcome
 }
 
 /// Sicherheitsabstand zwischen dem Ende des Wanduhr-Fensters eines Prompt-Jobs
@@ -3477,7 +3496,11 @@ struct TurnSetup {
 // The durable session id of a job: `durable-job-<work id>`. The same id is the
 // assembly's registered root and the key of the job transcript.
 fn durable_session_id(claim: &JobClaim) -> SessionId {
-    SessionId::from_str(format!("durable-job-{}", claim.job.id.as_str()))
+    durable_job_session_id(&claim.job.id)
+}
+
+fn durable_job_session_id(work_id: &harw_types::WorkId) -> SessionId {
+    SessionId::from_str(format!("durable-job-{}", work_id.as_str()))
 }
 
 // The durable transcript store of all job sessions below `transcript_root`.

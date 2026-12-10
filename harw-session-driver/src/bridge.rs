@@ -1118,6 +1118,72 @@ impl HarwCoreRuntime {
         }
     }
 
+    /// Check the existing in-memory child lease under the specified hosted
+    /// session. Ingress must never hydrate a controller from peer data.
+    #[must_use]
+    pub fn admits_sealed_child_info(
+        &self,
+        session: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+    ) -> bool {
+        self.spawners.lock().is_ok_and(|spawners| {
+            spawners
+                .get(session)
+                .is_some_and(|spawner| spawner.admits_sealed_child_info(session, child, parent))
+        })
+    }
+
+    pub fn sealed_child_info_digest(
+        &self,
+        session: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+        info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
+    ) -> Option<harw_types::ContentDigest> {
+        self.spawners.lock().ok()?.get(session)?
+            .sealed_child_info_digest(session, child, parent, info)
+    }
+
+    /// Commit authenticated information to the hosted session's current
+    /// controller. Runtime replacement and forgetting share this lock.
+    pub fn post_sealed_child_info(
+        &self,
+        session: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+        info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
+        expected_digest: harw_types::ContentDigest,
+    ) -> bool {
+        self.spawners.lock().is_ok_and(|spawners| {
+            spawners
+                .get(session)
+                .is_some_and(|spawner| spawner.post_sealed_child_info(
+                    session, child, parent, info, expected_digest,
+                ))
+        })
+    }
+
+    /// Read exact committed recipient evidence from the configured archive.
+    /// A live mailbox or session projection cannot satisfy this check.
+    pub async fn has_committed_child_info(
+        &self,
+        child: &SessionId,
+        parent: &SessionId,
+        id: &ItemId,
+        expected_digest: harw_types::ContentDigest,
+    ) -> Result<bool, DriverBridgeError> {
+        let store = self.factory.archive_state_store().ok_or_else(|| {
+            DriverBridgeError::Runtime("sealed child information archive unavailable".into())
+        })?;
+        store
+            .has_archived_child_info(parent, child, id, expected_digest)
+            .await
+            .map_err(|error| {
+                DriverBridgeError::Runtime(format!("sealed child information archive: {error}"))
+            })
+    }
+
     /// The shared live-sink cell of `session` (fresh and unshared when the
     /// table is poisoned).
     fn live_sink(&self, session: &SessionId) -> LiveSink {

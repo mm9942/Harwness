@@ -450,6 +450,28 @@ impl JobStore {
         }
     }
 
+    /// Protect one short endpoint admission with the live job record lock
+    /// without renewing the lease or rewriting the record.
+    pub fn with_admitted_endpoint_attempt<T>(
+        &self,
+        work_id: &WorkId,
+        attempt: u32,
+        lease_epoch: u64,
+        commitment: ContentDigest,
+        effect: impl FnOnce(&StoredJob) -> T,
+    ) -> SessionStoreResult<Option<T>> {
+        let id = validate_id(work_id.as_str())?;
+        let Some(store) = self.existing_store()? else {
+            return Ok(None);
+        };
+        let _lock = store.lock(id)?;
+        let record = store.load(id)?;
+        if !record.admits_endpoint_attempt(attempt, lease_epoch, commitment, Timestamp::now()) {
+            return Ok(None);
+        }
+        Ok(Some(effect(&record)))
+    }
+
     /// Lists an eventually-consistent snapshot. Point mutations take a
     /// per-record lock; list readers deliberately do not serialize every job.
     pub fn list(&self, query: &JobListQuery) -> SessionStoreResult<JobPage> {

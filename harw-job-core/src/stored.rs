@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use harw_observe::TraceContext;
-use harw_types::{ApprovalActor, TenantId, WorkspaceId};
+use harw_types::{ApprovalActor, ContentDigest, TenantId, WorkspaceId};
 
 use crate::error::{JobRuntimeError, JobRuntimeResult};
 use crate::job::JobState;
@@ -252,6 +252,29 @@ pub enum ReclaimOutcome {
 }
 
 impl StoredJob {
+    /// Check the exact live job incarnation represented by an endpoint grant.
+    #[must_use]
+    pub fn admits_endpoint_attempt(
+        &self,
+        attempt: u32,
+        lease_epoch: u64,
+        proof: ContentDigest,
+        now: Timestamp,
+    ) -> bool {
+        self.job.state == JobState::Running
+            && self.completion.is_none()
+            && self.cancellation.is_none()
+            && self.job.attempts.checked_add(1) == Some(attempt)
+            && self.lease_epoch == lease_epoch
+            && lease_epoch != 0
+            && self.lease.as_ref().is_some_and(|lease| {
+                lease.work_id == self.job.id
+                    && lease.epoch == lease_epoch
+                    && !lease.is_expired(now)
+                    && lease.token().endpoint_commitment() == proof
+            })
+    }
+
     /// The first-class disposition of this record: the terminal outcome when
     /// one is recorded (deadline expiry reads as
     /// [`JobDisposition::TimedOut`]), otherwise derived from the state.

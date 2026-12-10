@@ -17,6 +17,10 @@
 #![forbid(unsafe_code)]
 
 pub mod identity;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub mod internal_probe;
+#[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+pub mod rollover;
 pub mod revoke;
 #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
 mod terminal;
@@ -25,8 +29,9 @@ mod operator_command;
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -34,11 +39,17 @@ use harw_node_transport::{
     AuthenticatedPeer, NodeBody, NodeTransportServer, OwnerProcessChannelBinding, UpgradeError,
     owner_process_channel_binding_of, peer_of,
 };
+use harw_protocol::channel::{
+    CLIENT_DOD_PATH, CLIENT_FILES_PATH, ClientChannel, is_dod_method, is_files_method,
+};
 use harw_protocol::owner_placement::OWNER_PROOF_PATH;
 use harw_protocol::session_wire::{GatewayListenerInfo, ListenerKind};
+use harw_session_host::listeners::{ListenerAdmission, ListenerLease};
 use harw_session_host::{ConnectionId, HostConnection, HostError, OwnerProcessPin, SessionHost};
+use harw_session_ws::codec::CloseReason;
 use harw_session_ws::dispatch::Ports;
-use harw_session_ws::{WsLimits, serve_connection_with, upgrade};
+use harw_session_ws::{WsLimits, upgrade};
+use harw_session_ws::conn::{ConnectionAdmission, serve_admitted_connection_until, serve_connection_until};
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::body::Incoming;
@@ -61,10 +72,8 @@ type OnionIngress = harw_onion::AcceptedOnionIngress;
 enum OnionIngress {}
 
 const NODE_LISTENER: &str = "node";
-const PROOF_NEW: u8 = 0;
-const PROOF_LIVE: u8 = 1;
-const PROOF_RETIRED: u8 = 2;
 
+#[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
 fn node_ingress_enabled(host: &SessionHost) -> bool {
     host.listener_enabled(NODE_LISTENER) == Some(true)
 }
@@ -107,6 +116,179 @@ struct LiveGuard {
 impl Drop for LiveGuard {
     fn drop(&mut self) {
         self.live.unregister(self.connection);
+    }
+}
+
+async fn connection_retired(
+    mut revoked: watch::Receiver<bool>,
+    admission: Option<ListenerAdmission>,
+) -> CloseReason {
+    let retired = async {
+        if let Some(admission) = admission {
+            admission.retired().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = revoked.wait_for(|revoked| *revoked) => CloseReason::Revoked,
+        () = retired => CloseReason::Draining,
+    }
+}
+
+struct ClientStreamScope {
+    admission: ListenerAdmission,
+    onion: Option<Arc<OnionIngress>>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    rollover: Option<rollover::ScopedPublication>,
+}
+
+impl ClientStreamScope {
+    /// Order acceptance of a Terminal upgrade against retirement of the exact
+    /// managed publication and listener registration.
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    fn with_terminal_upgrade<T>(&self, upgrade: impl FnOnce() -> T) -> Option<T> {
+        if !self.onion.as_ref().is_some_and(|ingress| ingress.is_client()) {
+            return None;
+        }
+        #[cfg(feature = "onion-rollover")]
+        if let Some(rollover) = &self.rollover {
+            return rollover
+                .with_mutation(|| self.admission.with_live_registration(upgrade))
+                .flatten();
+        }
+        self.admission.with_live_registration(upgrade)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    async fn terminal_retired(&self) {
+        #[cfg(feature = "onion-rollover")]
+        if let Some(rollover) = &self.rollover {
+            tokio::select! {
+                () = self.admission.retired() => {},
+                () = rollover.mutations_retired() => {},
+            }
+            return;
+        }
+        self.retired().await;
+    }
+
+    fn is_managed(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        {
+            self.rollover.is_some()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion-rollover")))]
+        {
+            false
+        }
+    }
+
+    fn current(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        if self.rollover.as_ref().is_some_and(|route| !route.mutating()) {
+            return false;
+        }
+        self.live()
+    }
+
+    fn replying(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        if self.rollover.as_ref().is_some_and(|route| !route.replying()) {
+            return false;
+        }
+        self.live()
+    }
+
+    fn live(&self) -> bool {
+        #[cfg(any(
+            feature = "onion-files",
+            feature = "onion-terminal"
+        ))]
+        if self
+            .onion
+            .as_ref()
+            .is_some_and(|ingress| !ingress.is_client())
+        {
+            return false;
+        }
+        #[cfg(not(any(
+            feature = "onion-files",
+            feature = "onion-terminal"
+        )))]
+        let _ = &self.onion;
+        self.admission.enabled()
+    }
+
+    async fn retired(&self) {
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        if let Some(rollover) = &self.rollover {
+            tokio::select! {
+                () = self.admission.retired() => {},
+                () = rollover.retired() => {},
+            }
+            return;
+        }
+        #[cfg(any(
+            feature = "onion-files",
+            feature = "onion-terminal"
+        ))]
+        if let Some(onion) = self.onion.as_ref() {
+            tokio::select! {
+                () = self.admission.retired() => {},
+                () = onion.publication().retired() => {},
+            }
+            return;
+        }
+        self.admission.retired().await;
+    }
+}
+
+struct ClientConnectionAdmission {
+    scope: Arc<ClientStreamScope>,
+    revoked: watch::Receiver<bool>,
+    port: Arc<HostConnection>,
+    channel: ClientChannel,
+}
+
+impl ConnectionAdmission for ClientConnectionAdmission {
+    fn method_allowed(&self, method: &str) -> bool {
+        self.channel.session_method_allowed(method)
+            && !(self.channel == ClientChannel::Session
+                && self.scope.is_managed()
+                && (is_files_method(method) || is_dod_method(method)))
+    }
+
+    fn admit_request(&self) -> Result<(), CloseReason> {
+        if *self.revoked.borrow() || !self.port.identity_is_current() {
+            return Err(CloseReason::Revoked);
+        }
+        if !self.scope.current() {
+            return Err(CloseReason::Draining);
+        }
+        Ok(())
+    }
+
+    fn admit_reply(&self) -> Result<(), CloseReason> {
+        if *self.revoked.borrow() || !self.port.identity_is_current() {
+            return Err(CloseReason::Revoked);
+        }
+        if !self.scope.replying() {
+            return Err(CloseReason::Draining);
+        }
+        Ok(())
+    }
+
+    fn retired(&self) -> Pin<Box<dyn Future<Output = CloseReason> + Send + '_>> {
+        let mut revoked = self.revoked.clone();
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = revoked.wait_for(|requested| *requested) => CloseReason::Revoked,
+                () = self.scope.retired() => CloseReason::Draining,
+            }
+        })
     }
 }
 
@@ -161,7 +343,8 @@ impl UpgradeHandler {
     where
         B: Send + 'static,
     {
-        self.handle_with_owner_status(request, peer, None, None).await
+        self.handle_with_owner_status(request, peer, None, None, None, ClientChannel::Session)
+            .await
     }
 
     async fn handle_with_owner_status<B>(
@@ -170,6 +353,8 @@ impl UpgradeHandler {
         peer: Result<AuthenticatedPeer, UpgradeError>,
         direct: Option<(Arc<OwnerProcessPin>, OwnerProcessChannelBinding)>,
         onion: Option<(Arc<OnionIngress>, OwnerProcessChannelBinding)>,
+        scope: Option<Arc<ClientStreamScope>>,
+        channel: ClientChannel,
     ) -> Response<Full<Bytes>>
     where
         B: Send + 'static,
@@ -177,6 +362,14 @@ impl UpgradeHandler {
         let Ok(peer) = peer else {
             return status(StatusCode::UNAUTHORIZED, "unauthenticated");
         };
+        let Some((path, subprotocol)) = channel.session_wire_route() else {
+            return status(StatusCode::NOT_FOUND, "");
+        };
+        let managed = scope.as_ref().is_some_and(|scope| scope.is_managed());
+        if channel != ClientChannel::Session && !managed {
+            return status(StatusCode::NOT_FOUND, "");
+        }
+        let admission = scope.as_ref().map(|scope| scope.admission.clone());
         let connection = ConnectionId::next();
         let identity = match self.mapper.map(&peer, connection).await {
             Ok(identity) => identity,
@@ -195,7 +388,10 @@ impl UpgradeHandler {
         if identity.connection != connection {
             return status(StatusCode::FORBIDDEN, "not an authorised device");
         }
-        if let Err(rejection) = upgrade::validate_upgrade(&request) {
+        if scope.as_ref().is_some_and(|scope| !scope.current()) {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "listener disabled");
+        }
+        if let Err(rejection) = upgrade::validate_upgrade_for(&request, path, subprotocol) {
             return upgrade::rejection_response(&rejection);
         }
         // Register before `connect`: a revocation then either sees the entry
@@ -210,14 +406,33 @@ impl UpgradeHandler {
         // not enable the status port. Approval, grants and owner identity
         // still come from the enrolled connection and pinned SessionHost.
         let same_device = |channel: &OwnerProcessChannelBinding| {
-            channel.is_live() && !channel.is_dialer() && channel.peer() == &peer
+            channel.is_live()
+                && !channel.is_dialer()
+                && channel.peer() == &peer
                 && identity.authenticated_node.as_ref() == Some(&peer.node_id)
-                && channel.verified_peer_key_fingerprint().is_some_and(|key|
-                    key != [0; 32] && identity.authenticated_key_fingerprint == Some(key))
+                && channel.verified_peer_key_fingerprint().is_some_and(|key| {
+                    key != [0; 32] && identity.authenticated_key_fingerprint == Some(key)
+                })
         };
-        let owner_pin = direct.and_then(|(pin, channel)| same_device(&channel).then_some(pin));
+        let owner_pin = direct.and_then(|(pin, witness)| {
+            (channel == ClientChannel::Session && same_device(&witness)).then_some(pin)
+        });
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
-        let files_ingress = onion.and_then(|(ingress, channel)| same_device(&channel).then_some(ingress));
+        let client_ingress = onion.and_then(|(ingress, witness)| {
+            (ingress.is_client() && same_device(&witness)).then_some(ingress)
+        });
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        if channel != ClientChannel::Session && client_ingress.is_none() {
+            return status(StatusCode::FORBIDDEN, "");
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        if channel == ClientChannel::Files && !self.mapper.files_current(&identity) {
+            return status(StatusCode::FORBIDDEN, "");
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        if channel == ClientChannel::Dod && !identity.caps.observe {
+            return status(StatusCode::FORBIDDEN, "");
+        }
         #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
         let _ = onion;
         let mut port = match self.host.connect(identity) {
@@ -231,18 +446,52 @@ impl UpgradeHandler {
             }
         };
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
-        if let Some(ingress) = files_ingress {
-            let dod_identity = port.identity().clone();
-            let dod_mapper = Arc::clone(&self.mapper);
-            port.bind_dod_read(&ingress, Arc::new(move || dod_mapper.dod_owner_current(&dod_identity)));
-            let identity = port.identity().clone();
-            let mapper = Arc::clone(&self.mapper);
-            port.bind_cloud_files(&ingress, Arc::new(move |owner_only| {
-                if owner_only { mapper.files_owner_current(&identity) } else { mapper.files_current(&identity) }
-            }));
+        if let Some(ingress) = client_ingress {
+            if channel == ClientChannel::Dod || !managed {
+                let dod_identity = port.identity().clone();
+                let dod_mapper = Arc::clone(&self.mapper);
+                let dod_scope = scope.clone();
+                let dod_bound = port.bind_dod_read(
+                    &ingress,
+                    Arc::new(move || {
+                        dod_scope.as_ref().is_some_and(|scope| scope.current())
+                            && dod_mapper.dod_owner_current(&dod_identity)
+                    }),
+                );
+                if channel == ClientChannel::Dod && !dod_bound {
+                    return status(StatusCode::FORBIDDEN, "");
+                }
+            }
+            if channel == ClientChannel::Files || !managed {
+                let identity = port.identity().clone();
+                let mapper = Arc::clone(&self.mapper);
+                let files_scope = scope.clone();
+                port.bind_cloud_files(
+                    &ingress,
+                    Arc::new(move |owner_only| {
+                        files_scope.as_ref().is_some_and(|scope| scope.current())
+                            && if owner_only {
+                                mapper.files_owner_current(&identity)
+                            } else {
+                                mapper.files_current(&identity)
+                            }
+                    }),
+                );
+            }
+        }
+        if let Some(scope) = scope.clone() {
+            port.bind_transport_admission(Arc::new(move || scope.current()));
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        let managed_publication = scope.as_ref().and_then(|scope| {
+            scope.rollover.as_ref()?;
+            scope.onion.as_ref().map(|ingress| ingress.publication().clone())
+        });
+        if scope.as_ref().is_some_and(|scope| !scope.current()) {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "listener disabled");
         }
         let limits = self.limits;
-        match upgrade::upgrade_server(request, limits.tungstenite_config(), move |ws| async move {
+        match upgrade::upgrade_server_for(request, limits.tungstenite_config(), path, subprotocol, move |ws| async move {
             let _guard = guard;
             // The HTTP witness does not survive an upgrade. Move only its
             // accepted same-request decision into the actual upgraded task;
@@ -254,15 +503,51 @@ impl UpgradeHandler {
                 sender
             });
             let port = Arc::new(port);
-            HostConnection::bind_direct_owner_connection(&port);
-            let ports = Ports::all(port);
-            let end = serve_connection_with(ws, ports, limits, closed).await;
+            let ports = if channel == ClientChannel::Session {
+                HostConnection::bind_direct_owner_connection(&port);
+                Ports::all(Arc::clone(&port))
+            } else {
+                Ports::session_only(port.clone())
+            };
+            let end = if let Some(scope) = scope {
+                serve_admitted_connection_until(ws, ports, limits, Arc::new(ClientConnectionAdmission {
+                    scope,
+                    revoked: closed,
+                    port,
+                    channel,
+                })).await
+            } else {
+                serve_connection_until(ws, ports, limits, connection_retired(closed, admission)).await
+            };
             tracing::debug!(?end, "session connection ended");
         }) {
-            Ok(response) => response.map(|_: Empty<Bytes>| Full::new(Bytes::new())),
+            Ok(response) => {
+                #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+                let response = match managed_publication {
+                    Some(publication) => channel_publication_headers(response, &publication),
+                    None => response,
+                };
+                response.map(|_: Empty<Bytes>| Full::new(Bytes::new()))
+            }
             Err(rejection) => upgrade::rejection_response(&rejection),
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+fn channel_publication_headers<B>(
+    mut response: Response<B>,
+    publication: &harw_onion::OnionPublication,
+) -> Response<B> {
+    use harw_protocol::channel::{ONION_LOCATOR_GENERATION_HEADER, ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER};
+
+    let headers = response.headers_mut();
+    if let Ok(service) = http::HeaderValue::from_str(publication.service_id().as_str()) {
+        headers.insert(ONION_SERVICE_HEADER, service);
+    }
+    headers.insert(ONION_LOCATOR_GENERATION_HEADER, http::HeaderValue::from(publication.locator_generation().get()));
+    headers.insert(ONION_PUBLICATION_GENERATION_HEADER, http::HeaderValue::from(publication.generation()));
+    response
 }
 
 /// Owner-authorized account operations on the authenticated node listener.
@@ -300,11 +585,32 @@ pub struct ListenerService {
     #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
     operator_command: Option<operator_command::CommandRoute>,
     onion: Option<Arc<OnionIngress>>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    rollover: Option<rollover::ScopedPublication>,
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
-    owner_observe_proof: Option<Arc<dyn OwnerObserveProofHandler>>,
-    proof_lifetime: Arc<AtomicU8>,
+    owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
+    proof_configured: bool,
+    admission: Arc<OnceLock<ListenerAdmission>>,
     handler: Arc<UpgradeHandler>,
+}
+
+impl ListenerService {
+    fn owner_proof(&self) -> Option<Arc<dyn OwnerObserveProofHandler>> {
+        let (lane, proof) = self.owner_observe_proof.as_ref()?;
+        if *lane == OwnerProofIngress::OnionOnly {
+            #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+            if self
+                .onion
+                .as_ref()
+                .is_some_and(|ingress| ingress.is_client())
+            {
+                return Some(proof.clone());
+            }
+            return None;
+        }
+        Some(proof.clone())
+    }
 }
 
 impl tower_service::Service<Request<Incoming>> for ListenerService {
@@ -317,32 +623,93 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
     }
 
     fn call(&mut self, request: Request<Incoming>) -> Self::Future {
-        if !node_ingress_enabled(&self.handler.host) {
+        let Some(admission) = self.admission.get().filter(|admission| admission.enabled()).cloned() else {
             return Box::pin(async {
                 Ok(box_response(status(StatusCode::SERVICE_UNAVAILABLE, "listener disabled")))
+            });
+        };
+        if matches!(request.uri().path(), harw_protocol::onion_rollover::PROBE_PATH
+            | harw_protocol::onion_rollover::STATE_PATH | harw_protocol::onion_rollover::COMMITTED_PATH)
+        {
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            if let Some(rollover) = self.rollover.clone() {
+                let handler = Arc::clone(&self.handler);
+                return Box::pin(async move { Ok(rollover.control_request(&handler, &admission, request).await) });
+            }
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+        if request.uri().path() == harw_protocol::operator_command::PATH
+            && !self.onion.as_ref().is_some_and(|ingress| ingress.is_client())
+        {
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+        }
+        let channel = match request.uri().path() {
+            CLIENT_FILES_PATH => ClientChannel::Files,
+            CLIENT_DOD_PATH => ClientChannel::Dod,
+            _ => ClientChannel::Session,
+        };
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        if let Some(rollover) = self.rollover.as_ref() {
+            if !rollover.mutating() {
+                return Box::pin(async { Ok(box_response(status(StatusCode::SERVICE_UNAVAILABLE, ""))) });
+            }
+            let path = request.uri().path();
+            let admitted_path = channel.session_wire_route().is_some_and(|(route, _)| path == route);
+            #[cfg(feature = "onion-terminal")]
+            let admitted_path = admitted_path || path == harw_protocol::terminal::TERMINAL_WS_PATH;
+            if !admitted_path {
+                return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        let managed = self.rollover.is_some();
+        #[cfg(not(all(target_os = "linux", feature = "onion-rollover")))]
+        let managed = false;
+        if channel != ClientChannel::Session && !managed {
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+        }
+        #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+        if self.onion.as_ref().is_some_and(|ingress| !ingress.publication().is_live()) {
+            return Box::pin(async {
+                Ok(box_response(status(StatusCode::FORBIDDEN, "")))
             });
         }
         #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
         if request.uri().path() == harw_protocol::terminal::TERMINAL_WS_PATH {
-            let route = self.terminal.clone().zip(self.onion.clone());
+            let route = self.terminal.clone();
             let handler = Arc::clone(&self.handler);
+            let scope = Arc::new(ClientStreamScope {
+                admission,
+                onion: self.onion.clone(),
+                #[cfg(feature = "onion-rollover")]
+                rollover: self.rollover.clone(),
+            });
             return Box::pin(async move {
-                let Some((route, ingress)) = route else {
+                let Some(route) = route else {
                     return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
                 };
-                Ok(box_response(route.upgrade(&handler, ingress, request).await))
+                Ok(box_response(
+                    route.upgrade(&handler, scope, request).await,
+                ))
             });
         }
         if request.uri().path() == OWNER_PROOF_PATH {
-            let proof = self.owner_observe_proof.clone();
-            let lifetime = Arc::clone(&self.proof_lifetime);
+            let proof = self.owner_proof();
+            #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+            let onion = self.onion.clone();
             let host = Arc::clone(&self.handler.host);
             return Box::pin(async move {
                 let Some(proof) = proof else {
                     return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
                 };
-                let live = || lifetime.load(Ordering::Acquire) == PROOF_LIVE
-                    && !host.is_draining() && node_ingress_enabled(&host);
+                let live = || {
+                    #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
+                    if onion.as_ref().is_some_and(|ingress| !ingress.is_client()) {
+                        return false;
+                    }
+                    admission.enabled() && !host.is_draining()
+                };
                 if !live() {
                     return Ok(box_response(status(StatusCode::FORBIDDEN, "")));
                 }
@@ -386,30 +753,52 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 let body =
                     match tokio::time::timeout(std::time::Duration::from_secs(5), collect).await {
                         Ok(Ok(collected)) => collected.to_bytes(),
-                        Ok(Err(_)) => return Ok(box_response(status(StatusCode::PAYLOAD_TOO_LARGE, ""))),
+                        Ok(Err(_)) => {
+                            return Ok(box_response(status(StatusCode::PAYLOAD_TOO_LARGE, "")));
+                        }
                         Err(_) => return Ok(box_response(status(StatusCode::REQUEST_TIMEOUT, ""))),
                     };
                 let connection = ConnectionId::next();
                 let Ok(identity) = handler.mapper.map(&peer, connection).await else {
                     return Ok(box_response(status(StatusCode::FORBIDDEN, "")));
                 };
-                if identity.connection != connection || identity.device.is_none() {
+                if !admission.enabled()
+                    || identity.connection != connection
+                    || identity.device.is_none()
+                {
                     return Ok(box_response(status(StatusCode::FORBIDDEN, "")));
                 }
-                Ok(box_response(status(link.handle(identity, parts.method, body).await, "")))
+                Ok(box_response(status(
+                    link.handle(identity, parts.method, body).await,
+                    "",
+                )))
             });
         }
-        let direct = self.direct_owner_status.clone()
-            .filter(|_| self.owner_observe_proof.is_none()
-                || self.proof_lifetime.load(Ordering::Acquire) == PROOF_LIVE
-                && !self.handler.host.is_draining())
+        let direct = self
+            .direct_owner_status
+            .clone()
+            .filter(|_| {
+                !self.proof_configured
+                    || self.owner_proof().is_some() && !self.handler.host.is_draining()
+            })
             .and_then(|pin| {
                 owner_process_channel_binding_of(&request).map(|witness| (pin, witness))
             });
-        let onion = self.onion.clone().and_then(|ingress|
-            owner_process_channel_binding_of(&request).map(|binding| (ingress, binding)));
+        let onion = self.onion.clone().and_then(|ingress| {
+            owner_process_channel_binding_of(&request).map(|binding| (ingress, binding))
+        });
+        let scope = Arc::new(ClientStreamScope {
+            admission,
+            onion: self.onion.clone(),
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            rollover: self.rollover.clone(),
+        });
         Box::pin(async move {
-            Ok(box_response(handler.handle_with_owner_status(request, peer, direct, onion).await))
+            Ok(box_response(
+                handler
+                    .handle_with_owner_status(request, peer, direct, onion, Some(scope), channel)
+                    .await,
+            ))
         })
     }
 }
@@ -417,9 +806,10 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
 /// Explicit ingress for the fixed owner route and fenced device reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerProofIngress {
-    /// Only streams delivered by the trusted established-stream inlet (Onion
-    /// in the CLI), never the listener's backing TCP socket.
+    /// Streams delivered by the trusted established-stream inlet.
     EstablishedStreamOnly,
+    /// Real sealed client Onion streams delivered by the embedded publisher.
+    OnionOnly,
     /// Explicit loopback laboratory only. Never a non-loopback socket.
     LoopbackLabOnly,
 }
@@ -433,7 +823,7 @@ pub struct NodeListener {
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
     owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
-    proof_lifetime: Arc<AtomicU8>,
+    admission: Arc<OnceLock<ListenerAdmission>>,
     server: NodeTransportServer,
     handler: Arc<UpgradeHandler>,
 }
@@ -457,7 +847,7 @@ impl NodeListener {
             provider_link: None,
             direct_owner_status: None,
             owner_observe_proof: None,
-            proof_lifetime: Arc::new(AtomicU8::new(PROOF_NEW)),
+            admission: Arc::new(OnceLock::new()),
             handler: Arc::new(UpgradeHandler::new(host, mapper, limits)),
         }
     }
@@ -475,9 +865,14 @@ impl NodeListener {
     /// Mount the terminal service for the node identity proved by this listener.
     /// A generic or TCP inlet still cannot address the terminal route.
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
-    pub fn with_terminal(mut self, broker: Arc<harw_terminal::TerminalService>) -> Result<Self, ListenerError> {
+    pub fn with_terminal(
+        mut self,
+        broker: Arc<harw_terminal::TerminalService>,
+    ) -> Result<Self, ListenerError> {
         if broker.node() != self.server.node_id() {
-            return Err(ListenerError::Host("terminal config names a different node".into()));
+            return Err(ListenerError::Host(
+                "terminal config names a different node".into(),
+            ));
         }
         self.terminal = Some(terminal::TerminalRoute::new(broker));
         Ok(self)
@@ -513,28 +908,28 @@ impl NodeListener {
     }
 
     fn owner_lane(&self, lane: OwnerProofIngress) -> ListenerService {
-        let signed = self.owner_observe_proof.as_ref()
-            .filter(|(selected, _)| *selected == lane)
-            .map(|(_, proof)| Arc::clone(proof));
-        // Standalone v1 status retains its ordinary ingress behavior. Once
-        // fenced proof is opted in, never negotiate these controls on an
-        // alternate lane, including the TCP socket behind the Onion inlet.
-        let direct = if self.owner_observe_proof.is_none() || signed.is_some() {
-            self.direct_owner_status.clone()
-        } else {
-            None
-        };
+        let established = lane == OwnerProofIngress::EstablishedStreamOnly;
+        let signed = self
+            .owner_observe_proof
+            .as_ref()
+            .filter(|(selected, _)| {
+                established != (*selected == OwnerProofIngress::LoopbackLabOnly)
+            })
+            .cloned();
         ListenerService {
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            rollover: None,
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
             terminal: if lane == OwnerProofIngress::EstablishedStreamOnly { self.terminal.clone() } else { None },
             #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
             operator_command: if lane == OwnerProofIngress::EstablishedStreamOnly { self.operator_command.clone() } else { None },
             onion: None,
             provider_link: self.provider_link.clone(),
-            direct_owner_status: direct,
+            direct_owner_status: self.direct_owner_status.clone(),
             owner_observe_proof: signed,
-            proof_lifetime: Arc::clone(&self.proof_lifetime),
-            handler: Arc::clone(&self.handler),
+            proof_configured: self.owner_observe_proof.is_some(),
+            admission: self.admission.clone(),
+            handler: self.handler.clone(),
         }
     }
 
@@ -551,60 +946,125 @@ impl NodeListener {
         HostRevoker::new(Arc::clone(&self.handler.host)).with_live(self.handler.live.clone())
     }
 
-    /// Serve `listener` until `shutdown` completes; shutdown closes every
-    /// live connection.
-    ///
-    /// # Errors
-    /// [`ListenerError::NotImplemented`] while the transport upgrade (S02)
-    /// is a stub; [`ListenerError::Io`] for other transport failures.
+    /// Activate a logical accepted-stream listener without binding a socket.
+    pub fn activate_accepted(&self) -> Result<ListenerActivation, ListenerError> {
+        self.activate(None)
+    }
+
+    /// Activate the listener for an actual bound TCP address.
+    pub fn activate_tcp(
+        &self,
+        listener: &TcpListener,
+    ) -> Result<ListenerActivation, ListenerError> {
+        self.activate(Some(
+            listener
+                .local_addr()
+                .map_err(|error| ListenerError::Io(error.to_string()))?,
+        ))
+    }
+
+    fn activate(&self, address: Option<SocketAddr>) -> Result<ListenerActivation, ListenerError> {
+        if self.admission.get().is_some() {
+            return Err(ListenerError::Host(
+                "node listener has already been activated".into(),
+            ));
+        }
+        if matches!(
+            self.owner_observe_proof.as_ref(),
+            Some((OwnerProofIngress::LoopbackLabOnly, _))
+        ) && !address.is_some_and(|addr| addr.ip().is_loopback())
+        {
+            return Err(ListenerError::Io(
+                "owner proof requires a loopback laboratory socket".into(),
+            ));
+        }
+        let lease = self
+            .handler
+            .host
+            .register_listener_scoped(GatewayListenerInfo {
+                name: NODE_LISTENER.to_owned(),
+                kind: ListenerKind::Node,
+                address: address.map_or_else(|| "accepted-stream".into(), |addr| addr.to_string()),
+                enabled: true,
+            })
+            .map_err(|error| ListenerError::Host(error.to_string()))?;
+        self.admission
+            .set(lease.admission())
+            .map_err(|_| ListenerError::Host("node listener has already been activated".into()))?;
+        Ok(ListenerActivation {
+            lease,
+            address,
+            owner: self.admission.clone(),
+        })
+    }
+
+    /// Serve TCP and the associated accepted-stream inlet until shutdown.
     pub async fn serve<F>(&self, listener: TcpListener, shutdown: F) -> Result<(), ListenerError>
     where
         F: Future<Output = ()>,
     {
-        let addr = listener
-            .local_addr()
-            .map_err(|error| ListenerError::Io(error.to_string()))?;
-        if matches!(self.owner_observe_proof.as_ref(), Some((OwnerProofIngress::LoopbackLabOnly, _)))
-            && !addr.ip().is_loopback()
-        {
-            return Err(ListenerError::Io("owner proof requires a loopback laboratory socket".into()));
-        }
-        self.handler.host.register_listener(GatewayListenerInfo {
-            name: NODE_LISTENER.to_owned(),
-            kind: ListenerKind::Node,
-            address: addr.to_string(),
-            enabled: true,
-        });
-        let proof_lifetime = Arc::clone(&self.proof_lifetime);
-        if self.owner_observe_proof.is_some() {
-            proof_lifetime.compare_exchange(PROOF_NEW, PROOF_LIVE, Ordering::AcqRel, Ordering::Acquire)
-                .map_err(|_| ListenerError::Io("owner proof listener cannot be restarted".into()))?;
-        }
-        // Retires also if this serving future is dropped rather than shut down.
-        let proof_guard = ProofListenerGuard(Arc::clone(&proof_lifetime));
-        let live = self.handler.live.clone();
-        let shutdown = async move {
-            shutdown.await;
-            proof_lifetime.store(PROOF_RETIRED, Ordering::Release);
-            live.close_all();
-        };
-        let service = self.owner_lane(OwnerProofIngress::LoopbackLabOnly);
-        let host = Arc::clone(&self.handler.host);
-        let result = self
-            .server
-            .serve_upgradable_gated(listener, service, shutdown, move || {
-                node_ingress_enabled(&host)
-            })
-            .await;
-        drop(proof_guard);
-        result.map_err(|error| match error {
-            UpgradeError::NotImplemented(what) => ListenerError::NotImplemented(what),
-            other => ListenerError::Io(other.to_string()),
-        })
+        let activation = self.activate_tcp(&listener)?;
+        self.serve_activated(Some(listener), activation, shutdown)
+            .await
     }
 
-    /// A handle that serves already-accepted byte streams (for example an
-    /// onion-service stream) through this listener's service.
+    /// Drive the exact activated registration. Cancellation drops its lease
+    /// and invalidates every request, handshake and upgraded inlet clone.
+    pub async fn serve_activated<F>(
+        &self,
+        listener: Option<TcpListener>,
+        activation: ListenerActivation,
+        shutdown: F,
+    ) -> Result<(), ListenerError>
+    where
+        F: Future<Output = ()>,
+    {
+        let address = listener
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()
+            .map_err(|error| ListenerError::Io(error.to_string()))?;
+        if !Arc::ptr_eq(&self.admission, &activation.owner) || activation.address != address {
+            return Err(ListenerError::Host(
+                "activation does not belong to this node listener".into(),
+            ));
+        }
+        let admission = activation.lease.admission();
+        let shutdown = async move {
+            tokio::select! {
+                () = shutdown => {}
+                () = admission.retired() => {}
+            }
+            drop(activation);
+        };
+        let Some(listener) = listener else {
+            shutdown.await;
+            return Ok(());
+        };
+        let service = self.owner_lane(OwnerProofIngress::LoopbackLabOnly);
+        let admission = self
+            .admission
+            .get()
+            .cloned()
+            .ok_or_else(|| ListenerError::Host("missing listener activation".into()))?;
+        let retirement = admission.clone();
+        self.server
+            .serve_upgradable_gated_until(
+                listener,
+                service,
+                shutdown,
+                move || admission.enabled(),
+                move || {
+                    let retirement = retirement.clone();
+                    async move { retirement.retired().await }
+                },
+            )
+            .await
+            .map_err(map_upgrade_error)
+    }
+
+    /// A handle for already accepted byte streams. It remains tied to this
+    /// listener's activation, including after retirement or replacement.
     #[must_use]
     pub fn intake(&self) -> StreamIntake {
         StreamIntake {
@@ -614,11 +1074,17 @@ impl NodeListener {
     }
 }
 
-struct ProofListenerGuard(Arc<AtomicU8>);
+/// Owns the logical registration. Dropping this guard retires its exact owner.
+pub struct ListenerActivation {
+    lease: ListenerLease,
+    address: Option<SocketAddr>,
+    owner: Arc<OnceLock<ListenerAdmission>>,
+}
 
-impl Drop for ProofListenerGuard {
-    fn drop(&mut self) {
-        self.0.store(PROOF_RETIRED, Ordering::Release);
+fn map_upgrade_error(error: UpgradeError) -> ListenerError {
+    match error {
+        UpgradeError::NotImplemented(what) => ListenerError::NotImplemented(what),
+        other => ListenerError::Io(other.to_string()),
     }
 }
 
@@ -643,6 +1109,12 @@ impl StreamIntake {
         &self, stream: harw_onion::AcceptedOnionStream, timeout: std::time::Duration,
     ) -> Result<(), ListenerError> {
         let (io, ingress) = stream.into_parts();
+        let publication = ingress.publication();
+        if !ingress.is_client() || !publication.is_live()
+            || publication.locator_generation() != harw_onion::rotation::LocatorGeneration::FIRST
+        {
+            return Err(ListenerError::UnknownPeer);
+        }
         let mut intake = self.clone();
         intake.service.onion = Some(Arc::new(ingress));
         intake.serve(io, timeout).await
@@ -662,17 +1134,16 @@ impl StreamIntake {
     where
         I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        if !node_ingress_enabled(&self.service.handler.host) {
-            drop(io);
+        let Some(admission) = self.service.admission.get().filter(|scope| scope.enabled()) else {
             return Ok(());
+        };
+        tokio::select! {
+            biased;
+            () = admission.retired() => Ok(()),
+            result = self.server.serve_upgradable_io(io, self.service.clone(), handshake_timeout) => {
+                result.map_err(map_upgrade_error)
+            }
         }
-        self.server
-            .serve_upgradable_io(io, self.service.clone(), handshake_timeout)
-            .await
-            .map_err(|error| match error {
-                UpgradeError::NotImplemented(what) => ListenerError::NotImplemented(what),
-                other => ListenerError::Io(other.to_string()),
-            })
     }
 }
 

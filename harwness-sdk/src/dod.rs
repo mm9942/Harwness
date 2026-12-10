@@ -2,18 +2,25 @@
 
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harw_protocol::channel::ClientChannel;
 use harw_protocol::dod as wire;
 use harw_protocol::session_wire::features;
 use harw_protocol::{ClientCaps, PortError, PortFuture, SessionPort};
-use harw_session_remote::{ConnectionProfile, ConnectCancellation, ConnectOptions, OnionConnector, RemotePort};
+use harw_session_remote::{
+    ConnectCancellation, ConnectFailureKind, ConnectOptions, ConnectionProfile, OnionConnector,
+    RemotePort,
+    rollover::{MountedRollover, RolloverError},
+};
 use tokio::sync::Mutex;
 
 mod types;
 pub use types::*;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_VIEW_AGE: Duration = Duration::from_secs(30);
 
 const FEATURES: &[&str] = &[
@@ -22,16 +29,22 @@ const FEATURES: &[&str] = &[
     features::DOD_ANSWER_V1,
     features::DOD_ANSWER_RECEIPT_V1,
     features::DOD_VERDICTS_V1,
+    features::DOD_FEED_V1,
 ];
 
 /// Identity of one authenticated DoD visit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DodSourceIdentity(harw_types::SessionId);
 
+enum DodCarrier {
+    Pinned(OnionConnector),
+    Managed(Arc<MountedRollover>),
+}
+
 /// Independent observe-only DoD connections to one enrolled, pinned source.
 pub struct DodClient {
     profile: ConnectionProfile,
-    connector: OnionConnector,
+    carrier: DodCarrier,
     recipient: String,
     visit: DodSourceIdentity,
     stop: ConnectCancellation,
@@ -43,9 +56,26 @@ impl DodClient {
     #[doc(hidden)]
     pub fn from_pinned_connector(profile: ConnectionProfile, connector: OnionConnector) -> Self {
         let recipient = connector.caller_key_digest().to_string();
+        Self::new(profile, DodCarrier::Pinned(connector), recipient)
+    }
+
+    /// Internal desktop composition from the exact profile and mounted receipt authority.
+    #[doc(hidden)]
+    pub fn from_managed_rollover(
+        profile: ConnectionProfile,
+        owner: Arc<MountedRollover>,
+    ) -> Result<Self, DodError> {
+        if !owner.matches_profile(&profile) {
+            return Err(DodError::Stale);
+        }
+        let recipient = owner.recipient_key_digest().to_string();
+        Ok(Self::new(profile, DodCarrier::Managed(owner), recipient))
+    }
+
+    fn new(profile: ConnectionProfile, carrier: DodCarrier, recipient: String) -> Self {
         Self {
             profile,
-            connector,
+            carrier,
             recipient,
             visit: DodSourceIdentity(harw_types::SessionId::new()),
             stop: ConnectCancellation::new(),
@@ -68,6 +98,13 @@ impl DodClient {
     /// Retire this view and any in-flight DoD request. Other sockets are independent.
     pub fn retire(&self) {
         self.stop.cancel();
+        if let DodCarrier::Managed(owner) = &self.carrier {
+            owner.retire_visit(
+                ClientChannel::Dod,
+                self.visit.0.as_str().as_bytes(),
+                &dod_options(),
+            );
+        }
     }
 
     /// Read bounded findings, advisory verdicts and the inbox.
@@ -211,37 +248,56 @@ impl DodClient {
     }
 
     fn route(&self) -> String {
-        let locator = self.profile.onion().map(ToString::to_string).unwrap_or_default();
-        harw_types::ContentDigest::of(locator.as_bytes()).to_string()
+        match &self.carrier {
+            DodCarrier::Managed(owner) => owner.enrollment_digest().to_string(),
+            DodCarrier::Pinned(_) => {
+                let locator = self.profile.onion().map(ToString::to_string).unwrap_or_default();
+                harw_types::ContentDigest::of(locator.as_bytes()).to_string()
+            }
+        }
     }
 
     async fn connect(&self) -> Result<RemotePort, DodError> {
         let acquire = async {
-            let mut options = ConnectOptions::new("Harwness DoD");
-            options.requested_caps = Some(ClientCaps::OBSERVE);
-            options.features = FEATURES
-                .iter()
-                .map(|feature| (*feature).to_owned())
-                .collect();
-            Box::pin(self.connector.connect_dod(&self.profile, options, &self.stop))
-                .await
-                .map_err(|failure| match failure.kind() {
-                    harw_session_remote::ConnectFailureKind::AuthorityDenied
-                    | harw_session_remote::ConnectFailureKind::AuthorityRevoked => DodError::Denied,
-                    _ => DodError::Unavailable,
-                })
+            match &self.carrier {
+                DodCarrier::Pinned(connector) => {
+                    Box::pin(connector.connect_dod(&self.profile, dod_options(), &self.stop))
+                        .await
+                        .map(RemotePort::new)
+                        .map_err(|failure| match failure.kind() {
+                            ConnectFailureKind::AuthorityDenied
+                            | ConnectFailureKind::AuthorityRevoked => DodError::Denied,
+                            _ => DodError::Unavailable,
+                        })
+                }
+                DodCarrier::Managed(owner) => {
+                    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+                    owner.synchronize_channel_before(deadline, &self.stop)
+                        .await
+                        .map_err(connect_error)?;
+                    owner.acquire_channel(
+                        ClientChannel::Dod,
+                        self.visit.0.as_str().as_bytes(),
+                        dod_options(),
+                        deadline,
+                        &self.stop,
+                    )
+                    .await
+                    .map(RemotePort::from_shared)
+                    .map_err(connect_error)
+                }
+            }
         };
-        let connection = tokio::select! {
+        let port = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(DodError::Retired),
             result = acquire => result?,
         };
-        if connection.authenticated_node() != Some(self.profile.node_id())
-            || connection.hello_ack().granted != ClientCaps::OBSERVE
+        if port.connection().authenticated_node() != Some(self.profile.node_id())
+            || port.connection().hello_ack().granted != ClientCaps::OBSERVE
         {
             return Err(DodError::Denied);
         }
-        let port = RemotePort::new(connection);
         if !has(&port, features::DOD_READ_V1) {
             return Err(DodError::Unavailable);
         }
@@ -262,6 +318,32 @@ impl DodClient {
             Ok(Err(PortError::Protocol(_))) => Err(DodError::Invalid),
             Ok(Err(_)) | Err(_) => Err(DodError::Unavailable),
         }
+    }
+}
+
+impl Drop for DodClient {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+fn dod_options() -> ConnectOptions {
+    let mut options = ConnectOptions::new("Harwness DoD");
+    options.requested_caps = Some(ClientCaps::OBSERVE);
+    options.features = FEATURES.iter().map(|feature| (*feature).to_owned()).collect();
+    options
+}
+
+fn connect_error(error: RolloverError) -> DodError {
+    match error {
+        RolloverError::Connect(failure) => match failure.kind() {
+            ConnectFailureKind::AuthorityDenied => DodError::Denied,
+            ConnectFailureKind::AuthorityRevoked => DodError::PeerRevoked,
+            ConnectFailureKind::PinMismatch => DodError::Stale,
+            _ => DodError::Unavailable,
+        },
+        RolloverError::Scope | RolloverError::Stale | RolloverError::Checkpoint => DodError::Stale,
+        _ => DodError::Unavailable,
     }
 }
 

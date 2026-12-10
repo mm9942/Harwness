@@ -2,10 +2,18 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
-use harw_session_remote::{ConnectCancellation, terminal as remote};
+use harw_session_remote::{
+    ConnectCancellation,
+    rollover::{MountedRollover, RolloverError},
+    terminal as remote,
+};
+use tokio::time::Instant;
 
-use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
+use crate::{ConnectionProfile, NodeContext, RemoteConnectError, SdkError};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// One pinned node and enrolled identity for opening independent terminal sockets.
 #[derive(Clone)]
@@ -13,6 +21,7 @@ pub struct TerminalClient {
     context: NodeContext,
     profile: ConnectionProfile,
     scope: Arc<()>,
+    managed: Option<Arc<MountedRollover>>,
 }
 
 impl TerminalClient {
@@ -21,7 +30,30 @@ impl TerminalClient {
             context,
             profile,
             scope: Arc::new(()),
+            managed: None,
         }
+    }
+
+    /// Require the managed Onion route for this client and its terminal operations.
+    ///
+    /// # Errors
+    /// The mount does not match the pinned profile and caller, or the client is
+    /// already bound to a different mount.
+    pub fn with_managed_rollover(mut self, owner: Arc<MountedRollover>) -> crate::Result<Self> {
+        if !owner.matches_profile(&self.profile.0)
+            || !self.context.matches_rollover_recipient(&owner)
+        {
+            return Err(rollover_error(RolloverError::Scope));
+        }
+        if let Some(current) = &self.managed {
+            if !Arc::ptr_eq(current, &owner) {
+                return Err(rollover_error(RolloverError::Scope));
+            }
+        } else {
+            self.scope = Arc::new(());
+            self.managed = Some(owner);
+        }
+        Ok(self)
     }
 
     /// The selected profile's display label.
@@ -43,11 +75,21 @@ impl TerminalClient {
     /// # Errors
     /// Configuration, pinned authentication, transport, or terminal admission failed.
     pub async fn connect(&self) -> crate::Result<TerminalConnection> {
-        let connector = self.context.onion_connector().await?;
         let cancel = ConnectCancellation::new();
-        let connection = Box::pin(connector.connect_terminal(&self.profile.0, &cancel))
-            .await
-            .map_err(RemoteConnectError::from_remote)?;
+        let connection = if let Some(owner) = &self.managed {
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
+            owner.synchronize_channel_before(deadline, &cancel)
+                .await
+                .map_err(rollover_error)?;
+            owner.connect_monitored_terminal(deadline, &cancel)
+                .await
+                .map_err(rollover_error)?
+        } else {
+            let connector = self.context.onion_connector().await?;
+            Box::pin(connector.connect_terminal(&self.profile.0, &cancel))
+                .await
+                .map_err(RemoteConnectError::from_remote)?
+        };
         let profiles = connection
             .profiles()
             .iter()
@@ -79,6 +121,17 @@ impl TerminalClient {
             intent,
             scope: Arc::clone(&self.scope),
         })
+    }
+}
+
+fn rollover_error(error: RolloverError) -> SdkError {
+    match error {
+        RolloverError::Connect(failure) => {
+            SdkError::RemoteConnect(RemoteConnectError::from_remote(failure))
+        }
+        error => SdkError::Session {
+            detail: error.to_string(),
+        },
     }
 }
 

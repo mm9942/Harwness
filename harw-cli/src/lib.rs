@@ -30,9 +30,12 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 
 mod admin;
 mod onion_identity;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod onion_rollover;
 mod agent_cmd;
 mod attach_cmd;
 #[cfg(all(unix, feature = "onion-terminal-client"))]
+#[path = "terminal_cmd/managed_entry.rs"]
 mod terminal_cmd;
 #[cfg(all(unix, feature = "onion-operator-command-client"))]
 mod operator_command_cmd;
@@ -1063,6 +1066,16 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             action: Some(cli::GatewayAction::OwnerPlacementHub { config }),
             ..
         }) => owner_hub::run(home_override, &config),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubPrepareSession { config }),
+            ..
+        }) => owner_hub::prepare_session(home_override, &config),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubOnionIdentity { service_state, service_cache, port }),
+            ..
+        }) => owner_hub::print_onion_identity(&service_state, &service_cache, port),
         Some(Command::Gateway {
             action: Some(action),
             ..
@@ -1253,7 +1266,13 @@ fn run_startup_migrations(
         }) => return Ok(()),
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
         Some(Command::Gateway {
-            action: Some(cli::GatewayAction::OwnerPlacementHub { .. }),
+            action: Some(cli::GatewayAction::OwnerPlacementHub { .. }
+                | cli::GatewayAction::OwnerHubPrepareSession { .. }),
+            ..
+        }) => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubOnionIdentity { .. }),
             ..
         }) => return Ok(()),
         // Der Modell-Katalog und der Wissensindex lesen keine Konfiguration.

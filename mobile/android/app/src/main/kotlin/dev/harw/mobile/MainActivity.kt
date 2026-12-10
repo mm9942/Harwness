@@ -61,6 +61,10 @@ import uniffi.harw_mobile_ffi.MobileCloudLibraryScope
 import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.SessionCursor
 
+private const val JsonMimeType = "application/json"
+
+private fun serverProfileImportMimeTypes() = arrayOf(JsonMimeType, "text/plain", "application/octet-stream")
+
 private typealias GatewayLibraryTarget = CloudLibraryTarget<ServerProfile, MobileCloudLibraryScope>
 private typealias GatewayLibraryVisit = CloudLibraryVisit<ServerProfile, MobileCloudLibraryScope>
 
@@ -724,7 +728,23 @@ internal open class MainActivity : HarwLocaleActivity() {
         val profilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
             if (it != null) cloud.importProfile(it)
         }
-        val enrollmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
+        var rolloverReview by remember { mutableStateOf<ReviewedOnionRollover?>(null) }
+        var rolloverRecovery by remember { mutableStateOf<OnionRolloverRecoveryTarget?>(null) }
+        val rolloverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) cloud.reviewOnionRollover(uri) { rolloverReview = it }
+        }
+        val recoveryPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val target = rolloverRecovery
+            rolloverRecovery = null
+            if (uri != null && target != null) cloud.recoverOnionRollover(target, uri)
+        }
+        rolloverReview?.let { reviewed ->
+            OnionRolloverReviewDialog(reviewed.review, onDismiss = { rolloverReview = null }) {
+                rolloverReview = null
+                cloud.installOnionRollover(reviewed)
+            }
+        }
+        val enrollmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(JsonMimeType)) {
             if (it != null) cloud.exportEnrollment(it)
         }
         val selectedProfileKey = remember(cloudState.profile) { cloudState.profile?.windowKey() }
@@ -1084,7 +1104,16 @@ internal open class MainActivity : HarwLocaleActivity() {
                         (localState.online || cloudState.online || cloudState.sessions.isNotEmpty() || sessionId != null),
                     onBack = { openSettings(SettingsRoute.Hub) },
                     onImport = {
-                        profilePicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                        profilePicker.launch(serverProfileImportMimeTypes())
+                    },
+                    onRolloverImport = {
+                        rolloverPicker.launch(serverProfileImportMimeTypes())
+                    },
+                    onRolloverRecovery = {
+                        cloud.prepareOnionRolloverRecovery { target ->
+                            rolloverRecovery = target
+                            recoveryPicker.launch(serverProfileImportMimeTypes())
+                        }
                     },
                     onExport = { enrollmentPicker.launch("harw-device-enrollment.json") },
                     onShowEnrollmentQr = { cloud.showEnrollmentQr { enrollmentQr = it } },

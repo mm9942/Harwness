@@ -299,13 +299,14 @@ struct HostInner {
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     revoked_devices: Mutex<HashSet<DeviceId>>,
     revoked_connections: Mutex<HashSet<ConnectionId>>,
+    owner_epoch_effect: Mutex<()>,
     draining: std::sync::atomic::AtomicBool,
     /// R18 gateway tool host (tools, agent registry, in-flight calls).
     tools: ToolHost,
     /// R18 live connections (`gateway.connections.list`).
     connections: Mutex<BTreeMap<ConnectionId, ConnEntry>>,
     /// R18 configured listeners (`gateway.listeners.*`).
-    listeners: Mutex<Vec<GatewayListenerInfo>>,
+    listeners: crate::listeners::ListenerRegistry,
     /// Sharing of profile (TUI) sessions; `None` without sharing.
     profile: Option<ProfileShare>,
     /// Minor-4 operations backend (`manage`/`stepup`); empty until
@@ -414,10 +415,11 @@ impl SessionHost {
                 slots: Mutex::new(HashMap::new()),
                 revoked_devices: Mutex::new(HashSet::new()),
                 revoked_connections: Mutex::new(HashSet::new()),
+                owner_epoch_effect: Mutex::new(()),
                 draining: std::sync::atomic::AtomicBool::new(false),
                 tools,
                 connections: Mutex::new(BTreeMap::new()),
-                listeners: Mutex::new(Vec::new()),
+                listeners: crate::listeners::ListenerRegistry::default(),
                 profile,
                 ops: std::sync::OnceLock::new(),
                 overview: std::sync::OnceLock::new(),
@@ -501,10 +503,67 @@ impl SessionHost {
             .map_err(|_| HostError::Protocol("User membership authority already configured".into()))
     }
 
+    /// Verify the exact enrolled recipient against the current rollover policy.
+    pub async fn verify_rollover_recipient(
+        &self,
+        identity: &ClientIdentity,
+        revision: u64,
+        policy_revision: u64,
+    ) -> Result<bool, HostError> {
+        let current = || {
+            !self.inner.is_draining()
+                && !self.inner.is_revoked(identity)
+                && identity.zone == harw_types::TrustZone::Remote
+                && identity.strength == harw_types::AuthStrength::MutualTls
+                && identity.device.is_some()
+                && identity.agent.is_none()
+        };
+        if revision == 0 || policy_revision == 0 || !current() {
+            return Ok(false);
+        }
+        let Some(resolver) = self.inner.user_memberships.get().cloned() else {
+            return Ok(false);
+        };
+        let member = identity.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            resolver.resolve_rollover(&member, policy_revision).map(|result| {
+                result.is_some_and(|row| row.issued_revision == revision && row.matches(&member))
+            })
+        })
+        .await
+        .map_err(|_| HostError::Storage("Current user membership lookup stopped".into()))??;
+        Ok(verified && current())
+    }
+
     /// Host epoch (increments on every open).
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.inner.epoch
+    }
+
+    /// Point-in-time liveness of a locally composed owner grant.
+    #[must_use]
+    pub fn admits_owner_epoch(&self, expected: std::num::NonZeroU64) -> bool {
+        self.epoch() == expected.get()
+            && !self.is_draining()
+            && self.inner.records.is_current_epoch(expected.get())
+    }
+
+    /// Commit one immediate owner effect under the durable epoch and drain
+    /// fences. The caller must enforce the grant, endpoint and job lease.
+    /// The effect must not call drain or reacquire this fence.
+    pub fn with_live_owner_epoch<T>(
+        &self,
+        expected: std::num::NonZeroU64,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _decision = self.inner.owner_epoch_effect.lock().ok()?;
+        if self.epoch() != expected.get() || self.is_draining() {
+            return None;
+        }
+        self.inner
+            .records
+            .with_current_epoch(expected.get(), effect)
     }
 
     /// Install the operations backend of the minor-4 `manage`/`stepup`
@@ -587,6 +646,7 @@ impl SessionHost {
         Ok(HostConnection {
             host: Arc::clone(&self.inner),
             identity,
+            transport_admission: None,
             granted: Mutex::new(None),
             #[cfg(feature = "read-only-workspace-tools")]
             workspace_tool_transport_retired: AtomicBool::new(false),
@@ -811,22 +871,24 @@ impl SessionHost {
     /// Announce a configured listener (`gateway.listeners.*`). A listener
     /// with the same name is replaced.
     pub fn register_listener(&self, listener: GatewayListenerInfo) {
-        if let Ok(mut listeners) = self.inner.listeners.lock() {
-            listeners.retain(|known| known.name != listener.name);
-            listeners.push(listener);
-        }
+        self.inner.listeners.announce(listener);
+    }
+
+    /// Register serving custody for a logical or socket listener. The returned
+    /// lease must live for the serving future; every derived inlet retires on
+    /// Drop and cannot gain authority from a replacement with the same name.
+    pub fn register_listener_scoped(
+        &self,
+        listener: GatewayListenerInfo,
+    ) -> Result<crate::listeners::ListenerLease, HostError> {
+        self.inner.listeners.acquire(listener)
     }
 
     /// Whether the listener `name` is enabled (`None`: unknown listener).
     /// Listener tasks poll this after `gateway.listeners.set`.
     #[must_use]
     pub fn listener_enabled(&self, name: &str) -> Option<bool> {
-        self.inner.listeners.lock().ok().and_then(|listeners| {
-            listeners
-                .iter()
-                .find(|listener| listener.name == name)
-                .map(|listener| listener.enabled)
-        })
+        self.inner.listeners.enabled(name)
     }
 
     /// Push a heartbeat frame to every attachment. Call from a timer task
@@ -1073,8 +1135,11 @@ impl HostInner {
     }
 
     fn drain(&self, retry_after_ms: u64) {
-        self.draining
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let _effect = self.owner_epoch_effect.lock();
+            self.draining
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(assistant) = self.cloud_assistant.get() {
             assistant.cancel_all();
         }
@@ -1954,6 +2019,7 @@ impl Drop for UnpublishedCreation<'_> {
 pub struct HostConnection {
     host: Arc<HostInner>,
     identity: ClientIdentity,
+    transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     granted: Mutex<Option<ClientCaps>>,
     #[cfg(feature = "read-only-workspace-tools")]
     workspace_tool_transport_retired: AtomicBool,
@@ -2070,6 +2136,7 @@ impl HostConnection {
         if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
+        self.require_transport_admission()?;
         self.granted
             .lock()
             .map_err(|_| HostError::Storage("connection state poisoned".into()))?
@@ -2159,11 +2226,16 @@ impl HostConnection {
 
     /// Bind an explicit DoD read grant only on a verified accepted Onion stream.
     #[cfg(all(target_os = "linux", feature = "onion-files"))]
-    pub fn bind_dod_read(&mut self, _ingress: &harw_onion::AcceptedOnionIngress,
-        current: Arc<dyn Fn() -> bool + Send + Sync>) {
-        if self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity)) && current() {
-            self.dod_read_current = Some(current);
+    pub fn bind_dod_read(
+        &mut self,
+        _ingress: &harw_onion::AcceptedOnionIngress,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> bool {
+        if !self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity)) || !current() {
+            return false;
         }
+        self.dod_read_current = Some(current);
+        true
     }
 
     fn dod_read_admitted(&self) -> bool {
@@ -2216,6 +2288,20 @@ impl HostConnection {
         self.files_session = Some(FilesSession {
             session: Arc::new(tokio::sync::Mutex::new(session)), enrolled,
         });
+    }
+
+    /// Tie new request effects to the exact trusted listener connection.
+    /// Existing accepted work continues under its domain owner's authority.
+    #[doc(hidden)]
+    pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.transport_admission = Some(current);
+    }
+
+    fn require_transport_admission(&self) -> Result<(), HostError> {
+        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
+            return Err(HostError::Busy("listener is draining".into()));
+        }
+        Ok(())
     }
 
     fn cloud_files_admitted(&self) -> bool {
@@ -3892,6 +3978,7 @@ impl HostConnection {
         let creation_guarded = creation_authority.is_some();
         #[cfg(not(feature = "owner-creation-receipts"))]
         let creation_guarded = false;
+        self.granted()?;
         let mut publication = UnpublishedCreation {
             host: &self.host,
             session_id: record.session_id.clone(),
@@ -3904,6 +3991,7 @@ impl HostConnection {
                 .prepare_execution(&record.session_id, admission)
                 .await?;
         }
+        self.granted()?;
         if let Some((_, project, root)) = &displayed {
             let target = self.host.driver.archive_journal_binding(&record.session_id)?;
             if std::fs::canonicalize(&target.root)? != *root {
@@ -3918,6 +4006,7 @@ impl HostConnection {
                 })?;
             }
         }
+        self.granted()?;
         self.host
             .driver
             .create_session(&record.session_id, record.title.as_deref())
@@ -3933,6 +4022,7 @@ impl HostConnection {
             (None, None) => 0,
             (Some(_), None) => return Err(HostError::Protocol("missing fork source".into())),
         };
+        self.granted()?;
         self.initialize_title_source(&record);
         if creation_guarded {
             #[cfg(feature = "owner-creation-receipts")]
@@ -4307,12 +4397,7 @@ impl HostConnection {
                 })
             })
             .count();
-        let listeners = self
-            .host
-            .listeners
-            .lock()
-            .map(|listeners| listeners.len())
-            .unwrap_or(0);
+        let listeners = self.host.listeners.len();
         Ok(GatewayStatus {
             host_epoch: self.host.epoch,
             node: self.host.tools.node().map(str::to_owned),
@@ -4370,12 +4455,7 @@ impl HostConnection {
 
     fn listeners_sync(&self) -> Result<GatewayListenersResult, HostError> {
         self.gateway_admit(Need::GatewayRead)?;
-        let listeners = self
-            .host
-            .listeners
-            .lock()
-            .map_err(|_| HostError::Storage("listener table poisoned".into()))?
-            .clone();
+        let listeners = self.host.listeners.snapshot()?;
         Ok(GatewayListenersResult { listeners })
     }
 
@@ -4441,17 +4521,7 @@ impl HostConnection {
     ) -> Result<GatewayListenerInfo, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
         self.require_unscoped()?;
-        let mut listeners = self
-            .host
-            .listeners
-            .lock()
-            .map_err(|_| HostError::Storage("listener table poisoned".into()))?;
-        let listener = listeners
-            .iter_mut()
-            .find(|listener| listener.name == params.name)
-            .ok_or(HostError::NotFound)?;
-        listener.enabled = params.enabled;
-        Ok(listener.clone())
+        self.host.listeners.set_enabled(&params.name, params.enabled)
     }
 
     /// Admission of `gateway.tools.*`: admin cap and the agent visible to

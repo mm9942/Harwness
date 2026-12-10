@@ -1,5 +1,8 @@
 //! Shared authenticated node/session connection paths.
 
+#[cfg(feature = "onion")]
+pub(crate) mod rollover;
+
 use std::future::Future;
 use std::io;
 #[cfg(feature = "onion")]
@@ -25,6 +28,8 @@ use harw_onion::{
     OnionStream,
 };
 use harw_protocol::PortError;
+#[cfg(feature = "onion")]
+use harw_protocol::channel::ClientChannel;
 #[cfg(feature = "terminal")]
 use harw_protocol::terminal::{
     MAX_TERMINAL_BINARY_BYTES, TERMINAL_WS_OFFER, TERMINAL_WS_PATH, TerminalVersion,
@@ -67,6 +72,7 @@ pub enum ConnectStage {
     NodeHandshake,
     Upgrade,
     SessionHello,
+    RolloverProbe,
     TerminalHello,
     OperatorCommandHello,
 }
@@ -100,7 +106,13 @@ pub struct ConnectFailure {
 }
 
 impl ConnectFailure {
-    fn new(stage: ConnectStage, kind: ConnectFailureKind) -> Self {
+    #[cfg(feature = "onion")]
+    pub fn from_onion(error: OnionError) -> Self {
+        onion_failure(error)
+    }
+
+    /// Classify a connection failure without an implementation diagnostic.
+    pub fn new(stage: ConnectStage, kind: ConnectFailureKind) -> Self {
         Self {
             stage,
             kind,
@@ -330,6 +342,7 @@ pub struct OnionConnector {
     node: DirectConnector,
     client: Arc<OnionClient>,
     budgets: OnionConnectBudgets,
+    channels: crate::channel_manager::ChannelManager<RemoteConnection>,
 }
 
 #[cfg(feature = "onion")]
@@ -359,6 +372,7 @@ impl OnionConnector {
             node: DirectConnector::new(local, verifier),
             client,
             budgets: OnionConnectBudgets::default(),
+            channels: crate::channel_manager::ChannelManager::default(),
         }
     }
 
@@ -626,7 +640,7 @@ async fn terminal_over(
     )
     .await?
     .map_err(node_failure)?;
-    finish_terminal(client, peer, cancellation).await
+    finish_terminal(client, peer, cancellation, |_| true).await
 }
 
 #[cfg(feature = "terminal")]
@@ -634,6 +648,7 @@ async fn finish_terminal(
     client: NodeTransportClient,
     peer: SelectedPeer<'_>,
     cancellation: &ConnectCancellation,
+    verify_publication: impl FnOnce(&http::HeaderMap) -> bool,
 ) -> Result<TerminalConnection, ConnectFailure> {
     if !verified_node_key(&client, peer.node).is_some_and(|key| Some(key) == peer.fingerprint) {
         return Err(ConnectFailure::new(
@@ -666,6 +681,12 @@ async fn finish_terminal(
             .map_err(|_| {
                 ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
             })?;
+        if !verify_publication(upgraded.response.headers()) {
+            return Err(ConnectFailure::new(
+                ConnectStage::Upgrade,
+                ConnectFailureKind::PinMismatch,
+            ));
+        }
         Ok::<_, ConnectFailure>((upgraded, version))
     })
     .await??;
@@ -871,6 +892,90 @@ async fn finish(
     .map_err(hello_failure)
 }
 
+#[cfg(feature = "onion")]
+async fn finish_managed(
+    client: NodeTransportClient,
+    peer: SelectedPeer<'_>,
+    channel: ClientChannel,
+    locator_generation: harw_onion::rotation::LocatorGeneration,
+    options: &ConnectOptions,
+    deadline: Instant,
+    cancellation: &ConnectCancellation,
+    lifetime: Option<crate::ChannelLiveness>,
+) -> Result<RemoteConnection, ConnectFailure> {
+    // Bind profile connects to the exact key that verified the handshake.
+    // The preflight snapshot alone is insufficient for a dynamic verifier.
+    if (peer.fingerprint.is_some() || channel != ClientChannel::Session)
+        && !verified_node_key(&client, peer.node)
+            .is_some_and(|key| peer.fingerprint.is_none_or(|expected| key == expected))
+    {
+        return Err(ConnectFailure::new(
+            ConnectStage::NodeHandshake,
+            ConnectFailureKind::PinMismatch,
+        ));
+    }
+    let (ws, node) = during(
+        ConnectStage::Upgrade,
+        deadline,
+        cancellation,
+        crate::conn::open_node_socket_for(
+            client,
+            options,
+            channel,
+            locator_generation,
+        ),
+    )
+    .await?
+    .map_err(upgrade_failure)?;
+    let connection = during(
+        ConnectStage::SessionHello,
+        deadline,
+        cancellation,
+        crate::conn::start_with_liveness(ws, options, Some(node), channel == ClientChannel::Files, lifetime),
+    )
+    .await?
+    .map_err(hello_failure)?;
+    if channel == ClientChannel::Files
+        && (connection.hello_ack().granted != harw_protocol::session_wire::ClientCaps::NONE
+            || connection.require_cloud_files().is_err())
+    {
+        connection.abort_transport();
+        return Err(ConnectFailure::new(
+            ConnectStage::SessionHello,
+            ConnectFailureKind::UnsupportedRoute,
+        ));
+    }
+    if channel == ClientChannel::Dod {
+        use harw_protocol::session_wire::{ClientCaps, features};
+
+        let ack = connection.hello_ack();
+        let caps = ClientCaps {
+            observe: ack.granted.observe,
+            ..ClientCaps::NONE
+        };
+        let allowed = [
+            features::DOD_READ_V1,
+            features::DOD_VERDICTS_V1,
+            features::DOD_FEED_V1,
+            features::DOD_INBOX_V1,
+            features::DOD_ANSWER_V1,
+            features::DOD_ANSWER_RECEIPT_V1,
+            features::DOD_ANSWER_RECEIPT_V1,
+        ];
+        if ack.granted != caps
+            || ack.features.iter().any(|feature| !allowed.contains(&feature.as_str()))
+            || (!ack.features.is_empty() && !caps.observe)
+        {
+            connection.abort_transport();
+            return Err(ConnectFailure::new(
+                ConnectStage::SessionHello,
+                ConnectFailureKind::UnsupportedRoute,
+            ));
+        }
+    }
+    Ok(connection)
+}
+
 async fn during<F: Future>(
     stage: ConnectStage,
     deadline: Instant,
@@ -978,6 +1083,7 @@ fn http_failure_kind(error: &hyper::Error) -> ConnectFailureKind {
 
 fn upgrade_failure(error: NodeUpgradeError) -> ConnectFailure {
     let kind = match &error {
+        NodeUpgradeError::Wire(crate::RemoteError::SourceIdentity) => ConnectFailureKind::PinMismatch,
         NodeUpgradeError::Transport(UpgradeError::NotSwitched(401 | 403)) => {
             ConnectFailureKind::AuthorityDenied
         }
