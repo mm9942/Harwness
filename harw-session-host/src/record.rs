@@ -735,8 +735,8 @@ impl RecordStore {
     }
 
     /// Restart recovery (PL-65 §2.2 "Reclaim and restart recovery"): no turn
-    /// survives a host restart, so every `Running` or `Queued` session becomes
-    /// `Interrupted`, and every record is claimed for `epoch`. Returns the
+    /// survives a host restart, so running, queued and approval-blocked turns
+    /// become `Interrupted`, and every record is claimed for `epoch`. Returns the
     /// ids that were interrupted.
     pub fn recover_after_restart(&self, epoch: u64) -> Result<Vec<SessionId>, HostError> {
         let mut interrupted = Vec::new();
@@ -744,7 +744,7 @@ impl RecordStore {
             let mut changed = false;
             if matches!(
                 record.state,
-                HostedState::Running | HostedState::Queued { .. }
+                HostedState::Running | HostedState::Queued { .. } | HostedState::WaitingForApproval
             ) {
                 record.state = HostedState::Interrupted;
                 interrupted.push(record.session_id.clone());

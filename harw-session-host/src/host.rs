@@ -341,7 +341,7 @@ impl std::fmt::Debug for SessionHost {
 
 impl SessionHost {
     /// Open the host: bump the host epoch and mark sessions that were
-    /// running or queued when the previous host stopped as `Interrupted`
+    /// running, queued or waiting on an approval as `Interrupted`
     /// (PL-65 §2.2 restart recovery, RP-03).
     pub fn open(
         config: HostConfig,
@@ -2840,15 +2840,27 @@ impl HostConnection {
         } else {
             // Pending approvals come from the approval store, never from the
             // transcript (PL-65 §3.4 step 3).
-            let replay = self.host.approvals.pending_for_attachment(&slot.id).unwrap_or_else(|error| {
+            let mut replay = self.host.approvals.pending_for_attachment(&slot.id).unwrap_or_else(|error| {
                 tracing::debug!(session = %slot.id, %error, "approval store could not be replayed");
                 ApprovalReplay { incomplete: true, ..ApprovalReplay::default() }
             });
-            let pending = replay.requests.into_iter().filter(|request| {
-                !state.arbiter.is_running()
-                    || (state.parked && state.driver_approval.as_ref().is_some_and(|active| active.id == request.id))
-                    || self.host.tools.is_approval_waiting(&request.id)
-            }).map(|request| control(SessionFrame::ApprovalRequested(request)));
+            let mut pending = Vec::new();
+            for request in replay.requests {
+                let waiting_turn = state.parked && state.driver_approval.as_ref()
+                    .is_some_and(|active| active.id == request.id);
+                if waiting_turn || self.host.tools.is_approval_waiting(&request.id) {
+                    pending.push(control(SessionFrame::ApprovalRequested(request)));
+                } else if !state.arbiter.is_running() {
+                    match self.host.approvals.is_pending_hosted_turn(&slot.id, &request.id) {
+                        Ok(false) => pending.push(control(SessionFrame::ApprovalRequested(request))),
+                        Ok(true) => {}
+                        Err(error) => {
+                            tracing::debug!(session = %slot.id, %error, "approval origin could not be replayed");
+                            replay.incomplete = true;
+                        }
+                    }
+                }
+            }
             let replay_frames = queue.len();
             let live_from = params
                 .from
@@ -3337,6 +3349,11 @@ impl HostConnection {
         });
         if driver_request && !state.parked {
             return Err(HostError::Busy("The turn is still preparing the request".into()));
+        }
+        if !driver_request && self.host.approvals.is_pending_hosted_turn(&session, &params.request_id)? {
+            // A durable row can outlive its in-memory continuation. An
+            // answer after restart must never claim to have resumed it.
+            return Ok((RespondResult::Expired, None));
         }
         if params.decision == ReviewDecision::Rejected
             && params.reason.as_deref() == Some(APPROVAL_TIMEOUT_REASON)

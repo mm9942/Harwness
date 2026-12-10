@@ -572,21 +572,25 @@ impl CoreTurnDriver {
                     require_same_wire_request(&saved, &wire)?;
                     wire = saved;
                 }
-                self.approvals.bind_pending_payload(session, request, &wire_value(&wire)?)
+                Ok(())
             }
             Err(SessionStoreError::ApprovalNotFound { .. }) => {
-                self.approvals.issue_with_payload(&ApprovalRecord {
+                self.approvals.issue(&ApprovalRecord {
                         request: request.clone(),
                         session: session.clone(),
                         call_id: call_id.clone(),
                         actor: parked.actor,
                         issued_at: wire.requested_at,
                         tenant: None,
-                    }, &wire_value(&wire)?)
+                    })
             }
             Err(error) => Err(error),
         }
         .map_err(|error| DriverBridgeError::Store(error.to_string()))?;
+        let payload = wire_value(&wire)?;
+        self.approvals.mark_hosted_turn(session, request)
+            .and_then(|()| self.approvals.bind_pending_payload(session, request, &payload))
+            .map_err(|error| DriverBridgeError::Store(error.to_string()))?;
         self.remember_parked(session, request)?;
         sink.emit(DriverEvent::ApprovalRequested(wire));
         Ok(())

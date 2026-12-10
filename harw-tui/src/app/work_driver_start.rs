@@ -69,6 +69,15 @@ impl StartState {
         self.pending.is_some()
     }
 
+    fn can_discover(&self, app: &ChatApp) -> bool {
+        // Automatic proposals need a worker that can reopen the approved target.
+        self.launcher.is_some()
+            && self.pending.is_none()
+            && app.pending_approval_dialog.is_none()
+            && app.pending_host_permit_dialog.is_none()
+            && app.pending_turns.is_empty()
+    }
+
     /// Advances discovery only while the TUI can open a root approval prompt.
     pub(super) async fn poll(
         &mut self,
@@ -92,11 +101,7 @@ impl StartState {
             self.finish(app, gateway, StartDecision::Expire).await;
             return true;
         }
-        if self.pending.is_some()
-            || app.pending_approval_dialog.is_some()
-            || app.pending_host_permit_dialog.is_some()
-            || !app.pending_turns.is_empty()
-        {
+        if !self.can_discover(app) {
             return changed;
         }
         let Some(runtime) = local_runtime(app) else { return changed };
@@ -290,21 +295,20 @@ impl StartState {
             return;
         }
         let Some(executor) = find_executor(session, &call.name) else { return };
+        let Some(launcher) = self.launcher.clone() else { return };
         let (send, receive) = oneshot::channel();
         self.result = Some(receive);
-        let launcher = self.launcher.clone();
         tokio::spawn(async move {
-            if let Some(prepare) = launcher.clone() {
-                let id = pending.proposal_id.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    prepare(&id, WorkDriverLaunchPhase::Prepare)
-                })
-                .await;
-                if let Err(error) = launch_result(result) {
-                    let text = format!("WorkDriver preparation failed. {error}");
-                    let _ = send.send(crate::sanitize::sanitize_inline(&text));
-                    return;
-                }
+            let prepare = Arc::clone(&launcher);
+            let id = pending.proposal_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                prepare(&id, WorkDriverLaunchPhase::Prepare)
+            })
+            .await;
+            if let Err(error) = launch_result(result) {
+                let text = format!("WorkDriver preparation failed. {error}");
+                let _ = send.send(crate::sanitize::sanitize_inline(&text));
+                return;
             }
             let (mut text, admitted) = match executor.traced_execute_placed(&ctx, &call).await.output {
                 Ok(ToolOutput::Text { content }) => (content, true),
@@ -312,7 +316,7 @@ impl StartState {
                 Ok(ToolOutput::Error { message }) => (message, false),
                 Err(error) => (error.to_string(), false),
             };
-            if admitted && let Some(launcher) = launcher {
+            if admitted {
                 let result = tokio::task::spawn_blocking(move || {
                     let workspace = ctx.sandbox().workspace();
                     let record = pending.store.get(&pending.proposal_id)
@@ -348,4 +352,20 @@ fn local_runtime(app: &ChatApp) -> Option<&harw_runtime::RuntimeAssembly> {
             && principal.tier() >= PermissionTier::Operator
             && runtime.operations().find_by_name(ENQUEUE).is_some()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_root::tests::runtime_backed_app;
+    use crate::test_support::TestResult;
+
+    #[test]
+    fn automatic_discovery_requires_a_detached_launcher() -> TestResult {
+        let runtime = runtime_backed_app()?;
+        let launcher: WorkDriverLauncher = Arc::new(|_: &WorkId, _| Ok(()));
+        assert!(StartState::new(Some(launcher)).can_discover(&runtime.app));
+        assert!(!StartState::new(None).can_discover(&runtime.app));
+        Ok(())
+    }
 }

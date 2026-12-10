@@ -930,8 +930,8 @@ fn queue_shell_result_keeps_submission_separate_and_retains_exact_request() -> T
     let result = pending.first().ok_or(TestError::Missing("shell result"))?;
     assert_eq!(result.source(), &BackgroundSource::OperatorShell { request });
     assert!(result.body().contains("Exit 1"));
-    assert!(background_agents::take_auto_turn(&mut app));
-    assert!(!background_agents::take_auto_turn(&mut app));
+    assert!(background_agents::take_auto_turn(&mut app).is_some());
+    assert!(background_agents::take_auto_turn(&mut app).is_none());
     assert_eq!(background_agents::pending_notices(&app), pending);
     Ok(())
 }
@@ -5604,6 +5604,7 @@ fn dock_test_running_agent(app: &mut ChatApp, id: &str, role: &str) {
             estimated_next_tokens: None,
             threshold_tokens: None,
             reserve_tokens: None,
+            diagnostics: None,
         }),
     };
     app.agent_monitor.apply(&event);

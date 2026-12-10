@@ -79,11 +79,16 @@ the driver should run explicitly. Check a definition with
 
 ## 2. Starting a run: the `work_driver.enqueue` tool
 
-There is no TUI slash command and no `harw` subcommand for the WorkDriver.
-It is started by the orchestrator itself through the model tool
-`work_driver.enqueue` (or through the Web API `POST
-/api/work-driver/enqueue` on an orchestrator's behalf). Both surfaces
-always require approval.
+Start a run through the model tool `work_driver.enqueue` or the Web API
+`POST /api/work-driver/enqueue`. Both paths require approval.
+
+In the local TUI, enable and persist plan storage to get a start prompt when
+an active goal is ready or when the current standalone structured plan has
+Ready work. The approval binds the revision under review and starts a
+detached worker and the lower LIVE pane shows its progress. The worker
+continues after the TUI closes. If the TUI closes between admission and the
+worker's claim, opening the same profile and workspace recovers the approved
+Ready job.
 
 **The UIA** may start a run too (R18 F6): the runtime gives the UIA root
 the caller `WorkDriverCaller::for_uia` — the UIA definition's own
@@ -96,7 +101,7 @@ a human on every call and overrides can only narrow.
 
 | Tool | Does | Approval |
 |---|---|---|
-| `work_driver.enqueue` | admits a durable `work_driver` job for the current goal, returns its job id | always |
+| `work_driver.enqueue` | admits a durable `work_driver` job for the current goal or standalone plan, returns its job id | always |
 | `work_driver.status` | reads the job and its round state | none (read-only) |
 | `work_driver.stop` | cancels the job, with an optional reason | always |
 
@@ -104,25 +109,23 @@ Arguments of `work_driver.enqueue`:
 
 | Argument | Meaning |
 |---|---|
-| `goal_id` (required) | id of the current goal; it must be `Active` |
+| `goal_id` | id of the current `Active` goal, required for a goal run |
 | `plan_id` | plan to drive against; defaults to the plan bound to the goal, and must match it if both are set |
+| `plan_target` | exact `plan_id` and `plan_revision` of the current standalone structured plan, required for a plan-only run |
 | `overrides` | optional limits for this run: `max_iterations`, `max_parallel_workers`, `max_attempts_per_worker`, `stall_iterations`, `token_budget`, `wall_budget_secs` |
 
-The call fails closed, in this order: no caller (no `[work_driver]` in the
-caller's IR and not the UIA: `NotAvailable`, before any store is touched);
-a missing `goal_id`; an
-override that would widen a limit; no job store, goal tooling disabled
-(`[tools.plan] enabled = true` is needed) or no principal; a goal that is
-not the current one or not `Active`; a plan mismatch; another active run on
-the same goal.
+Select one exact target. Goal runs require the current active goal. Plan-only
+runs require the current plan at the approved revision, with Ready work and
+no goal binding. Admission also checks the caller, the job store, enabled
+plan tooling, the limits and existing active runs for that target.
 
 Overrides can only **narrow**. Each must be at least 1 and not larger than
 the orchestrator's own value (a budget the definition leaves unbounded may
 be bounded); a larger value is rejected, never silently clamped. Roles and
 `verify` cannot be overridden at all. The job's budget mirrors the
 effective token and wall-clock budgets, so the job ledger enforces them
-too. The job gets a single attempt: a crashed driver is not restarted
-behind the operator's back.
+too. A worker that claimed the job gets a single attempt. The startup recovery
+described above applies to jobs that are still Ready.
 
 `work_driver.status` returns the job plus the round state the job worker
 publishes under `<job-root>/work_driver/<job-id>.json`: round number,

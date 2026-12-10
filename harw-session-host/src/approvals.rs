@@ -45,6 +45,16 @@ pub trait ApprovalBackend: Send + Sync {
     /// Session a request belongs to, if the request exists.
     fn session_of(&self, request: &ApprovalId) -> Result<Option<SessionId>, HostError>;
 
+    /// Identifies a pending request whose continuation requires this host's live
+    /// turn. Legacy and independently issued requests have no such marker.
+    fn is_pending_hosted_turn(
+        &self,
+        _session: &SessionId,
+        _request: &ApprovalId,
+    ) -> Result<bool, HostError> {
+        Ok(false)
+    }
+
     /// Resolve a request. Exactly one caller ever gets `Resolved`.
     fn resolve(
         &self,
