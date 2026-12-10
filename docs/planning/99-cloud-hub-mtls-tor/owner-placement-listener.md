@@ -79,8 +79,14 @@ the updated ServerProfile.
 
 In Onion mode, requests are disabled until Arti reports the separately
 configured service locator exactly. A different service identity never opens a
-Hub route. Before starting the Hub, create two distinct private directories
-and run `harw gateway owner-hub-onion-identity --service-state /absolute/state
+Hub route. The Hub supervises its own publisher. If the accept loop or service
+status stream ends, it closes streams from that publication and attempts a new
+publication at the same pinned locator. A terminal publisher failure exits the
+Hub process so its service manager can report it. The Chat publisher runs
+independently throughout this recovery.
+
+Before starting the Hub, create two distinct private directories and run
+`harw gateway owner-hub-onion-identity --service-state /absolute/state
 --service-cache /absolute/cache` as the Hub service UID. Use the resulting
 locator in `[onion]`, with the same directories. Use `--port` for a virtual
 port other than 443. The command provisions the identity offline or reports

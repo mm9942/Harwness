@@ -2232,13 +2232,18 @@ mod tests {
         };
         #[cfg(feature = "owner-placement-hub-onion")]
         if onion.is_some() {
+            let mut last_error = None;
             tokio::time::timeout(Duration::from_secs(60), async {
-                while publish().await.is_err() {
+                loop {
+                    match publish().await {
+                        Ok(()) => break,
+                        Err(error) => last_error = Some(error),
+                    }
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             })
             .await
-            .map_err(|error| format!("fixture report did not become available: {error}"))?;
+            .map_err(|error| format!("fixture report did not become available: {error}; last report result: {last_error:?}"))?;
         }
         #[cfg(feature = "owner-placement-hub-onion")]
         let (mut owner_link, mut hub_link) = if let Some(onion) = onion {
@@ -3078,25 +3083,33 @@ mod tests {
             hub.local,
             proof_client,
         ));
-        let (stop, shutdown) = tokio::sync::oneshot::channel();
-        let selected_hub = hub_locator.clone();
-        let hub_task = tokio::spawn(async move {
-            serve_owner_placement_onion(
-                hub_transport,
-                hub_config,
-                &selected_hub,
-                hub_ingress,
-                exchange,
-                async {
+        let start_hub = || {
+            let (stop, shutdown) = tokio::sync::oneshot::channel();
+            let selected_hub = hub_locator.clone();
+            let transport = hub_transport.clone();
+            let config = hub_config.clone();
+            let ingress = Arc::clone(&hub_ingress);
+            let exchange = Arc::clone(&exchange);
+            let task = tokio::spawn(async move {
+                serve_owner_placement_onion(transport, config, &selected_hub, ingress, exchange, async {
                     let _ = shutdown.await;
-                },
-            )
-            .await
-        });
-        let timeout = Duration::from_secs(210);
+                })
+                .await
+            });
+            (stop, task)
+        };
+        let (stop, hub_task) = start_hub();
         let (chat_io, hub_io) = tokio::try_join!(
-            client.dial_with_retry(chat_publication.locator(), timeout),
-            client.dial_with_retry(&hub_locator, timeout),
+            async {
+                wait_for_fixture_onion(&client, chat_publication.locator())
+                    .await
+                    .map_err(|error| format!("initial Chat Onion dial: {error}"))
+            },
+            async {
+                wait_for_fixture_onion(&client, &hub_locator)
+                    .await
+                    .map_err(|error| format!("initial Status Hub Onion dial: {error}"))
+            },
         )?;
         let mut options = ConnectOptions::new("isolated live Onion fixture");
         options.limits.hello_timeout = Duration::from_secs(45);
@@ -3135,11 +3148,36 @@ mod tests {
             hub_connection.upgrade(request.map(|_| empty_body())).await,
             Err(UpgradeError::NotSwitched(403))
         ));
-        let second = port.create(CreateParams::default()).await?;
-        assert_ne!(first.session_id, second.session_id);
-        drop(port);
+
         let _ = stop.send(());
         hub_task.await??;
+        let second = port.create(CreateParams::default()).await?;
+        assert_ne!(first.session_id, second.session_id);
+
+        // The previous publisher must have released its runtime and store.
+        // Restart the exact pin while the original Chat connection stays open.
+        let (stop, hub_task) = start_hub();
+        let hub_io = wait_for_fixture_onion(&client, &hub_locator)
+            .await
+            .map_err(|error| format!("Status Hub Onion redial after restart: {error}"))?;
+        let hub_connection = NodeTransportClient::connect_over(
+            hub_io,
+            &phone.local,
+            &hub.id,
+            &hub_verifier,
+            &transport,
+        )
+        .await?;
+        let (request, _) = harw_session_ws::upgrade::client_request("localhost")?;
+        assert!(matches!(
+            hub_connection.upgrade(request.map(|_| empty_body())).await,
+            Err(UpgradeError::NotSwitched(403))
+        ));
+        let third = port.create(CreateParams::default()).await?;
+        assert_ne!(second.session_id, third.session_id);
+        let _ = stop.send(());
+        hub_task.await??;
+        drop(port);
         chat_publication.stop_and_join().await;
         ingress.shutdown().await;
         Ok(())
