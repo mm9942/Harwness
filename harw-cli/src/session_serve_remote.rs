@@ -1657,6 +1657,218 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    #[test]
+    fn stale_owner_hub_keeps_chat_without_granting_status_or_hub_access() -> TestResult {
+        use std::{os::unix::fs::PermissionsExt as _, process::Command};
+
+        const CHILD_ROOT: &str = "HARW_TEST_STALE_OWNER_HUB_ROOT";
+        const TEST_NAME: &str = "session_serve_remote::tests::stale_owner_hub_keeps_chat_without_granting_status_or_hub_access";
+        const DONE: &str = "stale Owner Hub fixture completed";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(30),
+                        run_stale_owner_hub_fixture(Path::new(&root)),
+                    )
+                    .await?
+                })?;
+            println!("{DONE}");
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir()?;
+        let credentials = temp.path().join("credentials");
+        private_dir(&credentials)?;
+        let seed_file = credentials.join("harw-owner-observe-ml-dsa-65");
+        fixture_key(&seed_file, &[31; 32])?;
+        std::fs::set_permissions(&seed_file, std::fs::Permissions::from_mode(0o400))?;
+        // The real credential loader reads the child environment. Parallel
+        // tests in this process never see a credential or environment change.
+        let output = Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env_clear()
+            .env(CHILD_ROOT, temp.path())
+            .env("CREDENTIALS_DIRECTORY", credentials)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !stdout.contains(DONE) {
+            return Err(format!(
+                "Owner Hub fixture exited {}: {stdout}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    async fn run_stale_owner_hub_fixture(root: &Path) -> TestResult {
+        use harw_node_transport::{NodeTransportClient, UpgradeError, empty_body};
+        use harw_protocol::session_wire::{
+            AttachParams, CreateParams, SubmitParams, SubmitResult, features,
+        };
+
+        let mut config = RemoteServeConfig::new(root, root, root);
+        config.direct_owner_placement = true;
+        config.direct_owner_status_instance =
+            Some(DirectOwnerStatusInstance("fixture-owner".into()));
+        let gateway = wrapped_node("gateway", 1)?;
+        let phone = wrapped_node("phone", 2)?;
+        let hub = wrapped_node("hub", 3)?;
+        let process = node("proof-process", 31)?;
+        let tenant = TenantId::try_from_str("fixture-tenant")?;
+        let remote = config.remote_dir();
+        private_dir(&remote)?;
+        enroll(&config, &phone, &tenant)?;
+
+        let hex_key = |identity: &NodeIdentity| -> String {
+            identity
+                .public_key
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        let pins = format!(
+            "{}|{}\n{}|{}\n",
+            phone.id,
+            hex_key(&phone.identity),
+            hub.id,
+            hex_key(&hub.identity)
+        );
+        fixture_key(
+            &remote.join(crate::session_listener::PEERS_FILE),
+            pins.as_bytes(),
+        )?;
+        config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
+        let pin = format!(
+            "loopback_address = \"127.0.0.1:9\"\nnode_id = \"{}\"\npublic_key_hex = \"{}\"\n\
+             owner_epoch = 1\nprocess_public_key_hex = \"{}\"\n\
+             [[report_assignments]]\ntenant = \"{}\"\nsession = \"fixture-session\"\ngeneration = 1\n",
+            hub.id,
+            hex_key(&hub.identity),
+            hex_key(&process.identity),
+            tenant,
+        );
+        fixture_key(&remote.join("owner-placement-hub.toml"), pin.as_bytes())?;
+
+        let mut peers = pinned(&phone.identity)?;
+        peers.pin_identity(&hub.identity)?;
+        let server_verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
+        let client_verifier = TranscriptWrappedVerifier::new(pinned(&gateway.identity)?);
+        let start = || async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                start_remote_composed(
+                    &config,
+                    None,
+                    Arc::new(NoopDriver),
+                    None,
+                    gateway.local.clone(),
+                    server_verifier.clone(),
+                    listener,
+                )
+                .await?,
+            )
+        };
+        let connect_phone = |addr| {
+            let endpoint = NodeEndpoint {
+                addr,
+                expected_node: gateway.id.clone(),
+            };
+            let mut options = ConnectOptions::new("phone");
+            options.features = vec![
+                features::DIRECT_OWNER_STATUS_V1.into(),
+                features::DIRECT_OWNER_STATUS_FENCED_V1.into(),
+            ];
+            connect_node(endpoint, &phone.local, &client_verifier, options)
+        };
+
+        // Prove the same fixture really mounts fenced status with matching
+        // trust. The second startup makes that unchanged pin stale.
+        let current = start().await?;
+        let phone_connection = connect_phone(current.addr()).await?;
+        assert_eq!(phone_connection.hello_ack().host_epoch, 1);
+        assert!(
+            phone_connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|name| name == features::DIRECT_OWNER_STATUS_FENCED_V1)
+        );
+        assert!(current.pending_owner_reporter.is_some());
+        drop(phone_connection);
+        current.shutdown().await;
+
+        let stale = start().await?;
+        let phone_connection = connect_phone(stale.addr()).await?;
+        assert_eq!(phone_connection.hello_ack().host_epoch, 2);
+        assert!(!phone_connection.hello_ack().features.iter().any(|name| {
+            name == features::DIRECT_OWNER_STATUS_V1
+                || name == features::DIRECT_OWNER_STATUS_FENCED_V1
+        }));
+        assert!(stale.pending_owner_reporter.is_none());
+        let phone_port = RemotePort::new(phone_connection);
+        let chat = phone_port
+            .create(CreateParams {
+                title: None,
+                workspace: None,
+                fork_from: None,
+            })
+            .await?;
+        let (ack, frames) = phone_port
+            .attach(AttachParams {
+                session_id: chat.session_id.clone(),
+                from: None,
+                profile: Default::default(),
+                tail_items: 1,
+            })
+            .await?;
+        assert!(matches!(
+            phone_port
+                .submit(SubmitParams {
+                    session_id: chat.session_id,
+                    text: "hello".into(),
+                    expect_head: ack.head,
+                    client_msg_id: "stale-owner-test".into(),
+                    force: false,
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    rewind_before: None,
+                })
+                .await?,
+            SubmitResult::Accepted { .. }
+        ));
+
+        // Enroll this pinned, authenticated node after startup to ensure the
+        // immutable proof-only exclusion is the reason its upgrade is denied.
+        DeviceRegistry::new(&remote).enroll(&DeviceRecord {
+            node_id: hub.id.clone(),
+            device: DeviceId::try_from_str("hub-test-device")?,
+            tenant,
+            tier: PermissionTier::Operator,
+            revoked: false,
+            label: "Hub".into(),
+            approve_optin: false,
+        })?;
+        let hub_transport =
+            NodeTransportClient::connect(stale.addr(), &hub.local, &gateway.id, &client_verifier)
+                .await?;
+        let (request, _) = harw_session_ws::upgrade::client_request("localhost")?;
+        assert!(matches!(
+            hub_transport.upgrade(request.map(|_| empty_body())).await,
+            Err(UpgradeError::NotSwitched(403))
+        ));
+        drop(frames);
+        drop(phone_port);
+        stale.shutdown().await;
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn provision_cloud_fixture(
         home: &Path, phone: &TestNode, tenant: &TenantId, library_bytes: &[u8],
