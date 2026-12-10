@@ -28,6 +28,27 @@ const WORKER_OWNER: &str = "durable-job-worker-owner-v1";
 pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::WorkDriverLauncher {
     let home = home.to_path_buf();
     let cwd = cwd.to_path_buf();
+    let recover_home = home.clone();
+    let recover_profile = profile.clone();
+    let recover_cwd = cwd.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("harw-workdriver-recovery".to_owned())
+        .spawn(move || {
+            let result = harw_home::profile_dir(&recover_home, &recover_profile)
+                .map_err(|error| error.to_string())
+                .and_then(|root| {
+                    let jobs = JobStore::new(&root);
+                    recover_ready(&jobs, &recover_cwd, |id| {
+                        launch(&jobs, &recover_home, &recover_profile, &recover_cwd, id)
+                    })
+                });
+            if let Err(error) = result {
+                tracing::warn!(%error, "could not recover local WorkDriver launches");
+            }
+        })
+    {
+        tracing::warn!(%error, "could not start local WorkDriver recovery");
+    }
     Arc::new(move |work_id, phase| {
         validate_proposal_id(work_id.as_str())?;
         let root = harw_home::profile_dir(&home, &profile).map_err(|error| error.to_string())?;
@@ -37,6 +58,37 @@ pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::Wo
             WorkDriverLaunchPhase::Launch => launch(&jobs, &home, &profile, &cwd, work_id),
         }
     })
+}
+
+// Approval binds the workspace before admission. Only a Ready record with
+// that binding can be recovered after interruption between admit and spawn.
+fn recover_ready(
+    jobs: &JobStore,
+    cwd: &Path,
+    mut start: impl FnMut(&WorkId) -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(metadata) = RecordStore::<StoredJob>::open_existing_ambient(jobs.root())
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let records = metadata
+        .list_all(|record| {
+            record.job.state == JobState::Ready
+                && harw_ops::work_driver::is_work_driver_job(record)
+                && validate_proposal_id(record.job.id.as_str()).is_ok()
+        })
+        .map_err(|error| error.to_string())?;
+    for record in records {
+        let id = &record.job.id;
+        if require_launch_binding(&metadata, cwd, id).is_ok()
+            && check_local_record(&record, cwd).is_ok()
+            && let Err(error) = start(id)
+        {
+            tracing::warn!(%id, %error, "could not recover a local WorkDriver launch");
+        }
+    }
+    Ok(())
 }
 
 fn prepare(jobs: &JobStore, cwd: &Path, work_id: &WorkId) -> Result<(), String> {
@@ -83,6 +135,13 @@ fn launch(
     check_local_record(&record, cwd)?;
     if record.job.state != JobState::Ready {
         return Ok(());
+    }
+    // The child acquires the same lock for its lifetime. Skip an existing
+    // worker on TUI reopen, even while it waits on profile lane ownership.
+    match metadata.lock(&launch_lock_id(work_id)) {
+        Ok(probe) => drop(probe),
+        Err(StoreError::Contended { .. }) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
     }
 
     let log_path = harw_home::paths::logs_dir(home).join("work-driver.log");
@@ -328,14 +387,111 @@ fn open_worker_log(path: &Path) -> Result<std::fs::File, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, JobStore, Path, PathBuf, try_worker_owner};
+    use super::{Command, JobStore, Path, PathBuf, prepare, recover_ready, try_worker_owner};
     use crate::test_support::{TestError, TestResult, ctx, some_or};
+    use harw_job_runtime::{Budget, Job, JobKind, JobScope, RetryPolicy, StoredJob};
+    use harw_runtime::EntryKind;
+    use harw_types::{ApprovalActor, ContentDigest, IngressSurface, WorkId};
+    use jiff::{SignedDuration, Timestamp};
 
     const CHILD_PROFILE: &str = "HARW_TEST_WORKDRIVER_OWNER_CHILD_PROFILE";
     const CHILD_EXPECTS_LOCK: &str = "HARW_TEST_WORKDRIVER_OWNER_CHILD_EXPECTS_LOCK";
     const CHILD_CHECKED: &str = "workdriver owner child checked the profile lock";
     const TEST_NAME: &str =
         "chat_work_driver::tests::profile_worker_owner_is_exclusive_across_processes";
+
+    #[test]
+    fn recovers_only_ready_work_driver_jobs_prepared_in_this_workspace() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("recovery profile"))?;
+        let cwd = temp.path().canonicalize().map_err(ctx("workspace root"))?;
+        let foreign = cwd.join("foreign");
+        std::fs::create_dir(&foreign).map_err(ctx("foreign workspace"))?;
+        let jobs = JobStore::new(&cwd.join("profile"));
+        let sandbox = harw_runtime::root_sandbox(EntryKind::Tui, &cwd).map_err(ctx("sandbox"))?;
+        let workspace = sandbox.workspace();
+        let actor = crate::runtime_entry::local_principal(IngressSurface::Tui);
+        let now = Timestamp::now();
+        let id = |seed: &[u8]| WorkId::from_str(format!("work-driver-{}", ContentDigest::of(seed)));
+        let expected = id(b"expected");
+        let unprepared = id(b"manual");
+        let wrong_workspace = id(b"other-root");
+        let wrong_actor = id(b"other-actor");
+        let not_ready = id(b"blocked");
+        let other_kind = id(b"other-kind");
+        for (work_id, bound_to, submitter, ready, kind) in [
+            (&expected, Some(cwd.as_path()), actor.id(), true, true),
+            (&unprepared, None, actor.id(), true, true),
+            (
+                &wrong_workspace,
+                Some(foreign.as_path()),
+                actor.id(),
+                true,
+                true,
+            ),
+            (
+                &wrong_actor,
+                Some(cwd.as_path()),
+                "someone-else",
+                true,
+                true,
+            ),
+            (&not_ready, Some(cwd.as_path()), actor.id(), false, true),
+            (&other_kind, Some(cwd.as_path()), actor.id(), true, false),
+        ] {
+            if let Some(root) = bound_to {
+                prepare(&jobs, root, work_id).map_err(TestError::Unexpected)?;
+            }
+            let mut job = Job::new(
+                work_id.clone(),
+                if kind {
+                    JobKind::Custom(harw_ops::work_driver::WORK_DRIVER_JOB_KIND.to_owned())
+                } else {
+                    JobKind::Worker
+                },
+                Budget::unbounded(),
+                RetryPolicy {
+                    max_attempts: 1,
+                    base_delay: SignedDuration::from_secs(1),
+                    factor: 1.0,
+                    max_delay: SignedDuration::from_secs(1),
+                    jitter: 0.0,
+                },
+                now,
+            );
+            if ready {
+                job.mark_ready(now).map_err(ctx("ready job"))?;
+            }
+            jobs.admit(&StoredJob {
+                job,
+                scope: JobScope::new(
+                    workspace.tenant().clone(),
+                    workspace.workspace().clone(),
+                    ApprovalActor::Operator {
+                        id: submitter.to_owned(),
+                    },
+                ),
+                input: serde_json::json!({}),
+                submitted_at: now,
+                not_before: now,
+                lease: None,
+                lease_epoch: 0,
+                completion: None,
+                cancellation: None,
+                revision: 0,
+                trace: None,
+            })
+            .map_err(ctx("admitted recovery fixture"))?;
+        }
+
+        let mut started = Vec::new();
+        recover_ready(&jobs, &cwd, |work_id| {
+            started.push(work_id.clone());
+            Ok(())
+        })
+        .map_err(TestError::Unexpected)?;
+        assert_eq!(started, vec![expected]);
+        Ok(())
+    }
 
     #[test]
     fn profile_worker_owner_is_exclusive_across_processes() -> TestResult {
