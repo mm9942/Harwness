@@ -2569,6 +2569,158 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "owner-placement-hub-onion")]
+    #[ignore = "needs the live Tor network"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_chat_and_status_hub_use_independent_onion_routes() -> TestResult {
+        use harw_cloud_gateway::owner_directory::OwnerDirectory;
+        use harw_cloud_gateway::owner_ingress::{
+            GrantFuture, HubSessionGrants, HubTransportIngress,
+        };
+        use harw_cloud_gateway::owner_liveness::HubOwnerRoutes;
+        use harw_cloud_gateway::owner_placement_listener::serve_owner_placement_onion;
+        use harw_cloud_gateway::owner_proof_exchange::PinnedOwnerPlacementProofExchange;
+        use harw_cloud_gateway::route_admission::AttachKind;
+        use harw_node_transport::{
+            AuthenticatedPeer, ClientOptions, NodeTransportClient, NodeTransportServer,
+            ServerOptions, UpgradeError, empty_body,
+        };
+        use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
+        use harw_protocol::session_wire::CreateParams;
+
+        struct NoStatusGrants;
+        impl HubSessionGrants for NoStatusGrants {
+            fn resolve<'a>(
+                &'a self,
+                _: &'a AuthenticatedPeer,
+                _: &'a str,
+                _: AttachKind,
+            ) -> GrantFuture<'a> {
+                Box::pin(async { None })
+            }
+        }
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let chat = wrapped_node("live-fixture-chat", 11)?;
+        let hub = wrapped_node("live-fixture-hub", 12)?;
+        let phone = wrapped_node("live-fixture-phone", 13)?;
+        let config = injected_config(root);
+        std::fs::create_dir_all(config.remote_dir())?;
+        enroll(&config, &phone, &TenantId::try_from_str("live-fixture")?)?;
+        let ingress = start_remote_with_driver(
+            &config,
+            Arc::new(NoopDriver),
+            chat.local,
+            Arc::new(TranscriptWrappedVerifier::new(pinned(&phone.identity)?)),
+            TcpListener::bind("127.0.0.1:0").await?,
+        )
+        .await?;
+        let intake = ingress.intake();
+        let chat_publication = OnionServer::launch_verified(
+            OnionServerConfig::new(root.join("chat/state"), root.join("chat/cache")),
+            |_| {},
+            move |stream| {
+                let intake = intake.clone();
+                async move {
+                    let _ = intake.serve_onion(stream, Duration::from_secs(30)).await;
+                }
+            },
+        )
+        .await?;
+        let mut hub_config = OnionServerConfig::new(root.join("hub/state"), root.join("hub/cache"));
+        let hub_locator = OnionServer::provision_identity(&hub_config)?;
+        assert_ne!(chat_publication.locator().host(), hub_locator.host());
+        hub_config.expected_locator = Some(hub_locator.clone());
+        let hub_transport = NodeTransportServer::new(
+            hub.local.clone(),
+            Arc::new(TranscriptWrappedVerifier::new(pinned(&phone.identity)?)),
+            ServerOptions::default(),
+        )?;
+        let routes = HubOwnerRoutes::new(
+            OwnerDirectory::provision(&root.join("owners"))?,
+            |_: &str| None,
+        );
+        let hub_ingress = Arc::new(HubTransportIngress::new(routes, NoStatusGrants));
+        let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
+            root.join("phone/state"),
+            root.join("phone/cache"),
+        ))?);
+        let proof_client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
+            root.join("hub/outbound-state"),
+            root.join("hub/outbound-cache"),
+        ))?);
+        let exchange = Arc::new(PinnedOwnerPlacementProofExchange::new_onion(
+            hub.local,
+            proof_client,
+        ));
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let selected_hub = hub_locator.clone();
+        let hub_task = tokio::spawn(async move {
+            serve_owner_placement_onion(
+                hub_transport,
+                hub_config,
+                &selected_hub,
+                hub_ingress,
+                exchange,
+                async {
+                    let _ = shutdown.await;
+                },
+            )
+            .await
+        });
+        let timeout = Duration::from_secs(210);
+        let (chat_io, hub_io) = tokio::try_join!(
+            client.dial_with_retry(chat_publication.locator(), timeout),
+            client.dial_with_retry(&hub_locator, timeout),
+        )?;
+        let mut options = ConnectOptions::new("isolated live Onion fixture");
+        options.limits.hello_timeout = Duration::from_secs(45);
+        let transport = ClientOptions::default();
+        let chat_verifier = TranscriptWrappedVerifier::new(pinned(&chat.identity)?);
+        let hub_verifier = TranscriptWrappedVerifier::new(pinned(&hub.identity)?);
+        let (chat_connection, hub_connection) = tokio::try_join!(
+            async {
+                harw_session_remote::conn::connect_node_over(
+                    chat_io,
+                    &chat.id,
+                    &phone.local,
+                    &chat_verifier,
+                    options,
+                    &transport,
+                )
+                .await
+                .map_err(|error| error.to_string())
+            },
+            async {
+                NodeTransportClient::connect_over(
+                    hub_io,
+                    &phone.local,
+                    &hub.id,
+                    &hub_verifier,
+                    &transport,
+                )
+                .await
+                .map_err(|error| error.to_string())
+            },
+        )?;
+        let port = RemotePort::new(chat_connection);
+        let first = port.create(CreateParams::default()).await?;
+        let (request, _) = harw_session_ws::upgrade::client_request("localhost")?;
+        assert!(matches!(
+            hub_connection.upgrade(request.map(|_| empty_body())).await,
+            Err(UpgradeError::NotSwitched(403))
+        ));
+        let second = port.create(CreateParams::default()).await?;
+        assert_ne!(first.session_id, second.session_id);
+        drop(port);
+        let _ = stop.send(());
+        hub_task.await??;
+        chat_publication.stop_and_join().await;
+        ingress.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_wrapped_fleet_connects_and_a_plain_peer_is_refused() -> TestResult {
         let temp = tempfile::tempdir()?;
