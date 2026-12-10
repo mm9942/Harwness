@@ -644,6 +644,8 @@ impl RoutePinStore {
         let mut retains = retained.is_none_or(|value| value == replay.checkpoint());
         let mut commits = 0;
         let mut completed = vec![(replay.checkpoint(), commits)];
+        #[cfg(all(feature = "onion", feature = "terminal"))]
+        let mut committed_records = vec![replay.record];
         #[cfg(feature = "onion")]
         let mut committed = None;
         for row in &doc.history {
@@ -652,6 +654,8 @@ impl RoutePinStore {
             replay.decide(enrollment, &row.offer, &row.decision)?;
             if matches!(row.decision.decision.kind, DecisionKind::Commit { .. }) {
                 commits += 1;
+                #[cfg(all(feature = "onion", feature = "terminal"))]
+                committed_records.push(replay.record);
             }
             #[cfg(feature = "onion")]
             if matches!(row.decision.decision.kind, DecisionKind::Commit { .. }) {
@@ -709,6 +713,8 @@ impl RoutePinStore {
             revision: PinRevision(digest(contents)),
             active: replay.active,
             active_record: replay.record,
+            #[cfg(all(feature = "onion", feature = "terminal"))]
+            committed_records,
             lineage: replay.lineage,
             high_water,
             pending: doc.pending.clone(),
@@ -1003,6 +1009,43 @@ mod recovery_tests {
             signature: sign(signer, &decision.transcript()?)?,
             decision,
         })
+    }
+
+    #[cfg(feature = "terminal")]
+    #[test]
+    fn terminal_open_origins_include_only_installed_commits_and_genesis() -> TestResult {
+        let (enrollment, signer) = fixture()?;
+        let parent = tempfile::tempdir()?;
+        let path = parent.path().join("pins");
+        let store = RoutePinStore::provision(&path, enrollment.clone())?;
+        let genesis = store.current()?;
+        let first = signed_offer(&enrollment, &genesis, 2, INTERMEDIATE, &signer)?;
+        let commit = signed_commit(&first, &signer)?;
+        let successor = commit.decision.commitment()?;
+        let staged = store.stage_at(genesis.revision(), first.clone(), 150)?;
+        assert_eq!(staged.committed_records, vec![genesis.active_record()]);
+        let recovering = store.stage_recovery(
+            staged.revision(),
+            &[(first.clone(), commit.clone())],
+            || {},
+        )?;
+        assert_eq!(recovering.committed_records, vec![genesis.active_record()]);
+
+        let committed_path = parent.path().join("installed");
+        let committed_store = RoutePinStore::provision(&committed_path, enrollment.clone())?;
+        let staged = committed_store.stage_at(committed_store.current()?.revision(), first, 150)?;
+        let committed = committed_store.finish(staged.revision(), commit, 150, |_| Ok(()))?;
+        assert_eq!(committed.active_record(), successor);
+
+        let next = signed_offer(&enrollment, &committed, 3, TERMINAL, &signer)?;
+        let abort = crate::rollover::tests::signed_abort(&next, &signer)?;
+        let staged = committed_store.stage_at(committed.revision(), next, 150)?;
+        let aborted = committed_store.abort_at(staged.revision(), abort, 301)?;
+        let reopened = RoutePinStore::open(&committed_path, enrollment, aborted.checkpoint())?;
+        let reopened = reopened.current()?;
+        assert_eq!(reopened.committed_records, vec![genesis.active_record(), successor]);
+        assert!(!reopened.committed_records.contains(&reopened.lineage()));
+        Ok(())
     }
 
     #[test]

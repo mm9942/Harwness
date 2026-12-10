@@ -619,6 +619,27 @@ impl MountedRollover {
         Ok(connection)
     }
 
+    /// Reconcile an earlier Open by one List on the current publication. The
+    /// origin must come from this enrollment's verified committed history.
+    /// An absent receipt is inconclusive; this method never opens or attaches.
+    #[cfg(feature = "terminal")]
+    pub async fn lookup_terminal_open(
+        &self,
+        origin: Digest,
+        request_id: &str,
+        profile: &crate::terminal::TerminalProfileInfo,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<Option<crate::terminal::TerminalSnapshot>> {
+        self.acquire_verified(
+            deadline,
+            cancellation,
+            self.carrier
+                .lookup_terminal_open(origin, request_id, profile, deadline, cancellation),
+        )
+        .await
+    }
+
     async fn acquire_verified<T>(
         &self,
         deadline: Instant,

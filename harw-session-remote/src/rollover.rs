@@ -67,6 +67,9 @@ pub enum RolloverError {
     Checkpoint,
     #[error(transparent)]
     Connect(#[from] crate::ConnectFailure),
+    #[cfg(all(feature = "onion", feature = "terminal"))]
+    #[error(transparent)]
+    Terminal(#[from] crate::terminal::TerminalError),
 }
 
 impl From<ShapeError> for RolloverError {
@@ -229,6 +232,8 @@ pub struct PinSnapshot {
     pub(crate) revision: PinRevision,
     pub(crate) active: LocatorVersion,
     pub(crate) active_record: Digest,
+    #[cfg(all(feature = "onion", feature = "terminal"))]
+    pub(crate) committed_records: Vec<Digest>,
     pub(crate) lineage: Digest,
     pub(crate) high_water: LocatorGeneration,
     pub(crate) pending: Option<SignedOffer>,

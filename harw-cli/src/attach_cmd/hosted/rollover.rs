@@ -258,26 +258,41 @@ impl ManagedTarget {
     pub(crate) async fn connect_terminal(
         &self,
     ) -> Result<harw_session_remote::terminal::TerminalConnection, String> {
-        self.connect_terminal_at(None).await
-    }
-
-    #[cfg(feature = "onion-terminal-client")]
-    pub(crate) async fn connect_terminal_at(
-        &self,
-        expected_record: Option<Digest>,
-    ) -> Result<harw_session_remote::terminal::TerminalConnection, String> {
         self.verify().await?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let cancellation = ConnectCancellation::new();
         self.owner.synchronize_channel_before(deadline, &cancellation).await
             .map_err(|error| error.to_string())?;
-        let connection = self.owner.connect_monitored_terminal_at(deadline, &cancellation, expected_record).await
+        let connection = self.owner.connect_monitored_terminal(deadline, &cancellation).await
             .map_err(|error| error.to_string())?;
         self.verify().await?;
         if connection.route_retired() {
             return Err("The managed Onion route retired during the terminal handshake".into());
         }
         Ok(connection)
+    }
+
+    #[cfg(feature = "onion-terminal-client")]
+    pub(crate) async fn lookup_terminal_open(
+        &self,
+        origin: Digest,
+        request_id: &str,
+        profile: &harw_session_remote::terminal::TerminalProfileInfo,
+    ) -> Result<Option<harw_session_remote::terminal::TerminalSnapshot>, String> {
+        self.verify().await?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let cancellation = ConnectCancellation::new();
+        self.owner
+            .synchronize_channel_before(deadline, &cancellation)
+            .await
+            .map_err(|error| error.to_string())?;
+        let receipt = self
+            .owner
+            .lookup_terminal_open(origin, request_id, profile, deadline, &cancellation)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.verify().await?;
+        Ok(receipt)
     }
 
     #[cfg(feature = "onion-terminal-client")]

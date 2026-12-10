@@ -328,6 +328,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
         self.control(Client::List, Pending::List).await
     }
 
+    #[cfg(feature = "onion")]
+    pub(crate) async fn lookup_saved_open(
+        &mut self,
+        request_id: &str,
+        profile: &TerminalProfileInfo,
+    ) -> Result<Option<TerminalSnapshot>, TerminalError> {
+        if !valid_id(request_id) {
+            return Err(TerminalError::Invalid);
+        }
+        if !self.profiles().contains(profile) {
+            return Err(TerminalError::Refused(Refusal::Denied));
+        }
+        self.begin_list().await?;
+        match self.next_event().await? {
+            TerminalEvent::Listed(sessions) => Ok(sessions
+                .into_iter()
+                .find(|row| row.open_request_id == request_id && row.profile == profile.id)),
+            TerminalEvent::Refused(code) => Err(TerminalError::Refused(code)),
+            _ => Err(TerminalError::Disconnected(Disconnect::Protocol)),
+        }
+    }
+
     pub async fn begin_open(&mut self, intent: &mut OpenIntent) -> Result<(), TerminalError> {
         self.require_idle()?;
         self.require_unattached()?;

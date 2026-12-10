@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use harw_node_transport::{TranscriptWrappedVerifier, node_key_fingerprint};
-use harw_session_remote::terminal::TerminalConnection;
+use harw_session_remote::terminal::{TerminalConnection, TerminalSnapshot};
 use harw_session_remote::{ConnectCancellation, ConnectionProfile, OnionClientConfig, OnionConnector};
 
 use crate::attach_cmd::{NodeRoute, Target, load_node_identity_for_profile};
 
-use super::entry::ReceiptIdentity;
+use super::entry::{ReceiptIdentity, listed};
 use super::open_receipts::{Caller, Record};
 use super::{require_pinned_alias, resolve_terminal_alias};
 
@@ -121,11 +121,21 @@ impl TerminalTarget {
         Ok(self.route_digest.clone())
     }
 
-    pub(super) async fn connect_saved(&self, identity: &ReceiptIdentity, receipt: &Record) -> Result<TerminalConnection, String> {
+    pub(super) async fn lookup_saved(
+        &self,
+        identity: &ReceiptIdentity,
+        receipt: &Record,
+    ) -> Result<Option<TerminalSnapshot>, String> {
         if identity.managed_enrollment.is_some() || receipt.binding.endpoint != self.route_digest {
             return Err("The saved terminal Open is bound to another pinned route".into());
         }
-        self.connect().await
+        let mut connection = self.connect().await?;
+        self.route_binding(identity, &connection)?;
+        if !receipt.permits_profile(connection.profiles()) {
+            return Err("The saved execution profile and account are no longer granted.".into());
+        }
+        let sessions = listed(&mut connection).await?;
+        Ok(sessions.into_iter().find(|row| receipt.matches_snapshot(row)))
     }
 }
 

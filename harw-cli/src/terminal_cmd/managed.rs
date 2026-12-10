@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use harw_session_remote::{ConnectionProfile, terminal::TerminalConnection};
+use harw_session_remote::ConnectionProfile;
+use harw_session_remote::terminal::{TerminalConnection, TerminalProfileInfo, TerminalSnapshot};
 
 use crate::attach_cmd::{ManagedTarget, Target, managed_terminal_target};
 
@@ -62,18 +63,68 @@ impl TerminalTarget {
         }
     }
 
-    pub(super) async fn connect_saved(&self, identity: &ReceiptIdentity, receipt: &Record) -> Result<TerminalConnection, String> {
+    pub(super) async fn lookup_saved(
+        &self,
+        identity: &ReceiptIdentity,
+        receipt: &Record,
+    ) -> Result<Option<TerminalSnapshot>, String> {
         match self {
-            Self::Pinned(target) => target.connect_saved(identity, receipt).await,
+            Self::Pinned(target) => target.lookup_saved(identity, receipt).await,
             Self::Managed(target) => {
-                let enrollment = identity.managed_enrollment.as_deref().ok_or("Missing managed Terminal enrollment")?;
-                let prefix = format!("managed:{enrollment}:");
-                let record = receipt.binding.endpoint.strip_prefix(&prefix)
-                    .and_then(|value| blake3::Hash::from_hex(value).ok())
-                    .ok_or("The saved terminal Open is bound to another managed route")?;
-                target.connect_terminal_at(Some(*record.as_bytes())).await
+                let origin = managed_origin(identity, &receipt.binding.endpoint)?;
+                let profile = TerminalProfileInfo {
+                    id: receipt.profile.clone(),
+                    account: receipt.account.clone(),
+                };
+                target
+                    .lookup_terminal_open(origin, &receipt.request_id, &profile)
+                    .await
                     .map_err(|error| format!("{}: {error}", target.profile().label()))
             }
         }
+    }
+}
+
+fn managed_origin(identity: &ReceiptIdentity, endpoint: &str) -> Result<[u8; 32], String> {
+    let enrollment = identity
+        .managed_enrollment
+        .as_deref()
+        .ok_or("Missing managed Terminal enrollment")?;
+    let prefix = format!("managed:{enrollment}:");
+    let origin = endpoint
+        .strip_prefix(&prefix)
+        .and_then(|value| {
+            let hash = blake3::Hash::from_hex(value).ok()?;
+            (hash.to_hex().as_str() == value).then_some(*hash.as_bytes())
+        })
+        .ok_or("The saved terminal Open is bound to another managed route")?;
+    Ok(origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_open_receipt_requires_same_enrollment_and_canonical_origin() {
+        let identity = ReceiptIdentity {
+            home: PathBuf::from("unused"),
+            caller: Caller {
+                profile: "default".into(),
+                node: "device".into(),
+                pin: "pin".into(),
+            },
+            managed_enrollment: Some("exact-enrollment".into()),
+        };
+        let bytes = [0xab; 32];
+        let digest = blake3::Hash::from_bytes(bytes).to_hex();
+        assert_eq!(
+            managed_origin(&identity, &format!("managed:exact-enrollment:{digest}")),
+            Ok(bytes)
+        );
+        assert!(managed_origin(&identity, &format!("managed:other-enrollment:{digest}")).is_err());
+        let upper = digest.as_str().to_ascii_uppercase();
+        assert!(managed_origin(&identity, &format!("managed:exact-enrollment:{upper}")).is_err());
+        assert!(managed_origin(&identity, digest.as_str()).is_err());
     }
 }

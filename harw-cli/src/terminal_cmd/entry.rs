@@ -65,18 +65,14 @@ async fn lookup_saved(
     receipt: &Record,
 ) -> Result<bool, String> {
     receipt.require_binding(&identity.binding(target.profile(), receipt.binding.endpoint.clone()))?;
-    let mut connection = target.connect_saved(identity, receipt).await?;
-    receipt.require_binding(&identity.binding(target.profile(), target.route_binding(identity, &connection)?))?;
-    if !receipt.permits_profile(connection.profiles()) {
-        return Err("The saved execution profile and account are no longer granted.".into());
-    }
-    let sessions = listed(&mut connection).await?;
+    let session = target.lookup_saved(identity, receipt).await?;
     let current = target.receipt_identity().await?;
-    let binding = current.binding(target.profile(), target.route_binding(&current, &connection)?);
+    // Keep the original durable binding even if the lookup used its signed successor.
+    let binding = current.binding(target.profile(), receipt.binding.endpoint.clone());
     receipt.require_binding(&binding)?;
-    if let Some(session) = sessions.iter().find(|row| receipt.matches_snapshot(row)) {
+    if let Some(session) = session.filter(|row| receipt.matches_snapshot(row)) {
         confirm_receipt(&current, &receipt.request_id, &binding);
-        print_session(target, session);
+        print_session(target, &session);
         return Ok(true);
     }
     println!("{}: no visible receipt for {}; the bounded List is inconclusive",
@@ -153,7 +149,9 @@ pub(crate) fn run(args: &TerminalArgs, home_override: Option<PathBuf>) -> Result
     })
 }
 
-async fn listed(connection: &mut TerminalConnection) -> Result<Vec<TerminalSnapshot>, String> {
+pub(super) async fn listed(
+    connection: &mut TerminalConnection,
+) -> Result<Vec<TerminalSnapshot>, String> {
     connection.begin_list().await.map_err(display_error)?;
     match connection.next_event().await.map_err(display_error)? {
         TerminalEvent::Listed(sessions) => Ok(sessions),

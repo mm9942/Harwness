@@ -1,5 +1,5 @@
 use super::*;
-use crate::terminal::TerminalConnection;
+use crate::terminal::{TerminalConnection, TerminalProfileInfo, TerminalSnapshot};
 
 impl ManagedOnionRollover {
     pub(crate) async fn terminal(
@@ -8,10 +8,42 @@ impl ManagedOnionRollover {
         cancellation: &ConnectCancellation,
         expected_record: Option<Digest>,
     ) -> Result<TerminalConnection> {
+        self.connect_terminal(deadline, cancellation, |snapshot| {
+            expected_record.is_none_or(|record| record == snapshot.active_record())
+        })
+        .await
+    }
+
+    pub(crate) async fn lookup_terminal_open(
+        &self,
+        origin: Digest,
+        request_id: &str,
+        profile: &TerminalProfileInfo,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<Option<TerminalSnapshot>> {
+        let mut connection = self
+            .connect_terminal(deadline, cancellation, |snapshot| {
+                snapshot.committed_records.contains(&origin)
+            })
+            .await?;
+        let receipt = connection.lookup_saved_open(request_id, profile).await?;
+        if connection.route_retired() {
+            return Err(RolloverError::Stale);
+        }
+        Ok(receipt)
+    }
+
+    async fn connect_terminal(
+        &self,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+        accepts: impl FnOnce(&PinSnapshot) -> bool,
+    ) -> Result<TerminalConnection> {
         let enrollment = self.store.enrollment();
         require_pins(&self.connector, enrollment)?;
         let (snapshot, fence) = self.active_route()?;
-        if expected_record.is_some_and(|expected| expected != snapshot.active_record()) {
+        if !accepts(&snapshot) {
             return Err(RolloverError::Stale);
         }
         let network = self.connector.network_generation();
