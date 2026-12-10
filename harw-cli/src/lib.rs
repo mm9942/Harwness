@@ -798,7 +798,7 @@ fn command_label(command: Option<&Command>) -> String {
 /// Befehl würden sie still ignoriert; stattdessen bricht der Aufruf mit
 /// einem Hinweis ab. `analyze` startet keine Sitzung mit zusätzlichen
 /// Arbeitsverzeichnissen, deshalb gilt dort `--add-dir` ebenfalls als
-/// Fehler.
+/// Fehler. Bei `knowledge diary show|search` filtert `--agent` die Einträge.
 ///
 /// # Errors
 /// Ein deutscher Fehlertext, der die Flags, den Befehl und die zulässigen
@@ -807,7 +807,18 @@ fn reject_misplaced_session_flags(
     command: Option<&Command>,
     global: &GlobalArgs,
 ) -> Result<(), String> {
-    let used = global.session_flags_used();
+    let mut used = global.session_flags_used();
+    if matches!(
+        command,
+        Some(Command::Knowledge {
+            action: KnowledgeAction::Diary {
+                action: cli::DiaryAction::Show { .. } | cli::DiaryAction::Search { .. },
+            },
+        })
+    ) {
+        // clap spiegelt den lokalen Filter mit der gemeinsamen Argument-ID an die Wurzel.
+        used.retain(|flag| *flag != "--agent");
+    }
     if used.is_empty() {
         return Ok(());
     }
