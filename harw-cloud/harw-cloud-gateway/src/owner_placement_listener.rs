@@ -37,6 +37,14 @@ pub trait OwnerPlacementProofExchange: Send + Sync {
         &'a self,
         plan: &'a DirectOwnerStatusPlan,
     ) -> Pin<Box<dyn Future<Output = Result<Box<dyn OwnerPlacementProofLink>, HubIngressError>> + Send + 'a>>;
+
+    /// Prepare a transport for an already verified Owner report. This grants no status access.
+    #[cfg(feature = "hub-owner-onion")]
+    fn prepare_reporter(
+        &self,
+        _link: Arc<crate::owner_direct_link::ConfiguredOwnerDirectLink>,
+        _listener_live: Arc<AtomicBool>,
+    ) {}
 }
 
 /// Owns the actual narrow proof connection. Its sealed witness must match
@@ -216,7 +224,20 @@ where
                 return Ok(refusal());
             }
             let response = match request.uri().path() {
-                OWNER_REPORT_PATH => ingress.pinned_owner_report_response(request, Arc::clone(&live)).await,
+                OWNER_REPORT_PATH => {
+                    #[cfg(feature = "hub-owner-onion")]
+                    let reporter = harw_node_transport::peer_of(&request).ok();
+                    let response = ingress.pinned_owner_report_response(request, Arc::clone(&live)).await;
+                    #[cfg(feature = "hub-owner-onion")]
+                    if response.status() == StatusCode::NO_CONTENT
+                        && live.load(Ordering::Acquire)
+                        && let (Some(exchange), Some(peer)) = (&exchange, reporter)
+                        && let Some(link) = ingress.proof_link_for_reporter(peer.node_id.as_str())
+                    {
+                        exchange.prepare_reporter(link, Arc::clone(&live));
+                    }
+                    response
+                }
                 OWNER_PLACEMENT_PATH => ingress.owner_placement_response(request).await,
                 crate::owner_proof_exchange::OWNER_PRESIGN_PATH => ingress.owner_presign_response(request).await,
                 DIRECT_OWNER_PAIR_PATH => match exchange {

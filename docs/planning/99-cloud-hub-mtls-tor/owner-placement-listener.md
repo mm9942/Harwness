@@ -93,8 +93,10 @@ reserved Onion proof is verified, the two one-use placement reads have at
 least three seconds to complete. The Owner still enforces the original
 ten-second reservation deadline and rechecks authorization during both
 reads. The Owner can reuse one recent authenticated HTTP connection to the
-pinned Hub. Cold Tor bootstrap or slow rendezvous can still fail the
-operation without a TCP retry.
+pinned Hub. After accepting an authenticated Owner report, the Hub can
+prepare one short-lived connection to that exact configured Owner. A status
+request still needs a fresh reservation and signed proof. Cold Tor bootstrap
+or slow rendezvous can still fail the operation without a TCP retry.
 
 ### Liveness and exact client selection
 

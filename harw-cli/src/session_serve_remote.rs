@@ -2221,7 +2221,7 @@ mod tests {
         if let Some(onion) = onion {
             let warm = tokio::try_join!(
                 wait_for_fixture_onion(&onion.phone, &onion.hub_locator),
-                wait_for_fixture_onion(&onion.proof, &onion.owner_locator),
+                wait_for_fixture_onion(&onion.phone, &onion.owner_locator),
             )?;
             drop(warm);
         }

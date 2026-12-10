@@ -72,6 +72,14 @@ impl ConfiguredOwnerDirectLink {
     pub(crate) fn node_key(&self) -> &[u8] {
         self.identity.public_key.as_slice()
     }
+
+    #[cfg(feature = "hub-owner-onion")]
+    pub(crate) fn onion_target(&self) -> Option<(&harw_onion::OnionLocator, &NodeIdentity, &TranscriptWrappedVerifier<PinnedPeers>)> {
+        match &self.endpoint {
+            OwnerProofEndpoint::Onion(locator) => Some((locator, &self.identity, &self.verifier)),
+            OwnerProofEndpoint::Tcp(_) => None,
+        }
+    }
 }
 
 /// Immutable address/key selection for one Hub, empty by default.
@@ -157,6 +165,11 @@ impl DirectOwnerStatusPlan {
     /// The separate process pin is not substituted for this identity.
     pub fn public_node_key(&self) -> &[u8] {
         self.link.node_key()
+    }
+
+    #[cfg(feature = "hub-owner-onion")]
+    pub(crate) fn matches_link(&self, link: &Arc<ConfiguredOwnerDirectLink>) -> bool {
+        Arc::ptr_eq(&self.link, link)
     }
 
     /// Platform verifier built with only the selected exact owner key.

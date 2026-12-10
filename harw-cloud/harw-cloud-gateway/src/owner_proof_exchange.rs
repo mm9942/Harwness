@@ -2,6 +2,12 @@
 //! a message, and no process key is loaded or deployed by this module.
 
 use std::{future::Future, pin::Pin};
+#[cfg(feature = "hub-owner-onion")]
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
+};
 use harw_node_transport::{
     LocalNode, ML_DSA_65_SIGNATURE_LEN, NodeBody, NodeTransportClient,
     OwnerProcessChannelBinding, full_body, node_key_fingerprint,
@@ -11,6 +17,8 @@ use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 
 use crate::owner_direct_link::{DirectOwnerStatusPlan, OwnerProofEndpoint};
+#[cfg(feature = "hub-owner-onion")]
+use crate::owner_direct_link::ConfiguredOwnerDirectLink;
 use crate::owner_ingress::HubIngressError;
 use crate::owner_placement_listener::{OwnerPlacementProofExchange, OwnerPlacementProofLink, refusal};
 use crate::owner_report::{json_len, read_json, request_len};
@@ -70,7 +78,22 @@ pub(crate) fn transcript_digest(bytes: &[u8]) -> [u8; 32] {
 pub struct PinnedOwnerPlacementProofExchange {
     local: LocalNode,
     route: ProofRoute,
+    #[cfg(feature = "hub-owner-onion")]
+    prepared: Arc<Mutex<BTreeMap<String, PreparedProofTransport>>>,
 }
+
+#[cfg(feature = "hub-owner-onion")]
+struct PreparedProofTransport {
+    link: Arc<ConfiguredOwnerDirectLink>,
+    started: Instant,
+    generation: Arc<()>,
+    transport: tokio::sync::oneshot::Receiver<NodeTransportClient>,
+}
+
+#[cfg(feature = "hub-owner-onion")]
+const PREPARATION_DIAL: Duration = Duration::from_secs(8);
+#[cfg(feature = "hub-owner-onion")]
+const PREPARATION_LIFETIME: Duration = Duration::from_secs(18);
 
 enum ProofRoute {
     Tcp,
@@ -80,14 +103,18 @@ enum ProofRoute {
 
 impl PinnedOwnerPlacementProofExchange {
     pub fn new(local: LocalNode) -> Self {
-        Self { local, route: ProofRoute::Tcp }
+        Self {
+            local, route: ProofRoute::Tcp,
+            #[cfg(feature = "hub-owner-onion")]
+            prepared: Arc::default(),
+        }
     }
 
     /// Own the startup-selected Tor client. This instance cannot use TCP,
     /// even when given a mismatched plan or when Tor is unavailable.
     #[cfg(feature = "hub-owner-onion")]
     pub fn new_onion(local: LocalNode, client: std::sync::Arc<harw_onion::OnionClient>) -> Self {
-        Self { local, route: ProofRoute::Onion(client) }
+        Self { local, route: ProofRoute::Onion(client), prepared: Arc::default() }
     }
 }
 
@@ -97,6 +124,56 @@ struct FixedProofLink {
 }
 
 impl OwnerPlacementProofExchange for PinnedOwnerPlacementProofExchange {
+    #[cfg(feature = "hub-owner-onion")]
+    fn prepare_reporter(&self, link: Arc<ConfiguredOwnerDirectLink>, listener_live: Arc<AtomicBool>) {
+        let ProofRoute::Onion(tor) = &self.route else { return };
+        let Some((_, identity, _)) = link.onion_target() else { return };
+        if identity.node_id == *self.local.node_id() {
+            return;
+        }
+        let node = identity.node_id.as_str().to_owned();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let started = Instant::now();
+        let generation = Arc::new(());
+        {
+            let Ok(mut prepared) = self.prepared.lock() else { return };
+            if prepared.get(&node).is_some_and(|slot| slot.started.elapsed() < PREPARATION_DIAL) {
+                return;
+            }
+            prepared.insert(node.clone(), PreparedProofTransport {
+                link: Arc::clone(&link), started, generation: Arc::clone(&generation), transport: receive,
+            });
+        }
+        let prepared = Arc::downgrade(&self.prepared);
+        let tor = Arc::clone(tor);
+        let local = self.local.clone();
+        let _task = tokio::spawn(async move {
+            if let Some((locator, identity, verifier)) = link.onion_target() {
+                let dial = async {
+                    let stream = tor.dial(locator, PREPARATION_DIAL).await.ok()?;
+                    NodeTransportClient::connect_over(
+                        stream, &local, &identity.node_id, verifier,
+                        &harw_node_transport::ClientOptions::default(),
+                    ).await.ok()
+                };
+                if let Ok(Some(client)) = tokio::time::timeout(PREPARATION_DIAL, dial).await
+                    && listener_live.load(Ordering::Acquire)
+                    && send.send(client).is_ok()
+                {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(
+                        started + PREPARATION_LIFETIME,
+                    )).await;
+                }
+            }
+            if let Some(prepared) = prepared.upgrade()
+                && let Ok(mut slots) = prepared.lock()
+                && slots.get(&node).is_some_and(|slot| Arc::ptr_eq(&slot.generation, &generation))
+            {
+                slots.remove(&node);
+            }
+        });
+    }
+
     fn open<'a>(&'a self, plan: &'a DirectOwnerStatusPlan) -> Pin<Box<
         dyn Future<Output = Result<Box<dyn OwnerPlacementProofLink>, HubIngressError>> + Send + 'a,
     >> {
@@ -116,6 +193,19 @@ impl OwnerPlacementProofExchange for PinnedOwnerPlacementProofExchange {
                     }
                     #[cfg(feature = "hub-owner-onion")]
                     (ProofRoute::Onion(tor), OwnerProofEndpoint::Onion(locator)) => {
+                        let prepared = self.prepared.lock().ok().and_then(|mut slots| {
+                            let slot = slots.remove(plan.owner_node())?;
+                            (plan.matches_link(&slot.link) && slot.started.elapsed() < PREPARATION_LIFETIME)
+                                .then_some(slot.transport)
+                        });
+                        if let Some(prepared) = prepared
+                            && let Ok(client) = prepared.await
+                            && client.owner_process_channel_binding().is_some_and(|binding| {
+                                binding.verified_peer_key_fingerprint() == node_key_fingerprint(&expected.public_key)
+                            })
+                        {
+                            return Ok(client);
+                        }
                         let io = tor.dial(locator, remaining).await
                             .map_err(|_| HubIngressError::Unavailable)?;
                         NodeTransportClient::connect_over(

@@ -553,6 +553,11 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         response
     }
 
+    #[cfg(feature = "hub-owner-onion")]
+    pub(crate) fn proof_link_for_reporter(&self, node: &str) -> Option<Arc<crate::owner_direct_link::ConfiguredOwnerDirectLink>> {
+        self.direct_links.select(node)
+    }
+
     /// Derive and check the exact session grant using the transport peer,
     /// then consult the bound durable directory and live observation cache.
     /// Asking to attach never records a heartbeat, grants a new permission,
