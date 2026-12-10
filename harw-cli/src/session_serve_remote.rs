@@ -1349,16 +1349,24 @@ async fn start_remote_composed(
             if devices.records.iter().any(|row| !row.revoked && &row.node_id == authority.hub_node()) {
                 return Err("the pinned Root-Hub node must not be enrolled as an owner device".into());
             }
-            let proof = authority.compose_proof(&host, custody)?;
-            let selected_ingress = authority.ingress();
-            pending_owner_reporter = authority.reporter(Arc::clone(&pin));
-            host.install_direct_owner_placement_authority(Arc::new(authority))
-                .map_err(|_| "could not mount the pinned direct owner placement authority".to_owned())?;
-            node_listener.with_owner_observe_proof(proof, selected_ingress)
+            if let Some(proof) = authority.compose_proof(&host, custody)? {
+                let selected_ingress = authority.ingress();
+                pending_owner_reporter = authority.reporter(Arc::clone(&pin));
+                host.install_direct_owner_placement_authority(Arc::new(authority))
+                    .map_err(|_| "could not mount the pinned direct owner placement authority".to_owned())?;
+                node_listener
+                    .with_owner_observe_proof(proof, selected_ingress)
+                    .with_direct_owner_status(pin)
+            } else {
+                // Stale fenced status must not fall through to direct V1.
+                node_listener
+            }
         } else {
-            node_listener
+            node_listener.with_direct_owner_status(pin)
         };
-        node_listener.with_direct_owner_status(pin)
+        #[cfg(not(all(unix, feature = "direct-owner-placement")))]
+        let node_listener = node_listener.with_direct_owner_status(pin);
+        node_listener
     } else {
         node_listener
     };

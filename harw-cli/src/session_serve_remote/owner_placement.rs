@@ -291,16 +291,28 @@ impl ConfiguredPlacementAuthority {
         &self,
         host: &SessionHost,
         custody: OwnerProcessCustody,
-    ) -> Result<Arc<dyn OwnerObserveProofHandler>, String> {
-        if self.owner_epoch.get() != host.epoch() {
-            return Err("the configured owner epoch does not match the newly opened host; provision fresh trust for its next epoch".into());
-        }
+    ) -> Result<Option<Arc<dyn OwnerObserveProofHandler>>, String> {
         self.gate.current().map_err(|_| "current independent Hub trust was withdrawn during owner setup")?;
-        Ok(Arc::new(ConfiguredOwnerProof {
+        if !owner_epoch_allows_proof(self.owner_epoch, host.epoch())? {
+            tracing::warn!(
+                configured_epoch = self.owner_epoch.get(),
+                host_epoch = host.epoch(),
+                "Owner Status Hub disabled for this start because its pinned epoch is stale. Chat startup continues. Provision fresh owner trust for the next epoch."
+            );
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(ConfiguredOwnerProof {
             gate: Arc::clone(&self.gate),
             signer: PinnedReservedObserveSigner::new(host.clone(), custody, Arc::clone(&self.client)),
-        }))
+        })))
     }
+}
+
+fn owner_epoch_allows_proof(configured: NonZeroU64, opened: u64) -> Result<bool, String> {
+    if configured.get() > opened {
+        return Err("the configured owner epoch does not match the newly opened host; provision fresh trust for its next epoch".into());
+    }
+    Ok(configured.get() == opened)
 }
 
 #[cfg(feature = "onion")]
@@ -512,5 +524,20 @@ impl DirectOwnerPlacementAuthority for ConfiguredPlacementAuthority {
             check().await?;
             Ok(answer)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestResult, ctx, some_or};
+
+    #[test]
+    fn only_a_past_owner_epoch_can_continue_without_status() -> TestResult {
+        let configured = some_or(NonZeroU64::new(42), "configured owner epoch")?;
+        assert!(owner_epoch_allows_proof(configured, 42).map_err(ctx("matching epoch"))?);
+        assert!(!owner_epoch_allows_proof(configured, 43).map_err(ctx("past epoch"))?);
+        assert!(owner_epoch_allows_proof(configured, 41).is_err());
+        Ok(())
     }
 }

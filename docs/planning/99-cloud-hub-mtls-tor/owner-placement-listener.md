@@ -123,10 +123,15 @@ private `owner-placement-hub.toml`: `tenant`, exact `session`, and nonzero
 `generation` from a trusted, already-established Hub assignment. With no
 rows it does not publish. Each row must also match the running owner's
 instance and epoch and its current durable hosted session. The publisher
-uses bounded periodic checks on the same pinned route; it does not create
-session routes or authority and does not reassign after a restart. There is
-still no production operator flow here to create a new trusted assignment or
-prove the old writer was fenced before changing its epoch.
+uses bounded periodic checks on the same pinned route and cannot create or
+replace an assignment. If a restart advances the native host epoch past the
+configured epoch and all other configuration checks pass, the Owner logs
+both epochs and starts its ordinary chat ingress.
+The proof, reporter and both status routes stay unavailable for that start.
+The Hub identity remains excluded from the ordinary session mapper. A future
+epoch or another invalid configuration still prevents this startup. An
+existing assignment requires deliberate reconciliation before status can
+resume on a new incarnation.
 
 ### Local writer isolation foundation
 
