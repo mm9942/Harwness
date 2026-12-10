@@ -325,3 +325,58 @@ fn open_worker_log(path: &Path) -> Result<std::fs::File, String> {
         .open(path);
     file.map_err(|error| format!("could not open WorkDriver log {}: {error}", path.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, JobStore, Path, PathBuf, try_worker_owner};
+    use crate::test_support::{TestError, TestResult, ctx, some_or};
+
+    const CHILD_PROFILE: &str = "HARW_TEST_WORKDRIVER_OWNER_CHILD_PROFILE";
+    const CHILD_EXPECTS_LOCK: &str = "HARW_TEST_WORKDRIVER_OWNER_CHILD_EXPECTS_LOCK";
+    const CHILD_CHECKED: &str = "workdriver owner child checked the profile lock";
+    const TEST_NAME: &str =
+        "chat_work_driver::tests::profile_worker_owner_is_exclusive_across_processes";
+
+    #[test]
+    fn profile_worker_owner_is_exclusive_across_processes() -> TestResult {
+        if let Some(profile) = std::env::var_os(CHILD_PROFILE) {
+            let expected =
+                std::env::var(CHILD_EXPECTS_LOCK).map_err(ctx("child lock expectation"))?;
+            let jobs = JobStore::new(&PathBuf::from(profile));
+            let owner = try_worker_owner(&jobs).map_err(ctx("child worker owner"))?;
+            assert_eq!(if owner.is_some() { "yes" } else { "no" }, expected);
+            println!("{CHILD_CHECKED}");
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir().map_err(ctx("worker profiles"))?;
+        let profile = temp.path().join("profile");
+        let jobs = JobStore::new(&profile);
+        let owner = some_or(
+            try_worker_owner(&jobs).map_err(ctx("parent worker owner"))?,
+            "parent worker owner",
+        )?;
+        check_child(&profile, "no")?;
+        check_child(&temp.path().join("other-profile"), "yes")?;
+        drop(owner);
+        check_child(&profile, "yes")
+    }
+
+    fn check_child(profile: &Path, expected: &str) -> TestResult {
+        let output = Command::new(std::env::current_exe().map_err(ctx("test executable"))?)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_PROFILE, profile)
+            .env(CHILD_EXPECTS_LOCK, expected)
+            .output()
+            .map_err(ctx("run worker owner child"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !stdout.contains(CHILD_CHECKED) {
+            return Err(TestError::Unexpected(format!(
+                "worker owner child expected lock {expected}, exited {}: {stdout}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            )));
+        }
+        Ok(())
+    }
+}
