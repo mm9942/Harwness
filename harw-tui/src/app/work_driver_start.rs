@@ -109,7 +109,11 @@ impl StartState {
         let Some(spawn) = session.spawn_context() else { return changed };
         if !matches!(session.state(), SessionState::Idle)
             || !spawn.sandbox.permissions().contains(Permission::ExecuteProcess)
-            || !matches!(&spawn.approval_actor, Some(ApprovalActor::Operator { id }) if id == runtime.principal().id())
+            || !matches!(
+                &spawn.approval_actor,
+                Some(actor @ ApprovalActor::Operator { .. })
+                    if Some(actor) == principal.approval_actor().as_ref()
+            )
             || find_executor(session, &name).is_none()
         {
             return changed;
