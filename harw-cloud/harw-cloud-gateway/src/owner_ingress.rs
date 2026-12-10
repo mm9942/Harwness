@@ -1016,6 +1016,14 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             return Err(HubIngressError::Unauthenticated);
         }
 
+        #[cfg(feature = "hub-owner-onion")]
+        let plan = if reservation.is_some() && proof_link.is_some()
+            && matches!(plan.endpoint(), crate::owner_direct_link::OwnerProofEndpoint::Onion(_))
+        {
+            plan.for_onion_lookup(Instant::now()).ok_or(HubIngressError::Expired)?
+        } else {
+            plan
+        };
         let expiry = plan.expires_at();
         let before = placement_nonce()?;
         let after = placement_nonce()?;
@@ -1046,8 +1054,8 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         }), after));
         entries.insert(after, PlacementLookupState::WaitingAfter { expiry, correlation });
         drop(entries);
-        // Release the proof connection at the original deadline even if
-        // the device goes away without ever attempting a lookup.
+        // Release the proof connection at the lookup deadline even if the
+        // device goes away without attempting a lookup.
         let lookups = Arc::clone(&self.placement_lookups);
         let _reap = tokio::spawn(async move {
             let _expiry_slot = expiry_slot;

@@ -88,9 +88,13 @@ the existing locator. It never replaces a key or starts a listener.
 The process does not publish or log an unredacted locator itself. The Owner
 must run its exact proof route and use the matching Onion mode for pre-sign.
 This narrow route only serves exact placement observation, not transparent
-gateway forwarding. The existing short authorization and reservation
-deadlines are unchanged. Cold Tor bootstrap or slow rendezvous can fail the
-operation without a TCP retry; actual latency remains to be measured.
+gateway forwarding. The Hub keeps the five-second proof deadline. Once a
+reserved Onion proof is verified, the two one-use placement reads have at
+least three seconds to complete. The Owner still enforces the original
+ten-second reservation deadline and rechecks authorization during both
+reads. The Owner can reuse one recent authenticated HTTP connection to the
+pinned Hub. Cold Tor bootstrap or slow rendezvous can still fail the
+operation without a TCP retry.
 
 ### Liveness and exact client selection
 

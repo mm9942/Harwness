@@ -422,6 +422,11 @@ pub(super) struct ConfiguredOwnerReporter {
 }
 
 impl ConfiguredOwnerReporter {
+    #[cfg(test)]
+    pub(super) fn fixture_client(&self) -> &OwnerPlacementLookupClient {
+        &self.client
+    }
+
     /// The caller starts this only after the selected owner ingress is up.
     /// No Report ever allocates a placement or modifies the selected host.
     pub(super) async fn run(self, listener: AbortHandle, mut stop: watch::Receiver<bool>) {

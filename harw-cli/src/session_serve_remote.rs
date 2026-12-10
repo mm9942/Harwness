@@ -1660,19 +1660,35 @@ mod tests {
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     #[test]
     fn stale_owner_hub_keeps_chat_without_granting_status_or_hub_access() -> TestResult {
+        run_owner_hub_test(
+            "stale_owner_hub_keeps_chat_without_granting_status_or_hub_access",
+            false,
+        )
+    }
+
+    #[cfg(all(unix, feature = "owner-placement-hub-onion"))]
+    #[test]
+    #[ignore = "needs the live Tor network"]
+    fn live_onion_owner_hub_returns_authorized_status() -> TestResult {
+        run_owner_hub_test("live_onion_owner_hub_returns_authorized_status", true)
+    }
+
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    fn run_owner_hub_test(test_name: &str, live: bool) -> TestResult {
         use std::{os::unix::fs::PermissionsExt as _, process::Command};
 
         const CHILD_ROOT: &str = "HARW_TEST_STALE_OWNER_HUB_ROOT";
-        const TEST_NAME: &str = "session_serve_remote::tests::stale_owner_hub_keeps_chat_without_granting_status_or_hub_access";
+        let test_name = format!("session_serve_remote::tests::{test_name}");
         const DONE: &str = "stale Owner Hub fixture completed";
         if let Some(root) = std::env::var_os(CHILD_ROOT) {
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()?
                 .block_on(async {
                     tokio::time::timeout(
-                        Duration::from_secs(30),
-                        run_stale_owner_hub_fixture(Path::new(&root)),
+                        Duration::from_secs(if live { 420 } else { 30 }),
+                        run_stale_owner_hub_fixture(Path::new(&root), live),
                     )
                     .await?
                 })?;
@@ -1689,7 +1705,12 @@ mod tests {
         // The real credential loader reads the child environment. Parallel
         // tests in this process never see a credential or environment change.
         let output = Command::new(std::env::current_exe()?)
-            .args(["--exact", TEST_NAME, "--nocapture"])
+            .args([
+                "--exact",
+                test_name.as_str(),
+                "--include-ignored",
+                "--nocapture",
+            ])
             .env_clear()
             .env(CHILD_ROOT, temp.path())
             .env("CREDENTIALS_DIRECTORY", credentials)
@@ -1707,7 +1728,7 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "direct-owner-placement"))]
-    async fn run_stale_owner_hub_fixture(root: &Path) -> TestResult {
+    async fn run_stale_owner_hub_fixture(root: &Path, live: bool) -> TestResult {
         use harw_node_transport::{NodeTransportClient, UpgradeError, empty_body};
         use harw_protocol::session_wire::{
             AttachParams, CreateParams, SubmitParams, SubmitResult, features,
@@ -1727,6 +1748,14 @@ mod tests {
         enroll(&config, &phone, &tenant)?;
         let hub_listener = TcpListener::bind("127.0.0.1:0").await?;
         let hub_addr = hub_listener.local_addr()?;
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let onion = live.then(|| FixtureOnion::provision(root)).transpose()?;
+        config.owner_onion_ingress = live;
+        let route = format!("loopback_address = \"{hub_addr}\"\n");
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let route = onion.as_ref().map_or(route, |onion| {
+            format!("onion_locator = \"{}\"\n", onion.hub_locator)
+        });
         let phone_key = harw_node_transport::node_key_fingerprint(&phone.identity.public_key)
             .ok_or("fixture phone key")?;
         fixture_key(&remote.join("user-device-membership-v1.lock"), b"")?;
@@ -1764,7 +1793,7 @@ mod tests {
         )?;
         config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
         let pin = format!(
-            "loopback_address = \"{hub_addr}\"\nnode_id = \"{}\"\npublic_key_hex = \"{}\"\n\
+            "{route}node_id = \"{}\"\npublic_key_hex = \"{}\"\n\
              owner_epoch = 1\nprocess_public_key_hex = \"{}\"\n\
              [[report_assignments]]\ntenant = \"{}\"\nsession = \"fixture-session\"\ngeneration = 1\n",
             hub.id,
@@ -1811,14 +1840,34 @@ mod tests {
         let current = start().await?;
         let phone_connection = connect_phone(current.addr()).await?;
         assert_eq!(phone_connection.hello_ack().host_epoch, 1);
-        assert!(
+        assert_eq!(
             phone_connection
                 .hello_ack()
                 .features
                 .iter()
-                .any(|name| name == features::DIRECT_OWNER_STATUS_FENCED_V1)
+                .any(|name| name == features::DIRECT_OWNER_STATUS_FENCED_V1),
+            !live,
         );
         assert!(current.pending_owner_reporter.is_some());
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let publication = if let Some(onion) = onion.as_ref() {
+            let intake = current.intake();
+            Some(
+                harw_onion::OnionServer::launch_verified(
+                    onion.owner_config.clone(),
+                    |_| {},
+                    move |stream| {
+                        let intake = intake.clone();
+                        async move {
+                            let _ = intake.serve_onion(stream, Duration::from_secs(30)).await;
+                        }
+                    },
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let status_session = RemotePort::new(phone_connection)
             .create(CreateParams::default())
             .await?
@@ -1834,9 +1883,22 @@ mod tests {
             &tenant,
             &status_session,
             phone_key,
+            current
+                .pending_owner_reporter
+                .as_ref()
+                .ok_or("fixture owner reporter")?,
+            #[cfg(feature = "owner-placement-hub-onion")]
+            onion.as_ref(),
         )
         .await?;
+        #[cfg(feature = "owner-placement-hub-onion")]
+        if let Some(publication) = publication {
+            publication.stop_and_join().await;
+        }
         current.shutdown().await;
+        if live {
+            return Ok(());
+        }
 
         let stale = start().await?;
         let phone_connection = connect_phone(stale.addr()).await?;
@@ -1903,6 +1965,67 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(unix, feature = "owner-placement-hub-onion"))]
+    struct FixtureOnion {
+        owner_config: harw_onion::OnionServerConfig,
+        owner_locator: harw_onion::OnionLocator,
+        hub_config: harw_onion::OnionServerConfig,
+        hub_locator: harw_onion::OnionLocator,
+        phone: Arc<harw_onion::OnionClient>,
+        proof: Arc<harw_onion::OnionClient>,
+    }
+
+    #[cfg(all(unix, feature = "owner-placement-hub-onion"))]
+    impl FixtureOnion {
+        fn provision(root: &Path) -> TestResult<Self> {
+            use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
+            let new_server = |role: &str| -> TestResult<_> {
+                let root = root.join(role);
+                let mut config = OnionServerConfig::new(root.join("state"), root.join("cache"));
+                let locator = OnionServer::provision_identity(&config)?;
+                config.expected_locator = Some(locator.clone());
+                Ok((config, locator))
+            };
+            let new_client = |role: &str| -> TestResult<_> {
+                let root = root.join(role);
+                Ok(Arc::new(OnionClient::launch(&OnionClientConfig::new(
+                    root.join("state"),
+                    root.join("cache"),
+                ))?))
+            };
+            let (owner_config, owner_locator) = new_server("fixture-owner-tor")?;
+            let (hub_config, hub_locator) = new_server("fixture-hub-tor")?;
+            Ok(Self {
+                owner_config,
+                owner_locator,
+                hub_config,
+                hub_locator,
+                phone: new_client("fixture-phone-tor")?,
+                proof: new_client("fixture-proof-tor")?,
+            })
+        }
+    }
+
+    #[cfg(all(unix, feature = "owner-placement-hub-onion"))]
+    async fn wait_for_fixture_onion(
+        client: &harw_onion::OnionClient,
+        locator: &harw_onion::OnionLocator,
+    ) -> TestResult<harw_onion::OnionStream> {
+        tokio::time::timeout(Duration::from_secs(170), async {
+            loop {
+                match client
+                    .dial_with_retry(locator, Duration::from_secs(25))
+                    .await
+                {
+                    Ok(stream) => return stream,
+                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                }
+            }
+        })
+        .await
+        .map_err(Into::into)
+    }
+
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     async fn read_fixture_owner_status(
         root: &Path,
@@ -1915,6 +2038,8 @@ mod tests {
         tenant: &TenantId,
         session: &SessionId,
         phone_key: [u8; 32],
+        reporter: &owner_placement::ConfiguredOwnerReporter,
+        #[cfg(feature = "owner-placement-hub-onion")] onion: Option<&FixtureOnion>,
     ) -> TestResult {
         use harw_cloud_gateway::owner_direct_link::{ConfiguredOwnerDirectLink, OwnerDirectLinks};
         use harw_cloud_gateway::owner_directory::{InitialOwner, OwnerDirectory};
@@ -1922,7 +2047,6 @@ mod tests {
             GrantFuture, HubSessionGrants, HubTransportIngress,
         };
         use harw_cloud_gateway::owner_liveness::HubOwnerRoutes;
-        use harw_cloud_gateway::owner_placement::OwnerPlacementLookupClient;
         use harw_cloud_gateway::owner_placement_listener::serve_owner_placement_listener;
         use harw_cloud_gateway::owner_process_proof::{
             DestinationProcessKeyPin, OwnerProcessTrustSet,
@@ -1996,10 +2120,17 @@ mod tests {
             &process.identity.public_key,
             &owner.identity.public_key,
         )?])?;
-        let links = OwnerDirectLinks::new(vec![ConfiguredOwnerDirectLink::new(
-            owner_addr,
-            owner.identity.clone(),
-        )?])?;
+        let owner_route = ConfiguredOwnerDirectLink::new(owner_addr, owner.identity.clone())?;
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let owner_route = if let Some(onion) = onion {
+            ConfiguredOwnerDirectLink::new_onion(
+                onion.owner_locator.clone(),
+                owner.identity.clone(),
+            )?
+        } else {
+            owner_route
+        };
+        let links = OwnerDirectLinks::new(vec![owner_route])?;
         let ingress = Arc::new(
             HubTransportIngress::new(routes, grant)
                 .with_owner_process_trust(trust)
@@ -2012,48 +2143,139 @@ mod tests {
             Arc::new(TranscriptWrappedVerifier::new(peers)),
             ServerOptions::default(),
         )?;
-        let exchange = Arc::new(PinnedOwnerPlacementProofExchange::new(hub.local.clone()));
         let hub_addr = listener.local_addr()?;
         let (stop, shutdown) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            serve_owner_placement_listener(&transport, listener, ingress, Some(exchange), async {
-                let _ = shutdown.await;
+        let task = {
+            #[cfg(feature = "owner-placement-hub-onion")]
+            let onion_service = onion.map(|onion| {
+                (
+                    onion.hub_config.clone(),
+                    onion.hub_locator.clone(),
+                    Arc::clone(&onion.proof),
+                )
+            });
+            let hub = hub.local.clone();
+            tokio::spawn(async move {
+                let shutdown = async {
+                    let _ = shutdown.await;
+                };
+                #[cfg(feature = "owner-placement-hub-onion")]
+                if let Some((config, locator, client)) = onion_service {
+                    use harw_cloud_gateway::owner_placement_listener::serve_owner_placement_onion;
+                    drop(listener);
+                    return serve_owner_placement_onion(
+                        transport,
+                        config,
+                        &locator,
+                        ingress,
+                        Arc::new(PinnedOwnerPlacementProofExchange::new_onion(hub, client)),
+                        shutdown,
+                    )
+                    .await
+                    .map_err(|error| error.to_string());
+                }
+                serve_owner_placement_listener(
+                    &transport,
+                    listener,
+                    ingress,
+                    Some(Arc::new(PinnedOwnerPlacementProofExchange::new(hub))),
+                    shutdown,
+                )
+                .await
+                .map_err(|error| error.to_string())
             })
-            .await
-        });
+        };
 
-        OwnerPlacementLookupClient::new_loopback(
-            hub_addr,
-            owner.local.clone(),
-            hub.identity.clone(),
-        )?
-        .publish_owner_report_once(&placement, || async { true })
-        .await
-        .map_err(|error| format!("fixture owner report: {error}"))?;
         let device = OwnerStatusDevice::from_enrolled_node(&phone.local)?;
         let owner_verifier = TranscriptWrappedVerifier::new(pinned(&owner.identity)?);
         let hub_verifier = TranscriptWrappedVerifier::new(pinned(&hub.identity)?);
-        let mut owner_link = device
-            .connect_owner(
-                NodeEndpoint {
-                    addr: owner_addr,
-                    expected_node: owner.id.clone(),
-                },
-                &owner_verifier,
-                ConnectOptions::new("fixture status"),
-            )
+        let mut options = ConnectOptions::new("fixture status");
+        options.limits.hello_timeout = Duration::from_secs(30);
+        let transport_options = ClientOptions::default();
+        let loopback = || async {
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                device
+                    .connect_owner(
+                        NodeEndpoint {
+                            addr: owner_addr,
+                            expected_node: owner.id.clone(),
+                        },
+                        &owner_verifier,
+                        options.clone(),
+                    )
+                    .await
+                    .map_err(|error| format!("fixture owner connection: {error}"))?,
+                device
+                    .connect_hub(
+                        NodeEndpoint {
+                            addr: hub_addr,
+                            expected_node: hub.id.clone(),
+                        },
+                        &hub_verifier,
+                        &transport_options,
+                    )
+                    .await?,
+            ))
+        };
+        #[cfg(feature = "owner-placement-hub-onion")]
+        if let Some(onion) = onion {
+            let warm = tokio::try_join!(
+                wait_for_fixture_onion(&onion.phone, &onion.hub_locator),
+                wait_for_fixture_onion(&onion.proof, &onion.owner_locator),
+            )?;
+            drop(warm);
+        }
+        let publish = || {
+            reporter
+                .fixture_client()
+                .publish_owner_report_once(&placement, || async { true })
+        };
+        #[cfg(feature = "owner-placement-hub-onion")]
+        if onion.is_some() {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while publish().await.is_err() {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            })
             .await
-            .map_err(|error| format!("fixture owner connection: {error}"))?;
-        let mut hub_link = device
-            .connect_hub(
-                NodeEndpoint {
-                    addr: hub_addr,
-                    expected_node: hub.id.clone(),
+            .map_err(|error| format!("fixture report did not become available: {error}"))?;
+        }
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let (mut owner_link, mut hub_link) = if let Some(onion) = onion {
+            tokio::try_join!(
+                async {
+                    let io = wait_for_fixture_onion(&onion.phone, &onion.owner_locator).await?;
+                    device
+                        .connect_owner_over(
+                            io,
+                            &owner.id,
+                            &owner_verifier,
+                            options,
+                            &transport_options,
+                        )
+                        .await
+                        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+                            format!("fixture Onion owner connection: {error}").into()
+                        })
                 },
-                &hub_verifier,
-                &ClientOptions::default(),
-            )
-            .await?;
+                async {
+                    let io = wait_for_fixture_onion(&onion.phone, &onion.hub_locator).await?;
+                    device
+                        .connect_hub_over(io, &hub.id, &hub_verifier, &transport_options)
+                        .await
+                        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+                            format!("fixture Onion Hub connection: {error}").into()
+                        })
+                },
+            )?
+        } else {
+            loopback().await?
+        };
+        #[cfg(not(feature = "owner-placement-hub-onion"))]
+        let (mut owner_link, mut hub_link) = loopback().await?;
+        publish()
+            .await
+            .map_err(|error| format!("fixture owner report: {error}"))?;
         let reservation = owner_link
             .reserve(session.clone())
             .await

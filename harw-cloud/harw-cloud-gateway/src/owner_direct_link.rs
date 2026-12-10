@@ -176,8 +176,19 @@ impl DirectOwnerStatusPlan {
         (&self.instance, self.generation, self.owner_epoch)
     }
 
-    /// Original Hub-monotonic preflight expiry, never extended by selection.
+    /// The Hub-monotonic deadline for the current phase.
     pub fn expires_at(&self) -> Instant {
         self.expires_at
+    }
+
+    #[cfg(feature = "hub-owner-onion")]
+    pub(crate) fn for_onion_lookup(mut self, now: Instant) -> Option<Self> {
+        if now >= self.expires_at || !matches!(self.endpoint(), OwnerProofEndpoint::Onion(_)) {
+            return None;
+        }
+        // Round trips for the two lookups start only after proof and policy
+        // verification. The original owner reservation still bounds use.
+        self.expires_at = self.expires_at.max(now.checked_add(std::time::Duration::from_secs(3))?);
+        Some(self)
     }
 }
