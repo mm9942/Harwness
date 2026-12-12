@@ -883,20 +883,28 @@ impl AgentSession {
     fn apply_mode(&mut self) {
         self.activation = self.base_activation.intersect(&mode_activation(self.mode));
 
-        let ceiling = self.mode.permission_ceiling();
-        if let (Some(context), Some(base)) =
-            (self.spawn_context.as_mut(), self.base_sandbox.as_ref())
+        if let Some(sandbox) = self.sandbox_for_mode(self.mode)
+            && let Some(context) = self.spawn_context.as_mut()
         {
+            context.sandbox = sandbox;
+        }
+    }
+
+    /// Projects the session's immutable sandbox into another mode without
+    /// changing the live session. Admission must still use the live sandbox.
+    #[must_use]
+    pub fn sandbox_for_mode(&self, mode: InteractionMode) -> Option<SandboxSpec> {
+        self.base_sandbox.as_ref().map(|base| {
             // Der Modus deckelt Rechte, nicht die Netzziele: ohne die
             // Netzwerk-Reichweite der Basis wäre `NetworkAccess` zwar erlaubt,
             // aber jedes Ziel verboten (Feldbericht F8 — jeder `web.*`-Aufruf
             // von Root und Kindern wurde abgelehnt). Ohne `NetworkAccess` im
             // Deckel bleibt das Netz trotz Reichweite zu.
-            context.sandbox = base.restrict(
-                &PermissionRequest::from_permissions(ceiling.iter())
+            base.restrict(
+                &PermissionRequest::from_permissions(mode.permission_ceiling().iter())
                     .with_network_scope(base.network_scope().clone()),
-            );
-        }
+            )
+        })
     }
 
     #[must_use]

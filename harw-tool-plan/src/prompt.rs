@@ -17,6 +17,7 @@
 //! konsumiert. [`PlanUiSender`] ist ein `mpsc::UnboundedSender` (`Clone`).
 
 use std::fmt;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -136,6 +137,30 @@ pub enum PlanExitDecision {
         /// Freitext der Nutzerin (darf leer sein).
         feedback: String,
     },
+    /// Ask the TUI to present the separately scoped WorkDriver approval.
+    StartWorkDriver,
+}
+
+/// A proposed reference to the persisted graph behind a Markdown plan.
+/// The application must resolve and verify this reference before offering it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanExitWorkDriverTarget {
+    /// Canonical structured plan ID.
+    pub plan_id: String,
+    /// Exact graph revision to present to the operator.
+    pub plan_revision: NonZeroU64,
+}
+
+impl PlanExitWorkDriverTarget {
+    pub(crate) fn has_valid_id(&self) -> bool {
+        let mut bytes = self.plan_id.bytes();
+        self.plan_id.len() <= 64
+            && bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
 }
 
 /// Eine `plan.exit`-Frage auf dem Weg zum Freigabefenster.
@@ -144,6 +169,7 @@ pub struct PlanExitPrompt {
     path: PathBuf,
     display_path: String,
     content: String,
+    work_driver_target: Option<PlanExitWorkDriverTarget>,
     responder: oneshot::Sender<PlanExitDecision>,
 }
 
@@ -173,6 +199,7 @@ impl PlanExitPrompt {
                 path,
                 display_path,
                 content,
+                work_driver_target: None,
                 responder,
             },
             decision,
@@ -201,6 +228,19 @@ impl PlanExitPrompt {
     #[must_use]
     pub fn content(&self) -> &str {
         &self.content
+    }
+
+    /// Carries an explicitly selected graph reference to the TUI.
+    #[must_use]
+    pub fn with_work_driver_target(mut self, target: PlanExitWorkDriverTarget) -> Self {
+        self.work_driver_target = Some(target);
+        self
+    }
+
+    /// Returns the proposed graph reference. It grants no authority.
+    #[must_use]
+    pub fn work_driver_target(&self) -> Option<&PlanExitWorkDriverTarget> {
+        self.work_driver_target.as_ref()
     }
 
     /// `true`, wenn der Plan leer ist (nur Leerraum) — das Fenster warnt.

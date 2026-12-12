@@ -140,6 +140,7 @@ impl ChatApp {
             sudo: crate::sudo_dialog::SudoUi::default(),
             // Runde 5, Teil F.
             plan_ui: crate::plan_dialog::PlanUi::default(),
+            plan_work_driver: Default::default(),
             pending_permission_stage: None,
             mode_before_plan: None,
             overlay: None,

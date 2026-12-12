@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harw_authority::Permission;
-use harw_core::SessionState;
 use harw_core::turn_loop::{check_approval, find_executor};
+use harw_core::{AgentSession, InteractionMode, SessionState};
 use harw_extension_api::ApprovalDecision;
+use harw_operations::OpContext;
 use harw_ops::work_driver::{WorkDriverProposal, is_work_driver_job, proposed_starts};
 use harw_runtime::ServiceSurface;
 use harw_session_store::JobStore;
@@ -35,6 +36,7 @@ pub(super) struct StartState {
     last_read: Option<Instant>,
     read: Option<oneshot::Receiver<Vec<WorkDriverProposal>>>,
     seen: VecDeque<WorkId>,
+    reviewed: Option<(Arc<OpContext>, WorkDriverProposal)>,
     pending: Option<Pending>,
     result: Option<oneshot::Receiver<String>>,
 }
@@ -69,13 +71,21 @@ impl StartState {
         self.pending.is_some()
     }
 
+    pub(super) fn has_launcher(&self) -> bool {
+        self.launcher.is_some()
+    }
+
+    pub(super) fn queue_reviewed(&mut self, context: Arc<OpContext>, proposal: WorkDriverProposal) {
+        self.reviewed = Some((context, proposal));
+    }
+
     fn can_discover(&self, app: &ChatApp) -> bool {
         // Automatic proposals need a worker that can reopen the approved target.
         self.launcher.is_some()
             && self.pending.is_none()
             && app.pending_approval_dialog.is_none()
             && app.pending_host_permit_dialog.is_none()
-            && app.pending_turns.is_empty()
+            && (self.reviewed.is_some() || app.pending_turns.is_empty())
     }
 
     /// Advances discovery only while the TUI can open a root approval prompt.
@@ -97,23 +107,53 @@ impl StartState {
                 Err(oneshot::error::TryRecvError::Closed) => self.result = None,
             }
         }
-        if self.pending.as_ref().is_some_and(|pending| Instant::now() >= pending.deadline) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Instant::now() >= pending.deadline)
+        {
             self.finish(app, gateway, StartDecision::Expire).await;
             return true;
         }
         if !self.can_discover(app) {
             return changed;
         }
-        let Some(runtime) = local_runtime(app) else { return changed };
+        let Some(runtime) = local_runtime(app) else {
+            return changed;
+        };
         let Some(store) = runtime.job_store().cloned() else {
             return changed;
         };
         let principal = runtime.principal().clone();
         let session = gateway.session_mut();
         let name = ToolName::new(ENQUEUE);
-        let Some(spawn) = session.spawn_context() else { return changed };
-        if !matches!(session.state(), SessionState::Idle)
-            || !spawn.sandbox.permissions().contains(Permission::ExecuteProcess)
+        if let Some((review, _)) = &self.reviewed
+            && (session.mode() != InteractionMode::Work
+                || review.session_id() != session.id()
+                || !session
+                    .spawn_context()
+                    .is_some_and(|spawn| &spawn.sandbox == review.sandbox()))
+        {
+            self.reviewed = None;
+            app.push_line(
+                Role::System,
+                "The reviewed WorkDriver session or its permissions changed.",
+            );
+            return true;
+        }
+        if session.mode() == InteractionMode::Plan {
+            return changed;
+        }
+        let Some(spawn) = session.spawn_context() else {
+            return changed;
+        };
+        if !matches!(session.state(), SessionState::Idle) {
+            return changed;
+        }
+        if !spawn
+                .sandbox
+                .permissions()
+                .contains(Permission::ExecuteProcess)
             || !matches!(
                 &spawn.approval_actor,
                 Some(actor @ ApprovalActor::Operator { .. })
@@ -121,70 +161,97 @@ impl StartState {
             )
             || find_executor(session, &name).is_none()
         {
+            if self.reviewed.take().is_some() {
+                app.push_line(Role::System, "WorkDriver approval is unavailable for this plan.");
+                return true;
+            }
             return changed;
         }
-        let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), spawn.sandbox.clone());
-        if let Some(read) = self.read.as_mut() {
-            let proposal = match read.try_recv() {
+        let context =
+            ToolExecutionContext::new(session.id().clone(), TurnId::new(), spawn.sandbox.clone());
+        let explicit = self.reviewed.is_some();
+        let proposal = if let Some((_, proposal)) = self.reviewed.take() {
+            self.read = None;
+            Some(proposal)
+        } else if let Some(read) = self.read.as_mut() {
+            let proposals = match read.try_recv() {
                 Ok(proposal) => proposal,
                 Err(oneshot::error::TryRecvError::Empty) => return changed,
                 Err(oneshot::error::TryRecvError::Closed) => Vec::new(),
             };
             self.read = None;
-            if let Some(proposal) = proposal
+            proposals
                 .into_iter()
                 .find(|proposal| !self.seen.contains(&proposal.id))
-            {
-                let justification = if proposal.arguments.get("plan_target").is_some() {
-                    "The current independent plan has Ready work for the WorkDriver."
-                } else {
-                    "An active goal has work ready for the WorkDriver."
-                };
-                let call = ToolCall {
-                    id: ToolCallId::new(),
-                    name,
-                    arguments: proposal.arguments,
-                };
-                let ApprovalDecision::AskUser(request) = check_approval(session, &call).await else {
-                    return changed;
-                };
-                let (local_handler, mut prompt_rx) =
-                    TuiApprovalHandler::with_scope_and_timeout(handler.scope().clone(), handler.timeout());
-                if !local_handler.open_prompt(&request, &call) {
-                    return changed;
+        } else {
+            None
+        };
+        if let Some(proposal) = proposal {
+            let justification = if explicit {
+                "Start the exact plan snapshot reviewed in the Plan dialog in a detached WorkDriver."
+            } else if proposal.arguments.get("plan_target").is_some() {
+                "The current independent plan has Ready work for the WorkDriver."
+            } else {
+                "An active goal has work ready for the WorkDriver."
+            };
+            let call = ToolCall {
+                id: ToolCallId::new(),
+                name,
+                arguments: proposal.arguments,
+            };
+            let ApprovalDecision::AskUser(request) = check_approval(session, &call).await else {
+                if explicit {
+                    app.push_line(
+                        Role::System,
+                        "WorkDriver approval is unavailable for this plan.",
+                    );
+                    return true;
                 }
-                let Ok(prompt) = prompt_rx.try_recv() else { return changed };
-                let shown = Instant::now();
-                let deadline = shown + handler.timeout();
-                child_approvals::yield_to_root(app);
-                app.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
-                    call,
-                    cwd: Some(app.project_root().to_owned()),
-                    justification: Some(justification.to_owned()),
-                    risk: None,
-                    origin: None,
-                    remember_rule: None,
-                    deadline,
-                    reason_input_enabled: false,
-                }));
-                if self.seen.len() == MAX_RECENT_SESSION_PROPOSALS {
-                    self.seen.pop_front();
-                }
-                self.seen.push_back(proposal.id.clone());
-                self.pending = Some(Pending {
-                    shown,
-                    deadline,
-                    prompt,
-                    handler: local_handler,
-                    context,
-                    store,
-                    principal,
-                    proposal_id: proposal.id,
-                });
-                return true;
+                return changed;
+            };
+            let (local_handler, mut prompt_rx) = TuiApprovalHandler::with_scope_and_timeout(
+                handler.scope().clone(),
+                handler.timeout(),
+            );
+            if !local_handler.open_prompt(&request, &call) {
+                return changed;
             }
+            let Ok(prompt) = prompt_rx.try_recv() else {
+                return changed;
+            };
+            let shown = Instant::now();
+            let deadline = shown + handler.timeout();
+            child_approvals::yield_to_root(app);
+            app.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
+                call,
+                cwd: Some(app.project_root().to_owned()),
+                justification: Some(justification.to_owned()),
+                risk: None,
+                origin: None,
+                remember_rule: None,
+                deadline,
+                reason_input_enabled: false,
+            }));
+            if self.seen.len() == MAX_RECENT_SESSION_PROPOSALS {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(proposal.id.clone());
+            self.pending = Some(Pending {
+                shown,
+                deadline,
+                prompt,
+                handler: local_handler,
+                context,
+                store,
+                principal,
+                proposal_id: proposal.id,
+            });
+            return true;
         }
-        if self.last_read.is_some_and(|at| at.elapsed() < OBSERVE_INTERVAL) {
+        if self
+            .last_read
+            .is_some_and(|at| at.elapsed() < OBSERVE_INTERVAL)
+        {
             return changed;
         }
         let ctx = runtime.op_context(
@@ -342,6 +409,27 @@ impl StartState {
 
 fn launch_result(result: Result<Result<(), String>, tokio::task::JoinError>) -> Result<(), String> {
     result.map_err(|error| error.to_string())?
+}
+
+pub(super) fn plan_review_context(app: &ChatApp, session: &AgentSession) -> Option<OpContext> {
+    let runtime = local_runtime(app)?;
+    let sandbox = session.sandbox_for_mode(InteractionMode::Work)?;
+    let spawn = session.spawn_context()?;
+    if !sandbox.permissions().contains(Permission::ExecuteProcess)
+        || !matches!(
+            &spawn.approval_actor,
+            Some(actor @ ApprovalActor::Operator { .. })
+                if Some(actor) == runtime.principal().approval_actor().as_ref()
+        )
+    {
+        return None;
+    }
+    Some(runtime.op_context(
+        ServiceSurface::ModelTool,
+        session.id().clone(),
+        TurnId::new(),
+        sandbox,
+    ))
 }
 
 fn local_runtime(app: &ChatApp) -> Option<&harw_runtime::RuntimeAssembly> {

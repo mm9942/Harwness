@@ -1183,6 +1183,7 @@ pub struct ChatApp {
     /// [`crate::plan_dialog`], `app/plan_mode.rs`). Ein offenes Fenster fängt
     /// jede Eingabe ab.
     pub(crate) plan_ui: crate::plan_dialog::PlanUi,
+    plan_work_driver: plan_mode::PlanWorkDriverState,
     /// Vorgemerktes Ziel des Shift+Tab-Zyklus, solange ein Turn läuft (Plan
     /// Schritt 5, AP W5-05: der Wechsel gilt erst an der nächsten Turn-Grenze).
     pending_permission_stage: Option<PermissionCycleStage>,
@@ -3539,6 +3540,7 @@ pub(crate) async fn run_loop(
         // `TuiError::Io` bleibt fatal und propagiert weiterhin nach
         // oben, da er einen nicht behebbaren Terminalfehler anzeigt.
         let turn_images = if _automatic { Vec::new() } else { app.images.take() };
+        let review_work_driver = work_driver_start.has_launcher();
         let turn_result = run_turn_streaming(
             guard,
             app,
@@ -3553,6 +3555,7 @@ pub(crate) async fn run_loop(
             tui_rx,
             turn_event_rx,
             &mut turn_state,
+            review_work_driver,
         )
         .await;
         if turn_result.is_ok() {
@@ -3570,6 +3573,15 @@ pub(crate) async fn run_loop(
             // Plan R9, Teil F: harw endet sofort — laufende Jobs ablösen.
             jobs_glue::detach_for_exit(app);
             return Ok(TuiRunOutcome::Quit);
+        }
+
+        if let Some((review_context, proposal)) =
+            plan_mode::settle_work_driver(app, matches!(&turn_result, Ok(true)))
+        {
+            if app.apply_pending_controller_state(gateway.session_mut()) {
+                persist_gateway_state(gateway).await?;
+            }
+            work_driver_start.queue_reviewed(review_context, proposal);
         }
 
         if let Err(error) = turn_result {
@@ -3744,7 +3756,8 @@ async fn run_turn_streaming(
     tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
     turn_state: &mut TurnEventState,
-) -> Result<(), TuiError> {
+    review_work_driver: bool,
+) -> Result<bool, TuiError> {
     // Apply any pending controller mutations (e.g. from `/effort`, `/model` or
     // `/mode`) to the live session before starting the turn. This is the safe
     // turn boundary: the previous turn has completed and the new one has not
@@ -3753,6 +3766,9 @@ async fn run_turn_streaming(
     // See harw-tui Design §session_controller — apply_to_session, AP W5-05.
     if app.apply_pending_controller_state(gateway.session_mut()) {
         persist_gateway_state(gateway).await?;
+    }
+    if review_work_driver {
+        plan_mode::enable_work_driver_review(app, gateway.session_mut());
     }
     // Runde 5, Teil L: Gesprächsstand für `/btw` während dieses Turns (die
     // Sitzung ist danach bis zum Turn-Ende ausgeliehen).
@@ -3864,7 +3880,7 @@ async fn run_turn_streaming(
     app.cancel_requested_at = None;
     app.queue_kept_at = None;
 
-    let reply = reply?;
+    let (reply, completed) = reply?;
 
     // Auto-Compact läuft jetzt in harw-core selbst (Turn-Loop nach
     // Runden/Turns), gesteuert über `AgentSession::auto_compact()`. Die TUI
@@ -3878,7 +3894,7 @@ async fn run_turn_streaming(
     if let Some(reply) = reply {
         reveal_reply(guard, app, &reply).await?;
     }
-    Ok(())
+    Ok(completed)
 }
 
 /// Maximale Wartezeit nach einem Rate-Limit in Sekunden, die automatisch
@@ -4007,7 +4023,7 @@ async fn drive_turn_animated(
     tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
     turn_state: &mut TurnEventState,
-) -> Result<Option<String>, TuiError> {
+) -> Result<(Option<String>, bool), TuiError> {
     // Einmal zeichnen, damit der Spinner sofort erscheint.
     draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
 
@@ -4059,7 +4075,7 @@ async fn drive_turn_animated(
                     // Runde 5, Teil F: `plan.exit`, `plan.enter` und `ask_user`
                     // fragen während des laufenden Turns im eigenen Fenster.
                     maybe_plan = app.plan_ui.recv(), if app.plan_ui.is_listening() => {
-                        if plan_mode::accept_request(app, maybe_plan) {
+                        if plan_mode::accept_request(app, maybe_plan).await {
                             draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
                         }
                     }
@@ -4279,10 +4295,13 @@ async fn drive_turn_animated(
             Err(CoreError::Model(ModelError::RateLimited {
                 retry_after_secs, ..
             })) => {
-                return Ok(Some(format!(
-                    "⏱ Rate limit — provider busy; retry in {}s ({} attempts used)",
-                    retry_after_secs, attempt
-                )));
+                return Ok((
+                    Some(format!(
+                        "⏱ Rate limit — provider busy; retry in {}s ({} attempts used)",
+                        retry_after_secs, attempt
+                    )),
+                    false,
+                ));
             }
             // Kein Rate-Limit: normaler Fehler oder Erfolg.
             other => break other.map_err(|error| TuiError::Core(error.to_string()))?,
@@ -4293,7 +4312,9 @@ async fn drive_turn_animated(
     // in `outcome` und werden hier gemeinsam abgearbeitet. `drive_to_completion`
     // liefert immer `Completed`; jede Pause wird entweder beantwortet oder zum
     // typisierten Fehler.
-    if !matches!(outcome, TurnOutcome::Completed) {
+    let completed = if matches!(outcome, TurnOutcome::Completed) {
+        true
+    } else {
         drive_pauses_to_completion(
             guard,
             app,
@@ -4307,8 +4328,8 @@ async fn drive_turn_animated(
             turn_event_rx,
             turn_state,
         )
-        .await?;
-    }
+        .await?
+    };
 
     // Runde 5, Teil B: nach Turn-Ende bleibt kein sudo-Fenster offen.
     // Runde 5, Teil K: außer ein Hintergrund-Agent läuft weiter (dann
@@ -4344,7 +4365,7 @@ async fn drive_turn_animated(
     if let Some(reply) = &reply {
         turn_state.last_revealed_reply = Some(reply.clone());
     }
-    Ok(reply)
+    Ok((reply, completed))
 }
 
 /// Wählt die zu enthüllende Turn-Antwort aus den Items, die seit `since_len`
@@ -5195,7 +5216,7 @@ async fn drive_pauses_to_completion(
     tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
     turn_state: &mut TurnEventState,
-) -> Result<(), TuiError> {
+) -> Result<bool, TuiError> {
     // Bedingung 4: `None` ist zulässig und beantwortet jeden Handoff mit einem
     // Fehlerergebnis — der Eltern-Turn endet trotzdem regulär.
     let spawner = app.managed_spawner().map(Arc::clone);
@@ -5260,7 +5281,7 @@ async fn drive_pauses_to_completion(
                     app.pending_host_permit_dialog = None;
                     draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
                 }
-                return Ok(());
+                return Ok(matches!(finished, TurnOutcome::Completed));
             }
             maybe_prompt = approvals.recv(), if approvals_open => {
                 match maybe_prompt {
@@ -5317,7 +5338,7 @@ async fn drive_pauses_to_completion(
             }
             // Runde 5, Teil F: Plan-Fenster auch während einer Pause.
             maybe_plan = app.plan_ui.recv(), if app.plan_ui.is_listening() => {
-                if plan_mode::accept_request(app, maybe_plan) {
+                if plan_mode::accept_request(app, maybe_plan).await {
                     draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
                 }
             }

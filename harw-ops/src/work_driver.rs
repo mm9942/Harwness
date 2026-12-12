@@ -97,11 +97,11 @@ use harw_job_runtime::{
 };
 use harw_macros::operation;
 use harw_operations::{OpContext, OpError, OpOutput};
-use harw_plan::{PathOrSymbol, Plan, PlanNode, PlanNodeKind, PlanNodeStatus, TaskId};
 use harw_plan::error::PlanError;
 use harw_plan::goal::{GoalStatus, GoalStore};
 use harw_plan::store::PlanStore;
 use harw_plan::tenant_scope::{ScopedGoalStore, ScopedPlanStore};
+use harw_plan::{PathOrSymbol, Plan, PlanNode, PlanNodeKind, PlanNodeStatus, TaskId, VerificationStep};
 use harw_plan_bridge::{JudgeVerdict, OpContextPlanExt, VerificationState, WorkerState};
 use harw_session_store::{CancelRequest, JobListQuery, JobStore, SessionStoreError};
 use harw_types::{ApprovalActor, Principal, PrincipalKind, TenantId};
@@ -260,6 +260,9 @@ pub struct WorkDriverEnqueueArgs {
     /// Mutually exclusive with `goal_id`, `expected_goal_revision` and `plan_id`.
     #[serde(default)]
     pub plan_target: Option<WorkDriverPlanTarget>,
+    /// Full typed snapshot reviewed in a local Plan exit dialog.
+    #[serde(default)]
+    pub reviewed_plan_digest: Option<harw_types::ContentDigest>,
     /// If supplied, start only the goal revision shown during approval.
     #[serde(default)]
     pub expected_goal_revision: Option<u64>,
@@ -334,7 +337,10 @@ impl harw_operations::OpArgsSchema for WorkDriverEnqueueArgs {
             "Unbound current plan to drive without a goal. Supply its exact approved revision. Do not mix with goal_id, expected_goal_revision or plan_id.",
             vec![
                 ("plan_id", string_schema("Id of the unbound current plan.")),
-                ("plan_revision", integer_schema("Exact plan revision shown during approval.")),
+                (
+                    "plan_revision",
+                    integer_schema("Exact plan revision shown during approval."),
+                ),
             ],
             &["plan_id", "plan_revision"],
         );
@@ -343,6 +349,10 @@ impl harw_operations::OpArgsSchema for WorkDriverEnqueueArgs {
             vec![
                 ("goal_id", string_schema("Id of the active goal to drive.")),
                 ("plan_target", plan_target),
+                (
+                    "reviewed_plan_digest",
+                    string_schema("Exact typed snapshot digest of the reviewed independent plan."),
+                ),
                 (
                     "expected_goal_revision",
                     integer_schema("Exact goal revision shown during approval."),
@@ -1188,7 +1198,7 @@ async fn work_driver_enqueue(
         )
     })?;
 
-    let spec = narrow_spec(&caller.spec, &args.overrides.unwrap_or_default())?;
+    let spec = narrow_spec(&caller.spec, &args.overrides.clone().unwrap_or_default())?;
 
     let jobs = ctx
         .service::<Arc<JobStore>>()
@@ -1200,13 +1210,20 @@ async fn work_driver_enqueue(
         ))
     })?;
     let principal = crate::plan::require_principal(ctx)?;
-    if let Some(target) = args.plan_target {
-        if args.goal_id.is_some() || args.expected_goal_revision.is_some() || args.plan_id.is_some() {
+    if let Some(target) = args.plan_target.clone() {
+        if args.goal_id.is_some() || args.expected_goal_revision.is_some() || args.plan_id.is_some()
+        {
             return Err(OpError::InvalidArguments(
-                "plan_target cannot be combined with goal_id, expected_goal_revision or plan_id".to_owned(),
+                "plan_target cannot be combined with goal_id, expected_goal_revision or plan_id"
+                    .to_owned(),
             ));
         }
-        return admit_plan_only(ctx, jobs, caller, principal, spec, target, args.frozen_scope);
+        return admit_plan_only(ctx, jobs, caller, principal, spec, target, &args);
+    }
+    if args.reviewed_plan_digest.is_some() {
+        return Err(OpError::InvalidArguments(
+            "reviewed_plan_digest requires plan_target".to_owned(),
+        ));
     }
     let goal_id = args
         .goal_id
@@ -1412,10 +1429,12 @@ fn admit_plan_only(
     principal: &Principal,
     spec: WorkDriverSpec,
     mut target: WorkDriverPlanTarget,
-    frozen_scope: Option<FrozenPlanScope>,
+    args: &WorkDriverEnqueueArgs,
 ) -> Result<OpOutput, OpError> {
-    target.plan_id = crate::plan::parse_plan_id(target.plan_id.trim())?.as_str().to_owned();
-    let frozen_scope = frozen_scope.ok_or_else(|| {
+    target.plan_id = crate::plan::parse_plan_id(target.plan_id.trim())?
+        .as_str()
+        .to_owned();
+    let frozen_scope = args.frozen_scope.clone().ok_or_else(|| {
         OpError::InvalidArguments(
             "plan_target requires frozen_scope for the approved plan revision".to_owned(),
         )
@@ -1448,10 +1467,20 @@ fn admit_plan_only(
             "selected plan already has an active WorkDriver run".to_owned(),
         ));
     }
+    let admitted_plan = AdmittedPlanBaseline::capture(&plan)
+        .map_err(|error| OpError::Execution(format!("plan baseline: {error}")))?;
+    if args
+        .reviewed_plan_digest
+        .as_ref()
+        .is_some_and(|digest| digest != &admitted_plan.snapshot_digest)
+    {
+        return Err(OpError::InvalidArguments(
+            "selected plan snapshot changed after review".to_owned(),
+        ));
+    }
     let input = WorkDriverPlanJobInput {
         schema_version: WORK_DRIVER_INPUT_SCHEMA_VERSION,
-        admitted_plan: AdmittedPlanBaseline::capture(&plan)
-            .map_err(|error| OpError::Execution(format!("plan baseline: {error}")))?,
+        admitted_plan,
         target,
         frozen_scope,
         orchestrator_role: caller.role.clone(),
@@ -1639,16 +1668,35 @@ fn proposed_goal_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDr
     }))
 }
 
-fn proposed_plan_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDriverProposal>, OpError> {
-    let Some(plans) = ctx.plan_store() else { return Ok(None) };
-    let plans = ScopedPlanStore::new(plans.as_ref(), ctx.tenant().cloned());
-    let plan = match plans.current() {
-        Ok(plan) => plan,
-        Err(PlanError::PlanNotFound) => return Ok(None),
-        Err(error) => return Err(OpError::Execution(format!("plan store: {error}"))),
+fn proposed_plan_start(
+    ctx: &OpContext,
+    jobs: &JobStore,
+) -> Result<Option<WorkDriverProposal>, OpError> {
+    Ok(current_plan_for_start(ctx)?
+        .map(|plan| plan_start_for_snapshot(ctx, jobs, &plan))
+        .transpose()?
+        .flatten())
+}
+
+fn current_plan_for_start(ctx: &OpContext) -> Result<Option<Plan>, OpError> {
+    let Some(plans) = ctx.plan_store() else {
+        return Ok(None);
     };
-    if !plan_is_unbound(ctx, &plan)?
-        || !plan_has_authorized_work(ctx, &plan)
+    let plans = ScopedPlanStore::new(plans.as_ref(), ctx.tenant().cloned());
+    match plans.current() {
+        Ok(plan) => Ok(Some(plan)),
+        Err(PlanError::PlanNotFound) => Ok(None),
+        Err(error) => Err(OpError::Execution(format!("plan store: {error}"))),
+    }
+}
+
+fn plan_start_for_snapshot(
+    ctx: &OpContext,
+    jobs: &JobStore,
+    plan: &Plan,
+) -> Result<Option<WorkDriverProposal>, OpError> {
+    if !plan_is_unbound(ctx, plan)?
+        || !plan_has_authorized_work(ctx, plan)
         || active_run_for_plan(ctx, jobs, plan.id.as_str(), false)?.is_some()
     {
         return Ok(None);
@@ -1673,6 +1721,84 @@ fn proposed_plan_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDr
     Ok(Some(WorkDriverProposal {
         id,
         arguments: serde_json::json!({ "plan_target": target, "frozen_scope": scope }),
+    }))
+}
+
+/// Exact executable plan preview for a local operator reviewing `plan.exit`.
+pub struct WorkDriverPlanReview {
+    /// Deterministic job identity shared with automatic discovery.
+    pub work_id: WorkId,
+    /// Digest of the full typed snapshot.
+    pub graph_digest: harw_types::ContentDigest,
+    /// Execution scope shown in the operator dialog.
+    pub graph_review: String,
+}
+
+/// Resolves only the requested current graph in the trusted root's Work scope.
+///
+/// # Errors
+/// Returns plan or job storage errors and invalid operator context.
+pub fn review_plan_start(
+    ctx: &OpContext,
+    plan_id: &str,
+    plan_revision: u64,
+) -> Result<Option<WorkDriverPlanReview>, OpError> {
+    let Some(caller) = ctx.service::<Arc<WorkDriverCaller>>() else {
+        return Ok(None);
+    };
+    if !ctx.plan_config().is_some_and(|config| config.require_enabled().is_ok()) {
+        return Ok(None);
+    }
+    let principal = crate::plan::require_principal(ctx)?;
+    if principal.kind() != PrincipalKind::Human
+        || principal.tier() < harw_types::PermissionTier::Operator
+    {
+        return Ok(None);
+    }
+    let Some(jobs) = ctx.service::<Arc<JobStore>>() else {
+        return Ok(None);
+    };
+    let Some(plan) = current_plan_for_start(ctx)? else {
+        return Ok(None);
+    };
+    if plan.id.as_str() != plan_id || plan.revision.value() != plan_revision {
+        return Ok(None);
+    }
+    let Some(proposal) = plan_start_for_snapshot(ctx, jobs, &plan)? else {
+        return Ok(None);
+    };
+    let baseline = AdmittedPlanBaseline::capture(&plan)
+        .map_err(|error| OpError::Execution(format!("plan baseline: {error}")))?;
+    let mut graph_review = crate::plan_catalog::render_confirm_markdown(&plan, None);
+    if !caller.spec.verify.is_empty() {
+        graph_review.push_str("\n## WorkDriver verification commands\n\n");
+        for command in &caller.spec.verify {
+            graph_review.push_str(&format!("- {command}\n"));
+        }
+    }
+    for node in &plan.nodes {
+        if !node.forbidden_scope.is_empty() {
+            let paths = node.forbidden_scope.iter().map(PathOrSymbol::as_str).collect::<Vec<_>>();
+            graph_review.push_str(&format!("\n- {} · Forbidden: {}\n", node.id, paths.join(", ")));
+        }
+        for criterion in &node.acceptance_criteria {
+            for step in &criterion.verification {
+                match step {
+                    VerificationStep::Command { cmd, expect_exit } => {
+                        graph_review.push_str(&format!("\n- {} · Run {cmd} (exit {expect_exit})\n", node.id));
+                    }
+                    VerificationStep::Artifact { path } => {
+                        graph_review.push_str(&format!("\n- {} · Verify artifact {path}\n", node.id));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(Some(WorkDriverPlanReview {
+        work_id: proposal.id,
+        graph_digest: baseline.snapshot_digest,
+        graph_review,
     }))
 }
 

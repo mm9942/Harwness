@@ -21,18 +21,21 @@
 //! Leerlauf, `/plan edit` ist nicht busy-sicher).
 
 use std::path::Path;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, EnableMouseCapture};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use harw_core::InteractionMode;
+use harw_core::{AgentSession, InteractionMode};
 use harw_extension_api::approval_mode::ApprovalMode;
-use harw_operations::SessionController;
+use harw_operations::{OpContext, SessionController};
+use harw_ops::work_driver::{WorkDriverProposal, review_plan_start};
 use harw_tool_plan::{PlanSession, PlanUiReceiver, PlanUiRequest};
 
 use super::{ChatApp, PermissionCycleStage, Role, TerminalGuard};
 use crate::plan_dialog::{
-    PlanCommand, PlanCommandEffect, PlanDialogAction, PlanUi, run_plan_command,
+    PlanCommand, PlanCommandEffect, PlanDialogAction, PlanUi, PlanWorkDriverChoice,
+    run_plan_command,
 };
 use crate::tui_event::TuiEvent;
 
@@ -108,11 +111,39 @@ impl ChatApp {
 ///
 /// # Rückgabe
 /// `true`, wenn neu gezeichnet werden soll.
-pub(crate) fn accept_request(app: &mut ChatApp, maybe_request: Option<PlanUiRequest>) -> bool {
+pub(crate) async fn accept_request(
+    app: &mut ChatApp,
+    maybe_request: Option<PlanUiRequest>,
+) -> bool {
     match maybe_request {
         Some(request) => {
             tracing::info!("tui.plan_mode.request_shown");
-            app.plan_ui.accept(request, Instant::now());
+            let review = match (&request, &app.plan_work_driver.context) {
+                (PlanUiRequest::ExitPlan(prompt), Some(context))
+                    if app.plan_work_driver.selected.is_none() =>
+                {
+                    if let Some(target) = prompt.work_driver_target().cloned() {
+                        let context = Arc::clone(context);
+                        let task = tokio::task::spawn_blocking(move || {
+                            review_plan_start(&context, &target.plan_id, target.plan_revision.get())
+                        });
+                        match tokio::time::timeout(Duration::from_millis(750), task).await {
+                            Ok(Ok(Ok(review))) => review,
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let choice = review.map(|review| PlanWorkDriverChoice {
+                work_id: review.work_id,
+                graph_digest: review.graph_digest,
+                graph_review: review.graph_review,
+            });
+            app.plan_ui
+                .accept_with_work_driver(request, Instant::now(), choice);
             true
         }
         None => {
@@ -121,6 +152,37 @@ pub(crate) fn accept_request(app: &mut ChatApp, maybe_request: Option<PlanUiRequ
             false
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct PlanWorkDriverState {
+    context: Option<Arc<OpContext>>,
+    selected: Option<WorkDriverProposal>,
+}
+
+pub(super) fn enable_work_driver_review(app: &mut ChatApp, session: &AgentSession) {
+    if session.mode() == InteractionMode::Plan {
+        app.plan_work_driver.context =
+            super::work_driver_start::plan_review_context(app, session).map(Arc::new);
+    }
+}
+
+pub(super) fn settle_work_driver(
+    app: &mut ChatApp,
+    completed: bool,
+) -> Option<(Arc<OpContext>, WorkDriverProposal)> {
+    let state = std::mem::take(&mut app.plan_work_driver);
+    let selected = state.selected?;
+    let context = state.context?;
+    if !completed || app.active_mode != InteractionMode::Plan {
+        app.push_line(
+            Role::System,
+            "Plan review ended before WorkDriver approval.",
+        );
+        return None;
+    }
+    app.leave_plan_for_work(ApprovalMode::AlwaysAsk);
+    Some((context, selected))
 }
 
 /// Leitet ein Eingabeereignis an das offene Plan-Fenster (die Einbindung
@@ -165,6 +227,34 @@ fn apply_action(app: &mut ChatApp, action: PlanDialogAction) {
             Role::System,
             "Plan nicht freigegeben — deine Rückmeldung ging an den Agenten, der Plan-Modus bleibt.",
         ),
+        PlanDialogAction::StartWorkDriver {
+            display_path,
+            target,
+            work_id,
+            graph_digest,
+            markdown_digest,
+        } => {
+            if app.plan_work_driver.context.is_some() && app.plan_work_driver.selected.is_none() {
+                app.plan_work_driver.selected = Some(WorkDriverProposal {
+                    id: work_id,
+                    arguments: serde_json::json!({
+                        "plan_target": {
+                            "plan_id": target.plan_id,
+                            "plan_revision": target.plan_revision,
+                        },
+                        "reviewed_plan_digest": graph_digest,
+                        "frozen_scope": {
+                            "plan_revision": target.plan_revision,
+                            "scope_summary": format!("Reviewed Markdown digest: {markdown_digest}"),
+                        },
+                    }),
+                });
+                app.push_line(
+                    Role::System,
+                    format!("Plan {display_path} reviewed. WorkDriver approval follows at turn end."),
+                );
+            }
+        }
         PlanDialogAction::EnterPlan => {
             app.enter_plan_stage();
             app.push_line(
