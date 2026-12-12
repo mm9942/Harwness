@@ -43,6 +43,22 @@ pub(crate) struct SignedHubObserverCheckpoint {
     pub(crate) signature: Vec<u8>,
 }
 
+impl SignedHubObserverCheckpoint {
+    /// Verify the selected destination before it can even be dialed. A
+    /// valid observer signature alone cannot advance the independent floor.
+    pub(super) fn verified_target(
+        &self,
+        scope: &HubObserverScope,
+        key: &[u8],
+        history: &VerifiedHubClientHistory,
+    ) -> Result<Digest> {
+        let authority = observer_authority(scope, key)?;
+        let digest = verify_signed(scope, &authority, self)?;
+        history.matches_latest(scope, &self.checkpoint).map_err(|_| STALE)?;
+        Ok(digest)
+    }
+}
+
 enum LockMode {
     Create,
     Existing,
