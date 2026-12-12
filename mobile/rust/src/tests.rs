@@ -348,7 +348,16 @@ async fn wait_for(
     id: &str,
     ready: impl Fn(&SessionSnapshot) -> bool,
 ) -> TestResult<SessionSnapshot> {
-    Ok(tokio::time::timeout(WAIT, async {
+    wait_for_within(core, id, WAIT, ready).await
+}
+
+async fn wait_for_within(
+    core: &MobileCore,
+    id: &str,
+    limit: Duration,
+    ready: impl Fn(&SessionSnapshot) -> bool,
+) -> TestResult<SessionSnapshot> {
+    Ok(tokio::time::timeout(limit, async {
         loop {
             let snapshot = core.snapshot(id.to_owned())?;
             if ready(&snapshot) {
@@ -545,11 +554,71 @@ async fn pending_approval_is_visible_but_phone_without_grant_cannot_resolve_it()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reopening_waiting_chat_replays_request_without_reconnecting_other_chat() -> TestResult {
     let fixture = HostFixture::start_with_approval(true).await?;
+    fixture.core.connect(fixture.profile.clone())?;
+    exercise_waiting_chat_replay(&fixture, WAIT).await
+}
+
+#[cfg(feature = "live-onion-approvals")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires live Tor and creates an ephemeral Onion test service"]
+async fn live_onion_waiting_chat_replays_request_without_reconnecting_other_chat() -> TestResult {
+    use harw_onion::{OnionServer, OnionServerConfig};
+
+    const NETWORK: Duration = Duration::from_secs(180);
+    const ATTACHMENT: Duration = Duration::from_secs(30);
+
+    let fixture = HostFixture::start_with_approval(true).await?;
+    tokio::time::timeout(WAIT, async {
+        while fixture.host.listener_enabled("node") != Some(true) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let root = fixture.dir.path();
+    let intake = fixture.intake.clone();
+    let server = OnionServer::launch_verified(
+        OnionServerConfig::new(root.join("service-state"), root.join("service-cache")),
+        |_| {},
+        move |stream| {
+            let intake = intake.clone();
+            async move {
+                let _ = intake.serve_onion(stream, ATTACHMENT).await;
+            }
+        },
+    )
+    .await?;
+
+    let result = async {
+        if !server.wait_reachable(NETWORK).await {
+            return Err("approval fixture Onion service did not publish".into());
+        }
+        let core = &fixture.core;
+        core.set_tor_directories(
+            root.join("client-state").to_string_lossy().into_owned(),
+            root.join("client-cache").to_string_lossy().into_owned(),
+        )?;
+        let mut profile = fixture.profile.clone();
+        profile.endpoint.clear();
+        profile.onion = Some(server.locator().to_string());
+        core.set_profile_route_preference(profile.clone(), RoutePreference::Onion)?;
+        core.connect(profile)?;
+        assert_eq!(core.status().route, Some(ConnectionRoute::Onion));
+        exercise_waiting_chat_replay(&fixture, ATTACHMENT).await?;
+        assert_eq!(core.status().route, Some(ConnectionRoute::Onion));
+        Ok(())
+    }
+    .await;
+
+    fixture.core.disconnect();
+    server.stop_and_join().await;
+    result
+}
+
+async fn exercise_waiting_chat_replay(fixture: &HostFixture, limit: Duration) -> TestResult {
     let core = &fixture.core;
-    core.connect(fixture.profile.clone())?;
     let other = core.create_session(None)?.session_id;
     core.open_session(other.clone())?;
-    let other_visit = wait_for(core, &other, |view| view.online)
+    let other_visit = wait_for_within(core, &other, limit, |view| view.online)
         .await?
         .approval_visit
         .ok_or("other chat visit")?;
@@ -564,7 +633,7 @@ async fn reopening_waiting_chat_replays_request_without_reconnecting_other_chat(
     ] {
         let id = core.create_session(None)?.session_id;
         core.open_session(id.clone())?;
-        let head = wait_for(core, &id, |view| view.can_submit)
+        let head = wait_for_within(core, &id, limit, |view| view.can_submit)
             .await?
             .head
             .ok_or("session head")?;
@@ -574,7 +643,7 @@ async fn reopening_waiting_chat_replays_request_without_reconnecting_other_chat(
         );
         let waiting =
             |view: &SessionSnapshot| view.online && view.can_approve && !view.approvals.is_empty();
-        let first = wait_for(core, &id, waiting).await?;
+        let first = wait_for_within(core, &id, limit, waiting).await?;
         let request = first.approvals.first().ok_or("pending request")?;
         assert_eq!(request.is_question, reply.is_some());
         let first_visit = first.approval_visit.ok_or("initial request visit")?;
@@ -584,7 +653,7 @@ async fn reopening_waiting_chat_replays_request_without_reconnecting_other_chat(
 
         core.detach_session(id.clone())?;
         core.open_session(id.clone())?;
-        let replayed = wait_for(core, &id, waiting).await?;
+        let replayed = wait_for_within(core, &id, limit, waiting).await?;
         assert_eq!(replayed.approvals.len(), 1);
         let replayed_request = &replayed.approvals[0];
         assert_eq!(replayed_request.id, request.id);
@@ -603,11 +672,38 @@ async fn reopening_waiting_chat_replays_request_without_reconnecting_other_chat(
             1
         );
 
+        // Run an actual turn on the sibling chat while this request is
+        // still parked. The unchanged view token below also checks that the
+        // sibling did not reconnect across replay or resolution.
+        let other_head = wait_for_within(core, &other, limit, |view| view.can_submit)
+            .await?
+            .head
+            .ok_or("other chat head")?;
+        let probe = format!("other chat during {prompt}");
+        let expected = format!("Reply to {probe}");
+        assert_eq!(
+            core.submit(other.clone(), probe, other_head, format!("other-{prompt}"))?
+                .outcome,
+            SubmitOutcome::Accepted
+        );
+        let other_view = wait_for_within(core, &other, limit, |view| {
+            view.online && view.transcript.iter().any(|entry| entry.text == expected)
+        })
+        .await?;
+        assert_eq!(
+            other_view.approval_visit.as_deref(),
+            Some(other_visit.as_str())
+        );
+        assert_eq!(
+            fixture.driver.approvals.pending(&SessionId::try_from_str(id.as_str())?)?.len(),
+            1
+        );
+
         let current = core.pin_approval_authorization_for_visit(
             id.clone(), request.id.clone(), decision, reply, new_visit,
         )?;
         assert_eq!(core.respond_pinned_approval(current)?.outcome, ApprovalOutcome::Resolved);
-        wait_for(core, &id, |view| view.online && view.approvals.is_empty()).await?;
+        wait_for_within(core, &id, limit, |view| view.online && view.approvals.is_empty()).await?;
         assert_eq!(core.status().phase, ConnectionPhase::Connected);
         let unaffected = core.snapshot(other.clone())?;
         assert!(unaffected.online);
