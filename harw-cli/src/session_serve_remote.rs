@@ -248,6 +248,9 @@ pub struct RemoteServeConfig {
     /// The launcher must have selected the actual Onion inlet for owner proof.
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pub(crate) owner_onion_ingress: bool,
+    /// Fingerprint of the actual startup-verified managed Client authority.
+    #[cfg(all(target_os = "linux", feature = "onion", feature = "direct-owner-placement"))]
+    pub(crate) owner_observer_client_authority: Option<[u8; 32]>,
     #[cfg(test)]
     injected_peer_trust: bool,
 }
@@ -429,6 +432,8 @@ impl RemoteServeConfig {
             agent_tools: None,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_onion_ingress: false,
+            #[cfg(all(target_os = "linux", feature = "onion", feature = "direct-owner-placement"))]
+            owner_observer_client_authority: None,
             #[cfg(test)]
             injected_peer_trust: false,
         }
@@ -1099,6 +1104,8 @@ async fn start_remote_composed(
         .filter(|_| config.direct_owner_placement)
         .map(|instance| owner_placement::ConfiguredPlacementAuthority::open(
             &remote_dir, local.clone(), Arc::clone(&pins), &instance.0, addr, config.owner_onion_ingress,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            config.owner_observer_client_authority,
         ))
         .transpose()?;
     let (host_dir, sessions_root) = if config.private_remote_writer {
@@ -1354,6 +1361,12 @@ async fn start_remote_composed(
                 pending_owner_reporter = authority.reporter(Arc::clone(&pin));
                 host.install_direct_owner_placement_authority(Arc::new(authority))
                     .map_err(|_| "could not mount the pinned direct owner placement authority".to_owned())?;
+                #[cfg(all(target_os = "linux", feature = "onion"))]
+                let node_listener = if proof.has_observer_successor() {
+                    node_listener.with_hub_successor_proof(proof.clone())
+                } else {
+                    node_listener
+                };
                 node_listener
                     .with_owner_observe_proof(proof, selected_ingress)
                     .with_direct_owner_status(pin)

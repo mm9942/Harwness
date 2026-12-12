@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use crate::onion_rollover::PrivateDirectory;
 
 const AUTHORITY_KEY_BYTES: usize = 2592;
-const RECORD_LIMIT: u64 = 16 * 1024;
+// JSON can use four bytes per signature byte, including its delimiter.
+pub(super) const RECORD_LIMIT: u64 = 24 * 1024;
 const LOCK: &str = "observer-floor.lock";
 const RECORD: &str = "observer-floor-v1.json";
 const STORAGE: &str = "Hub observer retained floor is unavailable or invalid";
@@ -381,6 +382,17 @@ mod tests {
         fn id(&self, signed: &SignedHubObserverCheckpoint) -> TestResult<Digest> {
             signed.checkpoint.commitment(&self.scope).map_err(ctx("checkpoint id"))
         }
+    }
+
+    #[test]
+    fn hub_observer_floor_bound_fits_largest_json_signature() -> TestResult {
+        let fixture = Fixture::new()?;
+        let mut record = fixture.checkpoint(Some([u8::MAX; 32]))?;
+        record.signature.fill(u8::MAX);
+        record.checkpoint.owner_route.generation = u64::MAX;
+        let encoded = serde_json::to_vec(&record).map_err(ctx("serialize bounded floor"))?;
+        assert!(encoded.len() as u64 <= RECORD_LIMIT);
+        Ok(())
     }
 
     #[test]

@@ -567,6 +567,12 @@ pub async fn start_from_config(
     let verifier = Arc::new(TranscriptWrappedVerifier::new(peers));
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let rollover = crate::onion_rollover::ConfiguredRollover::load(&local.identity, verifier.as_ref())?;
+    #[cfg(all(target_os = "linux", feature = "onion", feature = "direct-owner-placement"))]
+    {
+        config.owner_observer_client_authority = rollover
+            .as_ref()
+            .map(crate::onion_rollover::ConfiguredRollover::client_observer_authority_fingerprint);
+    }
     #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
     let mut internal_probe = match internal_probe_config {
         Some(path) => {
