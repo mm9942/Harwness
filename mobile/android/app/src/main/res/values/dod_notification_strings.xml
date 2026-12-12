@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_notifications_app_muted">Android notifications for Harw are off. Check DoD for security alerts and requests.</string>
+    <plurals name="dod_notifications_channels_muted">
+        <item quantity="one">%d DoD notification channel is muted. Check DoD for related alerts.</item>
+        <item quantity="other">%d DoD notification channels are muted. Check DoD for related alerts.</item>
+    </plurals>
+</resources>

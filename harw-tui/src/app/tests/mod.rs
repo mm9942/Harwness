@@ -930,8 +930,8 @@ fn queue_shell_result_keeps_submission_separate_and_retains_exact_request() -> T
     let result = pending.first().ok_or(TestError::Missing("shell result"))?;
     assert_eq!(result.source(), &BackgroundSource::OperatorShell { request });
     assert!(result.body().contains("Exit 1"));
-    assert!(background_agents::take_auto_turn(&mut app).is_some());
-    assert!(background_agents::take_auto_turn(&mut app).is_none());
+    assert!(background_agents::take_auto_turn(&mut app));
+    assert!(!background_agents::take_auto_turn(&mut app));
     assert_eq!(background_agents::pending_notices(&app), pending);
     Ok(())
 }
@@ -1528,6 +1528,34 @@ fn ctrl_c_during_busy_after_window_expiry_does_not_hard_quit() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn provider_retry_countdown_replaces_thinking_in_active_viewport() -> TestResult {
+    let mut app = test_chat_app()?;
+    app.language = harw_config::UiLanguage::English;
+    let progress = ModelRetryProgress::default();
+    app.provider_retry = Some(progress.clone());
+    let mut spinner = Spinner::new();
+    spinner.start();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20))
+        .map_err(ctx("test terminal"))?;
+    let mut screen = || -> TestResult<String> {
+        terminal.draw(|frame| render_viewport(frame, &app, &spinner, None)).map_err(ctx("draw"))?;
+        Ok(terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect())
+    };
+
+    progress.observe(async {
+        let _wait = harw_core::model::begin_rate_limit_wait(Duration::from_secs(23));
+        let waiting = screen()?;
+        assert!(waiting.contains("Rate limited · Retry in "), "{waiting}");
+        assert!(!waiting.contains("thinking… · "), "{waiting}");
+        Ok::<(), TestError>(())
+    }).await?;
+    let thinking = screen()?;
+    assert!(!thinking.contains("Rate limited"), "{thinking}");
+    assert!(thinking.contains("thinking… · "), "{thinking}");
+    Ok(())
+}
+
 /// PL-97 C4b: die Statuszeile nennt nach dem ersten Ctrl+C die
 /// tatsächliche Wirkung — während eines Turns beendet der zweite Druck
 /// alles sofort (Not-Aus), im Leerlauf ohne Jobs nur die App.
@@ -1719,14 +1747,16 @@ fn absent_executable_policy_preserves_full_tui_session_visibility() -> TestResul
 }
 
 #[test]
-fn rate_limit_retry_does_not_append_the_user_message_again() -> TestResult {
-    let retry = rate_limit_retry_input();
-
-    assert!(
-        retry.user_text.is_none(),
-        "core already persisted the failed turn's user message"
+fn exhausted_rate_limit_notice_keeps_retry_after_beyond_the_old_120s_cap() {
+    let language = harw_config::UiLanguage::English;
+    assert_eq!(
+        rate_limit_notice(language, Some(1_500)),
+        "Rate limit reached. Try again after at least 1500s."
     );
-    Ok(())
+    assert_eq!(
+        rate_limit_notice(language, None),
+        "Rate limit reached. Try again later."
+    );
 }
 
 fn test_operations() -> Vec<Arc<dyn harw_operations::Operation>> {
@@ -4352,7 +4382,7 @@ async fn settings_panel_keeps_failed_save_and_committed_warning_visible_after_re
             app.language,
             app.runtime(),
             app.adapters(),
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             raw,
         )
@@ -4376,7 +4406,7 @@ async fn settings_panel_keeps_failed_save_and_committed_warning_visible_after_re
             app.language,
             app.runtime(),
             app.adapters(),
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             raw,
         )
@@ -4428,7 +4458,7 @@ async fn settings_changes_preserve_unrelated_session_stream_override() -> TestRe
             language,
             app.runtime(),
             app.adapters(),
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             command,
         )
@@ -5857,6 +5887,7 @@ fn portrait_reasoning_window_shrinks_to_three_rows_when_space_is_short() -> Test
                 &app,
                 Vec::new(),
                 render::BodyRows {
+                    top_rows: 0,
                     status_rows: 1,
                     input_height: 10,
                     history_min: 1,
@@ -6509,6 +6540,7 @@ fn a_dropped_card_row_releases_the_agents_focus() -> TestResult {
                     app,
                     Vec::new(),
                     render::BodyRows {
+                        top_rows: 0,
                         status_rows: 1,
                         input_height: 17,
                         history_min: 1,
@@ -6777,3 +6809,9 @@ fn modal_and_approval_dialogs_render_over_the_dock_not_inside_it_at_80x40() -> T
     );
     Ok(())
 }
+
+#[cfg(all(unix, feature = "onion-terminal"))]
+mod terminal_input;
+
+#[cfg(all(unix, feature = "onion-operator-command"))]
+mod pinned_commands;

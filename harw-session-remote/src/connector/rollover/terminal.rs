@@ -83,9 +83,7 @@ impl ManagedOnionRollover {
                 node: &enrollment.peer,
                 fingerprint: Some(enrollment.scope.transport_fingerprint),
             };
-            super::super::finish_terminal(client, peer, cancellation, |headers| {
-                crate::conn::matches_publication(headers, locator.generation())
-            })
+            super::super::finish_terminal(client, peer, Some(locator.generation()), cancellation)
             .await
             .map_err(RolloverError::from)
         };

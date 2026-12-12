@@ -2096,6 +2096,7 @@ fn test_agent_compiler_subcommands_parse() -> TestResult {
         output,
         target_triple,
         harw_src,
+        transport_profile,
     } = agent_action(&[
         "build",
         "evidence-critic",
@@ -2110,6 +2111,8 @@ fn test_agent_compiler_subcommands_parse() -> TestResult {
         "aarch64-unknown-linux-gnu",
         "--harw-src",
         "/src",
+        "--transport-profile",
+        "agent-outbound",
     ])?
     else {
         return Err(TestError::Unexpected("build".into()));
@@ -2121,6 +2124,10 @@ fn test_agent_compiler_subcommands_parse() -> TestResult {
     assert_eq!(output, Some(PathBuf::from("out")));
     assert_eq!(target_triple.as_deref(), Some("aarch64-unknown-linux-gnu"));
     assert_eq!(harw_src, Some(PathBuf::from("/src")));
+    assert_eq!(
+        transport_profile,
+        Some(harw_agent_artifact::TransportProfile::AgentOutbound)
+    );
     assert!(
         Cli::try_parse_from(["harw", "agent", "build", "x", "--native", "--artifact-only"])
             .is_err(),

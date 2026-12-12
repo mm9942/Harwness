@@ -274,7 +274,12 @@ pub fn load_config_embedded_with_agents(
 
     config.harness.active_agent_definition = Some(embedded.root_id().to_owned());
 
-    if let Some(models) = embedded.root_ir().models.as_ref() {
+    if let Some(models) = embedded
+        .root_ir()
+        .models
+        .as_ref()
+        .filter(|_| embedded.worker_model().is_none())
+    {
         if let Some(provider) = models.provider.clone() {
             config.harness.default_provider = Some(provider);
         }

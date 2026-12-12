@@ -180,6 +180,25 @@ impl ToolProvider for FsToolProvider {
         ]
     }
 
+    fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+        // Authored semantic help, never a slice of the human documentation.
+        // Keep every parameter description, including null/mode constraints.
+        let (mut spec, help) = match name.as_str() {
+            "fs.read" => (
+                fs_read_spec(),
+                "Reads workspace text with line numbers. Use one mode: line/limit (defaults 1/400, max 2000), tail (limit may cap it), or byte offset/max_bytes; unused arguments null. Use fs.grep to locate lines, doc.read_pdf for PDFs, fs.view_image for images. Requires ReadWorkspace.",
+            ),
+            "fs.list" => (
+                fs_list_spec(),
+                "Lists sorted workspace entries {name,kind,size} and a stopped limit when truncated. Listed symlinks are other; a symlink in path may leave the workspace only after approval. Requires ReadWorkspace.",
+            ),
+            _ => return None,
+        };
+        let ToolSpec::Function(function) = &mut spec;
+        function.description = help.to_owned();
+        Some(spec)
+    }
+
     /// Gibt den Executor für den angegebenen Tool-Namen zurück.
     ///
     /// # Arguments
@@ -610,6 +629,34 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
+
+    #[test]
+    fn authored_read_help_keeps_modes_and_exact_constraints_without_affecting_full_catalog()
+    -> TestResult {
+        let provider = FsToolProvider::new();
+        for name in ["fs.read", "fs.list"] {
+            let full = provider
+                .tools()
+                .into_iter()
+                .find(|spec| spec.name() == name)
+                .ok_or_else(|| TestError::Unexpected("missing full spec".into()))?;
+            let projected = provider
+                .model_tool_spec(&ToolName::new(name))
+                .ok_or_else(|| TestError::Unexpected("missing authored projection".into()))?;
+            harw_tools::model_schema::authored_model_spec(&full, projected.clone())
+                .map_err(ctx("same callable contract"))?;
+            let (ToolSpec::Function(full), ToolSpec::Function(projected)) = (full, projected);
+            assert!(projected.description.len() < full.description.len());
+            assert_eq!(projected.parameters, full.parameters);
+            assert!(projected.description.contains("Requires ReadWorkspace"));
+        }
+        assert!(
+            provider
+                .model_tool_spec(&ToolName::new("fs.write"))
+                .is_none()
+        );
+        Ok(())
+    }
 
     fn make_sandbox_with_permissions(
         root: &Path,

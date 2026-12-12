@@ -85,6 +85,16 @@ impl Daemon {
         Ok(Self { server, host })
     }
 
+    /// Mount the independently admitted local DoD session port.
+    #[must_use]
+    pub fn with_local_dod(
+        mut self,
+        service: Option<Arc<harw_session_host::dod_read::LocalDodService>>,
+    ) -> Self {
+        self.server = self.server.with_local_dod(service);
+        self
+    }
+
     /// The host being served (for in-process callers such as tests).
     #[must_use]
     pub fn host(&self) -> &SessionHost {

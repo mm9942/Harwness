@@ -294,6 +294,7 @@ dependencies = [
  "tor-guardmgr",
  "tor-hsclient",
  "tor-hscrypto",
+ "tor-hsservice",
  "tor-keymgr",
  "tor-linkspec",
  "tor-llcrypto",
@@ -2552,7 +2553,7 @@ version = "0.2.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe4fbac503b8d1f88e6676011885f34b7174f46e59956bba534ba83abded4df"
 dependencies = [
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -2674,6 +2675,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "growable-bloom-filter"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d174ccb4ba660d431329e7f0797870d0a4281e36353ec4b4a3c5eab6c2cfb6f1"
+dependencies = [
+ "serde",
+ "serde_bytes",
+ "serde_derive",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2766,14 +2779,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-cloud-files"
+version = "0.10.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "harw-protocol",
+ "harw-untrusted-text",
+ "hex",
+ "nix 0.31.3",
+ "rusqlite",
+ "rustix",
+ "rustix-linux-procfs",
+ "sha2 0.11.1",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "harw-cloud-gateway"
 version = "0.10.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
+ "harw-dod-encrypt",
  "harw-fsutil",
+ "harw-node-transport",
+ "harw-onion",
+ "harw-protocol",
+ "http",
+ "http-body-util",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tokio",
+ "tower-service",
  "tracing",
 ]
 
@@ -3010,6 +3050,7 @@ name = "harw-explorer"
 version = "0.10.0"
 dependencies = [
  "globset",
+ "harw-fsutil",
  "ignore",
  "infer",
  "serde",
@@ -3479,6 +3520,7 @@ dependencies = [
  "crc32fast",
  "crypt_guard",
  "flate2",
+ "harw-cloud-gateway",
  "harw-config",
  "harw-core",
  "harw-extension-api",
@@ -3503,6 +3545,7 @@ dependencies = [
  "harw-tailscale",
  "harw-types",
  "harw-vpn",
+ "harwness-sdk",
  "hex",
  "http",
  "jiff 0.2.37",
@@ -3520,6 +3563,7 @@ dependencies = [
  "tokio-util",
  "toml 1.2.1+spec-1.1.0",
  "uniffi",
+ "vt100",
  "zeroize",
 ]
 
@@ -3547,6 +3591,7 @@ dependencies = [
  "bytes",
  "harw-fsutil",
  "harw-node-transport",
+ "harw-onion",
  "harw-protocol",
  "harw-session-host",
  "harw-session-ws",
@@ -3611,6 +3656,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-observe-file"
+version = "0.10.0"
+dependencies = [
+ "blake3",
+ "harw-macros",
+ "harw-observe",
+ "jiff 0.2.37",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harw-onion"
 version = "0.10.0"
 dependencies = [
@@ -3619,9 +3676,13 @@ dependencies = [
  "aws-lc-rs",
  "futures",
  "rustls",
+ "safelog",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tor-cell",
+ "tor-hsservice",
+ "tor-proto",
  "tor-rtcompat",
  "tracing",
 ]
@@ -3899,6 +3960,7 @@ dependencies = [
  "harw-memory",
  "harw-model-catalog",
  "harw-observe",
+ "harw-observe-file",
  "harw-operations",
  "harw-ops",
  "harw-plan",
@@ -3920,6 +3982,7 @@ dependencies = [
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",
+ "rustix",
  "secrecy 0.10.3",
  "serde",
  "serde_json",
@@ -3967,6 +4030,7 @@ version = "0.10.0"
 dependencies = [
  "harw-protocol",
  "harw-types",
+ "jiff 0.2.37",
  "serde_json",
 ]
 
@@ -3997,9 +4061,11 @@ dependencies = [
  "crypt_guard",
  "getrandom 0.4.3",
  "harw-authority",
+ "harw-cloud-files",
  "harw-fsutil",
  "harw-job-core",
  "harw-media",
+ "harw-onion",
  "harw-protocol",
  "harw-sandbox",
  "harw-session-store",
@@ -4007,6 +4073,7 @@ dependencies = [
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -4022,6 +4089,7 @@ dependencies = [
  "aws-lc-rs",
  "bytes",
  "futures-util",
+ "getrandom 0.4.3",
  "harw-fsutil",
  "harw-node-transport",
  "harw-onion",
@@ -4074,11 +4142,13 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "log",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -4117,6 +4187,7 @@ dependencies = [
  "harw-authority",
  "harw-command",
  "harw-extension-api",
+ "harw-fsutil",
  "harw-job",
  "harw-tool-container",
  "harw-tools",
@@ -4172,8 +4243,10 @@ dependencies = [
  "harw-macros",
  "harw-sandbox",
  "harw-tools",
+ "harw-types",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -4460,6 +4533,32 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "harwness-sdk"
+version = "0.10.0"
+dependencies = [
+ "futures-core",
+ "harw-config",
+ "harw-core",
+ "harw-extension-api",
+ "harw-home",
+ "harw-media",
+ "harw-node-transport",
+ "harw-onion",
+ "harw-protocol",
+ "harw-runtime",
+ "harw-session-client",
+ "harw-session-remote",
+ "harw-session-store",
+ "harw-tools",
+ "harw-types",
+ "hex",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
  "tracing",
 ]
 
@@ -5110,7 +5209,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20fd6de4ccfcc187e38bc21cfa543cb5a302cb86a8b114eb7f0bf0dc9f8ac00f"
 dependencies = [
  "io-lifetimes 3.0.1",
- "windows-sys 0.60.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5350,6 +5449,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "k12"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38a8cc72399dffa4a445bc5f5a84d4af4d441c76604231bc52e9c529c1d47693"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.2",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "keccak"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5366,6 +5476,7 @@ checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -7556,6 +7667,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_bytes"
+version = "0.11.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8247,7 +8368,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ecfad6c3abc80a577f2b91c1e412ee57e7a060d430b553c1b0c940974ebcd49"
 dependencies = [
  "smawk",
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -8403,6 +8524,18 @@ checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
  "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -9073,6 +9206,7 @@ version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94f91656942a34ffa69b531fa66e82b05115b923ad6bc6356b9defc646f98a6a"
 dependencies = [
+ "cipher 0.5.2",
  "data-encoding",
  "derive-deftly",
  "derive_more 2.1.1",
@@ -9094,6 +9228,66 @@ dependencies = [
  "tor-llcrypto",
  "tor-memquota",
  "tor-units",
+ "void",
+ "web-time-compat",
+ "zeroize",
+]
+
+[[package]]
+name = "tor-hsservice"
+version = "0.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74d924b81c856bbc41c014130f28531e313daf3e0d160a2f2bbfe80ec5acba37"
+dependencies = [
+ "amplify",
+ "async-trait",
+ "base64ct",
+ "cfg-if",
+ "derive-deftly",
+ "derive_builder_fork_arti",
+ "derive_more 2.1.1",
+ "digest 0.11.3",
+ "educe",
+ "fs-mistrust",
+ "futures",
+ "growable-bloom-filter",
+ "hex",
+ "humantime",
+ "itertools 0.15.0",
+ "k12",
+ "once_cell",
+ "oneshot-fused-workaround",
+ "postage",
+ "rand 0.10.4",
+ "rand_core 0.10.1",
+ "retry-error",
+ "safelog",
+ "serde",
+ "serde_with",
+ "strum",
+ "thiserror 2.0.21",
+ "tor-async-utils",
+ "tor-basic-utils",
+ "tor-bytes",
+ "tor-cell",
+ "tor-circmgr",
+ "tor-config",
+ "tor-config-path",
+ "tor-dirclient",
+ "tor-error",
+ "tor-hscrypto",
+ "tor-keymgr",
+ "tor-linkspec",
+ "tor-llcrypto",
+ "tor-log-ratelim",
+ "tor-netdir",
+ "tor-netdoc",
+ "tor-persist",
+ "tor-proto",
+ "tor-protover",
+ "tor-relay-selection",
+ "tor-rtcompat",
+ "tracing",
  "void",
  "web-time-compat",
 ]
@@ -9385,6 +9579,7 @@ version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "126a31abec4b13a89d05cbebaf95a5e8093e1bcd31bfb5e3541f524602f2dc62"
 dependencies = [
+ "amplify",
  "derive-deftly",
  "derive_more 2.1.1",
  "extend",
@@ -9792,6 +9987,12 @@ checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "unicode-width"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
+
+[[package]]
+name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
@@ -10052,6 +10253,39 @@ name = "void"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
+
+[[package]]
+name = "vt100"
+version = "0.15.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84cd863bf0db7e392ba3bd04994be3473491b31e66340672af5d11943c6274de"
+dependencies = [
+ "itoa",
+ "log",
+ "unicode-width 0.1.14",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5022b5fbf9407086c180e9557be968742d839e68346af7792b8592489732197"
+dependencies = [
+ "arrayvec",
+ "utf8parse",
+ "vte_generate_state_changes",
+]
+
+[[package]]
+name = "vte_generate_state_changes"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e369bee1b05d510a7b4ed645f5faa90619e05437111783ea5848f28d97d3c2e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
 
 [[package]]
 name = "walkdir"
@@ -10626,6 +10860,12 @@ dependencies = [
  "mac",
  "markup5ever 0.16.2",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"

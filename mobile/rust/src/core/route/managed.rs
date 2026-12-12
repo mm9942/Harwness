@@ -456,22 +456,20 @@ impl Dialer {
         managed: &ProfileRollover,
     ) -> Result<ChannelLiveness, ConnectFailure> {
         let mut epoch = lock(&self.inner.managed_network);
-        let locator = anchor.onion.as_ref().ok_or_else(|| {
-            ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::MissingRoute)
-        })?;
-        let (protected, owner) = crate::android_vpn_jni::hub_rollover_route(locator).map_err(|_| {
+        let route = crate::android_vpn_jni::hub_route(anchor).map_err(|_| {
             ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::Unavailable)
         })?;
         if epoch.owner.as_ref().is_some_and(ConnectCancellation::is_cancelled) {
             self.advance_managed_network(&mut epoch);
         }
+        let protected = route.client;
         let network = match protected {
             Some(client) => PlatformOnionNetwork::Protected(client),
             None => PlatformOnionNetwork::Physical(self.tor_client().map_err(|_| {
                 ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::Unavailable)
             })?),
         };
-        epoch.owner = Some(owner);
+        epoch.owner = Some(route.lifetime);
         let lifetime = ChannelLiveness::new(epoch.network.clone(), epoch.owner.clone());
         managed.carrier.bind(
             self.inner.managed_channels.network_generation(),
@@ -500,23 +498,46 @@ impl Dialer {
         managed: &ProfileRollover,
         options: ConnectOptions,
     ) -> Result<super::super::Backend, harw_session_remote::RemoteError> {
-        let lifetime = self.bind_managed(anchor, managed).map_err(session_failure)?;
         let cancellation = ConnectCancellation::new();
         let _stop = cancellation.clone().drop_guard();
-        let deadline = Instant::now() + RECOVERY_BUDGET;
+        let connection = self.acquire_managed(
+            anchor, managed, ClientChannel::Session, b"android-session", options,
+            RECOVERY_BUDGET, &cancellation, None,
+        ).await.map_err(session_failure)?;
+        Ok(super::super::Backend::remote_managed(connection, managed.owner.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn acquire_managed(
+        &self,
+        anchor: &ValidatedProfile,
+        managed: &ProfileRollover,
+        channel: ClientChannel,
+        purpose: &[u8],
+        options: ConnectOptions,
+        budget: Duration,
+        cancellation: &ConnectCancellation,
+        lease: Option<&mut super::DodChannelLease>,
+    ) -> Result<Arc<RemoteConnection>, ConnectFailure> {
+        let lifetime = self.bind_managed(anchor, managed)?;
+        let deadline = Instant::now() + budget;
         let operation = async {
-            managed.owner.synchronize_channel_before(deadline, &cancellation).await?;
+            managed.owner.synchronize_channel_before(deadline, cancellation).await?;
             if lifetime.is_retired() {
                 return Err(RolloverError::Stale);
             }
-            managed.owner.acquire_channel(
-                ClientChannel::Session, b"android-session", options, deadline, &cancellation,
-            ).await
+            match lease {
+                Some(lease) => managed.owner.acquire_visit(
+                    channel, purpose, options, deadline, cancellation, lease,
+                ).await,
+                None => managed.owner.acquire_channel(
+                    channel, purpose, options, deadline, cancellation,
+                ).await,
+            }
         };
-        let connection = on_bound_route(&lifetime, &cancellation, deadline, operation)
-            .await.map_err(session_failure)?;
-        Ok(super::super::Backend::remote_managed(connection, managed.owner.clone()))
+        on_bound_route(&lifetime, cancellation, deadline, operation).await
     }
+
 }
 
 #[derive(Default)]
@@ -558,8 +579,11 @@ fn rollover_failure(error: RolloverError) -> ConnectFailure {
         RolloverError::RecoveryPending => {
             ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::Unavailable)
         }
-        RolloverError::Scope | RolloverError::Signature => {
+        RolloverError::Scope | RolloverError::Signature | RolloverError::Checkpoint => {
             ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::PinMismatch)
+        }
+        RolloverError::Unsupported => {
+            ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::UnsupportedRoute)
         }
         _ => ConnectFailure::new(
             ConnectStage::RolloverProbe,

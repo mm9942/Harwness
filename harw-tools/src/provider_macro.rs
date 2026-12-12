@@ -117,6 +117,8 @@ pub mod __private {
         const ACTIVITY: ::core::option::Option<crate::ActivityDescriptor> = None;
         /// No skill binding.
         const SKILL: ::core::option::Option<&'static str> = None;
+        /// No separately authored model help for legacy handwritten tools.
+        const MODEL_DESCRIPTION: ::core::option::Option<&'static str> = None;
     }
 
     impl<T: ?Sized> ToolMetadataFallback for T {}
@@ -233,7 +235,8 @@ macro_rules! __harw_permission_of {
 /// - `impl Default for T` und `impl `[`crate::ToolExecutor`]` for T`.
 ///
 /// Optional sind `T::ACTIVITY: Option<`[`crate::ActivityDescriptor`]`>` und
-/// `T::SKILL: Option<&'static str>`; fehlen sie (handgeschriebene Tool-Typen),
+/// `T::SKILL: Option<&'static str>` and `T::MODEL_DESCRIPTION: Option<&'static str>`;
+/// fehlen sie (handgeschriebene Tool-Typen),
 /// steht `None` in `TOOL_ACTIVITIES`/`TOOL_SKILLS`.
 ///
 /// Genau diese Menge erzeugt `#[harw_macros::tool]`. Generiert werden
@@ -368,6 +371,23 @@ macro_rules! tool_provider_core {
             #[must_use]
             pub fn tool_specs() -> ::std::vec::Vec<$crate::ToolSpec> {
                 ::std::vec![ $( <$tool>::spec() ),+ ]
+            }
+
+            /// Authored model help for one known tool; unknown/legacy types keep full help.
+            #[must_use]
+            pub fn tool_model_spec(name: &str) -> ::core::option::Option<$crate::ToolSpec> {
+                #[allow(unused_imports)]
+                use $crate::provider_macro::__private::ToolMetadataFallback as _;
+                $(
+                    if name == <$tool>::NAME {
+                        let help = <$tool>::MODEL_DESCRIPTION?;
+                        let mut spec = <$tool>::spec();
+                        let $crate::ToolSpec::Function(function) = &mut spec;
+                        function.description = ::std::string::ToString::to_string(help);
+                        return ::core::option::Option::Some(spec);
+                    }
+                )+
+                ::core::option::Option::None
             }
 
             /// Löst einen Tool-Namen in einen Executor auf; `None` für
@@ -534,6 +554,23 @@ macro_rules! tool_provider_core {
                 ::std::vec![ $( <$tool>::spec() ),+ ]
             }
 
+            /// Authored model help for one known tool; unknown/legacy types keep full help.
+            #[must_use]
+            pub fn tool_model_spec(name: &str) -> ::core::option::Option<$crate::ToolSpec> {
+                #[allow(unused_imports)]
+                use $crate::provider_macro::__private::ToolMetadataFallback as _;
+                $(
+                    if name == <$tool>::NAME {
+                        let help = <$tool>::MODEL_DESCRIPTION?;
+                        let mut spec = <$tool>::spec();
+                        let $crate::ToolSpec::Function(function) = &mut spec;
+                        function.description = ::std::string::ToString::to_string(help);
+                        return ::core::option::Option::Some(spec);
+                    }
+                )+
+                ::core::option::Option::None
+            }
+
             /// Löst einen Tool-Namen in einen Executor auf.
             ///
             /// Liefert `None` für unbekannte Namen — der Aufrufer muss den Fall
@@ -648,6 +685,10 @@ macro_rules! tool_provider {
                 <$provider>::tool_specs()
             }
 
+            fn model_tool_spec(&self, name: &$crate::ToolName) -> ::core::option::Option<$crate::ToolSpec> {
+                <$provider>::tool_model_spec(name.as_str())
+            }
+
             fn executor(
                 &self,
                 name: &$crate::ToolName,
@@ -720,6 +761,10 @@ macro_rules! tool_provider {
         impl ::harw_extension_api::contributors::ToolProvider for $provider {
             fn tools(&self) -> ::std::vec::Vec<$crate::ToolSpec> {
                 <$provider>::tool_specs()
+            }
+
+            fn model_tool_spec(&self, name: &$crate::ToolName) -> ::core::option::Option<$crate::ToolSpec> {
+                <$provider>::tool_model_spec(name.as_str())
             }
 
             fn executor(

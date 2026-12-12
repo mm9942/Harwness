@@ -59,9 +59,7 @@ use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::error::NftResult;
-#[cfg(not(target_os = "linux"))]
-use crate::error::NftError;
+use crate::error::{NftError, NftResult};
 use crate::rule::CgroupRule;
 use crate::transport::{Operation, Session};
 
@@ -190,6 +188,17 @@ impl fmt::Debug for NftNetlink {
 }
 
 impl NftNetlink {
+    /// Validates that the old Warden's table is absent or contains no objects.
+    /// The caller must quiesce the old owner for an upgrade handoff.
+    pub fn legacy_table_empty(&self) -> NftResult<bool> {
+        self.session
+            .lock()
+            .map_err(|_| NftError::MalformedReply {
+                reason: "netfilter session state poisoned",
+            })?
+            .legacy_table_empty()
+    }
+
     /// Öffnet und bindet den `NETLINK_NETFILTER`-Socket.
     ///
     /// # Description
@@ -284,6 +293,54 @@ impl NftNetlink {
         self.apply(Operation::Release(chain_suffix))
     }
 
+    /// Atomically isolate exactly this kernel target and confirm both rules.
+    /// Rollback requires the exact submitted per-attempt marker and an atomic generation guard.
+    pub fn isolate_verified(&self, target: &CgroupRule) -> NftResult<()> {
+        self.isolate_checked(target, || true)
+    }
+
+    /// Checks the live target after the nftables readback and retains exact rollback ownership.
+    #[cfg(target_os = "linux")]
+    pub fn isolate_checked(
+        &self,
+        target: &CgroupRule,
+        verify_target: impl FnOnce() -> bool,
+    ) -> NftResult<()> {
+        let mut marker = crate::batch::IsolationMarker::default();
+        let filled =
+            rustix::rand::getrandom(&mut marker[..], rustix::rand::GetRandomFlags::empty())
+                .map_err(|_| NftError::EntropyUnavailable)?;
+        if filled != marker.len() {
+            return Err(NftError::EntropyUnavailable);
+        }
+        self.session
+            .lock()
+            .map_err(|_| crate::NftError::MalformedReply {
+                reason: "netfilter session state poisoned",
+            })?
+            .isolate_checked(target, &marker, verify_target)
+    }
+
+    /// Native verified isolation requires Linux.
+    #[cfg(not(target_os = "linux"))]
+    pub fn isolate_checked(
+        &self,
+        _target: &CgroupRule,
+        _verify_target: impl FnOnce() -> bool,
+    ) -> NftResult<()> {
+        Err(NftError::Unsupported)
+    }
+
+    /// Remove only a verified exact target and prove both named chains absent.
+    pub fn release_verified(&self, target: &CgroupRule) -> NftResult<()> {
+        self.session
+            .lock()
+            .map_err(|_| crate::NftError::MalformedReply {
+                reason: "netfilter session state poisoned",
+            })?
+            .release_verified(target)
+    }
+
     /// Entfernt die ganze eigene Tabelle und damit jede Isolation.
     ///
     /// # Returns
@@ -317,7 +374,9 @@ impl NftNetlink {
     }
 
     fn release_reconciled(&self, chain_suffix: Option<&str>) -> NftResult<()> {
-        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut session = self.session.lock().map_err(|_| NftError::MalformedReply {
+            reason: "netfilter session state poisoned",
+        })?;
         session.release_reconciled(chain_suffix).map(|_outcome| ())
     }
 

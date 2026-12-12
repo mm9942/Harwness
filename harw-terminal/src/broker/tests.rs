@@ -9,6 +9,57 @@ const SIZE: TerminalSize = TerminalSize { rows: 24, cols: 80 };
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn owner_host_config_starts_terminal_on_root_gateway() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let journal = dir.path().join("journal");
+    std::fs::create_dir(&journal)?;
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
+    let grants = dir.path().join("grants.json");
+    std::fs::write(&grants, r#"{"execution_scope":"owner_host","revision":1,"grants":[]}"#)?;
+    let config = dir.path().join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "node": "node-a",
+            "execution_scope": "owner_host",
+            "state_dir": journal,
+            "state_dir_identity": TerminalDirectoryIdentity::from_fd(std::fs::File::open(&journal)?)?,
+            "grant_file": grants,
+            "profiles": [{
+                "id": "owner-root",
+                "account": "root",
+                "launcher_uid": 0,
+                "socket": dir.path().join("launcher.sock"),
+            }],
+        }))?,
+    )?;
+    let service = TerminalService::from_file(&config)?;
+    assert_eq!(service.node().as_str(), "node-a");
+    assert!(service.requires_owner());
+    let owner = owner()?;
+    assert!(matches!(service.access(owner.clone(), Arc::new(|| true)), Err(Refusal::Denied)));
+    let next = dir.path().join("grants.next");
+    std::fs::write(&next, serde_json::to_vec(&serde_json::json!({
+        "execution_scope": "owner_host", "revision": 2,
+        "grants": [{"identity": owner, "profile": "owner-root", "expires_unix_secs": u64::MAX}],
+    }))?)?;
+    std::fs::rename(next, &grants)?;
+    assert!(service.access(owner.clone(), Arc::new(|| true)).is_ok());
+    assert!(matches!(service.access(owner.clone(), Arc::new(|| false)), Err(Refusal::Denied)));
+    let changed_key = TerminalIdentity { key_fingerprint: [2; 32], ..owner };
+    assert!(matches!(service.access(changed_key, Arc::new(|| true)), Err(Refusal::Denied)));
+    let mut implicit: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    implicit.as_object_mut().expect("startup object").remove("execution_scope");
+    std::fs::write(config, serde_json::to_vec(&implicit)?)?;
+    assert!(TerminalService::from_file(&dir.path().join("config.json")).is_err());
+    Ok(())
+}
+
 fn owner() -> Result<TerminalIdentity, Box<dyn std::error::Error>> {
     Ok(TerminalIdentity {
         tenant: TenantId::try_from_str("tenant-a")?,
@@ -29,6 +80,7 @@ fn grant(owner: &TerminalIdentity) -> TerminalGrant {
 
 fn record(owner: TerminalIdentity) -> Record {
     Record {
+        execution_scope: ExecutionScope::Isolated,
         owner,
         revision: 1,
         request_digest: open_digest(PROFILE, SIZE),
@@ -58,7 +110,7 @@ fn fixture(
     let owner = owner()?;
     let grants = Arc::new(TerminalGrantTable::new(1, vec![grant(&owner)])?);
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    let state = state::State::open(dir.canonicalize()?)?;
+    let state = state::fixture(dir.canonicalize()?)?;
     let profile = TerminalProfile {
         id: PROFILE.into(),
         account: "test-account".into(),
@@ -66,6 +118,7 @@ fn fixture(
         socket: dir.join("nonexistent.sock"),
     };
     let broker = Arc::new(TerminalService {
+        execution_scope: ExecutionScope::Isolated,
         node: owner.node.clone(),
         boot: String::new(),
         profiles: BTreeMap::from([(PROFILE.into(), profile)]),
@@ -145,6 +198,196 @@ fn detached_generation_has_one_writer_and_never_resets_input_offset() -> Test {
 }
 
 #[test]
+fn lifecycle_audit_distinguishes_detach_disconnect_and_revocation() -> Test {
+    use tracing::{Event, Metadata, Subscriber, field, span};
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for Capture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == LIFECYCLE_AUDIT
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            struct Transition<'a>(&'a mut Vec<String>);
+
+            impl field::Visit for Transition<'_> {
+                fn record_debug(&mut self, _: &field::Field, _: &dyn std::fmt::Debug) {}
+
+                fn record_str(&mut self, field: &field::Field, value: &str) {
+                    if field.name() == "transition" {
+                        self.0.push(value.to_owned());
+                    }
+                }
+            }
+
+            let fields: BTreeSet<_> = event.fields().map(|field| field.name()).collect();
+            assert_eq!(
+                fields,
+                BTreeSet::from([
+                    "closing_for", "exit_code", "generation", "message", "node", "profile",
+                    "signal", "source", "state", "terminal_id", "transition",
+                ])
+            );
+            event.record(&mut Transition(&mut self.0.lock().expect("audit capture")));
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Capture(Arc::clone(&events)), || -> Test {
+        let handle = TerminalHandle {
+            id: ID.into(),
+            epoch: 1,
+        };
+        let (first, _) = access.attach(&handle, 0)?;
+        let detached = first.detach()?;
+        drop(first);
+        let (next, _) = access.attach(&detached.handle, 0)?;
+        drop(next);
+
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).expect("test terminal");
+        // The fixture uses no launcher. Simulate a live lease awaiting cleanup.
+        session.recovery_pending = true;
+        session.start_close(TerminalState::Revoked);
+        session.start_close(TerminalState::Revoked);
+        session.ended(ExitOutcome::Unknown);
+        Ok(())
+    })?;
+    assert_eq!(
+        events.lock().expect("audit events").as_slice(),
+        [
+            "reattached",
+            "detached",
+            "reattached",
+            "disconnected",
+            "closing",
+            "recovered",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn retired_route_cannot_revoke_a_reattached_terminal() -> Test {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let (active, _) = fixture(dir.path())?;
+    let route_current = Arc::new(AtomicBool::new(true));
+    let previous = active.broker.access(
+        active.identity.clone(),
+        Arc::new({
+            let route_current = Arc::clone(&route_current);
+            move || route_current.load(Ordering::Acquire)
+        }),
+    )?;
+    let (lease, _shell, _launcher) = local::Lease::output_fixture()?;
+    {
+        let mut sessions = active
+            .broker
+            .sessions
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?;
+        let terminal = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        terminal.lease = Some(lease);
+        terminal.current = Some(Arc::clone(&previous.current));
+    }
+
+    let original = TerminalHandle { id: ID.into(), epoch: 1 };
+    let (old_writer, _) = previous.attach(&original, 0)?;
+    let detached = old_writer.detach()?;
+    let (_new_writer, resumed) = active.attach(&detached.handle, 0)?;
+
+    route_current.store(false, Ordering::Release);
+    drop(old_writer);
+
+    assert_eq!(active.status(&resumed.handle)?.state, TerminalState::Attached);
+    Ok(())
+}
+
+#[test]
+fn live_input_and_output_recheck_their_shared_admission_once_per_operation() -> Test {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let writer_access = access.broker.access(
+        access.identity.clone(),
+        Arc::new({
+            let checks = Arc::clone(&checks);
+            move || {
+                checks.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }),
+    )?;
+    let (lease, mut shell, _launcher) = local::Lease::output_fixture()?;
+    {
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        session.lease = Some(lease);
+        session.current = Some(Arc::clone(&writer_access.current));
+    }
+
+    let handle = TerminalHandle { id: ID.into(), epoch: 1 };
+    let (writer, _) = writer_access.attach(&handle, 0)?;
+    checks.store(0, Ordering::Relaxed);
+    assert_eq!(
+        writer.input(&TerminalBlock { offset: 5, bytes: b"k".to_vec() })?,
+        6
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+    shell.write_all(b"k")?;
+    assert!(matches!(
+        writer.output(0)?,
+        TerminalOutput::Block(block) if block.bytes == b"k"
+    ));
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+fn launcher_recovery_does_not_hold_the_live_session_lock() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    {
+        let mut sessions = access.broker.sessions.lock().expect("terminal sessions");
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        session.recovery_pending = true;
+        session.close_state = TerminalState::Lost;
+        session.snapshot_mut().state = TerminalState::Closing;
+        session.timers.current_check = Instant::now() - Duration::from_secs(2);
+    }
+
+    let mut attempts = 0;
+    access.broker.sweep_with_recovery(|profile, launcher, id| {
+        assert_eq!(id, ID);
+        assert_eq!(profile.id, PROFILE);
+        assert_eq!(launcher, &[1; 32]);
+        assert!(access.broker.sessions.try_lock().is_ok());
+        attempts += 1;
+        true
+    });
+    assert_eq!(attempts, 1);
+    let original = TerminalHandle { id: ID.into(), epoch: 1 };
+    assert_eq!(access.status(&original)?.state, TerminalState::Lost);
+    Ok(())
+}
+
+#[test]
 fn matching_open_receipt_never_launches_another_shell() -> Test {
     let dir = tempfile::tempdir()?;
     let (access, _) = fixture(dir.path())?;
@@ -159,6 +402,44 @@ fn matching_open_receipt_never_launches_another_shell() -> Test {
     assert!(matches!(
         access.open("aabbccddeeff00112233445566778811", PROFILE, SIZE),
         Err(Refusal::Unavailable)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn attached_output_reads_ready_bytes_without_a_broker_sweep() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (access, _) = fixture(dir.path())?;
+    let (lease, mut shell, _launcher) = local::Lease::output_fixture()?;
+    {
+        let mut sessions = access.broker.sessions.lock().map_err(|_| io::Error::other("poisoned"))?;
+        let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+        session.lease = Some(lease);
+        session.current = Some(Arc::new(|| true));
+    }
+    let handle = TerminalHandle { id: ID.into(), epoch: 1 };
+    let (terminal, _) = access.attach(&handle, 0)?;
+    let terminal = Arc::new(terminal);
+    let mut watch = terminal.watch_output().await?;
+
+    shell.write_all(b"echo")?;
+    tokio::time::timeout(Duration::from_secs(1), watch.ready()).await?;
+    assert!(matches!(
+        terminal.output(0)?,
+        TerminalOutput::Block(block) if block.offset == 0 && block.bytes == b"echo"
+    ));
+    assert!(matches!(terminal.output(4)?, TerminalOutput::Pending));
+    assert!(!watch.buffered.has_changed()?);
+
+    // The sweep may read the next bytes before the socket task is scheduled.
+    // The ring notification must still wake the watcher.
+    shell.write_all(b"!")?;
+    access.broker.sweep();
+    assert!(watch.buffered.has_changed()?);
+    tokio::time::timeout(Duration::from_secs(1), watch.ready()).await?;
+    assert!(matches!(
+        terminal.output(4)?,
+        TerminalOutput::Block(block) if block.offset == 4 && block.bytes == b"!"
     ));
     Ok(())
 }
@@ -236,7 +517,7 @@ fn terminal_socket_pool_is_reserved_only_by_eligible_bounded_devices() -> Test {
     }
     grants.replace(2, vec![grant(&phone.identity), grant(&laptop.identity)])?;
     let mut held = Vec::new();
-    for _ in 0..TERMINAL_SOCKETS_PER_DEVICE {
+    for _ in 0..TerminalService::SOCKETS_PER_DEVICE {
         held.push(phone.reserve_socket()?);
     }
     assert!(matches!(phone.reserve_socket(), Err(Refusal::Busy)));
@@ -334,6 +615,36 @@ fn same_revision_grant_file_replacement_cannot_authorize_commit() -> Test {
 }
 
 #[test]
+fn owner_grant_replaced_during_final_registration_is_refused() -> Test {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in("/root")?;
+    let path = dir.path().join("grants.json");
+    let replacement = dir.path().join("replacement.json");
+    let owner = owner()?;
+    let profile = "owner-root";
+    std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
+        "execution_scope": "owner_host", "revision": 1,
+        "grants": [{"identity": owner, "profile": profile, "expires_unix_secs": u64::MAX}],
+    }))?)?;
+    std::fs::write(&replacement, br#"{"execution_scope":"owner_host","revision":2,"grants":[]}"#)?;
+    let grants = TerminalGrantTable::from_terminal_file(path.clone(), ExecutionScope::OwnerHost)?;
+    let gate = OwnerExecutionGate::new(|decision| decision(), move |release| {
+        std::fs::rename(&replacement, &path).map_err(|_| Refusal::Unavailable)?;
+        release()
+    });
+    let sent = std::cell::Cell::new(false);
+    let result = grants.commit_owner_at_revision(&owner, profile, 1, &gate, || true, || {
+        sent.set(true);
+        Ok(())
+    });
+    assert_eq!(result, Err(Refusal::Denied));
+    assert!(!sent.get());
+    Ok(())
+}
+
+#[test]
 fn idle_withdrawal_releases_capacity_and_a_stale_drop_preserves_the_replacement() -> Test {
     let dir = tempfile::tempdir()?;
     let (phone, grants) = fixture(dir.path())?;
@@ -350,7 +661,7 @@ fn idle_withdrawal_releases_capacity_and_a_stale_drop_preserves_the_replacement(
     let mut slots = Vec::new();
     for id in &identities[..8] {
         let device = broker.access(id.clone(), Arc::new(|| true))?;
-        for _ in 0..TERMINAL_SOCKETS_PER_DEVICE {
+        for _ in 0..TerminalService::SOCKETS_PER_DEVICE {
             slots.push(device.reserve_socket()?);
         }
     }
@@ -378,5 +689,125 @@ fn idle_withdrawal_releases_capacity_and_a_stale_drop_preserves_the_replacement(
             .open
             .contains_key(&replacement.id)
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires root ownership for a real production grant file and its parents"]
+fn grant_ancestor_exchange_fences_commit_and_increasing_leaf_publication_still_works() -> Test {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let live = dir.path().join("live");
+    let other = dir.path().join("other");
+    std::fs::create_dir(&live)?;
+    std::fs::create_dir(&other)?;
+    let path = live.join("grants.json");
+    let owner = owner()?;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({"revision": 1, "grants": [grant(&owner)]}))?,
+    )?;
+    std::fs::write(other.join("grants.json"), br#"{"revision":2,"grants":[]}"#)?;
+    let grants = TerminalGrantTable::from_file(path.clone())?;
+    let exchanged = std::cell::Cell::new(false);
+    let committed = std::cell::Cell::new(false);
+    let result = grants.commit_at_revision(
+        &owner,
+        PROFILE,
+        1,
+        || {
+            let swap = || renameat_with(CWD, &live, CWD, &other, RenameFlags::EXCHANGE);
+            let result = (|| {
+                swap()?;
+                let withdrawn = GrantPublication::read(&path);
+                swap()?;
+                Ok::<_, io::Error>(withdrawn?.policy.grants.is_empty())
+            })();
+            exchanged.set(result.is_ok_and(|withdrawn| withdrawn));
+            exchanged.get()
+        },
+        || {
+            committed.set(true);
+            Ok(())
+        },
+    );
+    assert!(exchanged.get());
+    assert_eq!(result, Err(Refusal::Denied));
+    assert!(!committed.get());
+
+    let next = live.join("next.json");
+    std::fs::write(
+        &next,
+        serde_json::to_vec(&serde_json::json!({"revision": 3, "grants": [grant(&owner)]}))?,
+    )?;
+    std::fs::rename(next, path)?;
+    assert_eq!(
+        grants.commit_at_revision(&owner, PROFILE, 3, || true, || Ok(())),
+        Ok(())
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires root ownership for a real production grant file and its parents"]
+fn grant_leaf_exchange_and_restore_cannot_authorize_commit() -> Test {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let path = dir.path().join("live.json");
+    let other = dir.path().join("other.json");
+    let owner = owner()?;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({"revision": 1, "grants": [grant(&owner)]}))?,
+    )?;
+    std::fs::write(&other, br#"{"revision":2,"grants":[]}"#)?;
+    let grants = TerminalGrantTable::from_file(path.clone())?;
+    let exchanged = std::cell::Cell::new(false);
+    let committed = std::cell::Cell::new(false);
+    let decision = grants.commit_at_revision(
+        &owner,
+        PROFILE,
+        1,
+        || {
+            let swap = || renameat_with(CWD, &path, CWD, &other, RenameFlags::EXCHANGE);
+            exchanged.set(swap().and_then(|_| swap()).is_ok());
+            exchanged.get()
+        },
+        || {
+            committed.set(true);
+            Ok(())
+        },
+    );
+    assert!(exchanged.get());
+    assert_eq!(decision, Err(Refusal::Denied));
+    assert!(!committed.get());
+    Ok(())
+}
+
+#[test]
+fn detached_terminal_expires_only_after_a_full_idle_hour() -> Test {
+    let mut session = Session::new(record(owner()?), None, None);
+    let detached = session.timers.started;
+    let hour = Duration::from_secs(60 * 60);
+    session.timers.detached = Some(detached);
+    let mut activity = tempfile::tempfile()?;
+    activity.write_all(b"usage_usec 40\n")?;
+    session.activity_file = Some(activity);
+    session.cpu_usage = Some(40);
+
+    assert!(!session.deadline_expired(detached + hour - Duration::from_secs(1)));
+    assert!(session.deadline_expired(detached + hour));
+
+    let file = session.activity_file.as_mut().expect("CPU sample");
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(b"usage_usec 51\n")?;
+    session.sample_detached_activity(detached + hour);
+    assert!(!session.deadline_expired(detached + hour));
+    assert!(session.deadline_expired(detached + hour + hour));
+
+    session.cpu_usage = None;
+    assert!(!session.deadline_expired(detached + hour + hour));
     Ok(())
 }

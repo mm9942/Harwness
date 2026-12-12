@@ -1,46 +1,55 @@
-//! Unprivileged, durable owner of the dispatcher for one configured Harw home.
-//!
-//! The installed Sentinel export is the only dispatcher input. No raw spool, Warden,
-//! generic command, model approval, or privileged dependency is admitted.
-//! The ingest cursor acknowledges durable routing state, NOT a completed
-//! model verdict. The opt-in advisory worker owns its separate terminal outcome.
-mod advisory;
-mod defense_audit;
-pub use advisory::DodAdvisoryWorker;
-pub use defense_audit::checked_defense_audit;
+//! The gateway's durable, unprivileged owner of one host's DoD dispatcher.
 
+mod defense_audit;
+mod progress;
+mod owner;
+mod snapshot;
+mod source;
+mod triage;
+
+pub use defense_audit::checked_defense_audit;
+pub use owner::{DodOwnerHandle, DodOwnerReadOptions, RemoteDodOwner, serve_notify_owner};
+pub use source::DodSystemSource;
+pub use triage::DodTriageSpawner;
+
+use self::progress::{Attempt, Disposition, MAX_PENDING, Progress};
+use self::source::SourceIdentity;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{FileExt as _, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use harw_dod_client::{
-    FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsTail,
-    HealthReport, MAX_TAIL_BYTES, SYSTEM_EXPORT_DIR,
+use harw_core_bridge::security_verdict::{
+    ObservedVerdictSink, VerdictAcceptError, VerdictBinding, accept_security_verdict,
 };
-use harw_dod_client::findings::VerifiedFindingsExport;
+use harw_dod_client::{FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsTail};
 use harw_dod_dispatch::{
-    AskAnswer, AskTicket, DispatchAction, DispatchConfig, DispatchFinding,
-    DispatchState, Dispatcher, Hardness, Severity, TriageFingerprint,
+    AskAnswer, AskTicket, DispatchAction, DispatchConfig, DispatchFinding, DispatchState,
+    Dispatcher, Hardness, Severity, TriageFingerprint, TriageJob, TriageOutcome,
 };
 use harw_fsutil::{
-    AtomicWriteOptions, OpenMode, ensure_owned_directory, ensure_private_regular,
-    mkdir_at, open_beneath, open_dir_at, open_dir_nofollow, same_file_at, write_atomic,
+    AtomicWriteOptions, OpenMode, ensure_owned_directory, ensure_private_regular, mkdir_at,
+    open_beneath, open_dir_at, open_dir_nofollow, same_file_at,
 };
+use harw_observe::{BreakerPartitionKind, DispatchMetrics};
 use harw_protocol::{PortError, dod as wire};
+use harw_session_store::dod_verdict::{VerdictRef, VerdictStore};
+use harw_types::cancel::{CancelReason, CancelToken};
 use harw_types::{ContentDigest, FindingId, ImpactSeverity};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+const HOST_PARENT: &str = "/var/lib/harw-dod-watch";
+const HOST_OWNER: &str = "owner";
 const ROOT: &str = "watch-v1";
+const RUN_BUDGET: Duration = Duration::from_secs(120);
 const LOCK: &str = "owner.lock";
 const STATE: &str = "state.v1";
 const MAX_STATE: usize = 32 * 1024 * 1024;
-const MAX_HEADER: usize = 512 * 1024;
+const MAX_HEADER: usize = 12 * 1024 * 1024;
 const FRESH: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_secs(5);
 
@@ -88,32 +97,86 @@ struct Header {
     journal_head: u64,
     #[serde(default)]
     journal: Vec<wire::DispatchEventRow>,
+    #[serde(default)]
+    source: Option<SourceIdentity>,
+    #[serde(default)]
+    progress: Progress,
+}
+
+struct JournalEvent<'a> {
+    kind: wire::DispatchEventKind,
+    finding: Option<&'a str>,
+    job: Option<u64>,
+    related: Option<u64>,
+    incident: Option<u64>,
+    detail: Option<&'a str>,
+    severity: Option<&'a str>,
+}
+
+impl JournalEvent<'_> {
+    const fn new(kind: wire::DispatchEventKind) -> Self {
+        Self {
+            kind,
+            finding: None,
+            job: None,
+            related: None,
+            incident: None,
+            detail: None,
+            severity: None,
+        }
+    }
 }
 
 impl Header {
     fn fresh(uid: u32) -> Self {
         Self {
-            format: 1, epoch: FindingId::new().to_string(), sentinel_uid: uid,
-            initialized: false, ingest: None, coverage_gap: false,
-            skipped_unattributed: 0, dispatcher_digest: String::new(), receipts: Vec::new(),
-            journal_head: 0, journal: Vec::new(),
+            format: 1,
+            epoch: FindingId::new().to_string(),
+            sentinel_uid: uid,
+            initialized: false,
+            ingest: None,
+            coverage_gap: false,
+            skipped_unattributed: 0,
+            dispatcher_digest: String::new(),
+            receipts: Vec::new(),
+            journal_head: 0,
+            journal: Vec::new(),
+            source: None,
+            progress: Progress::default(),
         }
     }
 
     fn validate(&self, uid: u32, dispatcher: &[u8]) -> io::Result<()> {
-        let epoch = wire::FeedCursor { instance: self.epoch.clone(), sequence: 1 };
-        if self.format != 1 || !epoch.valid() || self.sentinel_uid != uid
+        let epoch = wire::FeedCursor {
+            instance: self.epoch.clone(),
+            sequence: 1,
+        };
+        if self.format != 1
+            || !epoch.valid()
+            || self.sentinel_uid != uid
             || self.dispatcher_digest != ContentDigest::of(dispatcher).to_string()
+            || !self.progress.valid()
+            || self.source.as_ref().is_some_and(|source| {
+                source.uid != uid || !self.progress.matches_host(&source.host)
+            })
             || self.receipts.len() > wire::MAX_RECEIPTS
             || self.journal.len() > wire::MAX_DISPATCH_HISTORY
             || self.journal_head >= u64::MAX - 1_000_000
             || self.journal_head < self.journal.len() as u64
-            || self.journal.last().map_or(self.journal_head != 0, |row| row.sequence != self.journal_head)
+            || self.journal.last().map_or(self.journal_head != 0, |row| {
+                row.sequence != self.journal_head
+            })
             || self.journal.iter().any(|row| !row.valid())
-            || self.journal.windows(2).any(|pair| pair[0].sequence.checked_add(1) != Some(pair[1].sequence))
+            || self
+                .journal
+                .windows(2)
+                .any(|pair| pair[0].sequence.checked_add(1) != Some(pair[1].sequence))
             || (!self.initialized && (self.ingest.is_some() || !self.receipts.is_empty()))
             || self.ingest.as_ref().is_some_and(|c| {
-                let cursor = wire::FeedCursor { instance: c.instance.clone(), sequence: c.seq };
+                let cursor = wire::FeedCursor {
+                    instance: c.instance.clone(),
+                    sequence: c.seq,
+                };
                 !cursor.valid()
             })
         {
@@ -121,26 +184,49 @@ impl Header {
         }
         let mut keys = std::collections::BTreeSet::new();
         for row in &self.receipts {
-            if row.actor.len() != 64 || !row.actor.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-                || row.result.validate().is_err() || row.result.request.ticket.owner_epoch != self.epoch
+            if row.actor.len() != 64
+                || !row
+                    .actor
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                || row.result.validate().is_err()
+                || row.result.request.ticket.owner_epoch != self.epoch
                 || !keys.insert((&row.actor, &row.result.request.request_id))
-            { return Err(invalid()); }
+            {
+                return Err(invalid());
+            }
         }
         Ok(())
     }
 
-    fn record(&mut self, now: i64, kind: wire::DispatchEventKind, finding: Option<&str>,
-        job: Option<u64>, related: Option<u64>, incident: Option<u64>,
-        detail: Option<&str>, severity: Option<&str>) {
+    fn record(&mut self, now: i64, event: JournalEvent<'_>) {
+        let JournalEvent {
+            kind,
+            finding,
+            job,
+            related,
+            incident,
+            detail,
+            severity,
+        } = event;
         // Loading rejects the exhaustion boundary; one poll is bounded.
         // On reaching the boundary save fails and poisons the owner.
         self.journal_head = self.journal_head.saturating_add(1);
-        if self.journal.len() == wire::MAX_DISPATCH_HISTORY { self.journal.remove(0); }
+        if self.journal.len() == wire::MAX_DISPATCH_HISTORY {
+            self.journal.remove(0);
+        }
         self.journal.push(wire::DispatchEventRow {
-            sequence: self.journal_head, at_unix: now, kind,
-            finding_id: finding.filter(|id| harw_dod_dispatch::is_uuid_v4(id)).map(str::to_owned),
-            job_id: job, related_job_id: related, incident_id: incident,
-            detail: detail.map(str::to_owned), severity: severity.map(str::to_owned),
+            sequence: self.journal_head,
+            at_unix: now,
+            kind,
+            finding_id: finding
+                .filter(|id| harw_dod_dispatch::is_uuid_v4(id))
+                .map(str::to_owned),
+            job_id: job,
+            related_job_id: related,
+            incident_id: incident,
+            detail: detail.map(str::to_owned),
+            severity: severity.map(str::to_owned),
         });
     }
 
@@ -148,16 +234,56 @@ impl Header {
         use wire::DispatchEventKind as K;
         for action in actions {
             match action {
-                DispatchAction::Notify { finding_id, severity, rule_id } =>
-                    self.record(now, K::Notice, Some(finding_id), None, None, None, Some(rule_id), Some(severity.as_str())),
-                DispatchAction::EnqueuedTriage { job_id, role } =>
-                    self.record(now, K::Queued, trigger, Some(job_id.as_u64()), None, None, Some(role.role_name()), None),
-                DispatchAction::AskUser { finding_id } =>
-                    self.record(now, K::QuestionOpened, Some(finding_id), None, None, None, None, None),
-                DispatchAction::AskWithdrawn { finding_id } =>
-                    self.record(now, K::QuestionWithdrawn, Some(finding_id), None, None, None, None, None),
-                DispatchAction::Dropped { finding_id, reason } =>
-                    self.record(now, K::Dropped, Some(finding_id), None, None, None, Some(reason.as_str()), None),
+                DispatchAction::Notify {
+                    finding_id,
+                    severity,
+                    rule_id,
+                } => self.record(
+                    now,
+                    JournalEvent {
+                        finding: Some(finding_id),
+                        detail: Some(rule_id),
+                        severity: Some(severity.as_str()),
+                        ..JournalEvent::new(K::Notice)
+                    },
+                ),
+                DispatchAction::EnqueuedTriage { job_id, role } => self.record(
+                    now,
+                    JournalEvent {
+                        finding: trigger,
+                        job: Some(job_id.as_u64()),
+                        detail: Some(role.role_name()),
+                        ..JournalEvent::new(K::Queued)
+                    },
+                ),
+                DispatchAction::AskUser { finding_id } => self.record(
+                    now,
+                    JournalEvent {
+                        finding: Some(finding_id),
+                        ..JournalEvent::new(K::QuestionOpened)
+                    },
+                ),
+                DispatchAction::AskWithdrawn { finding_id } => {
+                    self.progress.mark(finding_id, Disposition::Withdrawn);
+                    self.record(
+                        now,
+                        JournalEvent {
+                            finding: Some(finding_id),
+                            ..JournalEvent::new(K::QuestionWithdrawn)
+                        },
+                    );
+                }
+                DispatchAction::Dropped { finding_id, reason } => {
+                    self.progress.mark(finding_id, Disposition::Dropped);
+                    self.record(
+                        now,
+                        JournalEvent {
+                            finding: Some(finding_id),
+                            detail: Some(reason.as_str()),
+                            ..JournalEvent::new(K::Dropped)
+                        },
+                    );
+                }
                 DispatchAction::Starved { cause, .. } => {
                     let detail = match cause {
                         harw_dod_dispatch::StarvedCause::Breaker => "breaker",
@@ -166,31 +292,95 @@ impl Header {
                         harw_dod_dispatch::StarvedCause::GlobalBudget => "global-budget",
                         harw_dod_dispatch::StarvedCause::ReserveExhausted => "reserve-exhausted",
                     };
-                    self.record(now, K::Starved, trigger, None, None, None, Some(detail), Some("high"));
+                    self.record(
+                        now,
+                        JournalEvent {
+                            finding: trigger,
+                            detail: Some(detail),
+                            severity: Some("high"),
+                            ..JournalEvent::new(K::Starved)
+                        },
+                    );
                 }
-                DispatchAction::Grouped { incident_id, finding_id } =>
-                    self.record(now, K::Grouped, Some(finding_id), None, None, Some(incident_id.as_u64()), None, None),
-                DispatchAction::Merged { from, into } =>
-                    self.record(now, K::Merged, trigger, Some(from.as_u64()), Some(into.as_u64()), None, None, None),
+                DispatchAction::Grouped {
+                    incident_id,
+                    finding_id,
+                } => self.record(
+                    now,
+                    JournalEvent {
+                        finding: Some(finding_id),
+                        incident: Some(incident_id.as_u64()),
+                        ..JournalEvent::new(K::Grouped)
+                    },
+                ),
+                DispatchAction::Merged { from, into } => self.record(
+                    now,
+                    JournalEvent {
+                        finding: trigger,
+                        job: Some(from.as_u64()),
+                        related: Some(into.as_u64()),
+                        ..JournalEvent::new(K::Merged)
+                    },
+                ),
             }
         }
     }
 
-    fn journal_page(&self, after: Option<&wire::DispatchJournalCursor>) -> wire::DispatchJournalPage {
-        let oldest = self.journal.first().map_or(0, |row| row.sequence.saturating_sub(1));
-        let continuous = after.filter(|cursor| cursor.owner_epoch == self.epoch
-            && cursor.sequence >= oldest && cursor.sequence <= self.journal_head);
+    fn mark_gap(&mut self, now: i64, reason: &str) -> bool {
+        let changed = !self.coverage_gap
+            || self.journal.last().is_none_or(|last| {
+                last.kind != wire::DispatchEventKind::SourceGap
+                    || last.detail.as_deref() != Some(reason)
+            });
+        self.coverage_gap = true;
+        if changed {
+            self.record(
+                now,
+                JournalEvent {
+                    detail: Some(reason),
+                    ..JournalEvent::new(wire::DispatchEventKind::SourceGap)
+                },
+            );
+        }
+        changed
+    }
+
+    fn journal_page(
+        &self,
+        after: Option<&wire::DispatchJournalCursor>,
+    ) -> wire::DispatchJournalPage {
+        let oldest = self
+            .journal
+            .first()
+            .map_or(0, |row| row.sequence.saturating_sub(1));
+        let continuous = after.filter(|cursor| {
+            cursor.owner_epoch == self.epoch
+                && cursor.sequence >= oldest
+                && cursor.sequence <= self.journal_head
+        });
         let gap = after.is_some() && continuous.is_none();
         let start = continuous.map_or_else(
             || self.journal.len().saturating_sub(wire::MAX_RECENT_DISPATCH),
-            |cursor| self.journal.partition_point(|row| row.sequence <= cursor.sequence),
+            |cursor| {
+                self.journal
+                    .partition_point(|row| row.sequence <= cursor.sequence)
+            },
         );
-        let rows: Vec<_> = self.journal.iter().skip(start).take(wire::MAX_RECENT_DISPATCH).cloned().collect();
+        let rows: Vec<_> = self
+            .journal
+            .iter()
+            .skip(start)
+            .take(wire::MAX_RECENT_DISPATCH)
+            .cloned()
+            .collect();
         let next_sequence = rows.last().map_or(self.journal_head, |row| row.sequence);
         wire::DispatchJournalPage {
             retained_total: self.journal.len() as u32,
             head_sequence: self.journal_head,
-            next_sequence, gap, more: next_sequence < self.journal_head, rows,
+            next_sequence,
+            gap,
+            more: next_sequence < self.journal_head,
+            rows,
         }
     }
 }
@@ -201,10 +391,14 @@ struct Namespace {
     dod: File,
     root: File,
     lock: File,
+    dod_name: &'static str,
+    admin_uid: Option<u32>,
 }
 fn private(dir: &File) -> io::Result<()> {
     ensure_owned_directory(dir)?;
-    if dir.metadata()?.mode() & 0o077 != 0 { return Err(invalid()); }
+    if dir.metadata()?.mode() & 0o077 != 0 {
+        return Err(invalid());
+    }
     Ok(())
 }
 
@@ -213,111 +407,216 @@ impl Namespace {
         let home_path = home_path.canonicalize()?;
         let home = File::from(open_dir_nofollow(&home_path)?);
         ensure_owned_directory(&home)?;
-        if mkdir_at(home.as_fd(), Path::new("dod"), 0o700)? { home.sync_all()?; }
-        let dod = open_dir_at(home.as_fd(), Path::new("dod"))?;
-        ensure_owned_directory(&dod)?;
+        if mkdir_at(home.as_fd(), Path::new("dod"), 0o700)? {
+            home.sync_all()?;
+        }
+        Self::claim_root(home_path, home, "dod", None)
+    }
+
+    fn claim_installed(sentinel_uid: u32) -> io::Result<(Self, bool)> {
+        for path in ["/", "/var", "/var/lib", HOST_PARENT] {
+            source::check_directory(Path::new(path), 0)?;
+        }
+        let home_path = PathBuf::from(HOST_PARENT);
+        let home = File::from(open_dir_nofollow(&home_path)?);
+        let service = open_dir_at(home.as_fd(), Path::new(HOST_OWNER))?;
+        let owner_uid = service.metadata()?.uid();
+        if owner_uid == 0 || owner_uid == sentinel_uid {
+            return Err(invalid());
+        }
+        Self::claim_root(home_path, home, HOST_OWNER, Some(0))
+    }
+
+    fn claim_root(
+        home_path: PathBuf,
+        home: File,
+        dod_name: &'static str,
+        admin_uid: Option<u32>,
+    ) -> io::Result<(Self, bool)> {
+        let dod = open_dir_at(home.as_fd(), Path::new(dod_name))?;
+        if admin_uid.is_some() {
+            private(&dod)?;
+        } else {
+            ensure_owned_directory(&dod)?;
+        }
         let created = mkdir_at(dod.as_fd(), Path::new(ROOT), 0o700)?;
         let root = open_dir_at(dod.as_fd(), Path::new(ROOT))?;
         private(&root)?;
-        let mode = if created {
-            OpenMode { read: true, ..OpenMode::write_create_new(0o600) }
-        } else {
-            OpenMode::read_write()
+        let create = OpenMode {
+            read: true,
+            ..OpenMode::write_create_new(0o600)
         };
-        let lock = open_beneath(root.as_fd(), Path::new(LOCK), mode)?;
+        let lock_path = Path::new(LOCK);
+        let lock = if created || admin_uid.is_some() {
+            match open_beneath(root.as_fd(), lock_path, create) {
+                Err(error)
+                    if admin_uid.is_some() && error.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    open_beneath(root.as_fd(), lock_path, OpenMode::read_write())?
+                }
+                result => result?,
+            }
+        } else {
+            open_beneath(root.as_fd(), lock_path, OpenMode::read_write())?
+        };
         lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "DoD owner already active"),
+            std::fs::TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "DoD owner already active")
+            }
             std::fs::TryLockError::Error(error) => error,
         })?;
-        let ns = Self { home_path, home, dod, root, lock };
+        let ns = Self {
+            home_path,
+            home,
+            dod,
+            root,
+            lock,
+            dod_name,
+            admin_uid,
+        };
         ns.confirm()?;
-        if created {
+        if created || admin_uid.is_some() {
             ns.lock.sync_all()?;
             ns.root.sync_all()?;
             ns.dod.sync_all()?;
         }
-        Ok((ns, created))
+        let uninitialized = if admin_uid.is_some() {
+            !ns.sealed()?
+                && harw_fsutil::entry_type_at(ns.root.as_fd(), Path::new(STATE))?.is_none()
+        } else {
+            created
+        };
+        Ok((ns, uninitialized))
+    }
+
+    fn sealed(&self) -> io::Result<bool> {
+        match self.lock.metadata()?.len() {
+            0 => Ok(false),
+            1 => {
+                let mut marker = [0];
+                self.lock.read_exact_at(&mut marker, 0)?;
+                if marker == *b"1" {
+                    Ok(true)
+                } else {
+                    Err(invalid())
+                }
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    fn seal_initial_checkpoint(&self) -> io::Result<()> {
+        self.confirm()?;
+        if !self.sealed()? {
+            self.lock.write_all_at(b"1", 0)?;
+            self.lock.sync_all()?;
+        }
+        Ok(())
     }
 
     fn confirm(&self) -> io::Result<()> {
-        ensure_owned_directory(&self.home)?;
-        ensure_owned_directory(&self.dod)?;
+        if let Some(admin_uid) = self.admin_uid {
+            source::check_directory(&self.home_path, admin_uid)?;
+            private(&self.dod)?;
+        } else {
+            ensure_owned_directory(&self.home)?;
+            ensure_owned_directory(&self.dod)?;
+        }
         private(&self.root)?;
         ensure_private_regular(&self.lock)?;
         let actual = File::from(open_dir_nofollow(&self.home_path)?).metadata()?;
         let expected = self.home.metadata()?;
         if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino())
             || self.lock.metadata()?.nlink() != 1
-            || !same_file_at(self.home.as_fd(), Path::new("dod"), &self.dod)?
+            || !same_file_at(self.home.as_fd(), Path::new(self.dod_name), &self.dod)?
             || !same_file_at(self.dod.as_fd(), Path::new(ROOT), &self.root)?
             || !same_file_at(self.root.as_fd(), Path::new(LOCK), &self.lock)?
-        { return Err(invalid()); }
+        {
+            return Err(invalid());
+        }
         Ok(())
     }
 
-    fn load(&self, uid: u32) -> io::Result<(Header, Dispatcher)> {
+    fn root_path(&self) -> PathBuf {
+        self.home_path.join(self.dod_name).join(ROOT)
+    }
+
+    fn load(&self, uid: u32, config: DispatchConfig) -> io::Result<(Header, Dispatcher)> {
         self.confirm()?;
         let file = open_beneath(self.root.as_fd(), Path::new(STATE), OpenMode::read_only())?;
         ensure_private_regular(&file)?;
         let meta = file.metadata()?;
-        if meta.nlink() != 1 || meta.len() > MAX_STATE as u64 { return Err(invalid()); }
+        if meta.nlink() != 1 || meta.len() > MAX_STATE as u64 {
+            return Err(invalid());
+        }
         let mut bytes = Vec::new();
-        file.take(MAX_STATE as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_STATE { return Err(invalid()); }
-        let split = bytes.iter().position(|byte| *byte == b'\n').ok_or_else(invalid)?;
-        if split > MAX_HEADER { return Err(invalid()); }
+        (&file).take(MAX_STATE as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_STATE {
+            return Err(invalid());
+        }
+        let state = Self::decode(&bytes, uid, config)?;
+        // A previous atomic rename may have returned an uncertain directory sync.
+        file.sync_all()?;
+        self.root.sync_all()?;
+        self.confirm()?;
+        Ok(state)
+    }
+
+    fn decode(bytes: &[u8], uid: u32, config: DispatchConfig) -> io::Result<(Header, Dispatcher)> {
+        let split = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or_else(invalid)?;
+        if split > MAX_HEADER {
+            return Err(invalid());
+        }
         let header: Header = serde_json::from_slice(&bytes[..split]).map_err(|_| invalid())?;
         let state = &bytes[split + 1..];
         header.validate(uid, state)?;
         let dispatch = DispatchState::from_json_bounded(state).map_err(|_| invalid())?;
-        let dispatch = Dispatcher::restore(config(), dispatch).map_err(|_| invalid())?;
+        let dispatch = Dispatcher::restore(config, dispatch).map_err(|_| invalid())?;
         Ok((header, dispatch))
     }
 
-    fn save(&self, header: &Header, dispatcher: &Dispatcher) -> io::Result<()> {
-        self.confirm()?;
+    fn encode(header: &Header, dispatcher: &Dispatcher) -> io::Result<Vec<u8>> {
         let state = dispatcher.snapshot().to_json().map_err(|_| invalid())?;
-        if state.len() > MAX_STATE { return Err(invalid()); }
+        if state.len() > MAX_STATE {
+            return Err(invalid());
+        }
         let mut header = header.clone();
         header.dispatcher_digest = ContentDigest::of(&state).to_string();
         header.validate(header.sentinel_uid, &state)?;
         let mut bytes = serde_json::to_vec(&header).map_err(|_| invalid())?;
-        if bytes.len() > MAX_HEADER || bytes.len().saturating_add(1).saturating_add(state.len()) > MAX_STATE {
+        if bytes.len() > MAX_HEADER
+            || bytes.len().saturating_add(1).saturating_add(state.len()) > MAX_STATE
+        {
             return Err(invalid());
         }
         bytes.push(b'\n');
         bytes.extend_from_slice(&state);
-        // Same descriptor anchoring used by private remote writer. The
-        // directory is private, not writable by the monitored workload.
-        let root = PathBuf::from("/proc/self/fd").join(self.root.as_raw_fd().to_string()).join(".");
-        let reopened = File::from(open_dir_nofollow(&root)?).metadata()?;
-        let pinned = self.root.metadata()?;
-        if (reopened.dev(), reopened.ino()) != (pinned.dev(), pinned.ino()) { return Err(invalid()); }
-        write_atomic(&root.join(STATE), &bytes, AtomicWriteOptions::private())?;
+        Ok(bytes)
+    }
+
+    fn save(&self, header: &Header, dispatcher: &Dispatcher) -> io::Result<()> {
+        self.save_bytes(STATE, &Self::encode(header, dispatcher)?)
+    }
+
+    fn save_bytes(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        use harw_fsutil::{AtomicWriteOutcome, write_atomic_at_with_outcome};
+        self.confirm()?;
+        match write_atomic_at_with_outcome(
+            self.root.as_fd(),
+            std::ffi::OsStr::new(name),
+            bytes,
+            AtomicWriteOptions::private(),
+        )? {
+            AtomicWriteOutcome::Committed => {},
+            AtomicWriteOutcome::DurabilityUncertain(error) => return Err(error),
+        }
         self.confirm()
     }
 }
 
-// Deployment contract: /var/lib is root-controlled, then the state and
-// export directory are owned by the dedicated Sentinel UID. The runtime
-// itself must not be root or that UID. The Sentinel remains trusted to
-// produce evidence; this is not cryptographic spool verification.
-fn protected_dir(path: &Path) -> io::Result<fs::Metadata> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.mode() & 0o022 != 0 { return Err(invalid()); }
-    Ok(meta)
-}
-fn installed_uid(home_uid: u32) -> io::Result<u32> {
-    for parent in ["/", "/var", "/var/lib"] {
-        if protected_dir(Path::new(parent))?.uid() != 0 { return Err(invalid()); }
-    }
-    let base = Path::new(SYSTEM_EXPORT_DIR).parent().ok_or_else(invalid)?;
-    let uid = protected_dir(base)?.uid();
-    if home_uid == 0 || uid == 0 || uid == home_uid || protected_dir(Path::new(SYSTEM_EXPORT_DIR))?.uid() != uid {
-        return Err(invalid());
-    }
-    Ok(uid)
-}
 fn project(line: &FindingLine) -> Option<DispatchFinding> {
     let origin = line.dispatch.as_ref()?;
     if line.schema_version != Some(4) || !origin.valid() || !line.has_uuid_v4_id() {
@@ -340,201 +639,383 @@ fn project(line: &FindingLine) -> Option<DispatchFinding> {
         FindingHardness::Inferred => Hardness::Inferred,
     };
     Some(DispatchFinding {
-        finding_id: line.finding_id.as_str().to_owned(), rule_id: line.rule_id.clone(),
-        severity, hardness, kind, dedup_key: line.dedup_key.clone()?,
-        cgroup_kid: line.cgroup_kid, uid: origin.uid, sensor: origin.sensor.clone(),
-        occurrences: line.occurrences?, observed_at_unix: line.observed_at.unix_timestamp(),
-        scope_obfuscated: line.scope_obfuscated, record_digest: line.record_digest.clone(),
+        finding_id: line.finding_id.as_str().to_owned(),
+        rule_id: line.rule_id.clone(),
+        severity,
+        hardness,
+        kind,
+        dedup_key: line.dedup_key.clone()?,
+        cgroup_kid: line.cgroup_kid,
+        uid: origin.uid,
+        sensor: origin.sensor.clone(),
+        occurrences: line.occurrences?,
+        observed_at_unix: line.observed_at.unix_timestamp(),
+        scope_obfuscated: line.scope_obfuscated,
+        record_digest: line.record_digest.clone(),
         loopback: origin.loopback && line.rule_id == harw_dod_dispatch::RULE_EGRESS_FLOW,
         verified_source: true,
         fingerprint: TriageFingerprint {
-            port: line.evidence_card.as_ref().and_then(|card| card.destination).map(|addr| addr.port()),
+            port: line
+                .evidence_card
+                .as_ref()
+                .and_then(|card| card.destination)
+                .map(|addr| addr.port()),
             ..TriageFingerprint::default()
         },
     })
+}
+
+fn initialize(
+    ns: &Namespace,
+    created: bool,
+    legacy: Option<&Namespace>,
+    source: &DodSystemSource,
+    config: DispatchConfig,
+) -> io::Result<(Header, Dispatcher)> {
+    let uid = source.identity.uid;
+    if !created {
+        let (header, dispatcher) = ns.load(uid, config)?;
+        if header.source.as_ref() != Some(&source.identity) {
+            return Err(invalid());
+        }
+        return Ok((header, dispatcher));
+    }
+    let (mut header, dispatcher) = if let Some(legacy) = legacy {
+        let (mut header, dispatcher) = legacy.load(uid, config)?;
+        let now = OffsetDateTime::now_utc();
+        let capture = source.tail(now)?.unwrap_or_default();
+        if capture.unstable {
+            return Err(invalid());
+        }
+        let tail = capture.tail;
+        if let Some(cursor) = &header.ingest {
+            if !tail
+                .lines
+                .iter()
+                .any(|line| FindingsCursor::of(line).as_ref() == Some(cursor))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy DoD cursor cannot be bound to this installation",
+                ));
+            }
+            for position in tail.lines.iter().filter_map(FindingsCursor::of) {
+                header.progress.observe(&position);
+                if position == *cursor {
+                    break;
+                }
+            }
+        }
+        if dispatcher
+            .pending_questions(now.unix_timestamp())
+            .iter()
+            .any(|question| {
+                !tail.lines.iter().any(|line| {
+                    line.finding_id.as_str() == question.ticket.finding_id
+                        && line.record_digest.as_deref()
+                            == Some(question.ticket.record_digest.as_str())
+                })
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy DoD questions cannot be bound to this installation",
+            ));
+        }
+        header.mark_gap(now.unix_timestamp(), "legacy-terminal-coverage");
+        (header, dispatcher)
+    } else {
+        (
+            Header::fresh(uid),
+            Dispatcher::new(config).map_err(|_| invalid())?,
+        )
+    };
+    header.source = Some(source.identity.clone());
+    ns.save(&header, &dispatcher)?;
+    Ok((header, dispatcher))
+}
+
+struct Work {
+    job: TriageJob,
+    attempt: Attempt,
+    context: harw_ops::dod::DodSnapshot,
+    deadline: tokio::time::Instant,
+}
+
+struct Finished {
+    work: Work,
+    result: Result<String, &'static str>,
+    retry: bool,
 }
 
 struct Live {
     header: Header,
     dispatcher: Dispatcher,
     last_poll: Option<Instant>,
+    egress_ready: bool,
     poisoned: bool,
 }
 
-/// A single cooperating owner per canonical Harw home, not a host-global
-/// exclusion against another OS account. The default observer has no executor.
+impl Live {
+    fn reconcile(&mut self) {
+        self.header.progress.link_retained(&self.dispatcher);
+        self.header.progress.complete_prefix();
+    }
+
+    fn finish(&mut self, job: &TriageJob, reference: Option<VerdictRef>, now: i64, reason: &str) {
+        let outcome = if reference.is_some() {
+            TriageOutcome::Verdict
+        } else {
+            TriageOutcome::Failed
+        };
+        self.dispatcher.complete(&job.job_id(), outcome, now);
+        self.header.progress.finish(
+            job.job_id(),
+            &FindingId::from_str(job.finding_id()),
+            reference,
+        );
+        self.header.record(
+            now,
+            JournalEvent {
+                finding: Some(job.finding_id()),
+                job: Some(job.job_id().as_u64()),
+                detail: Some(reason),
+                severity: Some("info"),
+                ..JournalEvent::new(wire::DispatchEventKind::Notice)
+            },
+        );
+    }
+}
+
+/// Public status when the installed Sentinel egress policy cannot be established.
+pub const EGRESS_UNAVAILABLE: &str = "notify only: trusted Sentinel triage egress unavailable";
+
+/// Whether the installed, root-trusted Sentinel active profile permits triage egress.
+#[must_use]
+pub fn triage_egress_ready() -> bool {
+    harw_dod_client::read_system_config(None).is_ok_and(|report| report.allows_triage_egress())
+}
+
+/// Production triage availability for one installed owner lease.
+pub enum DodRoute {
+    /// Deterministic notices, with the reason exposed to read-only clients.
+    Notify(&'static str),
+    /// One explicitly configured and usable model route.
+    Triage(DodTriageSpawner),
+}
+
+/// The sole unprivileged gateway writer for the fixed observation host.
 pub struct DodWatch {
     ns: Namespace,
+    _legacy: Option<Namespace>,
     uid: u32,
-    home_uid: u32,
-    source: Option<VerifiedFindingsExport>,
-    started: AtomicBool,
+    source: Option<DodSystemSource>,
+    config: DispatchConfig,
+    route: DodRoute,
+    metrics: Option<Arc<DispatchMetrics>>,
     live: Mutex<Live>,
 }
 
+impl std::fmt::Debug for DodWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DodWatch").finish_non_exhaustive()
+    }
+}
+
 impl DodWatch {
-    pub fn open(home: &Path) -> io::Result<Self> {
-        // Refuse an unavailable system deployment before creating state.
-        let resolved = home.canonicalize()?;
-        let home_file = File::from(open_dir_nofollow(&resolved)?);
-        ensure_owned_directory(&home_file)?;
-        let home_uid = home_file.metadata()?.uid();
-        let uid = installed_uid(home_uid)?;
-        let source = VerifiedFindingsExport::open(Path::new(SYSTEM_EXPORT_DIR), uid)
-            .map_err(io::Error::other)?;
-        let (ns, created) = Namespace::claim(&resolved)?;
-        if ns.home.metadata()?.uid() != home_uid { return Err(invalid()); }
-        let mut owner = Self::open_claimed(ns, created, uid, home_uid)?;
-        owner.source = Some(source);
+    /// Claim the provisioned host root and bind it to the protected local source.
+    pub fn open(
+        home: &Path,
+        route: DodRoute,
+        max_parallel: u8,
+        metrics: Arc<DispatchMetrics>,
+    ) -> io::Result<Self> {
+        Self::open_inner(Some(home), route, max_parallel, Some(metrics), None)
+    }
+
+    fn open_inner(
+        home: Option<&Path>,
+        route: DodRoute,
+        max_parallel: u8,
+        metrics: Option<Arc<DispatchMetrics>>,
+        decisions: Option<&owner::DecisionLog>,
+    ) -> io::Result<Self> {
+        let source = DodSystemSource::open()?;
+        let uid = source.identity.uid;
+        let legacy = if let Some(home) = home {
+            match fs::symlink_metadata(home.join("dod").join(ROOT)) {
+                Ok(metadata) if metadata.is_dir() => Some(Namespace::claim(home)?.0),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                _ => return Err(invalid()),
+            }
+        } else {
+            None
+        };
+        let (ns, created) = Namespace::claim_installed(uid)?;
+        let owner_uid = ns.dod.metadata()?.uid();
+        if legacy
+            .as_ref()
+            .is_some_and(|ns| ns.dod.metadata().map_or(true, |m| m.uid() != owner_uid))
+        {
+            return Err(invalid());
+        }
+        let config = DispatchConfig {
+            max_parallel: usize::from(max_parallel),
+            ..config()
+        };
+        let (mut header, mut dispatcher) = initialize(&ns, created, legacy.as_ref(), &source, config)?;
+        if let Some(decisions) = decisions {
+            owner::recover_answer(&ns, &mut header, &mut dispatcher, config, decisions)?;
+        } else if owner::has_prepared_answer(&ns)? {
+            return Err(invalid());
+        }
+        ns.seal_initial_checkpoint()?;
+        let egress_ready = matches!(&route, DodRoute::Triage(_)) && triage_egress_ready();
+        let owner = Self {
+            ns,
+            _legacy: legacy,
+            uid,
+            source: Some(source),
+            config,
+            route,
+            metrics,
+            live: Mutex::new(Live {
+                header,
+                dispatcher,
+                last_poll: None,
+                egress_ready,
+                poisoned: false,
+            }),
+        };
+        owner.recover()?;
+        if let Some(source) = &owner.source {
+            let now = OffsetDateTime::now_utc();
+            if let (Ok(tail), Ok(health)) = (source.tail(now), source.health(now)) {
+                let current = tail.is_some() && health.is_some();
+                owner.ingest_capture(tail.unwrap_or_default(), now.unix_timestamp(), current)?;
+            }
+        }
         Ok(owner)
     }
 
-    fn open_claimed(ns: Namespace, created: bool, uid: u32, home_uid: u32) -> io::Result<Self> {
+    #[cfg(test)]
+    fn open_claimed(ns: Namespace, created: bool, uid: u32, _home_uid: u32) -> io::Result<Self> {
+        let config = config();
         let (header, dispatcher) = if created {
             let header = Header::fresh(uid);
-            let dispatcher = Dispatcher::new(config()).map_err(|_| invalid())?;
+            let dispatcher = Dispatcher::new(config).map_err(|_| invalid())?;
             ns.save(&header, &dispatcher)?;
             (header, dispatcher)
         } else {
-            ns.load(uid)?
+            ns.load(uid, config)?
         };
         Ok(Self {
-            ns, uid, home_uid, source: None,
-            started: AtomicBool::new(false),
-            live: Mutex::new(Live { header, dispatcher, last_poll: None, poisoned: false }),
+            ns,
+            _legacy: None,
+            uid,
+            source: None,
+            config,
+            route: DodRoute::Notify("test"),
+            metrics: None,
+            live: Mutex::new(Live {
+                header,
+                dispatcher,
+                last_poll: None,
+                egress_ready: true,
+                poisoned: false,
+            }),
         })
     }
 
-    /// One supervised task independent of phones and sessions. The owner
-    /// stays alive only while the host retains it. No task owns a strong
-    /// reference during sleep, and only one blocking poll is in flight.
-    pub fn start(self: &Arc<Self>) {
-        self.start_with_advisory(None);
+    /// The descriptor-pinned export shared by the read-only operator ports.
+    #[must_use]
+    pub fn system_source(&self) -> Option<&DodSystemSource> {
+        self.source.as_ref()
     }
 
-    /// The optional worker is an explicitly selected read-only model route.
-    /// Calling start twice cannot create a second dispatcher loop.
-    pub fn start_with_advisory(self: &Arc<Self>, worker: Option<DodAdvisoryWorker>) {
-        if self.started.swap(true, Ordering::AcqRel) {
-            return;
+    /// Verified verdicts written by this host owner.
+    #[must_use]
+    pub fn verdict_store(&self) -> VerdictStore {
+        VerdictStore::new(&self.ns.root_path())
+    }
+
+    /// Read-only handle to the fixed installed owner's verdict history.
+    #[must_use]
+    pub fn system_verdict_store() -> VerdictStore {
+        VerdictStore::new(&Path::new(HOST_PARENT).join(HOST_OWNER).join(ROOT))
+    }
+
+    /// Verify that the owner completed a recent trusted source poll.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.live.lock().is_ok_and(|live| Self::current(&live))
+    }
+
+    fn poll(&self) -> io::Result<Vec<Work>> {
+        let source = self.source.as_ref().ok_or_else(invalid)?;
+        let now = OffsetDateTime::now_utc();
+        let health = source.health(now)?;
+        let capture = source.tail(now)?;
+        let fresh = capture.as_ref().is_some_and(|capture| !capture.unstable) && health.is_some();
+        let capture = capture.unwrap_or_default();
+        let snapshot = fresh.then(|| source.snapshot(capture.tail.clone(), health, now));
+        let egress_ready = matches!(&self.route, DodRoute::Triage(_)) && triage_egress_ready();
+        self.live.lock().map_err(|_| invalid())?.egress_ready = egress_ready;
+        self.ingest_capture(capture, now.unix_timestamp(), fresh)?;
+        match snapshot {
+            Some(snapshot) => self.prepare(snapshot, now.unix_timestamp()),
+            None => Ok(Vec::new()),
         }
-        let weak = Arc::downgrade(self);
-        let _task = tokio::spawn(async move {
-            loop {
-                let Some(owner) = weak.upgrade() else { break; };
-                let result = tokio::task::spawn_blocking(move || owner.poll()).await;
-                if result.is_err() { break; }
-                if let Some(worker) = &worker {
-                    worker.run_one(&weak).await;
-                }
-                tokio::time::sleep(POLL).await;
-            }
-        });
     }
 
-    fn checked_source(&self) -> io::Result<&VerifiedFindingsExport> {
-        if installed_uid(self.home_uid)? != self.uid {
+    fn ingest_capture(
+        &self,
+        capture: harw_dod_client::findings::VerifiedExportTail,
+        now: i64,
+        current: bool,
+    ) -> io::Result<()> {
+        if !capture.unstable {
+            return self.ingest_with_source(capture.tail, now, current);
+        }
+        let mut live = self.live.lock().map_err(|_| invalid())?;
+        live.last_poll = None;
+        if live.poisoned {
             return Err(invalid());
         }
-        let source = self.source.as_ref().ok_or_else(invalid)?;
-        source.confirm().map_err(io::Error::other)?;
-        Ok(source)
-    }
-
-    fn checked_tail(
-        source: &VerifiedFindingsExport,
-        now: OffsetDateTime,
-    ) -> io::Result<Option<FindingsTail>> {
-        match source.read_tail(MAX_TAIL_BYTES, now) {
-            Ok(tail) => Ok(Some(tail)),
-            Err(error) if error.is_not_found() && source.verified_empty().map_err(io::Error::other)? => {
-                Ok(None)
-            }
-            Err(error) => Err(io::Error::other(error)),
+        self.ns.confirm()?;
+        if live.header.mark_gap(now, "unstable-export") {
+            self.persist(&mut live)?;
         }
+        Ok(())
     }
 
-    /// The same pinned Sentinel directory supplies dispatch and operator observations.
-    /// No configured fallback path or request-provided path is accepted here.
-    pub fn checked_observation(
-        &self,
-        now: OffsetDateTime,
-    ) -> io::Result<(Option<FindingsTail>, Option<HealthReport>)> {
-        let source = self.checked_source()?;
-        let findings = Self::checked_tail(source, now)?;
-        let health = source.read_health().map_err(io::Error::other)?;
-        self.checked_source()?;
-        Ok((findings, health))
-    }
-
-    fn poll(&self) {
-        let result = (|| {
-            let source = self.checked_source()?;
-            let now = OffsetDateTime::now_utc();
-            match Self::checked_tail(source, now)? {
-                Some(tail) => self.ingest(tail, now.unix_timestamp()),
-                // Only an empty pinned current and retained export can establish
-                // the starting baseline. An unreadable source never advances it.
-                None => self.ingest_with_source(
-                    FindingsTail { lines: Vec::new(), truncated: false },
-                    now.unix_timestamp(),
-                    false,
-                ),
-            }
-        })();
-        if result.is_err() {
-            if let Ok(mut live) = self.live.lock() {
-                if live.last_poll.take().is_some() {
-                    tracing::warn!("DoD watch source or persistence unavailable");
-                }
-            }
-        }
-    }
-
+    #[cfg(test)]
     fn ingest(&self, tail: FindingsTail, now: i64) -> io::Result<()> {
         self.ingest_with_source(tail, now, true)
     }
 
-    fn ingest_with_source(&self, tail: FindingsTail, now: i64, readable: bool) -> io::Result<()> {
+    fn ingest_with_source(&self, tail: FindingsTail, now: i64, current: bool) -> io::Result<()> {
         let mut live = self.live.lock().map_err(|_| invalid())?;
-        if live.poisoned { return Err(invalid()); }
+        if live.poisoned {
+            return Err(invalid());
+        }
         self.ns.confirm()?;
-        if !readable && live.header.initialized { live.last_poll = None; return Ok(()); }
-        let head = tail.lines.iter().rev().find_map(FindingsCursor::of);
+        let before = live.dispatcher.counters().breaker_trips;
         let mut changed = false;
         if !live.header.initialized {
-            // On first enable, baseline existing history rather than ask
-            // about old loopback traffic. Expose that missing coverage.
-            live.header.coverage_gap = tail.truncated || !tail.lines.is_empty();
-            if live.header.coverage_gap {
-                live.header.record(now, wire::DispatchEventKind::SourceGap, None, None, None, None, Some("initial-baseline"), None);
+            // Baseline previously retained history and explain its absent triage coverage.
+            if tail.truncated || !tail.lines.is_empty() {
+                live.header.mark_gap(now, "initial-baseline");
             }
-            live.header.ingest = head;
+            for position in tail.lines.iter().filter_map(FindingsCursor::of) {
+                if live.header.progress.observe(&position) {
+                    live.header.ingest = Some(position);
+                }
+            }
             live.header.initialized = true;
             changed = true;
-        } else {
-            let page = harw_dod_client::cursor::replay_page(tail, live.header.ingest.as_ref(), 64);
-            if page.gap {
-                // Unknown history cannot reopen old questions or charge a
-                // partition again. Preserve the gap and start at a new head.
-                live.header.coverage_gap = true;
-                live.header.record(now, wire::DispatchEventKind::SourceGap, None, None, None, None, Some("cursor-gap"), None);
-                live.header.ingest = head;
-                changed = true;
-            } else if !page.lines.is_empty() {
-                for line in &page.lines {
-                    if let Some(finding) = project(line) {
-                        let trigger = finding.finding_id.clone();
-                        let actions = live.dispatcher.offer(finding, now);
-                        live.header.record_actions(now, Some(&trigger), &actions);
-                    } else {
-                        live.header.skipped_unattributed = live.header.skipped_unattributed.saturating_add(1);
-                        live.header.record(now, wire::DispatchEventKind::Unattributed, Some(line.finding_id.as_str()), None, None, None, None, None);
-                    }
-                }
-                live.header.ingest = page.cursor;
-                changed = true;
-            }
+        } else if current || !tail.lines.is_empty() {
+            changed = self.ingest_page(&mut live, tail, now, current);
         }
         let expired = live.dispatcher.expire_questions(now);
         if !expired.is_empty() {
@@ -542,14 +1023,484 @@ impl DodWatch {
             changed = true;
         }
         if changed {
-            if let Err(error) = self.ns.save(&live.header, &live.dispatcher) {
-                live.poisoned = true;
-                live.last_poll = None;
-                return Err(error);
+            live.reconcile();
+            self.persist(&mut live)?;
+            if let Some(metrics) = &self.metrics {
+                let episodes = live
+                    .dispatcher
+                    .counters()
+                    .breaker_trips
+                    .saturating_sub(before);
+                for _ in 0..episodes {
+                    metrics.breaker_trip(BreakerPartitionKind::Combined);
+                }
             }
         }
-        live.last_poll = readable.then(Instant::now);
+        live.last_poll = current.then(Instant::now);
         Ok(())
+    }
+
+    fn ingest_page(&self, live: &mut Live, tail: FindingsTail, now: i64, current: bool) -> bool {
+        let room = MAX_PENDING.saturating_sub(live.header.progress.pending.len());
+        if room == 0 {
+            return false;
+        }
+        let gap =
+            harw_dod_client::cursor::replay_page(tail.clone(), live.header.ingest.as_ref(), room)
+                .gap;
+        let since = harw_dod_client::lines_after(tail, live.header.ingest.as_ref());
+        let mut changed = gap && live.header.mark_gap(now, "cursor-gap");
+        let unprocessed = since
+            .lines
+            .into_iter()
+            .filter(|line| {
+                FindingsCursor::of(line).is_some_and(|position| {
+                    !live.header.progress.seen(&position)
+                        && !live
+                            .header
+                            .progress
+                            .retired_instance(&position, live.header.ingest.as_ref())
+                })
+            })
+            .take(room.min(64))
+            .collect::<Vec<_>>();
+        for line in unprocessed {
+            let Some(position) = FindingsCursor::of(&line) else {
+                continue;
+            };
+            if live
+                .header
+                .progress
+                .retired_instance(&position, live.header.ingest.as_ref())
+                || !live.header.progress.observe(&position)
+            {
+                continue;
+            }
+            // Preserve a durable position even for notice-only and policy drops.
+            let duplicate_id = live
+                .header
+                .progress
+                .pending
+                .iter()
+                .any(|row| row.disposition.is_none() && row.line.finding_id == line.finding_id);
+            let routed = current
+                && live.egress_ready
+                && (matches!(self.route, DodRoute::Triage(_)) || self.source.is_none())
+                && !duplicate_id;
+            let id = line.finding_id.clone();
+            if duplicate_id {
+                // The new occurrence must not attach to another record's pending job.
+                live.header.record(
+                    now,
+                    JournalEvent {
+                        finding: Some(id.as_str()),
+                        detail: Some("reused-finding-id"),
+                        ..JournalEvent::new(wire::DispatchEventKind::Dropped)
+                    },
+                );
+            }
+            let finding = routed.then(|| project(&line)).flatten();
+            let severity = line.severity.to_string();
+            let rule = harw_dod_dispatch::RouteTable::new()
+                .canonical_rule_id(&line.rule_id)
+                .unwrap_or(harw_dod_dispatch::UNKNOWN_RULE);
+            let unattributed = line.dispatch.is_none();
+            let gap_before = match &live.header.ingest {
+                Some(old) if old.instance == position.instance => {
+                    old.seq.checked_add(1) != Some(position.seq)
+                }
+                _ => position.seq != 1,
+            };
+            if gap_before {
+                live.header.mark_gap(now, "cursor-gap");
+            }
+            live.header.progress.enqueue(position.clone(), line, gap_before);
+            if let Some(finding) = finding {
+                let actions = live.dispatcher.offer(finding, now);
+                live.header.record_actions(now, Some(id.as_str()), &actions);
+            } else {
+                if unattributed {
+                    live.header.skipped_unattributed =
+                        live.header.skipped_unattributed.saturating_add(1);
+                    live.header.record(
+                        now,
+                        JournalEvent {
+                            finding: Some(id.as_str()),
+                            ..JournalEvent::new(wire::DispatchEventKind::Unattributed)
+                        },
+                    );
+                }
+                live.header.record(
+                    now,
+                    JournalEvent {
+                        finding: Some(id.as_str()),
+                        detail: Some(rule),
+                        severity: Some(&severity),
+                        ..JournalEvent::new(wire::DispatchEventKind::Notice)
+                    },
+                );
+                if let Some(row) = live.header.progress.pending.back_mut() {
+                    row.disposition = Some(if duplicate_id {
+                        Disposition::Dropped
+                    } else {
+                        Disposition::Notice
+                    });
+                }
+            }
+            live.header.ingest = Some(position);
+            changed = true;
+        }
+        changed
+    }
+
+    fn persist(&self, live: &mut Live) -> io::Result<()> {
+        if let Err(error) = self.ns.save(&live.header, &live.dispatcher) {
+            live.poisoned = true;
+            live.last_poll = None;
+            return Err(error);
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.set_untriaged_backlog(live.dispatcher.queue_len());
+        }
+        Ok(())
+    }
+
+    /// Drive source polling and bounded model runs until explicit cancellation.
+    /// The caller must await this future before releasing the host lease or
+    /// flushing its telemetry. Blocking commits are always joined.
+    pub async fn run(self: Arc<Self>, cancel: CancelToken) {
+        let mut active = tokio::task::JoinSet::new();
+        let mut delay = Duration::ZERO;
+        let mut next = Box::pin(tokio::time::sleep(delay));
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                Some(joined) = active.join_next(), if !active.is_empty() => {
+                    let outcome = match joined {
+                        Ok(outcome) => {
+                            let owner = Arc::clone(&self);
+                            tokio::task::spawn_blocking(move || owner.complete(outcome)).await.ok().and_then(Result::ok)
+                        }
+                        Err(_) => None,
+                    };
+                    match outcome {
+                        Some(Some(work)) if !cancel.is_cancelled() => self.spawn_work(&mut active, work, &cancel),
+                        Some(_) => {},
+                        None => {
+                            self.invalidate();
+                            active.abort_all();
+                            while active.join_next().await.is_some() {}
+                        }
+                    }
+                    next.as_mut().reset(tokio::time::Instant::now());
+                }
+                () = &mut next => {
+                    let owner = Arc::clone(&self);
+                    let result = tokio::task::spawn_blocking(move || {
+                        if owner.needs_recovery() { owner.reload()?; }
+                        owner.poll()
+                    }).await;
+                    match result {
+                        Ok(Ok(work)) => {
+                            for job in work {
+                                if cancel.is_cancelled() { break; }
+                                self.spawn_work(&mut active, job, &cancel);
+                            }
+                            delay = POLL;
+                        }
+                        _ => {
+                            self.mark_source_unavailable();
+                            delay = delay.max(POLL).saturating_mul(2).min(Duration::from_secs(60));
+                            if self.needs_recovery() {
+                                active.abort_all();
+                                while active.join_next().await.is_some() {}
+                            }
+                        }
+                    }
+                    next.as_mut().reset(tokio::time::Instant::now() + delay);
+                }
+            }
+        }
+        active.abort_all();
+        while active.join_next().await.is_some() {}
+        self.mark_source_unavailable();
+    }
+
+    fn prepare(&self, snapshot: harw_ops::dod::DodSnapshot, now: i64) -> io::Result<Vec<Work>> {
+        let mut live = self.live.lock().map_err(|_| invalid())?;
+        if !Self::current(&live) {
+            return Ok(Vec::new());
+        }
+        let mut work = Vec::new();
+        let mut changed = false;
+        while let Some(job) = live.dispatcher.next_triage(now) {
+            changed = true;
+            if let Some(item) = self.begin(&mut live, job.clone(), &snapshot, now) {
+                work.push(item);
+            } else {
+                live.finish(&job, None, now, "route-or-evidence-unavailable");
+            }
+        }
+        if changed {
+            self.persist(&mut live)?;
+        }
+        Ok(work)
+    }
+
+    fn begin(
+        &self,
+        live: &mut Live,
+        job: TriageJob,
+        snapshot: &harw_ops::dod::DodSnapshot,
+        now: i64,
+    ) -> Option<Work> {
+        if !live.egress_ready || !matches!(self.route, DodRoute::Triage(_)) {
+            return None;
+        }
+        let line = live.header.progress.representative(&job)?.clone();
+        let finding = line.finding_id.clone();
+        let digest = line.record_digest.as_deref()?.parse().ok()?;
+        let previous = live.header.progress.attempts.get(&job.job_id());
+        let count = previous.map_or(1, |attempt| attempt.count.saturating_add(1));
+        let until_unix = previous.map_or_else(
+            || now.saturating_add(RUN_BUDGET.as_secs() as i64),
+            |row| row.until_unix,
+        );
+        if count > 2
+            || now >= until_unix
+            || previous.is_some_and(|row| row.finding != finding || row.digest != digest)
+        {
+            return None;
+        }
+        let attempt = Attempt {
+            id: ContentDigest::of(FindingId::new().as_str().as_bytes()),
+            finding,
+            digest,
+            count,
+            until_unix,
+        };
+        live.header
+            .progress
+            .attempts
+            .insert(job.job_id(), attempt.clone());
+        live.header.record(
+            now,
+            JournalEvent {
+                finding: Some(attempt.finding.as_str()),
+                job: Some(job.job_id().as_u64()),
+                detail: Some("triage-running"),
+                severity: Some("info"),
+                ..JournalEvent::new(wire::DispatchEventKind::Notice)
+            },
+        );
+        let mut context = snapshot.clone();
+        if let Some(findings) = &mut context.findings {
+            findings
+                .lines
+                .retain(|candidate| candidate.finding_id != line.finding_id);
+            findings.lines.push(line);
+        }
+        let remaining = Duration::from_secs(u64::try_from(until_unix.saturating_sub(now)).ok()?)
+            .min(RUN_BUDGET);
+        Some(Work {
+            job,
+            attempt,
+            context,
+            deadline: tokio::time::Instant::now() + remaining,
+        })
+    }
+
+    fn spawn_work(
+        self: &Arc<Self>,
+        active: &mut tokio::task::JoinSet<Finished>,
+        work: Work,
+        cancel: &CancelToken,
+    ) {
+        let owner = Arc::clone(self);
+        let cancel = cancel.child();
+        active.spawn(async move { owner.execute(work, cancel).await });
+    }
+
+    async fn execute(&self, work: Work, cancel: CancelToken) -> Finished {
+        let request = async {
+            let DodRoute::Triage(spawner) = &self.route else {
+                return Err("triage route unavailable");
+            };
+            spawner.run(&work.job, work.context.clone(), cancel.clone()).await
+        };
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err("triage cancelled"),
+            answer = tokio::time::timeout_at(work.deadline, request) => match answer {
+                Ok(reply) => reply,
+                Err(_) => {
+                    cancel.cancel(CancelReason::Budget);
+                    Err("triage deadline exhausted")
+                }
+            },
+        };
+        let retry = result.is_err()
+            && result.as_ref().err() != Some(&EGRESS_UNAVAILABLE)
+            && !cancel.is_cancelled()
+            && work.attempt.count < 2;
+        Finished {
+            work,
+            result,
+            retry,
+        }
+    }
+
+    fn complete(&self, outcome: Finished) -> io::Result<Option<Work>> {
+        let Finished {
+            mut work,
+            result,
+            retry,
+        } = outcome;
+        let mut live = self.live.lock().map_err(|_| invalid())?;
+        self.ns.confirm()?;
+        if live.poisoned
+            || live
+                .header
+                .progress
+                .attempts
+                .get(&work.job.job_id())
+                .is_none_or(|row| row.id != work.attempt.id)
+        {
+            return Err(invalid());
+        }
+        if retry && live.egress_ready && Self::current(&live) && tokio::time::Instant::now() < work.deadline {
+            let existing = live
+                .header
+                .progress
+                .attempts
+                .get_mut(&work.job.job_id())
+                .ok_or_else(invalid)?;
+            existing.id = ContentDigest::of(FindingId::new().as_str().as_bytes());
+            existing.count = 2;
+            work.attempt = existing.clone();
+            self.persist(&mut live)?;
+            return Ok(Some(work));
+        }
+        let (reference, reason) = match (&self.route, result, &self.metrics) {
+            (DodRoute::Triage(spawner), Ok(raw), Some(metrics)) => {
+                let sink = ObservedVerdictSink::new(self.verdict_store(), Arc::clone(metrics))
+                    .with_attempt(work.attempt.id);
+                let binding = VerdictBinding {
+                    finding_id: work.attempt.finding,
+                    record_digest: work.attempt.digest,
+                };
+                match accept_security_verdict(
+                    &raw,
+                    &binding,
+                    Some(spawner.model_label()),
+                    &harw_types::SystemClock,
+                    &sink,
+                ) {
+                    Ok(accepted) => (Some(accepted.verdict_ref()), "triage-verdict"),
+                    Err(VerdictAcceptError::Store(error)) => return Err(io::Error::other(error)),
+                    Err(VerdictAcceptError::Unbound) => (None, "triage-unbound"),
+                    Err(VerdictAcceptError::Invalid(_)) => (None, "triage-invalid"),
+                }
+            }
+            (_, Err(EGRESS_UNAVAILABLE), _) => {
+                live.egress_ready = false;
+                (None, "triage-egress-unavailable")
+            }
+            _ => (None, "triage-failed"),
+        };
+        live.finish(
+            &work.job,
+            reference,
+            OffsetDateTime::now_utc().unix_timestamp(),
+            reason,
+        );
+        self.persist(&mut live)?;
+        Ok(None)
+    }
+
+    fn recover(&self) -> io::Result<()> {
+        let mut live = self.live.lock().map_err(|_| invalid())?;
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let store = self.verdict_store();
+        let attempts = live.header.progress.attempts.clone();
+        for (job, attempt) in attempts {
+            if let Some(reference) = store
+                .for_attempt(attempt.id, &attempt.finding, attempt.digest)
+                .map_err(io::Error::other)?
+            {
+                live.dispatcher.complete_restored(job, now);
+                live.header
+                    .progress
+                    .finish(job, &attempt.finding, Some(reference));
+                live.header.record(
+                    now,
+                    JournalEvent {
+                        finding: Some(attempt.finding.as_str()),
+                        job: Some(job.as_u64()),
+                        detail: Some("triage-verdict-recovered"),
+                        severity: Some("info"),
+                        ..JournalEvent::new(wire::DispatchEventKind::Notice)
+                    },
+                );
+            } else if live
+                .dispatcher
+                .job_for_member(attempt.finding.as_str(), &attempt.digest.to_string())
+                != Some(job)
+            {
+                live.header.progress.finish(job, &attempt.finding, None);
+                live.header.record(
+                    now,
+                    JournalEvent {
+                        finding: Some(attempt.finding.as_str()),
+                        job: Some(job.as_u64()),
+                        detail: Some("restore-eviction"),
+                        ..JournalEvent::new(wire::DispatchEventKind::Dropped)
+                    },
+                );
+            }
+        }
+        live.reconcile();
+        self.persist(&mut live)
+    }
+
+    fn needs_recovery(&self) -> bool {
+        self.live.lock().map_or(true, |live| live.poisoned)
+    }
+
+    fn reload(&self) -> io::Result<()> {
+        {
+            let mut live = self.live.lock().map_err(|_| invalid())?;
+            // Only the private owner service can reconcile a staged answer.
+            if owner::has_prepared_answer(&self.ns)? {
+                return Err(invalid());
+            }
+            let (header, dispatcher) = self.ns.load(self.uid, self.config)?;
+            if header.source.as_ref() != self.source.as_ref().map(|source| &source.identity) {
+                return Err(invalid());
+            }
+            live.header = header;
+            live.dispatcher = dispatcher;
+            live.last_poll = None;
+        }
+        self.recover()?;
+        self.live.lock().map_err(|_| invalid())?.poisoned = false;
+        Ok(())
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut live) = self.live.lock() {
+            live.poisoned = true;
+            live.last_poll = None;
+        }
+    }
+
+    fn mark_source_unavailable(&self) {
+        if let Ok(mut live) = self.live.lock() {
+            if live.last_poll.take().is_some() {
+                tracing::warn!("DoD watch source or durable storage unavailable");
+            }
+        }
     }
 
     fn current(live: &Live) -> bool {
@@ -560,36 +1511,155 @@ impl DodWatch {
         self.inbox_after(now, None)
     }
 
-    pub fn inbox_after(&self, now: i64, after: Option<&wire::DispatchJournalCursor>) -> Result<wire::InboxPage, PortError> {
-        if after.is_some_and(|cursor| !cursor.valid()) { return Err(denied()); }
+    pub fn inbox_after(
+        &self,
+        now: i64,
+        after: Option<&wire::DispatchJournalCursor>,
+    ) -> Result<wire::InboxPage, PortError> {
+        self.inbox_query(
+            now,
+            &wire::SnapshotRequest {
+                include_inbox: true,
+                journal_after: after.cloned(),
+                ..wire::SnapshotRequest::default()
+            },
+            false,
+            None,
+            true,
+        )
+    }
+
+    /// Read bounded question pages and optionally an exact retained actor receipt.
+    /// The caller's verified capture can withhold current-source presentation.
+    pub fn inbox_query(
+        &self,
+        now: i64,
+        query: &wire::SnapshotRequest,
+        question_paging: bool,
+        actor: Option<&str>,
+        verified_current_capture: bool,
+    ) -> Result<wire::InboxPage, PortError> {
+        query.validate()?;
         self.ns.confirm().map_err(|_| unavailable())?;
         let live = self.live.lock().map_err(|_| unavailable())?;
-        if live.poisoned { return Err(unavailable()); }
-        let source_current = Self::current(&live);
+        if live.poisoned {
+            return Err(unavailable());
+        }
+        let source_current = verified_current_capture && Self::current(&live);
         let mut pending = live.dispatcher.pending_questions(now);
         pending.sort_by_key(|row| row.ticket.revision);
         let pending_total = pending.len() as u32;
+        let active_epoch = &live.header.epoch;
+        let after = query.question_after.as_ref().filter(|_| question_paging);
+        let valid_after = after.filter(|cursor| {
+            cursor.owner_epoch == *active_epoch
+                && cursor.revision <= live.dispatcher.counters().asked_user
+        });
+        let offset = valid_after.map_or(0, |cursor| {
+            pending.partition_point(|row| row.ticket.revision <= cursor.revision)
+        });
         let questions = if source_current {
-            pending.into_iter().take(wire::MAX_QUESTIONS).map(|row| wire::QuestionRow {
-                ticket: wire::QuestionTicket {
-                    owner_epoch: live.header.epoch.clone(), finding_id: row.ticket.finding_id,
-                    record_digest: row.ticket.record_digest, revision: row.ticket.revision,
-                },
-                severity: row.severity.as_str().into(), sensor: row.sensor, uid: row.uid,
-                cgroup_kid: row.cgroup_kid, asked_unix: row.asked_at_unix, expires_unix: row.expires_at_unix,
-            }).collect()
-        } else { Vec::new() };
+            pending
+                .into_iter()
+                .skip(offset)
+                .take(wire::MAX_QUESTIONS)
+                .map(|row| wire::QuestionRow {
+                    ticket: wire::QuestionTicket {
+                        owner_epoch: active_epoch.clone(),
+                        finding_id: row.ticket.finding_id,
+                        record_digest: row.ticket.record_digest,
+                        revision: row.ticket.revision,
+                    },
+                    severity: row.severity.as_str().into(),
+                    sensor: row.sensor,
+                    uid: row.uid,
+                    cgroup_kid: row.cgroup_kid,
+                    asked_unix: row.asked_at_unix,
+                    expires_unix: row.expires_at_unix,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let question_next =
+            if question_paging && offset.saturating_add(questions.len()) < pending_total as usize {
+                questions.last().map(|question| wire::DodQuestionCursor {
+                    owner_epoch: active_epoch.clone(),
+                    revision: question.ticket.revision,
+                })
+            } else {
+                None
+            };
+        let visible = |row: &&Receipt| actor.is_some_and(|actor| actor == row.actor);
+        let receipt =
+            actor
+                .zip(query.receipt_request_id.as_deref())
+                .and_then(|(actor, request_id)| {
+                    live.header
+                        .receipts
+                        .iter()
+                        .find(|row| {
+                            actor == row.actor && row.result.request.request_id == request_id
+                        })
+                        .map(|row| row.result.clone())
+                });
         let page = wire::InboxPage {
-            owner_epoch: live.header.epoch.clone(), source_current,
-            coverage_gap: live.header.coverage_gap, skipped_unattributed: live.header.skipped_unattributed,
-            queued: live.dispatcher.queue_len() as u32, in_flight: live.dispatcher.in_flight_len() as u32,
-            pending_total, as_of_unix: now, questions,
-            recent_answers: live.header.receipts.iter().rev().take(wire::MAX_RECENT_ANSWERS)
-                .map(|row| row.result.clone()).collect(),
-            journal: Some(live.header.journal_page(after)),
+            owner_epoch: live.header.epoch.clone(),
+            source_current,
+            coverage_gap: live.header.coverage_gap,
+            skipped_unattributed: live.header.skipped_unattributed,
+            queued: live.dispatcher.queue_len() as u32,
+            in_flight: live.dispatcher.in_flight_len() as u32,
+            pending_total,
+            as_of_unix: now,
+            questions,
+            recent_answers: live
+                .header
+                .receipts
+                .iter()
+                .rev()
+                .filter(visible)
+                .take(wire::MAX_RECENT_ANSWERS)
+                .map(|row| row.result.clone())
+                .collect(),
+            journal: Some(live.header.journal_page(query.journal_after.as_ref())),
+            question_next,
+            question_gap: after.is_some() && valid_after.is_none(),
+            receipt,
+            answer_scope: None,
+            terminal_committed: if question_paging {
+                live.header
+                    .progress
+                    .committed
+                    .as_ref()
+                    .map(progress::wire_cursor)
+            } else {
+                None
+            },
+            terminal: if question_paging {
+                let rows = &live.header.progress.recent_terminal;
+                rows.iter()
+                    .skip(rows.len().saturating_sub(wire::MAX_RECENT_DISPATCH))
+                    .map(progress::Terminal::view)
+                    .collect()
+            } else {
+                Vec::new()
+            },
         };
         page.validate()?;
         Ok(page)
+    }
+
+    /// Operator-readable route and owner status for read-only surfaces.
+    #[must_use]
+    pub fn route_status(&self) -> &'static str {
+        match (&self.route, self.live.lock()) {
+            (_, Ok(live)) if !Self::current(&live) => "observation source or durable owner unavailable",
+            (DodRoute::Notify(reason), Ok(_)) => reason,
+            (DodRoute::Triage(_), Ok(live)) if live.egress_ready => "explicit triage route available",
+            (DodRoute::Triage(_), Ok(_)) => EGRESS_UNAVAILABLE,
+            (_, Err(_)) => "observation source or durable owner unavailable",
+        }
     }
 
     /// Authorization is transport-derived and checked inside the exclusive
@@ -597,59 +1667,107 @@ impl DodWatch {
     /// cannot resolve the same question. Exact request retry returns the
     /// durable receipt, without executing the dispatch operation again.
     pub fn answer(
-        &self, actor: &str, request: wire::AnswerRequest, authorized: impl Fn() -> bool,
+        &self,
+        actor: &str,
+        request: wire::AnswerRequest,
+        authorized: impl Fn() -> bool,
     ) -> Result<wire::AnswerReceipt, PortError> {
-        request.validate()?;
         let mut live = self.live.lock().map_err(|_| unavailable())?;
+        if !authorized() {
+            return Err(denied());
+        }
+        if let Some(receipt) = self.exact_answer_receipt(&live, actor, &request)? {
+            return Ok(receipt);
+        }
+        let sampled = OffsetDateTime::now_utc();
+        if !self.answer_source_current(&live, sampled) {
+            return Err(denied());
+        }
+        self.commit_answer(&mut live, actor, request, sampled.unix_timestamp(), &authorized)
+    }
+
+    fn exact_answer_receipt(
+        &self,
+        live: &Live,
+        actor: &str,
+        request: &wire::AnswerRequest,
+    ) -> Result<Option<wire::AnswerReceipt>, PortError> {
+        request.validate()?;
         self.ns.confirm().map_err(|_| unavailable())?;
-        if live.poisoned || !authorized() || request.ticket.owner_epoch != live.header.epoch {
+        if live.poisoned || request.ticket.owner_epoch != live.header.epoch {
             return Err(denied());
         }
-        if actor.len() != 64 || !actor.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+        if actor.len() != 64
+            || !actor
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
             return Err(denied());
         }
-        if let Some(prior) = live.header.receipts.iter().find(|row|
-            row.actor == actor && row.result.request.request_id == request.request_id) {
-            return if prior.result.request == request { Ok(prior.result.clone()) } else { Err(denied()) };
+        if let Some(prior) =
+            live.header.receipts.iter().find(|row| {
+                row.actor == actor && row.result.request.request_id == request.request_id
+            })
+        {
+            return if &prior.result.request == request {
+                Ok(Some(prior.result.clone()))
+            } else {
+                Err(denied())
+            };
         }
-        if !Self::current(&live) || self.checked_source().is_err() {
-            return Err(denied());
-        }
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        self.commit_answer(&mut live, actor, request, now, &authorized)
+        Ok(None)
+    }
+
+    fn answer_source_current(&self, live: &Live, sampled: OffsetDateTime) -> bool {
+        Self::current(live) && self.source.as_ref().is_some_and(|source| {
+            source.health(sampled).ok().flatten().is_some()
+                && source.tail(sampled).ok().flatten().is_some_and(|capture| !capture.unstable)
+        })
     }
 
     /// Recover a retained answer without resolving the question or enqueuing any work.
     pub fn answer_receipt(
         &self, actor: &str, request: &wire::AnswerRequest, authorized: impl Fn() -> bool,
     ) -> Result<Option<wire::AnswerReceipt>, PortError> {
-        request.validate()?;
         let live = self.live.lock().map_err(|_| unavailable())?;
-        self.ns.confirm().map_err(|_| unavailable())?;
-        if live.poisoned || request.ticket.owner_epoch != live.header.epoch || !authorized() {
+        if !authorized() {
             return Err(denied());
         }
-        let receipt = live.header.receipts.iter().find(|row| {
-            row.actor == actor && row.result.request.request_id == request.request_id
-        });
-        match receipt {
-            Some(row) if row.result.request == *request => Ok(Some(row.result.clone())),
-            Some(_) => Err(denied()),
-            None => Ok(None),
-        }
+        self.exact_answer_receipt(&live, actor, request)
     }
 
     fn commit_answer(
-        &self, live: &mut Live, actor: &str, request: wire::AnswerRequest, now: i64,
+        &self,
+        live: &mut Live,
+        actor: &str,
+        request: wire::AnswerRequest,
+        now: i64,
         authorized: &impl Fn() -> bool,
     ) -> Result<wire::AnswerReceipt, PortError> {
-        // This owner has no in-flight model executor. Restoring a snapshot
-        // would requeue in-flight work, so explicitly refuse if a future
-        // consumer violates that assumption before transactional migration.
-        if live.dispatcher.in_flight_len() != 0 { return Err(unavailable()); }
-        let mut candidate = Dispatcher::restore(config(), live.dispatcher.snapshot()).map_err(|_| unavailable())?;
+        let (header, candidate, receipt) = Self::answer_candidate(live, actor, request, now)?;
+        if !authorized() {
+            return Err(denied());
+        }
+        if self.ns.save(&header, &candidate).is_err() {
+            live.poisoned = true;
+            live.last_poll = None;
+            return Err(unavailable());
+        }
+        self.publish_answer(live, header, candidate);
+        Ok(receipt)
+    }
+
+    fn answer_candidate(
+        live: &Live,
+        actor: &str,
+        request: wire::AnswerRequest,
+        now: i64,
+    ) -> Result<(Header, Dispatcher, wire::AnswerReceipt), PortError> {
+        // A live clone retains running jobs without applying the restart requeue.
+        let mut candidate = live.dispatcher.clone();
         let ticket = AskTicket {
-            finding_id: request.ticket.finding_id.clone(), record_digest: request.ticket.record_digest.clone(),
+            finding_id: request.ticket.finding_id.clone(),
+            record_digest: request.ticket.record_digest.clone(),
             revision: request.ticket.revision,
         };
         let answer = match request.answer {
@@ -657,34 +1775,66 @@ impl DodWatch {
             wire::TriageAnswer::TreatAsLow => AskAnswer::TreatAsLow,
             wire::TriageAnswer::TreatNormally => AskAnswer::TreatNormally,
         };
-        let actions = candidate.resolve_ask_exact(&ticket, answer, now).map_err(|_| denied())?;
+        let actions = candidate
+            .resolve_ask_exact(&ticket, answer, now)
+            .map_err(|_| denied())?;
         let disposition = match answer {
-            AskAnswer::Allow | AskAnswer::TreatAsLow => wire::AnswerDisposition::SkippedCurrentTriage,
-            AskAnswer::TreatNormally if actions.iter().any(|action| matches!(action, DispatchAction::EnqueuedTriage { .. })) =>
-                wire::AnswerDisposition::TriageQueued,
+            AskAnswer::Allow | AskAnswer::TreatAsLow => {
+                wire::AnswerDisposition::SkippedCurrentTriage
+            }
+            AskAnswer::TreatNormally
+                if actions
+                    .iter()
+                    .any(|action| matches!(action, DispatchAction::EnqueuedTriage { .. })) =>
+            {
+                wire::AnswerDisposition::TriageQueued
+            }
             AskAnswer::TreatNormally => wire::AnswerDisposition::TriageNotQueued,
         };
-        let receipt = wire::AnswerReceipt { request, accepted_unix: now, disposition };
+        let receipt = wire::AnswerReceipt {
+            request,
+            accepted_unix: now,
+            disposition,
+        };
         receipt.validate()?;
         let mut header = live.header.clone();
         header.record_actions(now, Some(&receipt.request.ticket.finding_id), &actions);
+        if receipt.disposition == wire::AnswerDisposition::SkippedCurrentTriage {
+            header
+                .progress
+                .mark(&receipt.request.ticket.finding_id, Disposition::Notice);
+        }
+        header.progress.link_retained(&candidate);
+        header.progress.complete_prefix();
         let detail = match receipt.disposition {
             wire::AnswerDisposition::SkippedCurrentTriage => "skipped-current-triage",
             wire::AnswerDisposition::TriageQueued => "triage-queued",
             wire::AnswerDisposition::TriageNotQueued => "triage-not-queued",
         };
-        header.record(now, wire::DispatchEventKind::AnswerSaved, Some(&receipt.request.ticket.finding_id), None, None, None, Some(detail), None);
-        if header.receipts.len() == wire::MAX_RECEIPTS { header.receipts.remove(0); }
-        header.receipts.push(Receipt { actor: actor.to_owned(), result: receipt.clone() });
-        if !authorized() { return Err(denied()); }
-        if self.ns.save(&header, &candidate).is_err() {
-            live.poisoned = true;
-            live.last_poll = None;
-            return Err(unavailable());
+        header.record(
+            now,
+            JournalEvent {
+                finding: Some(&receipt.request.ticket.finding_id),
+                detail: Some(detail),
+                ..JournalEvent::new(wire::DispatchEventKind::AnswerSaved)
+            },
+        );
+        if header.receipts.len() == wire::MAX_RECEIPTS {
+            header.receipts.remove(0);
         }
+        header.receipts.push(Receipt {
+            actor: actor.to_owned(),
+            result: receipt.clone(),
+        });
+        Ok((header, candidate, receipt))
+    }
+
+    fn publish_answer(&self, live: &mut Live, header: Header, candidate: Dispatcher) {
         live.header = header;
         live.dispatcher = candidate;
-        Ok(receipt)
+        if let Some(metrics) = &self.metrics {
+            metrics.set_untriaged_backlog(live.dispatcher.queue_len());
+        }
     }
 }
 
@@ -693,12 +1843,12 @@ mod tests {
     use super::*;
     const INSTANCE: &str = "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d";
     const FINDING: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
-    const ACTOR: &str = "abababababababababababababababababababababababababababababababab";
-    fn fixture(home: &Path) -> io::Result<DodWatch> {
+    pub(super) const ACTOR: &str = "abababababababababababababababababababababababababababababababab";
+    pub(super) fn fixture(home: &Path) -> io::Result<DodWatch> {
         let (ns, created) = Namespace::claim(home)?;
         DodWatch::open_claimed(ns, created, 12345, 12346)
     }
-    fn line(seq: u64, schema: u32) -> io::Result<FindingLine> {
+    pub(super) fn line(seq: u64, schema: u32) -> io::Result<FindingLine> {
         let value = serde_json::json!({
             "schema_version":schema, "finding_id":FINDING, "host":"host-a", "rule_id":"egress-flow",
             "severity":"medium", "summary":"observed loopback", "observed_at":"2026-11-30T00:00:00Z",
@@ -708,10 +1858,52 @@ mod tests {
         });
         harw_dod_client::parse_finding_line(&value.to_string()).ok_or_else(invalid)
     }
-    fn tail(lines: Vec<FindingLine>) -> FindingsTail { FindingsTail { lines, truncated: false } }
+    pub(super) fn tail(lines: Vec<FindingLine>) -> FindingsTail {
+        FindingsTail {
+            lines,
+            truncated: false,
+        }
+    }
 
     #[test]
-    fn exclusive_owner_restores_exact_question_and_receipt() -> Result<(), Box<dyn std::error::Error>> {
+    fn fixed_owner_recovers_interrupted_initialization_and_refuses_deleted_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host_parent = tempfile::tempdir()?;
+        let admin = host_parent.path().metadata()?.uid();
+        let owner = host_parent.path().join(HOST_OWNER);
+        let mut builder = fs::DirBuilder::new();
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700).create(owner)?;
+        let claim = || {
+            Namespace::claim_root(
+                host_parent.path().to_path_buf(),
+                File::from(open_dir_nofollow(host_parent.path())?),
+                HOST_OWNER,
+                Some(admin),
+            )
+        };
+        let (first, needs_initial_checkpoint) = claim()?;
+        assert!(needs_initial_checkpoint);
+        assert!(matches!(claim(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        drop(first);
+        let (interrupted, needs_initial_checkpoint) = claim()?;
+        assert!(needs_initial_checkpoint);
+        let header = Header::fresh(12345);
+        let dispatcher = Dispatcher::new(config())?;
+        interrupted.save(&header, &dispatcher)?;
+        interrupted.seal_initial_checkpoint()?;
+        let state = interrupted.root_path().join(STATE);
+        drop(interrupted);
+        fs::remove_file(state)?;
+        let (restored, needs_initial_checkpoint) = claim()?;
+        assert!(!needs_initial_checkpoint);
+        assert!(restored.load(12345, config()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_owner_restores_exact_question_and_receipt()
+    -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let owner = fixture(temp.path())?;
         assert!(fixture(temp.path()).is_err());
@@ -719,11 +1911,19 @@ mod tests {
         owner.ingest(tail(vec![line(1, 4)?]), 101)?;
         let page = owner.inbox(101)?;
         let ticket = page.questions.first().ok_or_else(invalid)?.ticket.clone();
-        let request = wire::AnswerRequest { request_id: FindingId::new().to_string(), ticket, answer: wire::TriageAnswer::TreatNormally };
+        let request = wire::AnswerRequest {
+            request_id: FindingId::new().to_string(),
+            ticket,
+            answer: wire::TriageAnswer::TreatNormally,
+        };
         assert_eq!(owner.answer_receipt(ACTOR, &request, || true)?, None);
         let result = {
             let mut live = owner.live.lock().map_err(|_| invalid())?;
-            assert!(owner.commit_answer(&mut live, ACTOR, request.clone(), 102, &|| false).is_err());
+            assert!(
+                owner
+                    .commit_answer(&mut live, ACTOR, request.clone(), 102, &|| false)
+                    .is_err()
+            );
             assert_eq!(live.dispatcher.pending_questions(102).len(), 1);
             let result = owner.commit_answer(&mut live, ACTOR, request.clone(), 102, &|| true)?;
             // More recent entries can displace an answer from the inbox
@@ -757,28 +1957,88 @@ mod tests {
         assert_eq!(live.dispatcher.queue_len(), 1);
         let journal = live.header.journal_page(None);
         assert!(journal.valid());
-        assert!(journal.rows.iter().any(|row| row.kind == wire::DispatchEventKind::QuestionOpened));
-        assert!(journal.rows.iter().any(|row| row.kind == wire::DispatchEventKind::Queued));
-        assert!(journal.rows.iter().any(|row| row.kind == wire::DispatchEventKind::AnswerSaved));
+        assert!(
+            journal
+                .rows
+                .iter()
+                .any(|row| row.kind == wire::DispatchEventKind::QuestionOpened)
+        );
+        assert!(
+            journal
+                .rows
+                .iter()
+                .any(|row| row.kind == wire::DispatchEventKind::Queued)
+        );
+        assert!(
+            journal
+                .rows
+                .iter()
+                .any(|row| row.kind == wire::DispatchEventKind::AnswerSaved)
+        );
         Ok(())
     }
 
     #[test]
-    fn first_attach_and_gap_never_replay_old_questions() -> Result<(), Box<dyn std::error::Error>> {
+    fn gap_preserves_new_rows_and_does_not_readmit_a_rolled_back_position()
+    -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let owner = fixture(temp.path())?;
         owner.ingest(tail(vec![line(1, 4)?]), 100)?;
         assert!(owner.inbox(100)?.questions.is_empty());
         owner.ingest(tail(vec![line(3, 4)?]), 101)?;
         let page = owner.inbox(101)?;
-        assert!(page.coverage_gap && page.questions.is_empty());
-        owner.ingest(tail(vec![line(3, 4)?, line(4, 3)?]), 102)?;
-        assert_eq!(owner.inbox(102)?.skipped_unattributed, 1);
+        assert!(page.coverage_gap);
+        assert_eq!(page.questions.len(), 1);
+        let ticket = page.questions[0].ticket.clone();
+        owner.ingest(tail(vec![line(1, 4)?]), 102)?;
+        owner.ingest(tail(vec![line(1, 4)?, line(3, 4)?]), 103)?;
+        let page = owner.inbox(103)?;
+        assert_eq!(page.questions.len(), 1);
+        assert_eq!(page.questions[0].ticket, ticket);
+        let live = owner.live.lock().map_err(|_| invalid())?;
+        assert_eq!(live.header.ingest.as_ref().map(|pos| pos.seq), Some(3));
         Ok(())
     }
 
     #[test]
-    fn missing_initial_export_does_not_skip_first_new_finding() -> Result<(), Box<dyn std::error::Error>> {
+    fn terminal_prefix_never_crosses_a_missing_sequence_across_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let owner = fixture(temp.path())?;
+        let notice = |number| -> io::Result<FindingLine> {
+            let mut row = line(number, 4)?;
+            row.dispatch = None;
+            Ok(row)
+        };
+        owner.ingest(tail(Vec::new()), 100)?;
+        owner.ingest(tail(vec![notice(1)?, notice(3)?]), 101)?;
+        let query = wire::SnapshotRequest { include_inbox: true, ..Default::default() };
+        let page = owner.inbox_query(101, &query, true, None, true)?;
+        assert!(page.coverage_gap);
+        assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
+        assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(3));
+        drop(owner);
+
+        let owner = fixture(temp.path())?;
+        owner.ingest(tail(vec![notice(3)?, notice(4)?]), 102)?;
+        let page = owner.inbox_query(102, &query, true, None, true)?;
+        assert_eq!(page.terminal_committed.map(|cursor| cursor.sequence), Some(1));
+        assert_eq!(page.terminal.last().map(|row| row.position.sequence), Some(4));
+
+        let mut restarted = notice(1)?;
+        restarted.instance = Some("b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291".into());
+        owner.ingest(tail(vec![notice(4)?, restarted]), 103)?;
+        let page = owner.inbox_query(103, &query, true, None, true)?;
+        let cursor = page.terminal_committed.ok_or_else(invalid)?;
+        assert_eq!(cursor.instance, "b7e6d5c4-b3a2-4910-a8f7-e6d5c4b3a291");
+        assert_eq!(cursor.sequence, 1);
+        assert!(page.coverage_gap);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_initial_export_does_not_skip_first_new_finding()
+    -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let owner = fixture(temp.path())?;
         owner.ingest_with_source(tail(Vec::new()), 100, false)?;
@@ -791,30 +2051,484 @@ mod tests {
     }
 
     #[test]
+    fn unstable_capture_holds_owner_cursor_until_stable_overlap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let owner = fixture(dir.path())?;
+        owner.ingest(tail(vec![line(4, 4)?]), 100)?;
+        assert!(owner.ready());
+        let before = owner.live.lock().map_err(|_| invalid())?.header.ingest.clone();
+        let recovered = tail(vec![line(4, 4)?, line(5, 4)?]);
+        owner.ingest_capture(
+            harw_dod_client::findings::VerifiedExportTail {
+                tail: recovered.clone(),
+                unstable: true,
+            },
+            101,
+            false,
+        )?;
+        let state = owner.live.lock().map_err(|_| invalid())?;
+        assert_eq!(state.header.ingest, before);
+        assert!(state.header.coverage_gap);
+        drop(state);
+        assert!(!owner.ready());
+        owner.ingest(recovered, 102)?;
+        assert!(owner.ready());
+        assert_eq!(owner.live.lock().map_err(|_| invalid())?.header.ingest.as_ref().map(|cursor| cursor.seq), Some(5));
+        Ok(())
+    }
+
+    #[test]
     fn journal_retains_bounded_suffix_and_monotonic_head() {
         let mut header = Header::fresh(12345);
         for n in 0..(wire::MAX_DISPATCH_HISTORY + 10) {
-            header.record(n as i64, wire::DispatchEventKind::SourceGap, None, None, None, None, None, None);
+            header.record(
+                n as i64,
+                JournalEvent::new(wire::DispatchEventKind::SourceGap),
+            );
         }
         assert_eq!(header.journal.len(), wire::MAX_DISPATCH_HISTORY);
         let page = header.journal_page(None);
         assert!(page.valid());
         assert_eq!(page.head_sequence, (wire::MAX_DISPATCH_HISTORY + 10) as u64);
         assert_eq!(page.rows.len(), wire::MAX_RECENT_DISPATCH);
-        let reset = header.journal_page(Some(&wire::DispatchJournalCursor { owner_epoch: header.epoch.clone(), sequence: 0 }));
+        let reset = header.journal_page(Some(&wire::DispatchJournalCursor {
+            owner_epoch: header.epoch.clone(),
+            sequence: 0,
+        }));
         assert!(reset.valid() && reset.gap && !reset.more);
-        let mut cursor = wire::DispatchJournalCursor { owner_epoch: header.epoch.clone(), sequence: 10 };
+        let mut cursor = wire::DispatchJournalCursor {
+            owner_epoch: header.epoch.clone(),
+            sequence: 10,
+        };
         let mut received = 0;
         loop {
             let next = header.journal_page(Some(&cursor));
             assert!(next.valid() && !next.gap);
             received += next.rows.len();
             cursor.sequence = next.next_sequence;
-            if !next.more { break; }
+            if !next.more {
+                break;
+            }
         }
         assert_eq!(received, wire::MAX_DISPATCH_HISTORY);
         let caught_up = header.journal_page(Some(&cursor));
         assert!(caught_up.valid() && caught_up.rows.is_empty() && !caught_up.more);
+    }
+
+    fn prepared_work(owner: &DodWatch, home: &Path) -> Result<Work, Box<dyn std::error::Error>> {
+        let now = OffsetDateTime::now_utc();
+        owner.ingest(tail(Vec::new()), now.unix_timestamp())?;
+        let mut row = line(1, 4)?;
+        row.dispatch.as_mut().ok_or_else(invalid)?.loopback = false;
+        owner.ingest(tail(vec![row.clone()]), now.unix_timestamp())?;
+        let source =
+            DodSystemSource::open_verified(home, home.metadata()?.uid(), row.host.clone())?;
+        let context = source.snapshot(tail(vec![row]), None, now);
+        owner
+            .prepare(context, now.unix_timestamp())?
+            .pop()
+            .ok_or_else(|| invalid().into())
+    }
+
+    fn fixture_verdict(digest: &str) -> String {
+        serde_json::json!({"contract":"harwness.security-verdict/v1", "finding":FINDING,
+            "bound_evidence":digest, "classification":"benign", "severity":"low",
+            "rationale":"fixture", "issued_by":"security-egress-triage", "issued_at":"2026-11-30T00:00:00Z"}).to_string()
+    }
+
+    fn triage_fixture(
+        home: &Path,
+        provider: Arc<dyn harw_core::ModelProvider>,
+    ) -> Result<DodWatch, Box<dyn std::error::Error>> {
+        let mut owner = fixture(home)?;
+        owner.route = DodRoute::Triage(DodTriageSpawner::test_provider(home, provider)?);
+        let routes = harw_observe::RoutingSink::new(Arc::new(harw_observe::NullSink));
+        let (_, metrics) = DispatchMetrics::install(routes)?;
+        owner.metrics = Some(Arc::new(metrics));
+        Ok(owner)
+    }
+
+    #[tokio::test]
+    async fn forged_digest_is_terminal_without_a_persisted_verdict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reply = fixture_verdict(&"ff".repeat(32));
+        let owner = triage_fixture(
+            dir.path(),
+            Arc::new(harw_core::EchoModelProvider::new(reply)),
+        )?;
+        let work = prepared_work(&owner, dir.path())?;
+        let outcome = owner.execute(work, CancelToken::new()).await;
+        assert!(outcome.result.is_ok());
+        assert!(owner.complete(outcome)?.is_none());
+        assert_eq!(owner.verdict_store().verify_chain()?.records, 0);
+        let live = owner.live.lock().map_err(|_| invalid())?;
+        assert_eq!(
+            live.header
+                .progress
+                .committed
+                .as_ref()
+                .map(|cursor| cursor.seq),
+            Some(1)
+        );
+        assert!(matches!(
+            live.header
+                .progress
+                .recent_terminal
+                .back()
+                .map(|row| &row.disposition),
+            Some(Disposition::Failed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn restart_reconciles_exact_attempt_without_another_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reply = fixture_verdict(&"ab".repeat(32));
+        let owner = triage_fixture(
+            dir.path(),
+            Arc::new(harw_core::EchoModelProvider::new(reply.clone())),
+        )?;
+        let work = prepared_work(&owner, dir.path())?;
+        let store = owner.verdict_store();
+        let metrics = owner.metrics.as_ref().ok_or_else(invalid)?;
+        let sink = ObservedVerdictSink::new(store.clone(), Arc::clone(metrics))
+            .with_attempt(work.attempt.id);
+        let binding = VerdictBinding {
+            finding_id: work.attempt.finding,
+            record_digest: work.attempt.digest,
+        };
+        let written = accept_security_verdict(
+            &reply,
+            &binding,
+            Some("fixture/explicit"),
+            &harw_types::SystemClock,
+            &sink,
+        )?
+        .verdict_ref();
+        drop(owner);
+        let restored = fixture(dir.path())?;
+        restored.recover()?;
+        let live = restored.live.lock().map_err(|_| invalid())?;
+        assert_eq!(live.dispatcher.queue_len(), 0);
+        assert_eq!(
+            live.header
+                .progress
+                .committed
+                .as_ref()
+                .map(|cursor| cursor.seq),
+            Some(1)
+        );
+        assert_eq!(store.verify_chain()?.last, Some(written));
+        assert_eq!(store.verify_chain()?.records, 1);
+        Ok(())
+    }
+
+    struct MutationAttempt;
+    impl harw_core::ModelProvider for MutationAttempt {
+        fn respond(&self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(
+                    request.provider_id.as_ref().map(|id| id.as_str()),
+                    Some("fixture")
+                );
+                assert_eq!(
+                    request.model_id.as_ref().map(|id| id.as_str()),
+                    Some("explicit")
+                );
+                let expected = harw_registry_defaults::profile::DOD_TRIAGE_ROLE_TOOLS;
+                assert_eq!(request.tools.len(), expected.len());
+                assert!(
+                    request
+                        .tools
+                        .iter()
+                        .all(|tool| expected.contains(&tool.name()))
+                );
+                let mut reply = harw_core::ModelResponse::text("");
+                reply.usage.output_tokens = 20;
+                reply.tool_calls.push(harw_tools::ToolCall {
+                    id: harw_types::ToolCallId::from_str("fixture-mutation"),
+                    name: harw_tools::ToolName::new("shell.exec"),
+                    arguments: serde_json::json!({}),
+                });
+                Ok(reply)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_model_receives_only_read_tools_and_cannot_invoke_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let owner = triage_fixture(dir.path(), Arc::new(MutationAttempt))?;
+        let work = prepared_work(&owner, dir.path())?;
+        let outcome = owner.execute(work, CancelToken::new()).await;
+        assert_eq!(outcome.result, Err("unavailable triage tool requested"));
+        assert_eq!(owner.verdict_store().verify_chain()?.records, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_withdrawal_between_tool_rounds_prevents_a_second_http_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use harw_provider_http::{ExactRequestAdmission, build_exact_backend_with_admission};
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let providers = dir.path().join("providers");
+        fs::create_dir(&providers)?;
+        fs::write(providers.join("fixture.toml"), format!(
+            "name = \"fixture\"\napi = \"openai-chat\"\nbase_url = \"http://{}/v1\"\nauth_header = \"none\"\nmodels = [\"explicit\"]\n",
+            listener.local_addr()?,
+        ))?;
+        let mut config = harw_config::discover_config(&[dir.path().to_path_buf()])?;
+        config.harness.default_provider = Some("fixture".into());
+        config.harness.default_model = Some("explicit".into());
+
+        let allowed = Arc::new(AtomicBool::new(true));
+        let check = Arc::clone(&allowed);
+        let provider = build_exact_backend_with_admission(
+            &config,
+            "fixture",
+            dir.path(),
+            None,
+            None,
+            Some(ExactRequestAdmission::new(move || check.load(Ordering::Acquire))),
+        )?;
+        let owner = triage_fixture(dir.path(), Arc::from(provider))?;
+        let work = prepared_work(&owner, dir.path())?;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut header = String::new();
+            let mut body_len = None;
+            while socket.read_line(&mut header).await? != 0 && header != "\r\n" {
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        body_len = value.trim().parse::<usize>().ok();
+                    }
+                }
+                header.clear();
+            }
+            let mut body = vec![0; body_len.ok_or_else(invalid)?];
+            socket.read_exact(&mut body).await?;
+            assert_eq!(header, "\r\n");
+            let request: serde_json::Value = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            assert!(
+                request["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| {
+                    tool.pointer("/function/name").and_then(serde_json::Value::as_str) == Some("dod_status")
+                }))
+            );
+            let reply = serde_json::json!({
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "tool_calls": [{"id": "fixture-read", "type": "function",
+                      "function": {"name": "dod_status", "arguments": "{}"}}],
+                }}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 5, "total_tokens": 30}
+            }).to_string();
+            // The first HTTP request reached the provider. The next tool
+            // round must observe withdrawal before it reaches the socket.
+            allowed.store(false, Ordering::Release);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len(),
+            );
+            socket.get_mut().write_all(response.as_bytes()).await?;
+            Ok::<_, io::Error>(listener)
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(4),
+            owner.execute(work, CancelToken::new()),
+        ).await?;
+        assert_eq!(outcome.result, Err(EGRESS_UNAVAILABLE));
+        assert!(!outcome.retry);
+        let listener = server.await??;
+        assert!(tokio::time::timeout(Duration::from_millis(75), listener.accept()).await.is_err());
+        assert!(owner.complete(outcome)?.is_none());
+        assert_eq!(owner.route_status(), EGRESS_UNAVAILABLE);
+        assert_eq!(owner.verdict_store().verify_chain()?.records, 0);
+        Ok(())
+    }
+
+    struct StalledProvider;
+    impl harw_core::ModelProvider for StalledProvider {
+        fn respond(&self, _request: harw_core::ModelRequest) -> harw_core::ModelFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn monotonic_deadline_stops_a_stalled_provider_without_an_extra_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let owner = triage_fixture(dir.path(), Arc::new(StalledProvider))?;
+        let mut work = prepared_work(&owner, dir.path())?;
+        work.deadline = tokio::time::Instant::now();
+        let cancel = CancelToken::new();
+        let outcome = owner.execute(work, cancel.clone()).await;
+        assert_eq!(outcome.result, Err("triage deadline exhausted"));
+        assert_eq!(cancel.reason(), Some(CancelReason::Budget));
+        assert!(!outcome.retry);
+        assert!(owner.complete(outcome)?.is_none());
+        assert_eq!(owner.verdict_store().verify_chain()?.records, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_lookup_extends_beyond_the_display_window_and_is_actor_bound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let owner = fixture(dir.path())?;
+        owner.ingest(tail(Vec::new()), 100)?;
+        let ticket = wire::QuestionTicket {
+            owner_epoch: owner
+                .live
+                .lock()
+                .map_err(|_| invalid())?
+                .header
+                .epoch
+                .clone(),
+            finding_id: FINDING.into(),
+            record_digest: "ab".repeat(32),
+            revision: 1,
+        };
+        let oldest = FindingId::new().to_string();
+        {
+            let mut live = owner.live.lock().map_err(|_| invalid())?;
+            for index in 0..=wire::MAX_RECENT_ANSWERS {
+                let request = wire::AnswerRequest {
+                    request_id: if index == 0 {
+                        oldest.clone()
+                    } else {
+                        FindingId::new().to_string()
+                    },
+                    ticket: ticket.clone(),
+                    answer: wire::TriageAnswer::AllowCurrent,
+                };
+                live.header.receipts.push(Receipt {
+                    actor: ACTOR.into(),
+                    result: wire::AnswerReceipt {
+                        request,
+                        accepted_unix: index as i64,
+                        disposition: wire::AnswerDisposition::SkippedCurrentTriage,
+                    },
+                });
+            }
+            owner.persist(&mut live)?;
+        }
+        drop(owner);
+        let restored = fixture(dir.path())?;
+        let query = wire::SnapshotRequest {
+            include_inbox: true,
+            receipt_request_id: Some(oldest.clone()),
+            ..wire::SnapshotRequest::default()
+        };
+        let visible = restored.inbox_query(101, &query, true, Some(ACTOR), true)?;
+        assert!(!visible.source_current);
+        assert_eq!(
+            visible
+                .receipt
+                .as_ref()
+                .map(|receipt| &receipt.request.request_id),
+            Some(&oldest)
+        );
+        assert!(
+            !visible
+                .recent_answers
+                .iter()
+                .any(|receipt| receipt.request.request_id == oldest)
+        );
+        let foreign = restored.inbox_query(101, &query, true, Some(&"23".repeat(32)), true)?;
+        assert!(foreign.receipt.is_none());
+        assert!(foreign.recent_answers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn read_projection_keeps_receipts_actor_scoped_and_hides_questions_on_a_bad_sample()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let owner = fixture(dir.path())?;
+        owner.ingest(tail(Vec::new()), 100)?;
+        owner.ingest(tail(vec![line(1, 4)?]), 101)?;
+        let ticket = owner.inbox(101)?.questions[0].ticket.clone();
+        let scoped = |tenant: &str| {
+            ContentDigest::of(format!("harw.dod.unix-answer/v1\n12345\n{tenant}").as_bytes())
+                .to_string()
+        };
+        let local = scoped("tenant-a");
+        let actors = [&local, &scoped("tenant-b"), &ACTOR.to_owned()];
+        let mut ids = Vec::new();
+        {
+            let mut live = owner.live.lock().map_err(|_| invalid())?;
+            for actor in actors {
+                let request_id = FindingId::new().to_string();
+                live.header.receipts.push(Receipt {
+                    actor: actor.clone(),
+                    result: wire::AnswerReceipt {
+                        request: wire::AnswerRequest {
+                            request_id: request_id.clone(),
+                            ticket: ticket.clone(),
+                            answer: wire::TriageAnswer::AllowCurrent,
+                        },
+                        accepted_unix: 100,
+                        disposition: wire::AnswerDisposition::SkippedCurrentTriage,
+                    },
+                });
+                ids.push(request_id);
+            }
+        }
+        let query = wire::SnapshotRequest {
+            include_inbox: true,
+            receipt_request_id: Some(ids[0].clone()),
+            ..Default::default()
+        };
+        let read_only = owner.inbox_query(101, &query, true, None, true)?;
+        assert!(read_only.source_current);
+        assert!(read_only.recent_answers.is_empty() && read_only.receipt.is_none());
+
+        // The gateway's sample fails before the background owner has polled again.
+        assert!(owner.ready());
+        let stale = owner.inbox_query(101, &query, true, Some(&local), false)?;
+        assert!(!stale.source_current);
+        assert!(stale.questions.is_empty() && stale.question_next.is_none());
+        assert_eq!(stale.pending_total, 1);
+        assert!(stale.journal.is_some_and(|journal| !journal.rows.is_empty()));
+        assert_eq!(stale.recent_answers.len(), 1);
+        assert_eq!(stale.recent_answers[0].request.request_id, ids[0]);
+        assert_eq!(stale.receipt, stale.recent_answers.first().cloned());
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_store_preserves_the_pending_attempt_and_source_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reply = fixture_verdict(&"ab".repeat(32));
+        let owner = triage_fixture(
+            dir.path(),
+            Arc::new(harw_core::EchoModelProvider::new(reply.clone())),
+        )?;
+        let work = prepared_work(&owner, dir.path())?;
+        fs::write(owner.ns.root_path().join("dod"), b"blocked store")?;
+        assert!(
+            owner
+                .complete(Finished {
+                    work,
+                    result: Ok(reply),
+                    retry: false
+                })
+                .is_err()
+        );
+        let live = owner.live.lock().map_err(|_| invalid())?;
+        assert!(live.header.progress.committed.is_none());
+        assert_eq!(live.header.progress.attempts.len(), 1);
+        Ok(())
     }
 
     #[test]

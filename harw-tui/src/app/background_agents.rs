@@ -451,14 +451,14 @@ pub(crate) fn collect_finished(app: &mut ChatApp) -> bool {
 
 /// Consume one idle trigger without removing its delivery. A failed
 /// admission or write cannot cause this record to start another auto-turn.
-pub(crate) fn take_auto_turn(app: &mut ChatApp) -> Option<String> {
+pub(crate) fn take_auto_turn(app: &mut ChatApp) -> bool {
     let session = app.session_id().clone();
     app.background.queued.retain(|entry| entry.record.recipient() == &session);
     let Some(trigger) = app.background.queued.iter_mut().find(|notice| notice.auto_turn) else {
-        return None;
+        return false;
     };
     trigger.auto_turn = false;
-    Some(String::new())
+    true
 }
 
 pub(crate) fn pending_notices(app: &ChatApp) -> Vec<BackgroundResult> {

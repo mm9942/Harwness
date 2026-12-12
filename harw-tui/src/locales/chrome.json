@@ -395,6 +395,18 @@
     "vi": " | ngữ cảnh {gauge} {percent}% / {window}{threshold}",
     "hi": " | संदर्भ {gauge} {percent}% / {window}{threshold}"
   },
+  "chrome.provider_retry": {
+    "en": "{spinner} Rate limited · Retry in {seconds}s · ",
+    "de": "{spinner} Rate-Limit · Nächster Versuch in {seconds} s · ",
+    "es": "{spinner} Límite alcanzado · Reintento en {seconds} s · ",
+    "fr": "{spinner} Limite atteinte · Nouvel essai dans {seconds} s · ",
+    "pt": "{spinner} Limite atingido · Nova tentativa em {seconds} s · ",
+    "ja": "{spinner} レート制限 · {seconds}秒後に再試行 · ",
+    "zh-CN": "{spinner} 请求受限 · {seconds} 秒后重试 · ",
+    "ko": "{spinner} 요청 한도 도달 · {seconds}초 후 재시도 · ",
+    "vi": "{spinner} Chạm giới hạn · Thử lại sau {seconds} giây · ",
+    "hi": "{spinner} दर सीमा पूरी · {seconds} सेकंड में पुनः प्रयास · "
+  },
   "chrome.thinking": {
     "en": "{spinner} thinking… · ",
     "de": "{spinner} denkt… · ",

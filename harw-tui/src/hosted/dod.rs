@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use harwness_sdk::{
-    DodAnswerIntent, DodChoice, DodQuestion, DodReceipt, DodRecovery, DodSnapshot,
+    DodAnswerIntent, DodChoice, DodPageCursor, DodQuestion, DodReceipt, DodRecovery, DodSnapshot,
 };
 
 /// An isolated hosted DoD operation.
@@ -18,8 +18,8 @@ pub trait HostedDodConnector: Send + Sync {
 
 /// One trusted desktop DoD source. Mutations pass through its durable journal.
 pub trait HostedDodSource: Send + Sync {
-    /// Read the current source-qualified snapshot.
-    fn read(&self) -> DodFuture<'_, DodSnapshot>;
+    /// Read the first or next source-qualified page.
+    fn read(&self, after: Option<DodPageCursor>) -> DodFuture<'_, DodSnapshot>;
     /// Prepare a human-confirmed choice from the current view.
     fn prepare(&self, question: &DodQuestion, choice: DodChoice)
     -> Result<DodAnswerIntent, String>;

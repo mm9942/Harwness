@@ -1,6 +1,6 @@
 # 01 — Integration ledger and release gate
 
-Status: previewed. Exact refs are recorded in [the README](README.md). Preserve the inherited [source closeout checklist](04-source-closeout.md) during the semantic merge and verification. The existing branch starts at #178 `bf43d8ab`, which contains #177 `6066f611`. Integrate selected #178 `cbb0dcce` before #179 `bd234d17`. The PR targets `dev`.
+Status: local baseline reconciled. The first Linux compile gate passed for CLI with the Linux product profile, Node Listener, Session Daemon, Warden and Escalator, including managed terminal rollover and Internal Onion. Preserve the inherited [source closeout checklist](04-source-closeout.md) during verification. The branch includes #177 `6066f611` and selected #178 `cbb0dcce`. The local integration resolves exact #179 `bd234d17`. The PR targets `dev`.
 
 ## Wave I0 — Freeze and inventory
 - Fetch dev and each source branch in an authenticated worktree. Record full head SHA, merge bases, signing/provenance, exact source trees and test evidence. Check for advances before and after each integration wave; never silently substitute a newer source.

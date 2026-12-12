@@ -121,7 +121,7 @@ impl PlatformRolloverCarrier {
         let dial = async {
             match network {
                 PlatformOnionNetwork::Physical(client) => {
-                    Box::pin(client.dial_isolated(target, isolation, budget)).await
+                    Box::pin(client.dial_isolated_retaining_client(target, isolation, budget)).await
                 }
                 PlatformOnionNetwork::Protected(client) => {
                     Box::pin(client.dial_hub_isolated(target, isolation, budget)).await

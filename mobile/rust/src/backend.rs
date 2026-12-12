@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use harw_protocol::SessionPort;
 use harw_protocol::session_wire::{ClientCaps, HelloAck};
-use harw_session_remote::{RemoteConnection, RemotePort};
+use harw_session_remote::RemotePort;
+#[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+use harw_session_remote::RemoteConnection;
 
 /// Which kind of host a [`Backend`] talks to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +22,7 @@ pub(crate) struct Backend {
     port: Arc<dyn SessionPort>,
     ack: HelloAck,
     kind: BackendKind,
+    managed_rollover: bool,
     #[cfg(feature = "local-host")]
     pub(crate) hybrid_model: Option<Arc<crate::local::SwitchingModel>>,
     _guard: Option<Box<dyn Any + Send + Sync>>,
@@ -27,12 +30,13 @@ pub(crate) struct Backend {
 
 impl Backend {
     /// Wraps an established remote connection.
-    pub(crate) fn remote(connection: RemoteConnection) -> Self {
-        let ack = connection.hello_ack().clone();
+    pub(crate) fn remote(port: RemotePort) -> Self {
+        let ack = port.connection().hello_ack().clone();
         Self {
-            port: Arc::new(RemotePort::new(connection)),
+            port: Arc::new(port),
             ack,
             kind: BackendKind::Remote,
+            managed_rollover: false,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
             _guard: None,
@@ -49,6 +53,7 @@ impl Backend {
             port: Arc::new(RemotePort::from_rollover_session(connection, owner)),
             ack,
             kind: BackendKind::Remote,
+            managed_rollover: true,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
             _guard: None,
@@ -67,6 +72,7 @@ impl Backend {
             port,
             ack,
             kind: BackendKind::Local,
+            managed_rollover: false,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
             _guard: Some(guard),
@@ -80,6 +86,10 @@ impl Backend {
     #[allow(dead_code)]
     pub(crate) fn ack(&self) -> &HelloAck {
         &self.ack
+    }
+
+    pub(crate) fn managed_rollover(&self) -> bool {
+        self.managed_rollover
     }
 
     pub(crate) fn granted(&self) -> ClientCaps {

@@ -1428,6 +1428,43 @@ mod tests {
     }
 
     #[test]
+    fn truncated_trigger_evidence_cannot_export_complete_dispatch_attribution() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let host = harw_types::HostId::try_from_str("host-a").map_err(ctx("host id"))?;
+        let mut exporter = FindingsExporter::new(path.clone(), host);
+        let mut events = vec![structure_drift_event(); MAX_TRIGGER_EVENTS];
+        let mut different_source = structure_drift_event();
+        different_source.sensor = SensorId::from_str("workspace-drift-0001");
+        events.push(different_source);
+        let evidence = SecurityEvidence::capture(vec![], events, Timestamp::UNIX_EPOCH)
+            .map_err(ctx("capture trigger set"))?;
+        let reported = report_findings(
+            &harw_observe::NullSink,
+            &evidence,
+            &[],
+            Timestamp::UNIX_EPOCH,
+            RuleInputs::scope_only(&NetworkScope::empty()),
+            &CgroupKids::default(),
+            None,
+            ReportOutputs {
+                exporter: Some(&mut exporter),
+                ..ReportOutputs::default()
+            },
+        );
+        assert_eq!(reported, MAX_TRIGGER_EVENTS + 1);
+        let contents = std::fs::read_to_string(path).map_err(ctx("read export"))?;
+        assert_eq!(contents.lines().count(), reported);
+        for line in contents.lines() {
+            let row =
+                serde_json::from_str::<serde_json::Value>(line).map_err(ctx("decode export"))?;
+            assert_eq!(row["schema_version"], 3);
+            assert!(row.get("dispatch").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_report_findings_with_an_empty_buffer_yields_neither_finding_nor_panic() -> TestResult {
         let evidence = SecurityEvidence::capture(vec![], vec![], Timestamp::UNIX_EPOCH)
             .map_err(ctx("empty content always encodes"))?;

@@ -327,8 +327,8 @@ async fn a_finished_worker_reaches_the_parent_as_a_notice_with_an_auto_turn() ->
         collect_finished(&mut fx.app),
         "the completion notice is collected"
     );
-    assert!(take_auto_turn(&mut fx.app).is_some());
-    assert!(!take_auto_turn(&mut fx.app).is_some());
+    assert!(take_auto_turn(&mut fx.app));
+    assert!(!take_auto_turn(&mut fx.app));
     assert!(pending_notices(&fx.app).is_empty(), "the spawner still owns delivery");
     let records = fx.spawner.background_children().peek_notices(fx.session.id());
     assert_eq!(records.len(), 1);
@@ -425,13 +425,13 @@ async fn a_finished_background_agent_starts_an_auto_turn_when_idle() -> TestResu
             if agent.agent_id == child.as_str()
                 && agent.summary.as_deref().is_some_and(|text| text.contains("fertig"))
     )));
-    assert!(take_auto_turn(&mut fx.app).is_some());
+    assert!(take_auto_turn(&mut fx.app));
     let records = fx.spawner.background_children().peek_notices(fx.session.id());
     let record = records.first().and_then(BackgroundNotice::record)
         .ok_or(TestError::Missing("producer result"))?;
     assert!(record.body().starts_with("[Hintergrund-Agent root-orchestrator"));
     assert!(record.body().contains("Ergebnis des Orchestrators"));
-    assert!(!take_auto_turn(&mut fx.app).is_some());
+    assert!(!take_auto_turn(&mut fx.app));
     Ok(())
 }
 
@@ -444,12 +444,12 @@ fn a_notice_for_another_session_cannot_queue_or_start_a_turn() -> TestResult {
         recipient, BackgroundSource::OperatorShell { request: ItemId::new() }, "result".to_owned(),
     ).unwrap();
     assert!(!enqueue_background_notice(&mut fx.app, make(SessionId::new()), true));
-    assert!(!take_auto_turn(&mut fx.app).is_some());
+    assert!(!take_auto_turn(&mut fx.app));
     let record = make(own);
     assert!(enqueue_background_notice(&mut fx.app, record.clone(), false));
     assert!(!enqueue_background_notice(&mut fx.app, record.clone(), true));
     assert_eq!(pending_notices(&fx.app), vec![record]);
-    assert!(!take_auto_turn(&mut fx.app).is_some());
+    assert!(!take_auto_turn(&mut fx.app));
     Ok(())
 }
 

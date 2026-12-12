@@ -84,7 +84,7 @@ impl ChatApp {
     /// Öffnet, filtert oder schließt das `@`-Erwähnungs-Popup passend zum
     /// Wort unter dem Cursor (nur außerhalb des Befehls-Popups).
     pub(super) fn sync_mention_popup(&mut self) {
-        if self.command_popup.is_some() {
+        if self.command_popup.is_some() || self.sandbox.is_none() {
             self.mention_popup = None;
             return;
         }

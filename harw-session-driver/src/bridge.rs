@@ -935,7 +935,8 @@ impl TurnDriver for CoreTurnDriver {
             // resolver (`record.actor`) stays in the durable record as audit.
             // Who may resolve is decided by the host (caps), not here.
             let parked = self.runtime.parked_approval(&session_id).await?;
-            if record.session != session_id {
+            if record.session != session_id
+            {
                 return Err(DriverBridgeError::Approval(
                     "approval decision belongs to another parked request".into(),
                 ).into());
@@ -947,6 +948,11 @@ impl TurnDriver for CoreTurnDriver {
                 let request = self.stored_wire(&session_id, &record.request)?
                     .ok_or_else(|| DriverBridgeError::Approval("resolved question has no saved payload".into()))?;
                 require_same_wire_request(&request, &parked.request)?;
+                if request.id.as_str() != record.request.as_str() {
+                    return Err(DriverBridgeError::Approval(
+                        "question decision belongs to another request".into(),
+                    ).into());
+                }
                 Some(harw_session_host::approvals::question_result(&request, record.comment.as_deref())?
                     .ok_or_else(|| DriverBridgeError::Approval("saved approval is not a structured question".into()))?)
             } else {

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use harwness_sdk::{
-    DodAnswerIntent, DodChoice, DodDefenseAuditState, DodQuestion, DodReceipt, DodRecovery,
+    DodAnswerIntent, DodChoice, DodDefenseAuditState, DodPageCursor, DodQuestion, DodReceipt, DodRecovery,
     DodSnapshot,
 };
 use ratatui::Frame;
@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::hosted_dod::{HostedDodConnector, HostedDodSource};
+use crate::hosted::{HostedConnector, HostedDodConnector, HostedDodSource};
 use crate::sanitize::sanitize_inline as clean;
 
 const REVIEW_QUESTION: &str = "Enter Review and choose answer";
@@ -27,7 +27,7 @@ pub(crate) async fn run(connector: Arc<dyn HostedDodConnector>) -> Result<(), su
     use std::{io, time::Duration};
 
     let mut terminal = super::terminal::TerminalGuard::enter()?;
-    let mut view = HostedDod::open(connector);
+    let mut view = HostedDod::open_pinned(connector);
     let mut redraw = true;
     loop {
         if redraw {
@@ -239,8 +239,28 @@ impl std::fmt::Debug for HostedDod {
     }
 }
 
+struct HostedVisit(Arc<dyn HostedConnector>);
+
+impl HostedDodConnector for HostedVisit {
+    fn alias(&self) -> &str {
+        self.0.alias()
+    }
+
+    fn node(&self) -> &str {
+        self.0.node()
+    }
+
+    fn dod(self: Arc<Self>) -> crate::hosted::DodFuture<'static, Arc<dyn HostedDodSource>> {
+        self.0.clone().dod()
+    }
+}
+
 impl HostedDod {
-    pub(super) fn open(connector: Arc<dyn HostedDodConnector>) -> Self {
+    pub(super) fn open(connector: Arc<dyn HostedConnector>) -> Self {
+        Self::open_pinned(Arc::new(HostedVisit(connector)))
+    }
+
+    fn open_pinned(connector: Arc<dyn HostedDodConnector>) -> Self {
         let label = format!("{} · {}", clean(connector.alias()), clean(connector.node()));
         let mut view = Self {
             label,
@@ -352,13 +372,17 @@ impl HostedDod {
     }
 
     fn refresh(&mut self) {
+        self.read(None);
+    }
+
+    fn read(&mut self, after: Option<DodPageCursor>) {
         if self.pending.is_some() {
             return;
         }
         if let Some(source) = self.source.clone() {
             self.notice = "Refreshing the pinned DoD source…".into();
             self.pending = Some(Pending::start(async move {
-                let (read, saved) = tokio::join!(source.read(), source.saved());
+                let (read, saved) = tokio::join!(source.read(after), source.saved());
                 Update::Refresh(read, saved)
             }));
         } else {
@@ -431,6 +455,15 @@ impl HostedDod {
                 }
             }
             KeyCode::Char('r') if key.kind == KeyEventKind::Press => self.refresh(),
+            KeyCode::Char('n') if key.kind == KeyEventKind::Press && self.tab == Tab::Inbox => {
+                let next = self.snapshot.as_ref()
+                    .and_then(|view| view.inbox.as_ref())
+                    .and_then(|inbox| inbox.next.clone());
+                if let Some(next) = next {
+                    self.row_action.invalidate();
+                    self.read(Some(next));
+                }
+            }
             KeyCode::Enter if key.kind == KeyEventKind::Press => match self.tab {
                 Tab::Inbox if confirm_key(key, self.row_action.at, captured) => {
                     let question = self
@@ -860,6 +893,9 @@ impl HostedDod {
                 }
                 .into(),
             );
+        }
+        if inbox.next.is_some() {
+            lines.push("n Next page".into());
         }
         lines.join("\n")
     }

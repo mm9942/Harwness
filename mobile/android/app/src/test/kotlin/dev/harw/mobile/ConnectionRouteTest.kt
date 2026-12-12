@@ -86,11 +86,6 @@ class ConnectionRouteTest {
     }
 
     @Test
-    fun shortOnionKeepsPrefixAndPort() {
-        assertEquals("2gzyxa….onion:443", shortOnion(vector))
-    }
-
-    @Test
     fun missingOrMalformedScopedPreferenceNeverChoosesDirectOrAuto() {
         assertEquals(RoutePreference.ONION, storedProfileRoute(null))
         assertEquals(RoutePreference.ONION, storedProfileRoute("garbled"))

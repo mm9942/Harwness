@@ -28,7 +28,7 @@ pub enum TerminalAction {
     Attach {
         #[arg(value_name = "ID:EPOCH", value_parser = handle)]
         terminal: TerminalHandle,
-        /// Ab welchem Ausgabe-Offset die Ansicht fortsetzt.
+        /// Setzt Ausgabebytes ab diesem Offset in einer frischen Terminalansicht fort.
         #[arg(long, default_value_t = 0)]
         output_offset: u64,
     },

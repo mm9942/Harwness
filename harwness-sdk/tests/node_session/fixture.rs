@@ -14,13 +14,14 @@ use harw_node_transport::{
 };
 use harw_protocol::methods::{
     METHOD_SESSION_ATTACH, METHOD_SESSION_CREATE, METHOD_SESSION_HELLO, METHOD_SESSION_LIST,
+    METHOD_TURN_SUBMIT,
 };
 use harw_protocol::session_wire::{
     AttachAck, Cursor, HelloAck, HostedState, ListResult, SESSION_WIRE_MINOR, SessionSummary,
-    error_codes,
+    SubmitResult, error_codes,
 };
-use harw_protocol::{ClientCaps, ResponseEnvelope, WireError};
-use harw_session_ws::codec::{CloseReason, Inbound, decode, encode_response};
+use harw_protocol::{ClientCaps, FrameEnvelope, ResponseEnvelope, SessionFrame, WireError};
+use harw_session_ws::codec::{CloseReason, Inbound, decode, encode_frame, encode_response};
 use harw_session_ws::{Message, WebSocketStream, WsLimits, upgrade};
 use harw_types::{NodeId, SessionId};
 use harwness_sdk::serde_json::{self, json};
@@ -91,12 +92,25 @@ pub(super) enum CreateFault {
     AttachReplyLostAfterCreate,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TurnFault {
+    BufferedRevocation,
+    BufferedDraining,
+    DrainingAfterSubmit,
+    RevocationBeforeStale,
+    DrainingBeforeStale,
+    StaleThenRefused,
+    RevocationWithLostSubmitReply,
+}
+
 #[derive(Clone)]
 struct Gate {
     title: &'static str,
     attachments: Arc<AtomicUsize>,
     creates: Arc<AtomicUsize>,
+    submits: Arc<AtomicUsize>,
     create_fault: CreateFault,
+    turn_fault: Option<TurnFault>,
 }
 
 impl tower_service::Service<Request<Incoming>> for Gate {
@@ -121,12 +135,10 @@ impl tower_service::Service<Request<Incoming>> for Gate {
     }
 }
 
+type FixtureSocket = WebSocketStream<harw_node_transport::UpgradedIo>;
+
 impl Gate {
-    async fn serve(
-        &self,
-        mut ws: WebSocketStream<harw_node_transport::UpgradedIo>,
-        limits: WsLimits,
-    ) -> TestResult {
+    async fn serve(&self, mut ws: FixtureSocket, limits: WsLimits) -> TestResult {
         let entry = SessionSummary {
             session_id: SessionId::try_from_str("equal-session-id")?,
             title: Some(self.title.to_owned()),
@@ -151,6 +163,8 @@ impl Gate {
                 result: None,
                 error: None,
             };
+            let mut terminal_frame = None;
+            let mut close_after_frame = false;
             match request.method.as_str() {
                 METHOD_SESSION_HELLO => {
                     reply.result = Some(serde_json::to_value(HelloAck {
@@ -181,6 +195,13 @@ impl Gate {
                                 replay_from: Cursor::start(0),
                                 host_epoch: 1,
                             })?);
+                            terminal_frame = match self.turn_fault {
+                                Some(TurnFault::BufferedRevocation) => Some(SessionFrame::Revoked),
+                                Some(TurnFault::BufferedDraining) => {
+                                    Some(SessionFrame::HostDraining { retry_after_ms: 20 })
+                                }
+                                _ => None,
+                            };
                         }
                     }
                 }
@@ -197,12 +218,77 @@ impl Gate {
                         return Ok(());
                     }
                 },
+                METHOD_TURN_SUBMIT => {
+                    let attempt = self.submits.fetch_add(1, Ordering::SeqCst);
+                    match self.turn_fault {
+                        Some(
+                            fault @ (TurnFault::RevocationBeforeStale
+                            | TurnFault::DrainingBeforeStale
+                            | TurnFault::StaleThenRefused),
+                        ) if attempt == 0 => {
+                            let notice = match fault {
+                                TurnFault::RevocationBeforeStale => Some(SessionFrame::Revoked),
+                                TurnFault::DrainingBeforeStale => {
+                                    Some(SessionFrame::HostDraining { retry_after_ms: 20 })
+                                }
+                                _ => None,
+                            };
+                            // The reader queues the marker before it sees the
+                            // correlated Stale reply. The socket stays open.
+                            if let Some(frame) = notice {
+                                send_frame(&mut ws, &entry.session_id, frame).await?;
+                            }
+                            reply.result = Some(serde_json::to_value(SubmitResult::Stale {
+                                head: Cursor {
+                                    durable: 1,
+                                    ..Cursor::start(0)
+                                },
+                            })?);
+                        }
+                        Some(TurnFault::RevocationWithLostSubmitReply) => {
+                            send_frame(&mut ws, &entry.session_id, SessionFrame::Revoked).await?;
+                            ws.send(revoked_close()).await?;
+                            return Ok(());
+                        }
+                        Some(TurnFault::DrainingAfterSubmit) => {
+                            reply.result = Some(serde_json::to_value(SubmitResult::Accepted {
+                                position: 0,
+                            })?);
+                            terminal_frame =
+                                Some(SessionFrame::HostDraining { retry_after_ms: 20 });
+                            close_after_frame = true;
+                        }
+                        _ => reply.error = Some(revoked()),
+                    }
+                }
                 _ => return Err(format!("unexpected fixture request {}", request.method).into()),
             }
             ws.send(encode_response(&reply)?).await?;
+            if let Some(frame) = terminal_frame {
+                send_frame(&mut ws, &entry.session_id, frame).await?;
+            }
+            if close_after_frame {
+                ws.send(Message::Close(Some(CloseReason::Draining.to_close_frame())))
+                    .await?;
+                return Ok(());
+            }
         }
         Ok(())
     }
+}
+
+async fn send_frame(
+    ws: &mut FixtureSocket,
+    session_id: &SessionId,
+    frame: SessionFrame,
+) -> TestResult {
+    ws.send(encode_frame(&FrameEnvelope {
+        session_id: session_id.clone(),
+        cursor: Cursor::start(0),
+        frame,
+    })?)
+    .await?;
+    Ok(())
 }
 
 fn revoked() -> WireError {
@@ -223,6 +309,7 @@ pub(super) struct Fixture {
     addr: SocketAddr,
     attachments: Arc<AtomicUsize>,
     creates: Arc<AtomicUsize>,
+    submits: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -231,6 +318,19 @@ impl Fixture {
         name: &'static str,
         seed: u8,
         create_fault: CreateFault,
+    ) -> TestResult<Self> {
+        Self::start_with_faults(name, seed, create_fault, None).await
+    }
+
+    pub(super) async fn start_for_turn(fault: TurnFault) -> TestResult<Self> {
+        Self::start_with_faults("turn-host", 7, CreateFault::Refused, Some(fault)).await
+    }
+
+    async fn start_with_faults(
+        name: &'static str,
+        seed: u8,
+        create_fault: CreateFault,
+        turn_fault: Option<TurnFault>,
     ) -> TestResult<Self> {
         let server_key = key_pair(seed)?;
         let public_key = server_key.public_key().as_ref().to_vec();
@@ -253,11 +353,14 @@ impl Fixture {
         let addr = tcp.local_addr()?;
         let attachments = Arc::new(AtomicUsize::new(0));
         let creates = Arc::new(AtomicUsize::new(0));
+        let submits = Arc::new(AtomicUsize::new(0));
         let gate = Gate {
             title: name,
             attachments: attachments.clone(),
             creates: creates.clone(),
+            submits: submits.clone(),
             create_fault,
+            turn_fault,
         };
         let task = tokio::spawn(async move {
             server
@@ -271,6 +374,7 @@ impl Fixture {
             addr,
             attachments,
             creates,
+            submits,
             task,
         })
     }
@@ -289,6 +393,10 @@ impl Fixture {
 
     pub(super) fn creates(&self) -> usize {
         self.creates.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn submits(&self) -> usize {
+        self.submits.load(Ordering::SeqCst)
     }
 
     #[cfg(feature = "onion")]

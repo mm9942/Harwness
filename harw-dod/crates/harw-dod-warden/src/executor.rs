@@ -207,6 +207,20 @@ pub trait NetworkIsolator {
     /// Implementierungsabhängig.
     fn isolate(&self, target: &CgroupTarget) -> WardenResult<()>;
 
+    /// Installs isolation and corroborates the exact live identity after readback.
+    fn isolate_checked_target(
+        &self,
+        target: &CgroupTarget,
+        verify_target: &dyn Fn() -> bool,
+    ) -> WardenResult<()> {
+        self.isolate(target)?;
+        if verify_target() {
+            return Ok(());
+        }
+        self.release_target(target)?;
+        Err(WardenError::TargetChanged)
+    }
+
     /// Hebt eine zuvor gesetzte Netz-Isolation wieder auf (idempotent).
     ///
     /// # Description
@@ -219,6 +233,11 @@ pub trait NetworkIsolator {
     /// # Errors
     /// Implementierungsabhängig.
     fn release_isolation(&self, cgroup: &CgroupId) -> WardenResult<()>;
+
+    /// Remove only the isolation belonging to the signed kernel identity.
+    fn release_target(&self, target: &CgroupTarget) -> WardenResult<()> {
+        self.release_isolation(&target.path)
+    }
 }
 
 /// Beendet den Prozessbaum einer cgroup (Aktion

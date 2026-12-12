@@ -62,11 +62,9 @@ A.may_depend_on = ["*"]
 # Lock-Datei). `Cargo.lock` kennt keine Plattform- oder Feature-Filter; die
 # Hülle ist also eine Überschätzung. Deshalb stehen hier die Crates, deren
 # Name auf `-sys` endet, die aber keinen C-Code bauen.
-# Grenze: Tabellen `[target.'cfg(..)'.…]` sieht die Hülle nicht. J-Crates,
-# die ihre plattformspezifischen Abhängigkeiten nur dort deklarieren
-# (z. B. harw-job-linux: rustix, landlock, …), prüft diese Regel damit
-# nicht wirksam (Grenze des Workspace-Graphen, siehe
-# xtask/src/gate_arch.rs).
+# TCB-Hüllen berücksichtigen zusätzlich aufgelöste Manifestkanten aus
+# `[target.'cfg(..)'.…]`. Die gewöhnliche J-Schichtprüfung folgt weiterhin
+# den normalen und Build-Kanten des Workspace-Graphen.
 [sys_crates]
 forbid_for_tcb = true
 
@@ -239,6 +237,9 @@ layer = "D"
 layer = "D"
 [packages."harw-dod-escalate"]
 layer = "D"
+[packages."harw-escalator"]
+layer = "D"
+tcb = true
 # Crypto-Masterplan v2 §3/H2: Harw-Schlüsselzwecke, Nutzungsrichtlinie,
 # sichere Rahmen, Abbildung auf crypt_guard_service. Kein TCB; von der
 # Fassade `harw-dod`, Warden, Probes und Sensoren aus unerreichbar
@@ -257,6 +258,9 @@ layer = "A"
 
 # Tor-Onion-Transport (eingebettetes arti =0.48.0 hinter den Features client/service): Onion-Service-Annahme für den Session-Listener (harw-cli) und Onion-Dialer für das Handy. Keine internen Kanten; arti erreicht nie ein TCB-Paket.
 [packages."harw-onion"]
+layer = "A"
+# Android VPN composes the application-layer Onion client.
+[packages."harw-vpn"]
 layer = "A"
 
 [packages."harw-security-hub"]
@@ -363,6 +367,9 @@ layer = "A"
 [packages."harw-channel"]
 layer = "A"
 [packages."harw-channel-telegram"]
+layer = "A"
+# Owner-controlled publishing and SQLite state for the Cloud Files application.
+[packages."harw-cloud-files"]
 layer = "A"
 [packages."harw-channel-telegram-transport"]
 layer = "A"
@@ -502,6 +509,10 @@ layer = "A"
 layer = "A"
 [packages."harw-node-listener"]
 layer = "A"
+# Composes authenticated gateway terminal grants with the fixed-profile Linux
+# launcher. The trampoline, cgroup and process primitives stay in layer J.
+[packages."harw-terminal"]
+layer = "A"
 [packages."harw-mobile-core"]
 layer = "A"
 [packages."harw-mobile-term"]
@@ -533,9 +544,22 @@ layer = "A"
 [tcb."harw-warden"]
 allowed_internal = [
     "harw-completions",
+    "harw-dod-nft",
     "harw-dod-warden",
     "harw-dod-warden-proto",
     "harw-macros",
+    "harw-types",
+]
+
+[tcb."harw-escalator"]
+allowed_internal = [
+    "harw-dod-ladder",
+    "harw-dod-rules",
+    "harw-dod-sentinel",
+    "harw-dod-signals",
+    "harw-dod-warden",
+    "harw-dod-warden-proto",
+    "harw-fsutil",
     "harw-types",
 ]
 

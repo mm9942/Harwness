@@ -150,6 +150,8 @@ pub(super) async fn try_execute_parallel_calls(
             handoff_role(&call.name).is_some()
                 || call.name.as_str() == AGENTS_DELEGATE_TOOL
                 || call.name.as_str() == AGENTS_CATALOG_TOOL
+                || call.name.as_str() == harw_tools::discovery::TOOL_DISCOVER_NAME
+                || call.name.as_str() == harw_tools::spec::TOOL_DESCRIBE_NAME
                 || message_resume_handoff(session, call).is_some()
         })
     {

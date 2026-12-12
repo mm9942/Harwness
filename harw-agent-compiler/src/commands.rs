@@ -62,6 +62,8 @@ pub struct BuildArgs {
     pub target_triple: Option<String>,
     /// `--harw-src`.
     pub harw_src: Option<PathBuf>,
+    /// `--transport-profile`, supplied by the operator at the build entry.
+    pub transport_profile: Option<harw_agent_artifact::TransportProfile>,
 }
 
 /// Arguments of `clean`.
@@ -399,6 +401,7 @@ fn build_command(ctx: &mut CommandContext<'_>, args: &BuildArgs) -> CommandOutpu
     let mut options = CompilerOptions {
         interfaces: args.interfaces.clone(),
         target: args.target_triple.clone(),
+        transport_profile: args.transport_profile,
         ..CompilerOptions::default()
     };
     let mut build_options = BuildOptions {
@@ -552,6 +555,25 @@ fn run_agent(ctx: &mut CommandContext<'_>, target: &str, prompt: Option<&str>) -
             runner.path.display(),
             runner.source
         ));
+        let manifest = match crate::artifact_out::bundle_of(&artifact) {
+            Ok(bundle) => bundle.header.transport,
+            Err(error) => return CommandOutput::from_error(&error, &[]),
+        };
+        if let Some(manifest) = manifest {
+            let capabilities = match ctx.probe.capabilities(&runner.path) {
+                Ok(capabilities) => capabilities,
+                Err(error) => return CommandOutput::from_error(&error, &[]),
+            };
+            if let Some(reason) = capabilities.transport_problem(manifest) {
+                return CommandOutput::from_error(
+                    &CompileError::RunnerIncompatible {
+                        runner: runner.path,
+                        reason,
+                    },
+                    &[],
+                );
+            }
+        }
         let runner_bytes = match std::fs::read(&runner.path) {
             Ok(bytes) => bytes,
             Err(source) => {
@@ -1122,6 +1144,7 @@ pub fn parse_tokens(tokens: &[String]) -> Result<Option<AgentCommand>, String> {
             output: value(&["-o", "--output"]).map(PathBuf::from),
             target_triple: value(&["--target"]),
             harw_src: value(&["--harw-src"]).map(PathBuf::from),
+            transport_profile: None,
         }),
         "inspect" => AgentCommand::Inspect {
             target: first("a binary, artifact or name")?,

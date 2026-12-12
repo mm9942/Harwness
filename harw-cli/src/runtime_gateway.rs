@@ -505,3 +505,164 @@ mod tests {
         }
     }
 }
+
+/// Bind DoD to the trusted home/profile service configuration, outside the
+/// project's provider, working directory and tool security context.
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_dod_watch(
+    home: &Path,
+    profile: &Path,
+    metrics: Arc<harw_observe::DispatchMetrics>,
+) -> Result<Option<harw_runtime::dod_watch::DodOwnerHandle>, String> {
+    use harw_runtime::dod_watch::{
+        DodOwnerHandle, DodTriageSpawner, DodWatch, EGRESS_UNAVAILABLE, triage_egress_ready,
+    };
+    let advisory = match std::env::var("HARW_DOD_ADVISORY_MODEL") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err("invalid DoD advisory model encoding".into()),
+    };
+    if let Some(path) = std::env::var_os("HARW_DOD_OWNER_CONFIG") {
+        if advisory.is_some() {
+            return Err("Configure the advisory model on the independently mounted DoD owner".into());
+        }
+        return DodOwnerHandle::connect(Path::new(&path))
+            .map(Some)
+            .map_err(|error| format!("HARW_DOD_OWNER_CONFIG: {error}"));
+    }
+    let mut config = harw_config::discover_config(&[home.to_path_buf(), profile.to_path_buf()])
+        .map_err(|error| error.to_string())?;
+    let dod = config.dod.clone();
+    if let Some(advisory) = advisory.as_deref() {
+        let requested = advisory.split_once('/')
+            .ok_or("HARW_DOD_ADVISORY_MODEL must specify provider/model")?;
+        if !dod.dispatch.owner || dod.triage.provider_and_model() != Some(requested)
+            || dod.effective_watch_mode() != harw_config::DodWatchMode::Triage
+            || std::env::var("HARW_DOD_MOBILE_READ_GRANT").is_err()
+        {
+            return Err("DoD advisory requires the matching configured triage route, dispatcher owner and read grant".into());
+        }
+    }
+    let Some(route) = dod_route(&dod, || {
+        if !triage_egress_ready() {
+            return Err(EGRESS_UNAVAILABLE);
+        }
+        let provider = config
+            .dod
+            .triage
+            .provider_and_model()
+            .map(|(provider, _)| provider.to_owned());
+        config.harness.default_provider = provider;
+        config.auth.credential_pool.clear();
+        let resolver =
+            crate::secret_store::open_configured_secret_resolver_for_active_provider(home, &config)
+                .map_err(|_| "triage secret resolver unavailable")?;
+        DodTriageSpawner::from_config(
+            &config,
+            home,
+            resolver
+                .as_ref()
+                .map(|resolver| resolver as &dyn SecretResolver),
+        )
+    }) else {
+        return Ok(None);
+    };
+    if advisory.is_some() && !matches!(&route, harw_runtime::dod_watch::DodRoute::Triage(_)) {
+        return Err("The configured DoD advisory route is unavailable".into());
+    }
+    DodWatch::open(home, route, dod.triage.max_parallel, metrics)
+        .map(|watch| Some(DodOwnerHandle::Local(Arc::new(watch))))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn dod_route(
+    dod: &harw_config::DodSection,
+    build: impl FnOnce() -> Result<harw_runtime::dod_watch::DodTriageSpawner, &'static str>,
+) -> Option<harw_runtime::dod_watch::DodRoute> {
+    use harw_config::DodWatchMode;
+    use harw_runtime::dod_watch::DodRoute;
+    if !dod.dispatch.owner {
+        return None;
+    }
+    match dod.effective_watch_mode() {
+        DodWatchMode::Off => None,
+        DodWatchMode::Notify if dod.watch.mode == DodWatchMode::Triage => Some(DodRoute::Notify(
+            "notify only: triage model is not configured",
+        )),
+        DodWatchMode::Notify => Some(DodRoute::Notify("notify only: configured watch mode")),
+        DodWatchMode::Triage => Some(build().map_or_else(DodRoute::Notify, DodRoute::Triage)),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod dod_mount_tests {
+    use super::*;
+    use harw_runtime::dod_watch::DodRoute;
+
+    #[test]
+    fn explicitly_requested_malformed_dod_owner_config_fails_closed() {
+        const CHILD: &str = "HARW_TEST_MALFORMED_DOD_OWNER_CONFIG_CHILD";
+        if let Some(home) = std::env::var_os(CHILD) {
+            let home = Path::new(&home);
+            let (_, metrics) = harw_observe::DispatchMetrics::install(
+                harw_observe::RoutingSink::new(Arc::new(harw_observe::NullSink)),
+            )
+            .unwrap();
+            assert!(
+                mount_dod_watch(home, home, Arc::new(metrics)).is_err(),
+                "an explicitly requested DoD owner must fail closed on invalid configuration"
+            );
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("dod-owner.json");
+        std::fs::write(&config, b"{").unwrap();
+        let name = format!(
+            "{}::explicitly_requested_malformed_dod_owner_config_fails_closed",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(CHILD, home.path())
+            .env("HARW_DOD_OWNER_CONFIG", config)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn no_model_does_not_build_a_dod_provider() {
+        let mut dod = harw_config::DodSection::default();
+        dod.dispatch.owner = true;
+        let builds = std::cell::Cell::new(0);
+        let build = || {
+            builds.set(builds.get() + 1);
+            Err("fixture unavailable")
+        };
+        assert!(matches!(
+            dod_route(&dod, build),
+            Some(DodRoute::Notify(
+                "notify only: triage model is not configured"
+            ))
+        ));
+        assert_eq!(builds.get(), 0);
+        dod.triage.model = Some("fixture/exact".into());
+        assert!(matches!(
+            dod_route(&dod, build),
+            Some(DodRoute::Notify("fixture unavailable"))
+        ));
+        assert_eq!(builds.get(), 1);
+        dod.watch.mode = harw_config::DodWatchMode::Off;
+        assert!(dod_route(&dod, build).is_none());
+        assert_eq!(builds.get(), 1);
+    }
+}

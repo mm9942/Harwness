@@ -51,9 +51,28 @@ impl ChatApp {
         session_id: SessionId,
         memory: Option<std::sync::Arc<dyn harw_memory::Memory>>,
     ) -> Self {
+        Self::compose(adapters, Some(sandbox), session_id, memory)
+    }
+
+    pub(in crate::app) fn hosted(session_id: SessionId, source: String) -> Self {
+        let mut app = Self::compose(Vec::new(), None, session_id, None);
+        app.title_override = Some(source);
+        app
+    }
+
+    fn compose(
+        adapters: Vec<CommandAdapter>,
+        sandbox: Option<SandboxSpec>,
+        session_id: SessionId,
+        memory: Option<Arc<dyn harw_memory::Memory>>,
+    ) -> Self {
         // Die persistente Historie wird beim Erzeugen in den Editor gespielt,
         // damit die Pfeiltasten sofort auch Eingaben früherer Sitzungen finden.
-        let input_history = InputHistoryStore::open(INPUT_HISTORY_CAP);
+        let input_history = if sandbox.is_some() {
+            InputHistoryStore::open(INPUT_HISTORY_CAP)
+        } else {
+            InputHistoryStore::transient(INPUT_HISTORY_CAP)
+        };
         let mut input = InputEditor::new();
         for entry in input_history.load() {
             input.push_history(entry);
@@ -80,6 +99,7 @@ impl ChatApp {
             operator_shell: operator_shell::OperatorShellJobs::new(),
             remote_workspace: remote_workspace::State::default(),
             active_cancel: None,
+            provider_retry: None,
             cancel_requested_at: None,
             queue_kept_at: None,
             escape_armed: false,
@@ -145,6 +165,10 @@ impl ChatApp {
             pending_permission_stage: None,
             mode_before_plan: None,
             overlay: None,
+            #[cfg(all(unix, feature = "onion-terminal"))]
+            terminal_workspace: None,
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            command_workspace: None,
             export_entries: Vec::new(),
             session_title: None,
             title_job_context: None,

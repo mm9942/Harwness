@@ -14,19 +14,20 @@
 //!   [`RemoteFrames`] of that attachment. A response id the client never
 //!   issued, a request from the host, or an undecodable message is a protocol
 //!   violation and ends the connection (fail closed).
-//! - When the connection ends, every pending request and every frame stream
-//!   fails with the same typed [`PortError`]; later calls fail immediately
-//!   with it too.
+//! - When the connection ends, hello, frame streams and later requests keep
+//!   the typed [`PortError`]. Established requests still waiting for a reply
+//!   report unconfirmed delivery.
 //!
 //! Slow consumers (R6): each attachment has a bounded frame queue. When a
 //! consumer lets it fill up, the queue ends with a [`SessionFrame::Lagged`]
-//! marker, and the client stops delivering to that attachment. The reader
-//! never blocks on a consumer. The initial approval roster and readiness
-//! controls have their own bounded queue allowance. When the dropped frame
-//! advanced durable state, the marker resumes at the last queued checkpoint.
+//! marker and the client stops delivering to that attachment. The reader
+//! never blocks on a consumer. The marker uses a host cursor and preserves
+//! the last queued checkpoint when the next frame advances the durable position.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::{Future, poll_fn};
+use std::task::Poll;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,6 +36,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use futures_util::{SinkExt, StreamExt};
 #[cfg(feature = "onion-files")]
 pub use harw_onion::DialedOnionStream;
+use harw_protocol::channel::{
+    CLIENT_ONION_SERVICE, ClientChannel, ONION_LOCATOR_GENERATION_HEADER,
+    ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
+};
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::cloud_files::{ChunkRequest, FileChunk};
 use harw_node_transport::{
@@ -49,7 +54,10 @@ use harw_protocol::{
     ClientCaps, Cursor, FrameEnvelope, FrameSource, PortError, PortFuture, ProtocolVersion,
     RequestEnvelope, ResponseEnvelope, SessionEvent, SessionFrame,
 };
-use harw_session_ws::codec::{Inbound, decode, decode_frame_notification, encode_request};
+use harw_session_ws::codec::{
+    Inbound, decode, decode_frame_notification, encode_request, peer_close_error,
+    websocket_port_error,
+};
 use harw_session_ws::{Role, WebSocketStream, WsLimits, upgrade};
 use harw_types::{NodeId, SessionId};
 use hyper_util::rt::TokioIo;
@@ -59,6 +67,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -117,6 +126,16 @@ impl ConnectOptions {
             limits: WsLimits::default(),
         }
     }
+
+    /// Advertise support when the calling application renders typed background results.
+    #[must_use]
+    pub fn with_background_results(mut self) -> Self {
+        let feature = harw_protocol::session_wire::features::BACKGROUND_RESULTS_V1;
+        if !self.features.iter().any(|name| name == feature) {
+            self.features.push(feature.to_owned());
+        }
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +158,7 @@ pub(crate) enum Effect {
 }
 
 struct Pending {
+    method: &'static str,
     reply: oneshot::Sender<Result<WireReply, PortError>>,
     effect: Effect,
 }
@@ -300,7 +320,20 @@ impl Shared {
             )
         };
         for (_, pending) in pending {
-            let _ = pending.reply.send(Err(error.clone()));
+            // A terminal socket cause says nothing about whether an already
+            // pending operation committed. Only a correlated RPC response
+            // can report a conclusive refusal to that caller.
+            let reply_error = if pending.method == METHOD_SESSION_HELLO
+                || matches!(error, PortError::Transport(_))
+            {
+                error.clone()
+            } else {
+                PortError::Transport(format!(
+                    "reply to {} was not received before the connection ended ({error})",
+                    pending.method
+                ))
+            };
+            let _ = pending.reply.send(Err(reply_error));
         }
         for (_, sub) in subs {
             sub.close(StreamEnd::Error(error.clone()));
@@ -541,6 +574,15 @@ impl ChannelLiveness {
         }
     }
 
+    #[cfg(all(feature = "onion-vpn", unix))]
+    pub(crate) fn scope_onion(&self, io: harw_onion::OnionStream) -> harw_onion::OnionStream {
+        let io = harw_onion::scope_onion_stream(io, &self.network);
+        match &self.owner {
+            Some(owner) => harw_onion::scope_onion_stream(io, owner),
+            None => io,
+        }
+    }
+
     fn require(lifetime: Option<&Self>) -> Result<(), PortError> {
         if lifetime.is_some_and(Self::is_retired) {
             return Err(PortError::Transport("channel route retired".into()));
@@ -551,9 +593,9 @@ impl ChannelLiveness {
 
 /// An upgraded, hello-completed connection. Owned by [`crate::RemotePort`].
 pub struct RemoteConnection {
-    lifetime: Option<ChannelLiveness>,
     shared: Arc<Shared>,
     out: mpsc::Sender<RequestEnvelope>,
+    driver: AbortHandle,
     hello: HelloAck,
     // Only set by the successful NodeTransport upgrade, never from a hello
     // field, a Unix socket, or a caller-provided raw I/O stream.
@@ -561,7 +603,8 @@ pub struct RemoteConnection {
     offered_direct_owner_status: bool,
     offered_onion_files: bool,
     max_message_bytes: usize,
-    driver: tokio::task::AbortHandle,
+    max_pending: usize,
+    lifetime: Option<ChannelLiveness>,
 }
 
 impl fmt::Debug for RemoteConnection {
@@ -585,19 +628,23 @@ impl RemoteConnection {
         self.authenticated_node.as_ref()
     }
 
+    /// True only after an authenticated WebSocket bearer revocation close.
+    /// Request-specific domain errors do not revoke this bearer.
     #[must_use]
     pub fn peer_revoked(&self) -> bool {
         self.shared.peer_revoked.load(Ordering::Acquire)
     }
 
+    /// Whether this carrier's exact platform route has expired.
     #[must_use]
     pub fn route_retired(&self) -> bool {
         self.lifetime.as_ref().is_some_and(ChannelLiveness::is_retired)
     }
 
-    /// Abort this exact carrier and release its pending requests and subscriptions.
+    /// Retire an optional isolated stream without waiting for its peer to
+    /// acknowledge a close frame. Resolve its pending calls and attachments.
     pub fn abort_transport(&self) {
-        self.shared.finish(&PortError::Transport("connection retired locally".into()));
+        self.shared.finish(&PortError::Transport("connection retired locally".to_owned()));
         self.driver.abort();
     }
 
@@ -683,7 +730,6 @@ impl RemoteConnection {
         // While waiting for queue space the caller can cancel without leaving
         // a pending request that was never handed to the writer.
         let slot = self.out.reserve().await.map_err(|_| self.shared.end_error())?;
-        self.require_live()?;
         let id = format!("c{}", self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let (reply, answer) = oneshot::channel();
         {
@@ -691,11 +737,22 @@ impl RemoteConnection {
             if let Some(error) = &state.end {
                 return Err(error.clone());
             }
+            ChannelLiveness::require(self.lifetime.as_ref())?;
+            if state.pending.len() >= self.max_pending {
+                return Err(PortError::Busy("too many pending requests".into()));
+            }
             if matches!(effect, Effect::FilePull(_)) &&
                 state.pending.values().any(|p| matches!(p.effect, Effect::FilePull(_))) {
                 return Err(PortError::Busy("another file pull is pending".into()));
             }
-            state.pending.insert(id.clone(), Pending { reply, effect });
+            state.pending.insert(
+                id.clone(),
+                Pending {
+                    method,
+                    reply,
+                    effect,
+                },
+            );
         }
         let envelope = RequestEnvelope {
             jsonrpc: "2.0".to_owned(),
@@ -706,7 +763,10 @@ impl RemoteConnection {
         };
         slot.send(envelope);
         match answer.await {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                ChannelLiveness::require(self.lifetime.as_ref())?;
+                outcome
+            },
             Err(_) => Err(self.shared.end_error()),
         }
     }
@@ -764,9 +824,9 @@ where
 
     let offered_onion_files = pinned_onion && authenticated_node.is_some()
         && options.features.iter().any(|f| f == features::CLOUD_FILES_V1);
-    let task_lifetime = lifetime.clone();
     let task_shared = Arc::clone(&shared);
-    let task = tokio::spawn(async move {
+    let task_lifetime = lifetime.clone();
+    let supervisor = AbortOnDropHandle::new(tokio::spawn(async move {
         let reader = async {
             loop {
                 let Some(item) = stream.next().await else {
@@ -776,21 +836,23 @@ where
                     break error;
                 }
                 let message = match item {
+                    Ok(harw_session_ws::Message::Close(frame)) => {
+                        if frame.as_ref().is_some_and(|frame|
+                            u16::from(frame.code) == harw_session_ws::codec::CloseReason::Revoked.code())
+                        {
+                            task_shared.peer_revoked.store(true, Ordering::Release);
+                        }
+                        break peer_close_error(frame);
+                    }
                     Ok(message) => message,
-                    Err(error) => break PortError::Transport(format!("websocket: {error}")),
+                    Err(error) => break websocket_port_error(error),
                 };
-                if let harw_session_ws::Message::Close(Some(frame)) = &message
-                    && u16::from(frame.code) == harw_session_ws::codec::CloseReason::Revoked.code()
-                {
-                    task_shared.peer_revoked.store(true, Ordering::Release);
-                }
                 if let harw_session_ws::Message::Binary(bytes) = &message
                     && offered_onion_files
                 {
                     if let Err(error) = task_shared.on_file_chunk(bytes) { break error; }
                     continue;
                 }
-                let close_detail = message.is_close().then(|| format!("{message:?}"));
                 match decode(message, &limits) {
                     Ok(Inbound::Response(response)) => {
                         if let Err(error) = task_shared.on_response(response) {
@@ -814,12 +876,7 @@ where
                         break PortError::Protocol("host sent a request".to_owned());
                     }
                     Ok(Inbound::Ping(_) | Inbound::Pong) => {}
-                    Ok(Inbound::Close) => {
-                        break PortError::Transport(format!(
-                            "host closed the connection: {}",
-                            close_detail.unwrap_or_default()
-                        ));
-                    }
+                    Ok(Inbound::Close) => break peer_close_error(None),
                     Err(error) => break PortError::Protocol(error.to_string()),
                 }
             }
@@ -827,16 +884,22 @@ where
         let writer = async {
             loop {
                 let Some(request) = out_rx.recv().await else {
-                    let _ = sink.close().await;
+                    let _ = tokio::time::timeout(limits.idle_timeout, sink.close()).await;
                     break PortError::Transport("connection closed locally".to_owned());
                 };
-                if let Err(error) = ChannelLiveness::require(task_lifetime.as_ref()) {
-                    break error;
-                }
                 match encode_request(&request) {
                     Ok(message) => {
-                        if let Err(error) = sink.send(message).await {
-                            break PortError::Transport(format!("websocket: {error}"));
+                        let mut send = std::pin::pin!(sink.send(message));
+                        let write = poll_fn(|cx| {
+                            if let Err(error) = ChannelLiveness::require(task_lifetime.as_ref()) {
+                                return Poll::Ready(Err(error));
+                            }
+                            send.as_mut().poll(cx).map(|result| result.map_err(websocket_port_error))
+                        });
+                        match tokio::time::timeout(limits.idle_timeout, write).await {
+                            Ok(Ok(())) => {},
+                            Ok(Err(error)) => break error,
+                            Err(_) => break PortError::Transport("connection write timed out".into()),
                         }
                     }
                     Err(error) => {
@@ -849,23 +912,21 @@ where
         let end = tokio::select! {
             biased;
             () = async {
-                if let Some(lifetime) = &task_lifetime {
-                    lifetime.retired().await;
-                } else {
-                    std::future::pending().await
+                match task_lifetime.as_ref() {
+                    Some(lifetime) => lifetime.retired().await,
+                    None => std::future::pending().await,
                 }
             } => PortError::Transport("channel route retired".into()),
             end = reader => end,
             end = writer => end,
         };
         task_shared.finish(&end);
-    });
-    let supervisor = AbortOnDropHandle::new(task);
-
+    }));
+    let driver = supervisor.abort_handle();
     let mut connection = RemoteConnection {
-        lifetime,
         shared,
         out,
+        driver,
         hello: HelloAck {
             wire_minor: 0,
             features: Vec::new(),
@@ -878,7 +939,8 @@ where
             feature == features::DIRECT_OWNER_STATUS_V1
         }),
         max_message_bytes: limits.max_message_bytes,
-        driver: supervisor.abort_handle(),
+        max_pending: limits.max_in_flight.clamp(1, 256),
+        lifetime,
     };
     let params = HelloParams {
         client_label: options.client_label.clone(),
@@ -894,14 +956,15 @@ where
     if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR {
         connection.hello.features.retain(|f| f != features::CLOUD_FILES_V1);
     }
-    // After hello the socket supervisor has the normal connection lifetime.
-    // Before then a dropped or refused attempt must tear down the transport.
+    // Before hello, the RAII supervisor aborts a canceled or failed attempt.
+    // After hello, retain an explicit abort handle for bounded optional-stream retirement.
     drop(supervisor.detach());
     Ok(connection)
 }
 
 fn hello_error(error: PortError) -> RemoteError {
     RemoteError::Connect(format!("session.hello failed: {error}"))
+
 }
 
 fn upgrade_error(error: UpgradeError) -> RemoteError {
@@ -1055,9 +1118,73 @@ pub async fn connect_node_onion_over(
     options: ConnectOptions,
     transport: &ClientOptions,
 ) -> Result<RemoteConnection, RemoteError> {
-    connect_verified_node_onion(
-        io.into_io(), expected_node, None, local, verifier, options, transport,
-    ).await
+    connect_node_onion_over_for(
+        io,
+        expected_node,
+        local,
+        verifier,
+        options,
+        transport,
+        ClientChannel::Session,
+    )
+    .await
+}
+
+/// The physical Files channel accepts only file methods. It retains the
+/// dedicated Arti route proof and current per-export server authorization.
+#[cfg(feature = "onion-files")]
+pub async fn connect_node_files_channel_over(
+    io: DialedOnionStream,
+    expected_node: &NodeId,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+) -> Result<RemoteConnection, RemoteError> {
+    connect_node_onion_over_for(
+        io,
+        expected_node,
+        local,
+        verifier,
+        options,
+        transport,
+        ClientChannel::Files,
+    )
+    .await
+}
+
+#[cfg(feature = "onion-files")]
+async fn connect_node_onion_over_for(
+    io: DialedOnionStream,
+    expected_node: &NodeId,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+    channel: ClientChannel,
+) -> Result<RemoteConnection, RemoteError> {
+    let attempt = async {
+        let client = NodeTransportClient::connect_over(
+            io.into_io(),
+            local,
+            expected_node,
+            verifier,
+            transport,
+        )
+        .await
+        .map_err(|error| match error {
+            harw_node_transport::TransportError::Handshake(
+                harw_node_transport::HandshakeError::PeerMismatch { .. }
+                | harw_node_transport::HandshakeError::Verify(_),
+            ) => RemoteError::SourceIdentity,
+            other => RemoteError::Connect(format!("node transport: {other}")),
+        })?;
+        if verified_node_key(&client, expected_node).is_none() {
+            return Err(RemoteError::SourceIdentity);
+        }
+        upgrade_authenticated_node(client, &options, true, channel).await
+    };
+    bounded(options.limits.hello_timeout, attempt).await
 }
 
 /// Shared authenticated Onion handshake. The caller selected the Onion locator
@@ -1086,19 +1213,24 @@ pub(crate) async fn connect_verified_node_onion(
         if expected_fingerprint.is_some_and(|expected| actual != expected) {
             return Err(RemoteError::SourceIdentity);
         }
-        upgrade_authenticated_node(client, &options, true).await
+        upgrade_authenticated_node(client, &options, true, ClientChannel::Session).await
     };
     bounded(options.limits.hello_timeout, attempt).await
 }
 
 /// Read the exact sealed verification result while the authenticated HTTP
 /// channel is live. A successful upgrade intentionally expires that witness.
-pub(crate) fn verified_node_key(client: &NodeTransportClient, expected: &NodeId) -> Option<[u8; 32]> {
+pub(crate) fn verified_node_key(
+    client: &NodeTransportClient,
+    expected: &NodeId,
+) -> Option<[u8; 32]> {
     let binding = client.owner_process_channel_binding()?;
     if !binding.is_live() || !binding.is_dialer() || &binding.peer().node_id != expected {
         return None;
     }
-    binding.verified_peer_key_fingerprint().filter(|key| *key != [0; 32])
+    binding
+        .verified_peer_key_fingerprint()
+        .filter(|key| *key != [0; 32])
 }
 
 /// Shared tail of the node connects: upgrade request, response check,
@@ -1107,17 +1239,29 @@ pub(crate) async fn upgrade_node(
     client: NodeTransportClient,
     options: &ConnectOptions,
 ) -> Result<RemoteConnection, RemoteError> {
-    upgrade_authenticated_node(client, options, false).await
+    upgrade_authenticated_node(client, options, false, ClientChannel::Session).await
 }
 
 async fn upgrade_authenticated_node(
-    client: NodeTransportClient, options: &ConnectOptions, pinned_onion: bool,
+    client: NodeTransportClient,
+    options: &ConnectOptions,
+    pinned_onion: bool,
+    channel: ClientChannel,
 ) -> Result<RemoteConnection, RemoteError> {
-    let (ws, node) = open_node_socket(client, options).await.map_err(|error| match error {
+    let (ws, node) = open_node_socket_for(
+        client,
+        options,
+        channel,
+        harw_onion::rotation::LocatorGeneration::FIRST,
+    )
+    .await
+    .map_err(|error| match error {
         NodeUpgradeError::Wire(error) => error,
         NodeUpgradeError::Transport(error) => upgrade_error(error),
     })?;
-    start(ws, options, Some(node), pinned_onion).await.map_err(hello_error)
+    start(ws, options, Some(node), pinned_onion)
+        .await
+        .map_err(hello_error)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1128,30 +1272,10 @@ pub(crate) enum NodeUpgradeError {
     Transport(UpgradeError),
 }
 
-pub(crate) async fn open_node_socket(
-    client: NodeTransportClient,
-    options: &ConnectOptions,
-) -> Result<(WebSocketStream<UpgradedIo>, NodeId), NodeUpgradeError> {
-    let (request, key) = upgrade::client_request("localhost")
-        .map_err(|error| NodeUpgradeError::Wire(RemoteError::Connect(format!("upgrade request: {error}"))))?;
-    let request = request.map(|_| empty_body());
-    let upgraded = client.upgrade(request).await.map_err(NodeUpgradeError::Transport)?;
-    verify(&upgraded.response, &key).map_err(NodeUpgradeError::Wire)?;
-    let authenticated_node = upgraded.peer.node_id;
-    let ws = WebSocketStream::from_raw_socket(
-        upgraded.io,
-        Role::Client,
-        Some(options.limits.tungstenite_config()),
-    )
-    .await;
-    Ok((ws, authenticated_node))
-}
-
-#[cfg(feature = "onion")]
 pub(crate) async fn open_node_socket_for(
     client: NodeTransportClient,
     options: &ConnectOptions,
-    channel: harw_protocol::channel::ClientChannel,
+    channel: ClientChannel,
     expected_locator_generation: harw_onion::rotation::LocatorGeneration,
 ) -> Result<(WebSocketStream<UpgradedIo>, NodeId), NodeUpgradeError> {
     let (path, subprotocol) = channel.session_wire_route().ok_or_else(|| {
@@ -1173,7 +1297,7 @@ pub(crate) async fn open_node_socket_for(
             )))
         },
     )?;
-    if channel != harw_protocol::channel::ClientChannel::Session
+    if channel != ClientChannel::Session
         || expected_locator_generation != harw_onion::rotation::LocatorGeneration::FIRST
     {
         if !matches_publication(upgraded.response.headers(), expected_locator_generation) {
@@ -1190,15 +1314,10 @@ pub(crate) async fn open_node_socket_for(
     Ok((ws, authenticated_node))
 }
 
-#[cfg(feature = "onion")]
 pub(crate) fn matches_publication(
     headers: &http::HeaderMap,
     expected: harw_onion::rotation::LocatorGeneration,
 ) -> bool {
-    use harw_protocol::channel::{
-        CLIENT_ONION_SERVICE, ONION_LOCATOR_GENERATION_HEADER,
-        ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
-    };
     let service = exact_header(headers, ONION_SERVICE_HEADER);
     let locator_generation = exact_header(headers, ONION_LOCATOR_GENERATION_HEADER)
         .and_then(|value| value.parse::<u64>().ok());
@@ -1209,7 +1328,6 @@ pub(crate) fn matches_publication(
         && publication_generation.is_some_and(|generation| generation > 0)
 }
 
-#[cfg(feature = "onion")]
 fn exact_header<'a>(headers: &'a http::HeaderMap, name: &'static str) -> Option<&'a str> {
     let values = headers.get_all(name);
     let mut values = values.iter();
@@ -1236,6 +1354,118 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_reply_accounts_for_a_dropped_waiter_without_admitting_unknown_ids() {
+        use harw_session_ws::codec::ok_response;
+        let shared = Shared::new();
+        let (reply, waiter) = oneshot::channel();
+        lock(&shared.state).pending.insert("c1".into(), Pending {
+            method: "dod.snapshot", reply, effect: Effect::None,
+        });
+        drop(waiter);
+        assert!(shared.on_response(ok_response("c1".into(), Value::Null)).is_ok());
+        assert!(matches!(shared.on_response(ok_response("c1".into(), Value::Null)), Err(PortError::Protocol(_))));
+        assert!(matches!(shared.on_response(ok_response("c99".into(), Value::Null)), Err(PortError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn exact_route_retirement_resolves_pending_requests_without_replay() -> Result<(), Box<dyn std::error::Error>> {
+        use harw_session_ws::codec::{encode_response, ok_response};
+
+        for retirement in 0..3 {
+            let network = CancellationToken::new();
+            let owner = CancellationToken::new();
+            let lifetime = ChannelLiveness::new(network.clone(), Some(owner.clone()));
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let (received, pending) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(hello, &WsLimits::default()).map_err(|_| "decode hello")? else {
+                return Err("expected hello");
+            };
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: Vec::new(),
+                host_epoch: 0,
+                granted: ClientCaps::OBSERVE,
+            };
+            let response = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "encode hello ack")?);
+            server.send(encode_response(&response).map_err(|_| "encode response")?).await.map_err(|_| "write hello")?;
+            server.next().await.ok_or("missing pending call")?.map_err(|_| "read pending call")?;
+            received.send(()).map_err(|_| "missing request observer")?;
+            assert!(!matches!(server.next().await, Some(Ok(harw_session_ws::Message::Text(_)))));
+            Ok::<_, &'static str>(())
+        });
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut options = ConnectOptions::new("DoD fixture");
+        options.limits.max_in_flight = 1;
+        let connection = start_with_liveness(ws, &options, None, false, Some(lifetime)).await?;
+        let request = connection.request("dod.snapshot", Value::Null, Effect::None);
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => panic!("unexpected early result: {}", result.err().map_or_else(|| "success".into(), |err| err.to_string())),
+            result = pending => result?,
+        }
+        let second = connection.request("dod.snapshot", Value::Null, Effect::None).await;
+        assert!(matches!(second, Err(PortError::Busy(_))));
+        match retirement {
+            0 => connection.abort_transport(),
+            1 => network.cancel(),
+            _ => owner.cancel(),
+        }
+        let late = connection.request("dod.snapshot", Value::Null, Effect::None).await;
+        assert!(matches!(late, Err(PortError::Transport(_))));
+        assert!(matches!(request.await, Err(PortError::Transport(_))));
+        assert!(!connection.peer_revoked());
+        assert!(lock(&connection.shared.state).pending.is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn feature_revocation_and_websocket_revocation_are_distinct() -> Result<(), Box<dyn std::error::Error>> {
+        use harw_protocol::session_wire::error_codes;
+        use harw_session_ws::codec::{CloseReason, encode_response, error_response, ok_response};
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let task = tokio::spawn(async move {
+            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(hello, &WsLimits::default()).map_err(|_| "decode hello")? else {
+                return Err("expected hello");
+            };
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: Vec::new(),
+                host_epoch: 0,
+                granted: ClientCaps::OBSERVE,
+            };
+            let response = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "encode hello ack")?);
+            server.send(encode_response(&response).map_err(|_| "encode response")?).await.map_err(|_| "write hello")?;
+            let request = server.next().await.ok_or("missing first call")?.map_err(|_| "read first call")?;
+            let Inbound::Request(request) = decode(request, &WsLimits::default()).map_err(|_| "decode first call")? else {
+                return Err("expected first call");
+            };
+            let response = error_response(request.id, error_codes::REVOKED, "feature unavailable");
+            server.send(encode_response(&response).map_err(|_| "encode revocation")?).await.map_err(|_| "write revocation")?;
+            server.next().await.ok_or("missing next call")?.map_err(|_| "read next call")?;
+            server.close(Some(CloseReason::Revoked.to_close_frame())).await.map_err(|_| "close")?;
+            Ok::<_, &'static str>(())
+        });
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let connection = start(ws, &ConnectOptions::new("DoD fixture"), None, false).await?;
+        let first = connection.request("dod.snapshot", Value::Null, Effect::None).await;
+        assert!(matches!(first, Err(PortError::Revoked)));
+        assert!(!connection.peer_revoked());
+        let second = connection.request("dod.snapshot", Value::Null, Effect::None).await;
+        assert!(matches!(second, Err(PortError::Transport(_))));
+        assert!(connection.peer_revoked());
+        task.await??;
+        Ok(())
+    }
 
     #[cfg(feature = "onion")]
     #[test]

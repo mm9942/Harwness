@@ -591,6 +591,29 @@ impl MountedRollover {
         self.carrier.retire_visit(channel, purpose, options);
     }
 
+    #[cfg(feature = "operator-command")]
+    pub async fn connect_operator_command(
+        &self,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::operator_command::Connection> {
+        self.acquire_verified(
+            deadline,
+            cancellation,
+            self.carrier.operator_command(deadline, cancellation),
+        )
+        .await
+    }
+
+    #[cfg(feature = "terminal")]
+    pub async fn connect_terminal(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::terminal::TerminalConnection> {
+        self.connect_monitored_terminal(deadline, cancellation).await
+    }
+
     /// Connect a dedicated Terminal socket and retain its signed handover watcher.
     #[cfg(feature = "terminal")]
     pub async fn connect_monitored_terminal(

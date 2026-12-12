@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="cloud_files_select">Auswählen</string>
+    <string name="cloud_files_selected">%1$d ausgewählt</string>
+    <string name="cloud_files_actions">Aktionen</string>
+    <string name="cloud_files_copy_path">Pfad kopieren</string>
+    <string name="cloud_files_copy_text">Text kopieren</string>
+    <string name="cloud_files_download">Download</string>
     <string name="cloud_files_title">Cloud-Dateien</string>
     <string name="cloud_files_devices">Geräte</string>
     <string name="cloud_files_folders">Freigegebene Ordner</string>

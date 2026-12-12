@@ -21,6 +21,25 @@ class DodAlertTrackerTest {
     }
 
     @Test
+    fun verifiedEmptyBaselineDoesNotSuppressFirstHighFinding() {
+        val tracker = DodAlertTracker()
+        val empty = frame(head = null, verified = false).copy(verifiedEmpty = true)
+        assertTrue(tracker.update(empty).notices.isEmpty())
+        assertTrue(tracker.established)
+        assertEquals(null, tracker.cursor)
+        assertEquals(setOf(DodNotice.High), tracker.update(
+            frame(first, DodReplayObservation(first, false, false, 1, true)),
+        ).notices)
+    }
+
+    @Test
+    fun unverifiedMissingSourceNeverEstablishesEmptyBaseline() {
+        val tracker = DodAlertTracker()
+        tracker.update(frame(head = null, verified = false))
+        assertEquals(false, tracker.established)
+    }
+
+    @Test
     fun newHighFindingAndReplayDeduplication() {
         val tracker = DodAlertTracker()
         tracker.update(frame())

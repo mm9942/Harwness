@@ -18,7 +18,7 @@ use harw_terminal::{
     TerminalAccess, TerminalAttachment, TerminalIdentity, TerminalOutput, TerminalService,
     TerminalOutputWatch, TerminalResizeOutcome, TerminalSocketPermit,
 };
-use harw_types::{AuthStrength, PrincipalKind, TrustZone};
+use harw_types::{AuthStrength, PermissionTier, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -69,6 +69,7 @@ impl TerminalRoute {
         let Ok(identity) = handler.mapper.map(&peer, connection).await else {
             return status(StatusCode::FORBIDDEN, "");
         };
+        let requires_owner = self.service.requires_owner();
         let (Some(tenant), Some(device), Some(peer_node), Some(key_fingerprint)) = (
             identity.tenant.clone(),
             identity.device.clone(),
@@ -82,6 +83,7 @@ impl TerminalRoute {
             || key_fingerprint == [0; 32]
             || witness.verified_peer_key_fingerprint() != Some(key_fingerprint)
             || identity.principal.kind() != PrincipalKind::Human
+            || (requires_owner && identity.principal.tier() != PermissionTier::Owner)
             || identity.agent.is_some()
             || identity.zone != TrustZone::Remote
             || identity.strength != AuthStrength::MutualTls
@@ -106,24 +108,45 @@ impl TerminalRoute {
             }
             TerminalVersion::V1
         };
-        let Ok(port) = handler.host.connect(identity) else {
-            return status(StatusCode::FORBIDDEN, "");
+        let Some(closed) = handler.live.register_channel(
+            connection,
+            device.clone(),
+            harw_protocol::channel::ClientChannel::Terminal,
+        ) else {
+            return status(StatusCode::TOO_MANY_REQUESTS, "");
         };
-        let closed = handler.live.register(connection, device.clone());
         let guard = LiveGuard {
             live: handler.live.clone(),
             connection,
+        };
+        let Ok(port) = handler.host.connect(identity) else {
+            return status(StatusCode::FORBIDDEN, "");
         };
         let host = Arc::clone(&handler.host);
         let access_host = Arc::clone(&host);
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
         let carrier = Arc::clone(&scope);
+        let (release_gate, owner_connection) = if requires_owner {
+            let (gate, connection) = crate::owner_execution::gate(
+                Arc::clone(&host),
+                port.identity().clone(),
+                Arc::clone(&mapper),
+                Arc::clone(&scope),
+                closed.clone(),
+                |mapper, identity| mapper.terminal_identity_current(identity),
+            );
+            (Some(gate), Some(connection))
+        } else {
+            (None, None)
+        };
         let current = Arc::new(move || {
             carrier.current()
                 && !*revoked.borrow()
+                && revoked.has_changed().is_ok()
                 && !access_host.is_draining()
                 && port.identity_is_current()
+                && (!requires_owner || port.identity().principal.tier() == PermissionTier::Owner)
                 && mapper.terminal_identity_current(port.identity())
         });
         let terminal_identity = TerminalIdentity {
@@ -136,7 +159,11 @@ impl TerminalRoute {
         let service = self.service;
         let (access, slot) = match blocking(move || {
             let available = current.clone();
-            let access = service.access(terminal_identity, current)?;
+            let access = if let Some(gate) = release_gate {
+                service.access_with_owner_gate(terminal_identity, current, gate)?
+            } else {
+                service.access(terminal_identity, current)?
+            };
             let permit = access.reserve_socket()?;
             Ok((access, SocketAdmission { permit, available }))
         })
@@ -152,8 +179,9 @@ impl TerminalRoute {
             .max_write_buffer_size(MAX_TERMINAL_BINARY_BYTES + 1024)
             .max_message_size(Some(MAX_TERMINAL_BINARY_BYTES))
             .max_frame_size(Some(MAX_TERMINAL_BINARY_BYTES));
-        #[cfg(feature = "onion-rollover")]
-        let publication = scope.is_managed().then(|| onion.publication().clone());
+        if !(slot.available)() {
+            return status(StatusCode::SERVICE_UNAVAILABLE, "");
+        }
         let carrier = Arc::clone(&scope);
         let response = scope
             .with_terminal_upgrade(|| {
@@ -170,6 +198,7 @@ impl TerminalRoute {
                     version.subprotocol(),
                     move |socket| async move {
                         let _guard = guard;
+                        let _owner_connection = owner_connection;
                         tokio::select! {
                             biased;
                             () = carrier.current_retired() => {},
@@ -182,10 +211,7 @@ impl TerminalRoute {
         match response {
             Some(Ok(response)) => {
                 #[cfg(feature = "onion-rollover")]
-                let response = match publication {
-                    Some(publication) => crate::channel_publication_headers(response, &publication),
-                    None => response,
-                };
+                let response = scope.publication_headers(response);
                 response.map(|_| Full::new(Bytes::new()))
             }
             Some(Err(error)) => upgrade::rejection_response(&error),
@@ -385,6 +411,21 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                 prefer_output = true;
                 let response = match message {
                     Message::Text(text) => match Client::decode(text.as_bytes()) {
+                        Ok(control @ Client::Open { .. }) if access.requires_owner() => {
+                            let Some(result) = open_while_current(
+                                &mut socket,
+                                &mut closed,
+                                access.clone(),
+                                &mut attached,
+                                control,
+                                version,
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            result
+                        }
                         Ok(control) => {
                             dispatch(access.clone(), &mut attached, control, version).await
                         }
@@ -459,6 +500,34 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
             }
+        }
+    }
+}
+
+async fn open_while_current<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    closed: &mut watch::Receiver<bool>,
+    access: TerminalAccess,
+    attached: &mut Option<Attachment>,
+    control: Client,
+    version: TerminalVersion,
+) -> Option<Result<Server, Refusal>> {
+    // Keep observing the upgraded transport through the protected launch decision.
+    let opened = dispatch(access, attached, control, version);
+    tokio::pin!(opened);
+    loop {
+        tokio::select! {
+            biased;
+            _ = closed.changed() => return None,
+            incoming = socket.next() => match incoming {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                    if !matches!(timeout(WRITE_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            },
+            result = &mut opened => return Some(result),
         }
     }
 }
@@ -553,4 +622,29 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
         timeout(WRITE_TIMEOUT, socket.send(message)).await,
         Ok(Ok(()))
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn terminal_turn_prefers_the_other_direction_only_if_it_is_ready() {
+        assert!(matches!(
+            next_terminal_turn(ready(7), ready(()), true).await,
+            TerminalTurn::Output,
+        ));
+        assert!(matches!(
+            next_terminal_turn(ready(7), ready(()), false).await,
+            TerminalTurn::Inbound(7),
+        ));
+        assert!(matches!(
+            next_terminal_turn(ready(7), pending(), true).await,
+            TerminalTurn::Inbound(7),
+        ));
+        assert!(matches!(
+            next_terminal_turn(pending::<()>(), ready(()), false).await,
+            TerminalTurn::Output,
+        ));
+    }
 }

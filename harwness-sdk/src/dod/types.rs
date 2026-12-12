@@ -185,13 +185,23 @@ impl DodSnapshot {
     pub(super) fn from_wire(
         view: wire::Snapshot,
         visit: &DodSourceIdentity,
+        after: Option<wire::DodQuestionCursor>,
         caller: Option<&str>,
+        paged: bool,
     ) -> Self {
         let verified_source = view.source == wire::ExportSource::System;
         let defense_audit_state = view.defense_audit_state(super::MAX_VIEW_AGE);
         let inbox = view.inbox.map(|inbox| {
-            let current = inbox.source_current;
-            let recipient = caller.filter(|_| verified_source && view.health_stale == Some(false) && current);
+            let current = inbox.source_current && !inbox.question_gap;
+            let recipient = caller
+                .filter(|_| verified_source && view.health_stale == Some(false) && current)
+                .and_then(|caller| {
+                    if paged {
+                        inbox.answer_scope
+                    } else {
+                        inbox.answer_scope.is_none().then(|| caller.to_owned())
+                    }
+                });
             DodInbox {
                 current,
                 coverage_gap: inbox.coverage_gap,
@@ -201,6 +211,10 @@ impl DodSnapshot {
                     .into_iter()
                     .map(|receipt| DodReceipt::from_wire(receipt, visit))
                     .collect(),
+                next: inbox.question_next.map(|cursor| DodPageCursor {
+                    visit: visit.clone(),
+                    cursor,
+                }),
                 questions: inbox
                     .questions
                     .into_iter()
@@ -208,8 +222,9 @@ impl DodSnapshot {
                         visit: visit.clone(),
                         received: Instant::now(),
                         recipient: recipient
-                            .filter(|_| row.expires_unix > inbox.as_of_unix.max(view.as_of_unix))
-                            .map(str::to_owned),
+                            .clone()
+                            .filter(|_| row.expires_unix > inbox.as_of_unix.max(view.as_of_unix)),
+                        after: after.clone(),
                         row,
                     })
                     .collect(),
@@ -223,7 +238,15 @@ impl DodSnapshot {
             health: status(view.health),
             health_stale: view.health_stale,
             health_written_unix: view.health_written_unix,
-            coverage: None,
+            coverage: view.coverage.map(|coverage| DodCoverage {
+                filesystem: status(coverage.filesystem),
+                advisory_db: status(coverage.advisory_db),
+                docker_cgroupfs: status(coverage.docker_cgroupfs),
+                ipc_listener: status(coverage.ipc_listener),
+                landlock: status(coverage.landlock),
+                landlock_requested_abi: coverage.landlock_requested_abi,
+                landlock_effective_abi: coverage.landlock_effective_abi,
+            }),
             sensors: view
                 .sensors
                 .into_iter()
@@ -231,19 +254,40 @@ impl DodSnapshot {
                     id: row.id,
                     state: status(row.state),
                     last_ok_unix: row.last_ok_unix,
-                    readings: None,
-                    errors: None,
+                    readings: row.readings_reported.then_some(row.readings),
+                    errors: row.errors_reported.then_some(row.errors),
                     reason: row.reason,
                 })
                 .collect(),
-            sensors_truncated: false,
-            probes: None,
+            sensors_truncated: view.sensors_truncated,
+            probes: view.probes.map(|row| DodProbeCounters {
+                connected: row
+                    .reported
+                    .filter(|present| present.connected)
+                    .map(|_| row.connected),
+                events: row
+                    .reported
+                    .filter(|present| present.events)
+                    .map(|_| row.events),
+                dropped: row
+                    .reported
+                    .filter(|present| present.dropped)
+                    .map(|_| row.dropped),
+                rejected: row
+                    .reported
+                    .filter(|present| present.rejected)
+                    .map(|_| row.rejected),
+                decode_errors: row
+                    .reported
+                    .filter(|present| present.decode_errors)
+                    .map(|_| row.decode_errors),
+            }),
             findings_state: status(view.findings_state),
             findings_complete: view.findings_complete,
             defense_audit_state,
             defense_audit: view.defense_audit,
-            verified_empty: false,
-            owner_status: None,
+            verified_empty: view.verified_empty,
+            owner_status: view.owner_status,
             findings: view
                 .findings
                 .into_iter()
@@ -253,9 +297,9 @@ impl DodSnapshot {
                     severity: row.severity,
                     observed_unix: row.observed_unix,
                     summary: row.summary,
-                    basis: None,
-                    sensor: None,
-                    record_digest: None,
+                    basis: row.basis.map(status),
+                    sensor: row.sensor,
+                    record_digest: row.record_digest,
                     scope_obfuscated: row.scope_obfuscated,
                 })
                 .collect(),
@@ -282,6 +326,13 @@ fn status(value: impl std::fmt::Debug) -> String {
     format!("{value:?}").to_ascii_lowercase()
 }
 
+/// Opaque cursor bound to this authenticated DoD visit.
+#[derive(Clone, Debug)]
+pub struct DodPageCursor {
+    pub(super) visit: DodSourceIdentity,
+    pub(super) cursor: wire::DodQuestionCursor,
+}
+
 /// Page of exact triage questions and this scope's recent answer receipts.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -296,6 +347,8 @@ pub struct DodInbox {
     pub questions: Vec<DodQuestion>,
     /// Recent human routing receipts.
     pub answered: Vec<DodReceipt>,
+    /// Cursor for the next inbox page.
+    pub next: Option<DodPageCursor>,
 }
 
 /// Exact question occurrence qualified by its authenticated view.
@@ -304,6 +357,7 @@ pub struct DodQuestion {
     pub(super) visit: DodSourceIdentity,
     pub(super) received: Instant,
     pub(super) recipient: Option<String>,
+    pub(super) after: Option<wire::DodQuestionCursor>,
     pub(super) row: wire::QuestionRow,
 }
 
@@ -359,6 +413,7 @@ impl DodQuestion {
 pub struct DodAnswerIntent {
     pub(super) visit: DodSourceIdentity,
     pub(super) received: Instant,
+    pub(super) page: Option<wire::DodQuestionCursor>,
     pub(super) recovery: DodRecovery,
 }
 
@@ -377,6 +432,7 @@ pub struct DodRecovery {
     pub(super) pin: String,
     pub(super) route: String,
     pub(super) recipient: String,
+    pub(super) caller: Option<String>,
     pub(super) request: wire::AnswerRequest,
 }
 
@@ -426,6 +482,12 @@ impl DodRecovery {
     /// Safe metadata for a private local journal, without signing credentials.
     #[must_use]
     pub fn metadata(&self) -> Value {
+        if let Some(caller) = &self.caller {
+            return json!({
+                "version": 2, "node": self.node, "pin": self.pin, "route": self.route,
+                "recipient": self.recipient, "caller": caller, "request": self.request,
+            });
+        }
         json!({
             "version": 1, "node": self.node, "pin": self.pin, "route": self.route,
             "recipient": self.recipient, "request": self.request,
@@ -438,14 +500,20 @@ impl DodRecovery {
     /// Malformed or unsupported metadata is rejected.
     pub fn from_metadata(value: Value) -> Result<Self, DodError> {
         let map = value.as_object().ok_or(DodError::Invalid)?;
-        if map.len() != 6 || map.get("version").and_then(Value::as_u64) != Some(1) {
-            return Err(DodError::Invalid);
-        }
         let string = |field| {
             map.get(field)
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .ok_or(DodError::Invalid)
+        };
+        let caller = match (map.get("version").and_then(Value::as_u64), map.len()) {
+            (Some(1), 6) => None,
+            (Some(2), 7) => {
+                let caller = string("caller")?;
+                caller.parse::<harw_types::ContentDigest>().map_err(|_| DodError::Invalid)?;
+                Some(caller)
+            }
+            _ => return Err(DodError::Invalid),
         };
         let node = string("node")?;
         let pin = string("pin")?;
@@ -470,6 +538,7 @@ impl DodRecovery {
             pin,
             route,
             recipient,
+            caller,
             request,
         })
     }

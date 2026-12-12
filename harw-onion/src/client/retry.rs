@@ -27,8 +27,9 @@ pub(super) async fn dial_before_deadline<T>(
 
 pub(super) fn circuit_retry_delay(kind: ErrorKind) -> Option<Duration> {
     match kind {
-        // Arti's Onion directory can lag behind its general bootstrap.
-        ErrorKind::BootstrapRequired => Some(Duration::from_secs(2)),
+        // Onion directory bootstrap and circuit refusals can clear after
+        // a short wait. Retry once within the existing dial budget.
+        ErrorKind::BootstrapRequired | ErrorKind::CircuitRefused => Some(Duration::from_secs(2)),
         ErrorKind::TorNetworkTimeout
         | ErrorKind::RemoteNetworkTimeout
         | ErrorKind::OnionServiceConnectionFailed => Some(Duration::ZERO),

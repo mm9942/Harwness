@@ -17,13 +17,13 @@ harw-types = { path = "../harw-types" }
 serde_json = { workspace = true }
 # `select!` (Aufruf gegen den Turn-`CancelToken`) und `Handle::try_current`
 # (`tool.cancel` beim Verwerfen eines laufenden Aufrufs).
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
 harw-test-support = { path = "../harw-test-support" }
 harw-authority = { path = "../harw-authority" }
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
 [lints]
 workspace = true

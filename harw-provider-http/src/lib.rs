@@ -520,6 +520,59 @@ pub fn build_exact_one_shot_backend(
     resolver: &dyn SecretResolver,
     account_scope: Option<&str>,
 ) -> HttpProviderResult<Box<dyn ModelProvider>> {
+    build_exact_backend(config, provider_name, home, Some(resolver), account_scope)
+}
+
+/// Build the pinned backend for a consumer that owns retry and budget accounting.
+/// The provider sends each request once and retains the configured rate limits.
+pub fn build_exact_backend(
+    config: &harw_config::ResolvedConfig,
+    provider_name: &str,
+    home: &Path,
+    resolver: Option<&dyn SecretResolver>,
+    account_scope: Option<&str>,
+) -> HttpProviderResult<Box<dyn ModelProvider>> {
+    build_exact_backend_with_admission(config, provider_name, home, resolver, account_scope, None)
+}
+
+/// Trusted local policy evaluated immediately before an exact backend sends a
+/// request, after rate and concurrency waits. The check runs on a blocking worker.
+#[derive(Clone)]
+pub struct ExactRequestAdmission(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl ExactRequestAdmission {
+    const DENIED: &str = "local exact model request admission denied";
+
+    /// Bind the independently configured local policy checker.
+    pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(check))
+    }
+
+    /// Identify a request the local policy withheld before HTTP dispatch.
+    #[must_use]
+    pub fn is_denied(error: &ModelError) -> bool {
+        matches!(error, ModelError::RequestFailed(message) if message == Self::DENIED)
+    }
+
+    async fn check(&self) -> Result<(), ModelError> {
+        let check = std::sync::Arc::clone(&self.0);
+        if tokio::task::spawn_blocking(move || check()).await.unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(ModelError::RequestFailed(Self::DENIED.into()))
+        }
+    }
+}
+
+/// Build a one-shot backend with an optional trusted pre-send admission check.
+pub fn build_exact_backend_with_admission(
+    config: &harw_config::ResolvedConfig,
+    provider_name: &str,
+    home: &Path,
+    resolver: Option<&dyn SecretResolver>,
+    account_scope: Option<&str>,
+    admission: Option<ExactRequestAdmission>,
+) -> HttpProviderResult<Box<dyn ModelProvider>> {
     let model = config.harness.default_model.as_deref().ok_or_else(|| {
         HttpProviderError::MissingDefault { what: "default_model".to_owned() }
     })?;
@@ -531,7 +584,7 @@ pub fn build_exact_one_shot_backend(
     }
     let mut scoped = config.clone();
     scoped.auth.credential_pool.clear();
-    let sources = SecretSources { env_layer: &scoped.env_layer, resolver: Some(resolver), home: Some(home), endpoint: None };
+    let sources = SecretSources { env_layer: &scoped.env_layer, resolver, home: Some(home), endpoint: None };
     let (backend, _) = build_named_provider(
         provider_name,
         provider,
@@ -539,7 +592,7 @@ pub fn build_exact_one_shot_backend(
         model,
         sources,
         &budget::ProviderBudgetRegistry::global(),
-        BackendDispatch::OneShot { account_scope },
+        BackendDispatch::OneShot { account_scope, admission: admission.as_ref() },
     )?;
     Ok(backend)
 }
@@ -679,7 +732,10 @@ type NamedProviderBuild = (
 #[derive(Clone, Copy)]
 enum BackendDispatch<'a> {
     Conversation,
-    OneShot { account_scope: Option<&'a str> },
+    OneShot {
+        account_scope: Option<&'a str>,
+        admission: Option<&'a ExactRequestAdmission>,
+    },
 }
 
 /// Builds one named provider backend, plus its [`ProviderLoadControl`] handle
@@ -844,8 +900,8 @@ fn build_named_provider(
                 rate_limiter: backend.rate_limiter_handle(),
                 budgets: anthropic_budgets,
             });
-        if matches!(dispatch, BackendDispatch::OneShot { .. }) {
-            backend.force_single_dispatch()?;
+        if let BackendDispatch::OneShot { admission, .. } = dispatch {
+            backend.force_single_dispatch(admission.cloned())?;
             return Ok((Box::new(backend), Some(load_control)));
         }
         return Ok((
@@ -874,8 +930,9 @@ fn build_named_provider(
             rate_limiter: http_provider.rate_limiter_handle(),
             budgets: http_provider.budgets(),
         });
-    if let BackendDispatch::OneShot { account_scope } = dispatch {
+    if let BackendDispatch::OneShot { account_scope, admission } = dispatch {
         http_provider.exact_once = true;
+        http_provider.exact_admission = admission.cloned();
         http_provider.one_shot_account_scope = account_scope.map(str::to_owned);
         // Same validated configured origin; never forward the transcript via
         // a redirect or environment proxy.
@@ -1112,7 +1169,10 @@ fn redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let decision = redirect_decision(attempt.url(), attempt.previous());
         match decision {
-            RedirectDecision::Follow => attempt.follow(),
+            RedirectDecision::Follow => match harw_core::model::check_model_context_freshness() {
+                Ok(()) => attempt.follow(),
+                Err(error) => attempt.error(error),
+            },
             RedirectDecision::RejectCrossOrigin => attempt.error(REDIRECT_CROSS_ORIGIN_REASON),
             RedirectDecision::RejectLimit => attempt.error(REDIRECT_LIMIT_REASON),
         }
@@ -1129,6 +1189,8 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 pub(crate) fn http_client() -> HttpProviderResult<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(redirect_policy())
+        // Keep model replays at Harw's checked attempt boundary.
+        .retry(reqwest::retry::never())
         .build()
         .map_err(HttpProviderError::ClientBuild)
 }
@@ -1159,7 +1221,9 @@ pub(crate) fn http_client_for_endpoint(base_url: &str) -> HttpProviderResult<req
     let is_loopback = EgressUrl::parse(base_url)
         .map(|endpoint| endpoint.host().is_loopback())
         .unwrap_or(false);
-    let builder = reqwest::Client::builder().redirect(redirect_policy());
+    let builder = reqwest::Client::builder()
+        .redirect(redirect_policy())
+        .retry(reqwest::retry::never());
     let builder = if is_loopback {
         builder.no_proxy()
     } else {
@@ -1726,6 +1790,7 @@ pub struct OpenAiResponsesProvider {
     codex_route: Option<codex::CodexRoute>,
     chatgpt_plan: Option<harw_oauth::chatgpt_plan::ChatGptPlanStore>,
     exact_once: bool,
+    exact_admission: Option<ExactRequestAdmission>,
     one_shot_account_scope: Option<String>,
     auth_header: String,
     headers: reqwest::header::HeaderMap,
@@ -1869,6 +1934,7 @@ impl OpenAiResponsesProvider {
             codex_route: None,
             chatgpt_plan: None,
             exact_once: false,
+            exact_admission: None,
             one_shot_account_scope: None,
             auth_header: "bearer".into(),
             headers: reqwest::header::HeaderMap::new(),
@@ -4498,6 +4564,7 @@ impl OpenAiResponsesProvider {
                 builder.json(&wire),
                 self.request_timeout,
                 stream_sink.is_some() || self.chatgpt_plan.is_some(),
+                self.exact_admission.as_ref(),
             )
             .await?;
 
@@ -4706,16 +4773,29 @@ pub(crate) async fn send_with_timeout(
     builder: reqwest::RequestBuilder,
     timeout: Duration,
     streaming: bool,
+    admission: Option<&ExactRequestAdmission>,
 ) -> Result<reqwest::Response, ModelError> {
+    if let Some(admission) = admission {
+        admission.check().await?;
+    }
+    harw_core::model::check_model_context_freshness()?;
+    let transport_error = |error: reqwest::Error| {
+        if error.is_redirect()
+            && let Err(stale) = harw_core::model::check_model_context_freshness()
+        {
+            return stale;
+        }
+        model_error_for_transport(error, false)
+    };
     if !streaming {
         return builder
             .timeout(timeout)
             .send()
             .await
-            .map_err(|error| model_error_for_transport(error, false));
+            .map_err(transport_error);
     }
     match tokio::time::timeout(timeout, builder.send()).await {
-        Ok(result) => result.map_err(|error| model_error_for_transport(error, false)),
+        Ok(result) => result.map_err(transport_error),
         Err(_elapsed) => Err(ModelError::Timeout {
             message: format!(
                 "provider sent no response headers within {} s (request_timeout_secs)",
@@ -7063,6 +7143,134 @@ mod tests {
                 .selected_model(&request)
                 .map_err(ctx("selected_model succeeds"))?,
             "requested-model"
+        );
+        Ok(())
+    }
+
+    fn context_serialization_fixture() -> ModelRequest {
+        let mut request = request_with_ids(None, None);
+        request.system_prompt = "Stable operator instructions".to_owned();
+        request.instruction_fragments = vec!["Stable workflow instructions".to_owned()];
+        request.tools = vec![tool_spec_with_optional_field(false)];
+        request.history.push_user_text("Find the target");
+        let call = harw_types::ToolCallId::from_str("fixture-tool-call");
+        request.history.push_tool_call(
+            call.clone(),
+            "read_file",
+            serde_json::json!({"path": "target.txt"}),
+        );
+        request.history.push_tool_result(
+            call,
+            harw_protocol::items::ToolCallResult::success(serde_json::json!("Found the target")),
+            1,
+        );
+        request.data_block = Some("Fixture versioned context".to_owned());
+        request
+    }
+
+    #[test]
+    fn codex_context_wire_preserves_native_replay_tool_pair_and_schema() -> TestResult {
+        let mut request = context_serialization_fixture();
+        request.max_output_tokens = Some(42);
+        let model = "fixture-codex";
+        let opaque = serde_json::json!({
+            "type": "reasoning",
+            "id": "fixture-replay",
+            "encrypted_content": "opaque-fixture-content"
+        });
+        let replay = [ReplayEntry {
+            call_ids: vec!["fixture-tool-call".to_owned()],
+            provider: "fixture".to_owned(),
+            model: model.to_owned(),
+            blocks: vec![opaque.clone()],
+        }];
+        let platform_wire = build_responses_body(model, &request, &replay)
+            .map_err(ctx("serialize Responses fixture"))?;
+        let mut codex_wire = platform_wire.clone();
+        codex::prepare_body(&mut codex_wire);
+        let raw = serde_json::to_vec(&codex_wire).map_err(ctx("serialize Codex fixture"))?;
+        let wire: Value = serde_json::from_slice(&raw).map_err(ctx("decode Codex fixture"))?;
+        assert_eq!(wire["stream"], true);
+        assert_eq!(wire["store"], false);
+        assert!(wire.get("max_output_tokens").is_none());
+        assert_eq!(wire["instructions"], platform_wire["instructions"]);
+        assert_eq!(wire["tools"], platform_wire["tools"]);
+        let input = wire["input"]
+            .as_array()
+            .ok_or(TestError::Missing("Codex input"))?;
+        let [user, reasoning, call, result, data] = input.as_slice() else {
+            return Err(TestError::Unexpected(format!(
+                "unexpected input count {}",
+                input.len()
+            )));
+        };
+        assert_eq!(user["role"], "user");
+        assert_eq!(reasoning, &opaque);
+        assert_eq!(call["type"], "function_call");
+        assert_eq!(result["type"], "function_call_output");
+        assert_eq!(call["call_id"], result["call_id"]);
+        assert_eq!(data["role"], "user");
+        assert_eq!(data["content"][0]["text"], "Fixture versioned context");
+        assert!(
+            !wire["instructions"]
+                .as_str()
+                .is_some_and(|text| text.contains("versioned context"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn foundry_context_wire_preserves_stable_schema_and_provider_output_default() -> TestResult {
+        let provider_id = "azure-foundry-chat";
+        let endpoint = "https://fixture.services.ai.azure.com/openai/v1";
+        let model = "mistral-large-4-latest";
+        let mut provider = OpenAiResponsesProvider::with_transport(
+            endpoint,
+            model,
+            SecretString::new("fixture-only".into()),
+            Transport::Chat,
+        )
+        .map_err(ctx("configure exact Foundry fixture"))?;
+        provider.provider_id = provider_id.to_owned();
+        assert!(is_azure_foundry_chat(provider_id, endpoint));
+
+        let mut request = context_serialization_fixture();
+        provider.apply_chat_output_limit(&mut request, endpoint, model);
+        let first = build_chat_body_with(&request, model, provider.chat_compat);
+        request.data_block = Some("A revision with longer UTF-8 data: Werkbank ä".to_owned());
+        let next = build_chat_body_with(&request, model, provider.chat_compat);
+        let first_raw =
+            serde_json::to_vec(&first).map_err(ctx("serialize initial Foundry fixture"))?;
+        let next_raw =
+            serde_json::to_vec(&next).map_err(ctx("serialize changed Foundry fixture"))?;
+        assert_eq!(first["tools"], next["tools"]);
+        assert_eq!(first["tool_choice"], next["tool_choice"]);
+        assert_eq!(first["model"], model);
+        assert!(first.get("max_completion_tokens").is_none());
+        assert!(first.get("max_tokens").is_none());
+        let initial = first["messages"]
+            .as_array()
+            .ok_or(TestError::Missing("initial messages"))?;
+        let updated = next["messages"]
+            .as_array()
+            .ok_or(TestError::Missing("updated messages"))?;
+        let [system, user, call, result, data] = updated.as_slice() else {
+            return Err(TestError::Unexpected(format!(
+                "unexpected message count {}",
+                updated.len()
+            )));
+        };
+        assert_eq!(system["role"], "system");
+        assert_eq!(user["role"], "user");
+        assert_eq!(result["role"], "tool");
+        assert_eq!(call["tool_calls"][0]["id"], result["tool_call_id"]);
+        assert_eq!(data["role"], "user");
+        assert_eq!(&initial[..4], &updated[..4]);
+        let old_data = serde_json::to_vec(&initial[4]).map_err(ctx("serialize previous data"))?;
+        let new_data = serde_json::to_vec(data).map_err(ctx("serialize fresh data"))?;
+        assert_eq!(
+            next_raw.len() - first_raw.len(),
+            new_data.len() - old_data.len()
         );
         Ok(())
     }

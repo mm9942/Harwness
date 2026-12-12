@@ -168,8 +168,8 @@ mod tests {
         assert!(collect_parent_messages(&mut app));
         assert_eq!(app.cells_len(), cells_before + 1, "eine Zeile im Verlauf");
         assert!(!collect_parent_messages(&mut app), "nur einmal zugestellt");
-        assert!(take_auto_turn(&mut app).is_some());
-        assert!(take_auto_turn(&mut app).is_none());
+        assert!(take_auto_turn(&mut app));
+        assert!(!take_auto_turn(&mut app));
         let notices = comms.pending_results(&root);
         assert!(notices[0].body().contains("3 von 5 Dateien"));
         // Runde 6, Teil C: die Meldung steht als Agenten-Eintrag im Export.
@@ -204,6 +204,39 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn expired_observation_retires_only_its_own_auto_turn_trigger() -> TestResult {
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let root = SessionId::new();
+        let (mut app, spawner) = app_with_spawner(&root)?;
+        let child = SessionId::new();
+        let comms = spawner.child_comms();
+        comms.open_journal(&child, &root, "root-orchestrator", None);
+        let (question_id, _reply) = comms
+            .ask_parent(&child, &root, "root-orchestrator", "Tabelle A oder B?")
+            .map_err(TestError::Unexpected)?;
+        let original = comms.pending_results(&root).pop().unwrap();
+        assert!(collect_parent_messages(&mut app));
+        let completion = BackgroundResult::capture(
+            root.clone(),
+            BackgroundSource::ChildCompletion {
+                child: SessionId::new(),
+                handoff: None,
+            },
+            "another child finished".into(),
+        )
+        .unwrap();
+        assert!(super::observe_background_notice(&mut app, completion, true));
+
+        comms.drop_question(&child, question_id);
+        assert!(!collect_parent_messages(&mut app), "no duplicate display");
+        assert!(take_auto_turn(&mut app), "the separate completion remains armed");
+        assert!(!take_auto_turn(&mut app), "the expired question no longer triggers");
+        assert_eq!(comms.pending_results(&root), vec![original]);
+        Ok(())
+    }
+
     /// Runde 7, Teil B6: eine Meldung, die erst nach dem Ende des Laufs
     /// abgeholt wird, ist als veraltet gekennzeichnet, weckt die UIA nicht
     /// und verlangt keine Antwort.
@@ -220,7 +253,7 @@ mod tests {
         comms.close_journal(&child);
         assert!(collect_parent_messages(&mut app));
         assert!(
-            take_auto_turn(&mut app).is_none(),
+            !take_auto_turn(&mut app),
             "veraltete Meldung löst keinen Auto-Turn aus"
         );
         let lines = app.cells.last().unwrap().display_lines(100, app.theme);

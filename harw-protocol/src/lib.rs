@@ -5,18 +5,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent_tools;
 pub mod agent_tree;
+pub mod channel;
 pub mod approvals;
 pub mod cloud_files;
 pub mod cloud_library;
 pub mod dod;
 pub mod e2ee;
 pub mod events;
+pub mod fleet_turn;
+pub mod fleet_process;
 pub mod items;
 pub mod media;
 pub mod methods;
 pub mod onion_rollover;
-pub mod channel;
 pub mod orchestration;
 pub mod owner_placement;
 pub mod session_port;

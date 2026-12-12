@@ -41,6 +41,8 @@ pub struct EmbeddedAgent {
     agent_irs: BTreeMap<String, AgentIr>,
     digest: ArtifactDigest,
     rights: EffectiveRights,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    worker_mount: Option<crate::deployment::worker_mount::WorkerMountEvidence>,
 }
 
 impl EmbeddedAgent {
@@ -77,12 +79,31 @@ impl EmbeddedAgent {
                 blobs.insert(reference.blake3, bytes.to_vec());
             }
         }
-        if !agent_irs.contains_key(&bundle.header.root) {
+        let indexed_root = bundle.root().ok_or_else(|| RuntimeError::Config {
+            detail: format!("bundle root '{}' has no agent entry", bundle.header.root),
+        })?;
+        if indexed_root.ir != bundle.header.ir {
             return Err(RuntimeError::Config {
-                detail: format!("bundle root '{}' has no agent entry", bundle.header.root),
+                detail: "bundle root header differs from the indexed agent entry".to_owned(),
             });
         }
-        let root_permissions = agent_irs[&bundle.header.root].permissions.clone();
+        let root = &agent_irs[&bundle.header.root];
+        let expects_broker = bundle.header.transport.is_some_and(|manifest| {
+            manifest.profile == harw_agent_artifact::TransportProfile::LocalBroker
+        });
+        if root.requirements.local_broker != expects_broker
+            || (expects_broker
+                && root.requirements.network != harw_agent_dsl::ir_v2::NetworkRequirement::None)
+            || agent_irs
+                .iter()
+                .any(|(id, ir)| id != &bundle.header.root && ir.requirements.local_broker)
+        {
+            return Err(RuntimeError::Config {
+                detail: "embedded broker requirement disagrees with the transport manifest"
+                    .to_owned(),
+            });
+        }
+        let root_permissions = root.permissions.clone();
         let rights = EffectiveRights::from_manifest(&root_permissions);
         Ok(Self {
             digest: artifact.digest(),
@@ -90,7 +111,15 @@ impl EmbeddedAgent {
             blobs,
             agent_irs,
             rights,
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            worker_mount: None,
         })
+    }
+
+    /// The bundle's explicit transport requirement, if present.
+    #[must_use]
+    pub const fn transport(&self) -> Option<harw_agent_artifact::TransportManifest> {
+        self.bundle.header.transport
     }
 
     /// Die typisierte IR des Wurzel-Agenten.
@@ -181,6 +210,147 @@ impl EmbeddedAgent {
         self
     }
 
+    /// Binds a live local worker mount to this exact selected root artifact.
+    ///
+    /// # Errors
+    /// The evidence is retired or names another child, artifact, or profile.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub fn with_worker_mount(
+        mut self,
+        evidence: crate::deployment::worker_mount::WorkerMountEvidence,
+    ) -> RuntimeResult<Self> {
+        if !self
+            .transport()
+            .is_some_and(|m| m.profile == harw_agent_artifact::TransportProfile::LocalBroker)
+            || !evidence.matches(&self.digest, self.root_id())
+        {
+            return Err(RuntimeError::Config {
+                detail: "worker mount does not match the selected artifact".to_owned(),
+            });
+        }
+        self.worker_mount = Some(evidence);
+        Ok(self)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub(crate) fn has_worker_mount(&self) -> bool {
+        self.worker_mount
+            .as_ref()
+            .is_some_and(|evidence| evidence.matches(&self.digest, self.root_id()))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub(crate) fn worker_turn_token(&self) -> Option<harw_types::cancel::CancelToken> {
+        self.worker_mount
+            .as_ref()
+            .and_then(|evidence| evidence.turn_token(&self.digest, self.root_id()))
+    }
+
+    /// Attaches the adapter selected on the exact authenticated worker link.
+    ///
+    /// # Errors
+    /// The mount is absent, retired, or already has a model route.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub fn install_worker_model(
+        &self,
+        provider: std::sync::Arc<dyn harw_core::ModelProvider>,
+    ) -> RuntimeResult<()> {
+        let missing = || RuntimeError::Config {
+            detail: "worker model export is absent, retired or already installed".into(),
+        };
+        self.worker_mount
+            .as_ref()
+            .ok_or_else(missing)?
+            .install_model(&self.digest, self.root_id(), provider)
+            .map_err(|_| missing())
+    }
+
+    /// The model installed on this artifact's exact live worker link.
+    #[must_use]
+    pub fn worker_model(&self) -> Option<std::sync::Arc<dyn harw_core::ModelProvider>> {
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        return self
+            .worker_mount
+            .as_ref()?
+            .model(&self.digest, self.root_id());
+        #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+        None
+    }
+
+    /// Installs the owner-qualified project offer on the exact live mount.
+    ///
+    /// # Errors
+    /// The mount or the installed snapshot does not match.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub fn install_worker_project(
+        &self,
+        offer: crate::deployment::worker_project::WorkerProjectOffer,
+    ) -> RuntimeResult<()> {
+        let missing = || RuntimeError::Config {
+            detail: "worker project mount is unavailable".into(),
+        };
+        self.worker_mount
+            .as_ref()
+            .ok_or_else(missing)?
+            .install_project(&self.digest, self.root_id(), offer)
+            .map_err(|error| RuntimeError::Config {
+                detail: error.to_string(),
+            })
+    }
+
+    /// The exact mounted read-only project root, when explicitly exported.
+    ///
+    /// # Errors
+    /// The installed root changed.
+    pub fn worker_project_root(&self) -> RuntimeResult<Option<std::path::PathBuf>> {
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        if let Some(project) = self
+            .worker_mount
+            .as_ref()
+            .and_then(|mount| mount.project(&self.digest, self.root_id()))
+        {
+            return project
+                .root()
+                .map(|root| Some(root.to_path_buf()))
+                .map_err(|error| RuntimeError::Sandbox {
+                    detail: error.to_string(),
+                });
+        }
+        Ok(None)
+    }
+
+    /// Executes the existing read-only fs.read operation in this snapshot.
+    ///
+    /// # Errors
+    /// The call is outside the live mount or the runtime read rights.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    pub async fn read_worker_project_text(&self, name: &str) -> RuntimeResult<String> {
+        let refused = || RuntimeError::Sandbox {
+            detail: "worker project read is not admitted".into(),
+        };
+        if !self.rights().tools.contains("fs.read") {
+            return Err(refused());
+        }
+        let mount = self.worker_mount.as_ref().ok_or_else(refused)?;
+        let project = mount
+            .project(&self.digest, self.root_id())
+            .ok_or_else(refused)?;
+        let cancel = mount
+            .turn_token(&self.digest, self.root_id())
+            .ok_or_else(refused)?;
+        let output =
+            project
+                .read_text(name, cancel)
+                .await
+                .map_err(|error| RuntimeError::Sandbox {
+                    detail: error.to_string(),
+                })?;
+        if !mount.matches(&self.digest, self.root_id()) {
+            return Err(refused());
+        }
+        Ok(output)
+    }
+
     /// Selects a bundled agent as the root while retaining the parent's
     /// current permission ceiling.
     ///
@@ -191,6 +361,13 @@ impl EmbeddedAgent {
             detail: format!("agent '{id}' is not present in the compiled bundle"),
         })?;
         let mut selected = self.clone();
+        if id != self.root_id() {
+            selected.bundle.header.transport = None;
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            {
+                selected.worker_mount = None;
+            }
+        }
         selected.bundle.header.root = id.to_owned();
         selected.rights = EffectiveRights::from_manifest(&ir.permissions).intersect(&self.rights);
         Ok(selected)

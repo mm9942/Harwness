@@ -14,20 +14,13 @@ use harw_fsutil::{
     same_file_at, unlink_at, write_atomic_at_with_outcome,
 };
 use harw_session_remote::terminal::{TerminalProfileInfo, TerminalSize, TerminalSnapshot};
+use harw_tui::app::remote_terminal::{SavedTerminalOpen, TerminalOpenRequest};
 use rustix::fs::{AtFlags, linkat};
 use serde::{Deserialize, Serialize};
 
 const DIR: &str = "terminal-open-receipts";
 const MAX_RECEIPTS: usize = 32;
 const MAX_BYTES: u64 = 4096;
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct TerminalOpenRequest {
-    pub(super) request_id: String,
-    pub(super) profile: String,
-    pub(super) account: String,
-    pub(super) size: TerminalSize,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,13 +68,17 @@ impl Record {
         }
     }
 
-    #[cfg(test)]
-    fn request(&self) -> TerminalOpenRequest {
-        TerminalOpenRequest {
-            request_id: self.request_id.clone(),
-            profile: self.profile.clone(),
-            account: self.account.clone(),
-            size: self.size,
+    pub(super) fn projection(&self) -> SavedTerminalOpen {
+        SavedTerminalOpen {
+            alias: self.binding.alias.clone(),
+            node: self.binding.node.clone(),
+            request: TerminalOpenRequest {
+                request_id: self.request_id.clone(),
+                profile: self.profile.clone(),
+                account: self.account.clone(),
+                size: self.size,
+            },
+            confirmed: self.confirmed,
         }
     }
 
@@ -377,7 +374,7 @@ mod tests {
             .reserve(&before)?;
         let reopened = Store::open(home.path(), "enrolled", false)?.ok_or("missing store")?;
         let saved = reopened.get(&before.request_id)?;
-        assert_eq!(saved.request(), before.request());
+        assert_eq!(saved.projection().request, before.projection().request);
         saved.require_binding(&binding())?;
         let no_receipts: [TerminalSnapshot; 0] = [];
         assert!(!no_receipts.iter().any(|row| saved.matches_snapshot(row)));
@@ -388,14 +385,14 @@ mod tests {
 
         let accepted = snapshot(&saved);
         assert!(saved.matches_snapshot(&accepted));
-        assert_ne!(saved.request().size, accepted.size);
+        assert_ne!(saved.projection().request.size, accepted.size);
         reopened.confirm(&saved.request_id, &binding())?;
         drop(reopened);
         let confirmed = Store::open(home.path(), "enrolled", false)?
             .ok_or("missing store")?
             .get(&saved.request_id)?;
         assert!(confirmed.confirmed);
-        assert_eq!(confirmed.request(), before.request());
+        assert_eq!(confirmed.projection().request, before.projection().request);
         Ok(())
     }
 

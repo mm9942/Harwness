@@ -154,6 +154,10 @@ pub enum Command {
     /// (Modus 0600, als root ausführen). Gibt nur die Key-ID aus, nie
     /// Schlüsselmaterial.
     Keygen(KeygenArgs),
+    /// Print the installed network backend format for the package upgrader.
+    NativeNetworkFormat,
+    /// Verify the old Warden's table is empty, without changing its rules.
+    CheckLegacyNetworkUpgrade,
 }
 
 /// Argumente von `harw-warden keygen` (PL-100 WP 3.1, „Schlüssel“).

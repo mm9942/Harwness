@@ -260,8 +260,16 @@ impl ConfiguredRollover {
         }
         tracing::info!(checkpoint = %blake3::Hash::from_bytes(view.checkpoint), "rollover journal checkpoint");
         let (shutdown, mut stop) = watch::channel(false);
-        #[cfg(feature = "onion-internal-probe")]
         let status = primary.status();
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        let binding = FleetPublication {
+            logical: self.journal.genesis_locator()?,
+            gate: gate.clone(),
+            startup: startup.clone(),
+            status: std::sync::Arc::new(std::sync::RwLock::new(primary.status())),
+        };
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        let fleet_status = binding.status.clone();
         let task = tokio::spawn(async move {
             let ready = tokio::select! {
                 biased;
@@ -286,6 +294,8 @@ impl ConfiguredRollover {
                 &mut receipts,
                 &publication_fence,
                 startup,
+                #[cfg(feature = "onion-fleet")]
+                fleet_status,
             );
             let result = tokio::select! {
                 biased;
@@ -343,9 +353,10 @@ impl ConfiguredRollover {
         });
         Ok(RunningRollover {
             shutdown,
-            #[cfg(feature = "onion-internal-probe")]
             status,
             task: Some(task),
+            #[cfg(feature = "onion-fleet")]
+            binding,
         })
     }
 
@@ -362,6 +373,7 @@ impl ConfiguredRollover {
         receipts: &mut mpsc::Receiver<CommitReceiptRequest>,
         publication_fence: &Arc<ClientPublicationFence>,
         startup: crate::session_listener::InitialOnionDispatch,
+        #[cfg(feature = "onion-fleet")] fleet_status: ActivePublisher,
     ) -> Result<()> {
         let view = self.journal.current()?;
         let Some(proposal) = self.proposal.clone() else {
@@ -581,6 +593,15 @@ impl ConfiguredRollover {
         let committed = self.journal.current()?;
         self.journal.retain_active_publication(publication_fence, &committed)?;
         owner.replace_durable_routes(routes(&committed, false, true));
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        {
+            let publisher = candidate
+                .as_ref()
+                .ok_or("committed candidate publisher is missing")?;
+            *fleet_status
+                .write()
+                .map_err(|_| "Fleet publication status is unavailable")? = publisher.status();
+        }
         self.publish_recovery(&committed);
         crate::session_listener::project_onion_locator(Some(publication.locator()));
         tracing::info!(checkpoint = %blake3::Hash::from_bytes(self.journal.current()?.checkpoint), "rollover journal checkpoint");
@@ -748,13 +769,43 @@ impl ConfiguredRollover {
 
 pub(crate) struct RunningRollover {
     shutdown: watch::Sender<bool>,
-    #[cfg(feature = "onion-internal-probe")]
     status: crate::session_listener::OnionPublicationStatus,
     task: Option<JoinHandle<()>>,
+    #[cfg(feature = "onion-fleet")]
+    binding: FleetPublication,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+type ActivePublisher =
+    std::sync::Arc<std::sync::RwLock<watch::Receiver<harw_onion::OnionPublisherStatus>>>;
+
+#[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+struct FleetPublication {
+    logical: OnionLocator,
+    gate: RolloverAdmission,
+    startup: crate::session_listener::InitialOnionDispatch,
+    status: ActivePublisher,
 }
 
 impl RunningRollover {
-    #[cfg(feature = "onion-internal-probe")]
+    #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+    pub(crate) fn fleet_binding(&self) -> (OnionLocator, harw_session_host::FleetTurnCurrent) {
+        let gate = self.binding.gate.clone();
+        let status = self.binding.status.clone();
+        let startup = self.binding.startup.clone();
+        let shutdown = self.shutdown.subscribe();
+        (
+            self.binding.logical.clone(),
+            std::sync::Arc::new(move || {
+                startup.is_open() && !*shutdown.borrow() && status.read().is_ok_and(|status| {
+                matches!(&*status.borrow(), harw_onion::OnionPublisherStatus::Published(publication)
+                    if gate.current_publication(publication))
+            })
+            }),
+        )
+    }
+
+
     pub(crate) fn initial_status(&self) -> crate::session_listener::OnionPublicationStatus {
         self.status.clone()
     }

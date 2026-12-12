@@ -54,10 +54,10 @@
 //! # Aktualität der Datenbank
 //! Der Sensor prüft, dass `<db_path>/crates` nach einer advisory-db
 //! aussieht (sonst scheitert der Abruf), und meldet ihr Alter
-//! ([`DATABASE_AGE_METRIC`], Näherung über die Änderungszeiten von
-//! `crates/` und `.git/FETCH_HEAD`). Ist sie älter als
-//! [`STALE_DATABASE_AGE`], meldet er `SensorDegraded` — ein veralteter
-//! Checkout ist Blindheit, nicht „keine Lücken“.
+//! ([`DATABASE_AGE_METRIC`]) anhand des Belegs [`DATABASE_FRESHNESS_FILE`],
+//! den der externe Updater nach dem erfolgreichen Abgleich schreibt. Fehlt
+//! der Beleg, ist er ungültig oder älter als [`STALE_DATABASE_AGE`], meldet
+//! der Sensor `SensorDegraded`.
 //!
 //! # Angreiferkontrollierter Inhalt
 //! Lockfiles liegen in beschreibbaren Projektverzeichnissen, die Datenbank
@@ -107,12 +107,14 @@ mod advisory;
 mod config;
 mod cvss;
 mod fault;
+mod freshness;
 mod lockfile;
 mod read;
 mod sensor;
 mod versions;
 
 pub use config::{AdvisoryConfig, DEFAULT_MAX_ADVISORIES, MAX_EVENTS_PER_POLL, MAX_LOCKED_CRATES};
+pub use freshness::{DATABASE_FRESHNESS_FILE, DatabaseFreshness};
 pub use sensor::{
     ADVISORY_HARDNESS, AdvisorySensor, DATABASE_AGE_METRIC, DATABASE_PROBE_ENTRIES,
     LOCKFILE_ERRORS_METRIC, MALFORMED_ADVISORIES_METRIC, MAX_DETAIL_CHARS, RESCAN_INTERVAL,

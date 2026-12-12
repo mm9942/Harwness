@@ -25,7 +25,10 @@ struct LeasedIo<L> {
 
 impl<L: Send + 'static> FencedStream<L> {
     pub(super) fn new(stream: OnionStream, lifetime: ChannelLiveness, lease: L) -> Self {
-        let io = Arc::new(Mutex::new(Some(LeasedIo { stream, _lease: lease })));
+        let io = Arc::new(Mutex::new(Some(LeasedIo {
+            stream,
+            _lease: lease,
+        })));
         let dropped = ConnectCancellation::new();
         tokio::spawn({
             let io = io.clone();
@@ -130,14 +133,47 @@ impl<L> AsyncWrite for FencedStream<L> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RemoteConnection, channel_manager::ChannelManager};
+    use crate::{
+        ConnectCancellation, RemoteConnection,
+        channel_manager::{CarrierFence, ChannelManager},
+    };
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Instant, timeout_at};
 
     #[tokio::test]
-    async fn network_advance_closes_unregistered_control_io() -> Result<(), Box<dyn std::error::Error>> {
+    async fn carrier_retirement_closes_idle_dedicated_io() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let manager = ChannelManager::<RemoteConnection>::default();
+        let carrier = CarrierFence::default();
+        let cancellation = ConnectCancellation::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (lease, permit) = manager
+            .reserve_dedicated(&carrier, &cancellation, deadline)
+            .await?;
+        drop(permit);
+        let (transport, mut peer) = tokio::io::duplex(16);
+        let mut transport = FencedStream::new(Box::pin(transport), lease.lifetime.clone(), lease);
+
+        manager.retire_carrier(&carrier);
+
+        let mut input = [0; 1];
+        assert_eq!(timeout_at(deadline, peer.read(&mut input)).await??, 0);
+        assert_eq!(
+            transport.write_all(b"late").await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn network_advance_closes_unregistered_control_io()
+    -> Result<(), Box<dyn std::error::Error>> {
         let manager = ChannelManager::<RemoteConnection>::default();
         let old = manager.network_generation();
-        let lifetime = manager.network_liveness(old).ok_or("missing network lifetime")?;
+        let lifetime = manager
+            .network_liveness(old)
+            .ok_or("missing network lifetime")?;
         let (client, mut peer) = tokio::io::duplex(16);
         let mut control = FencedStream::new(Box::pin(client), lifetime, ());
         control.write_all(b"first").await?;
@@ -145,10 +181,17 @@ mod tests {
         peer.read_exact(&mut input).await?;
         assert_eq!(&input, b"first");
 
-        let new = old.checked_add(1).ok_or("missing next network generation")?;
+        let new = old
+            .checked_add(1)
+            .ok_or("missing next network generation")?;
         manager.advance_network(new)?;
         assert!(manager.network_liveness(old).is_none());
-        assert!(!manager.network_liveness(new).ok_or("missing new lifetime")?.is_retired());
+        assert!(
+            !manager
+                .network_liveness(new)
+                .ok_or("missing new lifetime")?
+                .is_retired()
+        );
         assert_eq!(
             control.write_all(b"late").await.unwrap_err().kind(),
             io::ErrorKind::ConnectionAborted

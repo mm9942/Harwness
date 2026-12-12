@@ -51,14 +51,23 @@
 mod adapter;
 mod approval;
 mod builder;
+#[cfg(feature = "cloud-files")]
+mod cloud_files;
+mod deployment;
+#[cfg(feature = "onion")]
+mod dod;
 mod error;
 mod event;
 mod harwness;
 mod ids;
+#[cfg(all(unix, feature = "fleet"))]
+pub mod fleet;
 mod media;
 mod session;
 mod tool;
 
+#[cfg(feature = "agent-tools")]
+mod agent_tools;
 #[cfg(feature = "remote")]
 mod node_credentials;
 #[cfg(feature = "remote")]
@@ -73,6 +82,10 @@ mod remote_profile;
 mod remote_source;
 #[cfg(feature = "remote-workspace")]
 mod remote_workspace;
+#[cfg(feature = "onion")]
+mod rollover;
+#[cfg(feature = "onion")]
+mod rollover_error;
 #[cfg(feature = "operator-command")]
 mod operator_command;
 #[cfg(feature = "operator-command")]
@@ -83,8 +96,6 @@ pub use operator_command::{
 };
 #[cfg(feature = "terminal")]
 mod terminal;
-#[cfg(feature = "dod-shared-carrier")]
-mod dod;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -98,10 +109,21 @@ pub use approval::{
     FnApproval, approval_fn,
 };
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
-pub use error::{Result, SdkError};
-pub use event::{
-    BackgroundResultOrigin, EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage,
+#[cfg(feature = "cloud-files")]
+pub use cloud_files::{
+    CloudDirectory, CloudFileBlock, CloudFileDownload, CloudFileEntry, CloudFileExport,
+    CloudFilesClient, CloudFilesCursor, CloudFilesError, CloudFilesPage, CloudFilesVisit,
+    MAX_CLOUD_FILE_BYTES,
 };
+pub use deployment::{DeploymentProfile, TransportProfile};
+#[cfg(feature = "onion")]
+pub use dod::{
+    DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDefenseAuditState, DodDisposition, DodError, DodFinding,
+    DodInbox, DodPageCursor, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor,
+    DodSnapshot, DodSourceIdentity, DodVerdict,
+};
+pub use error::{Result, SdkError};
+pub use event::{BackgroundResultOrigin, EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};
 pub use harwness::Harwness;
 pub use ids::SessionId;
 pub use media::{Image, MAX_IMAGES_PER_MESSAGE};
@@ -110,6 +132,11 @@ pub use session::{
 };
 pub use tool::{ContextItem, ContextSource, FnTool, Tool, ToolContext, ToolError};
 
+#[cfg(feature = "agent-tools")]
+pub use agent_tools::{
+    AgentRuntimeProof, AgentTool, AgentToolCall, AgentToolContext, AgentToolDescriptor,
+    AgentToolProfile, AgentToolResult, AgentToolSession, AgentToolTarget, AgentToolTrust, InternalServiceSigner,
+};
 #[cfg(feature = "remote")]
 pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
 #[cfg(feature = "remote")]
@@ -126,20 +153,22 @@ pub use remote_profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError}
 pub use remote_source::{RemoteSessionRef, RemoteSource};
 #[cfg(feature = "remote-workspace")]
 pub use remote_workspace::{
-    UntrustedWorkspaceResult, WorkspaceAgentClient, WorkspaceAgentConnection,
-    WorkspaceAgentError, WorkspaceAgentTarget, WorkspaceAgentTool,
+    UntrustedWorkspaceResult, WorkspaceAgentClient, WorkspaceAgentConnection, WorkspaceAgentError,
+    WorkspaceAgentTarget, WorkspaceAgentTool,
 };
+#[cfg(feature = "onion")]
+pub use rollover::{
+    CheckpointOwner, LocatorAuthority, LocatorGeneration, ManagedRolloverTarget, PinCheckpoint, PinMount,
+    RolloverError, RolloverPhase, RolloverPlane, RolloverScope, RolloverStatus,
+};
+#[cfg(feature = "onion")]
+pub use rollover_error::RolloverFailure;
 #[cfg(feature = "terminal")]
 pub use terminal::{
-    PartialInputReceipt, TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError,
-    TerminalEvent, TerminalLimits, TerminalOpenIntent, TerminalOutput, TerminalProfile, TerminalRef,
+    PartialInputReceipt, TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError, TerminalEvent,
+    TerminalLimits, TerminalOpenIntent, TerminalOutput, TerminalProfile, TerminalRef,
     TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
 };
-#[cfg(feature = "dod-shared-carrier")]
-pub use dod::{DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDefenseAuditState,
-    DodDisposition, DodError,
-    DodFinding, DodInbox, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor,
-    DodSnapshot, DodSourceIdentity, DodVerdict};
 
 /// `serde_json`, in der Fassung, die die SDK-Signaturen verwenden.
 pub use serde_json;

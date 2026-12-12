@@ -64,7 +64,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_dod_warden::Warden;
-use harw_dod_warden_proto::{Denial, FreezeReceiptQuery, WardenReply};
+use harw_dod_warden_proto::{Denial, FreezeReceiptQuery, MAX_RECEIPT_MESSAGE_BYTES, WardenReply};
 use harw_macros::HarwError;
 
 use crate::peer::PeerGate;
@@ -72,7 +72,7 @@ use crate::protocol::{decode_request, encode_reply, reply_for_denial};
 
 /// Empfangspuffer-Größe je Nachricht. Reichlich bemessen für eine einzelne
 /// serialisierte v2-Anfrage (Vorbild: `harw-sentinel::ipc::RECV_BUFFER_LEN`).
-const RECV_BUFFER_LEN: usize = 16_384;
+const RECV_BUFFER_LEN: usize = MAX_RECEIPT_MESSAGE_BYTES;
 
 /// Wie lange ein zugelassener Peer nach dem Verbinden Zeit hat, seine Anfrage
 /// zu senden.
@@ -245,7 +245,7 @@ fn handle_connection(connection: &OwnedFd, warden: &Warden) {
             // UID passes the existing SO_PEERCRED gate.
             if let Ok(query) = FreezeReceiptQuery::decode(request_bytes) {
                 let payload = if query.wants_timed_status() {
-                    encode_read_reply(warden.timed_freeze_status(&query, jiff::Timestamp::now()))
+                    encode_read_reply(warden.timed_freeze_status(&query, jiff::Timestamp::now))
                 } else {
                     encode_read_reply(warden.freeze_receipt(&query))
                 };

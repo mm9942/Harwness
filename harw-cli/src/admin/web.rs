@@ -868,26 +868,9 @@ impl App {
         let _guard = self.restart_lock.lock().await;
         let unit = self.admin.gateway_unit.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            let mut child = std::process::Command::new("systemctl")
-                .args(["--user", "restart", &unit])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) if status.success() => return Ok(()),
-                    Ok(Some(status)) => return Err(format!("systemctl: {status}")),
-                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
-                    Ok(None) => {
-                        let _ = child.kill();
-                        return Err("Zeitüberschreitung".to_owned());
-                    }
-                    Err(e) => return Err(e.to_string()),
-                }
-            }
+            harw_install::service_systemd::SystemdServiceManager::new()
+                .restart_bounded(&unit)
+                .map_err(|error| error.to_string())
         })
         .await
         .map_err(|_| "interner Fehler".to_owned())

@@ -41,6 +41,13 @@ enum Script {
     Converse,
     /// Wartet auf `spec.cancel` und endet `Cancelled`.
     AwaitCancel,
+    /// Checks the model route offered by the real controller for this run.
+    InspectModelExport {
+        allowed: bool,
+        found: Arc<std::sync::atomic::AtomicBool>,
+    },
+    /// Checks the project view of a real admitted backend child.
+    InspectProjectExport { allowed: bool },
 }
 
 /// Backend-Doppel: zeichnet jede [`ChildRunSpec`] auf und spielt je Lauf
@@ -107,6 +114,42 @@ impl ChildBackend for FakeBackend {
                         None,
                         None,
                     )
+                }
+                Some(Script::InspectProjectExport { allowed }) => {
+                    let export = io.project_export();
+                    assert_eq!(export.is_some(), allowed);
+                    if let Some(export) = export {
+                        assert_eq!(export.parent, spec.parent);
+                        assert_eq!(export.child, spec.child);
+                        assert_eq!(export.role, spec.agent_id);
+                        assert!(spec.rights.tools.contains("fs.read"));
+                        assert!(export.is_current());
+                        assert!(
+                            export
+                                .root
+                                .directory
+                                .metadata()
+                                .is_ok_and(|stat| stat.is_dir())
+                        );
+                    }
+                    outcome(ChildRunStatus::Completed, None, None)
+                }
+                Some(Script::InspectModelExport { allowed, found }) => {
+                    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                    let watched = live.clone();
+                    let export = io.model_export(Arc::new(move || watched.load(Ordering::Acquire)));
+                    assert_eq!(export.is_some(), allowed);
+                    if let Some(export) = export {
+                        assert_eq!(export.root, spec.parent);
+                        assert_eq!(export.parent, spec.parent);
+                        assert_eq!(export.child, spec.child);
+                        assert_eq!(export.role, spec.agent_id);
+                        assert!((export.admission)());
+                        live.store(false, Ordering::Release);
+                        assert!(!(export.admission)());
+                    }
+                    found.store(true, Ordering::Release);
+                    outcome(ChildRunStatus::Completed, None, None)
                 }
                 None => outcome(ChildRunStatus::Completed, None, None),
             }
@@ -290,6 +333,76 @@ fn child_status(fixture: &Fixture) -> TestResult<ChildStatus> {
         .child_record(&fixture.child)
         .map(|record| record.status)
         .ok_or(TestError::Missing("child record"))
+}
+
+#[tokio::test]
+async fn model_exports_bind_the_current_admitted_backend_child() -> TestResult {
+    use crate::child_backend::ChildModelRoute;
+    for allowed in [false, true] {
+        let found = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fixture = backend_fixture(
+            vec![Script::InspectModelExport {
+                allowed,
+                found: found.clone(),
+            }],
+            None,
+        )?;
+        let spawner = if allowed {
+            fixture
+                .spawner
+                .with_child_model_exports(Arc::new(|record, _| {
+                    assert_eq!(record.status, ChildStatus::Running);
+                    assert_eq!(record.role, "worker");
+                    Some(ChildModelRoute {
+                        provider: Arc::new(EchoModelProvider::new("trusted parent route")),
+                        provider_id: None,
+                        model_id: None,
+                        output_cap: 32,
+                    })
+                }))
+        } else {
+            fixture.spawner
+        };
+        spawner
+            .run_child(
+                &fixture.child,
+                &InMemoryStateStore::new(),
+                TurnInput::default(),
+            )
+            .await
+            .map_err(|error| TestError::Unexpected(error.message))?;
+        assert!(found.load(Ordering::Acquire));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_view_requires_the_current_admitted_child_read_scope() -> TestResult {
+    use crate::child_backend::ChildProjectRoot;
+    for allowed in [false, true] {
+        let fixture = backend_fixture(vec![Script::InspectProjectExport { allowed }], None)?;
+        let spawner = if allowed {
+            let (_, scope) = in_process_surface(&fixture)?;
+            let workspace = scope.workspace().clone();
+            let directory = std::fs::File::open(workspace.canonical_root())
+                .map_err(ctx("fixture pinned workspace"))?;
+            fixture.spawner.with_child_project_root(ChildProjectRoot {
+                workspace,
+                directory: Arc::new(directory),
+            })
+        } else {
+            fixture.spawner
+        };
+        spawner
+            .run_child(
+                &fixture.child,
+                &InMemoryStateStore::new(),
+                TurnInput::default(),
+            )
+            .await
+            .map_err(|error| TestError::Unexpected(error.message))?;
+    }
+    Ok(())
 }
 
 /// (a) Die Rechte der Spec sind genau die in-process Fläche des Kindes —

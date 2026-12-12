@@ -20,7 +20,12 @@ time = "0.3.45"
 tokio = { version = "1.52.4", features = ["rt", "macros", "sync"] }
 toml = { workspace = true }
 
+[features]
+remote = ["dep:harwness-sdk", "harwness-sdk/remote"]
+onion = ["remote", "harwness-sdk/onion"]
+
 [dependencies]
+harwness-sdk = { path = "../harwness-sdk", default-features = false, optional = true }
 harw-extension-api = { path = "../harw-extension-api" }
 harw-operations = { path = "../harw-operations" }
 harw-ops = { path = "../harw-ops" }

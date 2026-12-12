@@ -9,8 +9,10 @@
 //! - `ToolOutput`-Inhalt wird **niemals** geloggt — nur der `status` (`"ok"` / `"err"`).
 
 use crate::call::ToolCall;
+use crate::discovery::ToolDiscoveryResponse;
 use crate::error::ToolsError;
 use crate::output::ToolOutput;
+use crate::spec::ToolSpec;
 use harw_authority::SandboxSpec;
 use harw_types::cancel::CancelToken;
 use harw_types::{SessionId, TurnId};
@@ -135,6 +137,8 @@ pub struct ToolExecutionContext {
     cancel: Option<CancelToken>,
     lifetime_guard: Option<crate::ToolLifetimeGuard>,
     workspace_only_reads: bool,
+    described_tool: Option<ToolSpec>,
+    tool_discovery: Option<ToolDiscoveryResponse>,
 }
 
 impl ToolExecutionContext {
@@ -147,6 +151,8 @@ impl ToolExecutionContext {
             cancel: None,
             lifetime_guard: None,
             workspace_only_reads: false,
+            described_tool: None,
+            tool_discovery: None,
         }
     }
 
@@ -177,6 +183,33 @@ impl ToolExecutionContext {
     pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
         self.cancel = Some(cancel);
         self
+    }
+
+    /// Attaches the full specification of the single active tool requested by
+    /// the built-in discovery call. The dispatcher supplies metadata only.
+    #[must_use]
+    pub fn with_described_tool(mut self, spec: ToolSpec) -> Self {
+        self.described_tool = Some(spec);
+        self
+    }
+
+    /// The metadata selected by the dispatcher for this discovery call.
+    #[must_use]
+    pub fn described_tool(&self) -> Option<&ToolSpec> {
+        self.described_tool.as_ref()
+    }
+
+    /// Attaches one session-bound catalog page for the built-in discovery call.
+    #[must_use]
+    pub fn with_tool_discovery(mut self, response: ToolDiscoveryResponse) -> Self {
+        self.tool_discovery = Some(response);
+        self
+    }
+
+    /// The catalog page computed for this discovery call.
+    #[must_use]
+    pub fn tool_discovery(&self) -> Option<&ToolDiscoveryResponse> {
+        self.tool_discovery.as_ref()
     }
 
     /// Retains an admitted effect's lease across cloned execution contexts.
@@ -222,7 +255,7 @@ impl ToolExecutionContext {
     }
 }
 
-/// Compares identity/authority fields, excluding cancellation and lifetime guards.
+/// Compares identity/authority fields, excluding cancellation, lifetime guards and discovery metadata.
 ///
 /// `cancel` is a volatile per-call handle (a live [`CancelToken`], which
 /// itself has no `PartialEq` impl — it wraps a
@@ -523,6 +556,7 @@ mod tests {
         ToolExecutor, ToolExecutorFuture, TracedToolExecutor,
     };
     use crate::call::ToolCall;
+    use crate::discovery::ToolDiscoveryResponse;
     use crate::error::ToolsError;
     use crate::output::ToolOutput;
     use crate::spec::ToolName;

@@ -1,9 +1,8 @@
-//! Fixed-profile launcher. Run under the provisioned, unprivileged shell UID.
+//! Fixed-profile launcher running under its provisioned account.
 
 mod cgroup;
-mod leases;
-#[cfg(feature = "operator-command")]
 pub mod operator_command;
+mod leases;
 mod workspace;
 
 use std::fs::Permissions;
@@ -11,14 +10,17 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use harw_job_core::{EnforcementState, ExitOutcome};
-use harw_job_exec::{CgroupJoin, ExecPlanV1, TerminalSetup, TerminalTrace, TrampolineCommand};
+use harw_job_exec::{
+    CgroupJoin, ExecPlanV1, OWNER_HOST_CWD, OwnerHostSetup, OwnerHostStdio,
+    TerminalDirectoryIdentity, TerminalSetup, TerminalTrace, TrampolineCommand, unsandboxed_report,
+};
 use harw_job_linux::{
     LinuxProcess, ProcessError, RlimitResource, RlimitSet, RlimitValue, SignalKind,
 };
@@ -29,12 +31,11 @@ use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
 use rustix::termios::{Winsize, tcgetwinsize, tcsetwinsize};
 use serde::Deserialize;
 
-use crate::{local, state};
+use crate::{ExecutionScope, local, state};
 use cgroup::{Cgroups, OwnedCgroup};
 use leases::Leases;
 
 const MAX_WORKERS: usize = 12;
-#[cfg(feature = "operator-command")]
 const CLEANUP_RETRY: Duration = Duration::from_millis(250);
 const MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 
@@ -42,15 +43,18 @@ const MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    execution_scope: ExecutionScope,
     uid: u32,
     gateway_uid: u32,
     account: String,
     program: PathBuf,
     args: Vec<String>,
     probe_args: Vec<String>,
-    workspace: PathBuf,
+    workspace: Option<PathBuf>,
     cgroup_root: PathBuf,
     state_dir: PathBuf,
+    state_dir_identity: TerminalDirectoryIdentity,
     socket: PathBuf,
     trampoline: PathBuf,
 }
@@ -64,31 +68,33 @@ impl Config {
         }
         let config: Self = serde_json::from_slice(&bytes)?;
         let caller = rustix::process::geteuid().as_raw();
-        let workspace = config.workspace.metadata()?;
-        if config.uid == 0
+        if !config.execution_scope.permits_uid_pair(config.gateway_uid, caller)
             || config.uid != caller
             || rustix::process::getuid().as_raw() != caller
-            || config.gateway_uid == 0
-            || config.gateway_uid == caller
             || !state::valid_profile(&config.account)
             || !valid_args(&config.args)
             || config.probe_args.is_empty()
             || !valid_args(&config.probe_args)
-            || config.workspace.canonicalize()? != config.workspace
-            || !workspace.is_dir()
-            || workspace.uid() != caller
-            || workspace.mode() & 0o077 != 0
             || !config.socket.is_absolute()
-            || config.state_dir.starts_with(&config.workspace)
-            || config.socket.starts_with(&config.workspace)
-            || config.workspace.starts_with(&config.state_dir)
+            || !workspace_config_valid(config.execution_scope, config.workspace.as_deref(), &config.state_dir, &config.socket)
             || ["/usr", "/bin", "/lib", "/lib64"]
                 .iter()
                 .any(|root| config.state_dir.starts_with(root) || config.socket.starts_with(root))
         {
             return Err(io::Error::other("invalid terminal launcher profile"));
         }
-        for executable in [&config.program, &config.trampoline] {
+        if config.execution_scope == ExecutionScope::OwnerHost {
+            if config.account != "root" {
+                return Err(io::Error::other("owner host terminal must use the root account"));
+            }
+            state::root_private_dir(&config.state_dir)?;
+            local::check_owner_socket_path(&config.socket)?;
+        }
+        Ok(config)
+    }
+
+    fn verify_executables(&self) -> io::Result<()> {
+        for executable in [&self.program, &self.trampoline] {
             let mode = state::root_file(executable)?.metadata()?.mode();
             if mode & 0o111 == 0 || mode & 0o6000 != 0 {
                 return Err(io::Error::other(
@@ -96,7 +102,7 @@ impl Config {
                 ));
             }
         }
-        Ok(config)
+        Ok(())
     }
 }
 
@@ -104,48 +110,66 @@ struct Launcher {
     config: Config,
     cgroups: Cgroups,
     authority: local::LauncherIdentity,
-    healthy: AtomicBool,
+    probe_passed: AtomicBool,
     sessions: AtomicUsize,
     leases: std::sync::Mutex<Leases>,
 }
 
 /// Serve the one fixed profile defined in the root-owned configuration file.
-/// The OS service manager must run this binary under that profile's account.
+/// The service manager runs this binary under the configured profile account.
 pub fn serve(config: &Path) -> io::Result<()> {
     let config = Config::read(config)?;
-    rustix::thread::set_no_new_privs(true)?;
-    if harw_job_linux::capabilities::drop_capabilities(&[], true).map_err(other)?
-        != EnforcementState::Enforced
-    {
-        return Err(io::Error::other(
-            "terminal launcher capabilities were not dropped",
-        ));
-    }
+    prepare_launcher_account(config.execution_scope)?;
     let cgroups = Cgroups::open(
         &config.cgroup_root,
-        &config.workspace,
+        config.execution_scope,
+        config.workspace.as_deref(),
         config.state_dir.clone(),
+        config.state_dir_identity,
     )?;
     let launcher = Arc::new(Launcher {
         authority: cgroups.authority()?,
         config,
         cgroups,
-        healthy: AtomicBool::new(true),
+        probe_passed: AtomicBool::new(false),
         sessions: AtomicUsize::new(0),
         leases: std::sync::Mutex::new(Leases::new()),
     });
-    launcher.probe()?;
-    let socket = &launcher.config.socket;
-    if socket
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == launcher.config.uid)
-    {
-        std::fs::remove_file(socket)?;
+    let listener = bind_listener(&launcher.config.socket, launcher.config.uid, launcher.config.execution_scope)?;
+    let weak = Arc::downgrade(&launcher);
+    std::thread::Builder::new()
+        .name("harw-terminal-cleanup".into())
+        .spawn(move || {
+            while let Some(launcher) = weak.upgrade() {
+                if launcher.cgroups.check_state_path().is_err() {
+                    launcher
+                        .leases
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_all();
+                }
+                launcher.cgroups.retry_pending();
+                drop(launcher);
+                std::thread::sleep(CLEANUP_RETRY);
+            }
+        })?;
+    let probe_id = uuid::Uuid::new_v4().simple().to_string();
+    match launcher.probe(&probe_id) {
+        Ok(()) => launcher.probe_passed.store(true, Ordering::Release),
+        Err(error) => {
+            launcher.queue_unresolved(&probe_id);
+            tracing::error!(%error, "terminal launcher startup probe failed");
+        }
     }
-    let listener = UnixListener::bind(socket)?;
-    std::fs::set_permissions(socket, Permissions::from_mode(0o660))?;
     for incoming in listener.incoming() {
-        let stream = incoming?;
+        let stream = match incoming {
+            Ok(stream) => stream,
+            Err(error) => {
+                tracing::warn!(%error, "terminal launcher accept failed");
+                std::thread::sleep(CLEANUP_RETRY);
+                continue;
+            }
+        };
         if local::peer_uid(&stream).ok() != Some(launcher.config.gateway_uid) {
             continue;
         }
@@ -178,27 +202,51 @@ impl Drop for Slot<'_> {
 }
 
 impl Launcher {
-    fn probe(&self) -> io::Result<()> {
-        let id = uuid::Uuid::new_v4().simple().to_string();
+    fn probe(&self, id: &str) -> io::Result<()> {
+        self.config.verify_executables()?;
         let (mut process, trace, _master) = self.prepare(
-            &id,
+            id,
             TerminalSize { rows: 24, cols: 80 },
             &self.config.probe_args,
         )?;
         trace.confirm_exec(Duration::from_secs(1))?;
+        self.cgroups.check_state_path()?;
         trace.release()?;
         let passed = process
             .child()?
             .wait_timeout(Duration::from_secs(1))
             .map_err(other)?
             == Some(ExitOutcome::Exited(0));
+        if passed {
+            process.group.terminate()?;
+            process.group.seed_cleanup_probe()?;
+        }
         process.finish()?;
         if !passed {
             return Err(io::Error::other(
-                "configured terminal program failed its sandbox startup probe",
+                "configured terminal program failed its startup probe",
             ));
         }
         Ok(())
+    }
+
+    fn queue_unresolved(&self, id: &str) {
+        if !self.cgroups.cleaned(id) {
+            self.cgroups.schedule_cleanup(id);
+            tracing::error!(
+                terminal_id = id,
+                "terminal launcher requires exact cgroup recovery"
+            );
+        }
+    }
+
+    fn check_ready(&self) -> io::Result<()> {
+        if !self.probe_passed.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "terminal launcher startup probe unavailable",
+            ));
+        }
+        self.cgroups.check_available()
     }
 
     fn handle(&self, mut socket: &UnixStream) -> io::Result<()> {
@@ -206,10 +254,8 @@ impl Launcher {
         socket.set_write_timeout(Some(local::OPEN_TIMEOUT))?;
         let mut opcode = [0];
         socket.read_exact(&mut opcode)?;
-        if opcode == [local::PROBE] {
-            if !self.healthy.load(Ordering::Acquire) {
-                return Err(io::Error::other("terminal launcher unhealthy"));
-            }
+        if opcode == [local::probe_opcode(self.config.execution_scope)] {
+            self.check_ready()?;
             socket.write_all(&[local::READY])?;
             return socket.write_all(&self.authority);
         }
@@ -218,12 +264,15 @@ impl Launcher {
         if authority != self.authority {
             return Err(io::Error::other("terminal launcher custody changed"));
         }
-        if opcode == [local::RECOVER] {
+        if opcode == [local::RECOVER] || opcode == [local::ACTIVITY] {
             let mut id = [0; 32];
             socket.read_exact(&mut id)?;
             let id = std::str::from_utf8(&id).map_err(other)?;
             if !state::valid_id(id) {
                 return Err(io::Error::other("invalid terminal lease"));
+            }
+            if opcode == [local::ACTIVITY] {
+                return local::send_descriptor(socket, &self.cgroups.activity_file(id)?);
             }
             let active = self.leases.lock().map_err(other)?.cancel_active(id);
             let cleaned = !active && self.cgroups.retry_cleanup(id)?;
@@ -232,9 +281,7 @@ impl Launcher {
         if opcode != [local::PREPARE] {
             return Err(io::Error::other("invalid terminal launcher request"));
         }
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err(io::Error::other("terminal launcher unhealthy"));
-        }
+        self.check_ready()?;
         let mut dimensions = [0; 4];
         socket.read_exact(&mut dimensions)?;
         let size = TerminalSize {
@@ -246,21 +293,12 @@ impl Launcher {
         let id = self.leases.lock().map_err(other)?.prepare(socket)?;
         let result = self.run_lease(socket, &id, size);
         let mut leases = self.leases.lock().map_err(other)?;
-        if !self.cgroups.cleaned(&id) {
-            self.healthy.store(false, Ordering::Release);
-            tracing::error!(
-                terminal_id = id,
-                "terminal launcher requires exact cgroup recovery"
-            );
-        }
         leases.retire(&id);
+        self.queue_unresolved(&id);
         result
     }
 
     fn run_lease(&self, mut socket: &UnixStream, id: &str, size: TerminalSize) -> io::Result<()> {
-        if !self.cgroups.cleaned(id) {
-            return Err(io::Error::other("terminal lease id already owned"));
-        }
         let (mut process, trace, master) = self.prepare(id, size, &self.config.args)?;
         let readiness = process.child()?.readiness_fd().map_err(other)?;
         local::send_prepared(socket, id)?;
@@ -280,8 +318,16 @@ impl Launcher {
                 "terminal lease disconnected before exec release",
             ));
         }
-        local::send_pty(socket, &master)?;
+        self.cgroups.check_state_path()?;
+        local::send_descriptor(socket, &master)?;
+        if self.config.execution_scope == ExecutionScope::OwnerHost {
+            socket.read_exact(&mut decision)?;
+            if decision != [local::RELEASE] {
+                return Err(io::Error::other("owner host terminal release was not authorized"));
+            }
+        }
         self.leases.lock().map_err(other)?.release(id, || {
+            self.cgroups.check_state_path()?;
             if socket_cancelled_before_release(socket)? {
                 return Err(io::Error::other(
                     "terminal socket cancelled before exec release",
@@ -318,14 +364,14 @@ impl Launcher {
     ) -> io::Result<(Process<'_>, TerminalTrace, OwnedFd)> {
         let group = self.cgroups.create(id)?;
         let (master, slave) = open_pty(size)?;
-        let (mut plan, setup) = contained_plan(
+        let (plan, cwd) = launch_plan(
+            self.config.execution_scope, OwnerHostStdio::Pty,
             &self.cgroups, &group, self.config.uid, &self.config.program,
             shell_arguments(&self.config.program, args),
         )?;
-        plan.terminal = Some(setup.clone());
-        let (process, trace) = spawn_contained(
+        let (process, trace) = spawn_traced(
             group, &self.cgroups, &self.config.trampoline, &self.config.account,
-            &plan, &setup.workspace,
+            &plan, &cwd,
             |command| {
                 command.env("TERM", "xterm-256color")
                     .stdin(Stdio::from(slave.try_clone()?))
@@ -336,6 +382,91 @@ impl Launcher {
         )?;
         Ok((process, trace, master))
     }
+}
+
+fn workspace_config_valid(scope: ExecutionScope, workspace: Option<&Path>, state: &Path, socket: &Path) -> bool {
+    match (scope, workspace) {
+        (ExecutionScope::Isolated, Some(work)) => {
+            !state.starts_with(work) && !socket.starts_with(work) && !work.starts_with(state)
+        }
+        (ExecutionScope::OwnerHost, None) => state != Path::new(OWNER_HOST_CWD),
+        _ => false,
+    }
+}
+
+fn prepare_launcher_account(scope: ExecutionScope) -> io::Result<()> {
+    if scope == ExecutionScope::Isolated {
+        rustix::thread::set_no_new_privs(true)?;
+        if harw_job_linux::capabilities::drop_capabilities(&[], true).map_err(other)?
+            != EnforcementState::Enforced
+        {
+            return Err(io::Error::other("launcher capabilities were not dropped"));
+        }
+    }
+    Ok(())
+}
+
+fn bind_listener(socket: &Path, uid: u32, scope: ExecutionScope) -> io::Result<UnixListener> {
+    if scope == ExecutionScope::OwnerHost {
+        local::check_owner_socket_path(socket)?;
+    } else {
+        let parent = socket.parent().ok_or_else(|| io::Error::other("launcher socket needs a parent directory"))?;
+        let mut components = socket.components();
+        if components.next() != Some(Component::RootDir)
+            || components.any(|part| !matches!(part, Component::Normal(_)))
+            || socket.file_name().is_none()
+            || parent.canonicalize()? != parent
+        {
+            return Err(io::Error::other("launcher socket must use a canonical path"));
+        }
+        let metadata = parent.metadata()?;
+        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+            return Err(io::Error::other("launcher socket parent must be launcher-owned and non-writable by others"));
+        }
+    }
+    if socket.symlink_metadata().is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == uid) {
+        match UnixStream::connect(socket) {
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+            _ => return Err(io::Error::other("launcher socket is already in use")),
+        }
+        std::fs::remove_file(socket)?;
+    }
+    let listener = UnixListener::bind(socket)?;
+    let mode = if scope == ExecutionScope::OwnerHost { 0o600 } else { 0o660 };
+    std::fs::set_permissions(socket, Permissions::from_mode(mode))?;
+    Ok(listener)
+}
+
+fn launch_plan(
+    scope: ExecutionScope,
+    stdio: OwnerHostStdio,
+    cgroups: &Cgroups,
+    group: &OwnedCgroup<'_>,
+    uid: u32,
+    program: &Path,
+    args: Vec<String>,
+) -> io::Result<(ExecPlanV1, PathBuf)> {
+    if scope == ExecutionScope::OwnerHost {
+        let mut plan = ExecPlanV1::new(program).with_args(args).with_cgroup(CgroupJoin {
+            root: cgroups.root().into(),
+            relative: group.name.clone(),
+            limits: None,
+        });
+        plan.owner_host = Some(OwnerHostSetup {
+            supervisor_pid: std::process::id(),
+            cgroup: group.placement.clone(),
+            cwd_identity: cgroups.owner_cwd_identity()?,
+            stdio,
+        });
+        return Ok((plan, PathBuf::from(OWNER_HOST_CWD)));
+    }
+    let (mut plan, setup) = contained_plan(cgroups, group, uid, program, args)?;
+    let cwd = setup.workspace.clone();
+    match stdio {
+        OwnerHostStdio::Pty => plan.terminal = Some(setup),
+        OwnerHostStdio::Pipes => plan.operator_command = Some(harw_job_exec::OperatorCommandSetup(setup)),
+    }
+    Ok((plan, cwd))
 }
 
 fn contained_plan(
@@ -367,7 +498,7 @@ fn contained_plan(
     Ok((plan, setup))
 }
 
-fn spawn_contained<'a>(
+fn spawn_traced<'a>(
     mut group: OwnedCgroup<'a>,
     cgroups: &Cgroups,
     trampoline: &Path,
@@ -384,7 +515,7 @@ fn spawn_contained<'a>(
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8")
             .env("HOME", workspace)
-            .env("TMPDIR", workspace)
+            .env("TMPDIR", if plan.owner_host.is_some() { Path::new("/tmp") } else { workspace })
             .env("HISTFILE", "/dev/null")
             .env("HISTSIZE", "0")
             .env("HISTFILESIZE", "0")
@@ -408,11 +539,16 @@ fn spawn_contained<'a>(
             finished: false,
         };
         let trace = TerminalTrace::wait_prepared(process.child()?, Duration::from_secs(1))?;
-        let fully_enforced = launch.read_report().map_err(other)?.is_some_and(|report| {
+        let setup_proven = launch.read_report().map_err(other)?.is_some_and(|report| {
+            if plan.owner_host.is_some() {
+                // The traced stop witnesses successful root/cwd/stdio/placement checks.
+                // The sandbox report records the deliberately unrestricted policy.
+                return report == unsandboxed_report();
+            }
             [report.filesystem, report.resource_limits, report.no_new_privs, report.capabilities, report.network]
                 .iter().all(|state| *state == EnforcementState::Enforced)
         });
-        if !fully_enforced {
+        if !setup_proven {
             return Err(io::Error::other("launch trampoline did not prove setup"));
         }
         Ok((process, trace))

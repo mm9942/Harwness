@@ -2,7 +2,8 @@
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::AsRawFd as _;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -10,6 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use harw_job_exec::TerminalDirectoryIdentity;
+use rustix::fs::inotify;
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, flock, open, openat, renameat, unlinkat};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -36,18 +38,10 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub(crate) fn open(root: PathBuf) -> io::Result<Self> {
-        Self::open_configured(root, None)
-    }
-
-    pub(crate) fn open_configured(
-        root: PathBuf,
-        expected: Option<TerminalDirectoryIdentity>,
-    ) -> io::Result<Self> {
+    pub(crate) fn open(root: PathBuf, identity: TerminalDirectoryIdentity) -> io::Result<Self> {
         let canonical = root.canonicalize()?;
         let dir = File::from(open(&root, DIR_FLAGS, Mode::empty())?);
-        let identity = TerminalDirectoryIdentity::from_fd(&dir)?;
-        if canonical != root || expected.is_some_and(|expected| identity != expected) {
+        if canonical != root || TerminalDirectoryIdentity::from_fd(&dir)? != identity {
             return Err(io::Error::other(
                 "terminal state directory does not match configured custody",
             ));
@@ -279,7 +273,8 @@ fn record_name(id: &str) -> io::Result<String> {
 
 #[cfg(test)]
 pub(crate) fn fixture(root: PathBuf) -> io::Result<State> {
-    State::open(root)
+    let identity = TerminalDirectoryIdentity::from_fd(File::open(&root)?)?;
+    State::open(root, identity)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -298,21 +293,119 @@ pub(crate) fn valid_profile(id: &str) -> bool {
 
 /// The launcher account must not be able to edit its launch program/config.
 pub(crate) fn root_file(path: &Path) -> io::Result<File> {
+    let (file, ancestors) = root_file_with_chain(path)?;
+    ancestors.verify()?;
+    Ok(file)
+}
+
+/// Pin a root-private directory through an entirely trusted parent chain.
+pub(crate) fn root_private_dir(path: &Path) -> io::Result<OwnedFd> {
+    if path == Path::new("/") || path.canonicalize()? != path {
+        return Err(io::Error::other("owner host directory must be canonical"));
+    }
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(io::Error::other("owner host directory must be absolute"));
+    }
+    let mut dir = open("/", DIR_FLAGS, Mode::empty())?;
+    for component in parts {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::other("invalid owner host directory path"));
+        };
+        DirectoryStamp::read(&dir)?;
+        dir = openat(&dir, name, DIR_FLAGS, Mode::empty())?;
+    }
+    let meta = rustix::fs::fstat(&dir)?;
+    if meta.st_uid != 0 || meta.st_mode & 0o077 != 0 {
+        return Err(io::Error::other("owner host directory must be private"));
+    }
+    Ok(dir)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectoryStamp {
+    pub(crate) identity: (u64, u64),
+    changed: (i64, i64),
+}
+
+impl DirectoryStamp {
+    fn read(fd: &OwnedFd) -> io::Result<Self> {
+        let stat = rustix::fs::fstat(fd)?;
+        if stat.st_uid != 0 || stat.st_mode & 0o022 != 0 {
+            return Err(io::Error::other(
+                "terminal trusted file requires root-owned parent directories",
+            ));
+        }
+        Ok(Self {
+            identity: (stat.st_dev as u64, stat.st_ino as u64),
+            changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
+        })
+    }
+}
+
+pub(crate) struct TrustedAncestors(Vec<(OwnedFd, DirectoryStamp)>);
+
+impl TrustedAncestors {
+    pub(crate) fn watch_publication(&self, leaf: &File) -> io::Result<PublicationWatch> {
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+        let movement = inotify::WatchFlags::MOVE_SELF | inotify::WatchFlags::DELETE_SELF;
+        for (dir, _) in &self.0 {
+            inotify::add_watch(
+                &watch,
+                format!("/proc/self/fd/{}", dir.as_raw_fd()),
+                movement | inotify::WatchFlags::ONLYDIR,
+            )?;
+        }
+        inotify::add_watch(
+            &watch,
+            format!("/proc/self/fd/{}", leaf.as_raw_fd()),
+            movement | inotify::WatchFlags::MODIFY | inotify::WatchFlags::ATTRIB,
+        )?;
+        Ok(PublicationWatch(watch))
+    }
+
+    pub(crate) fn verify(self) -> io::Result<Vec<DirectoryStamp>> {
+        self.0
+            .into_iter()
+            .map(|(fd, stamp)| {
+                if DirectoryStamp::read(&fd)? == stamp {
+                    Ok(stamp)
+                } else {
+                    Err(io::Error::other(
+                        "terminal trusted path changed while reading",
+                    ))
+                }
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct PublicationWatch(OwnedFd);
+
+impl PublicationWatch {
+    /// A rename away and back can leave identical ctime on fast filesystems.
+    /// The kernel event also fences timestamp collisions and queue overflow.
+    pub(crate) fn unchanged(&self) -> bool {
+        let mut buffer = [MaybeUninit::uninit(); 512];
+        matches!(
+            inotify::Reader::new(&self.0, &mut buffer).next(),
+            Err(rustix::io::Errno::AGAIN)
+        )
+    }
+}
+
+pub(crate) fn root_file_with_chain(path: &Path) -> io::Result<(File, TrustedAncestors)> {
     let mut parts = path.components().peekable();
     if parts.next() != Some(Component::RootDir) {
         return Err(io::Error::other(
             "terminal trusted file must have an absolute path",
         ));
     }
-    let base = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut dir = open("/", base | OFlags::DIRECTORY, Mode::empty())?;
-    let root = rustix::fs::fstat(&dir)?;
-    if root.st_uid != 0 || root.st_mode & 0o022 != 0 {
-        return Err(io::Error::other(
-            "terminal configuration root is not trusted",
-        ));
-    }
+    let base = READ_FLAGS;
+    let mut dir = open("/", DIR_FLAGS, Mode::empty())?;
+    let mut ancestors = Vec::new();
     while let Some(Component::Normal(part)) = parts.next() {
+        let stamp = DirectoryStamp::read(&dir)?;
         if parts.peek().is_none() {
             let file = File::from(openat(&dir, part, base, Mode::empty())?);
             let meta = file.metadata()?;
@@ -321,15 +414,12 @@ pub(crate) fn root_file(path: &Path) -> io::Result<File> {
                     "terminal trusted file must be root-owned and non-writable",
                 ));
             }
-            return Ok(file);
+            ancestors.push((dir, stamp));
+            return Ok((file, TrustedAncestors(ancestors)));
         }
-        dir = openat(&dir, part, base | OFlags::DIRECTORY, Mode::empty())?;
-        let meta = rustix::fs::fstat(&dir)?;
-        if meta.st_uid != 0 || meta.st_mode & 0o022 != 0 {
-            return Err(io::Error::other(
-                "terminal trusted file requires root-owned parent directories",
-            ));
-        }
+        let next = openat(&dir, part, DIR_FLAGS, Mode::empty())?;
+        ancestors.push((dir, stamp));
+        dir = next;
     }
     Err(io::Error::other("terminal trusted file path is invalid"))
 }
@@ -341,4 +431,36 @@ pub(crate) fn boot_id() -> io::Result<String> {
         return Err(io::Error::other("kernel boot identity unavailable"));
     }
     Ok(boot.to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn journal_custody_stays_on_the_locked_directory_across_path_replacement() -> io::Result<()> {
+    let fixtures = tempfile::tempdir()?;
+    let state_path = fixtures.path().join("state");
+    let retired = fixtures.path().join("retired");
+    rustix::fs::mkdir(&state_path, Mode::RWXU)?;
+    let identity = TerminalDirectoryIdentity::from_fd(File::open(&state_path)?)?;
+    let state = State::open(state_path.clone(), identity)?;
+    let id = "0123456789abcdef0123456789abcdef";
+    state.put(id, &1u32)?;
+    assert!(State::open(state_path.clone(), identity).is_err());
+    std::fs::rename(&state_path, &retired)?;
+    rustix::fs::mkdir(&state_path, Mode::RWXU)?;
+    assert!(state.check_path().is_err());
+    assert!(State::open(state_path.clone(), identity).is_err());
+    assert_eq!(state.get::<u32>(id)?, Some(1));
+    state.put(id, &2u32)?;
+    assert_eq!(state.recover::<u32>()?, [(id.into(), 2)]);
+    assert_eq!(std::fs::read(retired.join(record_name(id)?))?, b"2");
+    assert!(std::fs::read_dir(&state_path)?.next().is_none());
+    std::fs::remove_dir(&state_path)?;
+    std::fs::rename(&retired, &state_path)?;
+    assert!(state.check_path().is_err());
+    drop(state);
+    let restored = State::open(state_path, identity)?;
+    assert_eq!(restored.get::<u32>(id)?, Some(2));
+    restored.remove(id)?;
+    assert!(!restored.contains(id)?);
+    Ok(())
 }

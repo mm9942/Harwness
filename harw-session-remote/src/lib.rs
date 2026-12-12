@@ -35,10 +35,12 @@ pub mod operator_command;
 #[cfg(feature = "terminal")]
 pub mod terminal;
 #[cfg(feature = "onion")]
-mod agent_tools;
+pub mod agent_tools;
 
 #[cfg(feature = "onion")]
-pub use agent_tools::{AgentToolConnection, AgentToolTarget};
+mod workspace_agent_tools;
+#[cfg(feature = "onion")]
+pub use workspace_agent_tools::{AgentToolConnection, AgentToolTarget};
 pub use alias::{AliasStore, HostAlias};
 pub use conn::ChannelLiveness;
 pub use conn::{
@@ -46,13 +48,15 @@ pub use conn::{
     connect_node, connect_unix,
 };
 #[cfg(feature = "onion-files")]
-pub use conn::connect_node_onion_over;
+pub use conn::{connect_node_files_channel_over, connect_node_onion_over};
 pub use connector::{
     ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectStage, DirectConnector,
     RoutePolicy, connect_pinned_direct,
 };
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
+#[cfg(feature = "onion-files")]
+pub use connector::{IsolatedOnionChannel, PinnedOnionPublication, connect_onion_channel_over};
 #[cfg(feature = "operator-command")]
 pub use connector::connect_operator_command_over;
 #[cfg(feature = "terminal")]
@@ -105,3 +109,5 @@ impl From<RemoteError> for PortError {
 
 #[cfg(feature = "onion")]
 pub mod internal_probe;
+#[cfg(feature = "onion")]
+pub mod internal;

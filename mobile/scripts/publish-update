@@ -60,7 +60,11 @@ if manifest == "latest-beta.json" and stable.exists() and int(code) <= json.load
     sys.exit("Beta-Versioncode muss höher als Stabil sein.")
 PY_CHECK
 FILE="$PREFIX-$CODE.apk"
-cp "$APK" "$ROOT/apk/$FILE.tmp" && mv "$ROOT/apk/$FILE.tmp" "$ROOT/apk/$FILE"
+staged_apk=$(mktemp "$ROOT/apk/.$FILE.XXXXXXXX")
+trap 'if [[ -f "$staged_apk" ]]; then rm -- "$staged_apk"; fi' EXIT
+cp --reflink=auto -- "$APK" "$staged_apk"
+chmod 0644 "$staged_apk"
+mv -- "$staged_apk" "$ROOT/apk/$FILE"
 python3 -I - "$ROOT" "$BASE" "$FILE" "$CODE" "$NAME" "$NOTES" "$CHANNEL" "$MANIFEST" <<'PY'
 import hashlib, json, os, sys, time
 root, base, file, code, name, notes, channel, manifest = sys.argv[1:]

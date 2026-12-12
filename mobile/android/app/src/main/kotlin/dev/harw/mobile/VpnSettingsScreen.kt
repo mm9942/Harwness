@@ -83,17 +83,18 @@ private fun VpnDnsMode.label(): Int = when (this) {
 internal fun VpnSettingsScreen(state: WorkspaceState, authorization: VpnAuthorization, onBack: () -> Unit) {
     val context = LocalContext.current
     val profile = state.profile
-    val key = profile?.routePreferenceKey()
     val store = remember(context) { VpnSettingsStore(context) }
     val phase by HarwVpnService.phase.collectAsState()
     val lockdown by HarwVpnService.lockdown.collectAsState()
+    val selectedPolicy = store.policyKey(profile?.routePreferenceKey())
+    val key = selectedPolicy ?: profile?.routePreferenceKey()
     var saved by remember(key) { mutableStateOf(key?.let(store::read) ?: VpnProfileSettings()) }
     var draft by remember(key) { mutableStateOf(saved) }
     var confirmed by remember { mutableStateOf(false) }
     var error by remember(key) { mutableStateOf<Int?>(null) }
     var groups by remember(key) { mutableStateOf(emptyList<VpnSettingsGroup>()) }
     var filter by remember(key) { mutableStateOf("") }
-    val accepted = Build.VERSION.SDK_INT >= 29 && key != null && !profile.onion.isNullOrBlank()
+    val accepted = Build.VERSION.SDK_INT >= 29 && key != null && (selectedPolicy != null || !profile?.onion.isNullOrBlank())
     DisposableEffect(store, key) {
         val unsubscribe = key?.let { profileKey ->
             store.observe(profileKey) { updated ->
@@ -120,7 +121,7 @@ internal fun VpnSettingsScreen(state: WorkspaceState, authorization: VpnAuthoriz
             draft = settings
             error = null
         } catch (_: Exception) {
-            store.write(current, previous)
+            runCatching { store.write(current, previous) }
             error = R.string.vpn_start_failed
         }
     }
@@ -220,6 +221,9 @@ internal fun VpnSettingsScreen(state: WorkspaceState, authorization: VpnAuthoriz
                 if (!accepted) Text(stringResource(
                     if (Build.VERSION.SDK_INT < 29) R.string.vpn_requires_android else R.string.vpn_requires_onion,
                 ))
+                if (selectedPolicy != null && selectedPolicy != profile?.routePreferenceKey()) {
+                    Text("The VPN keeps its selected app and DNS policy when the session source changes.")
+                }
                 if (lockdown) Text(stringResource(R.string.vpn_lockdown_scope))
                 error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
             }

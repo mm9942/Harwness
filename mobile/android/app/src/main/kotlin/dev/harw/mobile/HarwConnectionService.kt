@@ -124,6 +124,7 @@ internal class HarwConnectionService : Service() {
     private val connection get() = (application as HarwApplication).connection
     private val localConnection get() = (application as HarwApplication).localConnection
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val terminalOwner = RemoteTerminalServiceOwner(scope)
     private lateinit var notifications: NotificationManager
     private var foreground = false
     private var latestStart = 0
@@ -147,7 +148,9 @@ internal class HarwConnectionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStart = startId
         val action = intent?.action
-        if (action == null || action == DisconnectAction || action == ConnectAction) restoration?.cancel()
+        if (action == null || action == DisconnectAction || action == ConnectAction || action == ConnectSelectedAction) {
+            restoration?.cancel()
+        }
         when (action) {
             null -> {
                 if (!canRestoreCloud()) {
@@ -160,7 +163,7 @@ internal class HarwConnectionService : Service() {
                         try {
                             connection.state.first { !it.setupPending }
                             val current = connection.state.value
-                            if (!canRestoreCloud() || current.profile == null ||
+                            if (!canRestoreCloud() || !current.profileReady ||
                                 current.phase == ConnectionPhase.REVOKED || !connection.connect()
                             ) return@launch
                             startObservation()
@@ -189,19 +192,23 @@ internal class HarwConnectionService : Service() {
                 writeManualDisconnect(this, true)
                 PrivateAssistantAttemptAdmission.cancelOnProfileChange(null)
                 (application as HarwApplication).localAutostart.suppress()
+                terminalOwner.retireVisits()
                 connection.disconnect()
                 localConnection.disconnect()
                 if (!foreground) stopSelfResult(startId)
             }
-            ConnectAction, ConnectLocalAction, HoldExistingAction -> {
+            ConnectAction, ConnectSelectedAction, ConnectLocalAction, HoldExistingAction -> {
                 try {
                     // Promote even if a session ended between enqueueing this
                     // startForegroundService call and receiving it here.
                     ensureForeground()
                     when (action) {
                         ConnectAction -> {
-                            connection.connect()
+                            intent?.profileVisit()?.let { connection.connect(expected = it) }
                             localConnection.connectLocal()
+                        }
+                        ConnectSelectedAction -> {
+                            intent?.profileVisit()?.let { connection.connect(expected = it) }
                         }
                         ConnectLocalAction -> {
                             if (localConnection.connectLocal()) {
@@ -240,6 +247,7 @@ internal class HarwConnectionService : Service() {
         val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
         ServiceCompat.startForeground(this, NotificationId, notification(R.string.notification_connecting), type)
         foreground = true
+        (application as HarwApplication).exposeTerminalService(terminalOwner)
     }
 
     private fun finishForeground(startId: Int) {
@@ -254,6 +262,8 @@ internal class HarwConnectionService : Service() {
     override fun onDestroy() {
         // Runtime and commands are owned by HarwApplication, not this listener.
         // Only the explicit DisconnectAction should cancel their work.
+        (application as HarwApplication).removeTerminalService(terminalOwner)
+        terminalOwner.close()
         scope.cancel()
         super.onDestroy()
     }
@@ -315,9 +325,18 @@ internal class HarwConnectionService : Service() {
 
     private fun observeAlerts() {
         alertObservation = scope.launch {
-            launch { observeAlerts(connection, alertTracker) }
-            launch { observeAlerts(localConnection, localAlertTracker) }
-            launch { observeDodAlerts(this@HarwConnectionService, connection, notifications) }
+            kotlinx.coroutines.supervisorScope {
+                launch { observeAlerts(connection, alertTracker) }
+                launch { observeAlerts(localConnection, localAlertTracker) }
+                launch {
+                    try {
+                        observeDodAlerts(this@HarwConnectionService, connection, notifications)
+                    } catch (error: Exception) {
+                        if (error is kotlinx.coroutines.CancellationException) throw error
+                        android.util.Log.w("HarwDoD", "DoD notification observer stopped.")
+                    }
+                }
+            }
         }
     }
 
@@ -432,13 +451,20 @@ internal class HarwConnectionService : Service() {
         const val ExtraAlertProfile = "dev.harw.mobile.ALERT_PROFILE"
         const val ExtraAlertKind = "dev.harw.mobile.ALERT_KIND"
         private const val ConnectAction = "dev.harw.mobile.CONNECT"
+        private const val ConnectSelectedAction = "dev.harw.mobile.CONNECT_SELECTED"
+        private const val ExtraProfileId = "dev.harw.mobile.SESSION_PROFILE_ID"
+        private const val ExtraProfileEpoch = "dev.harw.mobile.SESSION_PROFILE_EPOCH"
         private const val ConnectLocalAction = "dev.harw.mobile.CONNECT_LOCAL"
         private const val HoldExistingAction = "dev.harw.mobile.HOLD_WORKSPACE"
         private const val DisconnectAction = "dev.harw.mobile.DISCONNECT"
 
         // Only an Activity may request a new foreground service here. The
         // Local autostart job never tries to bypass Android's background limit.
-        fun startFrom(activity: android.app.Activity) = startFrom(activity, ConnectAction)
+        fun startFrom(activity: android.app.Activity) = startFrom(
+            activity, ConnectAction, (activity.application as HarwApplication).connection.state.value.profileVisit(),
+        )
+        fun startSelectedFrom(activity: android.app.Activity, expected: SessionProfileVisit) =
+            startFrom(activity, ConnectSelectedAction, expected)
         fun startLocalFrom(activity: android.app.Activity) = startFrom(activity, ConnectLocalAction)
         fun holdFrom(activity: android.app.Activity) = startFrom(activity, HoldExistingAction)
 
@@ -452,10 +478,19 @@ internal class HarwConnectionService : Service() {
         }
 
 
-        private fun startFrom(activity: android.app.Activity, action: String) {
-            ContextCompat.startForegroundService(
-                activity, Intent(activity, HarwConnectionService::class.java).setAction(action),
-            )
+        private fun Intent.profileVisit(): SessionProfileVisit? {
+            val id = getStringExtra(ExtraProfileId) ?: return null
+            val epoch = getLongExtra(ExtraProfileEpoch, -1L)
+            return epoch.takeIf { it >= 0L }?.let { SessionProfileVisit(id, it) }
+        }
+
+        private fun startFrom(activity: android.app.Activity, action: String, expected: SessionProfileVisit? = null) {
+            val intent = Intent(activity, HarwConnectionService::class.java).setAction(action)
+            if (expected != null) {
+                intent.putExtra(ExtraProfileId, expected.id)
+                intent.putExtra(ExtraProfileEpoch, expected.epoch)
+            }
+            ContextCompat.startForegroundService(activity, intent)
         }
     }
 }

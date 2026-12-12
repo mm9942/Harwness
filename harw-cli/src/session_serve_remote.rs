@@ -238,13 +238,18 @@ pub struct RemoteServeConfig {
     pub(crate) private_writer_creation_receipts: bool,
     /// Separate, opted-in co-located Unix proof-only endpoint.
     pub(crate) private_writer_readiness: bool,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) dod_watch: Option<harw_runtime::dod_watch::DodOwnerHandle>,
     /// Root-owned terminal policy selected by trusted startup on the Onion inlet.
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     pub(crate) terminal_config: Option<PathBuf>,
+    /// Root-owned human command policy selected explicitly on the client Onion ingress.
     #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
     pub(crate) operator_command_config: Option<PathBuf>,
     #[cfg(all(unix, feature = "onion-agent-tools"))]
     pub(crate) agent_tools: Option<agent_tools::ConfiguredAgentTools>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) mounted_agent_tools: Option<crate::agent_tool_policy::mounted::MountedLeases>,
     /// The launcher must have selected the actual Onion inlet for owner proof.
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pub(crate) owner_onion_ingress: bool,
@@ -424,6 +429,10 @@ impl RemoteServeConfig {
             private_remote_writer: false,
             private_writer_creation_receipts: false,
             private_writer_readiness: false,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            dod_watch: None,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            mounted_agent_tools: None,
             #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
             terminal_config: None,
             #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
@@ -529,7 +538,7 @@ pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
     validate_peer_pin_text(text)
 }
 
-/// Stronger, path-bound trust source for the optional two-peer status command.
+/// Path-bound trust source for fenced owner status, terminal and operator commands.
 /// Ordinary attach retains its existing policy-file compatibility.
 #[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client", feature = "onion-operator-command-client")))]
 pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String> {
@@ -678,6 +687,15 @@ impl IdentityMapper for PolicyIdentityMapper {
         self.files_owner_current(identity)
     }
 
+    #[cfg(target_os = "linux")]
+    fn with_human_policy(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+    ) -> Result<(), harw_protocol::PortError> {
+        let _policy = self.mapper.try_lock_human_policy()?;
+        write()
+    }
+
     fn map(
         &self,
         peer: &harw_node_transport::AuthenticatedPeer,
@@ -710,9 +728,15 @@ pub struct RemoteIngress {
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
     watcher: JoinHandle<()>,
-    addr: SocketAddr,
+    addr: Option<SocketAddr>,
     intake: harw_node_listener::StreamIntake,
     guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    #[cfg(feature = "onion")]
+    onion: Vec<harw_onion::OnionSupervisor>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    rollover: Option<crate::onion_rollover::RunningRollover>,
+    #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+    fleet: Option<crate::fleet_cmd::MountedFleetWorker>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pending_owner_reporter: Option<owner_placement::ConfiguredOwnerReporter>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -730,7 +754,7 @@ impl std::fmt::Debug for RemoteIngress {
 impl RemoteIngress {
     /// The bound address.
     #[must_use]
-    pub fn addr(&self) -> SocketAddr {
+    pub fn addr(&self) -> Option<SocketAddr> {
         self.addr
     }
 
@@ -741,10 +765,90 @@ impl RemoteIngress {
         self.intake.clone()
     }
 
-    /// Keeps `guard` alive until shutdown; dropping it stops that extra
-    /// ingress, for example the onion service.
+    /// Retain the registration, publisher pair or publication fence for this ingress.
     pub(crate) fn attach(&mut self, guard: Box<dyn std::any::Any + Send + Sync>) {
         self.guards.push(guard);
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn attach_onion(&mut self, publisher: harw_onion::OnionSupervisor) {
+        self.onion.push(publisher);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) fn attach_rollover(&mut self, controller: crate::onion_rollover::RunningRollover) {
+        self.rollover = Some(controller);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+    pub(crate) async fn attach_fleet_worker(
+        &mut self,
+        home: &Path,
+        remote_dir: &Path,
+        config: &Path,
+        identity: &harw_node_transport::NodeIdentity,
+    ) -> Result<(), String> {
+        use harw_onion::{OnionPlane, OnionPublisherStatus};
+
+        let binding = self.rollover.as_ref().map(|rollover| {
+            let (logical, current) = rollover.fleet_binding();
+            (logical, current, true)
+        });
+        #[cfg(feature = "onion-internal-probe")]
+        let binding = binding.or_else(|| self.guards.iter().find_map(|guard| {
+            guard.downcast_ref::<crate::session_listener::ManagedProbePair>()?.fleet_binding()
+        }));
+        if let Some((logical, current, managed)) = binding {
+            let owner = self.task.abort_handle();
+            let shutdown = self.shutdown.subscribe();
+            let live = Arc::new(move || !*shutdown.borrow() && !owner.is_finished() && current());
+            self.fleet = Some(
+                crate::fleet_cmd::mount_hosted_worker(
+                    home,
+                    remote_dir,
+                    config,
+                    identity,
+                    logical,
+                    live,
+                    self.host.clone(),
+                    &self.intake,
+                    managed,
+                )
+                .await?,
+            );
+            return Ok(());
+        }
+        for publisher in self.onion.iter().rev() {
+            let Some(publication) = publisher.wait_published(Duration::from_secs(8)).await else { continue; };
+            if publication.plane() != OnionPlane::Client { continue; }
+            let locator = publication.locator().clone();
+            let status = publisher.status();
+            let expected = locator.clone();
+            let owner = self.task.abort_handle();
+            let shutdown = self.shutdown.subscribe();
+            let live = Arc::new(move || {
+                !*shutdown.borrow()
+                    && !owner.is_finished()
+                    && matches!(&*status.borrow(), OnionPublisherStatus::Published(current)
+                    if current.plane() == OnionPlane::Client && current.is_live() && current.locator() == &expected)
+            });
+            self.fleet = Some(
+                crate::fleet_cmd::mount_hosted_worker(
+                    home,
+                    remote_dir,
+                    config,
+                    identity,
+                    locator,
+                    live,
+                    self.host.clone(),
+                    &self.intake,
+                    false,
+                )
+                .await?,
+            );
+            return Ok(());
+        }
+        Err("a hosted-turn fleet worker requires the gateway's live client Onion publication".into())
     }
 
     /// Start reporting only after the configured owner inlet is installed.
@@ -763,11 +867,30 @@ impl RemoteIngress {
             watcher,
             addr,
             guards,
+            #[cfg(feature = "onion")]
+            onion,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            rollover,
+            #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+            fleet,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_reporter,
             ..
         } = self;
         let _ = shutdown.send(true);
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        if let Some(worker) = fleet {
+            worker.shutdown().await;
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Some(rollover) = rollover {
+            rollover.stop_and_join().await;
+        }
+        #[cfg(feature = "onion")]
+        for service in onion {
+            service.stop_and_join().await;
+        }
+        // Release legacy identity fences after their publishers are stopped.
         for guard in guards {
             #[cfg(all(target_os = "linux", feature = "onion"))]
             let guard = match guard.downcast::<crate::onion_rollover::RunningRollover>() {
@@ -805,7 +928,7 @@ impl RemoteIngress {
         if let Err(error) = task.await {
             tracing::error!(%error, "remote session ingress task failed");
         } else {
-            tracing::info!(addr = %addr, "remote session ingress stopped");
+            tracing::info!(?addr, "remote session ingress stopped");
         }
     }
 }
@@ -822,6 +945,17 @@ pub async fn start_remote(
     local: LocalNode,
     verifier: Arc<dyn NodeVerifier>,
     listener: TcpListener,
+) -> Result<RemoteIngress, String> {
+    start_remote_ingress(config, model, local, verifier, Some(listener)).await
+}
+
+/// Start TCP+accepted ingress, or a logical accepted-only listener.
+pub(crate) async fn start_remote_ingress(
+    config: &RemoteServeConfig,
+    model: Arc<dyn ModelProvider>,
+    local: LocalNode,
+    verifier: Arc<dyn NodeVerifier>,
+    listener: Option<TcpListener>,
 ) -> Result<RemoteIngress, String> {
     if config.private_writer_readiness && (!config.private_writer_creation_receipts || !config.private_remote_writer) {
         return Err("private writer readiness requires the isolated writer and its creation receipts".into());
@@ -990,7 +1124,7 @@ pub async fn start_remote_with_driver(
         return Err("private remote writer requires the production factory".into());
     }
     let share = open_share(config)?;
-    start_remote_composed(config, share, driver, None, local, verifier, listener).await
+    start_remote_composed(config, share, driver, None, local, verifier, Some(listener)).await
 }
 
 /// Transcript and approval root: the profile store when sharing, otherwise
@@ -1086,7 +1220,7 @@ async fn start_remote_composed(
     assistant_model: Option<Arc<dyn ModelProvider>>,
     local: LocalNode,
     verifier: Arc<dyn NodeVerifier>,
-    listener: TcpListener,
+    listener: Option<TcpListener>,
 ) -> Result<RemoteIngress, String> {
     let remote_dir = config.remote_dir();
     if config.direct_owner_placement && (config.direct_owner_status_instance.is_none()
@@ -1094,8 +1228,7 @@ async fn start_remote_composed(
     {
         return Err("fenced direct status requires an explicit owner instance and the direct-owner-placement feature".into());
     }
-    let addr = listener
-        .local_addr()
+    let addr = listener.as_ref().map(TcpListener::local_addr).transpose()
         .map_err(|error| format!("remote listener address: {error}"))?;
     let pins = Arc::new(PeerPolicyGate::open(config)?);
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -1139,13 +1272,17 @@ async fn start_remote_composed(
         .map_err(|error| format!("remote approvals: {error}"))?;
     let services = DaemonServices::new(driver, Arc::new(transcripts), Arc::new(approvals));
     let manage = share.is_some();
+    let tool_host = ToolHost::disabled();
     #[cfg(all(unix, feature = "onion-agent-tools"))]
     let tool_host = match &config.agent_tools {
         Some(agent) => agent.tool_host(&host_dir, &config.cwd)?,
-        None => ToolHost::disabled(),
+        None => tool_host,
     };
-    #[cfg(not(all(unix, feature = "onion-agent-tools")))]
-    let tool_host = ToolHost::disabled();
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let tool_host = match &config.mounted_agent_tools {
+        Some(leases) => leases.tool_host()?,
+        None => tool_host,
+    };
     let host = match share {
         None => SessionHost::open_with_tools(
             HostConfig::new(host_dir),
@@ -1181,58 +1318,10 @@ async fn start_remote_composed(
     }
     #[cfg(all(target_os = "linux", feature = "onion"))]
     {
-        // Explicit startup opt-in, exact enrolled Owner and pinned key. No
-        // DoD provider is mounted by default or on a direct TCP connection.
-        let advisory_pin = std::env::var("HARW_DOD_ADVISORY_MODEL");
-        let advisory = match advisory_pin {
-            Ok(raw) => {
-                if std::env::var("HARW_DOD_WATCH_OWNER").as_deref() != Ok("1")
-                    || std::env::var("HARW_DOD_MOBILE_READ_GRANT").is_err()
-                {
-                    return Err("DoD advisory requires an explicitly enabled dispatcher owner and read grant".into());
-                }
-                let (provider_id, model_id) = raw.split_once('/')
-                    .ok_or("HARW_DOD_ADVISORY_MODEL must specify provider/model")?;
-                let model = assistant_model.as_ref()
-                    .ok_or("no independently pinned DoD advisory model is available")?;
-                Some(harw_runtime::dod_watch::DodAdvisoryWorker::from_pin(
-                    Arc::clone(model), provider_id, model_id,
-                ).map_err(str::to_owned)?)
-            }
-            Err(std::env::VarError::NotPresent) => None,
-            Err(_) => return Err("invalid DoD advisory model encoding".into()),
-        };
-        if let Ok(raw) = std::env::var("HARW_DOD_MOBILE_READ_GRANT") {
-            let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
-                .ok_or_else(|| "invalid HARW_DOD_MOBILE_READ_GRANT".to_owned())?;
-            let home = config.home.clone();
-            let watch = if std::env::var("HARW_DOD_WATCH_OWNER").as_deref() == Ok("1") {
-                Some(Arc::new(harw_runtime::dod_watch::DodWatch::open(&home)
-                    .map_err(|_| "DoD dispatcher owner unavailable".to_owned())?))
-            } else { None };
-            let (answer, receipt) = match std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT") {
-                Ok(raw) => {
-                    let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
-                        .ok_or_else(|| "invalid HARW_DOD_MOBILE_ANSWER_GRANT".to_owned())?;
-                    let owner = watch.as_ref().cloned().ok_or("DoD answer requires an explicit dispatcher owner")?;
-                    let lookup_owner = Arc::clone(&owner);
-                    let answer: harw_session_host::dod_read::DodAnswerProvider = Arc::new(move |actor, request, current| {
-                        owner.answer(actor, request, || current())
-                    });
-                    let receipt: harw_session_host::dod_read::DodReceiptProvider = Arc::new(move |actor, request, current| {
-                        lookup_owner.answer_receipt(actor, request, || current())
-                    });
-                    (Some((grant, answer)), Some(receipt))
-                }
-                Err(std::env::VarError::NotPresent) => (None, None),
-                Err(_) => return Err("invalid DoD answer grant encoding".into()),
-            };
-            let source = watch.clone();
-            host.install_dod_owner_with_receipts(grant, Arc::new(move |request| {
-                mobile_dod_snapshot(&home, request, source.as_deref())
-            }), watch.is_some(), answer, receipt).map_err(|error| format!("DoD read service: {error}"))?;
-            if let Some(owner) = watch { owner.start_with_advisory(advisory); }
+        if std::env::var_os("HARW_DOD_ADVISORY_MODEL").is_some() && config.dod_watch.is_none() {
+            return Err("The exact configured DoD advisory owner is unavailable".into());
         }
+        mount_mobile_dod(config, &host)?;
         let files = remote_dir.join("cloud-files-v1");
         if files.try_exists().unwrap_or(false) {
             let install = if std::env::var("HARW_CLOUD_FILES_OWNER_ROOT").as_deref() == Ok("1") {
@@ -1390,7 +1479,10 @@ async fn start_remote_composed(
         })),
         None => node_listener,
     };
-    let activation = node_listener.activate_tcp(&listener).map_err(|error| error.to_string())?;
+    let activation = match &listener {
+        Some(listener) => node_listener.activate_tcp(listener),
+        None => node_listener.activate_accepted(),
+    }.map_err(|error| format!("remote session listener activation: {error}"))?;
     let intake = node_listener.intake();
     let revoker = node_listener.revoker().with_registry(&remote_dir);
     let (shutdown, mut rx) = watch::channel(false);
@@ -1405,7 +1497,7 @@ async fn start_remote_composed(
         let stop = async move {
             let _ = rx.wait_for(|stop| *stop).await;
         };
-        if let Err(error) = node_listener.serve_activated(Some(listener), activation, stop).await {
+        if let Err(error) = node_listener.serve_activated(listener, activation, stop).await {
             tracing::warn!(%error, "remote session ingress ended with an error");
         }
     });
@@ -1428,6 +1520,12 @@ async fn start_remote_composed(
         addr,
         intake,
         guards,
+        #[cfg(feature = "onion")]
+        onion: Vec::new(),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        rollover: None,
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        fleet: None,
         #[cfg(all(unix, feature = "direct-owner-placement"))]
         pending_owner_reporter,
         #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -1510,6 +1608,43 @@ fn invalidated_devices(
         }
     }
     invalid
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<(), String> {
+    use harw_session_host::dod_read::{DodAnswerProvider, DodReadGrant, DodReceiptProvider};
+    let raw = match std::env::var("HARW_DOD_MOBILE_READ_GRANT") {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(_) => return Err("invalid DoD read grant encoding".into()),
+    };
+    let grant = DodReadGrant::parse(&raw).ok_or("invalid HARW_DOD_MOBILE_READ_GRANT")?;
+    let owner = config.dod_watch.clone();
+    let inbox_mounted = owner.is_some();
+    let (answer, receipt) = match (owner.as_ref(), std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT")) {
+        (Some(owner), Ok(raw)) => {
+            let grant = DodReadGrant::parse(&raw).ok_or("invalid HARW_DOD_MOBILE_ANSWER_GRANT")?;
+            let lookup = owner.clone();
+            let owner = owner.clone();
+            let answer: DodAnswerProvider = Arc::new(move |actor, request, current| {
+                owner.answer(actor, request, || current(), |decision| current.decide(decision))
+            });
+            let receipt: DodReceiptProvider = Arc::new(move |actor, request, current| {
+                lookup.answer_receipt(actor, request, || current())
+            });
+            (Some((grant, answer)), Some(receipt))
+        }
+        (_, Err(std::env::VarError::NotPresent)) => (None, None),
+        (_, Err(_)) => return Err("invalid DoD answer grant encoding".into()),
+        (None, Ok(_)) => {
+            tracing::warn!("DoD routing answers unavailable without a mounted gateway owner");
+            (None, None)
+        }
+    };
+    let home = config.home.clone();
+    host.install_dod_owner_with_receipts(grant, Arc::new(move |request, options| {
+        crate::dod_session_view::snapshot(&home, request, options, owner.as_ref())
+    }), inbox_mounted, answer, receipt).map_err(|error| format!("DoD read service: {error}"))
 }
 
 #[cfg(test)]
@@ -2446,11 +2581,11 @@ mod tests {
             start_remote_composed(
                 &config, None, Arc::new(NoopDriver), Some(Arc::new(model.clone())),
                 gateway.local.clone(), Arc::new(pinned(&phone.identity)?),
-                TcpListener::bind("127.0.0.1:0").await?,
+                Some(TcpListener::bind("127.0.0.1:0").await?),
             ).await.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })
         };
         let ingress = start().await?;
-        let peer = dial_cloud_fixture(ingress.addr(), &gateway, &phone).await?;
+        let peer = dial_cloud_fixture(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let flags = &peer.connection().hello_ack().features;
         assert!(flags.iter().any(|flag| flag == features::CLOUD_LIBRARY_V1));
         assert!(flags.iter().any(|flag| flag == features::CLOUD_ASSISTANT_V1));
@@ -2486,7 +2621,7 @@ mod tests {
         ingress.shutdown().await;
 
         let ingress = start().await?;
-        let peer = dial_cloud_fixture(ingress.addr(), &gateway, &phone).await?;
+        let peer = dial_cloud_fixture(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let count = peer.cloud_library(CloudLibraryCommandV1::List).await?;
         assert!(matches!(count, CloudLibraryReplyV1::Snapshot { revision: 1, assets } if assets.len() == 1 && assets[0].name == "fixture inset"));
         assert_eq!(peer.cloud_assistant_submit(submit()).await?.turns[0].answer, "fixture answer");
@@ -2508,9 +2643,9 @@ mod tests {
         let ingress = start_remote_composed(
             &config, None, Arc::new(NoopDriver), Some(Arc::new(harw_core::RecordingModelProvider::new())),
             gateway.local.clone(), Arc::new(pinned(&phone.identity)?),
-            TcpListener::bind("127.0.0.1:0").await?,
+            Some(TcpListener::bind("127.0.0.1:0").await?),
         ).await?;
-        let peer = dial_cloud_fixture(ingress.addr(), &gateway, &phone).await?;
+        let peer = dial_cloud_fixture(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let flags = &peer.connection().hello_ack().features;
         assert!(flags.iter().any(|flag| flag == features::CLOUD_ASSISTANT_V1));
         assert!(!flags.iter().any(|flag| flag == features::CLOUD_LIBRARY_V1));
@@ -2622,7 +2757,7 @@ mod tests {
         let desktop = RemotePort::new(
             connect_unix(unix.socket().to_owned(), ConnectOptions::new("desktop")).await?,
         );
-        let mobile = dial(ingress.addr(), &gateway, &phone).await?;
+        let mobile = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let session = desktop
             .create(CreateParams {
                 title: Some("desktop".into()),
@@ -2660,10 +2795,10 @@ mod tests {
             .register_listener(harw_protocol::session_wire::GatewayListenerInfo {
                 name: "node".into(),
                 kind: harw_protocol::session_wire::ListenerKind::Node,
-                address: ingress.addr().to_string(),
+                address: ingress.addr().ok_or("test ingress has no TCP address")?.to_string(),
                 enabled: false,
             });
-        assert!(dial(ingress.addr(), &gateway, &phone).await.is_err());
+        assert!(dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await.is_err());
         let local_reconnect =
             connect_unix(unix.socket().to_owned(), ConnectOptions::new("desktop")).await?;
         drop(local_reconnect);
@@ -2710,7 +2845,7 @@ mod tests {
             (&owner, http::StatusCode::BAD_REQUEST),
         ] {
             let mut client = NodeTransportClient::connect(
-                ingress.addr(),
+                ingress.addr().ok_or("test ingress has no TCP address")?,
                 &phone.local,
                 &gateway.id,
                 &pinned(&gateway.identity)?,
@@ -2756,7 +2891,7 @@ mod tests {
         )
         .await?;
 
-        let port = dial(ingress.addr(), &gateway, &phone).await?;
+        let port = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         assert!(port.list().await?.is_empty());
 
         // Live revocation by the operator's file edit: the open connection is
@@ -2773,7 +2908,7 @@ mod tests {
         assert!(cut, "the open connection of a revoked device is closed");
         drop(port);
         assert!(
-            dial(ingress.addr(), &gateway, &phone).await.is_err(),
+            dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await.is_err(),
             "a revoked device must not connect again"
         );
         ingress.shutdown().await;
@@ -2821,7 +2956,7 @@ mod tests {
                 listener,
             )
             .await?;
-            let port = dial(ingress.addr(), &gateway, &phone).await?;
+            let port = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
             assert!(port.list().await?.is_empty());
             let path = remote_dir.join("node-devices.conf");
             let mut changed = original.clone();
@@ -2870,7 +3005,7 @@ mod tests {
             recovered.tier = PermissionTier::Observer;
             recovered.approve_optin = false;
             std::fs::write(&path, format!("{}\n", recovered.render()))?;
-            let fresh = dial(ingress.addr(), &gateway, &phone).await?;
+            let fresh = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
             assert!(
                 fresh.list().await?.is_empty(),
                 "fresh recovery failed after {change}"
@@ -2917,7 +3052,7 @@ mod tests {
             listener,
         )
         .await?;
-        let port = dial(ingress.addr(), &gateway, &phone).await?;
+        let port = dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         assert!(port.list().await?.is_empty());
         std::fs::remove_file(&path)?;
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -2930,7 +3065,7 @@ mod tests {
         })
         .await?;
         std::fs::write(&path, &text)?;
-        assert!(dial(ingress.addr(), &gateway, &phone).await.is_err());
+        assert!(dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await.is_err());
         ingress.shutdown().await;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let restarted = start_remote_with_driver(
@@ -2942,7 +3077,7 @@ mod tests {
         )
         .await?;
         assert!(
-            dial(restarted.addr(), &gateway, &phone)
+            dial(restarted.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone)
                 .await?
                 .list()
                 .await?
@@ -3306,9 +3441,10 @@ mod tests {
         )
         .await?;
         let client_verifier = TranscriptWrappedVerifier::new(pinned(&gateway.identity)?);
+        let addr = ingress.addr().ok_or("test ingress has no TCP address")?;
         let connect = |peer: &TestNode| {
             let endpoint = NodeEndpoint {
-                addr: ingress.addr(),
+                addr,
                 expected_node: gateway.id.clone(),
             };
             let local = peer.local.clone();
@@ -3321,7 +3457,7 @@ mod tests {
         };
         assert!(connect(&phone).await?.list().await?.is_empty());
         // Exercise the attach connector with the pinned identity and a wrong alias pin.
-        let endpoint = ingress.addr().to_string();
+        let endpoint = ingress.addr().ok_or("test ingress has no TCP address")?.to_string();
         let attached = crate::attach_cmd::connect_authenticated_node(
             "lab",
             &endpoint,
@@ -3367,7 +3503,7 @@ mod tests {
         )
         .await?;
         // Pinned by the transport but not enrolled in the device registry.
-        assert!(dial(ingress.addr(), &gateway, &stranger).await.is_err());
+        assert!(dial(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &stranger).await.is_err());
         ingress.shutdown().await;
         Ok(())
     }
@@ -3586,7 +3722,7 @@ mod tests {
             TcpListener::bind("127.0.0.1:0").await?,
         )
         .await?;
-        let mobile = dial_projects(ingress.addr(), &gateway, &phone).await?;
+        let mobile = dial_projects(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let (ack, mut frames) = mobile
             .attach(AttachParams {
                 session_id: id.clone(),
@@ -3693,7 +3829,7 @@ mod tests {
             TcpListener::bind("127.0.0.1:0").await?,
         )
         .await?;
-        let mobile = dial_projects(ingress.addr(), &gateway, &phone).await?;
+        let mobile = dial_projects(ingress.addr().ok_or("test ingress has no TCP address")?, &gateway, &phone).await?;
         let created = mobile
             .create_in(CreateInParams {
                 project_key: key.clone(),
@@ -3780,171 +3916,4 @@ mod tests {
         assert!(open_share(&config).is_err());
         Ok(())
     }
-}
-
-/// Project the existing bounded DoD reader into a dedicated phone DTO.
-/// No request-derived path, raw evidence, configuration or Warden authority.
-#[cfg(all(target_os = "linux", feature = "onion"))]
-fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::SnapshotRequest,
-    owner: Option<&harw_runtime::dod_watch::DodWatch>) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
-    use harw_dod_client::{DodClientContext, ExportState, SensorHealthState};
-    use harw_protocol::dod as wire;
-    let now = time::OffsetDateTime::now_utc();
-    let ctx = DodClientContext::new(home, now);
-    let mut snapshot = harw_ops::dod::read_snapshot(&ctx);
-    let mut verified = false;
-    if let Some(owner) = owner {
-        match owner.checked_observation(now) {
-            Ok((findings, health)) => {
-                verified = true;
-                snapshot.findings = findings;
-                snapshot.status.findings_export = if snapshot.findings.is_some() {
-                    ExportState::Readable
-                } else {
-                    ExportState::Missing
-                };
-                snapshot.status.health = health;
-                snapshot.status.health_export = if snapshot.status.health.is_some() {
-                    ExportState::Readable
-                } else {
-                    ExportState::Missing
-                };
-            }
-            Err(_) => {
-                snapshot.findings = None;
-                snapshot.status.health = None;
-                snapshot.status.findings_export = ExportState::Unreadable {
-                    reason: "pinned findings unavailable".into(),
-                };
-                snapshot.status.health_export = ExportState::Unreadable {
-                    reason: "pinned health unavailable".into(),
-                };
-            }
-        }
-    }
-    let status = &snapshot.status;
-    let health = status.health.as_ref().filter(|report| report.schema_version == 1);
-    let health_stale = health.map(|report| report.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE));
-    let bounded = |raw: &str, max: usize| -> String {
-        let mut out = String::new();
-        for c in raw.chars() {
-            if out.len() + c.len_utf8() > max { break; }
-            out.push(if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { ' ' } else { c });
-        }
-        out
-    };
-    let state = |state: &ExportState| match state {
-        ExportState::Readable => wire::ReadState::Readable,
-        ExportState::Missing => wire::ReadState::Missing,
-        ExportState::Unreadable { .. } => wire::ReadState::Unreadable,
-    };
-    let sensors = health.filter(|_| health_stale == Some(false)).map(|report| report.sensors.iter().take(wire::MAX_SENSORS).map(|row| wire::SensorRow {
-        id: bounded(&row.id, wire::MAX_LABEL_BYTES),
-        state: match row.health {
-            SensorHealthState::Bound => wire::SensorState::Bound,
-            SensorHealthState::Retrying => wire::SensorState::Retrying,
-            SensorHealthState::Degraded => wire::SensorState::Degraded,
-            SensorHealthState::Unknown => wire::SensorState::Unknown,
-        },
-        last_ok_unix: row.last_ok_at.map(|t| t.unix_timestamp()),
-        readings: row.readings_total,
-        errors: row.errors_total,
-        reason: row.degrade_reason.as_deref().map(|s| bounded(s, wire::MAX_LABEL_BYTES)),
-    }).collect()).unwrap_or_default();
-    let finding_row = |row: &harw_dod_client::FindingLine| {
-        let position = row.instance.as_ref().zip(row.seq);
-        wire::FindingRow {
-            id: bounded(row.finding_id.as_str(), wire::MAX_LABEL_BYTES),
-            rule: bounded(&row.rule_id, wire::MAX_LABEL_BYTES),
-            severity: row.severity.to_string(), observed_unix: row.observed_at.unix_timestamp(),
-            summary: bounded(&row.summary, wire::MAX_SUMMARY_BYTES),
-            instance: position.map(|(instance, _)| instance.clone()),
-            sequence: position.map(|(_, seq)| seq),
-            scope_obfuscated: row.scope_obfuscated,
-        }
-    };
-    let findings = snapshot.findings.as_ref().map(|tail| tail.lines.iter().rev()
-        .take(wire::MAX_FINDINGS).map(&finding_row).collect()).unwrap_or_default();
-    let cursor_row = |cursor: harw_dod_client::FindingsCursor| wire::FeedCursor {
-        instance: cursor.instance, sequence: cursor.seq,
-    };
-    let feed_head = if verified {
-        snapshot.findings.as_ref().and_then(|tail| tail.lines.iter().rev()
-            .find_map(harw_dod_client::FindingsCursor::of)).map(cursor_row)
-    } else { None };
-    let feed = request.feed.as_ref().and_then(|input| {
-        if !verified { return None; }
-        let tail = snapshot.findings.as_ref()?.clone();
-        let after = input.after.as_ref().map(|cursor| harw_dod_client::FindingsCursor {
-            instance: cursor.instance.clone(), seq: cursor.sequence,
-        });
-        let page = harw_dod_client::cursor::replay_page(tail, after.as_ref(), wire::MAX_FINDINGS);
-        Some(wire::FeedPage { gap: page.gap, more: page.more,
-            next: page.cursor.map(cursor_row), rows: page.lines.iter().map(&finding_row).collect() })
-    });
-    let verdicts = request.include_verdicts.then(|| {
-        let store = harw_session_store::dod_verdict::VerdictStore::new(home);
-        match store.recent_records(wire::MAX_VERDICTS) {
-            Ok((summary, rows)) => wire::VerdictPage {
-                state: wire::ReadState::Readable,
-                retained_total: Some(summary.records),
-                rows: rows.iter().map(|record| wire::VerdictRow {
-                    sequence: record.seq(),
-                    finding_id: bounded(record.finding_id().as_str(), wire::MAX_LABEL_BYTES),
-                    record_digest: record.record_digest().to_string(),
-                    verdict_digest: record.record_hash().to_string(),
-                    classification: record.classification().as_str().into(),
-                    severity: record.severity().as_str().into(),
-                    suggested_response: record.suggested_response().map(|r| r.as_str().into()),
-                    rationale: bounded(record.rationale(), wire::MAX_SUMMARY_BYTES),
-                    model: record.model().map(|m| bounded(m, wire::MAX_LABEL_BYTES)),
-                    created_unix: record.created_at().as_second(),
-                }).collect(),
-            },
-            Err(_) => wire::VerdictPage { state: wire::ReadState::Unreadable, retained_total: None, rows: Vec::new() },
-        }
-    });
-    let (defense_audit, defense_audit_unreadable) =
-        match harw_runtime::dod_watch::checked_defense_audit(now.unix_timestamp()) {
-            Ok(audit) => (Some(audit), false),
-            Err(error) => (None, error.kind() != std::io::ErrorKind::NotFound),
-        };
-    let result = wire::Snapshot {
-        as_of_unix: now.unix_timestamp(),
-        source: if verified { wire::ExportSource::System } else { wire::ExportSource::Unverified },
-        installed: status.suite_installed(),
-        warden: match status.warden {
-            harw_dod_client::WardenState::Enabled => wire::WardenState::Enabled,
-            harw_dod_client::WardenState::Disabled => wire::WardenState::Disabled,
-            harw_dod_client::WardenState::Unknown => wire::WardenState::Unknown,
-        },
-        health: match (health, &status.health_export) {
-            (Some(_), _) => wire::ReadState::Readable,
-            (None, ExportState::Missing) => wire::ReadState::Missing,
-            (None, _) => wire::ReadState::Unreadable,
-        },
-        health_written_unix: health.map(|r| r.written_at.unix_timestamp()),
-        health_stale,
-        sensors,
-        probes: health.filter(|_| health_stale == Some(false)).and_then(|r| r.ipc).map(|i| wire::ProbeCounters {
-            connected: i.probes_connected, events: i.events_total, dropped: i.dropped_total,
-            rejected: i.peers_rejected_total, decode_errors: i.decode_errors_total,
-        }),
-        findings_state: if snapshot.findings.is_some() { wire::ReadState::Readable }
-            else if status.findings_export == ExportState::Readable { wire::ReadState::Unreadable }
-            else { state(&status.findings_export) },
-        findings_complete: snapshot.findings.as_ref().is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
-        defense_audit,
-        defense_audit_unreadable,
-        findings,
-        verdicts,
-        feed_head,
-        feed,
-        inbox: if request.include_inbox {
-            Some(owner.ok_or_else(|| harw_protocol::PortError::Denied("DoD inbox unavailable".into()))?
-                .inbox_after(time::OffsetDateTime::now_utc().unix_timestamp(), request.journal_after.as_ref())?)
-        } else { None },
-    };
-    result.validate()?;
-    Ok(result)
 }

@@ -23,6 +23,7 @@
 
 use std::sync::Arc;
 
+use harw_protocol::agent_tools::{self, AgentToolPort, BoundToolCall};
 use harw_protocol::methods::{
     GATEWAY_ADMIN_METHODS, GATEWAY_READ_METHODS, METHOD_APPROVAL_RESP,
     METHOD_GATEWAY_CONNECTIONS_LIST, METHOD_GATEWAY_CONNECTIONS_REVOKE, METHOD_GATEWAY_DRAIN,
@@ -35,6 +36,10 @@ use harw_protocol::methods::{
     METHOD_TURN_INTERRUPT, METHOD_TURN_SUBMIT, TOOL_METHODS,
 };
 use harw_protocol::methods::{
+    METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
+    METHOD_JOBS_RETRY,
+};
+use harw_protocol::methods::{
     METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
     METHOD_CONFIG_RESET, METHOD_CONFIG_SET, METHOD_MEDIA_GET, METHOD_SECRET_PUT,
     METHOD_STEPUP_CANCEL, METHOD_STEPUP_CONFIRM,
@@ -44,6 +49,9 @@ use harw_protocol::methods::{
     METHOD_SESSION_PROJECTS, METHOD_SESSION_RENAME, METHOD_SESSION_SET_PROJECT,
 };
 use harw_protocol::session_wire::{
+    AgentStopParams, AgentsListParams, JobTargetParams, JobsListParams,
+};
+use harw_protocol::session_wire::{
     ApprovalRespondParams, AttachParams, CreateParams, GatewayDrainParams,
     GatewayListenerSetParams, GatewayRevokeParams, GatewayToolRightsParams, HelloParams,
     HistoryParams, HistoryResult, InterruptParams, ListResult, SessionRef, SetEffortParams,
@@ -51,14 +59,8 @@ use harw_protocol::session_wire::{
     error_codes,
 };
 use harw_protocol::session_wire::{
-    ArchiveParams, CreateInParams, MediaGetParams, PageParams, ProjectsParams, RenameParams, SetProjectParams,
-};
-use harw_protocol::methods::{
-    METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
-    METHOD_JOBS_RETRY,
-};
-use harw_protocol::session_wire::{
-    AgentStopParams, AgentsListParams, JobTargetParams, JobsListParams,
+    ArchiveParams, CreateInParams, MediaGetParams, PageParams, ProjectsParams, RenameParams,
+    SetProjectParams,
 };
 use harw_protocol::session_wire::{
     CatalogGetParams, CommandRunParams, CommandsListParams, ConfigGetParams, ConfigResetParams,
@@ -109,7 +111,14 @@ pub struct Ports {
     pub session: Arc<dyn SessionPort>,
     pub tools: Option<Arc<dyn ToolPort>>,
     pub gateway: Option<Arc<dyn GatewayPort>>,
+    pub agent_tools: Option<Arc<dyn AgentToolPort>>,
+    pub dod_carrier: Option<Arc<dyn Fn(CarrierDecisionGate) + Send + Sync>>,
 }
+
+/// A short synchronous decision ordered against this WebSocket's retirement.
+pub type CarrierDecisionGate = Arc<dyn Fn(
+    &mut dyn FnMut() -> Result<(), harw_protocol::PortError>,
+) -> Result<(), harw_protocol::PortError> + Send + Sync>;
 
 impl std::fmt::Debug for Ports {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -129,7 +138,16 @@ impl Ports {
             session,
             tools: None,
             gateway: None,
+            agent_tools: None,
+            dod_carrier: None,
         }
+    }
+
+    /// The closed agent route. Only the versioned hello and bound R18
+    /// methods are dispatched. Session and gateway management stay closed.
+    #[must_use]
+    pub fn agent_only(session: Arc<dyn SessionPort>, agent_tools: Arc<dyn AgentToolPort>) -> Self {
+        Self { session, tools: None, gateway: None, agent_tools: Some(agent_tools), dod_carrier: None }
     }
 
     /// One port object serving all three tables (the host's connection).
@@ -142,7 +160,16 @@ impl Ports {
             session: Arc::clone(&port) as Arc<dyn SessionPort>,
             tools: Some(Arc::clone(&port) as Arc<dyn ToolPort>),
             gateway: Some(port as Arc<dyn GatewayPort>),
+            agent_tools: None,
+            dod_carrier: None,
         }
+    }
+
+    /// Bind DoD's durable decision only after taking custody of the carrier.
+    #[must_use]
+    pub fn with_dod_carrier(mut self, bind: impl Fn(CarrierDecisionGate) + Send + Sync + 'static) -> Self {
+        self.dod_carrier = Some(Arc::new(bind));
+        self
     }
 }
 
@@ -193,8 +220,25 @@ pub async fn dispatch_ports(
     granted: ClientCaps,
     request: RequestEnvelope,
 ) -> Dispatched {
+    dispatch_ports_with_background_results(ports, granted, false, request).await
+}
+
+pub(crate) async fn dispatch_ports_with_background_results(
+    ports: &Ports,
+    granted: ClientCaps,
+    background_results: bool,
+    request: RequestEnvelope,
+) -> Dispatched {
+    if let Some(agent_tools) = &ports.agent_tools {
+        return Dispatched::Response(dispatch_agent_tools(agent_tools.as_ref(), granted, request).await);
+    }
     let Some(cap) = required_cap(&request.method) else {
-        return dispatch(ports.session.as_ref(), request).await;
+        return dispatch_with_background_results(
+            ports.session.as_ref(),
+            request,
+            background_results,
+        )
+        .await;
     };
     let RequestEnvelope {
         id, method, params, ..
@@ -231,6 +275,38 @@ pub async fn dispatch_ports(
         ),
     };
     Dispatched::Response(response)
+}
+
+async fn dispatch_agent_tools(
+    port: &dyn AgentToolPort,
+    granted: ClientCaps,
+    request: RequestEnvelope,
+) -> ResponseEnvelope {
+    let RequestEnvelope { id, method, params, .. } = request;
+    if method == METHOD_SESSION_HELLO {
+        return match decode::<HelloParams>(&id, params) {
+            Ok(params) => encode(id, port.hello_agent_tools(params).await),
+            Err(response) => *response,
+        };
+    }
+    if !matches!(method.as_str(), agent_tools::LIST | agent_tools::CALL | agent_tools::CANCEL) {
+        return error_response(id, error_codes::METHOD_NOT_FOUND, "unknown agent tool method");
+    }
+    if !granted.tool_call {
+        return error_response(id, error_codes::DENIED, "agent tool capability not granted");
+    }
+    match method.as_str() {
+        agent_tools::LIST if params.is_null() => encode(id, port.list_scoped_tools().await),
+        agent_tools::CALL => match decode::<BoundToolCall>(&id, params) {
+            Ok(params) => encode(id, port.call_bound_tool(params).await),
+            Err(response) => *response,
+        },
+        agent_tools::CANCEL => match decode::<ToolCancelParams>(&id, params) {
+            Ok(params) => encode(id, port.cancel_bound_tool(params).await),
+            Err(response) => *response,
+        },
+        _ => error_response(id, error_codes::INVALID_PARAMS, "agent tool list takes no parameters"),
+    }
 }
 
 /// `tool.*` (R18 D-A).
@@ -317,85 +393,57 @@ async fn dispatch_gateway(
     }
 }
 
+async fn decoded_call<T, R, F>(
+    id: String,
+    params: Value,
+    call: impl FnOnce(T) -> F,
+) -> ResponseEnvelope
+where
+    T: DeserializeOwned,
+    R: Serialize,
+    F: std::future::Future<Output = Result<R, PortError>>,
+{
+    match decode(&id, params) {
+        Ok(payload) => encode(id, call(payload).await),
+        Err(response) => *response,
+    }
+}
+
 /// Decode the params, call the port and encode the result.
 ///
 /// Decode errors answer `INVALID_PARAMS` without calling the port, an
 /// unencodable result answers `INTERNAL`, an unknown method answers
 /// `METHOD_NOT_FOUND` and a port error answers with [`PortError::code`].
 pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispatched {
+    dispatch_with_background_results(port, request, false).await
+}
+
+async fn dispatch_with_background_results(
+    port: &dyn SessionPort,
+    request: RequestEnvelope,
+    background_results: bool,
+) -> Dispatched {
     let RequestEnvelope {
         id, method, params, ..
     } = request;
     let response = match method.as_str() {
-        METHOD_SESSION_HELLO => match decode::<HelloParams>(&id, params) {
-            Ok(params) => encode(id, port.hello(params).await),
-            Err(response) => *response,
-        },
-        harw_protocol::methods::METHOD_RESERVE_OWNER_OBSERVATION => {
-            match serde_json::from_value::<SessionRef>(params) {
-                Ok(params) => encode(id, port.reserve_owner_observation(params.session_id).await),
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid observation reservation request"),
-            }
+        METHOD_SESSION_HELLO => {
+            decoded_call(id, params, |params: HelloParams| port.hello(params)).await
         }
-        harw_protocol::methods::METHOD_DIRECT_OWNER_STATUS_FENCED => {
-            match serde_json::from_value::<harw_protocol::owner_placement::FencedDirectOwnerStatus>(params) {
-                Ok(params) => encode(id, port.fenced_direct_owner_status(params).await),
-                // The selectors and rejected fields are never echoed.
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid fenced owner status request"),
-            }
-        }
-        harw_protocol::methods::METHOD_DIRECT_OWNER_STATUS => {
-            match serde_json::from_value::<SessionRef>(params) {
-                Ok(params) => encode(id, port.direct_owner_status(params.session_id).await),
-                // Do not echo a rejected selector or unexpected fields.
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid owner status request"),
-            }
+        harw_protocol::methods::METHOD_RESERVE_OWNER_OBSERVATION
+        | harw_protocol::methods::METHOD_DIRECT_OWNER_STATUS_FENCED
+        | harw_protocol::methods::METHOD_DIRECT_OWNER_STATUS => {
+            dispatch_owner_observation(port, &method, id, params).await
         }
         harw_protocol::methods::METHOD_CLOUD_ASSISTANT_STATUS
         | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_PROVISION
-        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_REVOKE => {
-            if !is_empty_params(&params) {
-                error_response(id, error_codes::INVALID_PARAMS, "Cloud Assistant takes no selector")
-            } else {
-                let result = match method.as_str() {
-                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_STATUS => port.cloud_assistant_status().await,
-                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_PROVISION => port.cloud_assistant_provision().await,
-                    _ => port.cloud_assistant_revoke().await,
-                };
-                encode(id, result)
-            }
-        }
-        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT => {
-            match serde_json::from_value::<harw_protocol::session_wire::CloudAssistantSubmit>(params) {
-                Ok(params) => encode(id, port.cloud_assistant_submit(params).await),
-                // Never echo invalid fields or request text in a wire error.
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Assistant message"),
-            }
-        }
-        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_WITH_RECALL => {
-            match serde_json::from_value::<harw_protocol::session_wire::CloudAssistantRecallSubmit>(params) {
-                Ok(params) => encode(id, port.cloud_assistant_submit_with_recall(params).await),
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Assistant recall request"),
-            }
-        }
-        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_MODELS => {
-            if !is_empty_params(&params) {
-                error_response(id, error_codes::INVALID_PARAMS, "Cloud Assistant model catalog takes no selector")
-            } else {
-                encode(id, port.cloud_assistant_models().await)
-            }
-        }
-        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_MODEL => {
-            match serde_json::from_value::<harw_protocol::session_wire::CloudAssistantModelSubmitV1>(params) {
-                Ok(params) => encode(id, port.cloud_assistant_submit_model(params).await),
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Assistant model request"),
-            }
-        }
-        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SHARED => {
-            match serde_json::from_value::<harw_protocol::session_wire::CloudAssistantSharedCommandV1>(params) {
-                Ok(input) => encode(id, port.cloud_assistant_shared(input).await),
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid shared Cloud Assistant operation"),
-            }
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_REVOKE
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_WITH_RECALL
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_MODELS
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_MODEL
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SHARED => {
+            dispatch_cloud_assistant(port, &method, id, params).await
         }
         METHOD_SESSION_LIST => {
             if is_empty_params(&params) {
@@ -411,10 +459,9 @@ pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispa
                 )
             }
         }
-        METHOD_SESSION_CREATE => match decode::<CreateParams>(&id, params) {
-            Ok(params) => encode(id, port.create(params).await),
-            Err(response) => *response,
-        },
+        METHOD_SESSION_CREATE => {
+            decoded_call(id, params, |params: CreateParams| port.create(params)).await
+        }
         METHOD_SESSION_ATTACH => return attach(port, id, params).await,
         METHOD_SESSION_DETACH => return detach(port, id, params).await,
         METHOD_SESSION_HISTORY => match decode::<HistoryParams>(&id, params) {
@@ -422,258 +469,368 @@ pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispa
                 id,
                 port.history(params)
                     .await
-                    .map(|frames| HistoryResult { frames }),
+                    .map(|mut frames| {
+                        for frame in &mut frames {
+                            crate::codec::project_background_result(frame, background_results);
+                        }
+                        HistoryResult { frames }
+                    }),
             ),
             Err(response) => *response,
         },
         harw_protocol::methods::METHOD_ARCHIVE_CHECKPOINT_ISSUE => {
-            match decode::<harw_protocol::session_wire::ArchiveCheckpointIssueV1>(&id, params) {
-                Ok(params) => encode(id, port.archive_checkpoint_issue(params).await),
-                Err(response) => *response,
-            }
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::ArchiveCheckpointIssueV1| {
+                    port.archive_checkpoint_issue(params)
+                },
+            )
+            .await
         }
         harw_protocol::methods::METHOD_ARCHIVE_CHECKPOINT_DESCRIBE => {
-            match decode::<harw_protocol::session_wire::ArchiveCheckpointDescribeV1>(&id, params) {
-                Ok(params) => encode(id, port.archive_checkpoint_describe(params).await),
-                Err(response) => *response,
-            }
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::ArchiveCheckpointDescribeV1| {
+                    port.archive_checkpoint_describe(params)
+                },
+            )
+            .await
         }
         harw_protocol::methods::METHOD_ARCHIVE_CHECKPOINT_PREVIOUS => {
-            match decode::<harw_protocol::session_wire::ArchiveCheckpointPreviousV1>(&id, params) {
-                Ok(params) => encode(id, port.archive_checkpoint_previous(params).await),
-                Err(response) => *response,
-            }
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::ArchiveCheckpointPreviousV1| {
+                    port.archive_checkpoint_previous(params)
+                },
+            )
+            .await
         }
         harw_protocol::methods::METHOD_ARCHIVE_CHECKPOINT_PAGE => {
-            match decode::<harw_protocol::session_wire::ArchiveCheckpointPageV1>(&id, params) {
-                Ok(params) => encode(id, port.archive_checkpoint_page(params).await),
-                Err(response) => *response,
-            }
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::ArchiveCheckpointPageV1| {
+                    port.archive_checkpoint_page(params)
+                },
+            )
+            .await
         }
         harw_protocol::methods::METHOD_MANUAL_CLOUD_WORK => {
-            match decode::<harw_protocol::session_wire::ManualCloudWorkCommandV1>(&id, params) {
-                Ok(command) => encode(id, port.manual_cloud_work(command).await),
-                Err(response) => *response,
-            }
+            decoded_call(
+                id,
+                params,
+                |command: harw_protocol::session_wire::ManualCloudWorkCommandV1| {
+                    port.manual_cloud_work(command)
+                },
+            )
+            .await
         }
         harw_protocol::methods::METHOD_DOD_SNAPSHOT => {
-            match decode::<harw_protocol::dod::SnapshotRequest>(&id, params) {
-                Ok(request) => encode(id, port.dod_snapshot(request).await),
-                Err(response) => *response,
-            }
+            decoded_call(
+                id,
+                params,
+                |request: harw_protocol::dod::SnapshotRequest| port.dod_snapshot(request),
+            )
+            .await
         }
         harw_protocol::methods::METHOD_DOD_ASK_ANSWER => {
-            match decode::<harw_protocol::dod::AnswerRequest>(&id, params) {
-                Ok(request) => encode(id, port.dod_answer(request).await),
-                Err(response) => *response,
-            }
+            decoded_call(id, params, |request: harw_protocol::dod::AnswerRequest| {
+                port.dod_answer(request)
+            })
+            .await
         }
         harw_protocol::methods::METHOD_DOD_ASK_RECEIPT => {
-            match decode::<harw_protocol::dod::AnswerRequest>(&id, params) {
-                Ok(request) => encode(id, port.dod_answer_receipt(request).await),
-                Err(response) => *response,
-            }
+            decoded_call(id, params, |request: harw_protocol::dod::AnswerRequest| {
+                port.dod_answer_receipt(request)
+            })
+            .await
         }
-        harw_protocol::methods::METHOD_CLOUD_FILES => {
-            match serde_json::from_value(params) {
-                Ok(command) => encode(id, port.cloud_files(command).await),
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Files command"),
-            }
-        }
-        harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK => {
-            match serde_json::from_value(params) {
-                Ok(request) if !id.is_empty() && id.len() <= crate::file_chunk::MAX_ID => {
-                    match port.cloud_file_chunk(request).await {
-                        Ok(chunk) => return Dispatched::FileChunk(chunk),
-                        Err(PortError::Protocol(code)) => error_response(id, error_codes::INVALID_PARAMS, code),
-                        Err(error) => port_error(id, &error),
+        harw_protocol::methods::METHOD_CLOUD_FILES => match serde_json::from_value(params) {
+            Ok(command) => encode(id, port.cloud_files(command).await),
+            Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Files command"),
+        },
+        harw_protocol::methods::METHOD_CLOUD_FILE_CHUNK => match serde_json::from_value(params) {
+            Ok(request) if !id.is_empty() && id.len() <= crate::file_chunk::MAX_ID => {
+                match port.cloud_file_chunk(request).await {
+                    Ok(chunk) => return Dispatched::FileChunk(chunk),
+                    Err(PortError::Protocol(code)) => {
+                        error_response(id, error_codes::INVALID_PARAMS, code)
                     }
+                    Err(error) => port_error(id, &error),
                 }
-                _ => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Files pull"),
             }
-        }
+            _ => error_response(id, error_codes::INVALID_PARAMS, "invalid Cloud Files pull"),
+        },
         harw_protocol::methods::METHOD_CLOUD_LIBRARY => {
-            match decode::<harw_protocol::cloud_library::CloudLibraryCommandV1>(&id, params) {
-                Ok(command) => encode(id, port.cloud_library(command).await),
-                Err(response) => *response,
-            }
+            decoded_call(
+                id,
+                params,
+                |command: harw_protocol::cloud_library::CloudLibraryCommandV1| {
+                    port.cloud_library(command)
+                },
+            )
+            .await
         }
         harw_protocol::methods::METHOD_FORK_INCLUSIVE => {
-            match decode::<harw_protocol::session_wire::ForkInclusiveV1>(&id, params) {
-                Ok(params) => encode(id, port.fork_inclusive(params).await),
-                Err(response) => *response,
-            }
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::ForkInclusiveV1| port.fork_inclusive(params),
+            )
+            .await
         }
-        METHOD_TURN_SUBMIT => match decode::<SubmitParams>(&id, params) {
-            Ok(params) => encode(id, port.submit(params).await),
-            Err(response) => *response,
-        },
-        METHOD_TURN_INTERRUPT => match decode::<InterruptParams>(&id, params) {
-            Ok(params) => encode(id, port.interrupt(params).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_RESUME => match decode::<SessionRef>(&id, params) {
-            Ok(target) => encode(id, port.resume(target.session_id).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_CLOSE => match decode::<SessionRef>(&id, params) {
-            Ok(target) => encode(id, port.close(target.session_id).await),
-            Err(response) => *response,
-        },
-        METHOD_APPROVAL_RESP => match decode::<ApprovalRespondParams>(&id, params) {
-            Ok(params) => encode(id, port.respond(params).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_SET_MODEL => match decode::<SetModelParams>(&id, params) {
-            Ok(params) => encode(id, port.set_model(params).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_SET_MODE => match decode::<SetModeParams>(&id, params) {
-            Ok(params) => encode(id, port.set_mode(params).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_SET_EFFORT => match decode::<SetEffortParams>(&id, params) {
-            Ok(params) => encode(id, port.set_effort(params).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_PROJECTS => match decode::<ProjectsParams>(&id, null_to_object(params)) {
-            Ok(params) => encode(id, port.projects(params).await),
-            Err(response) => *response,
-        },
-        harw_protocol::methods::METHOD_FILE_BEGIN => match decode::<harw_protocol::session_wire::FileBeginParams>(&id, params) {
-            Ok(params) => encode(id, port.file_begin(params).await),
-            Err(response) => *response,
-        },
-        harw_protocol::methods::METHOD_FILE_CHUNK => match decode::<harw_protocol::session_wire::FileChunkParams>(&id, params) {
-            Ok(params) => encode(id, port.file_chunk(params).await),
-            Err(response) => *response,
-        },
-        harw_protocol::methods::METHOD_FILE_FINISH => match decode::<harw_protocol::session_wire::FileFinishParams>(&id, params) {
-            Ok(params) => encode(id, port.file_finish(params).await),
-            Err(response) => *response,
-        },
-        harw_protocol::methods::METHOD_FILE_READ => match decode::<harw_protocol::session_wire::FileReadParams>(&id, params) {
-            Ok(params) => encode(id, port.file_read(params).await),
-            Err(response) => *response,
-        },
+        METHOD_TURN_SUBMIT => {
+            decoded_call(id, params, |params: SubmitParams| port.submit(params)).await
+        }
+        harw_protocol::fleet_turn::METHOD => {
+            decoded_call(id, params, |params: harw_protocol::fleet_turn::FleetTurnRequest| {
+                port.submit_fleet_turn(params)
+            }).await
+        }
+        harw_protocol::fleet_turn::RECEIPT_METHOD => {
+            decoded_call(id, params, |prior: harw_protocol::fleet_turn::FleetTurnReceiptRef| {
+                port.fleet_turn_receipt(prior)
+            }).await
+        }
+        METHOD_TURN_INTERRUPT => {
+            decoded_call(id, params, |params: InterruptParams| port.interrupt(params)).await
+        }
+        METHOD_SESSION_RESUME => {
+            decoded_call(id, params, |target: SessionRef| {
+                port.resume(target.session_id)
+            })
+            .await
+        }
+        METHOD_SESSION_CLOSE => {
+            decoded_call(id, params, |target: SessionRef| {
+                port.close(target.session_id)
+            })
+            .await
+        }
+        METHOD_APPROVAL_RESP => {
+            decoded_call(id, params, |params: ApprovalRespondParams| {
+                port.respond(params)
+            })
+            .await
+        }
+        METHOD_SESSION_SET_MODEL => {
+            decoded_call(id, params, |params: SetModelParams| port.set_model(params)).await
+        }
+        METHOD_SESSION_SET_MODE => {
+            decoded_call(id, params, |params: SetModeParams| port.set_mode(params)).await
+        }
+        METHOD_SESSION_SET_EFFORT => {
+            decoded_call(id, params, |params: SetEffortParams| {
+                port.set_effort(params)
+            })
+            .await
+        }
+        METHOD_SESSION_PROJECTS => {
+            decoded_call(id, null_to_object(params), |params: ProjectsParams| {
+                port.projects(params)
+            })
+            .await
+        }
+        harw_protocol::methods::METHOD_FILE_BEGIN => {
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::FileBeginParams| port.file_begin(params),
+            )
+            .await
+        }
+        harw_protocol::methods::METHOD_FILE_CHUNK => {
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::FileChunkParams| port.file_chunk(params),
+            )
+            .await
+        }
+        harw_protocol::methods::METHOD_FILE_FINISH => {
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::FileFinishParams| port.file_finish(params),
+            )
+            .await
+        }
+        harw_protocol::methods::METHOD_FILE_READ => {
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::FileReadParams| port.file_read(params),
+            )
+            .await
+        }
         harw_protocol::methods::METHOD_SESSION_MEDIA_PREVIEW => {
-            match decode::<harw_protocol::session_wire::SessionMediaPreviewV1>(&id, params) {
-                Ok(params) => encode(id, port.session_media_preview(params).await),
-                Err(response) => *response,
-            }
+            decoded_call(
+                id,
+                params,
+                |params: harw_protocol::session_wire::SessionMediaPreviewV1| {
+                    port.session_media_preview(params)
+                },
+            )
+            .await
         }
-        METHOD_MEDIA_GET => match decode::<MediaGetParams>(&id, params) {
-            Ok(params) => encode(id, port.media_get(params).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_PAGE => match decode::<PageParams>(&id, null_to_object(params)) {
-            Ok(params) => encode(id, port.page(params).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_ADOPT => match decode::<SessionRef>(&id, params) {
-            Ok(target) => encode(id, port.adopt(target.session_id).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_CREATE_IN => match decode::<CreateInParams>(&id, params) {
-            Ok(params) => encode(id, port.create_in(params).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_SET_PROJECT => match decode::<SetProjectParams>(&id, params) {
-            Ok(params) => encode(id, port.set_project(params).await),
-            Err(response) => *response,
-        },
+        METHOD_MEDIA_GET => {
+            decoded_call(id, params, |params: MediaGetParams| port.media_get(params)).await
+        }
+        METHOD_SESSION_PAGE => {
+            decoded_call(id, null_to_object(params), |params: PageParams| {
+                port.page(params)
+            })
+            .await
+        }
+        METHOD_SESSION_ADOPT => {
+            decoded_call(id, params, |target: SessionRef| {
+                port.adopt(target.session_id)
+            })
+            .await
+        }
+        METHOD_SESSION_CREATE_IN => {
+            decoded_call(id, params, |params: CreateInParams| port.create_in(params)).await
+        }
+        METHOD_SESSION_SET_PROJECT => {
+            decoded_call(id, params, |params: SetProjectParams| {
+                port.set_project(params)
+            })
+            .await
+        }
         harw_protocol::methods::METHOD_SESSION_SET_EXISTING_PROJECT => {
             match serde_json::from_value::<SetProjectParams>(params) {
                 Ok(params) => encode(id, port.set_existing_project(params).await),
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid existing project assignment"),
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid existing project assignment",
+                ),
             }
         }
         harw_protocol::methods::METHOD_AUTO_TITLE_PROBE => {
             match serde_json::from_value::<harw_protocol::session_wire::AutoTitleSession>(params) {
                 Ok(scope) => encode(id, port.auto_title_probe(scope).await),
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid automatic title scope"),
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid automatic title scope",
+                ),
             }
         }
         harw_protocol::methods::METHOD_AUTO_TITLE_SEED => {
             match serde_json::from_value::<harw_protocol::session_wire::AutoTitleSession>(params) {
                 Ok(scope) => encode(id, port.auto_title_seed(scope).await),
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid automatic title scope"),
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid automatic title scope",
+                ),
             }
         }
         harw_protocol::methods::METHOD_AUTO_TITLE_PUBLISH => {
             match serde_json::from_value::<harw_protocol::session_wire::AutoTitlePublish>(params) {
                 Ok(params) => encode(id, port.auto_title_publish(params).await),
-                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid automatic title request"),
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid automatic title request",
+                ),
             }
         }
-        METHOD_SESSION_RENAME => match decode::<RenameParams>(&id, params) {
-            Ok(params) => encode(id, port.rename(params).await),
-            Err(response) => *response,
-        },
-        METHOD_SESSION_ARCHIVE => match decode::<ArchiveParams>(&id, params) {
-            Ok(params) => encode(id, port.archive(params).await),
-            Err(response) => *response,
-        },
-        METHOD_COMMANDS_LIST => match decode::<CommandsListParams>(&id, null_to_object(params)) {
-            Ok(params) => encode(id, port.commands_list(params).await),
-            Err(response) => *response,
-        },
-        METHOD_COMMAND_RUN => match decode::<CommandRunParams>(&id, params) {
-            Ok(params) => encode(id, port.command_run(params).await),
-            Err(response) => *response,
-        },
-        METHOD_CATALOG_GET => match decode::<CatalogGetParams>(&id, null_to_object(params)) {
-            Ok(params) => encode(id, port.catalog_get(params).await),
-            Err(response) => *response,
-        },
-        METHOD_CONFIG_GET => match decode::<ConfigGetParams>(&id, null_to_object(params)) {
-            Ok(params) => encode(id, port.config_get(params).await),
-            Err(response) => *response,
-        },
-        METHOD_CONFIG_SET => match decode::<ConfigSetParams>(&id, params) {
-            Ok(params) => encode(id, port.config_set(params).await),
-            Err(response) => *response,
-        },
-        METHOD_CONFIG_RESET => match decode::<ConfigResetParams>(&id, params) {
-            Ok(params) => encode(id, port.config_reset(params).await),
-            Err(response) => *response,
-        },
+        METHOD_SESSION_RENAME => {
+            decoded_call(id, params, |params: RenameParams| port.rename(params)).await
+        }
+        METHOD_SESSION_ARCHIVE => {
+            decoded_call(id, params, |params: ArchiveParams| port.archive(params)).await
+        }
+        METHOD_COMMANDS_LIST => {
+            decoded_call(id, null_to_object(params), |params: CommandsListParams| {
+                port.commands_list(params)
+            })
+            .await
+        }
+        METHOD_COMMAND_RUN => {
+            decoded_call(id, params, |params: CommandRunParams| {
+                port.command_run(params)
+            })
+            .await
+        }
+        METHOD_CATALOG_GET => {
+            decoded_call(id, null_to_object(params), |params: CatalogGetParams| {
+                port.catalog_get(params)
+            })
+            .await
+        }
+        METHOD_CONFIG_GET => {
+            decoded_call(id, null_to_object(params), |params: ConfigGetParams| {
+                port.config_get(params)
+            })
+            .await
+        }
+        METHOD_CONFIG_SET => {
+            decoded_call(id, params, |params: ConfigSetParams| {
+                port.config_set(params)
+            })
+            .await
+        }
+        METHOD_CONFIG_RESET => {
+            decoded_call(id, params, |params: ConfigResetParams| {
+                port.config_reset(params)
+            })
+            .await
+        }
         METHOD_SECRET_PUT => match decode_secret_put(&id, params) {
             Ok(params) => encode(id, port.secret_put(params).await),
             Err(response) => *response,
         },
-        METHOD_STEPUP_CONFIRM => match decode::<StepUpConfirmParams>(&id, params) {
-            Ok(params) => encode(id, port.stepup_confirm(params).await),
-            Err(response) => *response,
-        },
-        METHOD_STEPUP_CANCEL => match decode::<StepUpCancelParams>(&id, params) {
-            Ok(params) => encode(id, port.stepup_cancel(params).await),
-            Err(response) => *response,
-        },
-        METHOD_JOBS_LIST => match decode::<JobsListParams>(&id, null_to_object(params)) {
-            Ok(params) => encode(id, port.jobs_list(params).await),
-            Err(response) => *response,
-        },
-        METHOD_JOBS_GET => match decode::<JobTargetParams>(&id, params) {
-            Ok(params) => encode(id, port.jobs_get(params).await),
-            Err(response) => *response,
-        },
-        METHOD_JOBS_CANCEL => match decode::<JobTargetParams>(&id, params) {
-            Ok(params) => encode(id, port.jobs_cancel(params).await),
-            Err(response) => *response,
-        },
-        METHOD_JOBS_RETRY => match decode::<JobTargetParams>(&id, params) {
-            Ok(params) => encode(id, port.jobs_retry(params).await),
-            Err(response) => *response,
-        },
-        METHOD_AGENTS_LIST => match decode::<AgentsListParams>(&id, null_to_object(params)) {
-            Ok(params) => encode(id, port.agents_list(params).await),
-            Err(response) => *response,
-        },
-        METHOD_AGENTS_STOP => match decode::<AgentStopParams>(&id, params) {
-            Ok(params) => encode(id, port.agents_stop(params).await),
-            Err(response) => *response,
-        },
+        METHOD_STEPUP_CONFIRM => {
+            decoded_call(id, params, |params: StepUpConfirmParams| {
+                port.stepup_confirm(params)
+            })
+            .await
+        }
+        METHOD_STEPUP_CANCEL => {
+            decoded_call(id, params, |params: StepUpCancelParams| {
+                port.stepup_cancel(params)
+            })
+            .await
+        }
+        METHOD_JOBS_LIST => {
+            decoded_call(id, null_to_object(params), |params: JobsListParams| {
+                port.jobs_list(params)
+            })
+            .await
+        }
+        METHOD_JOBS_GET => {
+            decoded_call(id, params, |params: JobTargetParams| port.jobs_get(params)).await
+        }
+        METHOD_JOBS_CANCEL => {
+            decoded_call(id, params, |params: JobTargetParams| {
+                port.jobs_cancel(params)
+            })
+            .await
+        }
+        METHOD_JOBS_RETRY => {
+            decoded_call(id, params, |params: JobTargetParams| {
+                port.jobs_retry(params)
+            })
+            .await
+        }
+        METHOD_AGENTS_LIST => {
+            decoded_call(id, null_to_object(params), |params: AgentsListParams| {
+                port.agents_list(params)
+            })
+            .await
+        }
+        METHOD_AGENTS_STOP => {
+            decoded_call(id, params, |params: AgentStopParams| {
+                port.agents_stop(params)
+            })
+            .await
+        }
         _ => error_response(
             id,
             error_codes::METHOD_NOT_FOUND,
@@ -681,6 +838,152 @@ pub async fn dispatch(port: &dyn SessionPort, request: RequestEnvelope) -> Dispa
         ),
     };
     Dispatched::Response(response)
+}
+
+async fn dispatch_owner_observation(
+    port: &dyn SessionPort,
+    method: &str,
+    id: String,
+    params: Value,
+) -> ResponseEnvelope {
+    match method {
+        harw_protocol::methods::METHOD_RESERVE_OWNER_OBSERVATION => {
+            match serde_json::from_value::<SessionRef>(params) {
+                Ok(params) => encode(id, port.reserve_owner_observation(params.session_id).await),
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid observation reservation request",
+                ),
+            }
+        }
+        harw_protocol::methods::METHOD_DIRECT_OWNER_STATUS_FENCED => {
+            match serde_json::from_value::<harw_protocol::owner_placement::FencedDirectOwnerStatus>(
+                params,
+            ) {
+                Ok(params) => encode(id, port.fenced_direct_owner_status(params).await),
+                // The selectors and rejected fields are never echoed.
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid fenced owner status request",
+                ),
+            }
+        }
+        harw_protocol::methods::METHOD_DIRECT_OWNER_STATUS => {
+            match serde_json::from_value::<SessionRef>(params) {
+                Ok(params) => encode(id, port.direct_owner_status(params.session_id).await),
+                // Do not echo a rejected selector or unexpected fields.
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid owner status request",
+                ),
+            }
+        }
+        _ => error_response(
+            id,
+            error_codes::METHOD_NOT_FOUND,
+            format!("unknown method {method:?}"),
+        ),
+    }
+}
+
+async fn dispatch_cloud_assistant(
+    port: &dyn SessionPort,
+    method: &str,
+    id: String,
+    params: Value,
+) -> ResponseEnvelope {
+    match method {
+        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_STATUS
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_PROVISION
+        | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_REVOKE => {
+            if !is_empty_params(&params) {
+                error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "Cloud Assistant takes no selector",
+                )
+            } else {
+                let result = match method {
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_STATUS => {
+                        port.cloud_assistant_status().await
+                    }
+                    harw_protocol::methods::METHOD_CLOUD_ASSISTANT_PROVISION => {
+                        port.cloud_assistant_provision().await
+                    }
+                    _ => port.cloud_assistant_revoke().await,
+                };
+                encode(id, result)
+            }
+        }
+        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT => {
+            match serde_json::from_value::<harw_protocol::session_wire::CloudAssistantSubmit>(
+                params,
+            ) {
+                Ok(params) => encode(id, port.cloud_assistant_submit(params).await),
+                // Never echo invalid fields or request text in a wire error.
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Cloud Assistant message",
+                ),
+            }
+        }
+        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_WITH_RECALL => {
+            match serde_json::from_value::<harw_protocol::session_wire::CloudAssistantRecallSubmit>(
+                params,
+            ) {
+                Ok(params) => encode(id, port.cloud_assistant_submit_with_recall(params).await),
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Cloud Assistant recall request",
+                ),
+            }
+        }
+        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_MODELS => {
+            if !is_empty_params(&params) {
+                error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "Cloud Assistant model catalog takes no selector",
+                )
+            } else {
+                encode(id, port.cloud_assistant_models().await)
+            }
+        }
+        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_MODEL => {
+            match serde_json::from_value::<harw_protocol::session_wire::CloudAssistantModelSubmitV1>(
+                params,
+            ) {
+                Ok(params) => encode(id, port.cloud_assistant_submit_model(params).await),
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Cloud Assistant model request",
+                ),
+            }
+        }
+        harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SHARED => {
+            match serde_json::from_value::<harw_protocol::session_wire::CloudAssistantSharedCommandV1>(
+                params,
+            ) {
+                Ok(input) => encode(id, port.cloud_assistant_shared(input).await),
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid shared Cloud Assistant operation",
+                ),
+            }
+        }
+        _ => error_response(
+            id,
+            error_codes::METHOD_NOT_FOUND,
+            format!("unknown method {method:?}"),
+        ),
+    }
 }
 
 /// `session.attach`: on success the caller starts pumping the frame source.

@@ -198,7 +198,7 @@ impl ConfiguredObserver {
             "version": 1,
             "label": "Owner Hub managed Client",
             "server_node_id": identity.node_id.as_str(),
-            "server_public_key_hex": hex::encode(&identity.public_key),
+            "server_public_key_hex": data_encoding::HEXLOWER.encode(&identity.public_key),
             "onion": &self.client_genesis_onion,
         }).to_string()).map_err(|_| INVALID)?;
         let genesis = profile.onion().ok_or(INVALID)?;

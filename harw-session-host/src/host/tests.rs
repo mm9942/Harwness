@@ -45,6 +45,8 @@ struct FakeDriver {
     create_gate: Option<Arc<Notify>>,
     discarded: AtomicUsize,
     park: bool,
+    expire_immediately: bool,
+    approval_resumes: AtomicUsize,
     settings: std::sync::Mutex<Vec<Setting>>,
     admissions: std::sync::Mutex<Vec<crate::driver::ExecutionAdmission>>,
     /// Results returned (in order) instead of running a normal turn.
@@ -63,6 +65,8 @@ impl FakeDriver {
             create_gate: None,
             discarded: AtomicUsize::new(0),
             park: false,
+            expire_immediately: false,
+            approval_resumes: AtomicUsize::new(0),
             settings: std::sync::Mutex::new(Vec::new()),
             admissions: std::sync::Mutex::new(Vec::new()),
             failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -180,7 +184,11 @@ impl TurnDriver for FakeDriver {
                     summary: "run true".into(),
                     risk: RiskLevel::Low,
                     requested_at: now,
-                    timeout_at: ApprovalRequest::default_timeout_at(now),
+                    timeout_at: if self.expire_immediately {
+                        now
+                    } else {
+                        ApprovalRequest::default_timeout_at(now)
+                    },
                     decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
                 };
                 self.approvals.issue(&input.session_id, request.clone())?;
@@ -198,6 +206,7 @@ impl TurnDriver for FakeDriver {
         _: CancelSignal,
         _: Arc<dyn EventSink>,
     ) -> DriverFuture<'_, TurnOutcome> {
+        self.approval_resumes.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(TurnOutcome::Completed) })
     }
 
@@ -320,6 +329,161 @@ async fn wait_idle(connection: &HostConnection, session: &SessionId) -> TestResu
 }
 
 #[tokio::test]
+async fn fleet_hosted_turn_uses_the_actual_owner_pump_once() -> TestResult {
+    use std::num::NonZeroU64;
+    use std::path::PathBuf;
+
+    use harw_protocol::fleet_turn::{FEATURE, FleetTurnReceipt, FleetTurnReceiptRef, FleetTurnRequest, FleetTurnRoute, FleetWorkerPeer};
+    use harw_protocol::PortFuture;
+    use harw_types::{AuthStrength, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
+
+    use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
+    use crate::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
+
+    struct Membership(VerifiedUserMembership);
+    impl UserMembershipResolver for Membership {
+        fn resolve_current(&self, identity: &ClientIdentity) -> Result<Option<VerifiedUserMembership>, HostError> {
+            Ok(self.0.matches(identity).then(|| self.0.clone()))
+        }
+    }
+
+    type Retained = (FleetTurnReceiptRef, FleetTurnReceipt);
+    struct Authority(PathBuf);
+    struct Completion(PathBuf, FleetTurnReceiptRef);
+    fn read(path: &std::path::Path) -> Result<Option<Retained>, PortError> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| PortError::Transport(error.to_string())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(PortError::Transport(error.to_string())),
+        }
+    }
+    fn save(path: &std::path::Path, value: &Retained) -> Result<(), PortError> {
+        let bytes = serde_json::to_vec(value).map_err(|error| PortError::Transport(error.to_string()))?;
+        std::fs::write(path, bytes).map_err(|error| PortError::Transport(error.to_string()))
+    }
+    impl FleetTurnAuthority for Authority {
+        fn accept<'a>(&'a self, _: VerifiedUserMembership, request: &'a FleetTurnRequest, current: FleetTurnCurrent)
+            -> PortFuture<'a, FleetTurnAdmission>
+        {
+            Box::pin(async move {
+                let original = request.receipt_ref().ok_or_else(|| PortError::Denied("input".into()))?;
+                if !current() { return Err(PortError::Revoked); }
+                if let Some((accepted, receipt)) = read(&self.0)? {
+                    return if accepted == original {
+                        Ok(FleetTurnAdmission::Existing(receipt))
+                    } else { Err(PortError::Denied("operation input changed".into())) };
+                }
+                save(&self.0, &(original.clone(), FleetTurnReceipt::OutcomeUnknown))?;
+                Ok(FleetTurnAdmission::Fresh(Box::new(Completion(self.0.clone(), original))))
+            })
+        }
+        fn read_receipt<'a>(&'a self, _: VerifiedUserMembership, prior: &'a FleetTurnReceiptRef,
+            current: FleetTurnCurrent) -> PortFuture<'a, Option<FleetTurnReceipt>> {
+            Box::pin(async move {
+                if !current() { return Err(PortError::Revoked); }
+                Ok(read(&self.0)?.filter(|(stored, _)| stored == prior).map(|(_, receipt)| receipt))
+            })
+        }
+    }
+    impl FleetTurnCompletion for Completion {
+        fn can_submit(&self) -> bool { true }
+        fn record(self: Box<Self>, result: SubmitResult) -> PortFuture<'static, FleetTurnReceipt> {
+            Box::pin(async move {
+                let receipt = FleetTurnReceipt::Recorded(result);
+                save(&self.0, &(self.1, receipt.clone()))?;
+                Ok(receipt)
+            })
+        }
+    }
+
+    let fx = fixture()?;
+    let tenant = TenantId::try_from_str("fleet-tenant")?;
+    let origin = connect(&fx.host, scoped(41, PermissionTier::Operator, &tenant)).await?;
+    let session = origin.create(CreateParams::default()).await?.session_id;
+    let member = VerifiedUserMembership {
+        user_id: "enrolled-fleet-client".into(), tenant: tenant.clone(),
+        device: DeviceId::try_from_str("fleet-client")?, node: NodeId::try_from_str("fleet-client-node")?,
+        key_fingerprint: [17; 32], issued_revision: 3,
+    };
+    fx.host.install_user_memberships(Arc::new(Membership(member.clone())))?;
+    let one = NonZeroU64::MIN;
+    let owner = FleetTurnOwner {
+        fleet: "fleet".into(), tenant: tenant.as_str().into(),
+        worker: FleetWorkerPeer { node: "owner".into(), fingerprint: [41; 32], onion: "control.onion:443".into() },
+        worker_epoch: one, instance: "owner-fixture".into(), onion: "session.onion:443".into(),
+    };
+    let receipt_file = fx._dir.path().join("fleet-turn-receipt.json");
+    fx.host.install_fleet_turns(owner.clone(), Arc::new(Authority(receipt_file.clone())))?;
+    assert_eq!(fx.host.fleet_turn_owner(tenant.as_str(), &session)?.0, owner);
+    let hello = || HelloParams {
+        client_label: "fleet client".into(), wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+        features: vec![FEATURE.into()], requested_caps: None,
+    };
+    let mut identity = scoped(42, PermissionTier::Operator, &tenant);
+    identity.principal = Principal::trusted_ingress(PrincipalKind::Human, "device:fleet-client", IngressSurface::Gateway, PermissionTier::Operator);
+    identity.zone = TrustZone::Remote;
+    identity.strength = AuthStrength::MutualTls;
+    identity.device = Some(member.device.clone());
+    identity.authenticated_node = Some(member.node.clone());
+    identity.authenticated_key_fingerprint = Some(member.key_fingerprint);
+    let plain = fx.host.connect(identity.clone())?;
+    assert!(!plain.hello(hello()).await?.features.iter().any(|name| name == FEATURE));
+    drop(plain);
+    let mut client = fx.host.connect(identity.clone())?;
+    // Test only: inject the inlet decision normally derived from a sealed
+    // Onion stream and TLS witness in harw-node-listener.
+    client.fleet_turn_onion = Some(owner.onion.clone());
+    client.bind_transport_admission(Arc::new(|| true));
+    assert!(client.hello(hello()).await?.features.iter().any(|name| name == FEATURE));
+    let (_, mut frames) = client.attach(attach(&session, None)).await?;
+    let request = FleetTurnRequest {
+        route: FleetTurnRoute {
+            fleet: owner.fleet.clone(), tenant: owner.tenant.clone(), worker: owner.worker.clone(), worker_epoch: one,
+            session: session.clone(), instance: owner.instance.clone(), owner_epoch: NonZeroU64::new(fx.host.epoch()).ok_or("host epoch")?,
+            generation: one, onion: owner.onion.clone(),
+        },
+        id: "preserved-id".into(), text: "actual fleet workload".into(), expect_head: Cursor::start(0),
+    };
+    let mut wrong = request.clone();
+    wrong.route.instance = "other-owner".into();
+    assert!(matches!(client.submit_fleet_turn(wrong).await, Err(PortError::Denied(_))));
+    let accepted = client.submit_fleet_turn(request.clone()).await?;
+    assert_eq!(accepted, FleetTurnReceipt::Recorded(SubmitResult::Accepted { position: 0 }));
+    assert_eq!(client.submit_fleet_turn(request.clone()).await?, accepted);
+    wait_for(&mut frames, |frame| matches!(
+        frame, SessionFrame::Turn(TurnEvent::AssistantDelta { text, .. }) if text == "echo actual fleet workload"
+    )).await?;
+    wait_idle(&client, &session).await?;
+    assert_eq!(fx.driver.turns.load(Ordering::SeqCst), 1);
+    let prior = request.receipt_ref().ok_or("preserved receipt reference")?;
+    drop(frames);
+    drop(client);
+    drop(origin);
+    drop(fx.host);
+    let restarted = SessionHost::open(
+        HostConfig::new(fx._dir.path().to_path_buf()), fx.driver.clone(),
+        fx.driver.transcripts.clone(), fx.driver.approvals.clone(),
+    )?;
+    assert_ne!(restarted.epoch(), request.route.owner_epoch.get());
+    restarted.install_user_memberships(Arc::new(Membership(member.clone())))?;
+    restarted.install_fleet_turns(owner.clone(), Arc::new(Authority(receipt_file)))?;
+    identity.connection = crate::ConnectionId::next();
+    let mut reconnected = restarted.connect(identity)?;
+    reconnected.fleet_turn_onion = Some(owner.onion);
+    reconnected.bind_transport_admission(Arc::new(|| true));
+    assert!(reconnected.hello(hello()).await?.features.iter().any(|name| name == FEATURE));
+    assert!(matches!(reconnected.submit_fleet_turn(request).await, Err(PortError::Denied(_))));
+    assert_eq!(reconnected.fleet_turn_receipt(prior.clone()).await?, accepted);
+    let mut changed = prior.clone();
+    changed.digest[0] ^= 1;
+    assert!(matches!(reconnected.fleet_turn_receipt(changed).await, Err(PortError::NotFound)));
+    assert_eq!(fx.driver.turns.load(Ordering::SeqCst), 1);
+    restarted.revoke_device(&member.device);
+    assert!(matches!(reconnected.fleet_turn_receipt(prior).await, Err(PortError::Revoked)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn calls_before_hello_are_denied() -> TestResult {
     let fx = fixture()?;
     let connection = fx.host.connect(local(1, PermissionTier::Owner))?;
@@ -366,6 +530,39 @@ async fn requested_caps_only_narrow() -> TestResult {
         owner.create(CreateParams::default()).await,
         Err(PortError::Denied(_))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_results_feature_requires_offer_and_observe() -> TestResult {
+    use harw_protocol::session_wire::features::BACKGROUND_RESULTS_V1;
+
+    let fx = fixture()?;
+    for (connection_id, offer, caps, expected) in [
+        (1, false, ClientCaps::OBSERVE, false),
+        (2, true, ClientCaps::NONE, false),
+        (3, true, ClientCaps::OBSERVE, true),
+    ] {
+        let connection = fx.host.connect(local(connection_id, PermissionTier::Observer))?;
+        let features = if offer {
+            vec![BACKGROUND_RESULTS_V1.to_owned()]
+        } else {
+            Vec::new()
+        };
+        let ack = connection
+            .hello(HelloParams {
+                client_label: "background result reader".into(),
+                wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+                features,
+                requested_caps: Some(caps),
+            })
+            .await?;
+        assert_eq!(ack.granted, caps);
+        assert_eq!(
+            ack.features.iter().any(|name| name == BACKGROUND_RESULTS_V1),
+            expected,
+        );
+    }
     Ok(())
 }
 
@@ -566,6 +763,36 @@ async fn approval_race_has_one_winner_and_actor_is_server_derived() -> TestResul
         matches!(resolved.frame, SessionFrame::ApprovalResolved { by, .. } if by.starts_with("operator:uid:"))
     );
     wait_idle(&first, &session).await?;
+    assert_eq!(fx.driver.approval_resumes.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_parked_approval_resumes_once_and_rejects_late_answers() -> TestResult {
+    let fx = fixture_with(|driver| {
+        driver.park = true;
+        driver.expire_immediately = true;
+    })?;
+    let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+    let session = client.create(CreateParams::default()).await?.session_id;
+    let (_, mut frames) = client.attach(attach(&session, None)).await?;
+    client.submit(submit(&session, "approval", "expired-approval", Cursor::default())).await?;
+    let frame = wait_for(&mut frames, |frame| matches!(frame, SessionFrame::ApprovalRequested(_))).await?;
+    let SessionFrame::ApprovalRequested(request) = frame.frame else {
+        return Err("expected approval".into());
+    };
+    let late = ApprovalRespondParams {
+        request_id: request.id.clone(),
+        decision: ReviewDecision::Approved,
+        reason: None,
+    };
+    let frame = wait_for(&mut frames, |frame| matches!(frame, SessionFrame::ApprovalResolved { .. })).await?;
+    assert!(matches!(frame.frame, SessionFrame::ApprovalResolved {
+        request_id, decision: ReviewDecision::Rejected, by,
+    } if request_id == request.id && by == "approval timeout"));
+    wait_idle(&client, &session).await?;
+    assert_eq!(client.respond(late).await?, RespondResult::Expired);
+    assert_eq!(fx.driver.approval_resumes.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
@@ -1621,5 +1848,219 @@ async fn session_file_requires_steering_and_a_canonical_message_in_the_reader_se
     assert!(old.file_read(wanted.clone()).await.is_err());
     assert!(foreign.file_read(wanted.clone()).await.is_err());
     assert!(observer.file_read(FileReadParams { session_id: different, ..wanted }).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers() -> TestResult {
+    use harw_protocol::{dod, session_wire::features};
+    use harw_types::{AuthStrength, FindingId, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
+    use std::sync::atomic::AtomicBool;
+
+    let fx = fixture()?;
+    let source_current = Arc::new(AtomicBool::new(false));
+    let key = [0x12; 32];
+    let grant_text = format!("tenant-a phone-a node-a {}", "12".repeat(32));
+    let read = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("read grant")?;
+    let answer = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("answer grant")?;
+    let actor = answer.answer_actor();
+    let epoch = FindingId::new().to_string();
+    let request_id = FindingId::new().to_string();
+    let receipt = dod::AnswerReceipt {
+        request: dod::AnswerRequest {
+            request_id: request_id.clone(),
+            ticket: dod::QuestionTicket {
+                owner_epoch: epoch.clone(), finding_id: FindingId::new().to_string(),
+                record_digest: "ab".repeat(32), revision: 1,
+            },
+            answer: dod::TriageAnswer::AllowCurrent,
+        },
+        accepted_unix: 1,
+        disposition: dod::AnswerDisposition::SkippedCurrentTriage,
+    };
+    let reader = {
+        let source_current = Arc::clone(&source_current);
+        let actor = actor.clone();
+        Arc::new(move |request: dod::SnapshotRequest, options: crate::dod_read::DodReadOptions| {
+            let current = source_current.load(Ordering::Acquire);
+            let receipt = (request.receipt_request_id.as_ref() == Some(&receipt.request.request_id)
+                && options.actor.as_ref() == Some(&actor)).then(|| receipt.clone());
+            Ok(dod::Snapshot {
+                as_of_unix: 2, source: dod::ExportSource::System, installed: true,
+                warden: dod::WardenState::Unknown, health: dod::ReadState::Missing,
+                health_written_unix: None, health_stale: None, sensors: Vec::new(), sensors_truncated: false, probes: None, coverage: None,
+                findings_state: dod::ReadState::Missing, findings_complete: false, verified_empty: false,
+                defense_audit: None, defense_audit_unreadable: false,
+                owner_status: Some(if current { "source current" } else { "source unavailable" }.into()),
+                findings: Vec::new(), verdicts: None, feed_head: None, feed: None,
+                inbox: request.include_inbox.then(|| dod::InboxPage {
+                    owner_epoch: epoch.clone(), source_current: current, coverage_gap: false,
+                    skipped_unattributed: 0, queued: 0, in_flight: 0, pending_total: 0,
+                    as_of_unix: 2, questions: Vec::new(), recent_answers: Vec::new(),
+                    journal: None, question_next: None, question_gap: false, receipt,
+                    answer_scope: None, terminal_committed: None, terminal: Vec::new(),
+                }),
+            })
+        })
+    };
+    let answer_provider: crate::dod_read::DodAnswerProvider = Arc::new(|_, _, _|
+        Err(PortError::Denied("verified source unavailable".into())));
+    fx.host.install_dod_owner(read, reader, true, Some((answer, answer_provider)))?;
+    let mut identity = scoped(912, PermissionTier::Owner, &TenantId::try_from_str("tenant-a")?);
+    identity.principal = Principal::trusted_ingress(PrincipalKind::Human, "device:phone-a", IngressSurface::Gateway, PermissionTier::Owner);
+    identity.device = Some(DeviceId::try_from_str("phone-a")?);
+    identity.authenticated_node = Some(NodeId::try_from_str("node-a")?);
+    identity.authenticated_key_fingerprint = Some(key);
+    identity.zone = TrustZone::Remote;
+    identity.strength = AuthStrength::MutualTls;
+    let mut connection = fx.host.connect(identity)?;
+    // The pinned Onion witness supplies this current-identity guard after admission.
+    connection.dod_read_current = Some(Arc::new(|| true));
+    let requested = [features::DOD_READ_V1, features::DOD_INBOX_V1, features::DOD_INBOX_PAGES_V1, features::DOD_ANSWER_V1];
+    let hello = connection.hello(HelloParams {
+        client_label: "dod-source-recovery".into(), wire_minor: dod::WIRE_MINOR,
+        features: requested.iter().map(|name| (*name).to_owned()).collect(), requested_caps: None,
+    }).await?;
+    assert!(requested.iter().all(|feature| hello.features.iter().any(|name| name == feature)));
+    let query = dod::SnapshotRequest { include_inbox: true, receipt_request_id: Some(request_id.clone()), ..dod::SnapshotRequest::default() };
+    let stale = connection.dod_snapshot(query).await?.inbox.ok_or("stale inbox")?;
+    assert!(!stale.source_current);
+    assert_eq!(stale.answer_scope.as_deref(), Some(actor.as_str()));
+    assert_eq!(stale.receipt.as_ref().map(|row| row.request.request_id.as_str()), Some(request_id.as_str()));
+    source_current.store(true, Ordering::Release);
+    let recovered = connection.dod_snapshot(dod::SnapshotRequest { include_inbox: true, ..dod::SnapshotRequest::default() }).await?
+        .inbox.ok_or("recovered inbox")?;
+    assert!(recovered.source_current);
+    assert_eq!(recovered.answer_scope.as_deref(), Some(actor.as_str()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dod_decision_orders_revocation_without_discarding_committed_receipt() -> TestResult {
+    use harw_protocol::{dod, session_wire::features};
+    use harw_types::{AuthStrength, FindingId, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
+    use std::sync::Mutex;
+
+    for decision_first in [false, true] {
+        let fx = fixture()?;
+        let decision_dir = tempfile::tempdir()?;
+        let decision = decision_dir.path().join("decision");
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let entered = Mutex::new(Some(entered));
+        let (resume, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let receipt = dod::AnswerReceipt {
+            request: dod::AnswerRequest {
+                request_id: FindingId::new().to_string(),
+                ticket: dod::QuestionTicket {
+                    owner_epoch: FindingId::new().to_string(),
+                    finding_id: FindingId::new().to_string(),
+                    record_digest: "ab".repeat(32),
+                    revision: 1,
+                },
+                answer: dod::TriageAnswer::AllowCurrent,
+            },
+            accepted_unix: 1,
+            disposition: dod::AnswerDisposition::SkippedCurrentTriage,
+        };
+        let answer: crate::dod_read::DodAnswerProvider = {
+            let path = decision.clone();
+            let receipt = receipt.clone();
+            Arc::new(move |_, _, authority| {
+                let decide = || authority.decide(&mut || {
+                    harw_fsutil::write_atomic(&path, b"authorized", harw_fsutil::AtomicWriteOptions::private())
+                        .map_err(|error| PortError::Busy(error.to_string()))
+                });
+                if decision_first { decide()?; }
+                let sender = entered.lock().unwrap().take().unwrap();
+                let _ = sender.send(());
+                resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(2))
+                    .map_err(|error| PortError::Busy(error.to_string()))?;
+                if !decision_first { decide()?; }
+                Ok(receipt.clone())
+            })
+        };
+        let grant = || crate::dod_read::DodReadGrant::parse(
+            &format!("tenant-a phone-a node-a {}", "12".repeat(32))
+        ).ok_or("answer grant");
+        fx.host.install_dod_owner(
+            grant()?,
+            Arc::new(|_, _| Err(PortError::Denied("unused read fixture".into()))),
+            true,
+            Some((grant()?, answer)),
+        )?;
+        let device = DeviceId::try_from_str("phone-a")?;
+        let mut identity = scoped(912, PermissionTier::Owner, &TenantId::try_from_str("tenant-a")?);
+        identity.principal = Principal::trusted_ingress(PrincipalKind::Human, "device:phone-a", IngressSurface::Gateway, PermissionTier::Owner);
+        identity.device = Some(device.clone());
+        identity.authenticated_node = Some(NodeId::try_from_str("node-a")?);
+        identity.authenticated_key_fingerprint = Some([0x12; 32]);
+        identity.zone = TrustZone::Remote;
+        identity.strength = AuthStrength::MutualTls;
+        let mut connection = fx.host.connect(identity)?;
+        connection.dod_read_current = Some(Arc::new(|| true));
+        connection.dod_policy_gate = Some(Arc::new(|write| write()));
+        connection.bind_dod_carrier(Arc::new(|write| write()));
+        connection.hello(HelloParams {
+            client_label: "dod-decision-revocation".into(),
+            wire_minor: dod::WIRE_MINOR,
+            features: [
+                features::DOD_READ_V1, features::DOD_INBOX_V1,
+                features::DOD_INBOX_PAGES_V1, features::DOD_ANSWER_V1,
+            ].into_iter().map(str::to_owned).collect(),
+            requested_caps: None,
+        }).await?;
+
+        let mut answer = connection.dod_answer(receipt.request.clone());
+        tokio::select! {
+            entered = entered_rx => entered?,
+            result = &mut answer => return Err(format!("answer completed before revocation: {result:?}").into()),
+        }
+        fx.host.revoke_device(&device);
+        resume.send(())?;
+        let result = answer.await;
+        if decision_first {
+            assert_eq!(std::fs::read(&decision)?, b"authorized");
+            assert_eq!(result?, receipt);
+        } else {
+            assert!(matches!(result, Err(PortError::Revoked)));
+            assert!(!decision.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn human_effect_orders_host_drain_and_refuses_following_effects() -> TestResult {
+    use std::sync::{TryLockError, mpsc};
+
+    let fx = fixture()?;
+    let identity = local(1000, PermissionTier::Owner);
+    let host = &fx.host;
+    let timeout = Duration::from_secs(2);
+    std::thread::scope(|threads| {
+        let (paused, pause_seen) = mpsc::channel();
+        let (resume, decision_released) = mpsc::channel();
+        let acting = identity.clone();
+        let effect = threads.spawn(move || host.with_current_human(&acting, || {
+            paused.send(()).expect("effect reached its final gate");
+            decision_released.recv_timeout(timeout).expect("test released effect");
+        }));
+        pause_seen.recv_timeout(timeout).expect("effect paused");
+        assert!(matches!(host.inner.human_decision.try_lock(), Err(TryLockError::WouldBlock)));
+
+        let (draining, drain_started) = mpsc::channel();
+        let drain = threads.spawn(move || {
+            draining.send(()).expect("drain thread reached its operation");
+            host.drain(0);
+        });
+        drain_started.recv_timeout(timeout).expect("drain started");
+        assert!(!host.is_draining());
+        resume.send(()).expect("effect still paused");
+        assert_eq!(effect.join().expect("effect thread"), Some(()));
+        drain.join().expect("drain thread");
+        assert!(host.is_draining());
+        assert_eq!(host.with_current_human(&identity, || ()), None);
+    });
     Ok(())
 }

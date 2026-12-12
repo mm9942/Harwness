@@ -103,7 +103,7 @@ pub(super) struct BusyDispatch {
     /// Command-Adapter der Sitzung.
     pub(super) adapters: Arc<[CommandAdapter]>,
     /// Authority-Boundary.
-    pub(super) sandbox: SandboxSpec,
+    pub(super) sandbox: Option<SandboxSpec>,
     /// Sitzung.
     pub(super) session_id: SessionId,
     /// Nur Tests: Dispatch ohne Montage mit Operator-Stufe und Diensten um
@@ -115,6 +115,7 @@ pub(super) struct BusyDispatch {
 impl BusyDispatch {
     /// Führt eine `/command`-Zeile aus und liefert ihren Anzeigetext.
     async fn command_text(&self, raw: &str) -> Result<OpOutput, String> {
+        let sandbox = self.sandbox.as_ref().ok_or("local workspace authority is unavailable")?;
         #[cfg(test)]
         {
             if let (None, Some(controller)) = (&self.runtime, &self.test_controller) {
@@ -122,7 +123,7 @@ impl BusyDispatch {
                 return crate::command_data::execute_command_with_data_for(
                     self.language,
                     &self.adapters,
-                    &self.sandbox,
+                    sandbox,
                     &self.session_id,
                     PermissionTier::Operator,
                     raw,
@@ -139,7 +140,7 @@ impl BusyDispatch {
             self.language,
             self.runtime.as_ref(),
             &self.adapters,
-            &self.sandbox,
+            sandbox,
             &self.session_id,
             raw,
         )
@@ -148,6 +149,7 @@ impl BusyDispatch {
 
     /// Führt eine `/command`-Zeile als Datenabruf aus.
     async fn fetch(&self, raw: &str) -> Result<OpOutput, String> {
+        let sandbox = self.sandbox.as_ref().ok_or("local workspace authority is unavailable")?;
         #[cfg(test)]
         {
             if let (None, Some(controller)) = (&self.runtime, &self.test_controller) {
@@ -155,7 +157,7 @@ impl BusyDispatch {
                 return crate::command_data::execute_command_with_data_for(
                     self.language,
                     &self.adapters,
-                    &self.sandbox,
+                    sandbox,
                     &self.session_id,
                     PermissionTier::Operator,
                     raw,
@@ -172,7 +174,7 @@ impl BusyDispatch {
             self.language,
             self.runtime.as_ref(),
             &self.adapters,
-            &self.sandbox,
+            sandbox,
             &self.session_id,
             raw,
         )

@@ -8,8 +8,8 @@ use harw_session_remote::rollover::{MountedRollover, RolloverError};
 use harw_session_remote::terminal::{OpenIntent, TerminalConnection, TerminalError};
 use harw_session_remote::ConnectCancellation;
 use harw_terminal::{
-    TerminalAccess, TerminalGrant, TerminalGrantTable, TerminalIdentity, TerminalProfile,
-    TerminalService, TerminalServiceConfig,
+    TerminalAccess, TerminalDirectoryIdentity, TerminalGrant, TerminalGrantTable, TerminalIdentity,
+    TerminalProfile, TerminalService, TerminalServiceConfig,
 };
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -58,6 +58,7 @@ impl Launcher {
         let broker = TerminalService::start(TerminalServiceConfig {
             node,
             state_dir: state_dir.canonicalize()?,
+            state_dir_identity: TerminalDirectoryIdentity::from_fd(std::fs::File::open(state_dir)?)?,
             profiles: vec![TerminalProfile {
                 id: PROFILE.into(),
                 account: ACCOUNT.into(),

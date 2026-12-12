@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use harw_session_remote::{ConnectCancellation, operator_command as remote};
+use harw_session_remote::{
+    ConnectCancellation, operator_command as remote, rollover::MountedRollover,
+};
 
 use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
 
@@ -16,6 +18,7 @@ pub(crate) use receipt::ReceiptSource;
 pub struct OperatorCommandClient {
     context: NodeContext,
     profile: ConnectionProfile,
+    managed: Option<Arc<MountedRollover>>,
     scope: Arc<ReceiptSource>,
 }
 
@@ -28,8 +31,22 @@ impl OperatorCommandClient {
         Self {
             context,
             profile,
+            managed: None,
             scope: Arc::new(source),
         }
+    }
+
+    /// Select an explicitly enrolled rollover owner for this exact remote and caller.
+    #[doc(hidden)]
+    pub fn with_managed_rollover(mut self, owner: Arc<MountedRollover>) -> crate::Result<Self> {
+        if !owner.matches_profile(&self.profile.0)
+            || !owner.matches_recipient(self.context.rollover_identity())
+            || self.managed.as_ref().is_some_and(|current| !Arc::ptr_eq(current, &owner))
+        {
+            return Err(crate::SdkError::from_rollover(crate::RolloverError::Scope));
+        }
+        self.managed = Some(owner);
+        Ok(self)
     }
 
     /// The exact node selected for all commands through this client.
@@ -56,12 +73,60 @@ impl OperatorCommandClient {
     /// Connect to the independently granted command capability on a dedicated circuit.
     /// A connection performs one submit, status, or cancel operation.
     pub async fn connect(&self) -> crate::Result<OperatorCommandConnection> {
-        let connector = self.context.onion_connector().await?;
         let cancellation = ConnectCancellation::new();
+        if self.managed.is_some() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+            return Box::pin(self.connect_managed_before(deadline, &cancellation)).await;
+        }
+        let connector = self.context.onion_connector().await?;
         let connection =
             Box::pin(connector.connect_operator_command(&self.profile.0, &cancellation))
                 .await
                 .map_err(RemoteConnectError::from_remote)?;
+        Ok(self.connection(connection))
+    }
+
+    /// Connect through the explicitly mounted owner within the platform's
+    /// existing absolute deadline and visit cancellation.
+    #[doc(hidden)]
+    pub async fn connect_managed_before(
+        &self,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<OperatorCommandConnection> {
+        let owner = self
+            .managed
+            .as_ref()
+            .ok_or_else(|| crate::SdkError::from_rollover(crate::RolloverError::Scope))?;
+        Box::pin(owner.synchronize_channel_before(deadline, cancellation))
+            .await
+            .map_err(crate::SdkError::from_rollover)?;
+        let connection = Box::pin(owner.connect_operator_command(deadline, cancellation))
+            .await
+            .map_err(crate::SdkError::from_rollover)?;
+        Ok(self.connection(connection))
+    }
+
+    /// Internal platform composition using a command-isolated stream from the
+    /// platform's existing Tor owner. The stream still passes locator matching,
+    /// pinned mutual authentication and command negotiation.
+    #[cfg(feature = "operator-command-shared-carrier")]
+    #[doc(hidden)]
+    pub async fn connect_over(
+        &self,
+        stream: harw_onion::DialedOperatorCommandOnionStream,
+        transport: &harw_node_transport::ClientOptions,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<OperatorCommandConnection> {
+        if self.managed.is_some() {
+            return Err(crate::SdkError::from_rollover(crate::RolloverError::Scope));
+        }
+        let (local, verifier) = self.context.shared_carrier_identity();
+        let connection = harw_session_remote::connect_operator_command_over(
+            stream, &self.profile.0, local, verifier, transport, cancellation,
+        )
+        .await
+        .map_err(RemoteConnectError::from_remote)?;
         Ok(self.connection(connection))
     }
 
@@ -74,6 +139,7 @@ impl OperatorCommandClient {
             .collect();
         OperatorCommandConnection {
             connection,
+            _rollover: self.managed.clone(),
             profiles,
             scope: Arc::clone(&self.scope),
         }
@@ -381,11 +447,35 @@ impl OperatorCommandError {
 /// One dedicated command socket. Acknowledged stream output is scoped to it.
 pub struct OperatorCommandConnection {
     connection: remote::Connection,
+    _rollover: Option<Arc<MountedRollover>>,
     profiles: Vec<OperatorCommandProfile>,
     scope: Arc<ReceiptSource>,
 }
 
 impl OperatorCommandConnection {
+
+    #[cfg(all(unix, feature = "fleet"))]
+    pub(crate) async fn fleet_offer(
+        &mut self,
+        profile: &str,
+        id: String,
+    ) -> Result<(harw_protocol::fleet_process::ProcessOffer, OperatorCommandReceipt), OperatorCommandError> {
+        let offer = self.connection.prepare_fleet_process(profile, id).await
+            .map_err(OperatorCommandError::from_remote)?;
+        let receipt = OperatorCommandReceipt::new(offer.placement.receipt.clone(), self.scope.clone());
+        Ok((offer, receipt))
+    }
+
+    #[cfg(all(unix, feature = "fleet"))]
+    pub(crate) async fn fleet_commit(
+        &mut self,
+        offer: &harw_protocol::fleet_process::ProcessOffer,
+    ) -> Result<OperatorCommandStatus, OperatorCommandError> {
+        let status = self.connection.commit_fleet_process(offer).await
+            .map_err(OperatorCommandError::from_remote)?;
+        Ok(OperatorCommandStatus::from_remote(status, &self.scope))
+    }
+
     /// The authenticated node ID.
     #[must_use]
     pub fn node_id(&self) -> &str {
@@ -514,6 +604,21 @@ mod tests {
             .expect("command client for a pinned source")
     }
 
+    #[tokio::test]
+    async fn managed_command_entry_cannot_downgrade_to_the_ordinary_profile() {
+        let ordinary = client(&target("server-a", "11", 443), "caller-a", 4);
+        let result = ordinary
+            .connect_managed_before(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                &ConnectCancellation::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::SdkError::Rollover(crate::RolloverFailure::Scope))
+        ));
+    }
+
     #[test]
     fn restored_receipt_survives_locator_rotation_but_not_alias_repoint_or_credential_change() {
         let original = client(&target("server-a", "11", 443), "caller-a", 4);
@@ -537,6 +642,28 @@ mod tests {
                 changed.validate_receipt(&receipt),
                 Err(OperatorCommandError::ForeignSource)
             );
+        }
+    }
+
+    #[cfg(feature = "operator-command-shared-carrier")]
+    #[test]
+    fn shared_carrier_context_rejects_an_unpinned_descriptor_before_signing() {
+        let trusted = target("server-a", "11", 443);
+        let local = crate::NodeCredentials::new("caller-a", vec![4; 1952], OfflineSigner)
+            .expect("valid test credential")
+            .0;
+        let context = NodeContext::from_transport_node(local, std::slice::from_ref(&trusted))
+            .expect("trusted source");
+        assert!(context.operator_commands(&trusted).is_ok());
+        for (foreign, kind) in [
+            (target("server-a", "22", 443), crate::RemoteConnectErrorKind::PinMismatch),
+            (target("server-b", "11", 443), crate::RemoteConnectErrorKind::UnknownPeer),
+        ] {
+            assert!(matches!(
+                context.operator_commands(&foreign),
+                Err(crate::SdkError::RemoteConnect(error))
+                    if error.kind() == kind
+            ));
         }
     }
 

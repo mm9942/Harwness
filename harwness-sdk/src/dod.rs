@@ -5,16 +5,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use harw_protocol::channel::ClientChannel;
-use harw_protocol::dod as wire;
+use harw_protocol::{channel::ClientChannel, dod as wire};
 use harw_protocol::session_wire::features;
 use harw_protocol::{ClientCaps, PortError, PortFuture, SessionPort};
-use harw_session_remote::{
-    ConnectCancellation, ConnectFailureKind, ConnectOptions, ConnectionProfile, OnionConnector,
-    RemotePort,
-    rollover::{MountedRollover, RolloverError},
-};
+#[cfg(feature = "dod-shared-carrier")]
+use harw_session_remote::OnionConnector;
+use harw_session_remote::{ConnectCancellation, ConnectOptions, RemotePort, rollover::MountedRollover};
 use tokio::sync::Mutex;
+
+use crate::{ConnectionProfile, NodeContext, RolloverError};
 
 mod types;
 pub use types::*;
@@ -26,6 +25,7 @@ const MAX_VIEW_AGE: Duration = Duration::from_secs(30);
 const FEATURES: &[&str] = &[
     features::DOD_READ_V1,
     features::DOD_INBOX_V1,
+    features::DOD_INBOX_PAGES_V1,
     features::DOD_ANSWER_V1,
     features::DOD_ANSWER_RECEIPT_V1,
     features::DOD_VERDICTS_V1,
@@ -36,47 +36,86 @@ const FEATURES: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DodSourceIdentity(harw_types::SessionId);
 
-enum DodCarrier {
+enum Carrier {
+    Context(NodeContext),
+    #[cfg(feature = "dod-shared-carrier")]
     Pinned(OnionConnector),
     Managed(Arc<MountedRollover>),
+}
+
+struct DodSocket {
+    port: RemotePort,
+    isolated: bool,
+}
+
+impl std::ops::Deref for DodSocket {
+    type Target = RemotePort;
+
+    fn deref(&self) -> &RemotePort {
+        &self.port
+    }
+}
+
+impl Drop for DodSocket {
+    fn drop(&mut self) {
+        if self.isolated {
+            self.port.connection().abort_transport();
+        }
+    }
 }
 
 /// Independent observe-only DoD connections to one enrolled, pinned source.
 pub struct DodClient {
     profile: ConnectionProfile,
-    carrier: DodCarrier,
-    recipient: String,
+    carrier: Carrier,
+    caller: String,
     visit: DodSourceIdentity,
     stop: ConnectCancellation,
     active: Mutex<()>,
 }
 
 impl DodClient {
-    /// Internal desktop composition from the exact profile and its authenticated caller.
-    #[doc(hidden)]
-    pub fn from_pinned_connector(profile: ConnectionProfile, connector: OnionConnector) -> Self {
-        let recipient = connector.caller_key_digest().to_string();
-        Self::new(profile, DodCarrier::Pinned(connector), recipient)
+    pub(crate) fn new(profile: ConnectionProfile, context: NodeContext) -> Self {
+        let caller = harw_types::ContentDigest::of(&context.rollover_identity().public_key);
+        Self::with_carrier(profile, Carrier::Context(context), caller)
     }
 
-    /// Internal desktop composition from the exact profile and mounted receipt authority.
+    /// Internal desktop composition with the actual retained authenticated
+    /// connector of a pinned enrollment. This still dials and negotiates DoD
+    /// independently through that connector's own signer and trust store.
+    #[cfg(feature = "dod-shared-carrier")]
     #[doc(hidden)]
+    pub fn from_pinned_connector(
+        profile: impl Into<ConnectionProfile>,
+        connector: OnionConnector,
+    ) -> Self {
+        let caller = connector.caller_key_digest();
+        Self::with_carrier(profile.into(), Carrier::Pinned(connector), caller)
+    }
+
+    /// Use the exact managed journal while preserving DoD's enrolled source
+    /// and original request IDs for receipt reconciliation.
     pub fn from_managed_rollover(
-        profile: ConnectionProfile,
+        profile: impl Into<ConnectionProfile>,
         owner: Arc<MountedRollover>,
-    ) -> Result<Self, DodError> {
-        if !owner.matches_profile(&profile) {
-            return Err(DodError::Stale);
+    ) -> Result<Self, RolloverError> {
+        let profile = profile.into();
+        if !owner.matches_profile(&profile.0) {
+            return Err(crate::RolloverError::Scope);
         }
-        let recipient = owner.recipient_key_digest().to_string();
-        Ok(Self::new(profile, DodCarrier::Managed(owner), recipient))
+        let caller = owner.recipient_key_digest();
+        Ok(Self::with_carrier(profile, Carrier::Managed(owner), caller))
     }
 
-    fn new(profile: ConnectionProfile, carrier: DodCarrier, recipient: String) -> Self {
+    fn with_carrier(
+        profile: ConnectionProfile,
+        carrier: Carrier,
+        caller: harw_types::ContentDigest,
+    ) -> Self {
         Self {
             profile,
             carrier,
-            recipient,
+            caller: caller.to_string(),
             visit: DodSourceIdentity(harw_types::SessionId::new()),
             stop: ConnectCancellation::new(),
             active: Mutex::new(()),
@@ -92,39 +131,56 @@ impl DodClient {
     /// Expected node authenticated by every dedicated DoD handshake.
     #[must_use]
     pub fn node_id(&self) -> &str {
-        self.profile.node_id().as_str()
+        self.profile.node_id()
     }
 
     /// Retire this view and any in-flight DoD request. Other sockets are independent.
     pub fn retire(&self) {
         self.stop.cancel();
-        if let DodCarrier::Managed(owner) = &self.carrier {
-            owner.retire_visit(
-                ClientChannel::Dod,
-                self.visit.0.as_str().as_bytes(),
-                &dod_options(),
-            );
+        if let Carrier::Managed(owner) = &self.carrier {
+            owner.retire_visit(ClientChannel::Dod, self.purpose(), &dod_options());
         }
     }
 
-    /// Read bounded findings, advisory verdicts and the inbox.
+    /// Read bounded findings, coverage, advisory verdicts and the inbox.
+    /// A page cursor belongs to this client visit.
     ///
     /// # Errors
-    /// Returns an error when the pinned source or DoD grant is unavailable.
-    pub async fn read(&self) -> Result<DodSnapshot, DodError> {
+    /// Returns an error when the source, cursor, or optional DoD grant is unavailable.
+    pub async fn read(&self, after: Option<&DodPageCursor>) -> Result<DodSnapshot, DodError> {
+        if after.is_some_and(|page| page.visit != self.visit) {
+            return Err(DodError::Stale);
+        }
         let _active = self.active.try_lock().map_err(|_| DodError::Busy)?;
         let port = self.connect().await?;
         let supports = |feature| has(&port, feature);
+        if after.is_some() && !supports(features::DOD_INBOX_PAGES_V1) {
+            return Err(DodError::Unavailable);
+        }
+        let cursor = after.map(|page| page.cursor.clone());
         let reply = self
-            .rpc(port.dod_snapshot(wire::SnapshotRequest {
-                include_inbox: supports(features::DOD_INBOX_V1),
-                include_verdicts: supports(features::DOD_VERDICTS_V1),
-                ..Default::default()
-            }))
+            .rpc(
+                &port,
+                port.dod_snapshot(wire::SnapshotRequest {
+                    include_inbox: supports(features::DOD_INBOX_V1),
+                    include_verdicts: supports(features::DOD_VERDICTS_V1),
+                    question_after: cursor.clone(),
+                    ..Default::default()
+                }),
+            )
             .await?;
-        let recipient = (supports(features::DOD_ANSWER_V1) && supports(features::DOD_INBOX_V1))
-            .then_some(self.recipient.as_str());
-        Ok(DodSnapshot::from_wire(reply, &self.visit, recipient))
+        let paged = supports(features::DOD_INBOX_PAGES_V1);
+        let caller = (supports(features::DOD_ANSWER_V1)
+            && supports(features::DOD_INBOX_V1)
+            && (paged || supports(features::DOD_ANSWER_RECEIPT_V1)))
+            .then_some(self.caller.as_str());
+        Ok(DodSnapshot::from_wire(
+            reply,
+            &self.visit,
+            cursor,
+            caller,
+            paged,
+        ))
     }
 
     /// Prepare a single typed triage answer to an exact question from this client.
@@ -153,11 +209,13 @@ impl DodClient {
         Ok(DodAnswerIntent {
             visit: self.visit.clone(),
             received: question.received,
+            page: question.after.clone(),
             recovery: DodRecovery {
                 node: self.node_id().to_owned(),
                 pin: self.pin(),
                 route: self.route(),
                 recipient,
+                caller: Some(self.caller.clone()),
                 request,
             },
         })
@@ -179,7 +237,7 @@ impl DodClient {
         Saved: Future<Output = Result<(), String>> + Send,
     {
         if intent.visit != self.visit
-            || intent.recovery.recipient != self.recipient
+            || intent.recovery.caller.as_deref() != Some(self.caller.as_str())
             || intent.received.elapsed() > MAX_VIEW_AGE
         {
             return Err(DodError::Stale);
@@ -187,16 +245,24 @@ impl DodClient {
         let _active = self.active.try_lock().map_err(|_| DodError::Busy)?;
         let port = self.connect().await?;
         require_receipts(&port)?;
+        let paged = has(&port, features::DOD_INBOX_PAGES_V1);
+        if intent.page.is_some() && !paged {
+            return Err(DodError::Stale);
+        }
         // Refresh the exact row and actor on the same socket that will
         // carry the answer. A different page epoch or revoked grant refuses it.
         let fresh = self
-            .rpc(port.dod_snapshot(wire::SnapshotRequest {
-                include_inbox: true,
-                ..Default::default()
-            }))
+            .rpc(
+                &port,
+                port.dod_snapshot(wire::SnapshotRequest {
+                    include_inbox: true,
+                    question_after: intent.page,
+                    ..Default::default()
+                }),
+            )
             .await?;
         let saved = intent.recovery;
-        if !eligible(&fresh, &saved) || intent.received.elapsed() > MAX_VIEW_AGE {
+        if !eligible(&fresh, &saved, paged) || intent.received.elapsed() > MAX_VIEW_AGE {
             return Err(DodError::Stale);
         }
         let persist = async {
@@ -215,7 +281,7 @@ impl DodClient {
         };
         persist_then_dispatch(persist, async {
             let response = self
-                .rpc(port.dod_answer(saved.request.clone()))
+                .rpc(&port, port.dod_answer(saved.request.clone()))
                 .await;
             answer_outcome(&self.visit, &saved, response)
         })
@@ -228,19 +294,81 @@ impl DodClient {
     /// # Errors
     /// Returns an error if the binding or the exact retained receipt is unavailable.
     pub async fn lookup(&self, saved: &DodRecovery) -> Result<Option<DodReceipt>, DodError> {
-        if saved.node != self.node_id() || saved.pin != self.pin()
-            || saved.route != self.route() || saved.recipient != self.recipient
+        // The original paged format stored only the pinned locator and grant
+        // actor. Its scope must still be authenticated by a fresh DoD read.
+        let legacy_actor = saved.caller.is_none() && saved.recipient != self.caller;
+        if saved.node != self.node_id()
+            || saved.pin != self.pin()
+            || (saved.route != self.route()
+                && !(legacy_actor && saved.route == self.locator_digest()))
+            || saved
+                .caller
+                .as_ref()
+                .is_some_and(|caller| caller != &self.caller)
         {
             return Err(DodError::Stale);
         }
         let _active = self.active.try_lock().map_err(|_| DodError::Busy)?;
         let port = self.connect().await?;
         require_receipts(&port)?;
-        if !has(&port, features::DOD_ANSWER_RECEIPT_V1) {
-            return Err(DodError::Unavailable);
+        let paged = has(&port, features::DOD_INBOX_PAGES_V1);
+        let dedicated = has(&port, features::DOD_ANSWER_RECEIPT_V1);
+        if !paged && saved.recipient != self.caller {
+            return Err(DodError::Stale);
         }
-        let receipt = self.rpc(port.dod_answer_receipt(saved.request.clone())).await?;
-        Ok(receipt.map(|receipt| DodReceipt::from_wire(receipt, &self.visit)))
+        if dedicated && saved.recipient == self.caller {
+            let receipt = self
+                .rpc(&port, port.dod_answer_receipt(saved.request.clone()))
+                .await?;
+            return self.exact_receipt(saved, receipt);
+        }
+        let preflight = self
+            .rpc(
+                &port,
+                port.dod_snapshot(wire::SnapshotRequest {
+                    include_inbox: true,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        if !recipient_matches(&preflight, saved) {
+            return Err(DodError::Denied);
+        }
+        if dedicated {
+            let receipt = self
+                .rpc(&port, port.dod_answer_receipt(saved.request.clone()))
+                .await?;
+            return self.exact_receipt(saved, receipt);
+        }
+        let reply = self
+            .rpc(
+                &port,
+                port.dod_snapshot(wire::SnapshotRequest {
+                    include_inbox: true,
+                    receipt_request_id: Some(saved.request_id().to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        if !recipient_matches(&reply, saved) {
+            return Err(DodError::Denied);
+        }
+        let page = reply.inbox.ok_or(DodError::Unavailable)?;
+        self.exact_receipt(saved, page.receipt)
+    }
+
+    fn exact_receipt(
+        &self,
+        saved: &DodRecovery,
+        receipt: Option<wire::AnswerReceipt>,
+    ) -> Result<Option<DodReceipt>, DodError> {
+        match receipt {
+            Some(receipt) if receipt.request == saved.request => {
+                Ok(Some(DodReceipt::from_wire(receipt, &self.visit)))
+            }
+            Some(_) => Err(DodError::Invalid),
+            None => Ok(None),
+        }
     }
 
     fn pin(&self) -> String {
@@ -248,43 +376,51 @@ impl DodClient {
     }
 
     fn route(&self) -> String {
-        match &self.carrier {
-            DodCarrier::Managed(owner) => owner.enrollment_digest().to_string(),
-            DodCarrier::Pinned(_) => {
-                let locator = self.profile.onion().map(ToString::to_string).unwrap_or_default();
-                harw_types::ContentDigest::of(locator.as_bytes()).to_string()
-            }
+        if let Carrier::Managed(owner) = &self.carrier {
+            return owner.enrollment_digest().to_string();
         }
+        self.locator_digest()
     }
 
-    async fn connect(&self) -> Result<RemotePort, DodError> {
+    fn locator_digest(&self) -> String {
+        let locator = self.profile.onion_address().unwrap_or_default();
+        harw_types::ContentDigest::of(locator.as_bytes()).to_string()
+    }
+
+    fn purpose(&self) -> &[u8] {
+        self.visit.0.as_str().as_bytes()
+    }
+
+    async fn connect(&self) -> Result<DodSocket, DodError> {
         let acquire = async {
+            let options = dod_options();
             match &self.carrier {
-                DodCarrier::Pinned(connector) => {
-                    Box::pin(connector.connect_dod(&self.profile, dod_options(), &self.stop))
+                Carrier::Context(context) => {
+                    let connector = context
+                        .onion_connector()
                         .await
-                        .map(RemotePort::new)
-                        .map_err(|failure| match failure.kind() {
-                            ConnectFailureKind::AuthorityDenied
-                            | ConnectFailureKind::AuthorityRevoked => DodError::Denied,
-                            _ => DodError::Unavailable,
-                        })
+                        .map_err(|_| DodError::Unavailable)?;
+                    self.connect_pinned(connector, options).await
                 }
-                DodCarrier::Managed(owner) => {
+                #[cfg(feature = "dod-shared-carrier")]
+                Carrier::Pinned(connector) => self.connect_pinned(connector, options).await,
+                Carrier::Managed(owner) => {
                     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
-                    owner.synchronize_channel_before(deadline, &self.stop)
+                    owner
+                        .synchronize_channel_before(deadline, &self.stop)
                         .await
-                        .map_err(connect_error)?;
-                    owner.acquire_channel(
-                        ClientChannel::Dod,
-                        self.visit.0.as_str().as_bytes(),
-                        dod_options(),
-                        deadline,
-                        &self.stop,
-                    )
-                    .await
-                    .map(RemotePort::from_shared)
-                    .map_err(connect_error)
+                        .map_err(rollover_failure)?;
+                    let connection = owner
+                        .acquire_channel(
+                            ClientChannel::Dod,
+                            self.purpose(),
+                            options,
+                            deadline,
+                            &self.stop,
+                        )
+                        .await
+                        .map_err(rollover_failure)?;
+                    Ok(RemotePort::from_rollover(connection, owner.clone()))
                 }
             }
         };
@@ -293,7 +429,11 @@ impl DodClient {
             () = self.stop.cancelled() => return Err(DodError::Retired),
             result = acquire => result?,
         };
-        if port.connection().authenticated_node() != Some(self.profile.node_id())
+        let port = DodSocket {
+            port,
+            isolated: !matches!(&self.carrier, Carrier::Managed(_)),
+        };
+        if port.connection().authenticated_node() != Some(self.profile.0.node_id())
             || port.connection().hello_ack().granted != ClientCaps::OBSERVE
         {
             return Err(DodError::Denied);
@@ -304,12 +444,29 @@ impl DodClient {
         Ok(port)
     }
 
-    async fn rpc<T>(&self, request: PortFuture<'_, T>) -> Result<T, DodError> {
+    async fn connect_pinned(
+        &self,
+        connector: &harw_session_remote::OnionConnector,
+        options: ConnectOptions,
+    ) -> Result<RemotePort, DodError> {
+        Box::pin(connector.connect_dod(&self.profile.0, options, &self.stop))
+            .await
+            .map(RemotePort::new)
+            .map_err(connect_failure)
+    }
+
+    async fn rpc<T>(&self, port: &RemotePort, request: PortFuture<'_, T>) -> Result<T, DodError> {
         let result = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(DodError::Retired),
             result = tokio::time::timeout(RPC_TIMEOUT, request) => result,
         };
+        if port.connection().peer_revoked() {
+            return Err(DodError::PeerRevoked);
+        }
+        if port.connection().route_retired() {
+            return Err(DodError::Retired);
+        }
         match result {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(PortError::Denied(_))) => Err(DodError::Denied),
@@ -334,15 +491,19 @@ fn dod_options() -> ConnectOptions {
     options
 }
 
-fn connect_error(error: RolloverError) -> DodError {
+fn rollover_failure(error: RolloverError) -> DodError {
     match error {
-        RolloverError::Connect(failure) => match failure.kind() {
-            ConnectFailureKind::AuthorityDenied => DodError::Denied,
-            ConnectFailureKind::AuthorityRevoked => DodError::PeerRevoked,
-            ConnectFailureKind::PinMismatch => DodError::Stale,
-            _ => DodError::Unavailable,
-        },
+        RolloverError::Connect(failure) => connect_failure(failure),
         RolloverError::Scope | RolloverError::Stale | RolloverError::Checkpoint => DodError::Stale,
+        _ => DodError::Unavailable,
+    }
+}
+
+fn connect_failure(failure: harw_session_remote::ConnectFailure) -> DodError {
+    match failure.kind() {
+        harw_session_remote::ConnectFailureKind::AuthorityDenied => DodError::Denied,
+        harw_session_remote::ConnectFailureKind::AuthorityRevoked => DodError::PeerRevoked,
+        harw_session_remote::ConnectFailureKind::PinMismatch => DodError::Stale,
         _ => DodError::Unavailable,
     }
 }
@@ -357,6 +518,7 @@ fn has(port: &RemotePort, feature: &str) -> bool {
 
 fn require_receipts(port: &RemotePort) -> Result<(), DodError> {
     (has(port, features::DOD_INBOX_V1)
+        && (has(port, features::DOD_INBOX_PAGES_V1) || has(port, features::DOD_ANSWER_RECEIPT_V1))
         && has(port, features::DOD_ANSWER_V1))
     .then_some(())
     .ok_or(DodError::Denied)
@@ -368,6 +530,13 @@ async fn persist_then_dispatch<T>(
 ) -> Result<T, DodError> {
     persist.await?;
     dispatch.await
+}
+
+fn recipient_matches(view: &wire::Snapshot, saved: &DodRecovery) -> bool {
+    view.inbox
+        .as_ref()
+        .and_then(|inbox| inbox.answer_scope.as_deref())
+        == Some(saved.recipient.as_str())
 }
 
 fn answer_outcome(
@@ -386,11 +555,18 @@ fn answer_outcome(
     }
 }
 
-fn eligible(view: &wire::Snapshot, saved: &DodRecovery) -> bool {
+fn eligible(view: &wire::Snapshot, saved: &DodRecovery, paged: bool) -> bool {
     view.source == wire::ExportSource::System
         && view.health_stale == Some(false)
         && view.inbox.as_ref().is_some_and(|inbox| {
             inbox.source_current
+                && !inbox.question_gap
+                && (if paged {
+                    inbox.answer_scope.as_deref() == Some(saved.recipient.as_str())
+                } else {
+                    inbox.answer_scope.is_none()
+                        && saved.caller.as_deref() == Some(saved.recipient.as_str())
+                })
                 && inbox.owner_epoch == saved.request.ticket.owner_epoch
                 && inbox.questions.iter().any(|row| {
                     row.ticket == saved.request.ticket
@@ -517,6 +693,7 @@ mod tests {
                 "in_flight": 0,
                 "pending_total": 1,
                 "as_of_unix": 50,
+                "answer_scope": saved.recipient,
                 "questions": [{
                     "ticket": saved.request.ticket,
                     "severity": "medium", "sensor": "exec", "uid": null, "cgroup_kid": null,
@@ -549,24 +726,33 @@ mod tests {
     }
 
     #[test]
-    fn dod_answer_requires_the_current_exact_occurrence() -> TestResult {
+    fn dod_answer_requires_the_current_exact_occurrence_and_negotiated_recipient() -> TestResult {
         let saved = recovery()?;
         let mut current = inbox(&saved)?;
         current.validate()?;
-        assert!(eligible(&current, &saved));
+        assert!(eligible(&current, &saved, true));
         current.health_stale = None;
-        assert!(!eligible(&current, &saved));
+        assert!(!eligible(&current, &saved, true));
         current.health_stale = Some(false);
         current.source = wire::ExportSource::Unverified;
-        assert!(!eligible(&current, &saved));
+        assert!(!eligible(&current, &saved, true));
         current.source = wire::ExportSource::System;
         let page = current.inbox.as_mut().ok_or("missing fixture inbox")?;
+        page.answer_scope = Some("99".repeat(32));
+        assert!(!recipient_matches(&current, &saved));
+        assert!(!eligible(&current, &saved, true));
+        let page = current.inbox.as_mut().ok_or("missing fixture inbox")?;
+        page.answer_scope = Some(saved.recipient.clone());
         page.questions[0].ticket.revision += 1;
-        assert!(!eligible(&current, &saved));
+        assert!(!eligible(&current, &saved, true));
         let page = current.inbox.as_mut().ok_or("missing fixture inbox")?;
         page.questions[0].ticket = saved.request.ticket.clone();
         page.questions[0].expires_unix = page.as_of_unix;
-        assert!(!eligible(&current, &saved));
+        assert!(!eligible(&current, &saved, true));
+        let page = current.inbox.as_mut().ok_or("missing fixture inbox")?;
+        page.questions[0].expires_unix += 10;
+        page.question_gap = true;
+        assert!(!eligible(&current, &saved, true));
         Ok(())
     }
 
@@ -603,16 +789,59 @@ mod tests {
     }
 
     #[test]
-    fn dod_read_projection_keeps_the_visit_and_requires_an_admitted_caller() -> TestResult {
+    fn dod_read_projection_preserves_legacy_unknown_and_scopes_page_cursors() -> TestResult {
         let saved = recovery()?;
-        let visit = DodSourceIdentity(harw_types::SessionId::new());
-        let observer = DodSnapshot::from_wire(inbox(&saved)?, &visit, None);
-        let page = observer.inbox.ok_or("missing inbox projection")?;
-        assert!(!page.questions[0].answer_available());
-        let operator = DodSnapshot::from_wire(inbox(&saved)?, &visit, Some(saved.recipient()));
-        let page = operator.inbox.ok_or("missing inbox projection")?;
+        let mut checked = inbox(&saved)?;
+        let current = checked.inbox.as_mut().ok_or("missing fixture inbox")?;
+        current.question_next = Some(wire::DodQuestionCursor {
+            owner_epoch: current.owner_epoch.clone(),
+            revision: saved.request.ticket.revision,
+        });
+        let scoped = DodSourceIdentity(harw_types::SessionId::new());
+        let read = DodSnapshot::from_wire(checked, &scoped, None, Some(saved.recipient()), true);
+        assert!(read.coverage.is_none());
+        assert_eq!(read.sensors[0].readings, None);
+        assert_eq!(read.sensors[0].errors, None);
+        assert!(
+            read.probes
+                .is_some_and(|probes| probes.connected.is_none() && probes.events.is_none())
+        );
+        let page = read.inbox.ok_or("missing inbox projection")?;
+        let after = page.next.ok_or("missing cursor")?;
+        assert_eq!(after.visit, scoped);
+        assert_ne!(
+            after.visit,
+            DodSourceIdentity(harw_types::SessionId::new())
+        );
         assert!(page.questions[0].answer_available());
-        assert_eq!(page.questions[0].visit, visit);
+        assert_eq!(page.questions[0].visit, scoped);
+        Ok(())
+    }
+
+    #[test]
+    fn dod_dedicated_receipt_and_paged_inbox_keep_distinct_recipient_bindings() -> TestResult {
+        let mut saved = recovery()?;
+        let legacy = saved.metadata();
+        assert_eq!(DodRecovery::from_metadata(legacy)?.caller, None);
+
+        let actor = saved.recipient.clone();
+        let caller = "21".repeat(32);
+        saved.caller = Some(caller.clone());
+        let mut snapshot = inbox(&saved)?;
+        assert!(eligible(&snapshot, &saved, true));
+        assert!(!eligible(&snapshot, &saved, false));
+
+        let page = snapshot.inbox.as_mut().ok_or("missing fixture inbox")?;
+        page.answer_scope = None;
+        assert!(!eligible(&snapshot, &saved, true));
+        assert!(!eligible(&snapshot, &saved, false));
+        saved.recipient = caller.clone();
+        assert!(eligible(&snapshot, &saved, false));
+
+        let restored = DodRecovery::from_metadata(saved.metadata())?;
+        assert_eq!(restored.caller.as_deref(), Some(caller.as_str()));
+        assert_eq!(restored.recipient(), caller);
+        assert_ne!(restored.recipient(), actor);
         Ok(())
     }
 }

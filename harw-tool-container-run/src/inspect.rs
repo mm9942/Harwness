@@ -4,8 +4,27 @@
 //! set as JSON `null`; a *present* `null` for `EffectiveCaps`/`CapAdd` is an
 //! empty set, an *absent* key is not reported.
 
-use harw_tool_container::{InspectFacts, ObservedMount};
+use harw_tool_container::{ContainerId, ContainerPlan, InspectFacts, ObservedMount};
 use serde_json::Value;
+
+/// Resolves only a container carrying the plan's exact generated name and
+/// ownership labels. Cleanup uses the returned full ID and never the name.
+pub(crate) fn recovered_container_id(bytes: &[u8], plan: &ContainerPlan) -> Option<ContainerId> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let docs = value.as_array()?;
+    let [container] = docs.as_slice() else {
+        return None;
+    };
+    let labels = container.get("Config")?.get("Labels")?;
+    let name = container.get("Name")?.as_str()?;
+    let owner = labels.get("harw.owner")?.as_str()?;
+    let run_id = labels.get("harw.run")?.as_str()?;
+    let profile = labels.get("harw.profile")?.as_str()?;
+    let id = container.get("Id")?.as_str()?;
+    (plan.matches_run(name, owner, run_id, profile) && id.len() == 64)
+        .then(|| ContainerId::parse(id).ok())
+        .flatten()
+}
 
 /// Parses the output of `podman inspect <container>` (an array with one
 /// object).

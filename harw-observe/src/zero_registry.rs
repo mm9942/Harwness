@@ -113,7 +113,7 @@ pub const PARTITION_LABEL: FieldName = FieldName::from_static_unchecked("partiti
 
 /// Geschlossene Menge der Partitionsarten (README §2 I10: uid, Cgroup,
 /// Sensor). Nie konkrete Kennungen.
-pub const BREAKER_PARTITIONS: &[&str] = &["uid", "cgroup", "sensor"];
+pub const BREAKER_PARTITIONS: &[&str] = &["uid", "cgroup", "sensor", "combined"];
 
 const PARTITION_LABELS: &[FieldName] = &[PARTITION_LABEL];
 
@@ -150,7 +150,7 @@ pub const BREAKER_TRIPS_TOTAL: MetricKey = MetricKey {
     kind: MetricKind::Counter,
     unit: Unit::Count,
     labels: PARTITION_LABELS,
-    cardinality: Cardinality::Bounded(3),
+    cardinality: Cardinality::Bounded(4),
 };
 
 /// Anzahl der Befunde, die noch auf eine Triage warten (Gauge).
@@ -193,7 +193,7 @@ pub const SENSOR_PARSE_ERRORS_TOTAL: MetricKey = MetricKey {
     cardinality: Cardinality::Single,
 };
 
-const BREAKER_LABEL_SETS: &[&[&str]] = &[&["uid"], &["cgroup"], &["sensor"]];
+const BREAKER_LABEL_SETS: &[&[&str]] = &[&["uid"], &["cgroup"], &["sensor"], &["combined"]];
 
 /// Namen der Serien in [`DOD_ZERO_SERIES`], die **Verstöße** zählen
 /// (erwarteter Stand dauerhaft null, Alarm bei Wert über null; Plan §4.3).
@@ -869,15 +869,15 @@ mod tests {
 
     #[test]
     fn test_series_count_matches_independent_expectation() -> TestResult {
-        // 6 unlabelled series + 3 partition kinds = 9, counted by hand.
+        // 6 unlabelled series + 4 partition kinds = 10, counted by hand.
         let unlabelled = DOD_ZERO_SERIES
             .iter()
             .filter(|s| s.key().labels.is_empty())
             .count();
         assert_eq!(unlabelled, 6);
-        assert_eq!(unlabelled.saturating_add(BREAKER_PARTITIONS.len()), 9);
+        assert_eq!(unlabelled.saturating_add(BREAKER_PARTITIONS.len()), 10);
         let registry = dod_zero_registry().map_err(ctx("dod registry"))?;
-        assert_eq!(registry.records().len(), 9);
+        assert_eq!(registry.records().len(), 10);
         Ok(())
     }
 

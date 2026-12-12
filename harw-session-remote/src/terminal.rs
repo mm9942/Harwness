@@ -272,10 +272,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TerminalConnection<S> {
     }
 
     /// Signed active locator record selected for this authenticated terminal socket.
-    #[cfg(feature = "onion")]
     #[must_use]
     pub fn managed_route_record(&self) -> Option<harw_protocol::onion_rollover::Digest> {
-        self.managed_route_record
+        #[cfg(feature = "onion")]
+        {
+            self.managed_route_record
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            None
+        }
     }
 
     #[cfg(feature = "onion")]

@@ -37,6 +37,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+pub mod remote_agents;
 pub mod approvals;
 pub mod arbiter;
 #[allow(dead_code, reason = "archive admission and transport are not exposed in this isolated foundation")]
@@ -71,6 +72,7 @@ pub use error::HostError;
 pub use host::{
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, HostConfig, HostConnection,
     OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin, SessionHost,
+    FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner,
 };
 pub use identity::{
     AgentPrincipal, ClientIdentity, ConnectionId, ToolGrant, ToolGrantError, caps_for_tier,

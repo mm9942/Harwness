@@ -458,6 +458,7 @@ mod tests {
                 stop: CancellationToken::new(),
                 failure: watch::channel(None).0,
                 attaching: Semaphore::new(4),
+                dod: None,
             }));
             state.phase = crate::ConnectionPhase::Connected;
             Ok(())

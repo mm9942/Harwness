@@ -19,7 +19,7 @@ use super::{
     ClientChannel, ClientOptions, ConnectCancellation, ConnectFailure, ConnectFailureKind,
     ConnectOptions, ConnectStage, Instant,
     NodeTransportClient, OnionConnector, RemoteConnection, SelectedPeer, checked_deadline, during,
-    finish_managed, verified_node_key,
+    finish, verified_node_key,
 };
 use crate::channel_manager::{CarrierFence, ChannelKey, ClientChannelScope};
 use crate::rollover::{
@@ -29,6 +29,8 @@ use fenced_stream::FencedStream;
 
 type Result<T> = std::result::Result<T, RolloverError>;
 
+#[cfg(feature = "operator-command")]
+mod dedicated;
 mod fenced_stream;
 #[cfg(feature = "terminal")]
 mod terminal;
@@ -100,7 +102,7 @@ impl RolloverCarrier {
         self.require_network(generation).map_err(|_| stale())?;
         let io = match &self.onion {
             OnionCarrier::Desktop(client) => {
-                Box::pin(client.dial_isolated(target, isolation, budget))
+                Box::pin(client.dial_isolated_retaining_client(target, isolation, budget))
                     .await
                     .map_err(super::onion_failure)?
             }
@@ -490,7 +492,7 @@ impl ManagedOnionRollover {
             ClientChannel::Session => b"session".as_slice(),
             ClientChannel::Files => b"files".as_slice(),
             ClientChannel::Dod => b"dod".as_slice(),
-            ClientChannel::Terminal => return Err(RolloverError::Unsupported),
+            _ => return Err(RolloverError::Unsupported),
         };
         let enrollment = self.store.enrollment();
         require_pins(&self.connector, enrollment)?;
@@ -545,7 +547,7 @@ impl ManagedOnionRollover {
                         node: &node,
                         fingerprint: Some(fingerprint),
                     };
-                    finish_managed(
+                    finish(
                         client,
                         peer,
                         channel,

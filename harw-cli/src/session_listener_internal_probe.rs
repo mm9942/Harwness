@@ -281,7 +281,9 @@ pub(super) async fn prepare(
         if peer.public_key_hex.len() != 2 * harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN {
             return Err("invalid internal pinned peer key");
         }
-        let key = hex::decode(peer.public_key_hex).map_err(|_| "invalid internal pinned peer key")?;
+        let key = data_encoding::HEXLOWER_PERMISSIVE
+            .decode(peer.public_key_hex.as_bytes())
+            .map_err(|_| "invalid internal pinned peer key")?;
         Ok((peer.node, key))
     }).collect::<Result<Vec<_>, _>>()?;
     let hub = crate::secret_store::authhub_client(infrastructure)?;
@@ -408,6 +410,32 @@ impl PairedInternal {
 }
 
 impl ManagedProbePair {
+    #[cfg(feature = "onion-fleet")]
+    pub(crate) fn fleet_binding(&self) -> Option<(OnionLocator, harw_session_host::FleetTurnCurrent, bool)> {
+        match &self.client {
+            PairedClient::Managed(rollover) => {
+                let (logical, current) = rollover.fleet_binding();
+                Some((logical, current, true))
+            }
+            PairedClient::Legacy(publisher) => {
+                use harw_onion::OnionPublisherStatus;
+                let status = publisher.status();
+                let locator = match &*status.borrow() {
+                    OnionPublisherStatus::Published(publication) if publication.is_live() => {
+                        publication.locator().clone()
+                    }
+                    _ => return None,
+                };
+                let expected = locator.clone();
+                let current = Arc::new(move || matches!(&*status.borrow(),
+                    OnionPublisherStatus::Published(publication)
+                        if publication.is_live() && publication.locator() == &expected
+                ));
+                Some((locator, current, false))
+            }
+        }
+    }
+
     pub(crate) async fn stop_and_join(self) {
         let Self { client, internal } = self;
         let stop_client = async move {

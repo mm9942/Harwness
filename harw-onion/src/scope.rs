@@ -14,6 +14,12 @@ impl IsolationScope {
     pub const SESSION: Self = Self([0; 32]);
     /// Compatibility group for existing dedicated file connections.
     pub const FILES: Self = Self([1; 32]);
+    /// Compatibility group for existing dedicated terminal connections.
+    pub const TERMINAL: Self = Self([2; 32]);
+    /// Dedicated group for human noninteractive command connections.
+    pub const OPERATOR_COMMAND: Self = Self([3; 32]);
+    /// Dedicated group for DoD application channels.
+    pub const DOD: Self = Self([4; 32]);
 
     /// Derive an application-specific group from a local canonical scope.
     /// Domain-separate the caller's label before supplying it; this does not
@@ -28,7 +34,15 @@ impl IsolationScope {
         let mut bytes = [0; 32];
         bytes.copy_from_slice(ctx.finish().as_ref());
         // Keep the compatibility values outside the custom namespace.
-        if bytes == Self::SESSION.0 || bytes == Self::FILES.0 {
+        if [
+            Self::SESSION,
+            Self::FILES,
+            Self::TERMINAL,
+            Self::OPERATOR_COMMAND,
+            Self::DOD,
+        ]
+        .contains(&Self(bytes))
+        {
             return Err(OnionError::Config("reserved isolation label".into()));
         }
         Ok(Self(bytes))

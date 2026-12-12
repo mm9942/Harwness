@@ -171,10 +171,8 @@ names the main ones):
   depends on it yet).
 - `harw-sentinel` — the unprivileged binary: runs the sensors and the
   collection loop.
-- `harw-probe-fs` — the privileged (`CAP_SYS_ADMIN`) fanotify probe binary;
-  push-only, no receive path. Part of `harw-dod.target`; it watches the
-  persistence locations from `[probe_fs]` (see
-  [below](#fanotify-probe-watch-scope-pl-100-wp16)).
+- `harw-probe-fs` — the compatibility command for the unavailable
+  filesystem sensor. The shipped unit has no capabilities and is skipped.
 - `harw-probe-bpf` — the privileged (`CAP_BPF`, `CAP_PERFMON`) eBPF probe
   binary; push-only, no receive path.
 - `harw-warden` — the enforcer binary, listening on a systemd-activated
@@ -188,8 +186,8 @@ names the main ones):
  │  harw-sentinel │◄── cgroup v2 ────│                │
  │ (poll loop,    │   netlink        │                │
  │  no source     │                  │                │
- │  parsing)      │◄── sentinel.sock ┤ harw-probe-fs  │  fanotify (CAP_SYS_ADMIN)
- │                │                  │ harw-probe-bpf │  eBPF (CAP_BPF, CAP_PERFMON)
+ │  parsing)      │◄── sentinel.sock ┤ harw-probe-bpf │  eBPF (CAP_BPF, CAP_PERFMON)
+ │                │                  │                │
  └───────┬────────┘                  └───────────────┘
          │ readings / SecurityEvents
          ▼
@@ -212,12 +210,9 @@ names the main ones):
                                           └───────────────┘
 ```
 
-`harw-sentinel` is the single unprivileged collection point. The two
-privileged probes (`harw-probe-fs`, `harw-probe-bpf`) are **push-only** —
-by design, a process holding `CAP_SYS_ADMIN` or `CAP_BPF`/`CAP_PERFMON`
-never *accepts* connections, it only sends to the sentinel's socket. Each
-probe holds exactly the one capability class its job requires and nothing
-more.
+`harw-sentinel` is the unprivileged collection point. The eBPF probe and
+the opt-in audit netlink probe use push-only connections to its socket.
+Each probe holds only the capabilities needed to observe its source.
 
 ## Privilege model
 
@@ -227,7 +222,7 @@ more.
   Warden never runs as `root`.
 - **Groups:** `harw-dod-config` gives the sentinel and the eBPF probe
   read-only access to `/etc/harw-dod`; `harw-ipc` lets the sentinel create,
-  and the two probes connect to, `/run/harw/sentinel.sock`;
+  and admitted probes connect to, `/run/harw/sentinel.sock`;
   `harw-warden-clients` (empty by default) may connect to
   `/run/harw/warden.sock` — add the escalation client explicitly;
   `harw-dod-readers` (empty by default) may read the sentinel exports in
@@ -237,9 +232,8 @@ more.
   `CapabilityBoundingSet`/`AmbientCapabilities` are empty for
   `harw-sentinel` (no elevated capability at all); `CAP_BPF CAP_PERFMON`
   for `harw-probe-bpf` (the loader refuses to attach tracepoint/FEntry
-  programs without both); `CAP_SYS_ADMIN` for `harw-probe-fs` (the only
-  capability that permits `fanotify_mark` with `FAN_MARK_FILESYSTEM` and
-  the `FAN_UNLIMITED_MARKS` flag it needs); `CAP_DAC_OVERRIDE` for
+  programs without both); empty capability sets for the unavailable
+  `harw-probe-fs`; and `CAP_DAC_OVERRIDE` for
   `harw-warden` (writing the root-owned `cgroup.freeze`/`cgroup.kill`
   files). `CAP_NET_ADMIN` (running `nft` for network isolation) is not in
   the shipped unit; it is added only by a `harw-warden.service.d/isolation.conf`
@@ -259,7 +253,7 @@ more.
 - Each systemd unit additionally sets `NoNewPrivileges=yes`,
   `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
   `SystemCallFilter=@system-service` (plus the few syscalls the binary
-  needs, e.g. `bpf`, `perf_event_open`, `fanotify_*`, Landlock), and
+  needs, e.g. `bpf`, `perf_event_open`, Landlock), and
   scopes its writable paths to exactly what that process needs
   (`ReadWritePaths`).
 - The package **never** installs into a user's `~/.harw` tree, and never
@@ -382,25 +376,74 @@ fail**. Do not add them until the matching phase has shipped.
   refused in this mode. The doctor and Mission Control label it as a
   weaker binding.
 
-### Independent approval of a timed Freeze
+### Independent approval of a timed freeze
 
-On Linux, the opt-in Escalator accepts one explicitly configured cgroup
-and only a 30-second Freeze or, if enabled, early Thaw of that exact hold.
-Run `/usr/local/libexec/harw-dod/harw-dod-approve <spool-id>` as the
-enrolled human approver from their own interactive terminal outside
-Harw. The command displays the exact cgroup and kernel ID, finding,
-rule, severity, duration, deadline, and proposal digest. Type the first
-12 hexadecimal digits shown by the command, then complete the separate
-Polkit administrator authorization. Verify the values in both prompts.
-The journal identifies the requester. Polkit does not return the
-authenticating administrator's UID.
+The Linux Escalator package includes an opt-in independent approval path
+for one 30-second freeze of a configured cgroup. The dedicated approver
+runs `/usr/local/libexec/harw-dod/harw-dod-approve <spool-id>` from their own terminal session outside
+harw control. The helper displays the finding, exact cgroup, kernel ID,
+duration, deadline and proposal digest. It asks for the first 12 hex
+digits of the digest, then the Escalator requests polkit `auth_admin` for
+the exact proposal. The audit identifies the requesting UID. Polkit's
+`pkcheck` response does not include the administrator's UID.
 
-A qualifying finding is a fresh, directly observed rule finding of High
-severity or greater, with attested triggers bound to that same cgroup.
-The spool ID comes from the installed Sentinel's dedicated Escalator
-spool receipt. The approval service uses the dedicated account, the exact
-requester UID and Linux socket-bound peer pidfds to bind the request
-through confirmation and the Polkit dialog.
+The package installs both socket-activated units and the polkit action in
+the system polkit action directory. These units require a root-owned
+`/etc/harw-dod/escalator.enable` file. Removal prevents new approvals and
+revokes pending confirmations, including while the service is running.
+Root provisions `/etc/harw-dod/escalator.toml` with `schema_version = 1`,
+distinct nonzero `escalator_uid`, `sentinel_uid`, `gateway_uid`,
+`approver_uid` and `warden_uid`, `spool_gid` for `harw-findings`, and the
+exact `cgroup` path relative to the cgroup v2 mount. Enroll the dedicated
+human account in `harw-dod-approvers` and the Escalator UID in Warden policy.
+The installed systemd service takes the `escalator` proof credential from
+the root-controlled Warden key directory. Warden policy separately limits
+the allowed action and target.
+
+Sentinel retains its private `spool` by default. An explicit
+`HARW_DOD_ESCALATOR_SPOOL_GID` setting in the Sentinel unit selects
+`/var/lib/harw-dod/escalator-spool`. Use the numeric GID of `harw-findings`.
+The package's tmpfiles rule provisions this distinct setgid reader spool
+and preserves its mode across boots and upgrades. Sentinel produces
+enforcement records only for complete unique trigger origins. Historic
+and incomplete records remain available for review.
+
+Run the same command with the same spool ID to read its existing receipt,
+including after a service restart. An unresolved intent is retained and
+reconciled against the Warden's durable action ledger by exact nonce and
+authorization. A missing terminal record leaves the outcome unresolved,
+including after the displayed deadline. A recovered execution receipt records historical execution.
+The 30-second hold may already have expired.
+
+Root can opt in to an independent early Thaw with
+`allow_early_thaw = true` in the Escalator policy and the Warden's own
+`thaw-cgroup` grant. The same dedicated approver runs
+`/usr/local/libexec/harw-dod/harw-dod-approve <spool-id> --thaw`.
+The helper displays the original Freeze approval and scheduled release
+before requesting separate administrator authentication. The Warden
+checks the exact original Freeze, live Cgroup identity and still-active
+timed hold before it thaws the Cgroup. It continues to own the automatic
+timer. Repeating the command retrieves the independently recorded Thaw receipt.
+
+The independent approver listener requires Linux socket-bound peer pidfds
+(`SO_PEERPIDFD`). This keeps the approval bound to the connecting process
+through confirmation and administrator authentication.
+
+Before upgrading an older Warden to the native nftables backend, use the
+installed Warden to lift its existing network isolations. Stop the old
+Warden socket and service after those releases. The package installer
+checks the prior table without changing it and refuses replacement if
+the table still contains objects or its state cannot be verified.
+
+The TUI approval path remains planned. The TUI would send
+   `RequestApproval{proposal_id}` to the escalator; harw starts no
+   `pkexec` and no dialog. The escalator calls polkit
+   `CheckAuthorization` with details taken from its own proposal (action,
+   cgroup, rule, short hash, digest) and the desktop's graphical polkit
+   agent renders them. A different `proposal_id` shows a different
+   dialog, so harw cannot misrepresent what is approved. This path has no
+   free-text input, so the hold is "until lifted"; set a hold duration via
+   path A. **Planned (PL-100 Phase 3.3).**
 
 For a policy with `allow_early_thaw = true`, the same enrolled requester
 can run the helper with the original Freeze spool ID and `--thaw`. It
@@ -429,10 +472,10 @@ See [opt-in setup and exercise](#opt-in-escalator-setup-and-exercise).
 | `[dod.triage]`, `/dod model` | planned (PL-100 Phase 1.9) |
 | `DodWatch`, dispatch, `[dod.watch]`, `harw-dod-watch` user unit | planned (PL-100 Phase 2.1-2.2) |
 | Verdict store, `harw dod verdicts` | planned (PL-100 Phase 2.3-2.4) |
-| Independent `harw-escalator` socket service | packaged, opt-in on Linux |
-| Root-owned `warden.toml` and Warden deny list | implemented |
-| Independent `harw-dod-approve` and the Freeze/early-Thaw Polkit actions | packaged, opt-in on Linux |
-| `RequestApproval` and `[dod.approve]` | planned (PL-100 Phase 3.3) |
+| Independent `harw-escalator` socket service and exact timed Freeze proposals | packaged opt-in Linux path |
+| Root-owned `warden.toml`, Warden deny list, kill and isolation | source-implemented; real VM and kernel acceptance remain open |
+| Independent `harw-dod-approve` and Freeze/early-Thaw Polkit actions | packaged opt-in Linux path |
+| TUI `RequestApproval` and `[dod.approve]` | planned (PL-100 Phase 3.3) |
 | `harw dod proposals`, `harw dod frozen` | planned (PL-100 Phase 3.3) |
 | `security-hunter`, `/dod tune` | planned (PL-100 Phase 4) |
 | `harw dod warden enable/disable/status`, `/dod status`, `/dod view` | implemented |
@@ -570,16 +613,17 @@ reported finding (triggering events plus up to 32 ring events as context,
 written by a bounded writer thread). The spool keeps 14 days and at most
 1 GiB, including records nobody consumed. `<--home>/finding-throttle.json`
 (`0600`) persists the dedup cooldown per `dedup_key` across restarts.
-`<--home>/listener-history.json` (`0600`, PL-100 WP1.6) persists the
-listeners the `listener-new` rule already knows: on the very first start the
-sentinel learns every open listener silently and reports only listeners that
-appear later. A history that cannot be used (unreadable, larger than 1 MiB,
-corrupt, foreign version) never stops the sentinel, but it is never relearned
-silently either: the first cycle exports a `sensor-degraded` finding for
-`sentinel-listener-history`, `health.json` reports `listener_history` as
-`degraded` (with `state_unreadable`, `state_not_regular_file`,
-`state_too_large` or `state_invalid`) until the next restart, and the journal
-names the reason. Do not create these files by hand or through tmpfiles.
+`<--home>/listener-history.json` (`0600`) persists the listeners the
+`listener-new` rule already knows. The first cycle learns quietly when
+both the history and its installation witness are absent. The Sentinel
+syncs `<--home>/listener-history-installed` before persisting the baseline
+and backfills it on the first cycle after an upgrade with valid history.
+If established history is missing or either file is rejected, the Sentinel
+evaluates listeners against an empty prepared history before learning. It
+also records a `sensor-degraded` event and exports the reason under
+`listener_history` in `health.json` for that process. Finding export and
+spool counters describe delivery separately. Keep both files in the
+protected Sentinel state directory.
 
 **Startup checks of the sentinel (PL-100 owner review).**
 
@@ -589,7 +633,7 @@ names the reason. Do not create these files by hand or through tmpfiles.
   and its temporary sibling `.<name>.tmp`, the throttle state
   `<--home>/finding-throttle.json` with its `.finding-throttle.json.tmp`,
   the listener history `<--home>/listener-history.json` with its
-  `.listener-history.json.tmp`, and the IPC socket (`--socket`, default
+  `.listener-history.json.tmp`, the installation witness and its temporary sibling, and the IPC socket (`--socket`, default
   `<--home>/sentinel.sock`), which is unlinked and re-bound at every start.
   `--socket` must be absolute; a socket in a directory that does not exist
   yet is not compared (binding there fails anyway). Independently, the bind
@@ -635,8 +679,8 @@ Unix-only.
 | `--finding-cooldown-secs <n>` | `[sentinel] finding_cooldown_secs`, else `600` (0 … 604800) | a repeat of the same `dedup_key` (rule, uid, cgroup, coarse subject such as /24 or /64 plus port) inside this window only raises `occurrences`; stronger hardness, higher severity or a clock jump back report it again |
 | `--probe-peer-user <name\|uid>` | `[sentinel] probe_peer_users`, else `harw-probe-bpf`, `harw-probe-fs` | accounts whose processes may submit events over the IPC socket (`SO_PEERCRED`; repeatable, replaces the configured list and the default). uid 0 is always allowed; other peers are closed unread and counted in `ipc.peers_rejected_total` |
 | `--workspace-root <abs dir>` | none | the workspace drift sensor and its Landlock read root run only with an explicit absolute directory; `/` and relative roots are refused |
-| `--container-sensor <auto\|on\|off>` | `[sentinel] container_sensor`, else `auto` | container sensor (PL-100 WP1.8): `auto` and `on` run one sensor per known layout (`libpod-*.scope` below `/sys/fs/cgroup/machine.slice`, `docker-*.scope` below `system.slice`), even when no runtime is detected at start (rootful Podman is daemonless, and the sentinel starts before the first container); `off` runs none. With `auto` on a cgroup v2 root, a cgroup directory that does not exist yet (systemd creates `machine.slice` only with the first container) is an empty reading, never a degraded sensor; without a cgroup v2 root the container sensors report themselves degraded at the first poll. With `on`, a layout whose runtime was detected neither by its socket (`/run/podman/podman.sock`, `/run/docker.sock`) nor by a running scope at start and that has no cgroup directory reports the sensor as degraded. Docker with the `cgroupfs` driver (`/sys/fs/cgroup/docker/<id>`, no `.scope` names) is not supported: with `auto` and `on` the sentinel reports it once per start as `sensor-degraded` (sensor `container-docker-cgroupfs`) instead of staying silently blind. Every container scope is reported only as `container_unowned_<id>` (the sentinel has no list of containers harw started) |
-| `--advisory-db <abs dir>` and `--advisory-lockfile <abs file>` (repeatable, at most 64) | none | offline RustSec advisory sensor (`harw-dod-advisory`, PL-100 WP1.8, O11 source "Advisory"): runs only with both flags. It checks every crates.io package of the given `Cargo.lock` files against a local `rustsec/advisory-db` checkout and reports vulnerable or informational versions as `structure-drift` findings. Each lockfile becomes its own read-only Landlock file rule (never its project directory), the database a read-only directory rule. The sentinel has no network: keeping the checkout current (own account, own timer) is an operator task; a checkout older than the staleness bound is reported as `sensor-degraded` |
+| `--container-sensor <auto\|on\|off>` | `[sentinel] container_sensor`, else `auto` | container sensor (PL-100 WP1.8): `auto` and `on` run one sensor per known layout (`libpod-*.scope` below `/sys/fs/cgroup/machine.slice`, `docker-*.scope` below `system.slice`), even when no runtime is detected at start (rootful Podman is daemonless, and the sentinel starts before the first container); `off` runs none. With `auto` on a cgroup v2 root, a cgroup directory that does not exist yet (systemd creates `machine.slice` only with the first container) is an empty reading, never a degraded sensor; without a cgroup v2 root the container sensors report themselves degraded at the first poll. With `on`, a layout whose runtime was detected neither by its socket (`/run/podman/podman.sock`, `/run/docker.sock`) nor by a running scope at start and that has no cgroup directory reports the sensor as degraded. Docker with the `cgroupfs` driver (`/sys/fs/cgroup/docker/<id>`, no `.scope` names) is not supported: with `auto` and `on` the sentinel checks for it each poll and reports `sensor-degraded` on entry into an impaired episode (sensor `container-docker-cgroupfs`). Health distinguishes a detected layout from a failed check. Every container scope is reported only as `container_unowned_<id>` (the sentinel has no list of containers harw started) |
+| `--advisory-db <abs dir>` and `--advisory-lockfile <abs file>` (repeatable, at most 64) | none | offline RustSec advisory sensor (`harw-dod-advisory`, PL-100 WP1.8, O11 source "Advisory"): runs only with both flags. It checks every crates.io package of the given `Cargo.lock` files against a local `rustsec/advisory-db` checkout and reports vulnerable or informational versions as `structure-drift` findings. Each lockfile becomes its own read-only Landlock file rule (never its project directory), the database a read-only directory rule. A separate offline-sensor updater maintains the checkout and its update witness. Missing, invalid and stale update evidence report `sensor-degraded` |
 | `--print-sandbox` | off | prints the effective Landlock read/read-write roots, refused roots with their reason, the state files below `--home` (`state-file`), where the probe accounts come from (`ipc-peer-source`: `command-line`, `dod-config` or `built-in`), the admitted IPC peer uids and the container switch with its source, layouts and their availability rule (`container-sensor`, `container-layout` … `on-demand`/`required`) and unsupported layouts (`container-unsupported`), then exits (run it with the same flags as the unit) |
 
 **Sentinel settings in `config.toml` (PL-100).** The optional table
@@ -674,77 +718,39 @@ thermal, blockio and GPU sensors therefore read them through alias roots
 (one symlink level per class entry into `/sys/devices`), and the sentinel's
 Landlock ruleset grants `/sys/devices` read-only; `--print-sandbox` lists it
 as `landlock\tread\t"/sys/devices"`. Fixture roots outside `/sys` stay plain
-roots. `/proc` was already a read root; the auid (`/proc/<pid>/loginuid`) is
-read by `harw-probe-fs`, whose Landlock ruleset now includes `/proc`
-read-only.
+roots. `/proc` remains a read root.
 
-#### fanotify probe watch scope (PL-100 WP1.6)
+#### Filesystem coverage
 
-`harw-probe-fs` is part of `harw-dod.target`. Its unit passes
-`--config /etc/harw-dod/config.toml` (group `harw-dod-config`; a missing,
-untrusted or invalid file refuses the start) and no placeholder root. The
-watch scope comes from the optional table `[probe_fs]`, per key, else from
-built-in defaults that cover the locations of the `persistence-write` rule:
+The released filesystem probe uses the compatibility command and a skipped,
+unprivileged unit. `coverage.filesystem` is `unsupported` in Sentinel health.
+Existing `[probe_fs]` configuration remains parseable. The host installer
+(`sudo make -C harw-dod install-existing`) stops a running legacy probe and
+verifies that its unit is inactive before replacing the package files.
+When upgrading through another installer, stop `harw-probe-fs.service` and
+verify it is inactive before replacing the files. The compatibility unit
+follows target stops and its start condition handles old `target.wants` links.
 
-```toml
-[probe_fs]
-# every write below these directories counts
-scope_roots = ["/etc", "/var/spool/cron", "/var/spool/at", "/usr/lib/systemd",
-               "/usr/local/lib/systemd", "/lib/systemd", "/usr/share/systemd",
-               "/usr/local/share/systemd", "/usr/lib/udev/rules.d",
-               "/usr/local/lib/udev/rules.d", "/lib/udev/rules.d"]
-# directories holding home directories, or home directories themselves
-home_roots = ["/home", "/var/home", "/root", "/var/roothome"]
-# below a home root only paths that start, after at most two components
-# (the user name, or domain and user name), with one of these entries count
-home_entries = [".ssh", ".config/systemd", ".local/share/systemd", ".config/autostart",
-                ".config/environment.d", ".pam_environment", ".bashrc", ".bash_aliases",
-                ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc",
-                ".zprofile", ".zshenv", ".zlogin"]
-```
+Re-enabling collection requires a descriptor-free source with metadata-only
+scope and Linux VM evidence. The kernel fixture must demonstrate that a
+write to an operator-selected root-owned `0600` file produces a bounded event
+and the probe cannot obtain a readable event descriptor or read its content.
 
-No user name appears in the file, and a directory an attacker creates later
-(`~/.config/autostart`) is still covered: Landlock and the fanotify marks
-span the whole home roots, only forwarding is filtered (a browser cache
-write never reaches the sentinel). Roots are absolute, never `/`, at most 64
-per list. `--scope-root`/`--home-root` replace both root lists,
-`--home-entry` the entries; the shipped files show the table commented out
-(reader-first). The unit uses `ProtectHome=read-only` instead of `yes`, so
-the home roots stay visible to the probe. The probe also:
+#### Advisory database coverage
 
-- coalesces repeated writes of one process to one file within 2 s into one
-  event (`FAN_MODIFY` and `FAN_CLOSE_WRITE` give the same `file-write`);
-- keeps the kernel bound on its event queue (`fs.fanotify.max_queued_events`,
-  default 16384; no `FAN_UNLIMITED_QUEUE`), so a writer faster than the probe
-  cannot grow kernel memory without bound, and reports a queue overflow as
-  `SensorDegraded` of its sensor id (`fsmon-0`), which the sentinel exports
-  as a `sensor-degraded` finding;
-- places its fanotify marks before the Landlock self-restriction: a root the
-  probe account cannot read (`/var/spool/cron` and `/var/spool/at` with mode
-  `0700`, `/root`) is marked through its nearest readable ancestor on the
-  same filesystem (`FAN_MARK_FILESYSTEM` marks the whole filesystem anyway).
-  If a root lies on a filesystem without any readable path at or above it
-  (for example a separate `/var` or `/root` with mode `0700`), its writes are
-  not observed: the probe logs a `warn` line with counts only and sends one
-  `SensorDegraded` of its sensor id at start, so the sentinel exports a
-  `sensor-degraded` finding instead of staying silently blind;
-- marks every filesystem mounted below a root at start as well (read from
-  `/proc/self/mountinfo`, at most 4 MiB; `autofs` triggers are not touched):
-  an NFS or autofs home, a systemd-homed or ecryptfs mount below `/home` is
-  marked through its mount point, and one it cannot mark counts as uncovered
-  and leads to the same start-time `SensorDegraded`. Mounts that appear after
-  the start (systemd-homed or autofs at login) and roots that were absent at
-  start (for example `/var/spool/cron` before cronie is installed; their
-  number is logged on `info`) stay unobserved until the probe restarts
-  (`sudo systemctl restart harw-probe-fs.service`). Like a root itself, a
-  hung hard NFS mount below a root stalls the start;
-- opens every event descriptor and every mark target non-blocking
-  (`O_NONBLOCK`), so a FIFO without a writer below a watched root cannot stall
-  the probe;
-- reads `/proc/<pid>/loginuid` for the auid (Landlock read root `/proc`);
-- treats an event the kernel could not open for it (a write on the marked
-  filesystem outside the Landlock read roots, `EACCES`/`EPERM`) as skipped,
-  not as a sensor error.
+The opt-in Sentinel reads the checkout and scans the specified lockfiles.
+A separate account should refresh an administrator-controlled database
+directory outside the Sentinel's writable state, then atomically replace
+`.harw-advisory-updated-at` there with a UTC RFC3339 timestamp followed by a
+newline. Write the witness to a temporary regular file in the same directory
+and replace it only after the installed snapshot refresh succeeds. A fetch
+without an installed snapshot update leaves the witness untouched.
+
+Sentinel health distinguishes `disabled`, `missing`, `degraded`, `stale`
+(at 14 days), and `fresh`. This is update evidence from the separate updater,
+independent of sensor poll success and finding delivery. Path errors and
+future or malformed witnesses never imply freshness. Older readers ignore
+the optional schema-v1 `coverage` object.
 
 **Rule configuration of the host (PL-100 WP1.6).** Before its Landlock
 self-restriction the sentinel builds the configuration of the path and
@@ -889,9 +895,8 @@ target list).
    started and `install` reports that failure after the files are in
    place. `sudo make -C harw-dod install-existing` installs already built
    artifacts without the enable step. `DESTDIR=/path/to/stage make -C harw-dod
-   stage` runs the same `install` target into a staging root; it, too,
-   ends with the enable step (flagged in PL-97 §8.4 against the "no silent
-   services" policy, still open).
+   stage` builds and installs the artifacts into a staging root with no host
+   service operations.
 
 4. **Configure.** Copy the shipped example and choose exactly one profile:
    ```sh
@@ -917,12 +922,8 @@ target list).
    ```
    Runs the explicit configuration/profile validation first and refuses to
    enable without a chosen `active_profile` (`harw dod enable` exits `3`). This starts and enables
-   `harw-sentinel.service`, `harw-probe-bpf.service` and
-   `harw-probe-fs.service` under `harw-dod.target` — observation only,
-   never the Warden. The fanotify probe watches the persistence locations
-   from `[probe_fs]` or its built-in defaults (see
-   [above](#fanotify-probe-watch-scope-pl-100-wp16)); a drop-in with
-   `--scope-root`/`--home-root` narrows or widens that.
+   `harw-sentinel.service` and `harw-probe-bpf.service` under
+   `harw-dod.target`. Warden activation remains a separate operator action.
 
 ### The Warden — shipped but disabled
 
@@ -1072,9 +1073,7 @@ disable Warden separately when there are no remaining holds to manage.
   configuration explicitly: `harw-sentinel --config
   /etc/harw-dod/config.toml --home /var/lib/harw-dod --socket
   /run/harw/sentinel.sock --findings-export …/export/findings.jsonl
-  --health-export …/export/health.json`, `harw-probe-bpf --config …` and
-  `harw-probe-fs --config …` (the fanotify probe, too, refuses to start on
-  an unusable explicit configuration).
+  --health-export …/export/health.json` and `harw-probe-bpf --config …`.
   With an explicit `--config`, a missing, untrusted (wrong owner,
   group/world writable, symlink) or invalid configuration makes the
   sentinel refuse to start; only when started **without** `--config` (by

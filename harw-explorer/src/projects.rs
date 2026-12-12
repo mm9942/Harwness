@@ -24,12 +24,46 @@ use std::path::{Component, Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
+use crate::ExplorerResult;
+use crate::scan::Scan;
 use crate::{FileKind, Node, Project, ProjectKind};
 
 /// Mindestanzahl direkter Dateien für eine Dokumentsammlung.
 const DOCUMENTS_MIN_FILES: usize = 3;
 /// Mindestanteil (in Prozent) an PDF/Markdown unter den direkten Dateien.
 const DOCUMENTS_MIN_PERCENT: usize = 60;
+
+/// Project discovery without a full content or relation inventory.
+#[derive(Debug)]
+pub struct ProjectScan {
+    pub projects: Vec<Project>,
+    pub entries: usize,
+    pub truncated: bool,
+}
+
+impl ProjectScan {
+    /// Discovers projects at an already resolved workspace root. Beyond ignore
+    /// metadata, only manifests are read. Document collections use Markdown/PDF
+    /// filenames.
+    ///
+    /// # Errors
+    /// Returns an I/O error for an inaccessible root and `Interrupted` if
+    /// the caller stops the scan.
+    pub fn build(
+        root: &Path,
+        options: &crate::ExplorerOptions,
+        should_stop: &dyn Fn() -> bool,
+    ) -> ExplorerResult<Self> {
+        let scan = Scan::new(root, should_stop)?;
+        let (nodes, truncated) = crate::walk::walk_scan(&scan, options, false)?;
+        let projects = detect_projects_with(&scan, &nodes)?;
+        Ok(Self {
+            projects,
+            entries: nodes.len(),
+            truncated: truncated || scan.read_limit_reached(),
+        })
+    }
+}
 
 /// Erkennt alle Projekte unterhalb von `root` anhand der vom Walk gelieferten
 /// `nodes` (Pfade relativ zu `root`).
@@ -38,12 +72,23 @@ const DOCUMENTS_MIN_PERCENT: usize = 60;
 /// Pfad). Ergebnis ist nach `(root, kind.label())` sortiert und dedupliziert.
 #[must_use]
 pub fn detect_projects(root: &Path, nodes: &[Node]) -> Vec<Project> {
-    let tree = Tree::new(nodes);
+    Scan::new(root, &|| false)
+        .and_then(|scan| detect_projects_with(&scan, nodes))
+        .unwrap_or_default()
+}
+
+pub(crate) fn detect_projects_with(
+    scan: &Scan<'_>,
+    nodes: &[Node],
+) -> ExplorerResult<Vec<Project>> {
+    let root = scan.root;
+    let tree = Tree::new(scan, nodes)?;
     let mut projects = Vec::new();
 
     for dir in &tree.dirs {
-        detect_manifest_projects(root, dir, &tree, &mut projects);
-        if root.join(dir).join(".git").exists() {
+        scan.checkpoint()?;
+        detect_manifest_projects(scan, dir, &tree, &mut projects);
+        if scan.git_marker(&dir.join(".git")) {
             projects.push(Project {
                 root: dir.clone(),
                 kind: ProjectKind::Git,
@@ -59,6 +104,7 @@ pub fn detect_projects(root: &Path, nodes: &[Node]) -> Vec<Project> {
         .map(|project| project.root.clone())
         .collect();
     for dir in &tree.dirs {
+        scan.checkpoint()?;
         if !project_roots.contains(dir) && tree.is_document_folder(dir) {
             projects.push(Project {
                 root: dir.clone(),
@@ -76,7 +122,8 @@ pub fn detect_projects(root: &Path, nodes: &[Node]) -> Vec<Project> {
             .then_with(|| a.kind.label().cmp(b.kind.label()))
     });
     projects.dedup_by(|a, b| a.root == b.root && a.kind == b.kind);
-    projects
+    scan.checkpoint()?;
+    Ok(projects)
 }
 
 /// Aus `nodes` abgeleitete Sicht: Verzeichnisse und ihre direkten Dateien.
@@ -88,11 +135,12 @@ struct Tree<'a> {
 }
 
 impl<'a> Tree<'a> {
-    fn new(nodes: &'a [Node]) -> Self {
+    fn new(scan: &Scan<'_>, nodes: &'a [Node]) -> ExplorerResult<Self> {
         let mut dirs = BTreeSet::new();
         dirs.insert(PathBuf::new());
         let mut files: BTreeMap<PathBuf, Vec<(String, &'a FileKind)>> = BTreeMap::new();
         for node in nodes {
+            scan.checkpoint()?;
             if node.kind == FileKind::Dir {
                 dirs.insert(node.path.clone());
             } else if let Some(name) = node.path.file_name() {
@@ -107,7 +155,7 @@ impl<'a> Tree<'a> {
                     .push((name.to_string_lossy().into_owned(), &node.kind));
             }
         }
-        Self { dirs, files }
+        Ok(Self { dirs, files })
     }
 
     /// `true`, wenn `dir` eine direkte Datei namens `name` enthält.
@@ -140,19 +188,21 @@ impl<'a> Tree<'a> {
 }
 
 /// Prüft ein Verzeichnis auf alle manifestbasierten Projektarten.
-fn detect_manifest_projects(root: &Path, dir: &Path, tree: &Tree<'_>, out: &mut Vec<Project>) {
+fn detect_manifest_projects(scan: &Scan<'_>, dir: &Path, tree: &Tree<'_>, out: &mut Vec<Project>) {
+    let root = scan.root;
     if tree.has_file(dir, "Cargo.toml") {
-        detect_cargo(root, dir, tree, out);
+        detect_cargo(scan, dir, tree, out);
     }
     if tree.has_file(dir, "package.json") {
-        out.push(detect_node(root, dir, tree));
+        out.push(detect_node(scan, dir, tree));
     }
-    if let Some(project) = detect_python(root, dir, tree) {
+    if let Some(project) = detect_python(scan, dir, tree) {
         out.push(project);
     }
     if tree.has_file(dir, "go.mod") {
         let manifest = dir.join("go.mod");
-        let name = read_manifest(root, &manifest)
+        let name = scan
+            .manifest(&manifest)
             .and_then(|text| {
                 text.lines().find_map(|line| {
                     let rest = line.trim().strip_prefix("module")?;
@@ -172,9 +222,10 @@ fn detect_manifest_projects(root: &Path, dir: &Path, tree: &Tree<'_>, out: &mut 
     }
 }
 
-fn detect_cargo(root: &Path, dir: &Path, tree: &Tree<'_>, out: &mut Vec<Project>) {
+fn detect_cargo(scan: &Scan<'_>, dir: &Path, tree: &Tree<'_>, out: &mut Vec<Project>) {
+    let root = scan.root;
     let manifest = dir.join("Cargo.toml");
-    let Some(table) = read_toml(root, &manifest) else {
+    let Some(table) = read_toml(scan, &manifest) else {
         // Unlesbar: als Crate mit Ordnernamen führen, damit das Projekt sichtbar bleibt.
         out.push(simple_project(
             root,
@@ -215,9 +266,10 @@ fn detect_cargo(root: &Path, dir: &Path, tree: &Tree<'_>, out: &mut Vec<Project>
     }
 }
 
-fn detect_node(root: &Path, dir: &Path, tree: &Tree<'_>) -> Project {
+fn detect_node(scan: &Scan<'_>, dir: &Path, tree: &Tree<'_>) -> Project {
+    let root = scan.root;
     let manifest = dir.join("package.json");
-    let json = read_manifest(root, &manifest).and_then(|text| {
+    let json = scan.manifest(&manifest).and_then(|text| {
         serde_json::from_str::<serde_json::Value>(&text)
             .map_err(|error| tracing::debug!(path = %manifest.display(), %error, "package.json nicht lesbar"))
             .ok()
@@ -246,7 +298,7 @@ fn detect_node(root: &Path, dir: &Path, tree: &Tree<'_>) -> Project {
         }
     }
     if tree.has_file(dir, "pnpm-workspace.yaml")
-        && let Some(text) = read_manifest(root, &dir.join("pnpm-workspace.yaml"))
+        && let Some(text) = scan.manifest(&dir.join("pnpm-workspace.yaml"))
     {
         patterns.extend(parse_pnpm_packages(&text));
     }
@@ -277,10 +329,11 @@ fn detect_node(root: &Path, dir: &Path, tree: &Tree<'_>) -> Project {
     }
 }
 
-fn detect_python(root: &Path, dir: &Path, tree: &Tree<'_>) -> Option<Project> {
+fn detect_python(scan: &Scan<'_>, dir: &Path, tree: &Tree<'_>) -> Option<Project> {
+    let root = scan.root;
     if tree.has_file(dir, "pyproject.toml") {
         let manifest = dir.join("pyproject.toml");
-        let name = read_toml(root, &manifest).and_then(|table| {
+        let name = read_toml(scan, &manifest).and_then(|table| {
             let project = table.get("project").and_then(|p| p.get("name"));
             let poetry = table
                 .get("tool")
@@ -301,7 +354,9 @@ fn detect_python(root: &Path, dir: &Path, tree: &Tree<'_>) -> Option<Project> {
     }
     if tree.has_file(dir, "setup.cfg") {
         let manifest = dir.join("setup.cfg");
-        let name = read_manifest(root, &manifest).and_then(|text| parse_setup_cfg_name(&text));
+        let name = scan
+            .manifest(&manifest)
+            .and_then(|text| parse_setup_cfg_name(&text));
         return Some(simple_project(
             root,
             dir,
@@ -507,16 +562,8 @@ fn string_list(value: Option<&toml::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn read_manifest(root: &Path, manifest: &Path) -> Option<String> {
-    std::fs::read_to_string(root.join(manifest))
-        .map_err(
-            |error| tracing::debug!(path = %manifest.display(), %error, "Manifest nicht lesbar"),
-        )
-        .ok()
-}
-
-fn read_toml(root: &Path, manifest: &Path) -> Option<toml::Table> {
-    let text = read_manifest(root, manifest)?;
+fn read_toml(scan: &Scan<'_>, manifest: &Path) -> Option<toml::Table> {
+    let text = scan.manifest(manifest)?;
     toml::from_str::<toml::Table>(&text)
         .map_err(|error| tracing::debug!(path = %manifest.display(), %error, "TOML-Manifest nicht lesbar"))
         .ok()
@@ -819,6 +866,102 @@ mod tests {
         // Bereits Projektwurzel → keine zusätzliche Dokumentsammlung.
         assert!(find(&projects, "pkg", ProjectKind::Documents).is_none());
         assert!(find(&projects, "pkg", ProjectKind::Node).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn project_scan_honors_ignores_and_finds_deep_project_and_worktree() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let checkout = root.join("projects/deep/worktree");
+        let ignored = root.join("ignored");
+        let docs = root.join("projects/deep/notes");
+        let admin = root.join("git-admin/worktrees/demo");
+        for folder in [&checkout, &ignored, &docs, &admin] {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(root.join(".gitignore"), "ignored/\n")?;
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )?;
+        fs::write(admin.join("commondir"), "../..\n")?;
+        fs::write(
+            checkout.join("Cargo.toml"),
+            "[package]\nname = 'nested-demo'\n",
+        )?;
+        fs::write(ignored.join("Cargo.toml"), "[package]\nname = 'excluded'\n")?;
+        for file in ["a.md", "b.md", "c.pdf"] {
+            fs::write(docs.join(file), "fixture")?;
+        }
+
+        let scan = ProjectScan::build(root, &crate::ExplorerOptions::default(), &|| false)?;
+        assert!(!scan.truncated);
+        let git = find(&scan.projects, "projects/deep/worktree", ProjectKind::Git);
+        assert!(git.is_some());
+        let cargo = find(
+            &scan.projects,
+            "projects/deep/worktree",
+            ProjectKind::CargoCrate,
+        )
+        .ok_or("nested crate")?;
+        assert_eq!(cargo.name, "nested-demo");
+        assert!(
+            find(
+                &scan.projects,
+                "projects/deep/notes",
+                ProjectKind::Documents
+            )
+            .is_some()
+        );
+        assert!(find(&scan.projects, "ignored", ProjectKind::CargoCrate).is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_scan_refuses_special_files_and_linked_manifests() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("workspace");
+        fs::create_dir(&root)?;
+        let outside_manifest = dir.path().join("outside.toml");
+        fs::write(&outside_manifest, "[package]\nname = 'outside'\n")?;
+        symlink(outside_manifest, root.join("Cargo.toml"))?;
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(root.join("setup.py"))
+            .status()?;
+        assert!(fifo.success());
+
+        let scan = ProjectScan::build(&root, &crate::ExplorerOptions::default(), &|| false)?;
+        assert!(scan.projects.is_empty());
+        assert_eq!(scan.entries, 0);
+        let index = crate::ExplorerIndex::build(&root, &crate::ExplorerOptions::default())?;
+        assert!(index.projects.is_empty());
+        assert!(index.nodes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn project_scan_marks_oversized_manifest_and_observes_cancellation() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let manifest = fs::File::create(dir.path().join("Cargo.toml"))?;
+        manifest.set_len(5 * 1024 * 1024)?;
+        for index in 0..15 {
+            fs::write(dir.path().join(format!("f{index}.txt")), "fixture")?;
+        }
+        let options = crate::ExplorerOptions::default();
+        let scan = ProjectScan::build(dir.path(), &options, &|| false)?;
+        assert!(scan.truncated);
+        assert!(find(&scan.projects, "", ProjectKind::CargoCrate).is_some());
+
+        let checkpoints = std::cell::Cell::new(0);
+        let result = ProjectScan::build(dir.path(), &options, &|| {
+            checkpoints.set(checkpoints.get() + 1);
+            checkpoints.get() >= 5
+        });
+        assert!(matches!(result, Err(crate::ExplorerError::Interrupted)));
         Ok(())
     }
 

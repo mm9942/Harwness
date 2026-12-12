@@ -2,26 +2,20 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
-use harw_session_remote::{
-    ConnectCancellation,
-    rollover::{MountedRollover, RolloverError},
-    terminal as remote,
-};
-use tokio::time::Instant;
+use harw_session_remote::{ConnectCancellation, rollover::MountedRollover, terminal as remote};
 
-use crate::{ConnectionProfile, NodeContext, RemoteConnectError, SdkError};
+use crate::{ConnectionProfile, NodeContext, RemoteConnectError};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(240);
+pub use remote::PartialInputReceipt;
 
 /// One pinned node and enrolled identity for opening independent terminal sockets.
 #[derive(Clone)]
 pub struct TerminalClient {
     context: NodeContext,
     profile: ConnectionProfile,
-    scope: Arc<()>,
     managed: Option<Arc<MountedRollover>>,
+    scope: Arc<()>,
 }
 
 impl TerminalClient {
@@ -29,30 +23,30 @@ impl TerminalClient {
         Self {
             context,
             profile,
-            scope: Arc::new(()),
             managed: None,
+            scope: Arc::new(()),
         }
     }
 
     /// Require the managed Onion route for this client and its terminal operations.
     ///
     /// # Errors
-    /// The mount does not match the pinned profile and caller, or the client is
-    /// already bound to a different mount.
+    /// The mount must match the pinned profile and caller. A bound client
+    /// requires the same mount for subsequent selections.
     pub fn with_managed_rollover(mut self, owner: Arc<MountedRollover>) -> crate::Result<Self> {
         if !owner.matches_profile(&self.profile.0)
-            || !self.context.matches_rollover_recipient(&owner)
+            || !owner.matches_recipient(self.context.rollover_identity())
         {
-            return Err(rollover_error(RolloverError::Scope));
+            return Err(crate::SdkError::from_rollover(crate::RolloverError::Scope));
         }
-        if let Some(current) = &self.managed {
-            if !Arc::ptr_eq(current, &owner) {
-                return Err(rollover_error(RolloverError::Scope));
+        if let Some(selected) = &self.managed {
+            if !Arc::ptr_eq(selected, &owner) {
+                return Err(crate::SdkError::from_rollover(crate::RolloverError::Scope));
             }
         } else {
             self.scope = Arc::new(());
-            self.managed = Some(owner);
         }
+        self.managed = Some(owner);
         Ok(self)
     }
 
@@ -76,20 +70,61 @@ impl TerminalClient {
     /// Configuration, pinned authentication, transport, or terminal admission failed.
     pub async fn connect(&self) -> crate::Result<TerminalConnection> {
         let cancel = ConnectCancellation::new();
-        let connection = if let Some(owner) = &self.managed {
-            let deadline = Instant::now() + CONNECT_TIMEOUT;
-            owner.synchronize_channel_before(deadline, &cancel)
-                .await
-                .map_err(rollover_error)?;
-            owner.connect_monitored_terminal(deadline, &cancel)
-                .await
-                .map_err(rollover_error)?
-        } else {
-            let connector = self.context.onion_connector().await?;
-            Box::pin(connector.connect_terminal(&self.profile.0, &cancel))
-                .await
-                .map_err(RemoteConnectError::from_remote)?
-        };
+        if self.managed.is_some() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(240);
+            return Box::pin(self.connect_managed_before(deadline, &cancel)).await;
+        }
+        let connector = self.context.onion_connector().await?;
+        let connection = Box::pin(connector.connect_terminal(&self.profile.0, &cancel))
+            .await
+            .map_err(RemoteConnectError::from_remote)?;
+        Ok(self.connection(connection))
+    }
+
+    /// Connect through the explicitly mounted owner within the platform's
+    /// existing absolute deadline and visit cancellation.
+    #[doc(hidden)]
+    pub async fn connect_managed_before(
+        &self,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<TerminalConnection> {
+        let owner = self
+            .managed
+            .as_ref()
+            .ok_or_else(|| crate::SdkError::from_rollover(crate::RolloverError::Scope))?;
+        Box::pin(owner.synchronize_channel_before(deadline, cancellation))
+            .await
+            .map_err(crate::SdkError::from_rollover)?;
+        let connection = Box::pin(owner.connect_monitored_terminal(deadline, cancellation))
+            .await
+            .map_err(crate::SdkError::from_rollover)?;
+        Ok(self.connection(connection))
+    }
+
+    /// Internal platform composition. The sealed stream's locator and the
+    /// normal SDK pin and enrollment are verified before terminal negotiation.
+    #[cfg(feature = "terminal-shared-carrier")]
+    #[doc(hidden)]
+    pub async fn connect_over(
+        &self,
+        stream: harw_onion::DialedTerminalOnionStream,
+        transport: &harw_node_transport::ClientOptions,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<TerminalConnection> {
+        if self.managed.is_some() {
+            return Err(crate::SdkError::from_rollover(crate::RolloverError::Scope));
+        }
+        let (local, verifier) = self.context.shared_carrier_identity();
+        let connection = harw_session_remote::connect_terminal_over(
+            stream, &self.profile.0, local, verifier, transport, cancellation,
+        )
+        .await
+        .map_err(RemoteConnectError::from_remote)?;
+        Ok(self.connection(connection))
+    }
+
+    fn connection(&self, connection: remote::TerminalConnection) -> TerminalConnection {
         let profiles = connection
             .profiles()
             .iter()
@@ -98,11 +133,12 @@ impl TerminalClient {
                 account: profile.account.clone(),
             })
             .collect();
-        Ok(TerminalConnection {
+        TerminalConnection {
             connection,
+            _rollover: self.managed.clone(),
             scope: Arc::clone(&self.scope),
             profiles,
-        })
+        }
     }
 
     /// Creates a fresh, single-attempt Open intent for this client.
@@ -124,17 +160,6 @@ impl TerminalClient {
     }
 }
 
-fn rollover_error(error: RolloverError) -> SdkError {
-    match error {
-        RolloverError::Connect(failure) => {
-            SdkError::RemoteConnect(RemoteConnectError::from_remote(failure))
-        }
-        error => SdkError::Session {
-            detail: error.to_string(),
-        },
-    }
-}
-
 /// Dimensions from 1 through 512 in each direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TerminalSize {
@@ -142,17 +167,6 @@ pub struct TerminalSize {
     pub rows: u16,
     /// Number of terminal columns.
     pub cols: u16,
-}
-
-/// A confirmed input prefix when later writes on the same socket were left unconfirmed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PartialInputReceipt {
-    /// The confirmed terminal input offset following the prefix.
-    pub offset: u64,
-    /// Bytes confirmed from the interrupted block.
-    pub consumed_bytes: usize,
-    /// Total bytes sent in that block.
-    pub requested_bytes: usize,
 }
 
 impl TerminalSize {
@@ -361,6 +375,14 @@ pub struct TerminalOutput {
     pub bytes: Vec<u8>,
 }
 
+impl TerminalOutput {
+    /// Constructs a block at the given attachment output offset.
+    #[must_use]
+    pub fn new(offset: u64, bytes: Vec<u8>) -> Self {
+        Self { offset, bytes }
+    }
+}
+
 impl fmt::Debug for TerminalOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TerminalOutput")
@@ -384,7 +406,7 @@ pub enum TerminalEvent {
     Attached(TerminalSnapshot),
     /// The PTY accepted the requested dimensions.
     Resized(TerminalSize),
-    /// The PTY refused these dimensions and kept the previously confirmed grid.
+    /// The PTY definitively refused these dimensions and kept the old size.
     ResizeRefused(TerminalSize),
     /// This socket released its writer.
     Detached(TerminalSnapshot),
@@ -543,6 +565,7 @@ impl TerminalError {
 /// including an input block, may await a reply at a time.
 pub struct TerminalConnection {
     connection: remote::TerminalConnection,
+    _rollover: Option<Arc<MountedRollover>>,
     scope: Arc<()>,
     profiles: Vec<TerminalProfile>,
 }
@@ -621,15 +644,18 @@ impl TerminalConnection {
             .map_err(TerminalError::from_remote)?)
     }
 
-    /// Whether a v2 resize can follow short writes on the current attachment.
+    /// Whether this v2 terminal can resize before pending short input is acknowledged.
     #[must_use]
     pub fn can_send_immediate_resize(&self) -> bool {
         self.connection.can_send_immediate_resize()
     }
 
-    /// Queue a v2 resize behind outstanding short writes on the same writer.
+    /// Queues a v2 resize in order behind the outstanding short input.
     pub async fn send_immediate_resize(&mut self, size: TerminalSize) -> Result<(), TerminalError> {
-        self.connection.send_immediate_resize(size.to_remote()).await.map_err(TerminalError::from_remote)
+        self.connection
+            .send_immediate_resize(size.to_remote())
+            .await
+            .map_err(TerminalError::from_remote)
     }
 
     /// Detaches the current writer and leaves the server-owned job to its grace period.
@@ -673,26 +699,24 @@ impl TerminalConnection {
             .map_err(TerminalError::from_remote)?)
     }
 
-    /// Whether the current writer can accept another short input block now.
-    #[must_use]
+    /// Whether a short input block can be sent before earlier receipts arrive.
     pub fn can_send_immediate_input(&self, len: usize) -> bool {
         self.connection.can_send_immediate_input(len)
     }
 
-    /// Send short input immediately when the negotiated protocol permits it.
-    /// Callers must still consume ordered receipts and discard unknown input.
-    pub async fn send_immediate_input(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
-        self.connection.send_immediate_input(bytes).await.map_err(TerminalError::from_remote)
-    }
-
-    /// The confirmed prefix if a partial receipt ended a v2 input burst.
+    /// The last verified prefix if a partial receipt stopped an input burst.
     #[must_use]
     pub fn partial_input_receipt(&self) -> Option<PartialInputReceipt> {
-        self.connection.partial_input_receipt().map(|receipt| PartialInputReceipt {
-            offset: receipt.offset,
-            consumed_bytes: receipt.consumed_bytes,
-            requested_bytes: receipt.requested_bytes,
-        })
+        self.connection.partial_input_receipt()
+    }
+
+    /// Sends short keyboard input without waiting for earlier receipts.
+    /// Treat transport loss or a broken input sequence as an unknown outcome.
+    pub async fn send_immediate_input(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
+        self.connection
+            .send_immediate_input(bytes)
+            .await
+            .map_err(TerminalError::from_remote)
     }
 
     /// Reads the next reply or terminal event. A pending read can be cancelled.
@@ -721,10 +745,9 @@ impl TerminalConnection {
             remote::TerminalEvent::Detached(session) => TerminalEvent::Detached(snapshot(session)),
             remote::TerminalEvent::Status(session) => TerminalEvent::Status(snapshot(session)),
             remote::TerminalEvent::State(session) => TerminalEvent::State(snapshot(session)),
-            remote::TerminalEvent::Output(block) => TerminalEvent::Output(TerminalOutput {
-                offset: block.offset,
-                bytes: block.bytes,
-            }),
+            remote::TerminalEvent::Output(block) => {
+                TerminalEvent::Output(TerminalOutput::new(block.offset, block.bytes))
+            }
             remote::TerminalEvent::OutputGap { from, to } => TerminalEvent::OutputGap { from, to },
             remote::TerminalEvent::InputConsumed { offset, bytes } => {
                 TerminalEvent::InputConsumed { offset, bytes }
@@ -805,6 +828,28 @@ mod tests {
             })
             .to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn managed_terminal_entry_requires_an_explicit_owner_before_dial()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pinned = profile("11", Some(ONION))?;
+        let context = NodeContext::new(
+            NodeCredentials::new("device", vec![3; 1952], OfflineSigner)?,
+            std::slice::from_ref(&pinned),
+        )?;
+        let result = context
+            .terminal(&pinned)?
+            .connect_managed_before(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                &ConnectCancellation::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SdkError::Rollover(crate::RolloverFailure::Scope))
+        ));
+        Ok(())
     }
 
     #[test]

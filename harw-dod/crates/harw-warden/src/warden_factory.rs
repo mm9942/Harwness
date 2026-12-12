@@ -17,9 +17,9 @@
 //!   (echte Dateisystemschreibzugriffe auf `cgroup_root`).
 //! - `IsolateNetwork`/`LiftIsolation`: erlaubt die Policy eine dieser
 //!   Aktionen ([`crate::isolation::network_actions_enabled`]), läuft sie über
-//!   [`crate::isolation::NftNetworkIsolator`] mit dem `nft`-Kindprozess
-//!   (nftables-Tabelle `inet harw_warden`, braucht `CAP_NET_ADMIN` und
-//!   `nft` ≥ 0.9.4), und [`ProductionWarden::sandbox`] trägt dessen Bedarf.
+//!   [`crate::isolation::NativeNetworkIsolator`] mit dem signierten Kernelziel,
+//!   atomaren Netfilter-Batches und Rückleseprüfung der eigenen Tabelle.
+//!   Der Socket wird vor dem Sandbox-Start geöffnet.
 //!   Sonst bekommt der Warden [`crate::isolation::DisabledNetworkIsolator`]
 //!   und einen leeren Bedarf: kein `execve`, kein `socket`, keine
 //!   Ausführungsrechte unter Landlock.
@@ -38,20 +38,20 @@
 //!   Landlock) und reicht sie hier nur durch.
 //!
 //! # Nebenläufigkeit
-//! Reiner Zusammenbau ohne Dateisystem- oder Netzzugriff; darf deshalb vor
-//! Landlock und seccomp laufen.
+//! Der Netfilter-Socket wird beim Zusammenbau vor Landlock und seccomp
+//! geöffnet. Regeln werden erst nach Warden-Prüfung einer Anfrage geändert.
 
 use std::path::Path;
 
 use harw_dod_warden::{
     CgroupFsObserver, CgroupV2Executor, ContainmentMarkers, NetworkIsolator, Warden, WardenParts,
-    WardenPolicy, WardenState,
+    WardenPolicy, WardenResult, WardenState,
 };
 use harw_dod_warden_proto::KeyRing;
 
 use crate::audit::TracingAuditSink;
 use crate::isolation::{
-    DisabledNetworkIsolator, NftNetworkIsolator, SandboxNeeds, network_actions_enabled,
+    DisabledNetworkIsolator, NativeNetworkIsolator, SandboxNeeds, network_actions_enabled,
 };
 
 /// Der produktive Warden und der Sandbox-Bedarf seines Netfilter-Backends.
@@ -78,15 +78,14 @@ pub struct ProductionWarden {
 ///
 /// # Returns
 /// Den Warden samt Sandbox-Bedarf.
-#[must_use]
 pub fn build_production_warden(
     cgroup_root: &Path,
     holds_dir: &Path,
     keys: KeyRing,
     policy: WardenPolicy,
     state: WardenState,
-) -> ProductionWarden {
-    let (isolator, sandbox) = network_isolator(cgroup_root, &policy);
+) -> WardenResult<ProductionWarden> {
+    let (isolator, sandbox) = network_isolator(cgroup_root, &policy)?;
     let warden = Warden::new(WardenParts {
         freezer: Box::new(CgroupV2Executor::new(cgroup_root)),
         thawer: Box::new(CgroupV2Executor::new(cgroup_root)),
@@ -99,7 +98,7 @@ pub fn build_production_warden(
         state,
         markers: ContainmentMarkers::new(holds_dir),
     });
-    ProductionWarden { warden, sandbox }
+    Ok(ProductionWarden { warden, sandbox })
 }
 
 // Netfilter-Backend nur bei erlaubter Netzaktion, sonst der abgeschaltete
@@ -107,16 +106,16 @@ pub fn build_production_warden(
 fn network_isolator(
     cgroup_root: &Path,
     policy: &WardenPolicy,
-) -> (Box<dyn NetworkIsolator + Send + Sync>, SandboxNeeds) {
-    if network_actions_enabled(policy.actions()) {
-        let isolator = NftNetworkIsolator::from_cgroup_root(cgroup_root);
-        let sandbox = isolator.sandbox_needs();
-        let boxed: Box<dyn NetworkIsolator + Send + Sync> = Box::new(isolator);
-        (boxed, sandbox)
-    } else {
-        let boxed: Box<dyn NetworkIsolator + Send + Sync> = Box::new(DisabledNetworkIsolator);
-        (boxed, SandboxNeeds::default())
-    }
+) -> WardenResult<(Box<dyn NetworkIsolator + Send + Sync>, SandboxNeeds)> {
+    let backend: Box<dyn NetworkIsolator + Send + Sync> =
+        if network_actions_enabled(policy.actions()) {
+            Box::new(NativeNetworkIsolator::open(cgroup_root)?)
+        } else {
+            Box::new(DisabledNetworkIsolator)
+        };
+    // The native socket opens before sandboxing. The existing IPC allowlist
+    // already admits its sendto/recvfrom/close calls.
+    Ok((backend, SandboxNeeds::default()))
 }
 
 #[cfg(test)]
@@ -212,7 +211,9 @@ mod tests {
         let inode = std::fs::metadata(&job).map_err(ctx("metadata"))?.ino();
         let state =
             WardenState::open(state_dir.path(), at(1_800_000_000)?).map_err(ctx("state"))?;
-        let warden = build_production_warden(root.path(), &holds, keys()?, policy()?, state).warden;
+        let warden = build_production_warden(root.path(), &holds, keys()?, policy()?, state)
+            .map_err(ctx("production warden"))?
+            .warden;
 
         let action = WardenAction::FreezeCgroup {
             cgroup: CgroupId::try_from_str("harw.slice/job-1").map_err(ctx("cgroup"))?,
@@ -302,15 +303,14 @@ mod tests {
             keys()?,
             policy()?,
             state,
-        );
+        )
+        .map_err(ctx("production warden"))?;
         assert_eq!(production.sandbox, SandboxNeeds::default());
         Ok(())
     }
 
-    /// Mit erlaubter Isolation trägt der Bedarf das `nft`-Programm,
-    /// `/dev/null` und die Prozessstart-Aufrufe.
     #[test]
-    fn test_network_policy_carries_the_nft_sandbox_needs() -> TestResult {
+    fn test_native_network_policy_requires_no_exec_or_path_allowance() -> TestResult {
         let state_dir = private_tempdir()?;
         let state =
             WardenState::open(state_dir.path(), at(1_800_000_000)?).map_err(ctx("state"))?;
@@ -331,21 +331,9 @@ mod tests {
             keys()?,
             policy,
             state,
-        );
-        assert!(production.sandbox.read_exec_paths.iter().any(
-            |path| path.as_path() == std::path::Path::new(crate::isolation::DEFAULT_NFT_BINARY)
-        ));
-        assert_eq!(
-            production.sandbox.read_write_files,
-            vec![std::path::PathBuf::from("/dev/null")]
-        );
-        assert!(
-            production
-                .sandbox
-                .syscalls
-                .iter()
-                .any(|syscall| syscall.name == "execve")
-        );
+        )
+        .map_err(ctx("production warden"))?;
+        assert_eq!(production.sandbox, SandboxNeeds::default());
         Ok(())
     }
 
@@ -362,6 +350,7 @@ mod tests {
             policy()?,
             state,
         )
+        .map_err(ctx("production warden"))?
         .warden;
         let action = WardenAction::FreezeCgroup {
             cgroup: CgroupId::try_from_str("harw.slice/very-identifiable-cgroup")

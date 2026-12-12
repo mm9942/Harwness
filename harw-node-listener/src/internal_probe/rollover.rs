@@ -12,6 +12,7 @@ use harw_protocol::onion_rollover::{
     INTERNAL_STAGE_QUERY, INTERNAL_STAGED_QUERY, MAX_ROLLOVER_MESSAGE, ML_DSA_87_SIGNATURE_BYTES,
     PROBE_PATH, RolloverPlane, RouteScope, RouteVersion, SignedDecision, SignedOffer, VERSION,
 };
+use http_body_util::Limited;
 use tokio::sync::{mpsc, oneshot};
 
 const BUDGET: Duration = Duration::from_secs(15);

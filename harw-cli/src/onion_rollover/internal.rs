@@ -61,14 +61,26 @@ struct Config {
     commit: Option<CommitConfig>,
 }
 
-fn read_config(path: &Path) -> Result<Config> {
-    let settings = PrivateDirectory::open(
+struct PinnedSettings {
+    directory: PrivateDirectory,
+    name: String,
+    digest: Digest,
+}
+
+fn read_config(path: &Path) -> Result<(Config, PinnedSettings)> {
+    let directory = PrivateDirectory::open(
         path.parent().ok_or("invalid Agent Onion rollover configuration path")?,
     )?;
     let name = path.file_name().and_then(OsStr::to_str)
         .ok_or("invalid Agent Onion rollover configuration name")?;
-    let bytes = read_settings(&settings, name)?;
-    serde_json::from_slice(&bytes).map_err(|_| "invalid Agent Onion rollover configuration")
+    let bytes = read_settings(&directory, name)?;
+    let config = serde_json::from_slice(&bytes)
+        .map_err(|_| "invalid Agent Onion rollover configuration")?;
+    Ok((config, PinnedSettings {
+        directory,
+        name: name.to_owned(),
+        digest: digest(&bytes),
+    }))
 }
 
 impl ProbePolicy {
@@ -143,9 +155,7 @@ pub(crate) struct AgentProbeTrial {
     identity: PrivateDirectory,
     anchor: Digest,
     exchange: PrivateDirectory,
-    settings: PrivateDirectory,
-    settings_name: String,
-    settings_digest: Digest,
+    settings: Arc<PinnedSettings>,
     active: Option<OnionServerConfig>,
     candidate: Option<OnionServerConfig>,
     offer_lifetime_ms: u64,
@@ -177,7 +187,7 @@ impl AgentProbeTrial {
         if *policy.peer_registry_digest.as_bytes() != peer_registry {
             return Err("Agent Onion rollover policy differs from the installed peer registry");
         }
-        let config = read_config(&path)?;
+        let (config, settings) = read_config(&path)?;
         let scope = config.scope;
         if config.version != VERSION
             || scope.plane != RolloverPlane::Internal
@@ -264,9 +274,7 @@ impl AgentProbeTrial {
             identity,
             anchor,
             exchange,
-            settings,
-            settings_name: name.to_owned(),
-            settings_digest: digest(&bytes),
+            settings: Arc::new(settings),
             active,
             candidate,
             offer_lifetime_ms: config.offer_lifetime_ms,
@@ -769,12 +777,12 @@ impl AgentProbeTrial {
     }
 
     fn policy_current(&self) -> Result<impl Fn() -> bool + Send + Sync + 'static> {
-        let directory = PrivateDirectory::open(&self.settings.path)?;
-        let name = self.settings_name.clone();
-        let expected = self.settings_digest;
+        self.settings.directory.still_owned()?;
+        let settings = Arc::clone(&self.settings);
         Ok(move || {
-            directory.still_owned().is_ok()
-                && read_settings(&directory, &name).is_ok_and(|bytes| digest(&bytes) == expected)
+            settings.directory.still_owned().is_ok()
+                && read_settings(&settings.directory, &settings.name)
+                    .is_ok_and(|bytes| digest(&bytes) == settings.digest)
         })
     }
 

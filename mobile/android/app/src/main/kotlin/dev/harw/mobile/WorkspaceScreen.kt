@@ -55,7 +55,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import uniffi.harw_mobile_ffi.ApprovalDecision
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.MobileHolderKind
 import uniffi.harw_mobile_ffi.MobileLastOrigin
@@ -74,7 +73,7 @@ internal fun WorkspaceScreen(
     window: HarwWindowModel,
     connection: HarwConnection,
     authorizingApproval: Boolean,
-    onDecide: (String, Long, String, ApprovalDecision) -> Unit,
+    onRespond: (String, Long, ChatApprovalResponse) -> Unit,
     onOpenSettings: () -> Unit,
     onNewWindow: (String) -> Unit,
     projectView: ProjectSessionsState? = null,
@@ -159,7 +158,7 @@ internal fun WorkspaceScreen(
                             session = session,
                             connection = connection,
                             authorizingApproval = authorizingApproval,
-                            onDecide = onDecide,
+                            onRespond = onRespond,
                             archiveMenu = archiveMenu,
                             agentVersion = agentVersion,
                             modifier = Modifier.weight(1f).fillMaxHeight(),

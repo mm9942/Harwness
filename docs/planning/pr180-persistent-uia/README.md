@@ -1,6 +1,6 @@
 # PR 180 — Consolidate runtime, transport and Android; persistent UIA
 
-Status: DRAFT / planning only. No #179 merge, build, deployment, release or implementation is claimed.
+Status: Draft integration. The selected #178 input is in the PR branch. The results of the #179 consolidation and verification are tracked below.
 Owner goal: one persistent personal UIA visible in the APK, configurable in Settings, capable of long-horizon thinking, authorized cross-server and cross-session monitoring, delegation and durable execution. Preserve private local/cloud/shared rooms as distinct trust boundaries.
 
 ## Baseline (2026-12-12)
@@ -14,18 +14,18 @@ Owner goal: one persistent personal UIA visible in the APK, configurable in Sett
 | #179 base | 85f8ce9b2e56906b0c3827f808799c9129e2d4dc | owner-mobile52 |
 | #178/#179 merge base | 530c0bda9a365e1bcaef6aa211656a522ecd0c0f | three-way integration |
 
-The selected #178 tip contains exact #177. The observed #180 planning tip `4bb280d4` has two documentation commits on `bf43d8ab`. The preview bringing in the three additional #178 commits is clean. The following three-way preview with #179 from `530c0bda` has 185 conflicting paths (110 content, 75 add/add). Full Git diffs of the actual source PR ranges count 392 / 178 / 156 paths and 66 direct overlaps. The path-overlap measure uses the PR bases. The conflict measure uses the actual merge base and includes divergent #179 ancestry. Review both. _Preview only. No merge result has been published._
+The selected #178 tip contains exact #177 and entered #180 in signed merge `34724298`. The four plan documents are present at `ebd104fe`. The three-way merge of #179 from `530c0bda` produced 185 conflicting paths (110 content, 75 add/add). Full Git diffs of the source PR ranges count 392 / 178 / 156 paths and 66 direct overlaps. The path-overlap measure uses the PR bases. The conflict measure uses the actual merge base and includes divergent #179 ancestry.
 
 ## Plan compartments
-- [09-proactive-personal-interaction.md](09-proactive-personal-interaction.md): owner-controlled spontaneous conversation, scoped Dream candidates, persona-consistent composition and durable delivery.
-- [10-named-uia-navigation.md](10-named-uia-navigation.md): selected UIA name in navigation, shared identity/settings and all-client presentation; legacy private rooms stay separate.
 - [01-integration.md](01-integration.md): ancestry, overlap resolution, gates, migration ledger.
 - [04-source-closeout.md](04-source-closeout.md): inherited requirements, gaps, test evidence and acceptance for #177–#179.
-- [02-persistent-uia.md](02-persistent-uia.md): persistent UIA lifecycle, execution and authority.
-- [03-android-monitoring.md](03-android-monitoring.md): Android settings, monitoring and E2E.
+- [02-persistent-uia.md](02-persistent-uia.md): persistent UIA lifecycle, authority, model roles and orchestration.
+- [03-android-monitoring.md](03-android-monitoring.md): Android monitoring, settings and UIA projection. Existing room and session boundaries remain enforceable during integration.
 - [05-personal-uia-experience.md](05-personal-uia-experience.md): continuous personal identity, conversation, learning and intent routing.
 - [06-cloud-clients-and-identity.md](06-cloud-clients-and-identity.md): shared identity, protocol and CLI/TUI, Android and Web clients.
-- [08-cognitive-workbench.md](08-cognitive-workbench.md): personal notebook, prospective memory, durable triggers, reminders, recurring web research and long-horizon work. All new features are proposed, not implemented.
+- [08-cognitive-workbench.md](08-cognitive-workbench.md): personal notebook, prospective memory, durable triggers, reminders, recurring web research and long-horizon work. These features remain proposals.
+- [09-proactive-personal-interaction.md](09-proactive-personal-interaction.md): owner-controlled spontaneous conversation, scoped Dream candidates, persona-consistent composition and durable delivery.
+- [10-named-uia-navigation.md](10-named-uia-navigation.md): selected UIA name in navigation, shared identity/settings and all-client presentation; legacy private rooms stay separate.
 
 ## Current anchors (pinned)
 - [Runtime Assembly active UIA resolution](https://github.com/mm9942/Harwness/blob/c7b4ac1d19341d2a1bd67259d7c91e5cf44e8ef6/harw-runtime/src/assembly.rs#L4847): only Tui/OneShot; [runtime entry profile](https://github.com/mm9942/Harwness/blob/c7b4ac1d19341d2a1bd67259d7c91e5cf44e8ef6/harw-runtime/src/spec.rs#L314) ordinary SessionHost has different ceiling. Do not silently elevate all SessionHosts.
@@ -47,11 +47,11 @@ The selected #178 tip contains exact #177. The observed #180 planning tip `4bb28
 - [x] Retrieve PR metadata, compare ancestry, retrieve full PR path lists, inspect exact latest commit diffs and targeted source contracts.
 - [x] Start integration branch at pinned #178 HEAD (includes #177).
 - [x] Add source closeout criteria and record the full merge preview.
-- [ ] Specify the new persistent UIA and Android monitoring work in their own design compartments.
-- [ ] Real three-way merge #179 (and any deliberately selected later heads) into integration branch, preserve both ancestries. Record conflict resolutions and tests.
+- [x] Record the persistent UIA and Android monitoring designs in their own plan documents.
+- [ ] Reconcile #179 in a true three-way merge and preserve both parents locally. Resolve compiler findings, record behavioral choices and verify the resulting tree before signed publication under the repository’s linear-history policy.
 - [ ] Build/test merged baseline before assistant changes; carry forward physical Android / Tor / VM gates.
 - [ ] Implement authenticated persistent UIA service, per-UIA model settings, bounded observer, cross-node job orchestration and mobile projection; tests per compartment.
 - [ ] Independent review, exact merged-tree CI, upgrade/migration/release acceptance; only then ready-to-merge into dev.
 - [ ] Verify the accepted source content and signed tree mapping through the policy-compliant dev landing before closing or retargeting the original PRs.
 
-Known blockers: GitHub Actions account billing lock reported on #177/#178/#179; signed real Client cutover, actual Status Hub activation and original handset, physical Android rotation/multiwindow/approval tests, disposable VM terminal/DoD acceptance, latest focused regressions not all evidenced. Published Beta 73 and 540 debug unit tests are #179 evidence, not integrated build evidence. Connector inspection is targeted, not exhaustive line-by-line for all 700+ diff entries or full local Git checkout. Final integration needs a real authenticated Git worktree and CI. A non-interactive git ls-remote in the current execution environment failed to resolve github.com; the GitHub connector can inspect/write individual files but does not expose a safe branch-to-branch merge/conflict-resolution worktree. No synthetic merge commit was created. PR #180 remains draft; the source PRs are unchanged.
+Open acceptance includes exact-tree CI, signed Client cutover, independent Status Hub access on the enrolled handset, physical Android rotation and approvals, and disposable VM terminal and DoD tests. GitHub Actions reported an account billing lock for the source PRs. Beta 73 and the 540 Android debug unit tests cover the published #179 source revision.

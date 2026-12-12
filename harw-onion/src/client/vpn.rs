@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arti_client::config::BoolOrAuto;
-use arti_client::{StreamPrefs, TorClient};
+use arti_client::{HasKind, StreamPrefs, TorClient};
 use async_trait::async_trait;
 use futures::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpSocket, TcpStream};
@@ -19,9 +19,13 @@ use tor_rtcompat::{
     CompoundRuntime, NetStreamListener, NetStreamProvider, RuntimeSubstExt, StreamOps,
 };
 
-use super::isolation::{Purpose, preferences};
+use super::isolation::preferences;
+use super::retry::{circuit_retry_delay, dial_before_deadline, retry_circuit};
 use super::runtime::{client_config_builder, install_crypto_provider, map_arti_error};
-use crate::{BootstrapProgress, OnionClientConfig, OnionError, OnionLocator, OnionStream};
+use crate::{
+    BootstrapProgress, IsolationScope, OnionClientConfig, OnionError, OnionLocator, OnionStage,
+    OnionStream,
+};
 
 pub trait RelaySocketProtector: Send + Sync + 'static {
     /// Protect and bind the still-unconnected socket to the physical network.
@@ -29,9 +33,13 @@ pub trait RelaySocketProtector: Send + Sync + 'static {
 }
 
 #[derive(Clone)]
-struct ProtectedTcp(Arc<dyn RelaySocketProtector>);
+pub(crate) struct ProtectedTcp {
+    protector: Arc<dyn RelaySocketProtector>,
+    #[cfg(feature = "protected-service")]
+    retirement: Option<tokio_util::sync::CancellationToken>,
+}
 
-type Runtime = CompoundRuntime<
+pub(crate) type ProtectedRuntime = CompoundRuntime<
     TokioRustlsRuntime,
     TokioRustlsRuntime,
     TokioRustlsRuntime,
@@ -41,9 +49,11 @@ type Runtime = CompoundRuntime<
     TokioRustlsRuntime,
 >;
 
+pub(crate) type ArtiProtectedClient = TorClient<ProtectedRuntime>;
+
 pub struct ProtectedOnionClient {
-    hub: Arc<TorClient<Runtime>>,
-    apps: Arc<TorClient<Runtime>>,
+    hub: Arc<ArtiProtectedClient>,
+    apps: Arc<ArtiProtectedClient>,
 }
 
 impl ProtectedOnionClient {
@@ -51,20 +61,11 @@ impl ProtectedOnionClient {
         config: &OnionClientConfig,
         protector: Arc<dyn RelaySocketProtector>,
     ) -> Result<Self, OnionError> {
-        install_crypto_provider()?;
-        let runtime = TokioRustlsRuntime::current()
-            .map_err(|error| OnionError::Runtime(error.to_string()))?;
-        let runtime = runtime.with_tcp_provider(ProtectedTcp(protector));
-        let mut config = client_config_builder(&config.state_dir, &config.cache_dir);
-        // Arti's approximate tracked-memory quota is separate from the TUN buffers.
-        config.system().memory().max(128_usize * 1024 * 1024);
-        let config = config
-            .build()
-            .map_err(|error| OnionError::Config(error.to_string()))?;
-        let hub = TorClient::with_runtime(runtime)
-            .config(config)
-            .create_unbootstrapped()
-            .map_err(|error| map_arti_error(&error, OnionError::Runtime))?;
+        let hub = create_with_protected_tcp(config, ProtectedTcp {
+            protector,
+            #[cfg(feature = "protected-service")]
+            retirement: None,
+        })?;
         let apps = hub.isolated_client();
         Ok(Self { hub, apps })
     }
@@ -77,7 +78,7 @@ impl ProtectedOnionClient {
         self.hub
             .bootstrap()
             .await
-            .map_err(|error| map_arti_error(&error, OnionError::Bootstrap))
+            .map_err(|error| map_arti_error(error, OnionStage::Bootstrap))
     }
 
     pub async fn dial_hub(
@@ -85,7 +86,7 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        let preferences = preferences(target, Purpose::Session, false);
+        let preferences = preferences(target, IsolationScope::SESSION, false);
         self.dial(
             &self.hub,
             target.host(),
@@ -102,7 +103,7 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<crate::DialedOnionStream, OnionError> {
-        let preferences = preferences(target, Purpose::Files, false);
+        let preferences = preferences(target, IsolationScope::FILES, false);
         self.dial(
             &self.hub,
             target.host(),
@@ -111,18 +112,18 @@ impl ProtectedOnionClient {
             timeout,
         )
         .await
-        .map(crate::DialedOnionStream)
+        .map(|io| crate::DialedOnionStream { io, locator: target.clone() })
     }
 
-    /// Apply the same purpose scope using protected relay sockets only.
-    pub async fn dial_hub_isolated(
+    /// Dial the exact DoD locator in the protected Tor context.
+    pub async fn dial_hub_dod(
         &self,
         target: &OnionLocator,
-        scope: crate::IsolationScope,
         timeout: Duration,
-    ) -> Result<OnionStream, OnionError> {
-        let preferences = preferences(target, Purpose::from_scope(scope), false);
-        self.dial(&self.hub, target.host(), target.port(), preferences, timeout).await
+    ) -> Result<crate::DialedDodOnionStream, OnionError> {
+        self.dial_hub_isolated(target, IsolationScope::DOD, timeout)
+            .await
+            .map(|io| crate::DialedDodOnionStream { io, locator: target.clone() })
     }
 
     /// Use the protected relay sockets and a separate Terminal circuit group.
@@ -131,24 +132,76 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
-        self.dial(&self.hub, target.host(), target.port(), preferences(target, Purpose::Terminal, false), timeout)
-            .await
-            .map(|io| crate::DialedTerminalOnionStream {
-                io: Box::pin(super::RetainedOnionStream { io, _client: Arc::clone(&self.hub) }),
-                locator: target.clone(),
+        self.dial(
+            &self.hub,
+            target.host(),
+            target.port(),
+            preferences(target, IsolationScope::TERMINAL, false),
+            timeout,
+        )
+        .await
+        .map(|io| crate::DialedTerminalOnionStream {
+            io: Box::pin(super::RetainedOnionStream {
+                io,
+                _client: Arc::clone(&self.hub),
+            }),
+            locator: target.clone(),
+        })
+    }
+
+    /// Open neutral byte I/O over the protected relay provider with one
+    /// absolute timeout and a fresh isolation group on a transient retry.
+    pub async fn dial_hub_isolated(
+        &self,
+        target: &OnionLocator,
+        scope: IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let stream = dial_before_deadline(deadline, timeout, self.bootstrap(), async {
+            let connect = |fresh| async move {
+                self.hub
+                    .connect_with_prefs(
+                        (target.host(), target.port()),
+                        &preferences(target, scope, fresh),
+                    )
+                    .await
+            };
+            let first_budget = deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
+            retry_circuit(first_budget, connect, |error| {
+                circuit_retry_delay(error.kind())
             })
+            .await
+            .map_err(|error| map_arti_error(error, OnionStage::Dial))
+        })
+        .await?;
+        Ok(Box::pin(super::RetainedOnionStream {
+            io: Box::pin(stream),
+            _client: Arc::clone(&self.hub),
+        }))
     }
 
     /// Connect to the pinned operator command route with the VPN-protected Tor context.
     pub async fn dial_hub_operator_command(
-        &self, target: &OnionLocator, timeout: Duration,
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
     ) -> Result<crate::DialedOperatorCommandOnionStream, OnionError> {
-        self.dial(&self.hub, target.host(), target.port(), preferences(target, Purpose::OperatorCommand, false), timeout)
-            .await
-            .map(|io| crate::DialedOperatorCommandOnionStream {
-                io: Box::pin(super::RetainedOnionStream { io, _client: Arc::clone(&self.hub) }),
-                locator: target.clone(),
-            })
+        self.dial(
+            &self.hub,
+            target.host(),
+            target.port(),
+            preferences(target, IsolationScope::OPERATOR_COMMAND, false),
+            timeout,
+        )
+        .await
+        .map(|io| crate::DialedOperatorCommandOnionStream {
+            io: Box::pin(super::RetainedOnionStream {
+                io,
+                _client: Arc::clone(&self.hub),
+            }),
+            locator: target.clone(),
+        })
     }
 
     pub async fn dial_app_onion(
@@ -187,7 +240,7 @@ impl ProtectedOnionClient {
 
     async fn dial(
         &self,
-        client: &TorClient<Runtime>,
+        client: &ArtiProtectedClient,
         host: &str,
         port: u16,
         preferences: StreamPrefs,
@@ -198,14 +251,74 @@ impl ProtectedOnionClient {
             let stream = client
                 .connect_with_prefs((host, port), &preferences)
                 .await
-                .map_err(|error| map_arti_error(&error, OnionError::Connect))?;
+                .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
             Ok::<OnionStream, OnionError>(Box::pin(stream))
         })
         .await
     }
 }
 
-struct RelayStream(Compat<TcpStream>);
+#[cfg(feature = "protected-service")]
+pub(crate) async fn dial_protected_role_peer(
+    client: &ArtiProtectedClient,
+    target: &OnionLocator,
+    timeout: Duration,
+    scope: IsolationScope,
+) -> Result<OnionStream, OnionError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    dial_before_deadline(
+        deadline,
+        timeout,
+        async {
+            client
+                .bootstrap()
+                .await
+                .map_err(|error| map_arti_error(error, OnionStage::Bootstrap))
+        },
+        async {
+            let stream = client
+                .connect_with_prefs(
+                    (target.host(), target.port()),
+                    &preferences(target, scope, false),
+                )
+                .await
+                .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
+            Ok(Box::pin(stream) as OnionStream)
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "protected-service")]
+pub(crate) fn protected_publisher_client(
+    config: &OnionClientConfig,
+    protector: Arc<dyn RelaySocketProtector>,
+    retirement: tokio_util::sync::CancellationToken,
+) -> Result<Arc<ArtiProtectedClient>, OnionError> {
+    create_with_protected_tcp(config, ProtectedTcp { protector, retirement: Some(retirement) })
+}
+
+fn create_with_protected_tcp(
+    config: &OnionClientConfig,
+    tcp: ProtectedTcp,
+) -> Result<Arc<ArtiProtectedClient>, OnionError> {
+    install_crypto_provider()?;
+    let runtime = TokioRustlsRuntime::current()
+        .map_err(|error| OnionError::Runtime(error.to_string()))?;
+    let runtime = runtime.with_tcp_provider(tcp);
+    let mut config = client_config_builder(&config.state_dir, &config.cache_dir);
+    // Arti's approximate tracked-memory quota is separate from application buffering.
+    config.system().memory().max(128_usize * 1024 * 1024);
+    let config = config
+        .build()
+        .map_err(|error| OnionError::Config(error.to_string()))?;
+    TorClient::with_runtime(runtime)
+        .config(config)
+        .create_unbootstrapped()
+        .map_err(|error| map_arti_error(error, OnionStage::Runtime))
+}
+
+pub(crate) struct RelayStream(Compat<TcpStream>);
 
 impl AsyncRead for RelayStream {
     fn poll_read(
@@ -237,7 +350,7 @@ impl AsyncWrite for RelayStream {
 
 impl StreamOps for RelayStream {}
 
-enum NoListener {}
+pub(crate) enum NoListener {}
 
 impl NetStreamListener for NoListener {
     type Stream = RelayStream;
@@ -265,7 +378,24 @@ impl NetStreamProvider for ProtectedTcp {
         } else {
             TcpSocket::new_v6()?
         };
-        self.0.protect(socket.as_fd())?;
+        #[cfg(feature = "protected-service")]
+        if let Some(retirement) = &self.retirement {
+            let retired = || io::Error::from(io::ErrorKind::NotConnected);
+            if retirement.is_cancelled() {
+                return Err(retired());
+            }
+            self.protector.protect(socket.as_fd())?;
+            let stream = tokio::select! {
+                biased;
+                () = retirement.cancelled() => return Err(retired()),
+                stream = socket.connect(*address) => stream?,
+            };
+            if retirement.is_cancelled() {
+                return Err(retired());
+            }
+            return Ok(RelayStream(stream.compat()));
+        }
+        self.protector.protect(socket.as_fd())?;
         Ok(RelayStream(socket.connect(*address).await?.compat()))
     }
 
@@ -289,7 +419,11 @@ mod tests {
     #[tokio::test]
     async fn failed_protection_prevents_connection() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let provider = ProtectedTcp(Arc::new(Denied));
+        let provider = ProtectedTcp {
+            protector: Arc::new(Denied),
+            #[cfg(feature = "protected-service")]
+            retirement: None,
+        };
         let result = provider.connect(&listener.local_addr().unwrap(), &()).await;
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
         assert!(
@@ -297,5 +431,97 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+    #[cfg(feature = "protected-service")]
+    #[tokio::test]
+    async fn role_relay_protects_unconnected_fd_and_rejects_rebinding_during_protection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        struct GatingProtection {
+            count: AtomicUsize,
+            retire: Option<CancellationToken>,
+        }
+
+        impl RelaySocketProtector for GatingProtection {
+            fn protect(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
+                let dup = std::net::TcpStream::from(socket.try_clone_to_owned()?);
+                assert!(dup.peer_addr().is_err(), "relay FD must not be connected at protection");
+                self.count.fetch_add(1, Ordering::Relaxed);
+                if let Some(retire) = &self.retire {
+                    retire.cancel();
+                }
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let role = CancellationToken::new();
+        let old_protection = Arc::new(GatingProtection {
+            count: AtomicUsize::new(0), retire: Some(role.clone()),
+        });
+        let old = ProtectedTcp { protector: old_protection.clone(), retirement: Some(role) };
+        assert!(matches!(
+            old.connect(&addr, &()).await,
+            Err(error) if error.kind() == io::ErrorKind::NotConnected
+        ));
+        assert_eq!(old_protection.count.load(Ordering::Relaxed), 1);
+        assert!(tokio::time::timeout(Duration::from_millis(10), listener.accept()).await.is_err());
+
+        let current_protection = Arc::new(GatingProtection {
+            count: AtomicUsize::new(0), retire: None,
+        });
+        let current = ProtectedTcp { protector: current_protection.clone(), retirement: Some(CancellationToken::new()) };
+        let _stream = current.connect(&addr, &()).await.unwrap();
+        assert_eq!(current_protection.count.load(Ordering::Relaxed), 1);
+        assert!(tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.is_ok());
+    }
+
+    #[cfg(feature = "protected-service")]
+    #[tokio::test]
+    async fn retiring_role_relay_leaves_the_chat_relay_provider_usable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        #[derive(Default)]
+        struct Physical(AtomicUsize);
+
+        impl RelaySocketProtector for Physical {
+            fn protect(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
+                let dup = std::net::TcpStream::from(socket.try_clone_to_owned()?);
+                assert!(dup.peer_addr().is_err());
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let physical = Arc::new(Physical::default());
+        let lifetime = CancellationToken::new();
+        let role = ProtectedTcp {
+            protector: physical.clone(),
+            retirement: Some(lifetime.clone()),
+        };
+        let chat = ProtectedTcp {
+            protector: physical.clone(),
+            retirement: None,
+        };
+
+        lifetime.cancel();
+        assert!(matches!(
+            role.connect(&address, &()).await,
+            Err(error) if error.kind() == io::ErrorKind::NotConnected
+        ));
+        assert_eq!(physical.0.load(Ordering::Relaxed), 0);
+        let _chat = chat.connect(&address, &()).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        assert_eq!(physical.0.load(Ordering::Relaxed), 1);
     }
 }

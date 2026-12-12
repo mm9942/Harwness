@@ -33,18 +33,54 @@ pub struct NodeContext {
 }
 
 #[cfg(feature = "onion")]
-struct OnionRuntime {
-    config: OnionClientConfig,
-    connector: OnceCell<OnionConnector>,
+enum OnionRuntime {
+    Configured {
+        config: OnionClientConfig,
+        connector: OnceCell<OnionConnector>,
+    },
+    #[cfg(all(unix, feature = "fleet", feature = "operator-command-shared-carrier"))]
+    Existing(OnionConnector),
 }
 
 impl NodeContext {
-    #[cfg(feature = "terminal")]
-    pub(crate) fn matches_rollover_recipient(
-        &self,
-        owner: &harw_session_remote::rollover::MountedRollover,
-    ) -> bool {
-        owner.matches_recipient(&self.local.identity)
+    #[cfg(feature = "onion")]
+    pub(crate) fn rollover_identity(&self) -> &harw_node_transport::NodeIdentity {
+        &self.local.identity
+    }
+
+    #[cfg(all(unix, feature = "fleet"))]
+    pub(crate) fn fleet_caller(&self) -> &LocalNode {
+        &self.local
+    }
+
+    #[cfg(all(unix, feature = "fleet"))]
+    pub(crate) fn require_fleet_pin(&self, profile: &ConnectionProfile) -> Result<()> {
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0)
+            .map_err(|error| RemoteConnectError::from_remote(error).into())
+    }
+
+    /// Internal platform composition using an already enrolled transport signer.
+    /// Remote pins and their verification are identical to the regular constructor.
+    #[cfg(any(feature = "operator-command-shared-carrier", feature = "terminal-shared-carrier"))]
+    #[doc(hidden)]
+    pub fn from_transport_node(local: LocalNode, trusted_profiles: &[ConnectionProfile]) -> Result<Self> {
+        Self::new(NodeCredentials(local), trusted_profiles)
+    }
+
+    /// Internal composition using an already enrolled operator signer.
+    #[cfg(feature = "operator-command")]
+    #[doc(hidden)]
+    pub fn from_operator_transport_node(
+        local: LocalNode,
+        trusted_profiles: &[ConnectionProfile],
+    ) -> Result<Self> {
+        Self::new(NodeCredentials(local), trusted_profiles)
+    }
+
+    #[cfg(any(feature = "operator-command-shared-carrier", feature = "terminal-shared-carrier"))]
+    pub(crate) fn shared_carrier_identity(&self) -> (&LocalNode, &dyn NodeVerifier) {
+        (&self.local, self.verifier.as_ref())
     }
 
     /// Configures the enrolled caller and explicitly trusts the server key
@@ -60,20 +96,6 @@ impl NodeContext {
         credentials: NodeCredentials,
         trusted_profiles: &[ConnectionProfile],
     ) -> Result<Self> {
-        Self::from_local(credentials.0, trusted_profiles)
-    }
-
-    /// Reuse an existing AuthHub-owned transport credential in the host CLI.
-    #[cfg(feature = "operator-command")]
-    #[doc(hidden)]
-    pub fn from_operator_transport_node(
-        local: LocalNode,
-        trusted_profiles: &[ConnectionProfile],
-    ) -> Result<Self> {
-        Self::from_local(local, trusted_profiles)
-    }
-
-    fn from_local(local: LocalNode, trusted_profiles: &[ConnectionProfile]) -> Result<Self> {
         let mut selected = HashMap::new();
         let mut pins = PinnedPeers::new();
         for profile in trusted_profiles {
@@ -93,7 +115,7 @@ impl NodeContext {
             }
         }
         Ok(Self {
-            local,
+            local: credentials.0,
             verifier: Arc::new(TranscriptWrappedVerifier::new(pins)),
             #[cfg(feature = "onion")]
             onion: None,
@@ -111,10 +133,23 @@ impl NodeContext {
         state_dir: impl Into<PathBuf>,
         cache_dir: impl Into<PathBuf>,
     ) -> Self {
-        self.onion = Some(Arc::new(OnionRuntime {
+        self.onion = Some(Arc::new(OnionRuntime::Configured {
             config: OnionClientConfig::new(state_dir, cache_dir),
             connector: OnceCell::new(),
         }));
+        self
+    }
+
+    /// Internal platform composition using the application's existing Arti
+    /// owner. Node authentication still uses this context's enrolled caller
+    /// and reviewed peer pins.
+    #[cfg(all(unix, feature = "fleet", feature = "operator-command-shared-carrier"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_existing_onion_client(mut self, client: Arc<harw_onion::OnionClient>) -> Self {
+        let connector =
+            OnionConnector::with_client(self.local.clone(), self.verifier.clone(), client);
+        self.onion = Some(Arc::new(OnionRuntime::Existing(connector)));
         self
     }
 
@@ -199,6 +234,41 @@ impl NodeContext {
         Ok(crate::terminal::TerminalClient::new(self.clone(), profile.clone()))
     }
 
+    /// Select an isolated DoD client for this reviewed Onion profile.
+    /// The connection negotiates only observation and explicitly granted DoD features.
+    ///
+    /// # Errors
+    /// The profile must declare an Onion locator and match the current context pin.
+    #[cfg(feature = "onion")]
+    pub fn dod(&self, profile: &ConnectionProfile) -> Result<crate::DodClient> {
+        if profile.0.onion().is_none() {
+            return Err(SdkError::RemoteConnect(RemoteConnectError::new(
+                RemoteConnectStage::Configuration,
+                RemoteConnectErrorKind::MissingRoute,
+            )));
+        }
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0)
+            .map_err(RemoteConnectError::from_remote)?;
+        Ok(crate::DodClient::new(profile.clone(), self.clone()))
+    }
+
+    /// Select a pinned Onion publisher for independently granted Cloud Files.
+    ///
+    /// # Errors
+    /// The profile must declare an Onion locator and match the current context pin.
+    #[cfg(feature = "cloud-files")]
+    pub fn cloud_files(&self, profile: &ConnectionProfile) -> Result<crate::CloudFilesClient> {
+        if profile.0.onion().is_none() {
+            return Err(SdkError::RemoteConnect(RemoteConnectError::new(
+                RemoteConnectStage::Configuration, RemoteConnectErrorKind::MissingRoute,
+            )));
+        }
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0).map_err(RemoteConnectError::from_remote)?;
+        Ok(crate::CloudFilesClient::new(profile.clone(), self.clone()))
+    }
+
     #[cfg(feature = "onion")]
     pub(crate) async fn onion_connector(&self) -> Result<&OnionConnector> {
         let runtime = self.onion.as_ref().ok_or_else(|| {
@@ -207,13 +277,16 @@ impl NodeContext {
                 RemoteConnectErrorKind::MissingOnionStorage,
             ))
         })?;
-        runtime
-            .connector
-            .get_or_try_init(|| async {
-                OnionConnector::launch(self.local.clone(), self.verifier.clone(), &runtime.config)
-                    .map_err(RemoteConnectError::from_remote)
-            })
-            .await
+        match runtime.as_ref() {
+            OnionRuntime::Configured { config, connector } => connector
+                .get_or_try_init(|| async {
+                    OnionConnector::launch(self.local.clone(), self.verifier.clone(), config)
+                        .map_err(RemoteConnectError::from_remote)
+                })
+                .await,
+            #[cfg(all(unix, feature = "fleet", feature = "operator-command-shared-carrier"))]
+            OnionRuntime::Existing(connector) => Ok(connector),
+        }
     }
 }
 

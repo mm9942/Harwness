@@ -932,6 +932,41 @@ mod tests {
     }
 
     #[test]
+    fn background_result_replay_keeps_actual_turn_record_and_cursor() -> TestResult {
+        use harw_protocol::items::BackgroundResultItem;
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let turn = TurnId::new();
+        let result = BackgroundResult::capture(
+            session(),
+            BackgroundSource::ChildCompletion {
+                child: SessionId::from_str("real-child"),
+                handoff: None,
+            },
+            "background data".into(),
+        )
+        .ok_or("valid typed background result")?;
+        let source = TurnItem::BackgroundResult(BackgroundResultItem {
+            turn: turn.clone(),
+            result: result.clone(),
+        });
+        let saved = record(7, RecordKind::Item, serde_json::to_value(source)?);
+        let frame = envelope(&saved, &session(), 3).ok_or("client-visible record")?;
+        assert_eq!(frame.session_id, session());
+        assert_eq!(frame.cursor, Cursor { generation: 3, durable: 8, live: 0 });
+        let SessionFrame::Turn(TurnEvent::ItemAdded {
+            turn_id,
+            item: TurnItem::BackgroundResult(item),
+        }) = frame.frame else {
+            return Err("expected the original typed result".into());
+        };
+        assert_eq!(turn_id, turn);
+        assert_eq!(item.turn, turn);
+        assert_eq!(item.result, result);
+        Ok(())
+    }
+
+    #[test]
     fn assistant_item_record_maps_too() -> TestResult {
         let item = TurnItem::AssistantMessage(AssistantMessageItem {
             id: ItemId::from_str("a-1"),

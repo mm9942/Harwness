@@ -10,12 +10,13 @@ use bytes::Bytes;
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::methods::NOTIF_EVENT_FRAME;
 use harw_protocol::{
-    FrameEnvelope, NotificationEnvelope, RequestEnvelope, ResponseEnvelope, SessionEvent,
-    SessionFrame, WireError, WireMessage,
+    FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope, WireError,
+    SessionEvent, SessionFrame, WireMessage,
 };
 use serde::Serialize;
 use serde_json::Value;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -118,6 +119,46 @@ impl CloseReason {
     }
 }
 
+/// Converts a peer close to the terminal session-port error. The close code
+/// is evidence for revocation and protocol failure. A close without a reason
+/// is an interruption with no authority verdict.
+#[must_use]
+pub fn peer_close_error(frame: Option<CloseFrame>) -> PortError {
+    let Some(frame) = frame else {
+        return PortError::Transport("host closed the connection".into());
+    };
+    let code = u16::from(frame.code);
+    let detail = format!("host closed the connection (WebSocket {code})");
+    match CloseReason::ALL.into_iter().find(|reason| reason.code() == code) {
+        Some(CloseReason::Revoked) => PortError::Revoked,
+        Some(
+            CloseReason::ProtocolError | CloseReason::HelloRequired | CloseReason::MessageTooBig
+            | CloseReason::BinaryRefused,
+        ) => PortError::Protocol(detail),
+        // The standard Going Away and temporary service errors also signal
+        // interruption. Unrecognized explicit codes have no retry semantics.
+        None if !matches!(code, 1001 | 1012..=1014) => PortError::Protocol(detail),
+        _ => PortError::Transport(detail),
+    }
+}
+
+/// Preserves framing and codec failures while treating an interrupted
+/// underlying stream as a transport failure, even without a close frame.
+#[must_use]
+pub fn websocket_port_error(error: WebSocketError) -> PortError {
+    let detail = format!("websocket: {error}");
+    match error {
+        WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed
+        | WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            PortError::Transport(detail)
+        }
+        WebSocketError::Io(error) if error.kind() != std::io::ErrorKind::InvalidData => {
+            PortError::Transport(detail)
+        }
+        _ => PortError::Protocol(detail),
+    }
+}
+
 /// A decoded inbound WebSocket message.
 #[derive(Debug)]
 pub enum Inbound {
@@ -214,6 +255,34 @@ pub fn encode_response(response: &ResponseEnvelope) -> Result<Message, CodecErro
 /// [`CodecError::Malformed`] if the envelope cannot be serialized.
 pub fn encode_request(request: &RequestEnvelope) -> Result<Message, CodecError> {
     encode_text(request)
+}
+
+/// Project an already admitted frame to the reader's negotiated item schema.
+pub(crate) fn project_background_result(envelope: &mut FrameEnvelope, negotiated: bool) {
+    use harw_protocol::{
+        SessionFrame, TurnEvent,
+        items::{ErrorItem, TurnItem},
+    };
+
+    if negotiated {
+        return;
+    }
+    let event = match &mut envelope.frame {
+        SessionFrame::Turn(event) | SessionFrame::Child { event, .. } => event,
+        _ => return,
+    };
+    let TurnEvent::ItemAdded { item, .. } = event else {
+        return;
+    };
+    let TurnItem::BackgroundResult(original) = item else {
+        return;
+    };
+    *item = TurnItem::Error(ErrorItem {
+        id: original.result.id().clone(),
+        message: "[background_notice_v1] A background result was recorded. Update this client to see it."
+            .into(),
+        retryable: false,
+    });
 }
 
 /// Encodes a session frame as an `event.frame` notification.

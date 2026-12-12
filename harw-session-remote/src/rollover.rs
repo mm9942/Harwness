@@ -24,7 +24,7 @@ pub use recovery_bundle::{MAX_RECOVERY_BUNDLE_BYTES, RecoveryBundle};
 #[cfg(feature = "onion")]
 mod managed;
 #[cfg(feature = "onion")]
-pub(crate) use managed::RolloverMonitor;
+pub(crate) use managed::{RolloverMonitor, by_deadline};
 #[cfg(feature = "onion")]
 pub(crate) use managed::retain as retain_checkpoint;
 #[cfg(feature = "onion")]

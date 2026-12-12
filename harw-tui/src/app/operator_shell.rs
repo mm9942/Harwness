@@ -192,9 +192,13 @@ fn operator_timeout(app: &ChatApp) -> Duration {
 /// # Nebenläufigkeit
 /// Muss in einer Tokio-Runtime laufen (`tokio::spawn`).
 pub(super) fn start(app: &mut ChatApp, command: String) {
+    let Ok(sandbox) = app.sandbox() else {
+        app.push_line(super::Role::System, "Local shell is unavailable on a hosted attachment.");
+        return;
+    };
     let language = app.language;
     let cancel = CancelToken::new();
-    let request = command_exec::operator_command(app.sandbox(), &command, operator_timeout(app))
+    let request = command_exec::operator_command(sandbox, &command, operator_timeout(app))
         .with_cancel(cancel.clone());
     let cwd = request.cwd().display().to_string();
     app.last_shell_command = Some(command.clone());
@@ -293,7 +297,7 @@ fn take_finished(app: &mut ChatApp) -> (bool, Vec<(ItemId, command_exec::ShellRu
 ///
 /// # Rückgabe
 /// `true`, wenn sich Sichtbares geändert hat.
-pub(super) fn poll_idle(app: &mut ChatApp, _submitted: &mut Option<String>) -> bool {
+pub(super) fn poll_idle(app: &mut ChatApp) -> bool {
     let (changed, results) = take_finished(app);
     for (request, shell) in results {
         queue_shell_result(app, shell, request, true);
@@ -324,7 +328,7 @@ mod tests {
     use super::super::tests::test_chat_app;
     use super::super::{BusyKeyOutcome, route_busy_command};
     use super::*;
-    use crate::test_support::{TestError, TestResult};
+    use crate::test_support::{TestError, TestResult, ctx};
 
     /// Wartet (höchstens 20 s), bis `poll` ein Ergebnis meldet.
     async fn wait_until(
@@ -352,8 +356,8 @@ mod tests {
         assert_eq!(app.operator_shell.running(), 1);
         assert_eq!(app.last_shell_command.as_deref(), Some("echo hallo-host"));
 
-        wait_until(&mut app, |app| poll_idle(app, &mut None)).await?;
-        assert!(super::super::background_agents::take_auto_turn(&mut app).is_some());
+        wait_until(&mut app, poll_idle).await?;
+        assert!(super::super::background_agents::take_auto_turn(&mut app));
         let notices = super::super::background_agents::pending_notices(&app);
         let message = notices.first().ok_or(TestError::Missing("shell result"))?.body();
         assert!(message.contains("ran on the host"), "{message}");
@@ -361,6 +365,7 @@ mod tests {
         assert!(message.contains("hallo-host"), "{message}");
         let cwd = app
             .sandbox()
+            .map_err(ctx("fixture workspace authority"))?
             .workspace()
             .canonical_root()
             .display()
@@ -450,8 +455,8 @@ mod tests {
         app.operator_shell.allow_without_runtime();
 
         assert!(intercept(&mut app, "!sudo ls"));
-        wait_until(&mut app, |app| poll_idle(app, &mut None)).await?;
-        assert!(!super::super::background_agents::take_auto_turn(&mut app).is_some());
+        wait_until(&mut app, poll_idle).await?;
+        assert!(!super::super::background_agents::take_auto_turn(&mut app));
         assert!(app.pending_turns.is_empty());
         Ok(())
     }

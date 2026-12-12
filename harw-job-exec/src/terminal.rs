@@ -1,4 +1,4 @@
-//! Additional controls for the fixed, unprivileged terminal launcher.
+//! Additional controls for the fixed terminal and command launchers.
 
 use rustix::fs::{Mode, OFlags, fstat, open, openat};
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
-use harw_job_core::EnforcementState;
+use harw_job_core::{EnforcementState, SandboxRequirement};
 use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
     RulesetCreatedAttr, RulesetStatus, Scope,
@@ -52,12 +52,18 @@ pub const TERMINAL_CGROUP_LIMITS: [(&str, &str); 3] = [
 
 impl TerminalCgroup {
     pub(crate) fn attach_self(&self, join: &CgroupJoin) -> Result<(), ExecError> {
-        self.attach_pinned(join).map_err(|error| ExecError::Cgroup {
+        self.attach_pinned(join, &TERMINAL_CGROUP_LIMITS).map_err(|error| ExecError::Cgroup {
             message: error.to_string(),
         })
     }
 
-    fn attach_pinned(&self, join: &CgroupJoin) -> io::Result<()> {
+    pub(crate) fn attach_owner_host(&self, join: &CgroupJoin) -> Result<(), ExecError> {
+        self.attach_pinned(join, &[]).map_err(|error| ExecError::Cgroup {
+            message: error.to_string(),
+        })
+    }
+
+    fn attach_pinned(&self, join: &CgroupJoin, limits: &[(&str, &str)]) -> io::Result<()> {
         let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let root = open(&join.root, directory, Mode::empty())?;
         if TerminalDirectoryIdentity::from_fd(&root)? != self.root {
@@ -86,7 +92,7 @@ impl TerminalCgroup {
                 "terminal pid did not join the pinned cgroup",
             ));
         }
-        for (name, expected) in TERMINAL_CGROUP_LIMITS {
+        for &(name, expected) in limits {
             let fd = openat(
                 &leaf,
                 name,
@@ -152,17 +158,7 @@ impl TerminalSetup {
     pub(crate) fn apply(&self) -> Result<(), ExecError> {
         verify_account(self.uid)?;
         verify_stdio_isolation()?;
-        let stdin = std::io::stdin();
-        let session = rustix::process::setsid().map_err(refused)?;
-        rustix::process::ioctl_tiocsctty(&stdin).map_err(refused)?;
-        rustix::termios::tcsetpgrp(&stdin, session).map_err(refused)?;
-        if rustix::termios::tcgetsid(&stdin).map_err(refused)? != session
-            || rustix::termios::tcgetpgrp(&stdin).map_err(refused)? != session
-        {
-            return Err(refused(
-                "could not establish terminal session and foreground group",
-            ));
-        }
+        apply_pty()?;
         self.contain()
     }
 
@@ -273,22 +269,117 @@ impl OperatorCommandSetup {
     pub(crate) fn apply(&self) -> Result<(), ExecError> {
         verify_account(self.0.uid)?;
         verify_stdio_isolation()?;
-        let stdin = fstat(std::io::stdin()).map_err(refused)?;
-        let stdout = fstat(std::io::stdout()).map_err(refused)?;
-        let stderr = fstat(std::io::stderr()).map_err(refused)?;
-        let null = rustix::fs::stat("/dev/null").map_err(refused)?;
-        let kind = rustix::fs::FileType::from_raw_mode;
-        if kind(stdin.st_mode) != rustix::fs::FileType::CharacterDevice
-            || stdin.st_rdev != null.st_rdev
-            || kind(stdout.st_mode) != rustix::fs::FileType::Fifo
-            || kind(stderr.st_mode) != rustix::fs::FileType::Fifo
-            || (stdout.st_dev, stdout.st_ino) == (stderr.st_dev, stderr.st_ino)
-        {
-            return Err(refused("operator command stdio must be null and two distinct pipes"));
-        }
-        rustix::process::setsid().map_err(refused)?;
+        apply_command_stdio()?;
         self.0.contain()
     }
+}
+
+pub const OWNER_HOST_CWD: &str = "/root";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerHostStdio {
+    Pty,
+    Pipes,
+}
+
+/// A separate private plan for root host execution with verified process custody.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerHostSetup {
+    pub supervisor_pid: u32,
+    pub cgroup: TerminalCgroup,
+    pub cwd_identity: TerminalDirectoryIdentity,
+    pub stdio: OwnerHostStdio,
+}
+
+impl OwnerHostSetup {
+    pub(crate) fn validate(&self, plan: &ExecPlanV1) -> Result<(), ExecError> {
+        if self.supervisor_pid == 0
+            || self.cgroup.root.inode == 0
+            || self.cgroup.leaf.inode == 0
+            || self.cwd_identity.inode == 0
+            || !plan.program.is_absolute()
+            || !matches!(&plan.cgroup, Some(CgroupMembership::Attach(join))
+                if join.limits.is_none() && join.root.starts_with("/sys/fs/cgroup")
+                    && join.root != Path::new("/sys/fs/cgroup"))
+            || plan.terminal.is_some()
+            || plan.operator_command.is_some()
+            || plan.sandbox.is_some()
+            || plan.sandbox_requirement != SandboxRequirement::None
+            || !plan.rlimits.is_empty()
+            || plan.process_count.is_some()
+        {
+            return Err(ExecError::InvalidPlan {
+                reason: "invalid owner host execution plan".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply(&self) -> Result<(), ExecError> {
+        let uids = nix::unistd::getresuid().map_err(refused)?;
+        let gids = nix::unistd::getresgid().map_err(refused)?;
+        if [uids.real, uids.effective, uids.saved].iter().any(|uid| uid.as_raw() != 0)
+            || [gids.real, gids.effective, gids.saved].iter().any(|gid| gid.as_raw() != 0)
+        {
+            return Err(refused("owner host process requires the root account"));
+        }
+        let status = std::fs::read_to_string("/proc/self/status").map_err(refused)?;
+        if !status.lines().any(|line| {
+            line.strip_prefix("NoNewPrivs:").is_some_and(|value| value.trim() == "0")
+        }) {
+            return Err(refused("owner host process inherited no_new_privs"));
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let root = open(OWNER_HOST_CWD, flags, Mode::empty()).map_err(refused)?;
+        let cwd = open(".", flags, Mode::empty()).map_err(refused)?;
+        let metadata = fstat(&root).map_err(refused)?;
+        if metadata.st_uid != 0
+            || metadata.st_mode & 0o077 != 0
+            || TerminalDirectoryIdentity::from_fd(&root).map_err(refused)? != self.cwd_identity
+            || TerminalDirectoryIdentity::from_fd(&cwd).map_err(refused)? != self.cwd_identity
+            || std::env::current_dir().map_err(refused)? != Path::new(OWNER_HOST_CWD)
+        {
+            return Err(refused("owner host working directory changed"));
+        }
+        verify_stdio_isolation()?;
+        match self.stdio {
+            OwnerHostStdio::Pty => apply_pty(),
+            OwnerHostStdio::Pipes => apply_command_stdio(),
+        }
+    }
+}
+
+fn apply_pty() -> Result<(), ExecError> {
+    let stdin = std::io::stdin();
+    let session = rustix::process::setsid().map_err(refused)?;
+    rustix::process::ioctl_tiocsctty(&stdin).map_err(refused)?;
+    rustix::termios::tcsetpgrp(&stdin, session).map_err(refused)?;
+    if rustix::termios::tcgetsid(&stdin).map_err(refused)? != session
+        || rustix::termios::tcgetpgrp(&stdin).map_err(refused)? != session
+    {
+        return Err(refused("could not establish terminal session and foreground group"));
+    }
+    Ok(())
+}
+
+fn apply_command_stdio() -> Result<(), ExecError> {
+    let stdin = fstat(std::io::stdin()).map_err(refused)?;
+    let stdout = fstat(std::io::stdout()).map_err(refused)?;
+    let stderr = fstat(std::io::stderr()).map_err(refused)?;
+    let null = rustix::fs::stat("/dev/null").map_err(refused)?;
+    let kind = rustix::fs::FileType::from_raw_mode;
+    if kind(stdin.st_mode) != rustix::fs::FileType::CharacterDevice
+        || stdin.st_rdev != null.st_rdev
+        || kind(stdout.st_mode) != rustix::fs::FileType::Fifo
+        || kind(stderr.st_mode) != rustix::fs::FileType::Fifo
+        || (stdout.st_dev, stdout.st_ino) == (stderr.st_dev, stderr.st_ino)
+    {
+        return Err(refused("operator command stdio must be null and two distinct pipes"));
+    }
+    rustix::process::setsid().map_err(refused)?;
+    Ok(())
 }
 
 fn verify_account(uid: u32) -> Result<(), ExecError> {

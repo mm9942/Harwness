@@ -35,7 +35,7 @@ private val RolloverLock = Any()
 internal data class OnionRolloverProfileVisit(
     val profile: ServerProfile,
     val deviceNodeId: String,
-    val sessionEpoch: Long,
+    val source: SessionProfileVisit,
     val lifecycle: Long,
 )
 

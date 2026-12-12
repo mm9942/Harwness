@@ -299,7 +299,7 @@ impl<S: NodeSigner> TranscriptWrappedSigner<S> {
         }
     }
 
-    /// Fixture signer for the service-purpose transcript profile.
+    /// Local signer for the separate service-purpose transcript profile.
     pub const fn for_service(inner: S) -> Self {
         Self {
             inner,
@@ -429,6 +429,30 @@ mod tests {
 
     fn node_id(name: &str) -> TestResult<NodeId> {
         NodeId::try_from_str(name).map_err(ctx("node id"))
+    }
+
+    #[tokio::test]
+    async fn client_key_transcript_is_refused_by_service_profile_even_with_the_same_public_key()
+    -> TestResult {
+        let node = node_id("scope-test")?;
+        let key = DeterministicTestSigner::from_seed(11)?;
+        let mut pins = PinnedPeers::new();
+        pins.pin(node.clone(), key.public_key())
+            .map_err(ctx("pin"))?;
+        let service = TranscriptWrappedVerifier::for_service(pins.clone());
+        let client = TranscriptWrappedVerifier::new(pins);
+        let raw = transport_transcript(b"purpose-separation");
+        let sig = TranscriptWrappedSigner::for_service(key)
+            .sign(&raw)
+            .await
+            .map_err(ctx("sign service"))?;
+        service
+            .sealed_peer_verifier()
+            .ok_or_else(|| TestError::Unexpected("missing service verifier".into()))?
+            .verify_and_fingerprint(&node, &raw, &sig)
+            .map_err(ctx("verify service"))?;
+        assert!(client.verify(&node, &raw, &sig).is_err());
+        Ok(())
     }
 
     /// A raw transport transcript as `Transcript::signing_bytes` emits it

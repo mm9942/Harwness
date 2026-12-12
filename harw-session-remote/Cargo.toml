@@ -11,7 +11,7 @@ rust-version.workspace = true
 [features]
 endpoint-credentials = ["dep:aws-lc-rs", "dep:crypt_guard", "dep:zeroize"]
 onion-files = []
-onion = ["onion-files", "harw-onion/client", "dep:aws-lc-rs"]
+onion = ["harw-session-ws/private-payload-logs", "onion-files", "harw-onion/client", "dep:aws-lc-rs"]
 onion-vpn = ["onion", "harw-onion/vpn-client"]
 # Also usable by the protected Tor transport without selecting desktop Arti.
 terminal = ["dep:getrandom", "harw-session-ws/terminal-wire"]

@@ -96,7 +96,8 @@ where
     let args = TrampolineArgs::parse(args)?;
     let plan = load_plan(&args.plan)?;
     let supervisor_pid = plan.terminal.as_ref().map(|setup| setup.supervisor_pid)
-        .or_else(|| plan.operator_command.as_ref().map(|setup| setup.0.supervisor_pid));
+        .or_else(|| plan.operator_command.as_ref().map(|setup| setup.0.supervisor_pid))
+        .or_else(|| plan.owner_host.as_ref().map(|setup| setup.supervisor_pid));
     if let Some(pid) = supervisor_pid {
         crate::terminal_trace::trace_me(pid)?;
     }
@@ -110,15 +111,19 @@ where
         if let Some(refusal) = refusal {
             return Err(refusal);
         }
-        if let Some(terminal) = &plan.terminal {
-            terminal.apply()?;
-        } else if let Some(command) = &plan.operator_command {
-            command.apply()?;
+        if let Some(owner_host) = &plan.owner_host {
+            owner_host.apply()?;
+        } else {
+            if let Some(terminal) = &plan.terminal {
+                terminal.apply()?;
+            } else if let Some(command) = &plan.operator_command {
+                command.apply()?;
+            }
+            report.filesystem = EnforcementState::Enforced;
+            report.no_new_privs = EnforcementState::Enforced;
+            report.capabilities = EnforcementState::Enforced;
+            report.network = EnforcementState::Enforced;
         }
-        report.filesystem = EnforcementState::Enforced;
-        report.no_new_privs = EnforcementState::Enforced;
-        report.capabilities = EnforcementState::Enforced;
-        report.network = EnforcementState::Enforced;
         if let Some((file, path)) = report_file {
             write_report(file, path, &report)?;
         } else {
@@ -275,9 +280,13 @@ fn apply_controls_with(
 ) -> Result<Controls, ExecError> {
     let (cgroup_limits, refusal) = match &plan.cgroup {
         Some(CgroupMembership::Attach(join)) => {
-            let pinned = plan.terminal.as_ref()
-                .or_else(|| plan.operator_command.as_ref().map(|setup| &setup.0));
-            join_cgroup(join, pinned)?;
+            if let Some(owner_host) = &plan.owner_host {
+                owner_host.cgroup.attach_owner_host(join)?;
+            } else {
+                let pinned = plan.terminal.as_ref()
+                    .or_else(|| plan.operator_command.as_ref().map(|setup| &setup.0));
+                join_cgroup(join, pinned)?;
+            }
             (Some(limits_state(join.limits)), None)
         }
         Some(CgroupMembership::Verify(verify)) => match verify_cgroup(verify) {

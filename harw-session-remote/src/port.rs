@@ -52,6 +52,7 @@ use std::sync::Arc;
 use crate::conn::{Effect, RemoteConnection, RemoteFrames, Subscription};
 
 /// A [`SessionPort`] that talks to a remote host over one connection.
+#[derive(Clone)]
 pub struct RemotePort {
     connection: Arc<RemoteConnection>,
     #[cfg(feature = "onion")]
@@ -83,6 +84,15 @@ impl RemotePort {
             #[cfg(feature = "onion")]
             _rollover_monitor: None,
         }
+    }
+
+    /// Retain the mounted rollover owner for as long as this shared port or
+    /// any of its attached sessions lives.
+    #[cfg(feature = "onion")]
+    pub fn from_rollover(
+        connection: Arc<RemoteConnection>, owner: Arc<crate::rollover::MountedRollover>,
+    ) -> Self {
+        Self { connection, _rollover: Some(owner), _rollover_monitor: None }
     }
 
     /// Keep the mounted owner and handover watcher alive for this session-wire connection.
@@ -375,9 +385,24 @@ impl SessionPort for RemotePort {
             if request.include_verdicts && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_VERDICTS_V1) {
                 return Err(harw_protocol::PortError::Denied("DoD verdicts not negotiated".into()));
             }
+            if (request.question_after.is_some() || request.receipt_request_id.is_some())
+                && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_INBOX_PAGES_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD inbox paging not negotiated".into()));
+            }
+            if request.receipt_request_id.is_some()
+                && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD receipt read unavailable".into()));
+            }
             let snapshot: harw_protocol::dod::Snapshot = self.connection.call(
                 harw_protocol::methods::METHOD_DOD_SNAPSHOT, &request, Effect::None).await?;
             snapshot.validate()?;
+            snapshot.validate_replay(request.feed.as_ref())?;
+            snapshot.validate_verdict_page(request.verdict_before.as_ref())?;
+            if snapshot.inbox.as_ref().and_then(|inbox| inbox.receipt.as_ref())
+                .is_some_and(|receipt| request.receipt_request_id.as_deref() != Some(receipt.request.request_id.as_str()))
+            {
+                return Err(harw_protocol::PortError::Protocol("DoD receipt query mismatch".into()));
+            }
             Ok(snapshot)
         })
     }
@@ -418,6 +443,34 @@ impl SessionPort for RemotePort {
             Ok(receipt)
         })
     }
+
+    fn submit_fleet_turn(
+        &self,
+        params: harw_protocol::fleet_turn::FleetTurnRequest,
+    ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
+        Box::pin(async move {
+            if self.connection.authenticated_node().map(|node| node.as_str()) != Some(params.route.worker.node.as_str())
+                || !self.connection.hello_ack().features.iter().any(|name| name == harw_protocol::fleet_turn::FEATURE)
+            {
+                return Err(harw_protocol::PortError::Denied("fleet hosted turns unavailable on this route".into()));
+            }
+            self.connection.call(harw_protocol::fleet_turn::METHOD, &params, Effect::None).await
+        })
+    }
+
+    fn fleet_turn_receipt(
+        &self, prior: harw_protocol::fleet_turn::FleetTurnReceiptRef,
+    ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
+        Box::pin(async move {
+            if self.connection.authenticated_node().map(|node| node.as_str()) != Some(prior.worker.node.as_str())
+                || !self.connection.hello_ack().features.iter().any(|name| name == harw_protocol::fleet_turn::FEATURE)
+            {
+                return Err(harw_protocol::PortError::Denied("fleet receipt unavailable on this route".into()));
+            }
+            self.connection.call(harw_protocol::fleet_turn::RECEIPT_METHOD, &prior, Effect::None).await
+        })
+    }
+
 
     fn cloud_files(
         &self, command: harw_protocol::cloud_files::FilesCommand,

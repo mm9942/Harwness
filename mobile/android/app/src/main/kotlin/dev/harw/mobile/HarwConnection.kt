@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,10 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -25,6 +30,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ApprovalDecision
+import uniffi.harw_mobile_ffi.MobileApproval
+import uniffi.harw_mobile_ffi.MobileApprovalAuthorization
 import uniffi.harw_mobile_ffi.ApprovalOutcome
 import uniffi.harw_mobile_ffi.CloudCatalog
 import uniffi.harw_mobile_ffi.MobileCloudAssistantSharedCommand
@@ -46,6 +53,7 @@ import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.MobileCore
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobileHolder
+import uniffi.harw_mobile_ffi.MobileFleetHubWorker
 import uniffi.harw_mobile_ffi.MobileOwnerStatus
 import uniffi.harw_mobile_ffi.MobileProject
 import uniffi.harw_mobile_ffi.MobileSession
@@ -62,6 +70,7 @@ import uniffi.harw_mobile_ffi.TorBootstrap
 import uniffi.harw_mobile_ffi.generateIdentity
 import uniffi.harw_mobile_ffi.signAdminEnrollment
 import uniffi.harw_mobile_ffi.parseServerProfile
+import uniffi.harw_mobile_ffi.validateFleetWorkerSessionProfile
 
 internal enum class NetworkSignal { None, Nudge, Restart }
 
@@ -125,8 +134,20 @@ internal fun applyManageResult(manage: ManageState, line: String, result: Manage
     }
 }
 
+internal fun WorkspaceState.currentApproval(sessionId: String, generation: Long, approvalId: String): MobileApproval? {
+    val view = windows[sessionId] ?: return null
+    val snapshot = view.snapshot ?: return null
+    if (!online || stopping || this.generation != generation || view.generation != generation ||
+        view.answerReloadPending || snapshot.sessionId != sessionId || !snapshot.online || !snapshot.canApprove ||
+        snapshot.detail == ApprovalReplayIncompleteNotice
+    ) return null
+    return snapshot.approvals.firstOrNull { it.id == approvalId }
+}
+
 internal data class WorkspaceState(
     val profile: ServerProfile? = null,
+    val profileCatalog: SessionProfileCatalog = SessionProfileCatalog(),
+    val workerProfileReviewed: Boolean = false,
     val deviceNodeId: String? = null,
     val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
     val detail: String? = null,
@@ -141,6 +162,7 @@ internal data class WorkspaceState(
     val listError: String? = null,
     val creating: Boolean = false,
     val generation: Long? = null,
+    val dodLinkGeneration: ULong? = null,
     val windows: Map<String, WindowState> = emptyMap(),
     val pendingActions: Set<SessionAction> = emptySet(),
     val sessionResetEpoch: Long = 0L,
@@ -171,12 +193,17 @@ internal data class WorkspaceState(
     val online: Boolean get() = phase == ConnectionPhase.CONNECTED && !stopping
     val canSetUp: Boolean get() = !setupPending && !forgetRequired && cleanupError == null
     val canForget: Boolean get() = canSetUp && !hasConnection && !stopping && hasSavedSetup
+    val workerProfile: Boolean get() = profileCatalog.active?.worker != null
+    val profileReady: Boolean get() = profile != null && (!workerProfile || workerProfileReviewed)
+    fun selectedProfileVisit(): SessionProfileVisit? =
+        profileCatalog.activeId?.let { SessionProfileVisit(it, sessionResetEpoch) }
+    fun profileVisit(): SessionProfileVisit? = selectedProfileVisit().takeIf { profileReady }
     val hasConnection: Boolean
         get() = !stopping && phase in setOf(
             ConnectionPhase.CONNECTING, ConnectionPhase.CONNECTED, ConnectionPhase.RECONNECTING,
         )
 
-    private fun clearSessions() = copy(
+    fun clearSessions() = copy(
         canCreate = false,
         stopping = false,
         sessions = emptyList(),
@@ -195,6 +222,7 @@ internal data class WorkspaceState(
         manage = ManageState(),
         creating = false,
         generation = null,
+        dodLinkGeneration = null,
         activeRoute = null,
         windows = emptyMap(),
         pendingActions = emptySet(),
@@ -206,7 +234,10 @@ internal data class WorkspaceState(
 
     fun invalidated() = if (phase == ConnectionPhase.REVOKED) this else clearSessions().copy(
         phase = ConnectionPhase.REVOKED,
-        detail = "The server stopped authorizing this connection. Check the server policy and connect again.",
+        detail = if (workerProfile) {
+            "The selected Worker did not authorize this phone. Check its client enrollment and session policy on that Worker."
+        } else "The server stopped authorizing this connection. Check the server policy and connect again.",
+        workerProfileReviewed = false,
         attempt = 0u,
         nextRetryAtMs = null,
     )
@@ -215,6 +246,8 @@ internal data class WorkspaceState(
         val cleared = if (forgetRequired) this else clearSessions()
         return cleared.copy(
             profile = null,
+            profileCatalog = SessionProfileCatalog(),
+            workerProfileReviewed = false,
             routePreference = DefaultProfileRoutePreference,
             deviceNodeId = null,
             phase = ConnectionPhase.DISCONNECTED,
@@ -237,6 +270,20 @@ internal data class WorkspaceState(
     fun cleanupCheckFailed() = copy(
         setupPending = false,
         cleanupError = "Android could not check for a pending phone setup reset.",
+    )
+}
+
+internal data class SessionProfileReview(
+    val catalog: SessionProfileCatalog,
+    val row: SavedSessionProfile,
+    val profile: ServerProfile,
+    val fleet: FleetWorkerReview? = null,
+)
+
+internal fun parseRememberedProfile(row: SavedSessionProfile): ServerProfile {
+    val worker = row.worker ?: return parseServerProfile(row.document)
+    return validateFleetWorkerSessionProfile(
+        row.document, MobileFleetHubWorker(worker.node, worker.pin, worker.controlOnion, false, null),
     )
 }
 
@@ -369,12 +416,21 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val commands = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(WorkspaceState())
     val state = mutableState.asStateFlow()
-    private val mutableDodAnswerFollowup = MutableStateFlow<RetainedDodAnswer?>(null)
-    val dodAnswerFollowup = mutableDodAnswerFollowup.asStateFlow()
 
     private val store by lazy { DeviceStore(context) }
     private val onionRollover by lazy { AndroidOnionRollover(context) }
     private val cloudFilePins by lazy { CloudFilePins(store) }
+
+    fun pinnedOnionAccess(): PinnedOnionAccess? {
+        val anchor = PinnedOnionAnchor.of(state.value) ?: return null
+        val native = core ?: return null
+        return PinnedOnionAccess(
+            anchor, state, cloudFilePins, context.noBackupFilesDir.path, native,
+            { readyCore, profile ->
+                onionRollover.mount(readyCore, profile)
+            },
+        ) { core === native }
+    }
 
     fun cloudFilesSources(): CloudFilesSources {
         val owner = state.value
@@ -399,6 +455,9 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private val storageLock = SharedStorageLock
+    val dodAnswers by lazy {
+        DodAnswerStore(store, storageLock, scope, { dodAlertScope(state.value) }, ::answerDod)
+    }
     private val coreLock = Mutex()
     private val ownerStatusRead = Mutex()
     private var core: MobileCore? = null
@@ -430,6 +489,9 @@ internal class HarwConnection(private val context: Context, private val localBac
             change { it.copy(local = true, setupPending = false) }
         } else {
             loadSavedSetup()
+            scope.launch {
+                state.map(::dodAlertScope).distinctUntilChanged().collectLatest { dodAnswers.activate(it) }
+            }
         }
     }
 
@@ -449,19 +511,24 @@ internal class HarwConnection(private val context: Context, private val localBac
                 return@launch
             }
             try {
-                val (hasSavedSetup, profile, preference) = withContext(Dispatchers.IO) {
+                val (hasSavedSetup, catalog, profile) = withContext(Dispatchers.IO) {
                     storageLock.withLock {
-                        val profile = store.readProfile()?.let(::parseServerProfile)
-                        Triple(store.hasSavedSetup(), profile, loadRoutePreference(profile))
+                        val catalog = store.readSessionProfiles()
+                        Triple(store.hasSavedSetup(), catalog, catalog.active?.let(::parseRememberedProfile))
                     }
                 }
-                change {
-                    it.copy(profile = profile, routePreference = preference, hasSavedSetup = hasSavedSetup, setupPending = false, cleanupError = null)
-                }
+                publishProfileCatalog(
+                    catalog, profile, hasSavedSetup = hasSavedSetup,
+                    resetVisit = state.value.profile != null || state.value.profileCatalog.activeId != null,
+                )
+                change { it.copy(setupPending = false, cleanupError = null) }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 change {
                     it.copy(
+                        profile = null,
+                        profileCatalog = SessionProfileCatalog(),
+                        workerProfileReviewed = false,
                         setupError = "Saved profile: ${error.displayMessage()}",
                         hasSavedSetup = true,
                         setupPending = false,
@@ -493,19 +560,22 @@ internal class HarwConnection(private val context: Context, private val localBac
         val selected = state.value
         val profile = selected.profile?.takeIf { it.onion != null } ?: return null
         val device = selected.deviceNodeId ?: return null
-        if (localBackend || selected.hasConnection || selected.stopping || !selected.canSetUp) return null
-        return OnionRolloverProfileVisit(profile, device, selected.sessionResetEpoch, lifecycle)
+        val source = selected.profileVisit() ?: return null
+        if (localBackend || selected.workerProfile || selected.hasConnection || selected.stopping || !selected.canSetUp) return null
+        return OnionRolloverProfileVisit(profile, device, source, lifecycle)
     }
 
     private fun matchesOnionRolloverVisit(visit: OnionRolloverProfileVisit): Boolean {
         val selected = state.value
         return !localBackend && !selected.hasConnection && !selected.stopping &&
             selected.profile == visit.profile && selected.deviceNodeId == visit.deviceNodeId &&
-            selected.sessionResetEpoch == visit.sessionEpoch && lifecycle == visit.lifecycle
+            selected.profileVisit() == visit.source && !selected.workerProfile && lifecycle == visit.lifecycle
     }
 
     private fun requireOnionRolloverProfile(visit: OnionRolloverProfileVisit) {
-        check(matchesOnionRolloverVisit(visit) && store.readProfile()?.let(::parseServerProfile) == visit.profile) {
+        val active = store.readSessionProfiles().active
+        check(matchesOnionRolloverVisit(visit) && active?.id == visit.source.id &&
+            active?.let(::parseRememberedProfile) == visit.profile) {
             context.getString(R.string.harw_route_profile_changed)
         }
     }
@@ -513,7 +583,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun reviewOnionRollover(uri: Uri, onReviewed: (ReviewedOnionRollover) -> Unit) {
         val visit = onionRolloverVisit() ?: return
         setup("Onion rollover") {
-            val native = loadCore()
+            val native = loadCore(requireSavedIdentity = true)
             val reviewed = withContext(Dispatchers.IO) {
                 val role = requireNotNull(context.contentResolver.openInputStream(uri)).use(::readOnionRolloverRole)
                 storageLock.withLock {
@@ -529,7 +599,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val visit = reviewed.visit
         if (onionRolloverVisit() != visit) return
         setup("Onion rollover") {
-            val native = loadCore()
+            val native = loadCore(requireSavedIdentity = true)
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
                     requireOnionRolloverProfile(visit)
@@ -545,7 +615,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun prepareOnionRolloverRecovery(onReady: (OnionRolloverRecoveryTarget) -> Unit) {
         val visit = onionRolloverVisit() ?: return
         setup(context.getString(R.string.harw_onion_recovery_action)) {
-            val native = loadCore()
+            val native = loadCore(requireSavedIdentity = true)
             val role = withContext(Dispatchers.IO) {
                 storageLock.withLock {
                     requireOnionRolloverProfile(visit)
@@ -569,7 +639,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             // before the explicit, independent recovery operation takes over.
             stopRetainedCloudDial()
             val recoveryVisit = visit.copy(lifecycle = lifecycle)
-            val native = loadCore()
+            val native = loadCore(requireSavedIdentity = true)
             val generation = withContext(Dispatchers.IO) {
                 val invalid = context.getString(R.string.harw_onion_recovery_invalid_file)
                 val bundle = requireNotNull(context.contentResolver.openInputStream(uri)) { invalid }
@@ -629,32 +699,195 @@ internal class HarwConnection(private val context: Context, private val localBac
         require(allowOwnerStatusHub || profile.ownerStatusHub == null) {
             context.getString(R.string.chat_owner_status_import_required)
         }
-        if (profile != state.value.profile) stopRetainedCloudDial()
-        val preference = withContext(Dispatchers.IO) {
-            storageLock.withLock {
-                store.saveProfile(document)
-                loadRoutePreference(profile)
+        val catalog = state.value.profileCatalog
+        val row = catalog.rows.firstOrNull { it.worker == null && it.document == document }
+            ?: SavedSessionProfile(UUID.randomUUID().toString(), document)
+        val next = catalog.remember(row).select(catalog.activeId, row)
+        val switching = catalog.active != row
+        val retarget = switching || HarwVpnService.needsChatRoute(state.value.profileVisit())
+        val vpn = if (retarget) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), profile) else null
+        if (switching) fenceSessionProfile()
+        val saved = persistProfileCatalog(catalog, next)
+        publishChangedSource(saved, retarget, vpn)
+        change { it.copy(setupNotice = notice) }
+    }
+
+    fun selectSessionProfile(review: SessionProfileReview, onSelected: (SessionProfileVisit) -> Unit): Boolean {
+        val current = state.value
+        if (localBackend || !current.canSetUp || current.stopping || current.profileCatalog != review.catalog) return false
+        setup("Select session source", onSuccess = {
+            state.value.profileVisit()?.let(onSelected)
+        }) {
+            val before = review.catalog
+            val row = review.row
+            val profile = withContext(Dispatchers.IO) { parseRememberedProfile(row) }
+            check(profile == review.profile) { "The session profile changed. Review it again." }
+            suspend fun verifyWorker() {
+                val expected = review.fleet
+                check(row.worker == expected?.binding) { "The reviewed Fleet binding changed." }
+                if (expected != null) {
+                    check(FleetRoleSession.reviewWorker(expected.proof.worker, profile) == expected) {
+                        "The coordinator or Worker adoption changed. Review it again."
+                    }
+                }
+            }
+            verifyWorker()
+            val next = before.remember(row).select(before.activeId, row)
+            val switching = before.active != row
+            val retarget = switching || !state.value.profileReady || HarwVpnService.needsChatRoute(state.value.profileVisit())
+            val vpn = if (retarget) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), profile) else null
+            if (switching) fenceSessionProfile()
+            verifyWorker()
+            val saved = persistProfileCatalog(before, next)
+            var failure = saved.error
+            if (failure == null) {
+                try {
+                    verifyWorker()
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    failure = error
+                }
+            }
+            publishChangedSource(saved, retarget, vpn, workerReviewed = row.worker != null, error = failure)
+            change { it.copy(setupNotice = "Session source selected.") }
+        }
+        return true
+    }
+
+    fun forgetSessionProfile(expected: SessionProfileCatalog, row: SavedSessionProfile) {
+        val current = state.value
+        if (localBackend || !current.canSetUp || current.stopping || current.profileCatalog != expected) return
+        setup("Forget session profile") {
+            val next = expected.forget(expected.activeId, row)
+            val switching = expected.active == row
+            val vpn = if (switching) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), null) else null
+            if (switching) fenceSessionProfile()
+            val saved = persistProfileCatalog(expected, next)
+            val retainedReview = saved.catalog.active == expected.active && state.value.workerProfileReviewed
+            publishChangedSource(saved, switching, vpn, workerReviewed = retainedReview)
+            change { it.copy(setupNotice = "Saved session profile removed.") }
+        }
+    }
+
+    private data class ProfileWrite(val catalog: SessionProfileCatalog, val profile: ServerProfile?, val error: Exception?)
+
+    private suspend fun persistProfileCatalog(expected: SessionProfileCatalog, next: SessionProfileCatalog): ProfileWrite {
+        return try {
+            withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    check(!store.hasPendingReset()) { "Phone setup removal is pending." }
+                    check(store.readSessionProfiles() == expected) { "The selected session profile changed. Review it again." }
+                    val failure = try {
+                        if (expected != next) store.saveSessionProfiles(expected, next)
+                        null
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        error
+                    }
+                    // A directory sync failure can leave either selector visible. Reconcile
+                    // from the same authoritative file before publishing or attempting a dial.
+                    val actual = store.readSessionProfiles()
+                    check(actual == next || (failure != null && actual == expected)) {
+                        "Android could not confirm the selected session profile."
+                    }
+                    ProfileWrite(actual, actual.active?.let(::parseRememberedProfile), failure)
+                }
+            }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            change { it.copy(cleanupError = "Android could not verify the saved session source. Reload setup before connecting.") }
+            throw error
+        }.also { saved ->
+            if (saved.error != null) {
+                change { it.copy(cleanupError = "Android could not confirm a durable session source change. Reload setup before connecting.") }
             }
         }
-        if (!localBackend && profile != state.value.profile) CloudFileHandoff.withdrawAll(context)
-        val replaced = profile.windowKey() != state.value.profile?.windowKey()
-        if (replaced) opened.clear()
+    }
+
+    private fun publishProfileCatalog(
+        catalog: SessionProfileCatalog,
+        profile: ServerProfile?,
+        workerReviewed: Boolean = false,
+        hasSavedSetup: Boolean = state.value.hasSavedSetup || catalog.rows.isNotEmpty(),
+        resetVisit: Boolean = true,
+    ) {
+        change { it.withProfileCatalog(catalog, profile, workerReviewed, hasSavedSetup, resetVisit) }
+    }
+
+    private fun WorkspaceState.withProfileCatalog(
+        catalog: SessionProfileCatalog,
+        profile: ServerProfile?,
+        workerReviewed: Boolean,
+        hasSavedSetup: Boolean,
+        resetVisit: Boolean,
+    ): WorkspaceState {
+        val replaced = profileCatalog.active != catalog.active || this.profile != profile
+        val base = if (replaced && resetVisit) {
+            clearSessions().copy(phase = ConnectionPhase.DISCONNECTED, detail = null, tor = null)
+        } else this
+        return base.copy(
+            profile = profile,
+            profileCatalog = catalog,
+            workerProfileReviewed = workerReviewed,
+            routePreference = if (catalog.active?.worker != null) RoutePreference.ONION else loadRoutePreference(profile),
+            hasSavedSetup = hasSavedSetup,
+        )
+    }
+
+    private fun publishChangedSource(
+        saved: ProfileWrite,
+        retarget: Boolean,
+        vpn: HarwVpnService.ChatRouteChange?,
+        workerReviewed: Boolean = false,
+        error: Exception? = saved.error,
+    ) {
+        val current = state.value
+        val next = current.withProfileCatalog(
+            saved.catalog, saved.profile, workerReviewed,
+            current.hasSavedSetup || saved.catalog.rows.isNotEmpty(), resetVisit = true,
+        )
+        val routeChanged = if (error == null && retarget) {
+            if (vpn == null) HarwVpnService.ownsHub()
+            else !vpn.commit(next.selectedProfileVisit(), next.profile)
+        } else false
+        val failure = error ?: if (routeChanged) IllegalStateException(
+            "The protected VPN route changed. Review the saved session source again.",
+        ) else null
         change {
-            it.copy(
-                profile = profile,
-                routePreference = preference,
-                activeRoute = null,
-                tor = null,
-                hasSavedSetup = true,
-                setupNotice = notice,
-                phase = ConnectionPhase.DISCONNECTED,
-                detail = null,
-                sessions = if (replaced) emptyList() else it.sessions,
-                sessionsLoaded = !replaced && it.sessionsLoaded,
-                windows = if (replaced) emptyMap() else it.windows,
-                listError = null,
+            next.copy(
+                workerProfileReviewed = workerReviewed && failure == null,
+                cleanupError = if (routeChanged && !next.workerProfile) failure?.message else next.cleanupError,
             )
         }
+        failure?.let { throw it }
+    }
+
+    private suspend fun fenceSessionProfile() {
+        if (state.value.hasConnection) {
+            disconnect()
+            state.first { !it.stopping }
+        }
+        clearSessionActions()
+        stopRetainedCloudDial()
+        unwatchNetwork()
+        listLoop?.cancelAndJoin()
+        refreshJob?.cancelAndJoin()
+        projectsJob?.cancelAndJoin()
+        projectSessionsJob?.cancelAndJoin()
+        commands.coroutineContext[Job]?.children?.toList()?.also { jobs ->
+            jobs.forEach(Job::cancel)
+            jobs.joinAll()
+        }
+        observers.clear()
+        detaching.clear()
+        projectCursor = null
+        clearArchiveAccess()
+        CloudFileHandoff.withdrawAll(context)
+        // A callback that already captured the old core can only reach that
+        // disconnected source. The Fleet role may still hold it during JNI
+        // startup, so let its last reference close it after native cleanup.
+        val retired = coreLock.withLock { core.also { core = null } }
+        withContext(Dispatchers.IO) { retired?.clearListener() }
     }
 
     private val adminPrefs by lazy { context.getSharedPreferences(AdminPrefsName, Context.MODE_PRIVATE) }
@@ -751,20 +984,26 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     fun selectRoute(expectedProfile: ServerProfile, preference: RoutePreference) {
         val current = state.value
-        if (localBackend || !current.canSetUp || current.hasConnection || current.stopping ||
+        if (localBackend || current.workerProfile || !current.canSetUp || current.hasConnection || current.stopping ||
             current.profile != expectedProfile || current.routePreference == preference ||
             !routeChoiceEnabled(preference, expectedProfile)
         ) return
 
         setup(context.getString(R.string.harw_route_settings_title)) {
+            if (preference != RoutePreference.ONION) {
+                val native = loadCore(requireSavedIdentity = true)
+                check(!withContext(Dispatchers.IO) { onionRollover.mount(native, expectedProfile) }) {
+                    "This profile uses managed Onion rollover."
+                }
+            }
             // Remove any retryable native intent carrying the previously consented
             // mode before recording the new one. A network callback may not revive it.
             stopRetainedCloudDial()
             val native = if (preference == RoutePreference.ONION) null else loadCore()
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
-                    val saved = store.readProfile()?.let(::parseServerProfile)
-                    check(saved == expectedProfile) {
+                    val saved = store.readSessionProfiles().active?.let(::parseRememberedProfile)
+                    check(saved?.routePreferenceKey() == expectedProfile.routePreferenceKey()) {
                         context.getString(R.string.harw_route_profile_changed)
                     }
                     check(native == null || !onionRollover.mount(native, expectedProfile)) {
@@ -801,7 +1040,6 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private suspend fun stopRetainedCloudDial() {
-        unwatchNetwork()
         ++lifecycle
         withContext(Dispatchers.IO) { core?.disconnect() }
         connectJob?.cancelAndJoin()
@@ -818,10 +1056,15 @@ internal class HarwConnection(private val context: Context, private val localBac
         change { it.copy(setupError = "Start connection: ${error.displayMessage()}") }
     }
 
-    fun connect(force: Boolean = false): Boolean {
+    fun connect(force: Boolean = false, expected: SessionProfileVisit? = null): Boolean {
         val start = state.value
+        if (expected != null && start.profileVisit() != expected) return false
         val profile = start.profile ?: return false
         if (start.stopping || !start.canSetUp) return start.hasConnection
+        if (!start.profileReady) {
+            change { it.copy(setupError = "Review current Fleet Worker authority before connecting to this saved profile.") }
+            return false
+        }
         if (start.hasConnection && !force) return true
         val route = if (HarwVpnService.ownsHub()) RoutePreference.ONION else start.routePreference
         if (!routeChoiceEnabled(route, profile)) {
@@ -838,7 +1081,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
         connectJob = scope.launch {
             try {
-                val native = loadCore()
+                val native = loadCore(requireSavedIdentity = start.workerProfile)
                 if (request != lifecycle) return@launch
                 val routePoller = scope.launch {
                     while (isActive && request == lifecycle) {
@@ -855,7 +1098,8 @@ internal class HarwConnection(private val context: Context, private val localBac
                 val status = try {
                     withContext(Dispatchers.IO) {
                         val managed = storageLock.withLock {
-                            check(store.readProfile()?.let(::parseServerProfile) == profile) {
+                            check(request == lifecycle && store.readSessionProfiles().active == start.profileCatalog.active &&
+                                store.readSessionProfiles().active?.let(::parseRememberedProfile) == profile) {
                                 context.getString(R.string.harw_route_profile_changed)
                             }
                             onionRollover.mount(native, profile)
@@ -887,7 +1131,6 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             }
         }
-        watchNetwork()
         return true
     }
 
@@ -1031,7 +1274,6 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     fun disconnect() {
-        unwatchNetwork()
         if (!state.value.hasConnection) return
         ++lifecycle
         closeGate()
@@ -1248,12 +1490,14 @@ internal class HarwConnection(private val context: Context, private val localBac
         change { it.copy(chatgpt = transform(it.chatgpt)) }
     }
 
-    fun retainSession(sessionId: String) {
+    fun retainSession(sessionId: String, epoch: Long) {
+        if (state.value.sessionResetEpoch != epoch) return
         detachJobs.remove(sessionId)?.cancel()
         observers[sessionId] = (observers[sessionId] ?: 0) + 1
     }
 
-    fun releaseSession(sessionId: String) {
+    fun releaseSession(sessionId: String, epoch: Long) {
+        if (state.value.sessionResetEpoch != epoch) return
         val count = observers[sessionId] ?: return
         if (count > 1) {
             observers[sessionId] = count - 1
@@ -1263,6 +1507,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         detachJobs[sessionId] = scope.launch {
             // Configuration changes briefly dispose and rebuild the same Activity.
             delay(5_000)
+            if (state.value.sessionResetEpoch != epoch) return@launch
             detachJobs.remove(sessionId)
             detachSession(sessionId)
             change { it.copy(windows = it.windows - sessionId) }
@@ -1403,19 +1648,20 @@ internal class HarwConnection(private val context: Context, private val localBac
         return if (current()) list else emptyList()
     }
 
-    /** Read only from this exact enrolled Cloud connection. No shared command cache. */
-    suspend fun readDod(expectedGeneration: Long, includeVerdicts: Boolean = false,
-        feed: uniffi.harw_mobile_ffi.MobileDodFeedRequest? = null, includeInbox: Boolean = false,
-        journalAfter: uniffi.harw_mobile_ffi.MobileDodJournalCursor? = null): DodReadResult {
+    /** Read only from this exact enrolled Cloud connection and current native link. */
+    suspend fun readDod(expected: DodAlertScope, query: uniffi.harw_mobile_ffi.MobileDodQuery): DodReadResult {
         val native = core ?: return DodReadResult.Unavailable
-        fun current() = !localBackend && gate.generation == expectedGeneration && core === native &&
-            state.value.online && state.value.generation == expectedGeneration
+        fun current() = core === native && dodAlertScope(state.value) == expected
         if (!current()) return DodReadResult.Unavailable
         val result = try {
             withContext(Dispatchers.IO) {
-                val snapshot = native.dodSnapshot(includeVerdicts, feed, includeInbox, journalAfter)
-                DodReadResult.Ready(snapshot, native.dodFeedSupported(), native.dodAnswerSupported())
+                if (!current()) DodReadResult.Unavailable
+                else DodReadResult.Ready(native.dodSnapshot(expected.link, query), query.receiptRequestId)
             }
+        } catch (_: MobileException.Denied) {
+            DodReadResult.Unsupported
+        } catch (_: MobileException.Busy) {
+            DodReadResult.Busy
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             if (error is MobileException.Denied) DodReadResult.Unsupported
@@ -1427,62 +1673,24 @@ internal class HarwConnection(private val context: Context, private val localBac
     /** Scoped exactly to the current authenticated device and connection.
      * A lost response is ambiguous; never silently resend a mutation.
      */
-    suspend fun answerDod(expectedScope: DodAlertScope, request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest): DodAnswerResult {
+    private suspend fun answerDod(expectedScope: DodAlertScope, actorScope: String, binding: Any, request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest): DodAnswerResult {
         val native = core ?: return DodAnswerResult.Unavailable
-        val source = dodFollowupScope(state.value) ?: return DodAnswerResult.Unavailable
-        fun current() = !localBackend && gate.generation == expectedScope.generation && core === native &&
-            dodAlertScope(state.value) == expectedScope && dodFollowupScope(state.value) == source
+        fun current() = core === native && dodAnswers.recipientCurrent(expectedScope, actorScope, binding)
         if (!current()) return DodAnswerResult.Unavailable
-        val previous = mutableDodAnswerFollowup.value
-        val retained = RetainedDodAnswer(source, request)
-        if (previous?.scope == source || !mutableDodAnswerFollowup.compareAndSet(previous, retained)) {
-            return DodAnswerResult.Unavailable
-        }
-        val dispatching = java.util.concurrent.atomic.AtomicBoolean(false)
         val result = try {
             withContext(Dispatchers.IO) {
-                if (!current() || !native.dodAnswerSupported()) DodAnswerResult.Unavailable
+                if (!current()) DodAnswerResult.Unavailable
                 else {
-                    if (!current()) return@withContext DodAnswerResult.Unavailable
-                    dispatching.set(true)
-                    val receipt = native.dodAnswer(request)
+                    val receipt = native.dodAnswer(expectedScope.link, actorScope, request)
                     if (receipt.request == request) DodAnswerResult.Accepted(receipt)
                     else DodAnswerResult.Unknown
                 }
             }
         } catch (error: Exception) {
-            if (!dispatching.get()) mutableDodAnswerFollowup.compareAndSet(retained, null)
             if (error is CancellationException) throw error
-            if (dispatching.get()) DodAnswerResult.Unknown else DodAnswerResult.Unavailable
+            DodAnswerResult.Unknown
         }
-        val stillCurrent = current()
-        if (!dispatching.get() || stillCurrent && result != DodAnswerResult.Unknown) {
-            mutableDodAnswerFollowup.compareAndSet(retained, null)
-        }
-        return if (stillCurrent) result else DodAnswerResult.Unknown
-    }
-
-    suspend fun lookupDodReceipt(
-        expectedScope: DodAlertScope,
-        request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest,
-    ): uniffi.harw_mobile_ffi.MobileDodAnswerReceipt? {
-        val native = core ?: return null
-        val retained = mutableDodAnswerFollowup.value ?: return null
-        if (retained.request != request) return null
-        fun current() = !localBackend && gate.generation == expectedScope.generation && core === native &&
-            dodAlertScope(state.value) == expectedScope && dodFollowupScope(state.value) == retained.scope
-        if (!current()) return null
-        val receipt = try {
-            withContext(Dispatchers.IO) {
-                if (current()) native.dodAnswerReceipt(request) else null
-            }
-        } catch (error: Exception) {
-            if (error is CancellationException) throw error
-            null
-        }
-        return receipt?.takeIf {
-            current() && it.request == request && mutableDodAnswerFollowup.compareAndSet(retained, null)
-        }
+        return if (current()) result else DodAnswerResult.Unknown
     }
 
     /** Fuehrt eine Zeile aus; `onDone(null)` bei Fehler oder wenn ein Step-up offen ist. */
@@ -1952,7 +2160,8 @@ internal class HarwConnection(private val context: Context, private val localBac
             target.profile.ownerStatusHub != null && now.profile == target.profile &&
             now.deviceNodeId == target.deviceNodeId && now.generation == target.generation &&
             gate.generation == target.generation && now.sessionResetEpoch == target.resetEpoch &&
-            chat?.generation == target.generation && chat?.snapshot?.online == true
+            chat?.generation == target.generation && chat?.snapshot?.online == true &&
+            core?.canReadFencedOwnerStatus(target.profile, target.sessionId) == true
     }
 
     /** An explicit specialist read, with no local, direct IP or V1 fallback. */
@@ -2995,17 +3204,84 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
-    fun decide(sessionId: String, generation: Long, approvalId: String, decision: ApprovalDecision): Boolean {
-        val approval = state.value.windows[sessionId]?.snapshot?.approvals?.firstOrNull { it.id == approvalId }
-        if (approval == null || decision !in approval.decisions) return false
-        return runAction(sessionId, generation, SessionActionKind.Decide) {
-            val receipt = withContext(Dispatchers.IO) { it.decide(sessionId, approvalId, decision) }
+    fun decide(
+        sessionId: String,
+        generation: Long,
+        approvalId: String,
+        decision: ApprovalDecision,
+        reviewed: MobileApproval? = null,
+    ): Boolean {
+        val approval = state.value.currentApproval(sessionId, generation, approvalId) ?: return false
+        if (decision !in approval.decisions || reviewed != null && reviewed != approval) return false
+        return runAction(sessionId, generation, SessionActionKind.Decide) { native ->
+            val receipt = withContext(Dispatchers.IO) {
+                if (state.value.currentApproval(sessionId, generation, approvalId) != approval) {
+                    return@withContext null
+                }
+                native.decide(sessionId, approvalId, decision)
+            }
+            if (receipt == null) {
+                approvalFailure(sessionId, generation, "This approval is no longer available.")
+                return@runAction
+            }
             if (gate.generation != generation || receipt.outcome == ApprovalOutcome.RESOLVED) return@runAction
             val detail = receipt.detail ?: when (receipt.outcome) {
                 ApprovalOutcome.ALREADY_RESOLVED -> "This approval was already decided."
                 ApprovalOutcome.EXPIRED -> "This approval expired."
                 ApprovalOutcome.DENIED -> "The server refused this decision."
                 ApprovalOutcome.RESOLVED -> error("Successful decisions are handled above")
+            }
+            windowError(sessionId, detail)
+        }
+    }
+
+    private fun currentChatApproval(sessionId: String, generation: Long, response: ChatApprovalResponse): Boolean {
+        val current = state.value
+        return current.currentApproval(sessionId, generation, response.request.id) == response.request &&
+            current.windows[sessionId]?.snapshot?.approvalVisit == response.visit &&
+            response.decision in response.request.decisions
+    }
+
+    fun pinChatApproval(
+        sessionId: String,
+        generation: Long,
+        response: ChatApprovalResponse,
+    ): MobileApprovalAuthorization? {
+        val native = core ?: return null
+        if (!currentChatApproval(sessionId, generation, response) ||
+            SessionAction(sessionId, SessionActionKind.Decide) in state.value.pendingActions
+        ) return null
+        return try {
+            native.pinApprovalAuthorizationForVisit(
+                sessionId, response.request.id, response.decision, response.reply, response.visit,
+            )
+        } catch (error: Exception) {
+            approvalFailure(sessionId, generation, error.displayMessage())
+            null
+        }
+    }
+
+    fun respondToChatApproval(
+        sessionId: String,
+        generation: Long,
+        response: ChatApprovalResponse,
+        authorization: MobileApprovalAuthorization,
+    ): Boolean {
+        if (!currentChatApproval(sessionId, generation, response)) return false
+        return runAction(
+            sessionId, generation, SessionActionKind.Decide,
+            finished = authorization::destroy,
+        ) { native ->
+            val receipt = withContext(Dispatchers.IO) {
+                if (!currentChatApproval(sessionId, generation, response)) return@withContext null
+                native.respondPinnedApproval(authorization)
+            }
+            if (gate.generation != generation || receipt?.outcome == ApprovalOutcome.RESOLVED) return@runAction
+            val detail = receipt?.detail ?: when (receipt?.outcome) {
+                ApprovalOutcome.ALREADY_RESOLVED -> "This approval was already decided."
+                ApprovalOutcome.EXPIRED -> "This approval expired."
+                ApprovalOutcome.DENIED -> "The server refused this decision."
+                else -> "This approval is no longer available."
             }
             windowError(sessionId, detail)
         }
@@ -3022,6 +3298,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         generation: Long,
         kind: SessionActionKind,
         failure: ((Exception) -> Unit)? = null,
+        finished: (() -> Unit)? = null,
         action: suspend (MobileCore) -> Unit,
     ): Boolean {
         val native = core ?: return false
@@ -3038,7 +3315,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val ticket = gate.begin(generation, key) ?: return false
         windowError(sessionId, null)
         change { it.copy(pendingActions = it.pendingActions + key) }
-        commands.launch {
+        val job = commands.launch {
             try {
                 action(native)
             } catch (error: Exception) {
@@ -3052,6 +3329,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 if (gate.finish(ticket)) change { it.copy(pendingActions = it.pendingActions - key) }
             }
         }
+        if (finished != null) job.invokeOnCompletion { finished() }
         return true
     }
 
@@ -3060,7 +3338,12 @@ internal class HarwConnection(private val context: Context, private val localBac
         val manager = connectivity ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                scope.launch { networkAvailable() }
+                val owner = this
+                scope.launch {
+                    if (networkCallback !== owner) return@launch
+                    core?.networkRouteChanged()
+                    networkAvailable()
+                }
             }
         }
         try {
@@ -3082,7 +3365,7 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     internal fun networkAvailable() {
         val s = state.value
-        if (!s.canSetUp || (!localBackend && !routeChoiceEnabled(s.routePreference, s.profile))) return
+        if (!s.canSetUp || (!localBackend && (!s.profileReady || !routeChoiceEnabled(s.routePreference, s.profile)))) return
         when (networkSignal(s.phase, s.stopping, s.forgetting, s.profile != null)) {
             NetworkSignal.None -> return
             NetworkSignal.Nudge -> {
@@ -3098,6 +3381,9 @@ internal class HarwConnection(private val context: Context, private val localBac
                     val native = core ?: return@launch
                     val status = try {
                         withContext(Dispatchers.IO) {
+                            if (!localBackend && s.profile != null && onionRollover.mount(native, s.profile)) {
+                                native.setProfileRoutePreference(s.profile, RoutePreference.ONION)
+                            }
                             native.networkAvailable()
                             native.status()
                         }
@@ -3223,14 +3509,18 @@ internal class HarwConnection(private val context: Context, private val localBac
         change {
             it.connectionStatus(status.phase, status.detail, status.canCreate, gate.generation)
                 .routeStatus(status.route, status.tor)
-                .copy(attempt = status.attempt, nextRetryAtMs = status.nextRetryAtMs)
+                .copy(attempt = status.attempt, nextRetryAtMs = status.nextRetryAtMs,
+                    dodLinkGeneration = status.dodLinkGeneration)
         }
     }
 
     private fun invalidate() {
         unwatchNetwork()
         if (state.value.phase == ConnectionPhase.REVOKED) return
-        if (!localBackend) CloudFileHandoff.withdrawAll(context)
+        if (!localBackend) {
+            HarwVpnService.withdrawChatRoute(state.value.profileVisit())
+            CloudFileHandoff.withdrawAll(context)
+        }
         clearSessionActions()
         clearArchiveAccess()
         change { it.invalidated() }
@@ -3239,7 +3529,10 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun beginForgetSetup() {
         unwatchNetwork()
         if (state.value.forgetting) return
-        if (!localBackend) CloudFileHandoff.withdrawAll(context)
+        if (!localBackend) {
+            CloudFileHandoff.withdrawAll(context)
+            FleetRoleSession.stop()
+        }
         clearSessionActions()
         clearArchiveAccess()
         setupJob?.cancel()
@@ -3325,9 +3618,24 @@ internal class HarwConnection(private val context: Context, private val localBac
         change { it.copy(generation = null, pendingActions = emptySet(), chatgpt = ChatgptAccountState()) }
     }
 
-    private suspend fun loadCore(): MobileCore = coreLock.withLock {
-        core ?: withContext(Dispatchers.IO) {
+    internal suspend fun fleetCore(): MobileCore {
+        check(!localBackend && !state.value.forgetting && !state.value.forgetRequired) {
+            "The phone's Fleet Owner identity is unavailable."
+        }
+        return loadCore(requireSavedIdentity = true)
+    }
+
+    private suspend fun loadCore(requireSavedIdentity: Boolean = false): MobileCore = coreLock.withLock {
+        if (requireSavedIdentity) withContext(Dispatchers.IO) {
+            storageLock.withLock {
+                check(store.hasSavedIdentity() && !store.hasPendingReset()) {
+                    "Enroll this phone through Connection settings before using Fleet."
+                }
+            }
+        }
+        val nativeCore = core ?: withContext(Dispatchers.IO) {
             val privateKey = storageLock.withLock {
+                if (requireSavedIdentity) check(store.hasSavedIdentity() && !store.hasPendingReset())
                 store.loadOrGenerateIdentity { generateIdentity(DeviceLabel).privateKey }
             }
             try {
@@ -3348,20 +3656,29 @@ internal class HarwConnection(private val context: Context, private val localBac
             change { it.copy(deviceNodeId = nodeId, hasSavedSetup = true) }
             native
         }
+        // Files can keep the shared core and active Onion tickets with no
+        // main session. Watch for network changes for the core's lifetime.
+        if (!localBackend && !state.value.forgetting && state.value.phase != ConnectionPhase.REVOKED) {
+            watchNetwork()
+        }
+        nativeCore
     }
 
-    private fun setup(label: String, action: suspend () -> Unit) {
+    private fun setup(label: String, onSuccess: (() -> Unit)? = null, action: suspend () -> Unit) {
         if (!state.value.canSetUp) return
         change { it.copy(setupError = null, setupNotice = null, setupPending = true) }
         setupJob = scope.launch {
+            var succeeded = false
             try {
                 action()
+                succeeded = true
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 change { it.copy(setupError = "$label: ${error.displayMessage()}") }
             } finally {
                 change { it.copy(setupPending = false) }
             }
+            if (succeeded) onSuccess?.invoke()
         }
     }
 

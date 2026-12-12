@@ -252,12 +252,14 @@ pub enum BreakerPartitionKind {
     Cgroup,
     /// Partition nach Sensor.
     Sensor,
+    /// Combined uid, cgroup and sensor key without per-dimension attribution.
+    Combined,
 }
 
 impl BreakerPartitionKind {
     /// Alle Partitionsarten in der Reihenfolge von
     /// [`crate::zero_registry::BREAKER_PARTITIONS`].
-    pub const ALL: [Self; 3] = [Self::Uid, Self::Cgroup, Self::Sensor];
+    pub const ALL: [Self; 4] = [Self::Uid, Self::Cgroup, Self::Sensor, Self::Combined];
 
     /// Der Label-Wert dieser Partitionsart.
     ///
@@ -269,6 +271,7 @@ impl BreakerPartitionKind {
             Self::Uid => "uid",
             Self::Cgroup => "cgroup",
             Self::Sensor => "sensor",
+            Self::Combined => "combined",
         }
     }
 }
@@ -403,6 +406,7 @@ const DISPATCH_SERIES: &[Series] = &[
     Series::Counter(Counter::Breaker(BreakerPartitionKind::Uid)),
     Series::Counter(Counter::Breaker(BreakerPartitionKind::Cgroup)),
     Series::Counter(Counter::Breaker(BreakerPartitionKind::Sensor)),
+    Series::Counter(Counter::Breaker(BreakerPartitionKind::Combined)),
     Series::Backlog,
 ];
 
@@ -430,6 +434,7 @@ struct Totals {
     breaker_uid: u64,
     breaker_cgroup: u64,
     breaker_sensor: u64,
+    breaker_combined: u64,
     sensor_parse_errors: u64,
     warden_unaudited_actions: u64,
     backlog: u32,
@@ -445,6 +450,7 @@ impl Totals {
             Counter::Breaker(BreakerPartitionKind::Uid) => &mut self.breaker_uid,
             Counter::Breaker(BreakerPartitionKind::Cgroup) => &mut self.breaker_cgroup,
             Counter::Breaker(BreakerPartitionKind::Sensor) => &mut self.breaker_sensor,
+            Counter::Breaker(BreakerPartitionKind::Combined) => &mut self.breaker_combined,
             Counter::SensorParseErrors => &mut self.sensor_parse_errors,
             Counter::WardenUnauditedActions => &mut self.warden_unaudited_actions,
         }
@@ -459,6 +465,7 @@ impl Totals {
             Counter::Breaker(BreakerPartitionKind::Uid) => self.breaker_uid,
             Counter::Breaker(BreakerPartitionKind::Cgroup) => self.breaker_cgroup,
             Counter::Breaker(BreakerPartitionKind::Sensor) => self.breaker_sensor,
+            Counter::Breaker(BreakerPartitionKind::Combined) => self.breaker_combined,
             Counter::SensorParseErrors => self.sensor_parse_errors,
             Counter::WardenUnauditedActions => self.warden_unaudited_actions,
         }
@@ -603,7 +610,7 @@ impl<R: DodRole> DodMetrics<R> {
     /// # fn main() -> Result<(), ObserveError> {
     /// let (_sink, dod) = DispatchMetrics::install(RoutingSink::new(Arc::new(NullSink)))?;
     /// dod.verdict_recorded();
-    /// assert_eq!(dod.republish_to(&NullSink), 7);
+    /// assert_eq!(dod.republish_to(&NullSink), 8);
     /// # Ok(())
     /// # }
     /// ```
@@ -1264,7 +1271,7 @@ mod tests {
         let before = (file.all().len(), app.all().len());
 
         let otlp = CaptureSink::default();
-        assert_eq!(dod.republish_to(&otlp), 7);
+        assert_eq!(dod.republish_to(&otlp), 8);
 
         assert_eq!(
             (file.all().len(), app.all().len()),
@@ -1292,6 +1299,7 @@ mod tests {
                     MetricValue::Count(0),
                     vec![(PARTITION_LABEL, FieldValue::Str("sensor"))]
                 ),
+                ("breaker_trips_total", MetricValue::Count(0), vec![(PARTITION_LABEL, FieldValue::Str("combined"))]),
                 ("untriaged_backlog", MetricValue::Gauge(9.0), vec![]),
             ]
         );

@@ -117,9 +117,42 @@ remove_legacy_files() {
 	done
 }
 
+stop_legacy_filesystem_probe() {
+	unit=harw-probe-fs.service
+	command -v systemctl >/dev/null 2>&1 || fail 'systemctl is required for host installation'
+	probe_state=$(systemctl show --property=ActiveState --value "$unit") ||
+		fail "could not determine whether $unit is inactive"
+	[ "$probe_state" != inactive ] || return 0
+	systemctl stop "$unit" || fail "could not stop $unit before replacement"
+	probe_state=$(systemctl show --property=ActiveState --value "$unit") ||
+		fail "could not confirm $unit stopped before replacement"
+	[ "$probe_state" = inactive ] || fail "$unit is still $probe_state after stop"
+}
+
+check_legacy_warden_upgrade() {
+	existing_warden=$libexecdir/harw-warden
+	[ -x "$existing_warden" ] || return 0
+	format=$("$existing_warden" native-network-format 2>/dev/null) || format=
+	[ "$format" != harw-nft-native-v1 ] || return 0
+	for warden_unit in harw-warden.socket harw-warden.service; do
+		warden_state=$(systemctl show --property=ActiveState --value "$warden_unit") ||
+			fail "could not confirm $warden_unit is quiescent for the Warden network upgrade"
+		case "$warden_state" in
+			inactive|failed) ;;
+			*) fail "release old Warden isolations through the old backend and stop both Warden units before upgrading" ;;
+		esac
+	done
+	"$binary_dir/harw-warden" check-legacy-network-upgrade ||
+		fail "legacy Warden network state cannot be migrated safely; use the installed Warden to release active isolation before upgrading"
+}
+
 install_package() {
 	require_root_for_host_install
 	check_artifacts
+	if [ -z "$destdir" ]; then
+		check_legacy_warden_upgrade
+		stop_legacy_filesystem_probe
+	fi
 
 	# Create only package-owned directories.  The persistent config itself is
 	# deliberately not part of this list and is never overwritten.
@@ -165,7 +198,6 @@ install_package() {
 			chown root:harw-dod-config "$(root_path "$sysconfdir/config.toml")"
 		fi
 		systemd-tmpfiles --create "$(root_path "$tmpfilesdir/harw.conf")"
-		command -v systemctl >/dev/null 2>&1 || fail 'systemctl is required for host installation'
 		systemctl daemon-reload
 	fi
 

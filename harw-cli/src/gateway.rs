@@ -463,6 +463,21 @@ pub fn run(
         sessions: sessions_root,
     };
 
+    #[cfg(target_os = "linux")]
+    let dod_watch = match crate::runtime_gateway::mount_dod_watch(&home, &roots.profile, Arc::clone(&telemetry_sinks.dod_metrics)) {
+        Ok(watch) => watch,
+        Err(error) if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some()
+            || std::env::var_os("HARW_DOD_ADVISORY_MODEL").is_some() => return Err(error),
+        Err(error) => {
+            tracing::warn!(reason = %harw_ops::dod::bounded(&error), "DoD dispatcher owner unavailable");
+            None
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some() {
+        return Err("HARW_DOD_OWNER_CONFIG requires Linux".into());
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -472,16 +487,16 @@ pub fn run(
     // explicit, so a start failure ends the gateway with an error before any
     // other subsystem runs.
     let session_serve = session_socket.map(|socket| {
-        (
-            crate::session_serve::SessionServeConfig::for_profile(
-                &home,
-                &cwd,
-                &roots.profile,
-                socket,
-                std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
-            ),
-            Arc::clone(&session_model),
-        )
+        let local = crate::session_serve::SessionServeConfig::for_profile(
+            &home,
+            &cwd,
+            &roots.profile,
+            socket,
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        );
+        #[cfg(target_os = "linux")]
+        let local = local.with_local_dod(dod_watch.clone(), &config.dod.dispatch);
+        (local, Arc::clone(&session_model))
     });
 
     // Remote (own-cloud) session ingress: `[session_listener]` is global-only
@@ -514,13 +529,36 @@ pub fn run(
                     &home,
                     &cwd,
                     model,
+                    #[cfg(target_os = "linux")]
+                    dod_watch.clone(),
                 )
                 .await?;
-                eprintln!("  session listener: {}", ingress.addr());
+                if let Some(addr) = ingress.addr() {
+                    eprintln!("  session listener: {addr}");
+                } else {
+                    eprintln!("  session listener: Onion ingress");
+                }
                 Some(ingress)
             }
             None => None,
         };
+        #[cfg(all(unix, feature = "onion"))]
+        let internal_only = if remote.is_none() {
+            if let Some(settings) = crate::onion_internal::Settings::load()? {
+                let service = crate::onion_internal::PreparedService::prepare(settings, config.infrastructure.as_ref(), None).await?;
+                let manager = harw_onion::OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, [service.spec.clone()])
+                    .map_err(|error| error.to_string())?;
+                Some(service.start(&manager)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(unix, feature = "onion")))]
+        if std::env::var_os("HARW_AGENT_INTERNAL_CONFIG").is_some() {
+            return Err("The internal Onion service requires a Unix Onion build.".into());
+        }
         let ingress = match session_serve {
             Some((config, model)) => {
                 let ingress = match (&remote, shared_socket_tenant) {
@@ -535,6 +573,13 @@ pub fn run(
             }
             None => None,
         };
+        #[cfg(target_os = "linux")]
+        let dod_task = dod_watch.as_ref().and_then(|owner| owner.as_local()).map(|watch| {
+            tracing::info!(status = watch.route_status(), "DoD dispatcher owner mounted");
+            let cancel = harw_types::cancel::CancelToken::new();
+            let task = tokio::spawn(Arc::clone(watch).run(cancel.clone()));
+            (cancel, task)
+        });
         let result = supervise(
             &home,
             Arc::clone(&config),
@@ -545,6 +590,11 @@ pub fn run(
             audit_chain_check_interval_secs,
         )
         .await;
+        #[cfg(target_os = "linux")]
+        if let Some((cancel, task)) = dod_task {
+            cancel.cancel(harw_types::cancel::CancelReason::Shutdown);
+            if task.await.is_err() { tracing::warn!("DoD dispatcher worker stopped unexpectedly"); }
+        }
         // `supervise` returns on the gateway's shutdown signal; drain the
         // session host (and remove its socket) before the runtime ends.
         if let Some(ingress) = ingress {
@@ -552,6 +602,10 @@ pub fn run(
         }
         if let Some(remote) = remote {
             remote.shutdown().await;
+        }
+        #[cfg(all(unix, feature = "onion"))]
+        if let Some(internal) = internal_only {
+            internal.stop_and_join().await;
         }
         result
     });

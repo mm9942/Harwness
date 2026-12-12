@@ -124,7 +124,9 @@ pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
         let principal = runtime.principal();
         principal.kind() == PrincipalKind::Human && principal.surface() == IngressSurface::Tui
             && principal.tier() >= PermissionTier::Operator
-            && app.sandbox.permissions().contains(Permission::ReadWorkspace)
+            && app.sandbox.as_ref().is_some_and(|sandbox| {
+                sandbox.permissions().contains(Permission::ReadWorkspace)
+            })
     }) && !app.hidden_commands.iter().any(|name| name.eq_ignore_ascii_case(NAME));
     let Some((runner, waker)) = app.remote_workspace.runner.clone().zip(app.remote_workspace.waker.clone())
         .filter(|_| admitted) else {

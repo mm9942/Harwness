@@ -81,6 +81,12 @@ impl FromStr for ConnectionProfile {
     }
 }
 
+impl From<remote::ConnectionProfile> for ConnectionProfile {
+    fn from(profile: remote::ConnectionProfile) -> Self {
+        Self(profile)
+    }
+}
+
 /// The owner-status hub descriptor from a v1 public profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerStatusHubProfile<'a>(&'a remote::OwnerStatusHubProfile);

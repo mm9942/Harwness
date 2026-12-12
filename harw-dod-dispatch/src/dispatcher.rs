@@ -1210,6 +1210,30 @@ impl Dispatcher {
         self.pending_asks.len()
     }
 
+    /// Identify the retained queued or running job for this exact input member.
+    pub fn job_for_member(&self, finding_id: &str, record_digest: &str) -> Option<TriageJobId> {
+        self.queue.iter().chain(self.in_flight.iter().map(|flight| &flight.job))
+            .find(|job| job.members.iter().any(|member| member.finding_id == finding_id
+                && member.record_digest == record_digest))
+            .map(|job| job.job_id)
+    }
+
+    /// Whether an occurrence still has a question in the live dispatcher.
+    pub fn has_question(&self, finding_id: &str) -> bool {
+        self.pending_asks.contains_key(finding_id)
+    }
+
+    /// Reconcile a previously written terminal verdict before a restored job is dispatched.
+    pub fn complete_restored(&mut self, job_id: TriageJobId, now_unix: i64) {
+        for job in self.queue.remove_where(|job| job.job_id == job_id) {
+            self.grouper.unbind_job(job.job_id);
+            self.counters.completed = self.counters.completed.saturating_add(1);
+            for member in &job.members {
+                self.known.touch(&member.dedup_key, now_unix);
+            }
+        }
+    }
+
     /// Bounded read-only inbox; expired and legacy unversioned questions
     /// are not remotely answerable. Does not prune or change dispatch state.
     #[must_use]

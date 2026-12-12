@@ -63,6 +63,9 @@ pub enum SdkError {
     /// An authenticated node connection attempt failed.
     #[cfg(feature = "remote")]
     RemoteConnect(crate::RemoteConnectError),
+    /// An opted-in Onion rollover could not establish its exact durable route.
+    #[cfg(feature = "onion")]
+    Rollover(crate::RolloverFailure),
     /// An operation or stream on an authenticated session connection failed.
     #[cfg(feature = "remote")]
     RemoteCall(crate::RemoteCallErrorKind),
@@ -93,6 +96,11 @@ pub enum SdkError {
 }
 
 impl SdkError {
+    #[cfg(feature = "onion")]
+    pub(crate) fn from_rollover(error: harw_session_remote::rollover::RolloverError) -> Self {
+        Self::Rollover(error.into())
+    }
+
     /// Baut [`SdkError::InvalidInput`].
     pub(crate) fn invalid(field: &'static str, reason: impl Into<String>) -> Self {
         Self::InvalidInput {
@@ -148,6 +156,8 @@ impl fmt::Display for SdkError {
             Self::RemoteConnect(error) => {
                 write!(f, "harwness-sdk: remote connection failed: {error}")
             }
+            #[cfg(feature = "onion")]
+            Self::Rollover(error) => write!(f, "harwness-sdk: Onion rollover failed: {error}"),
             #[cfg(feature = "remote")]
             Self::RemoteCall(kind) => write!(f, "harwness-sdk: remote session failed: {kind:?}"),
             #[cfg(feature = "remote")]

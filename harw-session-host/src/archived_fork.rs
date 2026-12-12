@@ -592,6 +592,7 @@ impl RecordedItem {
         self.item.id()
     }
 
+
     fn has_visible_row(&self) -> bool {
         match &self.item {
             TurnItem::UserMessage(user) => user.content.iter().any(|part| {

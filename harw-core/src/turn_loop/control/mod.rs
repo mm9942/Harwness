@@ -201,6 +201,7 @@ impl TurnTokenBudget {
 #[derive(Clone)]
 pub struct TurnControl {
     cancel: CancelToken,
+    retry_progress: Option<crate::model::ModelRetryProgress>,
     limits: TurnLimits,
     clock: Arc<dyn Clock>,
     meter: Arc<Mutex<TurnMeter>>,
@@ -280,6 +281,7 @@ impl TurnControl {
     pub fn new() -> Self {
         Self {
             cancel: CancelToken::new(),
+            retry_progress: None,
             limits: TurnLimits::unlimited(),
             clock: Arc::new(SystemClock),
             meter: Arc::new(Mutex::new(TurnMeter::default())),
@@ -292,6 +294,17 @@ impl TurnControl {
             title_seed_pending: false,
             dod_taint: crate::dod_taint::DodTaint::new(),
         }
+    }
+
+    /// Attach local-only retry observation to this exact turn.
+    #[must_use]
+    pub fn with_retry_progress(mut self, progress: crate::model::ModelRetryProgress) -> Self {
+        self.retry_progress = Some(progress);
+        self
+    }
+
+    pub(super) fn retry_progress(&self) -> Option<crate::model::ModelRetryProgress> {
+        self.retry_progress.clone()
     }
 
     /// Mark the origin of an actual hosted user input. The durable store still

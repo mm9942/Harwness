@@ -54,6 +54,24 @@ internal data class VpnProfileSettings(
 internal class VpnSettingsStore(context: Context) {
     private val preferences = context.getSharedPreferences("harw_vpn", Context.MODE_PRIVATE)
 
+    fun policyKey(legacyProfileKey: String?): String? = synchronized(policyLock) {
+        when (val selected = preferences.all[PolicyKey]) {
+            null -> legacyProfileKey?.takeIf { read(it).enabled }
+            is String -> selected.takeIf(PolicyProfileKey::matches)
+            else -> null
+        }
+    }
+
+    fun retainPolicy(key: String): Boolean = synchronized(policyLock) {
+        val before = preferences.all[PolicyKey]
+        PolicyProfileKey.matches(key) && (before == key || before == null) && read(key).enabled &&
+            preferences.edit().putString(PolicyKey, key).commit()
+    }
+
+    fun clearPolicy() = synchronized(policyLock) {
+        check(preferences.edit().putString(PolicyKey, "").commit()) { "Could not clear the saved VPN policy." }
+    }
+
     fun observe(profileKey: String, changed: (VpnProfileSettings) -> Unit): () -> Unit {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == profileKey || key == null) changed(read(profileKey))
@@ -86,7 +104,7 @@ internal class VpnSettingsStore(context: Context) {
         }.getOrDefault(VpnProfileSettings())
     }
 
-    fun write(profileKey: String, settings: VpnProfileSettings) {
+    fun write(profileKey: String, settings: VpnProfileSettings) = synchronized(policyLock) {
         require(settings.rules.size <= MAX_RULES)
         val rules = JSONArray()
         settings.rules.forEach { entry ->
@@ -96,7 +114,11 @@ internal class VpnSettingsStore(context: Context) {
         val value = JSONObject().put("enabled", settings.enabled).put("deviceWide", settings.deviceWide)
             .put("default", settings.defaultRoute.name).put("apps", rules)
             .put("dnsMode", settings.dnsMode.name).put("customDns", settings.customDns)
-        preferences.edit().putString(profileKey, value.toString()).apply()
+        val update = preferences.edit().putString(profileKey, value.toString())
+        val active = preferences.all[PolicyKey]
+        if (settings.enabled) update.putString(PolicyKey, profileKey)
+        else if (active == null || active == profileKey) update.putString(PolicyKey, "")
+        check(update.commit()) { "Could not save the selected VPN policy." }
     }
 
     // Reserve a separate address block for each service. Mark the last owner
@@ -118,6 +140,9 @@ internal class VpnSettingsStore(context: Context) {
         private const val MAX_RULES = 4096
         private const val DNS_NAMESPACES = 30
         private const val DNS_QUARANTINE_MS = 300_000L
+        private const val PolicyKey = "selected_vpn_policy_v1"
+        private val PolicyProfileKey = Regex("profile_route_v1:[a-zA-Z0-9_-]{43}")
+        private val policyLock = Any()
         private val dnsLock = Any()
     }
 }

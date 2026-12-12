@@ -92,15 +92,22 @@
 //! assert_eq!(app.cells_len(), 1);
 //! ```
 
+#[cfg(feature = "onion-cloud-files")]
+mod hosted_files;
+#[cfg(all(unix, feature = "onion-fleet"))]
+mod hosted_fleet;
 mod input;
 mod terminal;
 #[cfg(all(unix, feature = "onion-terminal"))]
 pub mod remote_terminal;
-#[cfg(feature = "onion-dod")]
-pub(crate) mod hosted_dod;
+#[cfg(all(unix, feature = "onion-operator-command"))]
+pub mod pinned_command;
 mod turn_events;
 mod key_routing;
 mod viewport;
+pub(crate) mod hosted;
+#[cfg(feature = "onion-dod")]
+pub(crate) mod hosted_dod;
 mod error;
 mod composition;
 mod session_overlays;
@@ -215,6 +222,7 @@ use unicode_width::UnicodeWidthStr;
 use harw_authority::SandboxSpec;
 use harw_config::harness_config::ReasoningDisplayMode;
 use harw_core::cancel::{CancelReason, CancelToken};
+use harw_core::model::ModelRetryProgress;
 use harw_core::turn_loop::TurnControl;
 use harw_core::{
     AgentSession, CompactionPlan, ConversationHistory, CoreError, InteractionMode,
@@ -299,7 +307,7 @@ use crate::session_controller::TuiSessionController;
 use crate::session_picker::{PickerAction, SessionEntry, SessionPicker};
 use crate::spinner::Spinner;
 use crate::style;
-use crate::tui_event::TuiEvent;
+use crate::tui_event::{QueuedTuiEvent, TuiEvent};
 
 /// Taktrate der Spinner-Animation während ein Turn läuft.
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
@@ -728,6 +736,12 @@ enum Overlay {
     /// Wissensbrowser). Schreibaktionen erzeugen Slash-Zeilen; Daten kommen
     /// über [`OverlayView::refresh_command`] bzw. `Fetch` aus `OpOutput.data`.
     View(Box<dyn OverlayView>),
+    #[cfg(feature = "onion-dod")]
+    HostedDod(Box<hosted_dod::HostedDod>),
+    #[cfg(feature = "onion-cloud-files")]
+    HostedFiles(Box<hosted_files::HostedFiles>),
+    #[cfg(all(unix, feature = "onion-fleet"))]
+    HostedFleet(Box<hosted_fleet::HostedFleet>),
     /// Plan R9, Teil F: Beenden mit laufenden Hintergrund-Jobs — „Jobs
     /// stoppen“ / „Weiterlaufen lassen“ / „Abbrechen“
     /// ([`jobs_glue::before_quit`]).
@@ -968,6 +982,7 @@ pub struct ChatApp {
     /// Kooperativer Abbruchgriff für den gerade laufenden Turn. `Ctrl+C`
     /// löst ihn auch dann aus, wenn kein Freigabe-Dialog sichtbar ist.
     active_cancel: Option<CancelToken>,
+    provider_retry: Option<ModelRetryProgress>,
     /// Zeitpunkt, zu dem `Ctrl+C` zuletzt einen Abbruch angefordert hat,
     /// solange dieser noch aussteht. Rein transienter Statuszeilen-Hinweis
     /// (siehe [`render_viewport`]) — im Gegensatz zu `push_line` erzeugt das
@@ -1054,7 +1069,7 @@ pub struct ChatApp {
     /// Geteilt (`Arc`), damit Busy-Tasks sie ohne Kopie mitnehmen.
     adapters: Arc<[CommandAdapter]>,
     /// Authority-Boundary für alle Operation-Dispatches dieser Chat-Session.
-    sandbox: SandboxSpec,
+    sandbox: Option<SandboxSpec>,
     /// Stabile Session-ID, die in jeden [`harw_operations::OpContext`] dieser
     /// Session einfließt.
     session_id: SessionId,
@@ -1196,6 +1211,11 @@ pub struct ChatApp {
     /// Effort-Auswahl), das den normalen Eingabe-/Popup-Pfad ersetzt (Plan
     /// Schritt 6/7, Welle 4a/7b).
     overlay: Option<Overlay>,
+    /// Terminal windows are independent of every chat composer and overlay.
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    pub(crate) terminal_workspace: Option<RefCell<remote_terminal::Workspace>>,
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    pub(crate) command_workspace: Option<pinned_command::Workspace>,
     /// Gesprächsverlauf als quellcode-unabhängige Einträge für `/export`
     /// (Contract „Nachträgliche Entscheidungen", Slice E1); parallel zu
     /// `cells` aufgebaut, weil [`HistoryCell`] keinen Text-Accessor bietet.
@@ -1896,15 +1916,17 @@ async fn process_pending_fetches(app: &mut ChatApp) -> bool {
         return false;
     }
     for (target, command) in requests {
-        let result = fetch_command_data(
-            app.language,
-            app.runtime.as_ref(),
-            &app.adapters,
-            &app.sandbox,
-            &app.session_id,
-            &command,
-        )
-        .await;
+        let result = match app.sandbox() {
+            Ok(sandbox) => fetch_command_data(
+                app.language,
+                app.runtime.as_ref(),
+                &app.adapters,
+                sandbox,
+                &app.session_id,
+                &command,
+            ).await,
+            Err(error) => Err(error.to_string()),
+        };
         apply_fetch_result(app, target, result);
     }
     true
@@ -1951,11 +1973,10 @@ fn poll_dod_mark(app: &mut ChatApp) -> bool {
     if !app.dod_mark.due(now) || tokio::runtime::Handle::try_current().is_err() {
         return changed;
     }
-    let Some(runtime) = app.runtime.clone() else {
+    let (Some(runtime), Some(sandbox)) = (app.runtime.clone(), app.sandbox.clone()) else {
         return changed;
     };
     let adapters = Arc::clone(&app.adapters);
-    let sandbox = app.sandbox.clone();
     let session_id = app.session_id.clone();
     let waker = app.dod_mark_waker.clone();
     let (tx, read) = tokio::sync::oneshot::channel();
@@ -2754,6 +2775,68 @@ pub(crate) struct QuitArm {
     at: Instant,
 }
 
+#[cfg(all(unix, any(feature = "onion-terminal", feature = "onion-operator-command")))]
+fn chat_modal_active(app: &ChatApp) -> bool {
+    app.overlay.is_some()
+        || app.sudo.is_open()
+        || app.plan_ui.is_open()
+        || app.pending_approval_dialog.is_some()
+        || app.pending_host_permit.is_some()
+        || child_approvals::is_open(app)
+}
+
+/// Handles these commands at the composer boundary, before input history,
+/// the generic slash pipeline, or any chat submission.
+#[cfg(all(unix, feature = "onion-operator-command"))]
+fn route_pinned_command(app: &mut ChatApp, line: &str) -> bool {
+    if !pinned_command::Workspace::is_command(line) || app.command_workspace.is_none() {
+        return false;
+    }
+    if chat_modal_active(app) {
+        return true;
+    }
+    let Some(workspace) = app.command_workspace.as_mut() else { return false };
+    let share = workspace.input(line);
+    app.input.clear();
+    app.command_popup = None;
+    app.mention_popup = None;
+    if let Some(text) = share {
+        app.input.insert_str(&text);
+    }
+    true
+}
+
+fn deferred_chat_input_allowed(app: &ChatApp) -> bool {
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref() {
+        return workspace.borrow().accepts_chat(None) && !chat_modal_active(app);
+    }
+    let _ = app;
+    true
+}
+
+/// Applies the TTY owner's focus before chat scroll, prompts, or composer.
+/// A consumed event carries whether the viewport needs a redraw.
+fn route_workspace_input(app: &mut ChatApp, input: QueuedTuiEvent) -> Result<TuiEvent, bool> {
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref()
+        && !matches!(&input.event, TuiEvent::Draw)
+    {
+        let modal = chat_modal_active(app);
+        let mut workspace = workspace.borrow_mut();
+        if !workspace.accepts_chat(input.generation) {
+            return Err(modal && workspace.visible());
+        }
+        if !modal && matches!(&input.event, TuiEvent::Key(key) if remote_terminal::toggle_key(key)) {
+            app.pending_quit = None;
+            workspace.toggle();
+            return Err(true);
+        }
+    }
+    let _ = app;
+    Ok(input.event)
+}
+
 /// Betreibt den asynchronen `tokio::select!`-Event-Loop bis zum Verlassen.
 ///
 /// # Beschreibung
@@ -2822,7 +2905,7 @@ pub(crate) async fn run_loop(
     gateway: &mut dyn crate::gateway::ChatGateway,
     event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
-    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedTuiEvent>,
     harw_tx: &HarwEventSender,
     harw_rx: &mut tokio::sync::mpsc::UnboundedReceiver<HarwEvent>,
     frame_req: &FrameRequester,
@@ -2950,19 +3033,12 @@ pub(crate) async fn run_loop(
         };
         // Runde 6, Teil B: fertige `!`-Befehle (Host) anzeigen und erst
         // jetzt, nach ihrem Ende, den Folge-Turn einreihen.
-        if operator_shell::poll_idle(app, &mut submitted) {
+        if operator_shell::poll_idle(app) {
             frame_req.schedule_frame();
         }
-        // Runde 5, Teil K: im Leerlauf startet eine Hintergrund-Meldung
-        // selbst einen UIA-Turn.
-        let mut _automatic = false;
-        if work_driver_start.is_open() {
-            if let Some(text) = submitted.take() {
-                app.pending_turns.push_front(text);
-            }
-        } else if submitted.is_none() {
-            submitted = background_agents::take_auto_turn(app);
-            _automatic = submitted.is_some();
+        let automatic = !work_driver_start.is_open() && submitted.is_none() && background_agents::take_auto_turn(app);
+        if automatic {
+            submitted = Some(String::new());
         }
 
         if submitted.is_none() {
@@ -2983,8 +3059,25 @@ pub(crate) async fn run_loop(
             // Host-Arbeitsphase (Restlaufzeit, höchstens alle 30 s).
             let host_lease_wake = app.host_lease_poll_delay();
             tokio::select! {
-                maybe_tev = async { match app.deferred_input.pop_front() { Some(event) => Some(event), None => tui_rx.recv().await } } => {
-                    let Some(tev) = maybe_tev else { return Ok(TuiRunOutcome::Quit) };
+                maybe_tev = async {
+                    if deferred_chat_input_allowed(app)
+                        && let Some(event) = app.deferred_input.pop_front()
+                    {
+                        Some(event.into())
+                    } else {
+                        tui_rx.recv().await
+                    }
+                } => {
+                    let Some(input) = maybe_tev else { return Ok(TuiRunOutcome::Quit) };
+                    let tev = match route_workspace_input(app, input) {
+                        Ok(event) => event,
+                        Err(redraw) => {
+                            if redraw {
+                                frame_req.schedule_frame();
+                            }
+                            continue;
+                        }
+                    };
                     if let TuiEvent::Key(key) = &tev
                         && work_driver_start.route_key(app, gateway, *key).await
                     {
@@ -3276,7 +3369,7 @@ pub(crate) async fn run_loop(
                                                     command_data::execute_command_with_data_for(
                                                         app.language,
                                                         app.adapters(),
-                                                        app.sandbox(),
+                                                        app.sandbox()?,
                                                         app.session_id(),
                                                         caller_tier,
                                                         &raw,
@@ -3303,7 +3396,7 @@ pub(crate) async fn run_loop(
                                                     let (outcome, slash_result) = crate::command_exec::dispatch_command_with_shell_result_for(
                                                         language,
                                                         app.adapters(),
-                                                        app.sandbox(),
+                                                        app.sandbox()?,
                                                         app.session_id(),
                                                         caller_tier,
                                                         &raw,
@@ -3507,15 +3600,15 @@ pub(crate) async fn run_loop(
             continue;
         };
 
-        let (turn_text, file_context, attachment_note) = if !_automatic && text.contains('@') {
+        let (turn_text, file_context, attachment_note) = if !automatic && text.contains('@') {
             expand_mentions_for_turn(&app.project_root, &text)
         } else {
             (text.clone(), String::new(), None)
         };
-        if !_automatic {
+        if !automatic {
             app.push_line(Role::User, text.clone());
         }
-        let attached_images = if _automatic { 0 } else { app.images.len() };
+        let attached_images = if automatic { 0 } else { app.images.len() };
         if attached_images > 0 {
             app.push_system_text_exported(&tr_args_for(
                 app.language,
@@ -3530,7 +3623,7 @@ pub(crate) async fn run_loop(
         }
         // Auto-Correction-Detection (harw-memory M3): reine Textregel,
         // kein LLM-Call. Bei Match: Signal explizit an das Backend geben.
-        if !_automatic
+        if !automatic
             && let Some(mem) = app.memory()
             && let Some(sig) =
                 harw_memory::detect_correction(&text, Some(format!("session:{}", app.session_id())))
@@ -3547,14 +3640,14 @@ pub(crate) async fn run_loop(
         // Chat offen und der Fehler wird als System-Zeile angezeigt.
         // `TuiError::Io` bleibt fatal und propagiert weiterhin nach
         // oben, da er einen nicht behebbaren Terminalfehler anzeigt.
-        let turn_images = if _automatic { Vec::new() } else { app.images.take() };
+        let turn_images = if automatic { Vec::new() } else { app.images.take() };
         let review_work_driver = work_driver_start.has_launcher();
         let turn_result = run_turn_streaming(
             guard,
             app,
             &mut spinner,
             gateway,
-            (!_automatic).then_some(turn_text.as_str()),
+            (!automatic).then_some(turn_text.as_str()),
             turn_images,
             file_context,
             approval_driver,
@@ -3706,12 +3799,12 @@ fn is_goal_check_command(raw: &str) -> bool {
 /// Läuft als eigener Tokio-Task auf dem `current_thread`-Runtime.
 pub(crate) async fn frame_scheduler(
     mut frame_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
-    tui_tx: tokio::sync::mpsc::UnboundedSender<TuiEvent>,
+    tui_tx: tokio::sync::mpsc::UnboundedSender<QueuedTuiEvent>,
 ) {
     while frame_rx.recv().await.is_some() {
         // Koaleszenz: alle bereits anstehenden Anfragen verwerfen.
         while frame_rx.try_recv().is_ok() {}
-        if tui_tx.send(TuiEvent::Draw).is_err() {
+        if tui_tx.send(TuiEvent::Draw.into()).is_err() {
             break;
         }
         tokio::time::sleep(MIN_FRAME_INTERVAL).await;
@@ -3761,7 +3854,7 @@ async fn run_turn_streaming(
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
-    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedTuiEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
     turn_state: &mut TurnEventState,
     review_work_driver: bool,
@@ -3786,6 +3879,8 @@ async fn run_turn_streaming(
     // cooperative checkpoints instead of merely queuing a character.
     let cancel = CancelToken::new();
     app.active_cancel = Some(cancel.clone());
+    let retry_progress = ModelRetryProgress::default();
+    app.provider_retry = Some(retry_progress.clone());
     // Die direkt von der TUI getriebene Root-Session ist ebenfalls ein
     // sichtbarer Agentenlauf. Ohne diese Projektion konnte der Status unten
     // "denkt…" zeigen, während der Agenten-Dock "0 aktiv" meldete.
@@ -3848,7 +3943,7 @@ async fn run_turn_streaming(
         file_context,
         background_results: background_agents::pending_notices(app),
         background_only: text.is_none(),
-        control: TurnControl::new().with_cancel(cancel),
+        control: TurnControl::new().with_cancel(cancel).with_retry_progress(retry_progress),
         ..TurnInput::default()
     };
     spinner.start();
@@ -3882,6 +3977,7 @@ async fn run_turn_streaming(
     // Runde 5, Teil O: Abbruchgrund für spät verarbeitete `TurnAborted` merken.
     turn_safety::end_turn(app);
     app.active_cancel = None;
+    app.provider_retry = None;
     // Turn ist beendet (egal ob normal, per Fehler oder per Abbruch) — der
     // transiente Abbruch-Hinweis hat damit ausgedient. Derselbe Reset gilt
     // für den "Warteschlange wird gesendet"-Hinweis.
@@ -3905,25 +4001,21 @@ async fn run_turn_streaming(
     Ok(completed)
 }
 
-/// Maximale Wartezeit nach einem Rate-Limit in Sekunden, die automatisch
-/// abgewartet wird. Darüber hinaus wird dem User eine manuelle Retry-Bitte
-/// angezeigt, aber die Session bleibt geöffnet.
-///
-/// Obergrenze je Wartephase. Anthropic meldet `retry-after` oft bei 60–120 s;
-/// über diesem Deckel ist weitere automatische Warterei nicht mehr
-/// produktiv — dann bekommt der User die Kontrolle zurück.
-const RATE_LIMIT_AUTO_RETRY_CAP_SECS: u64 = 120;
-
-/// Maximale Gesamtzahl automatischer Rate-Limit-Versuche (Erstversuch
-/// eingeschlossen). Harte Anbieter-Limits können mehrere aufeinanderfolgende
-/// 429 liefern; ein einzelner Retry reicht dort nicht aus.
-const RATE_LIMIT_MAX_ATTEMPTS: u32 = 3;
-
-/// Re-enters the core turn loop without appending the already-persisted user
-/// message a second time. A rate-limited turn is returned to `Idle` by core,
-/// so an input without `user_text` is the safe retry path for that same turn.
-fn rate_limit_retry_input() -> TurnInput {
-    TurnInput::default()
+fn rate_limit_notice(language: harw_config::UiLanguage, retry_after_secs: Option<u64>) -> String {
+    match retry_after_secs.filter(|secs| *secs > 0) {
+        Some(secs) => crate::i18n::tr_args_for(
+            language,
+            "app_notices.provider_rate_limit_after",
+            "Rate limit reached. Try again after at least {seconds}s.",
+            &[("seconds", &secs.to_string())],
+        ),
+        None => tr_for(
+            language,
+            "app_notices.provider_rate_limit",
+            "Rate limit reached. Try again later.",
+        )
+        .to_owned(),
+    }
 }
 
 /// Treibt einen Turn und animiert währenddessen den Spinner.
@@ -3963,22 +4055,12 @@ fn rate_limit_retry_input() -> TurnInput {
 /// `TurnEvent::ItemAdded`; der Index-Weg gilt nur noch ohne Verdichtung, sonst
 /// greift ein Rückfall ohne Index (siehe `app/final_reply.rs`).
 ///
-/// Wenn der Provider HTTP 429 zurückgibt ([`ModelError::RateLimited`]), läuft
-/// eine budgetierte Retry-Schleife: bis zu [`RATE_LIMIT_MAX_ATTEMPTS`]
-/// Versuche, je Wartephase `retry_after_secs` (gedeckelt auf
-/// [`RATE_LIMIT_AUTO_RETRY_CAP_SECS`]) plus einem deterministischen Jitter
-/// von bis zu 25 %, damit parallele Clients nicht im Gleichtakt erneut
-/// an denselben Anbieter-Limiter schlagen. Die Chat-Session wird dabei
-/// **nicht** beendet:
-/// - Irgendein Versuch erfolgreich → Antwort wie gewohnt (`Ok(Some(..))`,
-///   ggf. `Ok(None)` — siehe oben).
-/// - Budget erschöpft, weiterhin 429 → `Ok(Some("⏱ Rate limit — …"))`; der
-///   User kann erneut senden.
-/// - Anderer Fehler → `Err(TuiError::Core(...))` (normaler Fehlerfall).
+/// Der Provider verwaltet Retry-After und das gesamte Wartebudget. Die TUI
+/// zeigt den laufenden Countdown und gibt nach einem endgültigen 429 die
+/// Kontrolle an den Eingabebereich zurück.
 ///
 /// # Freigaben und Kind-Wiederaufnahme (AP W5-03)
-/// Beide Ausgänge — der Erstversuch **und** der Rate-Limit-Retry — münden in
-/// dasselbe `outcome` und laufen anschließend durch
+/// Das Turn-Ergebnis läuft durch
 /// [`ApprovalDriver::drive_to_completion`]. Der Treiber liefert immer
 /// [`TurnOutcome::Completed`]; erst danach wird die letzte Assistant-Antwort
 /// gezogen. Der frühere Rückgabewert „pausiert (noch nicht unterstützt)" — der
@@ -4028,7 +4110,7 @@ async fn drive_turn_animated(
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
-    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedTuiEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
     turn_state: &mut TurnEventState,
 ) -> Result<(Option<String>, bool), TuiError> {
@@ -4044,31 +4126,16 @@ async fn drive_turn_animated(
     // Runde 6, Teil C: Schlussantwort/Verdichtung gelten je Turn.
     turn_state.final_reply = final_reply::FinalReplyCapture::default();
 
-    // Rate-Limit-Retry-Schleife: Erstversuch plus bis zu
-    // RATE_LIMIT_MAX_ATTEMPTS-1 Wiederholungen. Jeder Versuch läuft durch
-    // dieselbe animierte Select-Schleife; nur das TurnInput unterscheidet
-    // sich — Retries nutzen `rate_limit_retry_input()`, damit die bereits
-    // persistierte User-Message nicht doppelt angehängt wird.
     let mut input_open = true;
-    let mut pending_input = Some(input);
-    let mut attempt: u32 = 0;
-    // B6: Zustand für die Host-Permit-Frage, analog zu
-    // `drive_pauses_to_completion`. Überlebt bewusst Rate-Limit-Retries
-    // (deklariert vor der äußeren `loop`), damit eine während eines
-    // Versuchs geöffnete Frage nicht durch einen erneuten Versuch verloren
-    // geht.
     let mut host_permit_shown_at: Option<Instant> = None;
     let mut host_permit_prompts_open = true;
 
-    let outcome = loop {
-        attempt += 1;
-        let turn_input = pending_input.take().unwrap_or_else(rate_limit_retry_input);
-
+    let (outcome, rate_limit_delay) = {
         // Turn-Future in einen Block scopen, damit der `&mut session`-Borrow
         // freigegeben wird, bevor wir `session.history()` lesen.
         let result = {
             let (session, store, model) = gateway.borrow_turn_ctx();
-            let turn = run_turn(session, model, store, turn_input);
+            let turn = run_turn(session, model, store, input);
             tokio::pin!(turn);
             loop {
                 tokio::select! {
@@ -4122,6 +4189,15 @@ async fn drive_turn_animated(
                         }
                     }
                     event = tui_rx.recv(), if input_open => {
+                        let event = match event.map(|input| route_workspace_input(app, input)).transpose() {
+                            Ok(event) => event,
+                            Err(redraw) => {
+                                if redraw {
+                                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                                }
+                                continue;
+                            }
+                        };
                         // Mausrad nach Position und `scroll_panel_up/down`
                         // vor allen Fenstern (Scrollen entscheidet nichts).
                         if let Some(scroll_event) = event.as_ref()
@@ -4276,67 +4352,37 @@ async fn drive_turn_animated(
         };
 
         match result {
-            Err(CoreError::Model(ModelError::RateLimited {
-                retry_after_secs, ..
-            })) if attempt < RATE_LIMIT_MAX_ATTEMPTS => {
-                // Wartezeit: provider-Hinweis, gedeckelt, plus deterministischer
-                // Jitter (bis 25 %, abgeleitet aus der Versuchsnummer), damit
-                // parallele Clients nicht im Gleichtakt erneut auf denselben
-                // Limiter schlagen.
-                let base = retry_after_secs.min(RATE_LIMIT_AUTO_RETRY_CAP_SECS);
-                let jitter = (base / 4)
-                    .min(15)
-                    .saturating_mul(u64::from(attempt - 1) % 2);
-                let wait_secs = base.saturating_add(jitter);
-                let deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
-                while tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(SPINNER_INTERVAL).await;
-                    spinner.tick();
-                    app.drain_agent_events();
-                    draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
-                }
-                // Nächster Schleifendurchlauf: leerer Retry-Input.
+            Err(CoreError::Model(ModelError::RateLimited { retry_after_secs, .. })) => {
+                (None, Some(Some(retry_after_secs)))
             }
-            // Budget erschöpft und weiterhin 429 → Session am Leben lassen,
-            // User informieren; er kann erneut senden.
-            Err(CoreError::Model(ModelError::RateLimited {
-                retry_after_secs, ..
-            })) => {
-                return Ok((
-                    Some(format!(
-                        "⏱ Rate limit — provider busy; retry in {}s ({} attempts used)",
-                        retry_after_secs, attempt
-                    )),
-                    false,
-                ));
-            }
-            // Kein Rate-Limit: normaler Fehler oder Erfolg.
-            other => break other.map_err(|error| TuiError::Core(error.to_string()))?,
+            Err(CoreError::Model(ModelError::Transient {
+                status: Some(429),
+                retry_after_secs,
+                ..
+            })) => (None, Some(retry_after_secs)),
+            other => (Some(other.map_err(|error| TuiError::Core(error.to_string()))?), None),
         }
     };
 
-    // AP W5-03: Beide Ausgänge oben (Erstversuch und Rate-Limit-Retry) landen
-    // in `outcome` und werden hier gemeinsam abgearbeitet. `drive_to_completion`
-    // liefert immer `Completed`; jede Pause wird entweder beantwortet oder zum
-    // typisierten Fehler.
-    let completed = if matches!(outcome, TurnOutcome::Completed) {
-        true
-    } else {
-        drive_pauses_to_completion(
-            guard,
-            app,
-            spinner,
-            gateway,
-            outcome,
-            approval_driver,
-            approvals,
-            host_permit_prompts,
-            tui_rx,
-            turn_event_rx,
-            turn_state,
-        )
-        .await?
+    let completed = match outcome {
+        Some(TurnOutcome::Completed) => true,
+        None => false,
+        Some(outcome) => {
+            drive_pauses_to_completion(
+                guard,
+                app,
+                spinner,
+                gateway,
+                outcome,
+                approval_driver,
+                approvals,
+                host_permit_prompts,
+                tui_rx,
+                turn_event_rx,
+                turn_state,
+            )
+            .await?
+        }
     };
 
     // Runde 5, Teil B: nach Turn-Ende bleibt kein sudo-Fenster offen.
@@ -4362,6 +4408,10 @@ async fn drive_turn_animated(
         if app.take_needs_terminal_reassert() {
             guard.reassert_terminal_modes();
         }
+    }
+    if let Some(delay) = rate_limit_delay {
+        app.push_line(Role::System, rate_limit_notice(app.language, delay));
+        return Ok((None, false));
     }
     let reply = final_reply::select_final_reply(
         &turn_state.final_reply,
@@ -4952,8 +5002,8 @@ async fn apply_approval_decision(
     let tool_name = prompt.tool_name().to_owned();
 
     if let ApprovalChoice::ApproveAndRemember(rule) = &choice {
-        match app.runtime() {
-            Some(rt) => {
+        match (app.runtime(), app.sandbox()) {
+            (Some(rt), Ok(sandbox)) => {
                 rt.services().allow_rules().add(ApprovalRule {
                     tool: tool_name.clone(),
                     pattern: Some(rule.clone()),
@@ -4967,7 +5017,7 @@ async fn apply_approval_decision(
                 let output = crate::command_exec::execute_command_as_for(
                     app.language,
                     app.adapters(),
-                    app.sandbox(),
+                    sandbox,
                     app.session_id(),
                     runtime_commands::caller_tier(rt.principal()),
                     &command,
@@ -4981,7 +5031,7 @@ async fn apply_approval_decision(
                     "tui.approval.remember_rule_persist_attempted"
                 );
             }
-            None => {
+            _ => {
                 tracing::warn!(tool = %tool_name, rule = %rule, "tui.approval.remember_rule_no_runtime");
                 app.push_line(
                     Role::System,
@@ -4998,8 +5048,8 @@ async fn apply_approval_decision(
     // Sitzung nur im Speicher, Projekt zusätzlich über `/permissions allow
     // … --project` (ConfigWriter), erst jetzt nach der Bestätigung.
     if let ApprovalChoice::ApproveAndLearn { offer, scope } = &choice {
-        let message = match app.runtime() {
-            Some(rt) => {
+        let message = match (app.runtime(), app.sandbox()) {
+            (Some(rt), Ok(sandbox)) => {
                 rt.services().allow_rules().add(offer.rule(*scope));
                 if let Some(auto) = rt.auto_mode() {
                     auto.forget_learned(&harw_runtime::LearnKey {
@@ -5012,7 +5062,7 @@ async fn apply_approval_decision(
                     let output = crate::command_exec::execute_command_as_for(
                         app.language,
                         app.adapters(),
-                        app.sandbox(),
+                        sandbox,
                         app.session_id(),
                         runtime_commands::caller_tier(rt.principal()),
                         &command,
@@ -5031,7 +5081,7 @@ async fn apply_approval_decision(
                 };
                 format!("Künftig erlaubt ({scope_text}): {}", offer.display)
             }
-            None => format!(
+            _ => format!(
                 "„Künftig erlauben“ für {} gilt nur für diesen Aufruf — keine \
                  Laufzeit-Montage zum Speichern verfügbar.",
                 offer.display
@@ -5221,7 +5271,7 @@ async fn drive_pauses_to_completion(
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
-    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TuiEvent>,
+    tui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedTuiEvent>,
     turn_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TurnEvent>,
     turn_state: &mut TurnEventState,
 ) -> Result<bool, TuiError> {
@@ -5387,6 +5437,15 @@ async fn drive_pauses_to_completion(
                 }
             }
             maybe_event = tui_rx.recv(), if input_open => {
+                let maybe_event = match maybe_event.map(|input| route_workspace_input(app, input)).transpose() {
+                    Ok(event) => event,
+                    Err(redraw) => {
+                        if redraw {
+                            draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
+                        }
+                        continue;
+                    }
+                };
                 // Mausrad nach Position und `scroll_panel_up/down` vor allen
                 // Fenstern (Scrollen entscheidet nichts).
                 if let Some(scroll_event) = maybe_event.as_ref()
@@ -5858,8 +5917,21 @@ fn recall_last_pending_turn(app: &mut ChatApp) -> bool {
 /// [`route_busy_command`] ein (lokal sofort, `Immediate`/`Staged`
 /// nebenläufig, sonst zurückgestellt).
 fn queue_busy_key(app: &mut ChatApp, key: KeyEvent) -> BusyKeyOutcome {
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    if key.code == KeyCode::Enter
+        && !key.modifiers.contains(KeyModifiers::SHIFT)
+        && app.command_workspace.is_some()
+        && chat_modal_active(app)
+        && pinned_command::Workspace::is_command(&app.input.submission_text())
+    {
+        return BusyKeyOutcome::Idle;
+    }
     match app.input.handle_key(key) {
         InputAction::Submit(text) => {
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            if route_pinned_command(app, &text) {
+                return BusyKeyOutcome::Redraw;
+            }
             app.remember_input(&text);
             app.mention_popup = None;
             match classify_line(&text) {

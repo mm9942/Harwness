@@ -10,14 +10,21 @@ mod health;
 mod identity;
 mod isolation_plan;
 mod manager;
+#[cfg(all(unix, feature = "protected-service"))]
+mod protected;
 mod supervisor;
 
 pub use health::OnionServiceStatus;
+pub use isolation_plan::{IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, PublisherBudget};
 pub use manager::{
     OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateTurn, OnionServiceManager,
     OnionServiceSpec,
 };
-pub use isolation_plan::{IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec, PublisherBudget};
+#[cfg(all(unix, feature = "protected-service"))]
+pub use protected::{
+    ProtectedOnionNetwork, ProtectedOnionNetworkOwner, ProtectedOnionPublisher, ProtectedOnionRole,
+    ProtectedOnionRoleClient, ProtectedPublisherRetirement, ProtectedPublisherStatus,
+};
 pub use supervisor::{OnionPublisherStatus, OnionSupervisor};
 
 use std::future::Future;
@@ -165,6 +172,8 @@ const _: () = {
 #[derive(Clone)]
 enum PublisherClient {
     Ordinary(Arc<ArtiClient>),
+    #[cfg(all(unix, feature = "protected-service"))]
+    Protected(Arc<crate::client::vpn::ArtiProtectedClient>),
 }
 
 type RendezvousRequests = futures::stream::BoxStream<'static, RendRequest>;
@@ -173,6 +182,8 @@ impl PublisherClient {
     fn progress(&self) -> (watch::Receiver<BootstrapProgress>, JoinHandle<()>) {
         match self {
             Self::Ordinary(client) => spawn_progress(client.as_ref()),
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected(client) => spawn_progress(client.as_ref()),
         }
     }
 
@@ -182,6 +193,8 @@ impl PublisherClient {
     ) -> Result<(Arc<RunningOnionService>, RendezvousRequests), OnionError> {
         match self {
             Self::Ordinary(client) => launch_service(client.as_ref(), config).await,
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected(client) => launch_service(client.as_ref(), config).await,
         }
     }
 }
@@ -190,41 +203,57 @@ async fn launch_service<R: tor_rtcompat::Runtime>(
     client: &arti_client::TorClient<R>,
     config: OnionServiceConfig,
 ) -> Result<(Arc<RunningOnionService>, RendezvousRequests), OnionError> {
-    client.bootstrap().await.map_err(|error| map_arti_error(&error, OnionError::Bootstrap))?;
+    client.bootstrap().await.map_err(|error| map_arti_error(error, OnionStage::Bootstrap))?;
     let (service, requests) = client
         .launch_onion_service(config)
-        .map_err(|error| map_arti_error(&error, OnionError::Service))?
+        .map_err(|error| map_arti_error(error, OnionStage::Service))?
         .ok_or_else(|| OnionError::Service("onion service is disabled".to_owned()))?;
     Ok((service, Box::pin(requests)))
 }
 
 enum LaunchNetwork {
     Ordinary,
-
+    #[cfg(all(unix, feature = "protected-service"))]
+    Protected {
+        protector: Arc<dyn crate::RelaySocketProtector>,
+        outbound: ProtectedOnionRoleClient,
+    },
 }
 
 impl LaunchNetwork {
     fn client(&self, config: &OnionServerConfig) -> Result<PublisherClient, OnionError> {
         match self {
             Self::Ordinary => create_client(&config.state_dir, &config.cache_dir).map(PublisherClient::Ordinary),
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected { protector, outbound } => crate::client::vpn::protected_publisher_client(
+                &crate::OnionClientConfig::new(config.state_dir.clone(), config.cache_dir.clone()),
+                Arc::clone(protector),
+                outbound.lifetime().clone(),
+            ).map(PublisherClient::Protected),
         }
     }
 
     fn is_retired(&self) -> bool {
         match self {
             Self::Ordinary => false,
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected { outbound, .. } => outbound.lifetime().is_cancelled(),
         }
     }
 
     async fn retired(&self) {
         match self {
             Self::Ordinary => std::future::pending().await,
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected { outbound, .. } => outbound.retired().await,
         }
     }
 
     fn shutdown_budget(&self) -> Option<Duration> {
         match self {
             Self::Ordinary => None,
+            #[cfg(all(unix, feature = "protected-service"))]
+            Self::Protected { .. } => Some(protected::WITHDRAWAL_TIMEOUT),
         }
     }
 
@@ -245,7 +274,13 @@ impl LaunchNetwork {
         error
     }
 
-
+    #[cfg(all(unix, feature = "protected-service"))]
+    fn lifetime(&self) -> Option<tokio_util::sync::CancellationToken> {
+        match self {
+            Self::Ordinary => None,
+            Self::Protected { outbound, .. } => Some(outbound.lifetime().clone()),
+        }
+    }
 }
 
 impl OnionServer {
@@ -459,7 +494,16 @@ impl OnionServer {
                 locator,
                 locator_generation,
                 reservation.as_deref().map(manager::Reservation::publication_claim),
+                #[cfg(all(unix, feature = "protected-service"))]
+                network.lifetime(),
             )?;
+            #[cfg(all(unix, feature = "protected-service"))]
+            if let LaunchNetwork::Protected { outbound, .. } = &network {
+                let PublisherClient::Protected(client) = &client else {
+                    return Err(OnionError::RelayNetworkUnavailable);
+                };
+                outbound.attach(client, &publication)?;
+            }
             Ok((publication_owner, publication))
         })();
         let (publication_owner, publication) = match setup {

@@ -1,5 +1,7 @@
 use super::*;
 
+mod retrieval;
+
 /// Test submitter: records every submitted child and answers with a fresh
 /// durable work id (stands in for the runtime's background executor).
 struct RecordingJobSubmitter {
@@ -879,7 +881,7 @@ async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
         turn_id: turn_id.clone(),
         metadata: serde_json::Value::Null,
     };
-    assemble_round_request(
+    let (request, round) = assemble_round_request(
         session,
         &input,
         &TurnControl::new(),
@@ -889,7 +891,10 @@ async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
         None,
     )
     .await
-    .map_err(ctx("assemble workflow request"))
+    .map_err(ctx("assemble workflow request"))?
+    .ok_or(TestError::Missing("uncancelled workflow request"))?;
+    let _attempt = round.before_dispatch(session, &input, &request)?;
+    Ok(request)
 }
 
 #[tokio::test]
@@ -8945,7 +8950,32 @@ fn normalization_uses_the_tool_schema_and_skips_unknown_tools() {
 // --- Runde 7, Teil L9: kompakte Werkzeugschemas -----------------------
 
 #[test]
-fn compact_tool_specs_shorten_descriptions_but_keep_the_contract() {
+fn compact_tool_fallback_preserves_effect_and_argument_conditions() {
+    let spec = ToolSpec::Function(FunctionToolSpec {
+        name: ToolName::new("workspace.change"),
+        description: "Changes a workspace. Requires explicit approval and never accepts a path outside the selected workspace.".to_owned(),
+        parameters: JsonSchema {
+            properties: Some(std::collections::BTreeMap::from([
+                ("path".to_owned(), JsonSchema {
+                    description: Some(format!("{} Never use absolute paths or parent traversal.", "A workspace-relative location. ".repeat(4))),
+                    schema_type: Some(JsonSchemaType::String),
+                    ..JsonSchema::default()
+                }),
+            ])),
+            required: Some(vec!["path".to_owned()]),
+            ..JsonSchema::default()
+        },
+        strict: true,
+    });
+    assert_eq!(
+        compact_tool_spec(spec.clone()),
+        spec,
+        "unauthored compaction must not discard effect or validation conditions"
+    );
+}
+
+#[test]
+fn unauthored_compact_tool_spec_keeps_complete_descriptions_and_contract() {
     let mut properties = std::collections::BTreeMap::new();
     properties.insert(
         "path".to_owned(),
@@ -8967,7 +8997,10 @@ fn compact_tool_specs_shorten_descriptions_but_keep_the_contract() {
         strict: false,
     });
     let ToolSpec::Function(compact) = compact_tool_spec(spec);
-    assert_eq!(compact.description, "Liest eine Datei.");
+    assert_eq!(
+        compact.description,
+        "Liest eine Datei. Weitere lange Erklärungen folgen hier."
+    );
     assert_eq!(compact.parameters.required, Some(vec!["path".to_owned()]));
     let path = compact
         .parameters
@@ -8976,7 +9009,7 @@ fn compact_tool_specs_shorten_descriptions_but_keep_the_contract() {
         .and_then(|properties| properties.get("path"))
         .and_then(|path| path.description.clone())
         .unwrap_or_default();
-    assert_eq!(path.chars().count(), COMPACT_PARAMETER_DESCRIPTION_CHARS);
+    assert_eq!(path, "x".repeat(200));
 }
 
 #[test]
@@ -8991,6 +9024,544 @@ fn collect_tools_compacts_only_when_the_session_asks_for_it() -> TestResult {
         compact.first().map(|spec| spec.name().to_owned()),
         Some("fs.read".to_owned())
     );
+    Ok(())
+}
+
+struct AuthoredProjectionProvider {
+    change_contract: bool,
+}
+
+impl ToolProvider for AuthoredProjectionProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        StubToolProvider::with_names(&["fs.read"]).tools()
+    }
+
+    fn model_tool_spec(&self, _name: &ToolName) -> Option<ToolSpec> {
+        let mut spec = self.tools().into_iter().next()?;
+        let ToolSpec::Function(function) = &mut spec;
+        function.description = "Reads selected workspace data only.".into();
+        if self.change_contract {
+            function.strict = true;
+        }
+        Some(spec)
+    }
+
+    fn executor(&self, _name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+        None
+    }
+}
+
+#[test]
+fn collect_tools_uses_only_admitted_authored_projection_and_rejects_contract_drift() -> TestResult {
+    let provider = Arc::new(AuthoredProjectionProvider {
+        change_contract: false,
+    });
+    let mut session = make_session(provider, SessionActivation::new(ToolProfile::Full));
+    let full = collect_tools(&session).map_err(ctx("full spec"))?;
+    session.set_compact_tool_schemas(true);
+    let projected = collect_tools(&session).map_err(ctx("authored spec"))?;
+    assert_ne!(projected, full);
+    let mut session = make_session(
+        Arc::new(AuthoredProjectionProvider {
+            change_contract: true,
+        }),
+        SessionActivation::new(ToolProfile::Full),
+    );
+    assert!(
+        collect_tools(&session).is_ok(),
+        "unused projection cannot affect the full catalog"
+    );
+    session.set_compact_tool_schemas(true);
+    assert!(
+        matches!(collect_tools(&session), Err(CoreError::InvalidToolProjection { name }) if name == "fs.read")
+    );
+    Ok(())
+}
+
+#[test]
+fn discovery_help_follows_activation_and_exposes_only_the_requested_full_spec() -> TestResult {
+    let provider = Arc::new(AuthoredProjectionProvider {
+        change_contract: false,
+    });
+    let mut session = make_session(provider.clone(), SessionActivation::new(ToolProfile::Full));
+    session.set_compact_tool_schemas(true);
+    let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), test_sandbox()?);
+    let mut call = ToolCall {
+        id: Default::default(),
+        name: ToolName::new(harw_tools::spec::TOOL_DESCRIBE_NAME),
+        arguments: serde_json::json!({"name": "fs.read"}),
+    };
+    let described = attach_tool_description(&session, context.clone(), &call);
+    let full = provider.tools();
+    assert_eq!(described.described_tool(), full.first());
+    assert_ne!(
+        described.described_tool(),
+        collect_tools(&session)
+            .map_err(ctx("projected tools"))?
+            .first()
+    );
+
+    call.name = ToolName::new("other.tool");
+    assert!(
+        attach_tool_description(&session, context.clone(), &call)
+            .described_tool()
+            .is_none()
+    );
+    call.name = ToolName::new(harw_tools::spec::TOOL_DESCRIBE_NAME);
+    let mut disabled = SessionActivation::new(ToolProfile::Full);
+    disabled.disable_tool(ToolName::new("fs.read"));
+    session = session.with_activation(disabled);
+    assert!(
+        attach_tool_description(&session, context, &call)
+            .described_tool()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn discovery_rechecks_exact_source_and_descriptor_before_revealing() -> TestResult {
+    use super::discovery::{AdmittedTool, ProgressiveTools};
+    let first: Arc<dyn ToolProvider> = StubToolProvider::with_names(&["fs.read"]);
+    let replacement: Arc<dyn ToolProvider> = StubToolProvider::with_names(&["fs.read"]);
+    let spec = first
+        .tools()
+        .into_iter()
+        .next()
+        .ok_or(TestError::Missing("tool spec"))?;
+    let original = AdmittedTool::new(first, spec.clone());
+    let substitute = AdmittedTool::new(replacement, spec);
+    let mut discovery = ProgressiveTools::default();
+    discovery.set_enabled(true);
+    discovery.reveal(&original);
+    assert!(discovery.is_revealed(&original));
+    assert!(!discovery.is_revealed(&substitute));
+    let mut revised = original.clone();
+    let ToolSpec::Function(function) = &mut revised.full;
+    function.strict = !function.strict;
+    assert!(!discovery.is_revealed(&revised));
+    discovery.clear();
+    assert!(!discovery.is_revealed(&original));
+    Ok(())
+}
+
+fn discovery_call(arguments: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: Default::default(),
+        name: ToolName::new(harw_tools::discovery::TOOL_DISCOVER_NAME),
+        arguments,
+    }
+}
+
+fn discovery_next_model_tools(session: &AgentSession) -> TestResult<Vec<ToolSpec>> {
+    let (tools, projection) =
+        super::discovery::prepare_model_catalog(session).map_err(ctx("next model catalog"))?;
+    let projection = projection.ok_or(TestError::Missing("progressive schema projection"))?;
+    Ok(tools
+        .into_iter()
+        .filter(|tool| projection.allows_current(session, tool))
+        .collect())
+}
+
+#[test]
+fn discovery_reveals_full_schema_only_after_success_and_only_when_requested() -> TestResult {
+    use harw_tools::discovery::{TOOL_DISCOVER_NAME, ToolDiscoveryResponse};
+    use harw_tools::spec::TOOL_DESCRIBE_NAME;
+
+    let source = StubToolProvider::with_names(&[TOOL_DISCOVER_NAME, TOOL_DESCRIBE_NAME, "fs.read"]);
+    let mut session = make_session(source.clone(), SessionActivation::new(ToolProfile::Full));
+    session.set_progressive_tool_metadata(true);
+    let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), test_sandbox()?);
+    let expected = source
+        .tools()
+        .into_iter()
+        .find(|tool| tool.name() == "fs.read")
+        .ok_or(TestError::Missing("full fs.read schema"))?;
+    let initial = discovery_next_model_tools(&session)?;
+    assert!(initial.iter().all(|tool| tool.name() != "fs.read"));
+
+    let names =
+        discovery_call(serde_json::json!({"query": "fs.read", "include_descriptions": false}));
+    let (page, receipt) = prepare_tool_discovery(&session, context.clone(), &names);
+    let Some(ToolDiscoveryResponse::Page(page)) = page.tool_discovery() else {
+        return Err(TestError::Missing("names-only discovery page"));
+    };
+    let names_only = serde_json::to_value(page).map_err(ctx("names-only result"))?;
+    assert_eq!(
+        names_only,
+        serde_json::json!({"tools": ["fs.read"], "next_cursor": null})
+    );
+    let mut result = ToolCallResult::success(names_only);
+    finish_tool_discovery(&mut session, receipt, &mut result);
+    assert!(result.is_success());
+    assert_eq!(discovery_next_model_tools(&session)?, initial);
+
+    let discover = discovery_call(serde_json::json!({"query": "fs.read"}));
+    let (page, receipt) = prepare_tool_discovery(&session, context.clone(), &discover);
+    let Some(ToolDiscoveryResponse::Page(page)) = page.tool_discovery() else {
+        return Err(TestError::Missing("described discovery page"));
+    };
+    let described = serde_json::to_value(page).map_err(ctx("described result"))?;
+    assert_eq!(described["described_tools"], serde_json::json!([expected]));
+    assert_eq!(discovery_next_model_tools(&session)?, initial);
+    let mut failed = ToolCallResult::error("discovery failed");
+    finish_tool_discovery(&mut session, receipt, &mut failed);
+    assert_eq!(discovery_next_model_tools(&session)?, initial);
+
+    let (_, receipt) = prepare_tool_discovery(&session, context, &discover);
+    let mut result = ToolCallResult::success(described);
+    finish_tool_discovery(&mut session, receipt, &mut result);
+    assert!(result.is_success());
+    let next = discovery_next_model_tools(&session)?;
+    assert_eq!(next.len(), initial.len() + 1);
+    assert_eq!(
+        next.iter().find(|tool| tool.name() == "fs.read"),
+        Some(&expected)
+    );
+    Ok(())
+}
+
+#[test]
+fn discovery_batches_share_admission_and_preserve_per_query_continuations() -> TestResult {
+    use harw_tools::discovery::{TOOL_DISCOVER_NAME, ToolDiscoveryResponse};
+    use harw_tools::spec::TOOL_DESCRIBE_NAME;
+
+    let names: Vec<_> = (0..35)
+        .map(|id| format!("mcp.fixture.lookup{id:02}"))
+        .collect();
+    let builtins = [TOOL_DISCOVER_NAME, TOOL_DESCRIBE_NAME, "fs.read"];
+    let admitted_names = names.iter().map(String::as_str).chain(builtins);
+    let provider_names: Vec<_> = admitted_names
+        .clone()
+        .chain(["mcp.fixture.forbidden"])
+        .collect();
+    let source = StubToolProvider::with_names(&provider_names);
+    let mut activation = SessionActivation::new(ToolProfile::Minimal);
+    for name in admitted_names {
+        activation.enable_tool(ToolName::new(name));
+    }
+    activation.disable_tool(ToolName::new(&names[4]));
+    let mut session = make_session(source.clone(), activation);
+    session.set_progressive_tool_metadata(true);
+    let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), test_sandbox()?);
+    let initial = discovery_next_model_tools(&session)?;
+
+    let longest_query = "é".repeat(64);
+    let queries = [
+        "fs.read",
+        "mcp.fixture.",
+        "lookup",
+        " MCP.FIXTURE. ",
+        "missing",
+        longest_query.as_str(),
+    ];
+    let names_request =
+        discovery_call(serde_json::json!({"queries": queries, "include_descriptions": false}));
+    let (page, receipt) = prepare_tool_discovery(&session, context.clone(), &names_request);
+    let Some(ToolDiscoveryResponse::Batch(names_only)) = page.tool_discovery() else {
+        return Err(TestError::Missing("names-only batch result"));
+    };
+    assert!(names_only.described_tools.is_empty());
+    let mut result = ToolCallResult::success(serde_json::to_value(names_only)?);
+    finish_tool_discovery(&mut session, receipt, &mut result);
+    assert!(result.is_success());
+    assert_eq!(discovery_next_model_tools(&session)?, initial);
+
+    let request = discovery_call(serde_json::json!({"queries": queries}));
+    let (page, receipt) = prepare_tool_discovery(&session, context.clone(), &request);
+    let Some(ToolDiscoveryResponse::Batch(batch)) = page.tool_discovery() else {
+        return Err(TestError::Missing("batch discovery result"));
+    };
+    let [single, mcp, overlap, repeated, missing, at_limit] = batch.results.as_slice() else {
+        return Err(TestError::Missing("ordered batch query results"));
+    };
+    assert_eq!(
+        batch
+            .results
+            .iter()
+            .map(|page| page.query.as_str())
+            .collect::<Vec<_>>(),
+        queries
+    );
+    assert_eq!(single.tools, ["fs.read"]);
+    assert!(single.next_cursor.is_none());
+    assert_eq!(mcp.tools.len(), 32);
+    let expected_first: Vec<_> = names[..33]
+        .iter()
+        .filter(|name| *name != &names[4])
+        .cloned()
+        .collect();
+    assert_eq!(mcp.tools, expected_first);
+    assert_eq!(overlap.tools, mcp.tools);
+    assert_eq!(repeated.tools, mcp.tools);
+    assert_eq!(repeated.next_cursor, mcp.next_cursor);
+    for empty in [missing, at_limit] {
+        assert!(empty.tools.is_empty());
+        assert!(empty.next_cursor.is_none());
+    }
+
+    let cursor = mcp
+        .next_cursor
+        .as_deref()
+        .ok_or(TestError::Missing("batch continuation"))?;
+    let continued = discovery_call(serde_json::json!({
+        "query": repeated.query,
+        "cursor": cursor,
+        "include_descriptions": false,
+    }));
+    let (last, _) = prepare_tool_discovery(&session, context.clone(), &continued);
+    let Some(ToolDiscoveryResponse::Page(last)) = last.tool_discovery() else {
+        return Err(TestError::Missing("continued batch page"));
+    };
+    assert_eq!(&last.tools[..], &names[33..]);
+    assert!(last.next_cursor.is_none());
+
+    let described: BTreeSet<_> = batch.described_tools.iter().map(ToolSpec::name).collect();
+    assert_eq!(batch.described_tools.len(), 6);
+    assert_eq!(described.len(), 6);
+    assert!(described.contains("fs.read"));
+    let full_specs = source.tools();
+    for spec in &batch.described_tools {
+        assert!(
+            single
+                .tools
+                .iter()
+                .chain(&mcp.tools)
+                .any(|name| name == spec.name())
+        );
+        assert!(full_specs.contains(spec));
+    }
+    let mut result =
+        ToolCallResult::success(serde_json::to_value(batch).map_err(ctx("batch result"))?);
+    finish_tool_discovery(&mut session, receipt, &mut result);
+    assert!(result.is_success());
+    let next = discovery_next_model_tools(&session)?;
+    assert_eq!(next.len(), initial.len() + described.len());
+    for spec in &batch.described_tools {
+        assert!(next.contains(spec));
+    }
+
+    let (_, receipt) = prepare_tool_discovery(&session, context, &request);
+    assert!(receipt.is_some());
+    // This tool is on the continuation, outside the schemas about to be revealed.
+    session
+        .activation_mut()
+        .disable_tool(ToolName::new(&names[34]));
+    finish_tool_discovery(&mut session, receipt, &mut result);
+    assert!(matches!(result, ToolCallResult::Error { .. }));
+    assert_eq!(discovery_next_model_tools(&session)?, initial);
+    Ok(())
+}
+
+#[test]
+fn discovery_rejects_ambiguous_or_over_budget_batches() -> TestResult {
+    use harw_tools::discovery::{TOOL_DISCOVER_NAME, ToolDiscoveryResponse};
+
+    let session = make_session(
+        StubToolProvider::with_names(&[TOOL_DISCOVER_NAME, "fs.read"]),
+        SessionActivation::new(ToolProfile::Full),
+    );
+    let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), test_sandbox()?);
+    for arguments in [
+        serde_json::json!({"queries": []}),
+        serde_json::json!({"query": "fs.read", "queries": ["fs.read"]}),
+        serde_json::json!({"queries": ["fs.read"], "cursor": "single-only"}),
+        serde_json::json!({"queries": ["a", "b", "c", "d", "e", "f", "g"]}),
+        serde_json::json!({"queries": ["é".repeat(65)]}),
+    ] {
+        let (page, receipt) =
+            prepare_tool_discovery(&session, context.clone(), &discovery_call(arguments));
+        assert!(receipt.is_none());
+        assert!(matches!(
+            page.tool_discovery(),
+            Some(ToolDiscoveryResponse::InvalidQuery)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn discovery_pages_refuse_stale_catalog_and_late_description_after_source_retirement() -> TestResult
+{
+    use harw_tools::discovery::{TOOL_DISCOVER_NAME, ToolDiscoveryResponse};
+    use harw_tools::spec::TOOL_DESCRIBE_NAME;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Source {
+        specs: Vec<ToolSpec>,
+        current: AtomicBool,
+    }
+    impl ToolProvider for Source {
+        fn tools(&self) -> Vec<ToolSpec> {
+            self.specs.clone()
+        }
+
+        fn executor(&self, _: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+            None
+        }
+
+        fn tool_source_is_current(&self) -> bool {
+            self.current.load(Ordering::Acquire)
+        }
+    }
+
+    let names: Vec<_> = (0..35)
+        .map(|id| format!("mcp.fixture.lookup{id:02}"))
+        .collect();
+    let spec_names: Vec<_> = names.iter().map(String::as_str).collect();
+    let source = Arc::new(Source {
+        specs: StubToolProvider::with_names(&spec_names).tools(),
+        current: AtomicBool::new(true),
+    });
+    let mut activation = SessionActivation::new(ToolProfile::Full);
+    activation.disable_tool(ToolName::new(&names[4]));
+    let mut session = make_session(source.clone(), activation);
+    session.set_progressive_tool_metadata(true);
+    let context = ToolExecutionContext::new(session.id().clone(), TurnId::new(), test_sandbox()?);
+    let call = |tool, arguments| ToolCall {
+        id: Default::default(),
+        name: ToolName::new(tool),
+        arguments,
+    };
+    let request = call(TOOL_DISCOVER_NAME, serde_json::json!({"query":"mcp."}));
+    let (page, _) = prepare_tool_discovery(&session, context.clone(), &request);
+    let Some(ToolDiscoveryResponse::Page(page)) = page.tool_discovery() else {
+        return Err(TestError::Missing("first catalog page"));
+    };
+    assert_eq!(page.tools.len(), 32);
+    assert!(!page.tools.iter().any(|name| name == &names[4]));
+    let next = page
+        .next_cursor
+        .as_deref()
+        .ok_or(TestError::Missing("next cursor"))?;
+    let request = call(
+        TOOL_DISCOVER_NAME,
+        serde_json::json!({"query":"mcp.", "cursor":next}),
+    );
+    let (last, _) = prepare_tool_discovery(&session, context.clone(), &request);
+    let Some(ToolDiscoveryResponse::Page(last)) = last.tool_discovery() else {
+        return Err(TestError::Missing("second catalog page"));
+    };
+    assert_eq!(&last.tools[..], &names[33..]);
+    assert!(last.next_cursor.is_none());
+
+    let (_, described) = prepare_tool_discovery(
+        &session,
+        context.clone(),
+        &call(TOOL_DESCRIBE_NAME, serde_json::json!({"name": names[0]})),
+    );
+    let (_, browse) = prepare_tool_discovery(&session, context.clone(), &request);
+    let (_, batch) = prepare_tool_discovery(
+        &session,
+        context.clone(),
+        &discovery_call(serde_json::json!({"queries": ["mcp.", "lookup"]})),
+    );
+    assert!(described.is_some());
+    assert!(batch.is_some());
+    source.current.store(false, Ordering::Release);
+    for receipt in [described, browse, batch] {
+        let mut result = ToolCallResult::success(serde_json::json!("retired data"));
+        finish_tool_discovery(&mut session, receipt, &mut result);
+        assert!(matches!(result, ToolCallResult::Error { .. }));
+    }
+    let (stale, _) = prepare_tool_discovery(&session, context, &request);
+    assert!(matches!(
+        stale.tool_discovery(),
+        Some(ToolDiscoveryResponse::StaleCursor)
+    ));
+    Ok(())
+}
+
+#[test]
+fn metadata_projection_does_not_mount_missing_discovery_operations() -> TestResult {
+    let source = StubToolProvider::with_names(&[
+        "fs.read",
+        harw_tools::discovery::TOOL_DISCOVER_NAME,
+        harw_tools::spec::TOOL_DESCRIBE_NAME,
+    ]);
+    let mut activation = SessionActivation::new(ToolProfile::Full);
+    activation.disable_tool(ToolName::new(harw_tools::spec::TOOL_DESCRIBE_NAME));
+    let mut session = make_session(source, activation);
+    session.set_progressive_tool_metadata(true);
+    let (specs, deferred) = super::discovery::prepare_model_catalog(&session)
+        .map_err(ctx("tools for the existing profile"))?;
+    assert!(deferred.is_none());
+    assert_eq!(
+        specs.iter().map(ToolSpec::name).collect::<Vec<_>>(),
+        ["fs.read", harw_tools::discovery::TOOL_DISCOVER_NAME],
+    );
+    assert!(find_executor(&session, &ToolName::new("fs.read")).is_some());
+    assert!(
+        find_executor(
+            &session,
+            &ToolName::new(harw_tools::spec::TOOL_DESCRIBE_NAME)
+        )
+        .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn same_turn_approval_replay_keeps_exact_selection_without_promoting_history() -> TestResult {
+    use super::discovery::{AdmittedTool, prepare_model_catalog};
+    use harw_tools::discovery::TOOL_DISCOVER_NAME;
+    use harw_tools::spec::TOOL_DESCRIBE_NAME;
+    let provider: Arc<dyn ToolProvider> = StubToolProvider::with_names(&[
+        TOOL_DISCOVER_NAME,
+        TOOL_DESCRIBE_NAME,
+        "fs.read",
+        "fs.write",
+    ]);
+    let mut session = make_session(provider.clone(), SessionActivation::new(ToolProfile::Full));
+    session.set_progressive_tool_metadata(true);
+    session
+        .try_start_turn()
+        .map_err(ctx("start approval fixture turn"))?;
+    let target = provider
+        .tools()
+        .into_iter()
+        .find(|spec| spec.name() == "fs.write")
+        .ok_or(TestError::Missing("write example"))?;
+    session
+        .progressive_tools_mut()
+        .reveal(&AdmittedTool::new(provider, target));
+    let pending = ToolCall {
+        id: Default::default(),
+        name: ToolName::new("fs.write"),
+        arguments: serde_json::json!({"path":"made.txt"}),
+    };
+    // A prior call remains in the history codec. It does not activate a schema.
+    session.history_mut().push_tool_call(
+        harw_types::ToolCallId::new(),
+        "fs.read".to_owned(),
+        serde_json::json!({"path":"old.txt"}),
+    );
+    let actor = ApprovalActor::Operator {
+        id: "discovery-approval-fixture".to_owned(),
+    };
+    session
+        .begin_approval(
+            pending.clone(),
+            harw_types::ItemId::new(),
+            actor.clone(),
+            jiff::Timestamp::UNIX_EPOCH,
+        )
+        .map_err(ctx("pause for exact call"))?;
+    let resumed = session
+        .resolve_approval(&actor)
+        .map_err(ctx("typed approval replay"))?;
+    assert_eq!(resumed.call.id, pending.id);
+    assert_eq!(resumed.call.arguments, pending.arguments);
+    let (specs, projection) =
+        prepare_model_catalog(&session).map_err(ctx("replay tool surface"))?;
+    let projection = projection.ok_or(TestError::Missing("progressive schema projection"))?;
+    let names: Vec<_> = specs
+        .iter()
+        .filter(|spec| projection.allows_current(&session, spec))
+        .map(ToolSpec::name)
+        .collect();
+    assert!(names.contains(&"fs.write"));
+    assert!(!names.contains(&"fs.read"));
     Ok(())
 }
 

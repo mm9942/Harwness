@@ -191,6 +191,8 @@ pub struct AgentSession {
     pending_approval: Option<PendingApproval>,
     pending_handoff: Option<PendingHandoff>,
     spawn_context: Option<SpawnContext>,
+    pub(crate) context_cache: std::sync::Arc<crate::turn_loop::retrieval::ContextCache>,
+    pub(crate) context_cache_provenance: Option<crate::turn_loop::retrieval::CacheProvenance>,
     context_budget: ContextBudget,
     /// Reasoning-Effort-Level, das jeder Turn dieser Session an den Provider
     /// durchreicht. `None` lässt den Provider seinen Default wählen.
@@ -320,6 +322,8 @@ pub struct AgentSession {
     /// (< 64k) — `collect_tools` liefert dann kompakte Werkzeugschemas
     /// (gekürzte Beschreibungen).
     compact_tool_schemas: bool,
+    progressive_tools: crate::turn_loop::discovery::ProgressiveTools,
+    scoped_tool_model: Option<(String, BTreeSet<String>)>,
     /// The host detaches `AwaitingChild` pauses into its own in-process
     /// background launcher (TUI); counts as a background executor.
     host_background_launcher: bool,
@@ -609,6 +613,8 @@ impl AgentSession {
             pending_approval: None,
             pending_handoff: None,
             spawn_context: None,
+            context_cache: std::sync::Arc::default(),
+            context_cache_provenance: None,
             context_budget: ContextBudget::default(),
             reasoning_effort: None,
             active_model: None,
@@ -639,6 +645,8 @@ impl AgentSession {
             pitfall_advisor: None,
             guard_state: crate::guard::SessionGuardState::default(),
             compact_tool_schemas: false,
+            progressive_tools: Default::default(),
+            scoped_tool_model: None,
             host_background_launcher: false,
             progress_observer: None,
             token_calibration: crate::context_budget::TokenCalibration::default(),
@@ -881,6 +889,7 @@ impl AgentSession {
     // Werte. Deshalb darf jeder Builder-Schritt, der eine Basis setzt, sie
     // anschließend aufrufen.
     fn apply_mode(&mut self) {
+        self.progressive_tools.clear();
         self.activation = self.base_activation.intersect(&mode_activation(self.mode));
 
         if let Some(sandbox) = self.sandbox_for_mode(self.mode)
@@ -910,6 +919,24 @@ impl AgentSession {
     #[must_use]
     pub fn spawn_context(&self) -> Option<&SpawnContext> {
         self.spawn_context.as_ref()
+    }
+
+    /// Bind retrieval reuse to the trusted runtime's profile and effective
+    /// default model route. This is only cache provenance. The session's
+    /// live actor, authority and context ceiling still govern every read.
+    #[must_use]
+    pub fn with_context_cache_provenance(
+        mut self,
+        profile: std::path::PathBuf,
+        provider: Option<ProviderId>,
+        model: Option<ModelId>,
+    ) -> Self {
+        self.context_cache_provenance = Some(crate::turn_loop::retrieval::CacheProvenance {
+            profile,
+            provider,
+            model,
+        });
+        self
     }
 
     /// Overrides the model-visible context budget for this session. Durable
@@ -1258,11 +1285,43 @@ impl AgentSession {
         self.compact_tool_schemas = compact;
     }
 
+    /// Exposes registered tool schemas on demand when both discovery
+    /// operations are already admitted. Execution and approval are unchanged.
+    pub fn set_progressive_tool_metadata(&mut self, enabled: bool) {
+        self.progressive_tools.set_enabled(enabled);
+    }
+
+    pub(crate) fn progressive_tools(&self) -> &crate::turn_loop::discovery::ProgressiveTools {
+        &self.progressive_tools
+    }
+
+    pub(crate) fn progressive_tools_mut(
+        &mut self,
+    ) -> &mut crate::turn_loop::discovery::ProgressiveTools {
+        &mut self.progressive_tools
+    }
+
     /// Runde 7, Teil L9: ob diese Sitzung kompakte Werkzeugschemas bekommt.
     #[must_use]
     pub fn compact_tool_schemas(&self) -> bool {
         self.compact_tool_schemas
     }
+
+    /// Permit scoped remote tools only for the locally verified provider and model.
+    #[must_use]
+    pub fn with_scoped_tool_model(mut self, provider: String, models: BTreeSet<String>) -> Self {
+        self.scoped_tool_model = Some((provider, models));
+        self.compact_tool_schemas = true;
+        self
+    }
+
+    pub(crate) fn scoped_tool_model_current(&self) -> bool {
+        self.scoped_tool_model.as_ref().is_some_and(|(provider, models)| {
+            self.active_provider.as_ref().is_none_or(|selected| selected.as_str() == provider)
+                && self.active_model.as_ref().is_none_or(|selected| models.contains(selected.as_str()))
+        })
+    }
+
 
     /// Sitzungsweiter Wächter-Zustand (Runde 7, Teile A2/A5).
     #[must_use]
@@ -1320,6 +1379,7 @@ impl AgentSession {
     /// this session. `None` lets the provider pick its catalog default.
     #[must_use]
     pub fn with_active_model(mut self, model: Option<ModelId>) -> Self {
+        self.progressive_tools.clear();
         self.active_model = model;
         self
     }
@@ -1348,6 +1408,7 @@ impl AgentSession {
         if !changed {
             return;
         }
+        self.progressive_tools.clear();
         // Ausgabereserve des neuen Modells (Live-Modellwechsel): ohne diesen
         // Schritt forderte jede Anfrage weiter die Reserve des alten Modells
         // an — bei einem Modell mit kleinerem Ausgabelimit lehnt der
@@ -1416,6 +1477,7 @@ impl AgentSession {
     /// this session. `None` lets the session manager use its configured default.
     #[must_use]
     pub fn with_active_provider(mut self, provider: Option<ProviderId>) -> Self {
+        self.progressive_tools.clear();
         self.active_provider = provider;
         self
     }
@@ -1432,6 +1494,9 @@ impl AgentSession {
     /// already registered in the session manager. `None` falls back to the
     /// session manager's configured default provider.
     pub fn set_active_provider(&mut self, provider: Option<ProviderId>) {
+        if self.active_provider != provider {
+            self.progressive_tools.clear();
+        }
         self.active_provider = provider;
     }
 
@@ -1634,6 +1699,7 @@ impl AgentSession {
     /// # Returns
     /// Exclusive mutable reference to [`SessionActivation`].
     pub fn activation_mut(&mut self) -> &mut SessionActivation {
+        self.progressive_tools.clear();
         &mut self.activation
     }
 
@@ -1739,6 +1805,7 @@ impl AgentSession {
         }
         match &self.state {
             SessionState::Idle => {
+                self.progressive_tools.clear();
                 let turn_id = TurnId::new();
                 self.state = SessionState::Running;
                 self.current_turn = Some(turn_id.clone());

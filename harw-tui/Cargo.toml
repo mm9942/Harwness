@@ -9,11 +9,14 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+onion-fleet = ["dep:harwness-sdk", "harwness-sdk/fleet"]
+onion-cloud-files = ["dep:harwness-sdk", "harwness-sdk/cloud-files"]
+onion-dod = ["dep:harwness-sdk", "harwness-sdk/onion", "harwness-sdk/dod-shared-carrier"]
+onion-operator-command = ["dep:harwness-sdk", "harwness-sdk/operator-command", "tokio/rt-multi-thread"]
 onion-terminal = [
     "dep:harw-session-remote", "harw-session-remote/terminal", "dep:vt100",
-    "dep:futures-util", "rustix/termios", "crossterm/event-stream", "tokio/signal",
+    "dep:futures-util", "rustix/termios", "crossterm/event-stream", "tokio/rt-multi-thread", "tokio/signal",
 ]
-onion-dod = ["dep:harwness-sdk", "harwness-sdk/dod-shared-carrier"]
 
 [dependencies]
 harwness-sdk = { path = "../harwness-sdk", optional = true, default-features = false }
@@ -65,6 +68,7 @@ harw-tools = { path = "../harw-tools" }
 # hohen Terminals (src/panes.rs).
 harw-tui-layout = { path = "../harw-tui-layout" }
 harw-session-store = { path = "../harw-session-store" }
+harw-session-client = { path = "../harw-session-client" }
 harw-types = { path = "../harw-types" }
 # `unstable-rendered-line-info` schaltet `Paragraph::line_count` frei. Ohne sie
 # müsste die Chat-Historie ihre Zeilen doppelt zählen (einmal ungewrappt für den

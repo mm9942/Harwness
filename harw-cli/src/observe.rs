@@ -217,12 +217,7 @@ pub(crate) struct TelemetrySinks {
     /// nie, schreiben aber synchron in den File-Sink: aus async-Code über
     /// `tokio::task::spawn_blocking` aufrufen. Im OTLP-Ziel werden Stände
     /// mit dem nächsten Takt des [`PeriodicFlush`] sichtbar.
-    // Noch ohne Produzenten im Gateway: bis `supervise` bzw. die
-    // DodWatch-Anbindung `Arc::clone(&telemetry_sinks.dod_metrics)` an
-    // `accept_security_verdict`, den Override-Pfad und die
-    // DodWatch-Meldungen übergibt, liest nur der Kompositionstest das Feld.
-    // Dann entfällt dieses `allow`.
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) dod_metrics: Arc<DispatchMetrics>,
     /// Der laufende periodische Flush; muss für die Prozesslaufzeit
     /// gehalten werden (siehe Typdoku).
@@ -877,14 +872,15 @@ mod tests {
 
     /// Die sieben erwarteten Null-Serien der Dispatch-Rolle (Name,
     /// Partition), unabhängig von der Registry von Hand aufgezählt (5 Namen,
-    /// `breaker_trips_total` × 3).
-    const EXPECTED_ZERO_SERIES: [(&str, Option<&str>); 7] = [
+    /// `breaker_trips_total` × 4).
+    const EXPECTED_ZERO_SERIES: [(&str, Option<&str>); 8] = [
         ("dod_triage_verdicts_total", None),
         ("human_overrides_total", None),
         ("unbound_verdict_total", None),
         ("breaker_trips_total", Some("uid")),
         ("breaker_trips_total", Some("cgroup")),
         ("breaker_trips_total", Some("sensor")),
+        ("breaker_trips_total", Some("combined")),
         ("untriaged_backlog", None),
     ];
 

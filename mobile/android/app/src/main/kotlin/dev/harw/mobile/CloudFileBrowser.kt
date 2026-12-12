@@ -2,6 +2,7 @@ package dev.harw.mobile
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import java.util.UUID
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +48,28 @@ internal class CloudFileBrowser(
 
     var saveRequest by mutableStateOf<CloudFileSave<Uri>?>(null)
         private set
+    data class TreeRequest(val folder: CloudFolder, val entries: List<CloudFileEntry>, val target: Uri? = null)
+    var treeRequest by mutableStateOf<TreeRequest?>(null)
+        private set
+
+    fun beginDownload(): Boolean {
+        val location = folder ?: return false
+        val entries = selectedEntries
+        if (!ownerCurrent() || busy || entries.isEmpty() || treeRequest != null) return false
+        treeRequest = TreeRequest(location, entries)
+        return true
+    }
+
+    fun receiveTree(uri: Uri?) {
+        val request = treeRequest ?: return
+        if (request.target != null) return
+        treeRequest = if (uri?.scheme == "content" && DocumentsContract.isTreeUri(uri) && validDownload(request)) {
+            request.copy(target = uri)
+        } else null
+    }
+
+    private fun validDownload(request: TreeRequest): Boolean =
+        ownerCurrent() && folder == request.folder && page?.entries?.containsAll(request.entries) == true
 
     fun beginSave(entry: CloudFileEntry): Boolean {
         val selected = folder ?: return false
@@ -68,14 +91,16 @@ internal class CloudFileBrowser(
     fun close() {
         cancel()
         saveRequest = null
+        treeRequest = null
         profileDocument = null
         awaitingProfile = false
         folder = null
         device = null
         page = null
+        prefetchedHome = null
         catalog = emptyList()
-        previousCursors = emptyList()
-        cursor = null
+        visitedCursors = emptySet()
+        clearSelection()
         knownShared = emptySet()
         port.close()
     }
@@ -90,9 +115,11 @@ internal class CloudFileBrowser(
     val devices get() = visibleCloudSources(catalog, knownShared)
     var page by mutableStateOf<CloudFilePage?>(null)
         private set
-    private var previousCursors = emptyList<String?>()
-    val hasPrevious get() = previousCursors.isNotEmpty()
-    private var cursor: String? = null
+    private var visitedCursors = emptySet<String>()
+    var selection by mutableStateOf(emptySet<String>())
+        private set
+    val selectedEntries get() = page?.entries.orEmpty().filter { it.reference in selection }
+    val hasParent: Boolean get() = parentFolder() != null
     var issue by mutableStateOf<CloudFileIssue?>(null)
     var busy by mutableStateOf(false)
         private set
@@ -153,23 +180,27 @@ internal class CloudFileBrowser(
         ) {
             CloudFileHandoff.withdraw(app, selection.source.id)
             saveRequest = null
+            treeRequest = null
             catalog = catalog.filterNot { it.source.id == selection.source.id }
             folder = null
             page = null
-            previousCursors = emptyList()
-            cursor = null
+            visitedCursors = emptySet()
+            clearSelection()
             device = null
             if (error != CloudFileIssue.Offline) knownShared -= selection.source.id
         } else if (error == CloudFileIssue.Changed) {
             folder = CloudFolder(selection.source, selection.export)
             saveRequest = null
+            treeRequest = null
             page = null
-            cursor = null
-            previousCursors = emptyList()
+            visitedCursors = emptySet()
+            clearSelection()
         }
     }
 
-    private suspend fun loadCatalog(token: Any) {
+    private suspend fun loadCatalog(token: Any, warmHome: Boolean = false) {
+        catalogLoaded = false
+        prefetchedHome = null
         catalog = emptyList()
         val sources = port.sources()
         checkCurrent(token)
@@ -195,9 +226,33 @@ internal class CloudFileBrowser(
                 rows[source.id] = row
                 // A slow Onion source does not hold up access to another device's completed catalog.
                 catalog = sources.mapNotNull { rows[it.id] }
+                if (warmHome && !source.removable) {
+                    homeExport(row)?.let { export ->
+                        val showHidden = hidden
+                        val result = try {
+                            port.directory(source.id, export.id, null, showHidden, null)
+                        } catch (error: Exception) {
+                            error.cloudIssue()
+                            null
+                        }
+                        checkCurrent(token)
+                        if (result != null) prefetchedHome = HomeListing(CloudFolder(source, export), showHidden, result)
+                    }
+                }
             }
         }
+        catalogLoaded = true
         if (device != null && devices.none { it.source.id == device?.id }) device = null
+    }
+
+    private data class HomeListing(val folder: CloudFolder, val hidden: Boolean, val page: CloudFilePage)
+    private var prefetchedHome: HomeListing? = null
+    private var catalogLoaded = false
+
+    fun prepare() {
+        if (!catalogLoaded && !busy) {
+            if (folder == null) perform { loadCatalog(it, warmHome = true) } else refresh()
+        }
     }
 
     fun refresh() {
@@ -206,35 +261,68 @@ internal class CloudFileBrowser(
         else list(location)
     }
 
-    private fun list(location: CloudFolder, at: String? = null, history: List<String?> = emptyList()) {
+    private fun list(location: CloudFolder) {
         folder = location
         page = null
-        cursor = at
-        previousCursors = history
+        visitedCursors = emptySet()
+        clearSelection()
+        treeRequest = null
+        val ready = prefetchedHome?.takeIf { it.folder == location && it.hidden == hidden && ownerCurrent() }
+        prefetchedHome = null
+        if (ready != null) {
+            cancel()
+            issue = null
+            page = ready.page
+            return
+        }
         perform { token ->
-            val result = port.directory(location.source.id, location.export.id, location.crumbs.last().id, hidden, at)
+            val result = port.directory(location.source.id, location.export.id, location.crumbs.last().id, hidden, null)
             checkCurrent(token)
             page = result
         }
     }
 
     fun enter(source: CloudFileSource, export: CloudFileExport) = list(CloudFolder(source, export))
+    private fun homeExport(row: CloudCatalogRow) = row.exports.firstOrNull { it.absolutePath == "/root" }
+        ?: row.exports.firstOrNull { it.label == "Home" }
+
+    fun openSource(row: CloudCatalogRow) {
+        device = row.source
+        homeExport(row)?.let { enter(row.source, it) }
+    }
     fun descend(entry: CloudFileEntry) {
         val location = folder ?: return
         if (page?.entries?.contains(entry) == true) location.child(entry)?.let { list(it) }
     }
-    fun breadcrumb(index: Int) {
+    fun loadNextPage() {
+        if (busy || issue != null) return
         val location = folder ?: return
-        location.ancestor(index)?.let { list(it) }
+        val listing = page ?: return
+        val next = listing.nextCursor ?: return
+        perform { token ->
+            val result = port.directory(location.source.id, location.export.id, location.crumbs.last().id, hidden, next)
+            checkCurrent(token)
+            val requested = visitedCursors + next
+            page = listing.append(result, requested)
+            visitedCursors = requested
+        }
     }
-    fun nextPage() {
-        val location = folder ?: return
-        val next = page?.nextCursor ?: return
-        list(location, next, previousCursors + cursor)
+
+    fun toggleSelection(entry: CloudFileEntry) {
+        if (!ownerCurrent() || page?.entries?.contains(entry) != true) return
+        selection = if (entry.reference in selection) selection - entry.reference else selection + entry.reference
     }
-    fun previousPage() {
-        val location = folder ?: return
-        if (previousCursors.isNotEmpty()) list(location, previousCursors.last(), previousCursors.dropLast(1))
+
+    fun clearSelection() {
+        selection = emptySet()
+    }
+
+    fun up() { parentFolder()?.let { list(it) } }
+
+    private fun parentFolder(): CloudFolder? {
+        val location = folder ?: return null
+        val exports = catalog.firstOrNull { it.source.id == location.source.id }?.exports.orEmpty()
+        return location.parent(exports)
     }
     fun toggleHidden(value: Boolean) {
         hidden = value
@@ -242,11 +330,15 @@ internal class CloudFileBrowser(
         folder?.let { list(it) }
     }
     fun back(exit: () -> Unit) {
+        if (selection.isNotEmpty()) {
+            clearSelection()
+            return
+        }
         cancel()
         val location = folder
         when {
-            location != null && location.crumbs.size > 1 -> breadcrumb(location.crumbs.lastIndex - 1)
-            location != null -> { folder = null; page = null; refresh() }
+            location != null && hasParent -> up()
+            location != null -> { folder = null; page = null; treeRequest = null; refresh() }
             device != null -> { device = null; refresh() }
             tab == CloudFilesTab.Profiles -> { tab = CloudFilesTab.Devices; refresh() }
             else -> exit()
@@ -267,42 +359,106 @@ internal class CloudFileBrowser(
         loadCatalog(token)
     }
 
+    fun copyText(entry: CloudFileEntry, copy: (String) -> Unit) {
+        if (!entry.canCopyText()) return
+        transfer(entry) { local ->
+            val text = withContext(Dispatchers.IO) { readCloudClipboardText(local.ready) }
+            if (!ownerCurrent() || !CloudFileHandoff.current(local)) throw CloudFileException(CloudFileIssue.Revoked)
+            copy(text)
+        }
+    }
+
+    fun download(request: TreeRequest, complete: () -> Unit) {
+        if (treeRequest !== request || request.target == null) return
+        treeRequest = null
+        if (!validDownload(request)) return
+        val includeHidden = hidden
+        perform { token ->
+            val target = CloudFileTreeTarget(app, request.target, ownerCurrent)
+            for (entry in request.entries) downloadEntry(request.folder, entry, target, target.root, includeHidden, token)
+            checkCurrent(token)
+            clearSelection()
+            complete()
+        }
+    }
+
+    private suspend fun downloadEntry(
+        location: CloudFolder, entry: CloudFileEntry, target: CloudFileTreeTarget, parent: Uri,
+        includeHidden: Boolean, token: Any, depth: Int = 0,
+    ) {
+        checkCurrent(token)
+        if (depth > 64) throw CloudFileException(CloudFileIssue.Changed)
+        val name = cloudDisplayName(entry.label)
+        if (!entry.isDirectory) {
+            verifiedDownload(location, entry, token) { local -> target.save(parent, name, local) }
+            return
+        }
+        val folder = target.directory(parent, name)
+        val seen = mutableSetOf<String>()
+        val entries = mutableSetOf<String>()
+        var cursor: String? = null
+        do {
+            val batch = port.directory(location.source.id, location.export.id, entry.reference, includeHidden, cursor)
+            checkCurrent(token)
+            for (child in batch.entries) {
+                if (!entries.add(child.reference)) throw CloudFileException(CloudFileIssue.Changed)
+                if (entries.size > MaxCloudDirectoryEntries) throw CloudFileException(CloudFileIssue.TooLarge)
+                downloadEntry(location, child, target, folder, includeHidden, token, depth + 1)
+            }
+            cursor = batch.nextCursor
+            if (cursor != null && !seen.add(cursor)) throw CloudFileException(CloudFileIssue.Changed)
+        } while (cursor != null)
+    }
+
     fun transfer(
         entry: CloudFileEntry, onFailure: suspend () -> Unit = {}, handoff: suspend (CloudFileHandoff.Reservation) -> Unit,
     ) {
         val location = folder ?: return
         if (entry.isDirectory || page?.entries?.contains(entry) != true) return
         perform { token ->
-            var opened: CloudFileStream? = null
-            var complete = false
-            var reservation: CloudFileHandoff.Reservation? = null
             try {
-                val remote = port.open(location.source.id, location.export.id, entry.reference, entry.revision)
-                opened = remote
-                checkCurrent(token)
-                stream = remote
-                progress = 0L to remote.length
-                withContext(Dispatchers.IO) {
-                    val draft = CloudFileHandoff.reserve(app, remote.length, location.source.id, location.export.id, remote::cancel)
-                    reservation = draft
-                    draft.part.outputStream().use { out ->
-                        verifyCloudDownload(remote, entry.size, out, ownerCurrent) { count ->
-                            if (ticket === token) progress = count to remote.length
-                        }
+                verifiedDownload(location, entry, token, handoff)
+            } catch (error: Exception) {
+                onFailure()
+                throw error
+            }
+        }
+    }
+
+    private suspend fun verifiedDownload(
+        location: CloudFolder, entry: CloudFileEntry, token: Any,
+        handoff: suspend (CloudFileHandoff.Reservation) -> Unit,
+    ) {
+        var opened: CloudFileStream? = null
+        var complete = false
+        var reservation: CloudFileHandoff.Reservation? = null
+        try {
+            val remote = port.open(location.source.id, location.export.id, entry.reference, entry.revision)
+            opened = remote
+            checkCurrent(token)
+            stream = remote
+            progress = 0L to remote.length
+            withContext(Dispatchers.IO) {
+                val draft = CloudFileHandoff.reserve(app, remote.length, location.source.id, location.export.id, remote::cancel)
+                reservation = draft
+                draft.part.outputStream().use { out ->
+                    verifyCloudDownload(remote, entry.size, out, ownerCurrent) { count ->
+                        if (ticket === token) progress = count to remote.length
                     }
-                    currentCoroutineContext().ensureActive()
-                    CloudFileHandoff.promote(draft)
                 }
-                checkCurrent(token)
-                handoff(requireNotNull(reservation))
-                complete = true
+                currentCoroutineContext().ensureActive()
+                CloudFileHandoff.promote(draft)
+            }
+            checkCurrent(token)
+            handoff(requireNotNull(reservation))
+            complete = true
+        } finally {
+            try {
+                reservation?.let { CloudFileHandoff.discard(it) }
+                if (!complete) opened?.cancel()
             } finally {
-                try {
-                    reservation?.let { CloudFileHandoff.discard(it) }
-                    if (!complete) opened?.cancel()
-                } finally {
-                    try { opened?.close() } finally { if (!complete) onFailure() }
-                }
+                if (ticket === token) stream = null
+                opened?.close()
             }
         }
     }

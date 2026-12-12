@@ -83,13 +83,10 @@
 //!    so auch dem Lockfile des Betriebs nehmen. Die übrigen verschiedenen
 //!    Treffer werden in [`TRUNCATED_EVENTS_METRIC`] gezählt. Gemeldet wird
 //!    sortiert nach (Crate, Version, ID).
-//! 6. **Alter der Datenbank.** Das Alter ist der Abstand von `now` zur
-//!    jüngsten Änderungszeit von `<db_path>/crates` und (falls vorhanden)
-//!    `<db_path>/.git/FETCH_HEAD`; jedes `git fetch`/`git pull` erneuert
-//!    Letztere, ein neu hinzugekommenes Crate-Verzeichnis Erstere. Es ist
-//!    eine Näherung für „wann wurde zuletzt abgeglichen“, keine Aussage
-//!    über den Inhalt. Älter als [`STALE_DATABASE_AGE`] (oder nicht
-//!    bestimmbar) gilt als veraltet.
+//! 6. **Alter der Datenbank.** Maßgeblich ist der vom separaten
+//!    Datenbank-Updater nach einem erfolgreichen Abgleich geschriebene
+//!    Zeitstempel. Ein fehlender oder ungültiger Beleg sowie ein Alter ab
+//!    [`STALE_DATABASE_AGE`] werden als beeinträchtigt gemeldet.
 //!
 //! # Was gemeldet wird
 //! - Je Treffer ein `SecurityEvent` mit `actor: None`, `observed_at = now`
@@ -195,6 +192,7 @@ use semver::Version;
 use crate::advisory::{Advisory, AdvisoryFormat, Informational, parse_advisory};
 use crate::config::{AdvisoryConfig, MAX_EVENTS_PER_POLL, MAX_LOCKED_CRATES};
 use crate::fault::SourceFault;
+use crate::freshness::DatabaseFreshness;
 use crate::lockfile::{is_valid_crate_name, parse_lockfile};
 use crate::read::read_regular_file;
 
@@ -260,12 +258,6 @@ pub const MAX_DETAIL_CHARS: usize = 512;
 
 // Das Verzeichnis der crates.io-Advisories in der Datenbank.
 const CRATES_DIR: &str = "crates";
-
-// Das Git-Verzeichnis eines Checkouts relativ zur Datenbankwurzel.
-const GIT_DIR: &str = ".git";
-
-// Von jedem `git fetch`/`git pull` erneuert (relativ zu `GIT_DIR`).
-const FETCH_HEAD: &str = "FETCH_HEAD";
 
 // Glob für die Advisory-Dateien einer Crate (eine Komponente).
 const ADVISORY_FILE_GLOB: &str = "RUSTSEC-*";
@@ -367,8 +359,8 @@ impl AdvisorySensor {
         let mut counters = Counters::default();
         let lockfiles = self.read_lockfiles(scope, &mut counters);
         let matches = self.collect_matches(scope, &glob_base, &lockfiles, &mut counters);
-        let database_age = self.database_age(scope, &crates_dir, now);
-        Ok(self.build_reading(now, matches, counters, database_age))
+        let freshness = self.config.freshness_in_scope(scope, now);
+        Ok(self.build_reading(now, matches, counters, freshness))
     }
 
     // Schritt 2: jedes Lockfile einzeln lesen; je Lockfile Crate-Name →
@@ -455,13 +447,13 @@ impl AdvisorySensor {
         now: Timestamp,
         mut matches: Vec<Match>,
         mut counters: Counters,
-        database_age: Option<SignedDuration>,
+        freshness: DatabaseFreshness,
     ) -> SensorReading {
         counters.truncated_events = cap_matches(
             &mut matches,
             MAX_EVENTS_PER_POLL.min(self.config.max_advisories),
         );
-        let stale = database_age.is_none_or(|age| age >= STALE_DATABASE_AGE);
+        let stale = !matches!(freshness, DatabaseFreshness::Fresh(_));
 
         let id = self.handle.id();
         let mut events: Vec<SecurityEvent> = matches
@@ -502,7 +494,7 @@ impl AdvisorySensor {
                 TRUNCATED_EVENTS_METRIC,
                 count_value(counters.truncated_events),
             ),
-            (DATABASE_AGE_METRIC, age_value(database_age)),
+            (DATABASE_AGE_METRIC, age_value(freshness.age())),
         ]
         .into_iter()
         .map(|(metric, value)| HostSample {
@@ -514,22 +506,6 @@ impl AdvisorySensor {
         .collect();
 
         SensorReading { samples, events }
-    }
-
-    // Schritt 6: das Alter der Datenbank relativ zu `now`, nie negativ;
-    // `None`, wenn keine Änderungszeit lesbar ist.
-    fn database_age(
-        &self,
-        scope: &ReadScope,
-        crates_dir: &Path,
-        now: Timestamp,
-    ) -> Option<SignedDuration> {
-        let fetch_head = self.config.db_path.join(GIT_DIR).join(FETCH_HEAD);
-        [crates_dir, fetch_head.as_path()]
-            .into_iter()
-            .filter_map(|path| modified(scope, path))
-            .max()
-            .map(|newest| now.duration_since(newest).max(SignedDuration::ZERO))
     }
 }
 
@@ -704,14 +680,6 @@ fn check_database(scope: &ReadScope, glob_base: &str) -> Result<(), SensorError>
     } else {
         Err(SensorError::MalformedSource)
     }
-}
-
-// Die Änderungszeit eines Pfads im Lesebereich; `None`, wenn er fehlt,
-// außerhalb liegt oder keine Zeit liefert.
-fn modified(scope: &ReadScope, path: &Path) -> Option<Timestamp> {
-    let resolved = scope.resolve(path).ok()?;
-    let mtime = std::fs::metadata(resolved).ok()?.modified().ok()?;
-    Timestamp::try_from(mtime).ok()
 }
 
 // Schritt 5: hält höchstens `limit` verschiedene Treffer — die schwersten
@@ -976,7 +944,7 @@ mod tests {
         assert_eq!(event.sensor.as_str(), SENSOR_ID);
         assert_eq!(degraded_count(&reading), 0);
         assert_eq!(reading.samples.len(), 5);
-        // Die Fixture ist jünger als `now` (2023): Alter 0, nie negativ.
+        // Fixture updater and the injected clock agree.
         for metric in [
             LOCKFILE_ERRORS_METRIC,
             MALFORMED_ADVISORIES_METRIC,
@@ -1641,9 +1609,15 @@ mod tests {
         let fixture = Fixture::new()?;
         write_tokio_advisory(&fixture)?;
         let lock = fixture.write_lockfile("Cargo.lock", &[("tokio", "1.8.0", Some(CRATES_IO))])?;
-        // `crates/` zuletzt vor 30 Tagen (2 592 000 s vor `now`) geändert,
-        // kein `.git/FETCH_HEAD`.
-        set_mtime(&fixture.db().join("crates"), 1_697_408_000)?;
+        // The last successful update was 30 days before the injected clock.
+        fs::write(
+            fixture.db().join(crate::DATABASE_FRESHNESS_FILE),
+            format!(
+                "{}\n",
+                Timestamp::from_second(1_697_408_000).map_err(ctx("timestamp"))?
+            ),
+        )
+        .map_err(ctx("write retired witness"))?;
 
         let reading = sensor(&fixture, vec![lock], 16)
             .poll(now()?)
@@ -1656,12 +1630,13 @@ mod tests {
     }
 
     #[test]
-    fn test_recent_fetch_head_keeps_the_database_fresh() -> TestResult {
+    fn test_recent_fetch_head_cannot_prove_the_database_was_updated() -> TestResult {
         let fixture = Fixture::new()?;
         write_tokio_advisory(&fixture)?;
         let lock = fixture.write_lockfile("Cargo.lock", &[("tokio", "1.8.0", Some(CRATES_IO))])?;
-        // Kein neues Crate-Verzeichnis seit 30 Tagen, aber ein `git fetch`
-        // vor einer Stunde: die Datenbank ist aktuell.
+        // A fetch can succeed without updating the checkout used by Sentinel.
+        fs::remove_file(fixture.db().join(crate::DATABASE_FRESHNESS_FILE))
+            .map_err(ctx("remove update witness"))?;
         let git = fixture.db().join(".git");
         fs::create_dir_all(&git).map_err(ctx(".git anlegen"))?;
         fs::write(git.join("FETCH_HEAD"), "").map_err(ctx("FETCH_HEAD schreiben"))?;
@@ -1672,8 +1647,8 @@ mod tests {
         let reading = sensor(&fixture, vec![lock], 16)
             .poll(now()?)
             .map_err(ctx("Abruf"))?;
-        assert_eq!(degraded_count(&reading), 0);
-        assert_count(&reading, DATABASE_AGE_METRIC, 3_600.0)?;
+        assert_eq!(degraded_count(&reading), 1);
+        assert_count(&reading, DATABASE_AGE_METRIC, f64::from(u32::MAX))?;
         Ok(())
     }
 

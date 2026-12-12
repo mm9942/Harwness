@@ -14,6 +14,9 @@ rust-version.workspace = true
 # `CgroupV2Executor`, Policy-, Schlüssel- und Zustandslader. Dieses Binary macht die Bibliothek zu einem laufenden
 # Prozess (Knoten AW5-04b) — siehe `src/main.rs`-Moduldoku.
 harw-dod-warden = { path = "../harw-dod-warden" }
+# Native netfilter with exact signed-target readback. This already-reviewed
+# workspace crate has no runtime dependency beyond the pinned rustix socket.
+harw-dod-nft = { path = "../harw-dod-nft" }
 # Wire-Vokabular: `WardenRequest` (v2, `decode` lehnt v1 ab),
 # `WardenReply`/`WardenResponse`, `Denial`, `KeyRing`. `harw-dod-warden`
 # re-exportiert diese Typen selbst NICHT (siehe dessen `lib.rs`,

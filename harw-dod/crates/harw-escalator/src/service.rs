@@ -20,7 +20,7 @@ use harw_dod_warden_proto::{
 use harw_fsutil::{OpenMode, open_beneath, open_dir_at, open_dir_nofollow, same_file_at};
 use harw_types::{ApprovalActor, CgroupId, ContentDigest};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::authority::{
     ConsumedApproval, CurrentApproval, Identities, Peer, PendingApproval, parse_frozen,

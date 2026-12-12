@@ -134,6 +134,7 @@ impl HostConfig {
 
 /// Features this host implements.
 const HOST_FEATURES: &[&str] = &[
+    harw_protocol::fleet_turn::FEATURE,
     features::CLOUD_ASSISTANT_V1,
     features::CLOUD_ASSISTANT_RECALL_V1,
     features::CLOUD_ASSISTANT_MODELS_V1,
@@ -145,6 +146,7 @@ const HOST_FEATURES: &[&str] = &[
     features::EXISTING_PROJECT_ASSIGNMENT_V1,
     features::COMPACT,
     features::HISTORY,
+    features::BACKGROUND_RESULTS_V1,
     features::CHILD_FRAMES,
     features::TOOLS,
     features::GATEWAY,
@@ -170,6 +172,7 @@ const HOST_FEATURES: &[&str] = &[
     features::DOD_INBOX_V1,
     features::DOD_ANSWER_V1,
     features::DOD_ANSWER_RECEIPT_V1,
+    features::DOD_INBOX_PAGES_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
@@ -296,6 +299,7 @@ struct HostInner {
     cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
     cloud_library: std::sync::OnceLock<Arc<CloudLibrary>>,
     dod_read: std::sync::OnceLock<crate::dod_read::DodReadService>,
+    human_decision: Mutex<()>,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     revoked_devices: Mutex<HashSet<DeviceId>>,
     revoked_connections: Mutex<HashSet<ConnectionId>>,
@@ -321,6 +325,7 @@ struct HostInner {
     #[cfg(feature = "owner-creation-receipts")]
     owner_creation: std::sync::OnceLock<crate::owner_creation::InstalledOwnerCreation>,
     direct_owner_placement: std::sync::OnceLock<Arc<dyn owner_relay::DirectOwnerPlacementAuthority>>,
+    fleet_turns: std::sync::OnceLock<fleet_turn::HostedFleetTurns>,
     owner_observation_reservations: owner_relay::reservation::OwnerObservationReservations,
 }
 
@@ -412,6 +417,7 @@ impl SessionHost {
                 cloud_files: std::sync::OnceLock::new(),
                 cloud_library: std::sync::OnceLock::new(),
                 dod_read: std::sync::OnceLock::new(),
+                human_decision: Mutex::new(()),
                 slots: Mutex::new(HashMap::new()),
                 revoked_devices: Mutex::new(HashSet::new()),
                 revoked_connections: Mutex::new(HashSet::new()),
@@ -429,6 +435,7 @@ impl SessionHost {
                 #[cfg(feature = "owner-creation-receipts")]
                 owner_creation: std::sync::OnceLock::new(),
                 direct_owner_placement: std::sync::OnceLock::new(),
+                fleet_turns: std::sync::OnceLock::new(),
                 owner_observation_reservations: Default::default(),
             }),
         })
@@ -503,7 +510,9 @@ impl SessionHost {
             .map_err(|_| HostError::Protocol("User membership authority already configured".into()))
     }
 
-    /// Verify the exact enrolled recipient against the current rollover policy.
+    /// Validate the listener's authenticated candidate-probe recipient
+    /// without opening a session or issuing a domain grant.
+    #[doc(hidden)]
     pub async fn verify_rollover_recipient(
         &self,
         identity: &ClientIdentity,
@@ -615,6 +624,18 @@ impl SessionHost {
     /// A port bound to one authenticated client. The identity is fixed for
     /// the lifetime of the connection.
     pub fn connect(&self, identity: ClientIdentity) -> Result<HostConnection, HostError> {
+        self.connect_with_presence(identity, true)
+    }
+
+    pub(crate) fn connect_tool_agent(&self, identity: ClientIdentity) -> Result<HostConnection, HostError> {
+        self.connect_with_presence(identity, false)
+    }
+
+    fn connect_with_presence(
+        &self,
+        identity: ClientIdentity,
+        ordinary_presence: bool,
+    ) -> Result<HostConnection, HostError> {
         identity.validate()?;
         if self.inner.is_revoked(&identity) {
             return Err(HostError::Revoked);
@@ -628,24 +649,27 @@ impl SessionHost {
             self.inner
                 .check_agent_registration(agent, identity.tenant.as_ref())?;
         }
-        let entry = ConnEntry {
-            identity: identity.clone(),
-            label: identity.label.clone(),
-            principal: identity.principal_summary(),
-            tenant: identity.tenant.clone(),
-            device: identity.device.clone(),
-            agent: identity.agent.as_ref().map(|agent| agent.id.clone()),
-            granted: None,
-            since: jiff::Timestamp::now(),
-        };
-        self.inner
-            .connections
-            .lock()
-            .map_err(|_| HostError::Storage("connection table poisoned".into()))?
-            .insert(identity.connection, entry);
+        if ordinary_presence {
+            let entry = ConnEntry {
+                identity: identity.clone(),
+                label: identity.label.clone(),
+                principal: identity.principal_summary(),
+                tenant: identity.tenant.clone(),
+                device: identity.device.clone(),
+                agent: identity.agent.as_ref().map(|agent| agent.id.clone()),
+                granted: None,
+                since: jiff::Timestamp::now(),
+            };
+            self.inner
+                .connections
+                .lock()
+                .map_err(|_| HostError::Storage("connection table poisoned".into()))?
+                .insert(identity.connection, entry);
+        }
         Ok(HostConnection {
             host: Arc::clone(&self.inner),
             identity,
+            ordinary_presence,
             transport_admission: None,
             granted: Mutex::new(None),
             #[cfg(feature = "read-only-workspace-tools")]
@@ -679,11 +703,17 @@ impl SessionHost {
             dod_inbox_negotiated: AtomicBool::new(false),
             dod_answer_negotiated: AtomicBool::new(false),
             dod_receipt_negotiated: AtomicBool::new(false),
+            dod_pages_negotiated: AtomicBool::new(false),
             dod_read_current: None,
+            dod_policy_gate: None,
+            dod_carrier_gate: std::sync::OnceLock::new(),
+            local_dod: None,
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
             direct_owner_status: None,
             direct_owner_status_negotiated: AtomicBool::new(false),
+            fleet_turn_onion: None,
+            fleet_turn_negotiated: AtomicBool::new(false),
             fenced_direct_owner_status_negotiated: AtomicBool::new(false),
         })
     }
@@ -692,8 +722,11 @@ impl SessionHost {
     /// drop its queued inputs and cancel its in-flight tool calls (W00 §7,
     /// REV-01, R18 §7).
     pub fn revoke_device(&self, device: &DeviceId) {
-        if let Ok(mut revoked) = self.inner.revoked_devices.lock() {
-            revoked.insert(device.clone());
+        {
+            let _decision = self.inner.human_decision.lock();
+            if let Ok(mut revoked) = self.inner.revoked_devices.lock() {
+                revoked.insert(device.clone());
+            }
         }
         for connection in self
             .inner
@@ -817,6 +850,14 @@ impl SessionHost {
         self.inner.is_draining()
     }
 
+    /// Order one immediate human effect with host drain and revocation. Route
+    /// policy, carrier and any operation grant are checked by the effect's
+    /// caller. Finish preparation before entry and release the gate before
+    /// waiting for confirmation of the effect.
+    pub fn with_current_human<T>(&self, identity: &ClientIdentity, effect: impl FnOnce() -> T) -> Option<T> {
+        self.inner.with_current_human(identity, effect)
+    }
+
     /// The R18 gateway tool host.
     #[must_use]
     pub fn tool_host(&self) -> &ToolHost {
@@ -864,6 +905,23 @@ impl SessionHost {
         {
             slot_state.record.tool_agents.push(agent.to_owned());
             self.inner.save(&mut slot_state);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_agent_tool_workspace(
+        &self,
+        session: &SessionId,
+        tenant: &TenantId,
+        workspace: &harw_types::WorkspaceId,
+    ) -> Result<(), HostError> {
+        let slot = self.inner.slot(session)?;
+        let state = slot.lock()?;
+        if state.record.tenant.as_ref() != Some(tenant)
+            || state.record.workspace.as_deref() != Some(workspace.as_str())
+            || state.record.state.is_terminal()
+        {
+            return Err(HostError::NotFound);
         }
         Ok(())
     }
@@ -977,6 +1035,16 @@ fn revoked_frame(_: &SessionId) -> SessionFrame {
 }
 
 impl HostInner {
+    fn with_current_human<T>(&self, identity: &ClientIdentity, effect: impl FnOnce() -> T) -> Option<T> {
+        let _decision = self.human_decision.lock().ok()?;
+        if identity.principal.kind() != harw_types::PrincipalKind::Human
+            || identity.agent.is_some() || self.is_revoked(identity) || self.is_draining()
+        {
+            return None;
+        }
+        Some(effect())
+    }
+
     fn is_revoked(&self, identity: &ClientIdentity) -> bool {
         let device = identity.device.as_ref().is_some_and(|device| {
             self.revoked_devices
@@ -1123,8 +1191,11 @@ impl HostInner {
     }
 
     fn revoke_connection(&self, connection: ConnectionId) {
-        if let Ok(mut revoked) = self.revoked_connections.lock() {
-            revoked.insert(connection);
+        {
+            let _decision = self.human_decision.lock();
+            if let Ok(mut revoked) = self.revoked_connections.lock() {
+                revoked.insert(connection);
+            }
         }
         self.tools
             .cancel_connection(connection, "connection revoked");
@@ -1136,9 +1207,9 @@ impl HostInner {
 
     fn drain(&self, retry_after_ms: u64) {
         {
+            let _decision = self.human_decision.lock();
             let _effect = self.owner_epoch_effect.lock();
-            self.draining
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.draining.store(true, Ordering::SeqCst);
         }
         if let Some(assistant) = self.cloud_assistant.get() {
             assistant.cancel_all();
@@ -1804,11 +1875,20 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
     // The driver's state now reflects the transcript up to here (head check
     // before the next leased turn).
     state.driver_head = Some(state.durable_head);
+    let outcome = if state.record.state.is_terminal() && matches!(outcome, TurnOutcome::AwaitingApproval) {
+        &TurnOutcome::Interrupted
+    } else {
+        outcome
+    };
     match outcome {
         TurnOutcome::AwaitingApproval if !state.record.state.is_terminal() => {
             // The lease stays through the approval pause (plan §3.5).
             state.parked = true;
             state.set_state(HostedState::WaitingForApproval);
+            if let Some(request) = state.driver_approval.clone() {
+                state.publish(&slot.id, SessionFrame::ApprovalRequested(request.clone()));
+                state.approval_deadline = Some(schedule_approval_deadline(host, slot, request));
+            }
             host.save(&mut state);
             if let Some(request) = state.driver_approval.clone() {
                 state.publish(&slot.id, SessionFrame::ApprovalRequested(request.clone()));
@@ -2018,6 +2098,7 @@ impl Drop for UnpublishedCreation<'_> {
 /// [`ToolPort`] and [`GatewayPort`]) bound to an identity.
 pub struct HostConnection {
     host: Arc<HostInner>,
+    ordinary_presence: bool,
     identity: ClientIdentity,
     transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     granted: Mutex<Option<ClientCaps>>,
@@ -2058,12 +2139,18 @@ pub struct HostConnection {
     dod_inbox_negotiated: AtomicBool,
     dod_answer_negotiated: AtomicBool,
     dod_receipt_negotiated: AtomicBool,
+    dod_pages_negotiated: AtomicBool,
     dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    dod_policy_gate: Option<crate::dod_read::DodDecisionGate>,
+    dod_carrier_gate: std::sync::OnceLock<crate::dod_read::DodDecisionGate>,
+    local_dod: Option<Arc<crate::dod_read::LocalDodService>>,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
     direct_owner_status: Option<owner_relay::DirectOwnerStatus>,
     direct_owner_status_negotiated: AtomicBool,
     fenced_direct_owner_status_negotiated: AtomicBool,
+    fleet_turn_onion: Option<String>,
+    fleet_turn_negotiated: AtomicBool,
 }
 
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
@@ -2075,6 +2162,9 @@ struct FilesSession {
 
 impl Drop for HostConnection {
     fn drop(&mut self) {
+        if !self.ordinary_presence {
+            return;
+        }
         if let Ok(mut connections) = self.host.connections.lock() {
             connections.remove(&self.identity.connection);
         }
@@ -2129,6 +2219,20 @@ impl HostConnection {
             self.workspace_tool_transport_retired.store(true, Ordering::Release);
             self.host.tools.cancel_connection(self.identity.connection, "workspace tool transport retired");
         }
+    }
+
+    /// Tie new request effects to the exact trusted listener connection.
+    /// Existing accepted work continues under its domain owner's authority.
+    #[doc(hidden)]
+    pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.transport_admission = Some(current);
+    }
+
+    fn require_transport_admission(&self) -> Result<(), HostError> {
+        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
+            return Err(HostError::Busy("listener is draining".into()));
+        }
+        Ok(())
     }
 
     /// Caps granted at hello; hello is required before anything else.
@@ -2230,22 +2334,72 @@ impl HostConnection {
         &mut self,
         _ingress: &harw_onion::AcceptedOnionIngress,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
+        policy_gate: crate::dod_read::DodDecisionGate,
     ) -> bool {
-        if !self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity)) || !current() {
+        if !self.host.dod_read.get().is_some_and(|service| service.grant.admits(&self.identity))
+            || !current()
+        {
             return false;
         }
         self.dod_read_current = Some(current);
+        self.dod_policy_gate = Some(policy_gate);
         true
     }
 
-    fn dod_read_admitted(&self) -> bool {
-        self.host.dod_read.get().is_some_and(|s| s.grant.admits(&self.identity))
-            && self.dod_read_current.as_ref().is_some_and(|current| current())
+    /// Bind the actual upgraded carrier's ordered retirement gate.
+    pub fn bind_dod_carrier(&self, gate: crate::dod_read::DodDecisionGate) {
+        let _ = self.dod_carrier_gate.set(gate);
+    }
+
+    /// Bind the independently configured protection of this accepted Unix stream.
+    /// The caller must be the Unix listener that supplied the kernel peer identity.
+    pub fn bind_unix_dod(&mut self, service: Arc<crate::dod_read::LocalDodService>) {
+        if service.admits(&self.identity) {
+            self.local_dod = Some(service);
+        }
+    }
+
+    fn dod_read_service(&self) -> Option<crate::dod_read::AdmittedDodService<'_>> {
+        use crate::dod_read::AdmittedDodService;
+        if let Some(service) = &self.local_dod {
+            return service.admits(&self.identity).then_some(AdmittedDodService::Unix(service));
+        }
+        let service = self.host.dod_read.get()?;
+        (service.grant.admits(&self.identity)
+            && self.dod_read_current.as_ref().is_some_and(|current| current()))
+            .then_some(AdmittedDodService::Onion(service))
+    }
+
+    fn dod_feature(&self, feature: &str, requested: &[String], wire_minor: u32, observe: bool) -> bool {
+        if wire_minor < harw_protocol::dod::WIRE_MINOR || !observe {
+            return false;
+        }
+        let Some(service) = self.dod_read_service() else { return false; };
+        if feature == features::DOD_READ_V1 { return true; }
+        if !requested.iter().any(|name| name == features::DOD_READ_V1) { return false; }
+        if matches!(feature, features::DOD_FEED_V1 | features::DOD_VERDICTS_V1) { return true; }
+        // Hello describes the mounted authority. Source freshness changes
+        // during a connection and is evaluated by the owner for each answer.
+        if !service.inbox_mounted() { return false; }
+        if feature == features::DOD_INBOX_V1 { return true; }
+        if !requested.iter().any(|name| name == features::DOD_INBOX_V1) { return false; }
+        match feature {
+            features::DOD_INBOX_PAGES_V1 => true,
+            features::DOD_ANSWER_V1 => service.answer(&self.identity).is_some(),
+            features::DOD_ANSWER_RECEIPT_V1 => {
+                requested.iter().any(|name| name == features::DOD_ANSWER_V1)
+                    && matches!(service, crate::dod_read::AdmittedDodService::Onion(service)
+                        if service.answer.as_ref().is_some_and(|answer| {
+                            answer.receipt.is_some() && answer.grant.admits(&self.identity)
+                        }))
+            }
+            _ => false,
+        }
     }
 
     fn dod_answer_authority(&self) -> Result<(&crate::dod_read::DodAnswerService, crate::dod_read::DodAuthority), PortError> {
         let caps = self.granted()?;
-        if !caps.observe || !self.dod_read_admitted()
+        if !caps.observe || self.dod_read_service().is_none()
             || !self.dod_read_negotiated.load(Ordering::Acquire)
             || !self.dod_inbox_negotiated.load(Ordering::Acquire)
             || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
@@ -2288,20 +2442,6 @@ impl HostConnection {
         self.files_session = Some(FilesSession {
             session: Arc::new(tokio::sync::Mutex::new(session)), enrolled,
         });
-    }
-
-    /// Tie new request effects to the exact trusted listener connection.
-    /// Existing accepted work continues under its domain owner's authority.
-    #[doc(hidden)]
-    pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
-        self.transport_admission = Some(current);
-    }
-
-    fn require_transport_admission(&self) -> Result<(), HostError> {
-        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
-            return Err(HostError::Busy("listener is draining".into()));
-        }
-        Ok(())
     }
 
     fn cloud_files_admitted(&self) -> bool {
@@ -2406,7 +2546,8 @@ impl HostConnection {
             .map_or(ceiling, |requested| requested.intersect(ceiling))
             .for_wire_minor(wire_minor);
         *granted = Some(caps);
-        if let Ok(mut connections) = self.host.connections.lock()
+        if self.ordinary_presence
+            && let Ok(mut connections) = self.host.connections.lock()
             && let Some(entry) = connections.get_mut(&self.identity.connection)
         {
             entry.granted = Some(caps);
@@ -2425,6 +2566,8 @@ impl HostConnection {
             .filter(|feature| HOST_FEATURES.contains(&feature.as_str()))
             .filter(|feature| {
                 match feature.as_str() {
+                    harw_protocol::fleet_turn::FEATURE => caps.observe && caps.steer
+                        && self.supports_fleet_turn(),
                     features::EXISTING_PROJECT_ASSIGNMENT_V1 => wire_minor >= PROJECTS_WIRE_MINOR
                         && caps.observe && caps.steer && self.identity.agent.is_none()
                         && params.features.iter().any(|name| name == features::PROJECTS)
@@ -2463,6 +2606,7 @@ impl HostConnection {
                         && self.host.user_memberships.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
                         && params.features.iter().any(|name| name == features::CLOUD_ASSISTANT_V1),
+                    features::BACKGROUND_RESULTS_V1 => caps.observe,
                     features::SESSION_FILES_V1 => caps.observe && self.identity.agent.is_none(),
                     features::SESSION_MEDIA_PREVIEW_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && caps.observe && self.identity.agent.is_none()
@@ -2490,24 +2634,10 @@ impl HostConnection {
                         && caps.observe && self.host.direct_owner_placement.get().is_none()
                         && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::is_live)
                         && self.host.user_memberships.get().is_some(),
-                    features::DOD_READ_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
-                        && caps.observe && self.dod_read_admitted(),
-                    features::DOD_VERDICTS_V1 | features::DOD_FEED_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
-                        && caps.observe && self.dod_read_admitted()
-                        && params.features.iter().any(|name| name == features::DOD_READ_V1),
-                    features::DOD_INBOX_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
-                        && caps.observe && self.dod_read_admitted()
-                        && self.host.dod_read.get().is_some_and(|service| service.inbox)
-                        && params.features.iter().any(|name| name == features::DOD_READ_V1),
-                    features::DOD_ANSWER_V1 | features::DOD_ANSWER_RECEIPT_V1 => wire_minor >= harw_protocol::dod::WIRE_MINOR
-                        && caps.observe && self.dod_read_admitted()
-                        && self.host.dod_read.get().and_then(|service| service.answer.as_ref())
-                            .is_some_and(|service| service.grant.admits(&self.identity)
-                                && (feature.as_str() == features::DOD_ANSWER_V1
-                                    || (service.receipt.is_some()
-                                        && params.features.iter().any(|name| name == features::DOD_ANSWER_V1))))
-                        && params.features.iter().any(|name| name == features::DOD_READ_V1)
-                        && params.features.iter().any(|name| name == features::DOD_INBOX_V1),
+                    features::DOD_READ_V1 | features::DOD_VERDICTS_V1 | features::DOD_FEED_V1
+                    | features::DOD_INBOX_V1 | features::DOD_INBOX_PAGES_V1 | features::DOD_ANSWER_V1
+                    | features::DOD_ANSWER_RECEIPT_V1 =>
+                        self.dod_feature(feature.as_str(), &params.features, wire_minor, caps.observe),
                     features::CLOUD_FILES_V1 => wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
                         && self.cloud_files_admitted(),
                     features::CLOUD_LIBRARY_V1 => wire_minor >= CLOUD_LIBRARY_WIRE_MINOR
@@ -2601,6 +2731,8 @@ impl HostConnection {
             .any(|feature| feature == features::DOD_FEED_V1), Ordering::Release);
         self.dod_inbox_negotiated.store(granted_features.iter()
             .any(|feature| feature == features::DOD_INBOX_V1), Ordering::Release);
+        self.dod_pages_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_INBOX_PAGES_V1), Ordering::Release);
         self.dod_answer_negotiated.store(granted_features.iter()
             .any(|feature| feature == features::DOD_ANSWER_V1), Ordering::Release);
         self.dod_receipt_negotiated.store(granted_features.iter()
@@ -2619,6 +2751,10 @@ impl HostConnection {
         );
         self.direct_owner_status_negotiated.store(
             granted_features.iter().any(|feature| feature == features::DIRECT_OWNER_STATUS_V1),
+            Ordering::Release,
+        );
+        self.fleet_turn_negotiated.store(
+            granted_features.iter().any(|feature| feature == harw_protocol::fleet_turn::FEATURE),
             Ordering::Release,
         );
         self.manage.store(manage, Ordering::SeqCst);
@@ -4289,7 +4425,11 @@ impl HostConnection {
         }
         let mut effective = self.identity.clone();
         effective.agent = live.as_ref().map(|state| state.principal.clone());
-        let known = tool.map(|name| (name, self.host.tools.serves(name)));
+        let standalone = !self.ordinary_presence;
+        if live.as_ref().is_some_and(|state| state.standalone_lease != standalone) {
+            return Err(HostError::NotFound);
+        }
+        let known = tool.map(|name| (name, self.host.tools.serves_on_route(name, standalone)));
         let principal = admit_tool_call(&effective, granted, tenant.as_ref(), known)?.clone();
         // Step 6: revocation of the connection, device or agent principal.
         if live.as_ref().is_some_and(|state| state.revoked) || self.host.is_revoked(&self.identity)
@@ -4307,13 +4447,24 @@ impl HostConnection {
     fn list_tools_sync(&self, params: &ToolListParams) -> Result<ToolListResult, HostError> {
         let admission = self.tool_admission(&params.session_id, None)?;
         Ok(ToolListResult {
-            tools: self.host.tools.descriptors_for(&admission.principal.tools),
+            tools: self.host.tools.descriptors_on_route(
+                &admission.principal.tools,
+                !self.ordinary_presence,
+            ),
         })
     }
 
     async fn call_tool_inner(
         &self,
         params: ToolCallParams,
+    ) -> Result<ToolCallResultFrame, HostError> {
+        self.call_tool_with_authority(params, None).await
+    }
+
+    pub(crate) async fn call_tool_with_authority(
+        &self,
+        params: ToolCallParams,
+        authority: Option<crate::tool_host::StandaloneToolAuthority>,
     ) -> Result<ToolCallResultFrame, HostError> {
         let admission = self.tool_admission(&params.session_id, Some(&params.tool_name))?;
         // Step 7.
@@ -4345,10 +4496,22 @@ impl HostConnection {
         if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
+        if let Some(authority) = authority {
+            if !authority.is_current() {
+                return Err(HostError::Revoked);
+            }
+            return Ok(self.host.tools.run(call, None, Some(authority)).await);
+        }
         let events = SlotEvents {
             slot: admission.slot,
         };
-        Ok(self.host.tools.run(call, &events).await)
+        Ok(self.host.tools.run(call, Some(&events), None).await)
+    }
+
+    pub(crate) fn cancel_scoped_tool(&self, params: &ToolCancelParams) -> Result<(), HostError> {
+        self.tool_admission(&params.session_id, None)?;
+        self.host.tools.cancel_scoped_call(&params.session_id, &params.call_id, self.identity.connection);
+        Ok(())
     }
 
     fn cancel_tool_sync(&self, params: &ToolCancelParams) -> Result<(), HostError> {
@@ -4521,6 +4684,8 @@ impl HostConnection {
     ) -> Result<GatewayListenerInfo, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
         self.require_unscoped()?;
+        let _decision = self.host.human_decision.lock()
+            .map_err(|_| HostError::Storage("human authority gate unavailable".into()))?;
         self.host.listeners.set_enabled(&params.name, params.enabled)
     }
 
@@ -4528,8 +4693,8 @@ impl HostConnection {
     /// the caller's tenant (a foreign agent reads as `NotFound`).
     fn tool_rights_target(&self, params: &GatewayToolRightsParams) -> Result<ToolGrant, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
-        let tenant = self.host.tools.agents().tenant_of(&params.agent)?;
-        if !tenant_admits(self.caller_tenant(), tenant.as_ref()) {
+        let agent = self.host.tools.agents().state(&params.agent)?;
+        if agent.standalone_lease || !tenant_admits(self.caller_tenant(), agent.tenant.as_ref()) {
             return Err(HostError::NotFound);
         }
         Ok(ToolGrant::from_names(params.tools.iter()))
@@ -4966,9 +5131,10 @@ impl SessionPort for HostConnection {
         Box::pin(async move {
             let caps = self.granted()?;
             if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
-                || !self.dod_read_admitted() || self.host.is_draining() {
+                || self.host.is_draining() {
                 return Err(PortError::Denied("DoD read unavailable".into()));
             }
+            let service = self.dod_read_service().ok_or_else(|| PortError::Denied("DoD read unavailable".into()))?;
             request.validate()?;
             if request.include_inbox && !self.dod_inbox_negotiated.load(Ordering::Acquire) {
                 return Err(PortError::Denied("DoD inbox not negotiated".into()));
@@ -4982,17 +5148,39 @@ impl SessionPort for HostConnection {
             // Fixed global limit; no unbounded blocking workers on slow exports.
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
             let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD read busy".into()))?;
-            let service = self.host.dod_read.get().ok_or(PortError::NotFound)?;
-            let read = Arc::clone(&service.read);
-            let snapshot = tokio::task::spawn_blocking(move || {
+            let question_paging = self.dod_pages_negotiated.load(Ordering::Acquire);
+            if !question_paging && (request.question_after.is_some() || request.receipt_request_id.is_some()) {
+                return Err(PortError::Denied("DoD inbox paging not negotiated".into()));
+            }
+            let actor = service.answer(&self.identity).map(|(_, actor)| actor);
+            let answer_scope = if question_paging && self.dod_answer_negotiated.load(Ordering::Acquire) {
+                actor.clone()
+            } else {
+                None
+            };
+            if request.receipt_request_id.is_some() && answer_scope.is_none() {
+                return Err(PortError::Denied("DoD receipt read unavailable".into()));
+            }
+            let options = crate::dod_read::DodReadOptions {
+                question_paging, actor,
+            };
+            let expected_receipt = request.receipt_request_id.clone();
+            let read = Arc::clone(service.read());
+            let mut snapshot = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                read(request)
+                read(request, options)
             }).await.map_err(|_| PortError::Busy("DoD read failed".into()))??;
             self.granted()?;
-            if !self.dod_read_admitted() || self.host.is_draining() {
+            if self.dod_read_service().is_none() || self.host.is_draining() {
                 return Err(PortError::Denied("DoD read no longer admitted".into()));
             }
+            if let Some(inbox) = &mut snapshot.inbox { inbox.answer_scope = answer_scope; }
             snapshot.validate()?;
+            if snapshot.inbox.as_ref().and_then(|inbox| inbox.receipt.as_ref())
+                .is_some_and(|receipt| expected_receipt.as_deref() != Some(receipt.request.request_id.as_str()))
+            {
+                return Err(PortError::Protocol("DoD receipt query mismatch".into()));
+            }
             Ok(snapshot)
         })
     }
@@ -5000,19 +5188,70 @@ impl SessionPort for HostConnection {
     fn dod_answer(&self, request: harw_protocol::dod::AnswerRequest)
         -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
         Box::pin(async move {
-            let (service, current) = self.dod_answer_authority()?;
+            let caps = self.granted()?;
+            if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
+                || !self.dod_inbox_negotiated.load(Ordering::Acquire)
+                || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
+                return Err(PortError::Denied("DoD answer unavailable".into()));
+            }
             request.validate()?;
             static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
             let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD answer busy".into()))?;
-            let actor = service.grant.answer_actor();
-            let answer = Arc::clone(&service.answer);
-            let check = Arc::clone(&current);
+            let (answer, actor) = self.dod_read_service()
+                .and_then(|service| service.answer(&self.identity).map(|(answer, actor)| (Arc::clone(answer), actor)))
+                .ok_or_else(|| PortError::Denied("DoD answer unavailable".into()))?;
+            let unix = self.local_dod.clone();
+            let onion = self.dod_read_current.clone();
+            let host = Arc::clone(&self.host);
+            let identity = self.identity.clone();
+            let decision_identity = identity.clone();
+            let current_host = Arc::clone(&host);
+            let current_identity = identity.clone();
+            let local = unix.is_some();
+            let permits = Arc::new(move || {
+                if let Some(service) = &unix {
+                    return service.admits(&identity);
+                }
+                current_host.dod_read.get().is_some_and(|service| {
+                    service.grant.admits(&identity)
+                        && service.answer.as_ref().is_some_and(|answer| answer.grant.admits(&identity))
+                })
+            });
+            let check = Arc::clone(&permits);
+            let current_host = Arc::clone(&host);
+            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                !current_host.is_draining() && !current_host.is_revoked(&current_identity)
+                    && check() && (local || onion.as_ref().is_some_and(|current| current()))
+            });
+            let carrier = self.dod_carrier_gate.get().cloned();
+            let policy = self.dod_policy_gate.clone();
+            let authority = crate::dod_read::DodAnswerAuthority::new(Arc::clone(&current), Arc::new(move |write| {
+                // Lock order: in-process authority, carrier retirement,
+                // connection, node policy, managed publication, then exact listener registration.
+                // No remote prepare, apply or journal fsync under these guards.
+                let carrier = carrier.as_ref().ok_or(PortError::Revoked)?;
+                host.with_current_human(&decision_identity, || {
+                    if !permits() {
+                        return Err(PortError::Revoked);
+                    }
+                    if local {
+                        carrier(write)
+                    } else {
+                        let policy = policy.as_ref().ok_or(PortError::Revoked)?;
+                        carrier(&mut || policy(write))
+                    }
+                }).ok_or(PortError::Revoked)?
+            }));
+            let worker_authority = authority.clone();
             let expected = request.clone();
             let receipt = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                answer(&actor, request, check)
+                answer(&actor, request, worker_authority)
             }).await.map_err(|_| PortError::Busy("DoD answer outcome unknown".into()))??;
-            if !current() { return Err(PortError::Revoked); }
+            if !authority.committed() && !current() {
+                self.granted()?;
+                return Err(PortError::Denied("DoD answer admission changed".into()));
+            }
             receipt.validate()?;
             if receipt.request != expected { return Err(PortError::Protocol("DoD receipt mismatch".into())); }
             Ok(receipt)
@@ -5283,6 +5522,19 @@ impl SessionPort for HostConnection {
             }
             .map_err_port(),
         )
+    }
+
+    fn submit_fleet_turn(
+        &self,
+        params: harw_protocol::fleet_turn::FleetTurnRequest,
+    ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
+        Box::pin(async move { self.submit_fleet_turn_for(params).await.map_err(PortError::from) })
+    }
+
+    fn fleet_turn_receipt(
+        &self, prior: harw_protocol::fleet_turn::FleetTurnReceiptRef,
+    ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
+        Box::pin(async move { self.read_fleet_turn_receipt(prior).await.map_err(PortError::from) })
     }
 
     fn interrupt(&self, params: InterruptParams) -> PortFuture<'_, ()> {
@@ -5557,12 +5809,51 @@ mod manual_cloud_work;
 mod media_preview;
 mod session_files;
 mod owner_relay;
+mod fleet_turn;
+pub use fleet_turn::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
 pub use owner_relay::{
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, OwnerObservationScope,
     OwnerObservationStatus, OwnerProcessPin,
 };
 mod archived_import;
 mod auto_title;
+
+impl SessionHost {
+    /// Install one explicitly scoped read provider; never grants execution.
+    pub fn install_dod_read(&self, grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider) -> Result<(), HostError> {
+        self.install_dod_owner(grant, read, false, None)
+    }
+
+    /// Optional inbox and independent answer grant. Read-only and older
+    /// clients remain unchanged. A different identity needs its own read
+    /// grant; one startup grant cannot silently widen to another tenant.
+    pub fn install_dod_owner(&self, grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider, inbox_mounted: bool,
+        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>) -> Result<(), HostError> {
+        self.install_dod_owner_with_receipts(grant, read, inbox_mounted, answer, None)
+    }
+
+    /// Install read-only recovery under the exact answer grant.
+    pub fn install_dod_owner_with_receipts(
+        &self,
+        grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider,
+        inbox_mounted: bool,
+        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>,
+        receipt: Option<crate::dod_read::DodReceiptProvider>,
+    ) -> Result<(), HostError> {
+        if receipt.is_some() && answer.is_none() {
+            return Err(HostError::Denied("DoD receipt requires the exact answer grant".into()));
+        }
+        if answer.as_ref().is_some_and(|(other, _)| !inbox_mounted || other != &grant) {
+            return Err(HostError::Denied("DoD answer grant does not match read identity".into()));
+        }
+        let answer = answer.map(|(grant, answer)| crate::dod_read::DodAnswerService { grant, answer, receipt });
+        self.inner.dod_read.set(crate::dod_read::DodReadService { grant, read, inbox_mounted, answer })
+            .map_err(|_| HostError::Denied("DoD read already installed".into()))
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -6390,38 +6681,5 @@ mod share_tests {
         assert_eq!(files_below(fx.state.path())?, before);
         assert!(files_below(fx.profile.path())?.is_empty());
         Ok(())
-    }
-}
-
-impl SessionHost {
-    /// Install one explicitly scoped read provider; never grants execution.
-    pub fn install_dod_read(&self, grant: crate::dod_read::DodReadGrant,
-        read: crate::dod_read::DodReadProvider) -> Result<(), HostError> {
-        self.install_dod_owner(grant, read, false, None)
-    }
-
-    /// Optional inbox and independent answer grant. Read-only and older
-    /// clients remain unchanged. A different identity needs its own read
-    /// grant; one startup grant cannot silently widen to another tenant.
-    pub fn install_dod_owner(&self, grant: crate::dod_read::DodReadGrant,
-        read: crate::dod_read::DodReadProvider, inbox: bool,
-        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>) -> Result<(), HostError> {
-        self.install_dod_owner_with_receipts(grant, read, inbox, answer, None)
-    }
-
-    /// Add read-only recovery under the same exact answer grant.
-    pub fn install_dod_owner_with_receipts(&self, grant: crate::dod_read::DodReadGrant,
-        read: crate::dod_read::DodReadProvider, inbox: bool,
-        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>,
-        receipt: Option<crate::dod_read::DodReceiptProvider>) -> Result<(), HostError> {
-        if answer.as_ref().is_some_and(|(other, _)| !inbox || other != &grant) {
-            return Err(HostError::Denied("DoD answer grant does not match read identity".into()));
-        }
-        if receipt.is_some() && answer.is_none() {
-            return Err(HostError::Denied("DoD receipt requires the exact answer grant".into()));
-        }
-        let answer = answer.map(|(grant, answer)| crate::dod_read::DodAnswerService { grant, answer, receipt });
-        self.inner.dod_read.set(crate::dod_read::DodReadService { grant, read, inbox, answer })
-            .map_err(|_| HostError::Denied("DoD read already installed".into()))
     }
 }

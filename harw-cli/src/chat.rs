@@ -328,23 +328,30 @@ pub fn run_chat(
                 }),
                 fixed_agent: None,
             };
-            if config.harness.tools.plan.enabled
+            let sources = harw_tui::TuiClientSources::default();
+            #[cfg(all(unix, feature = "onion-terminal-client"))]
+            let sources = sources.with_terminals(Arc::new(
+                crate::terminal_cmd::WorkspaceSources::new(home.clone()),
+            ));
+            #[cfg(all(unix, feature = "onion-operator-command-client"))]
+            let sources = sources.with_operator_commands(Arc::new(
+                crate::operator_command_cmd::WorkspaceSources::new(home.clone()),
+            ));
+            let sources = if config.harness.tools.plan.enabled
                 && config.harness.tools.plan.persist
-                && assembly
-                    .sandbox()
-                    .permissions()
-                    .contains(harw_authority::Permission::ExecuteProcess)
+                && assembly.sandbox().permissions().contains(harw_authority::Permission::ExecuteProcess)
             {
                 let launcher = crate::chat_work_driver::launcher(
                     &home,
                     harw_home::active_profile_name(&home),
                     assembly.sandbox().workspace().canonical_root(),
                 );
-                harw_tui::run_tui_with_work_driver(assembly, options, launcher)
+                sources.with_work_driver(launcher)
             } else {
-                harw_tui::run_tui(assembly, options)
-            }
-            .map_err(|error| error.to_string())
+                sources
+            };
+            harw_tui::run_tui_with_sources(assembly, options, sources)
+                .map_err(|error| error.to_string())
         }
     }
 }

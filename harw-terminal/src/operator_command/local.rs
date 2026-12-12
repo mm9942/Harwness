@@ -15,7 +15,7 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 
-use crate::{local, state};
+use crate::{ExecutionScope, local, state};
 
 pub(crate) const MAGIC: &[u8; 3] = b"HC2";
 pub(crate) const PROBE: u8 = b'P';
@@ -59,16 +59,16 @@ pub(crate) struct Prepared {
     socket: UnixStream,
 }
 
-fn connect(path: &Path, uid: u32, op: u8, profile: &[u8; 32]) -> io::Result<UnixStream> {
-    let mut socket = local::connect(path, uid)?;
+fn connect(path: &Path, uid: u32, scope: ExecutionScope, op: u8, profile: &[u8; 32]) -> io::Result<UnixStream> {
+    let mut socket = local::connect(path, uid, scope)?;
     socket.write_all(MAGIC)?;
     socket.write_all(&[op])?;
     socket.write_all(profile)?;
     Ok(socket)
 }
 
-pub(crate) fn probe(path: &Path, uid: u32, profile: &[u8; 32]) -> io::Result<[u8; 32]> {
-    let mut socket = connect(path, uid, PROBE, profile)?;
+pub(crate) fn probe(path: &Path, uid: u32, scope: ExecutionScope, profile: &[u8; 32]) -> io::Result<[u8; 32]> {
+    let mut socket = connect(path, uid, scope, PROBE, profile)?;
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     local::receive_ready(&mut socket)?;
     let mut custody = [0; 32];
@@ -79,11 +79,12 @@ pub(crate) fn probe(path: &Path, uid: u32, profile: &[u8; 32]) -> io::Result<[u8
 pub(crate) fn recovered(
     path: &Path,
     uid: u32,
+    scope: ExecutionScope,
     profile: &[u8; 32],
     custody: &[u8; 32],
     id: &str,
 ) -> io::Result<()> {
-    let mut socket = connect(path, uid, RECOVER, profile)?;
+    let mut socket = connect(path, uid, scope, RECOVER, profile)?;
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     socket.write_all(custody)?;
     socket.write_all(id.as_bytes())?;
@@ -94,10 +95,11 @@ impl Prepared {
     pub(crate) fn open(
         path: &Path,
         uid: u32,
+        scope: ExecutionScope,
         profile: &[u8; 32],
         custody: &[u8; 32],
     ) -> io::Result<Self> {
-        let mut socket = connect(path, uid, PREPARE, profile)?;
+        let mut socket = connect(path, uid, scope, PREPARE, profile)?;
         socket.write_all(custody)?;
         let (_, id) = local::receive_prepared(&mut socket)?;
         if !state::valid_id(&id) {
@@ -185,6 +187,25 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    #[cfg(test)]
+    pub(super) fn completion_fixture() -> io::Result<(Self, UnixStream)> {
+        let (socket, peer) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        let (stdout, stdout_writer) = io::pipe()?;
+        let (stderr, stderr_writer) = io::pipe()?;
+        drop((stdout_writer, stderr_writer));
+        Ok((
+            Self {
+                socket,
+                stdout: OwnedFd::from(stdout).into(),
+                stderr: OwnedFd::from(stderr).into(),
+                status: [0; 6],
+                received: 0,
+            },
+            peer,
+        ))
+    }
+
     pub(crate) fn stop(&self) -> io::Result<()> {
         match rustix::net::send(
             &self.socket,
@@ -302,4 +323,57 @@ fn receive_pipes(socket: &UnixStream) -> io::Result<(File, File)> {
         return Err(invalid());
     }
     Ok((stdout.into(), stderr.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::fcntl_setfl;
+
+    #[test]
+    fn timed_out_exit_keeps_the_launcher_reason_and_process_signal() -> io::Result<()> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let (stdout, _out_writer) = io::pipe()?;
+        let (stderr, _err_writer) = io::pipe()?;
+        let mut lease = Lease {
+            socket: receiver,
+            stdout: OwnedFd::from(stdout).into(),
+            stderr: OwnedFd::from(stderr).into(),
+            status: [0; 6],
+            received: 0,
+        };
+        let signal = ExitOutcome::Signaled {
+            signal: 9,
+            core_dumped: false,
+        };
+        send_completion(&sender, CompletionCause::TimedOut, signal.clone())?;
+        let completion = lease.outcome()?.expect("complete six-byte exit frame");
+        assert_eq!(completion.cause, CompletionCause::TimedOut);
+        assert_eq!(completion.outcome, signal);
+        Ok(())
+    }
+
+    #[test]
+    fn descriptor_handoff_preserves_separate_streams_and_refuses_aliases() -> io::Result<()> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let (stdout, mut out_writer) = io::pipe()?;
+        let (stderr, mut err_writer) = io::pipe()?;
+        let stdout = OwnedFd::from(stdout);
+        let stderr = OwnedFd::from(stderr);
+        for read in [&stdout, &stderr] {
+            fcntl_setfl(read, fcntl_getfl(read)? | OFlags::NONBLOCK)?;
+        }
+        send_pipes(&sender, &stdout, &stderr)?;
+        let (mut out, mut err) = receive_pipes(&receiver)?;
+        out_writer.write_all(b"out")?;
+        err_writer.write_all(b"err")?;
+        let mut block = [0; 3];
+        out.read_exact(&mut block)?;
+        assert_eq!(&block, b"out");
+        err.read_exact(&mut block)?;
+        assert_eq!(&block, b"err");
+        send_pipes(&sender, &stdout, &stdout)?;
+        assert!(receive_pipes(&receiver).is_err());
+        Ok(())
+    }
 }

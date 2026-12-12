@@ -117,6 +117,7 @@
 mod batch;
 pub mod error;
 mod netlink;
+mod readback;
 mod reply;
 mod rule;
 mod rule_readback;

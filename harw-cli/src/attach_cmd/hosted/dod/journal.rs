@@ -16,17 +16,12 @@ use harwness_sdk::DodRecovery;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::super::receipts::Caller;
+
 const DIR: &str = "hosted-dod-receipts";
 const FILE: &str = "pending.json";
 const MAX_ENTRIES: usize = 32;
 const MAX_BYTES: u64 = 64 * 1024;
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Caller {
-    pub(super) node: String,
-    pub(super) key_fingerprint: String,
-}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

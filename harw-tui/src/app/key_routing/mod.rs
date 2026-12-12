@@ -72,6 +72,12 @@ pub(super) fn handle_overlay_key(app: &mut ChatApp, key: KeyEvent, bus: &HarwEve
                 bus.send(HarwEvent::Command(command));
             }
         },
+        #[cfg(feature = "onion-dod")]
+        Some(Overlay::HostedDod(_)) => {}
+        #[cfg(feature = "onion-cloud-files")]
+        Some(Overlay::HostedFiles(_)) => {}
+        #[cfg(all(unix, feature = "onion-fleet"))]
+        Some(Overlay::HostedFleet(_)) => {}
         Some(Overlay::View(view)) => {
             let outcome = view.on_key(key);
             apply_overlay_outcome(app, outcome, bus);
@@ -697,7 +703,7 @@ pub(super) fn scroll_and_composer_key(app: &mut ChatApp, key: KeyEvent, bus: &Ha
     // plan (Plan Schritt 5). Nur außerhalb eines offenen `/command`-Popups:
     // sonst hätte dieselbe Taste zwei Bedeutungen (Popup-Navigation vs.
     // Moduszyklus).
-    if action == Some(KeyAction::CyclePermissionMode) && !app.has_popup() {
+    if action == Some(KeyAction::CyclePermissionMode) && !app.has_popup() && app.sandbox.is_some() {
         // `handle_key` läuft ausschließlich außerhalb eines laufenden Turns
         // (während eines Turns übernimmt `handle_busy_event`) — der Wechsel
         // wirkt hier also sofort, nicht vorgemerkt.
@@ -783,6 +789,10 @@ pub(super) fn scroll_and_composer_key(app: &mut ChatApp, key: KeyEvent, bus: &Ha
         // werden". Der Composer wird deshalb nur in den akzeptierten
         // Zweigen (Quit/Ignore/Chat/Command) geleert.
         let line = app.input.submission_text();
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        if route_pinned_command(app, &line) {
+            return true;
+        }
         match classify_line(&line) {
             LineAction::Quit => {
                 app.input.clear();
@@ -903,6 +913,10 @@ pub(super) fn scroll_and_composer_key(app: &mut ChatApp, key: KeyEvent, bus: &Ha
         }
         match action {
             InputAction::Submit(text) => {
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                if route_pinned_command(app, &text) {
+                    return true;
+                }
                 // InputEditor hat den Puffer bereits geleert.
                 app.remember_input(&text);
                 app.scroll.force_follow();

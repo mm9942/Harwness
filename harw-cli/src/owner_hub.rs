@@ -5,7 +5,7 @@
 //! traffic, owner assignment, discovery or fallback is provided.
 //! Independent deployment authority must provision state and trust pins.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -40,8 +40,6 @@ use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, PEERS_FILE, deco
 
 #[cfg(feature = "owner-placement-hub-onion")]
 pub(crate) mod observer_floor;
-#[cfg(feature = "owner-placement-hub-onion")]
-mod managed_observer;
 #[cfg(feature = "owner-placement-hub-onion")]
 mod managed_observer;
 
@@ -248,7 +246,7 @@ pub(crate) fn print_onion_identity(state: &Path, cache: &Path, port: u16) -> Res
     Ok(())
 }
 
-fn plain_absolute(path: &Path) -> bool {
+pub(crate) fn plain_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path.components().skip(1).all(|part| matches!(part, Component::Normal(_)))
 }
@@ -261,14 +259,14 @@ fn loopback_binding(addr: SocketAddr) -> bool {
         }
 }
 
-fn fixed_pin(raw: &str) -> Option<[u8; 32]> {
+pub(crate) fn fixed_pin(raw: &str) -> Option<[u8; 32]> {
     let pin: [u8; 32] = decode_hex(raw)?.try_into().ok()?;
     (pin != [0; 32]).then_some(pin)
 }
 
 /// Anchor at the root and reject symlinks in every component. The
 /// operator still needs to control the directory ancestry.
-fn private_directory(path: &Path) -> Option<File> {
+pub(crate) fn private_directory(path: &Path) -> Option<File> {
     if !plain_absolute(path) {
         return None;
     }
@@ -284,7 +282,7 @@ fn private_directory(path: &Path) -> Option<File> {
 }
 
 /// Open the selected file below the checked and pinned parent FD.
-fn read_private(path: &Path, limit: u64) -> Option<String> {
+pub(crate) fn read_private(path: &Path, limit: u64) -> Option<String> {
     if !plain_absolute(path) {
         return None;
     }
@@ -303,7 +301,7 @@ fn read_private(path: &Path, limit: u64) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn read_exact_peers(
+pub(crate) fn read_exact_peers(
     path: &Path,
     local: &NodeId,
     hub_pin: [u8; 32],
@@ -453,7 +451,7 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
     }
     let mut prepared = Vec::with_capacity(config.owners.len());
     let mut destinations = BTreeSet::new();
-    let mut seen_nodes = BTreeSet::new();
+    let mut seen_nodes = HashSet::new();
     let mut seen_process_keys = BTreeSet::new();
     let enrolled_keys: BTreeSet<_> = peer_keys.values().map(Vec::as_slice).collect();
     for owner in &config.owners {

@@ -8,6 +8,8 @@
 //!   family one compact line per tool: name, capability class, first
 //!   sentence of the real description, linked skill and the profiles that
 //!   register it. The text is the table, `data` the same content as JSON.
+//! - `tool.discover` — search admitted tools and expose selected callable schemas.
+//! - `tool.describe` — full provider help for one currently active registered tool.
 //! - `harw tool list [FAMILY]` and `harw tool describe NAME`
 //!   (`harw-cli/src/tool_cmd.rs`) render through [`index_view`] and
 //!   [`describe_view`], so the terminal and the model see the same index.
@@ -29,12 +31,13 @@
 //!   manifests and the providers' `TOOL_SKILLS`).
 //!
 //! # Trust boundary
-//! Read-only over static data of this binary: no workspace read, no network,
+//! The index is read-only over static data of this binary: no workspace read, no network,
 //! no session state, no configuration. Auto-approved
 //! (`harw_registry_defaults::AUTO_APPROVED_TOOLS`) and without a sandbox
 //! right (`tool_permission` is `None`, like `ps`). The index lists every tool
 //! this binary knows, not the tools the calling session may use; it grants
-//! nothing.
+//! nothing. Description lookup uses one current session specification supplied
+//! by the dispatcher and carries no execution authority.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -45,6 +48,7 @@ use harw_operations::adapter::model_tool::model_tool_schema_for;
 use harw_operations::registry::OperationRegistry;
 use harw_operations::{OpContext, OpError, OpOutput, Operation};
 use harw_registry_defaults::tool_index::{ToolIndex, ToolIndexEntry, ToolSkillMap};
+use harw_tools::discovery::ToolDiscoveryResponse;
 use harw_tools::{FunctionToolSpec, JsonSchema, ToolName, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,7 +76,7 @@ impl harw_operations::FromRawArgs for ToolIndexArgs {
 /// The compact tool index for the model.
 #[operation(
     name = "tool.index",
-    summary = "Returns the compact tool index of this Harwness build: without `family` the tool families with their tool counts, with `family` one line per tool of that family with its capability class, the first sentence of its description, the skill that explains it and the profiles that register it. Read-only; lists every known tool, not only the ones you may call.",
+    summary = "Returns the compact tool index of this Harwness build: without `family` the tool families with their tool counts, with `family` one line per tool of that family with its capability class, the first sentence of its description, the skill that explains it and the profiles that register it. The index lists every known tool. Use tool.describe for the full help of an active registered tool.",
     domain = "catalog_config",
     permission = "observer",
     model_tool(readonly, approval = "none")
@@ -85,6 +89,98 @@ async fn tool_index(ctx: &OpContext, args: ToolIndexArgs) -> Result<OpOutput, Op
         text: view.text,
         data: Some(view.json),
     })
+}
+
+/// Arguments of the current registered tool catalog.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, harw_macros::OpArgs)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDiscoverArgs {
+    /// Case-insensitive substring of the exact registered name. Omit for all names.
+    pub query: Option<String>,
+    /// Up to six nonempty name substrings, each at most 128 bytes. Omit query and cursor for a batch.
+    pub queries: Option<Vec<String>>,
+    /// Continuation returned by a page. Use its original query in the single-query format.
+    pub cursor: Option<String>,
+    /// Return full help and expose up to six distinct matching schemas in total. Defaults to true.
+    pub include_descriptions: Option<bool>,
+}
+
+impl harw_operations::FromRawArgs for ToolDiscoverArgs {
+    fn from_raw_args(_tokens: &[String]) -> Result<Self, OpError> {
+        Err(OpError::NotAvailable(
+            "`tool.discover` is available only within a model session".to_owned(),
+        ))
+    }
+}
+
+/// Read-only metadata discovery inside the current admitted provider catalog.
+#[operation(
+    name = "tool.discover",
+    summary = "Use when you need to search admitted tool names by substring, with one query or up to six queries together. By default, described_tools gives full help and exposes the exact callable schemas for up to six distinct matches across the results. Use include_descriptions=false for names only. Continue each cursor with its original single query. Call tool.describe for another exact name. Access and approval still apply to every tool call.",
+    domain = "catalog_config",
+    permission = "observer",
+    model_tool(readonly, approval = "none")
+)]
+async fn tool_discover(ctx: &OpContext, _args: ToolDiscoverArgs) -> Result<OpOutput, OpError> {
+    let response = ctx.service::<ToolDiscoveryResponse>();
+    let encoded = match response {
+        Some(ToolDiscoveryResponse::Page(page)) => serde_json::to_string(page),
+        Some(ToolDiscoveryResponse::Batch(batch)) => serde_json::to_string(batch),
+        Some(ToolDiscoveryResponse::StaleCursor) => {
+            return Err(OpError::InvalidArguments(
+                "Tool catalog changed. Restart discovery without a cursor.".to_owned(),
+            ));
+        }
+        Some(ToolDiscoveryResponse::InvalidQuery) => {
+            return Err(OpError::InvalidArguments(
+                "Use one query of at most 128 bytes, or one to six nonempty queries of at most 128 bytes each without query or cursor.".to_owned(),
+            ));
+        }
+        None | Some(ToolDiscoveryResponse::Unavailable) => {
+            return Err(OpError::NotAvailable(
+                "The current tool catalog is unavailable.".to_owned(),
+            ));
+        }
+    };
+    let text = encoded
+        .map_err(|_| OpError::Execution("Could not encode discovery results.".to_owned()))?;
+    Ok(OpOutput { text, data: None })
+}
+
+/// Arguments of `tool.describe`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, harw_macros::OpArgs)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDescribeArgs {
+    /// Exact name of a tool available in the current session.
+    pub name: String,
+}
+
+impl harw_operations::FromRawArgs for ToolDescribeArgs {
+    fn from_raw_args(_tokens: &[String]) -> Result<Self, OpError> {
+        Err(OpError::NotAvailable(
+            "`tool.describe` has no command surface (use `harw tool describe NAME`)".to_owned(),
+        ))
+    }
+}
+
+/// Full provider-authored help for one active tool.
+#[operation(
+    name = "tool.describe",
+    summary = "Returns full help and exposes the exact callable schema for one active registered tool by name. Use tool.discover to find names. Each tool call still requires its own access and approval.",
+    domain = "catalog_config",
+    permission = "observer",
+    model_tool(readonly, approval = "none")
+)]
+async fn tool_describe(ctx: &OpContext, args: ToolDescribeArgs) -> Result<OpOutput, OpError> {
+    let spec = ctx
+        .service::<ToolSpec>()
+        .filter(|spec| spec.name() == args.name.as_str())
+        .ok_or_else(|| {
+            OpError::NotAvailable("No active registered tool with that name.".to_owned())
+        })?;
+    let text = serde_json::to_string(spec)
+        .map_err(|_| OpError::Execution("Could not encode tool help.".to_owned()))?;
+    Ok(OpOutput { text, data: None })
 }
 
 /// A rendered view: the text form and the JSON form of the same content.
@@ -438,7 +534,11 @@ mod tests {
     fn tool_index_permission_parity_with_the_registry_defaults() {
         assert_eq!(
             harw_registry_defaults::profile::TOOL_INDEX_TOOLS,
-            [TOOL_INDEX_TOOL]
+            [
+                TOOL_INDEX_TOOL,
+                harw_tools::spec::TOOL_DESCRIBE_NAME,
+                harw_tools::discovery::TOOL_DISCOVER_NAME,
+            ]
         );
         assert!(harw_registry_defaults::AUTO_APPROVED_TOOLS.contains(&TOOL_INDEX_TOOL));
         assert!(!harw_registry_defaults::ALWAYS_ASK_TOOLS.contains(&TOOL_INDEX_TOOL));
@@ -838,6 +938,7 @@ mod tests {
             .collect();
         for expected in [
             TOOL_INDEX_TOOL,
+            harw_tools::spec::TOOL_DESCRIBE_NAME,
             "dod.status",
             "ps",
             "status",
@@ -995,6 +1096,37 @@ mod tests {
             if index.get(tool).is_none_or(|entry| entry.summary.is_none()) {
                 return Err(TestError::Unexpected(format!("{tool}: no summary")));
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_describe_returns_only_the_full_active_snapshot() -> TestResult {
+        let operations = cli_operations();
+        let spec = known_specs(Some(&operations))
+            .remove("fs.read")
+            .ok_or(TestError::Missing("registered fs.read spec"))?;
+        let mut services = ServiceMap::new();
+        services.insert(spec.clone());
+        services.insert(operations);
+        let context = crate::knowledge_test_support::op_context(services)?;
+        let result = ToolDescribeOperation
+            .run(&context, OpInput::model_tool(json!({"name": "fs.read"})))
+            .await
+            .map_err(ctx("describe active fs.read"))?;
+        assert_eq!(
+            result.text,
+            serde_json::to_string(&spec).map_err(ctx("encode original spec"))?
+        );
+
+        for name in ["dod.related", "no.such_tool"] {
+            let result = ToolDescribeOperation
+                .run(&context, OpInput::model_tool(json!({"name": name})))
+                .await;
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(_))),
+                "{name}: {result:?}"
+            );
         }
         Ok(())
     }

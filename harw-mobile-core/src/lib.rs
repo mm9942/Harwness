@@ -13,6 +13,10 @@ pub mod controller;
 mod test_support;
 
 pub use controller::Controller;
+pub use harw_session_client::{
+    ApprovalRequestIdentity, ApprovalResponseAttempt, ApprovalRoster, PendingApprovalsV1,
+    allows_response,
+};
 
 use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::session_wire::{Cursor, FrameEnvelope, PresenceEntry, SessionFrame};
@@ -290,10 +294,12 @@ impl SessionView {
                     state: ToolState::Running,
                 },
             ),
-            TurnItem::BackgroundResult(item) => (
-                item.result.id().as_str(),
-                EntryKind::Notice(item.result.body().to_owned()),
-            ),
+            TurnItem::BackgroundResult(item) => {
+                if !item.result.is_valid() {
+                    return;
+                }
+                (item.result.id().as_str(), EntryKind::Notice(item.result.body().to_owned()))
+            }
             TurnItem::Error(e) => (e.id.as_str(), EntryKind::Error(e.message.clone())),
             TurnItem::Reasoning(reasoning) => {
                 // This is the same display field as Harw TUI. Never expose raw_content.

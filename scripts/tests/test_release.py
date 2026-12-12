@@ -81,6 +81,11 @@ class EvidenceTests(unittest.TestCase):
 
 class BundleTests(unittest.TestCase):
     TAG = 'v0.10.0'
+    LINUX_BINARIES = {
+        'harw', 'killer', 'harw-job-exec', 'harw-cloud-files', 'harw-agent-runner',
+        'harw-terminal-launcher', 'harw-operator-command-launcher',
+    }
+    LAYOUT = 'release-layout'
 
     def setUp(self):
         self.bundle = module('release_bundle')
@@ -89,9 +94,8 @@ class BundleTests(unittest.TestCase):
         self.dist = Path(self.temp.name)
         for target in self.bundle.LINUX_TARGETS:
             root = f'harw-{self.TAG}-{target}'
-            self.archive(root + '.tar.gz', root,
-                         ['harw', 'killer', 'harw-job-exec', 'harw-agent-runner',
-                          'README.md', 'LICENSE-MIT', 'LICENSE-APACHE'])
+            self.archive(root + '.tar.gz', root, self.LINUX_BINARIES |
+                         self.bundle.DOCUMENTS | {self.LAYOUT})
         self.archive('harwness-0.10.0-source.tar.gz', 'harwness-0.10.0',
                      ['Cargo.toml', 'Cargo.lock', 'Makefile', 'scripts/install.sh'])
         self.sums()
@@ -101,8 +105,9 @@ class BundleTests(unittest.TestCase):
             for file in files:
                 info = tarfile.TarInfo(f'{root}/{file}')
                 info.mode = 0o755
-                info.size = 3
-                tar.addfile(info, io.BytesIO(b'abc'))
+                body = b'1 linux-product\n' if file == self.LAYOUT else b'abc'
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
 
     def sums(self):
         (self.dist / 'SHA256SUMS').write_text(''.join(
@@ -135,6 +140,27 @@ class BundleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bundle.verify_bundle(self.TAG, self.dist)
 
+    def test_valid_checksum_cannot_hide_a_missing_cloud_files_helper(self):
+        target = self.bundle.LINUX_TARGETS[0]
+        root = f'harw-{self.TAG}-{target}'
+        self.archive(root + '.tar.gz', root,
+                     ['harw', 'killer', 'harw-job-exec', 'harw-agent-runner',
+                      *self.bundle.DOCUMENTS])
+        self.sums()
+        with self.assertRaises(ValueError):
+            self.bundle.verify_bundle(self.TAG, self.dist)
+
+    def test_valid_checksum_cannot_hide_missing_launchers_or_layout(self):
+        target = self.bundle.LINUX_TARGETS[0]
+        root = f'harw-{self.TAG}-{target}'
+        required = self.LINUX_BINARIES | self.bundle.DOCUMENTS | {self.LAYOUT}
+        for missing in ('harw-terminal-launcher', 'harw-operator-command-launcher', self.LAYOUT):
+            with self.subTest(missing=missing):
+                self.archive(root + '.tar.gz', root, required - {missing})
+                self.sums()
+                with self.assertRaisesRegex(ValueError, missing):
+                    self.bundle.verify_bundle(self.TAG, self.dist)
+
     def test_source_is_ustar_and_has_no_pax_headers(self):
         self.bundle.package_source(self.TAG, self.dist, ROOT)
         with tarfile.open(self.dist / 'harwness-0.10.0-source.tar.gz') as tar:
@@ -149,18 +175,99 @@ class BundleTests(unittest.TestCase):
         repo.mkdir()
         for name in self.bundle.DOCUMENTS:
             (repo / name).write_text(name)
-        for profile, names in [('release', ['harw', 'killer', 'harw-job-exec']),
+        target_dir = repo / 'custom target'
+        for profile, names in [('release', self.LINUX_BINARIES - {'harw-agent-runner'}),
                                ('release-runner', ['harw-agent-runner'])]:
-            directory = repo / 'target' / target / profile
+            directory = target_dir / target / profile
             directory.mkdir(parents=True)
             for name in names:
                 path = directory / name
                 path.write_text('#!/bin/sh\nexit 0\n')
                 path.chmod(0o755)
         subprocess.run(['bash', str(ROOT / 'scripts/package-release.sh'), self.TAG,
-                        target, str(self.dist)], cwd=repo, check=True, capture_output=True)
+                        target, str(self.dist)], cwd=repo, check=True, capture_output=True,
+                       env=dict(os.environ, CARGO_TARGET_DIR=str(target_dir)))
+        archive = self.dist / f'harw-{self.TAG}-{target}.tar.gz'
+        with tarfile.open(archive) as tar:
+            for name in self.LINUX_BINARIES | {self.LAYOUT}:
+                self.assertIn(f'harw-{self.TAG}-{target}/{name}', tar.getnames())
         self.sums()
         self.bundle.verify_bundle(self.TAG, self.dist)
+
+
+class MakePackagingTests(unittest.TestCase):
+    def dry_release(self, target, *overrides):
+        result = subprocess.run(
+            ['make', '--no-print-directory', '-n', 'release', f'RELEASE_TARGET={target}',
+             'RELEASE_TAG=v9.9.9', 'CARGO=cargo', *overrides], cwd=ROOT,
+            text=True, capture_output=True, check=True)
+        return result.stdout.splitlines()[0]
+
+    def test_linux_release_includes_product_and_helpers(self):
+        command = self.dry_release('x86_64-unknown-linux-gnu')
+        self.assertIn('-p harw-cloud-files', command)
+        self.assertIn('--bin harw-terminal-launcher', command)
+        self.assertIn('--bin harw-operator-command-launcher', command)
+        self.assertIn('--features harw-cli/linux-product ', command)
+
+    def test_android_release_does_not_inherit_linux_host_features(self):
+        command = self.dry_release('aarch64-linux-android')
+        self.assertNotIn('harw-cloud-files', command)
+        self.assertNotIn('harw-terminal', command)
+        self.assertNotIn('--features', command)
+
+    def test_release_features_can_be_explicitly_disabled(self):
+        command = self.dry_release('x86_64-unknown-linux-gnu', 'RELEASE_FEATURES=')
+        self.assertNotIn('--features', command)
+        self.assertNotIn('--bin harw-terminal-launcher', command)
+        self.assertNotIn('--bin harw-operator-command-launcher', command)
+
+    def test_source_features_default_on_linux_and_allow_empty_override(self):
+        for platform, android, overrides, product in [
+            ('Linux', '', [], True),
+            ('Linux', '', ['HARW_FEATURES='], False),
+            ('Linux', 'Android', [], False),
+            ('Darwin', '', [], False),
+        ]:
+            with self.subTest(platform=platform, android=android, overrides=overrides):
+                result = subprocess.run(
+                    ['make', '--no-print-directory', '-n', 'build', 'CARGO=cargo',
+                     f'HOST_OS={platform}', f'HOST_IS_ANDROID={android}', *overrides],
+                    cwd=ROOT, text=True, capture_output=True, check=True)
+                self.assertEqual('harw-cli/linux-product' in result.stdout, product)
+                self.assertEqual('--bin harw-terminal-launcher' in result.stdout, product)
+
+    def test_real_make_install_delivers_linux_helpers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            cargo = repo / 'fixture-cargo'
+            bindir = repo / 'install bin'
+            cargo.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+args = sys.argv[1:]
+profile = args[args.index('--profile') + 1] if '--profile' in args else 'release'
+for index, arg in enumerate(args):
+    if arg == '--bin':
+        path = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / profile / args[index + 1]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\\nexit 0\\n')
+        path.chmod(0o755)
+''')
+            cargo.chmod(0o755)
+            result = subprocess.run(
+                ['make', '--no-print-directory', '-f', str(ROOT / 'Makefile'), 'install',
+                 f'CARGO={cargo}', f'BINDIR={bindir}', f'HARW_HOME={repo / "home"}',
+                 f'CARGO_TARGET_DIR={repo / "custom target"}',
+                 'HARW_VERSION=9.9.9', 'HARW_HOST_TARGET=x86_64-unknown-linux-gnu',
+                 'HOST_IS_ANDROID='], cwd=repo, capture_output=True, text=True, check=True,
+                env=dict(os.environ, PATH=f'{bindir}:' + os.environ['PATH']))
+            self.assertNotIn('is not on your PATH', result.stdout)
+            for name in ('harw-cloud-files', 'harw-terminal-launcher', 'harw-operator-command-launcher'):
+                helper = bindir / name
+                self.assertTrue(helper.is_file(), f'make install omitted {name}')
+                self.assertTrue(os.access(helper, os.X_OK))
+            self.assertTrue((bindir / 'harw-agent-runner').is_file())
+            self.assertTrue((repo / 'home/bin/.runners/x86_64-unknown-linux-gnu/9.9.9/harw-agent-runner').is_file())
 
 
 class MirrorTests(BundleTests):

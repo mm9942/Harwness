@@ -110,6 +110,8 @@ pub mod features {
     pub const COMPACT: &str = "compact";
     /// The host serves `session.history` paging.
     pub const HISTORY: &str = "history";
+    /// The client understands typed background result items in live and historical frames.
+    pub const BACKGROUND_RESULTS_V1: &str = "background_results_v1";
     /// The host emits [`super::SessionFrame::Child`] frames.
     pub const CHILD_FRAMES: &str = "child_frames";
     /// The host honours [`super::StreamProfile::CompactReasoning`]. A client sends that profile only when the host granted this feature.
@@ -174,6 +176,8 @@ pub mod features {
     pub const DOD_ANSWER_V1: &str = "dod_answer_v1";
     /// Read-only, actor-bound recovery of a retained exact answer receipt.
     pub const DOD_ANSWER_RECEIPT_V1: &str = "dod_answer_receipt_v1";
+    /// Independently negotiated question pages and exact retained answer lookup.
+    pub const DOD_INBOX_PAGES_V1: &str = "dod_inbox_pages_v1";
     /// Explicitly installed, gateway-owned profile-bound encrypted Library.
     pub const CLOUD_LIBRARY_V1: &str = "cloud_library_v1";
     /// Explicit device-owner empty Cloud work publication with durable operation receipts.

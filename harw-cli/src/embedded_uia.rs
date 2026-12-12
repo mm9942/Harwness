@@ -29,7 +29,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
-use harw_agent_artifact::Artifact;
+use harw_agent_artifact::{Artifact, TransportProfile};
 use harw_agent_dsl::ir_v2::AgentIr;
 use harw_agent_dsl::roles::AgentRoleId;
 
@@ -49,6 +49,8 @@ pub struct EmbeddedUia {
     pub artifact: Artifact,
     /// Its IR.
     pub ir: AgentIr,
+    /// Transport requirement carried by the verified bundle.
+    pub transport: Option<harw_agent_artifact::TransportManifest>,
 }
 
 static EMBEDDED: OnceLock<EmbeddedUia> = OnceLock::new();
@@ -68,15 +70,21 @@ pub fn verify_embedded(bytes: &[u8]) -> Result<EmbeddedUia, String> {
         Artifact::from_bytes(bytes).map_err(|error| format!("embedded agent artifact: {error}"))?;
     let bundle = harw_agent_artifact::Bundle::from_artifact(&artifact)
         .map_err(|error| format!("embedded agent artifact layout: {error}"))?;
-    let ir: AgentIr = serde_json::from_value(bundle.header.ir)
-        .map_err(|error| format!("embedded agent header: {error}"))?;
+    let transport = bundle.header.transport;
+    let agent = harw_runtime::EmbeddedAgent::from_bundle(bundle, &artifact)
+        .map_err(|error| format!("embedded agent artifact: {error}"))?;
+    let ir = agent.root_ir().clone();
     if ir.role != AgentRoleId::UserInterface {
         return Err(format!(
             "the embedded agent {} is no user-interface agent",
             ir.id
         ));
     }
-    Ok(EmbeddedUia { artifact, ir })
+    Ok(EmbeddedUia {
+        artifact,
+        ir,
+        transport,
+    })
 }
 
 /// Entry of a personalized harw (see module docs).
@@ -89,6 +97,22 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
             return ExitCode::from(2);
         }
     };
+    let selected = match harw_runtime::deployment::selected_deployed_transport(embedded.transport) {
+        Ok(selected) => selected,
+        Err(error) => {
+            eprintln!("harw: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if selected == Some(TransportProfile::Client) {
+        return run_client(home);
+    }
+    if let Err(error) =
+        harw_runtime::deployment::admit_local_embedded_transport(embedded.transport, selected)
+    {
+        eprintln!("harw: {error}");
+        return ExitCode::from(2);
+    }
     if let HomeChoice::Named(name) = home {
         let path = match harw_home::set_named_home(name) {
             Ok(path) => path,
@@ -105,6 +129,27 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
     }
     let _ = EMBEDDED.set(embedded);
     crate::main_entry()
+}
+
+fn run_client(home: HomeChoice) -> ExitCode {
+    let result = (|| {
+        let (cli, _) = crate::parse_cli();
+        let Some(crate::cli::Command::Attach(args)) = cli.command else {
+            return Err("embedded client supports harw attach --host ALIAS".to_owned());
+        };
+        if let HomeChoice::Named(name) = home {
+            harw_home::set_named_home(name).map_err(|error| error.to_string())?;
+        }
+        crate::apply_process_globals(&cli.global)?;
+        crate::attach_cmd::run_embedded_client(&args, cli.global.home)
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("harw: {error}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// Asks a yes/no question on the terminal (default no).

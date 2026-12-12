@@ -687,6 +687,8 @@ mod tests {
                     .ok_or("primary pin")?,
                 primary.locator_generation,
                 claim,
+                #[cfg(all(unix, feature = "protected-service"))]
+                None,
             )
             .map_err(Box::<dyn std::error::Error>::from)
         };
@@ -769,6 +771,8 @@ mod tests {
                     .ok_or("publication pin")?,
                 spec.locator_generation,
                 Some(reserved.publication_claim()),
+                #[cfg(all(unix, feature = "protected-service"))]
+                None,
             )
             .map_err(Box::<dyn std::error::Error>::from)
         };

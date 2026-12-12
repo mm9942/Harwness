@@ -96,6 +96,7 @@ fn session_error(error: PortError) -> SdkError {
 /// Baut eine [`RemoteHarwness`]; siehe [`RemoteHarwness::builder`].
 pub struct RemoteBuilder {
     target: Option<RemoteTarget>,
+    transport: Option<crate::TransportProfile>,
     label: String,
     approvals: Arc<dyn ApprovalHandler>,
     compact: bool,
@@ -109,12 +110,27 @@ enum RemoteTarget {
         profile: ConnectionProfile,
         route: RoutePolicy,
     },
+    #[cfg(feature = "onion")]
+    Managed(crate::ManagedRolloverTarget),
+}
+
+impl RemoteTarget {
+    fn is_onion(&self) -> bool {
+        match self {
+            Self::Node { route, .. } => *route == RoutePolicy::OnionOnly,
+            #[cfg(feature = "onion")]
+            Self::Managed(_) => true,
+            Self::Unix(_) => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for RemoteBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let route = self.target.as_ref().map(|target| match target {
             RemoteTarget::Unix(_) => "unix",
+            #[cfg(feature = "onion")]
+            RemoteTarget::Managed(_) => "managed onion",
             RemoteTarget::Node { route, .. } => match route {
                 RoutePolicy::DirectOptIn => "direct",
                 RoutePolicy::OnionOnly => "onion",
@@ -128,7 +144,33 @@ impl std::fmt::Debug for RemoteBuilder {
     }
 }
 
+#[cfg(test)]
+mod transport_profile_tests {
+    use super::*;
+    use crate::TransportProfile;
+
+    #[tokio::test]
+    async fn a_bundled_client_profile_refuses_unix_before_dial() {
+        let result = RemoteHarwness::builder()
+            .socket("/unused-harw-socket")
+            .require_transport(TransportProfile::Client)
+            .connect()
+            .await;
+        assert!(matches!(result, Err(SdkError::Config { detail })
+            if detail.contains("requires an explicitly configured Onion client route")));
+    }
+}
+
 impl RemoteBuilder {
+    /// Requires the selected route to satisfy a verified bundle's transport
+    /// requirement. The builder still needs an independently configured
+    /// target and trusted peer pins.
+    #[must_use]
+    pub fn require_transport(mut self, profile: crate::TransportProfile) -> Self {
+        self.transport = Some(profile);
+        self
+    }
+
     /// Wählt den Unix-Socket des Hosts, z. B.
     /// `$XDG_RUNTIME_DIR/harw/session.sock`, als einzige Verbindungsroute.
     #[must_use]
@@ -159,6 +201,16 @@ impl RemoteBuilder {
             profile: profile.clone(),
             route: RoutePolicy::OnionOnly,
         });
+        self
+    }
+
+    /// Use the exact independently enrolled managed Onion route. The
+    /// durable pin is checked when connecting and an enrolled handover can
+    /// be applied before acquiring the Session connection.
+    #[cfg(feature = "onion")]
+    #[must_use]
+    pub fn managed_onion(mut self, target: &crate::ManagedRolloverTarget) -> Self {
+        self.target = Some(RemoteTarget::Managed(target.clone()));
         self
     }
 
@@ -200,27 +252,48 @@ impl RemoteBuilder {
     /// bei einem Unix-Verbindungsfehler und [`SdkError::RemoteConnect`] mit
     /// der Fehlerklasse bei einer authentifizierten Knotenverbindung.
     pub async fn connect(self) -> Result<RemoteHarwness> {
-        let options = ConnectOptions::new(self.label.clone());
+        let options = ConnectOptions::new(self.label.clone()).with_background_results();
         let target = self
             .target
             .ok_or_else(|| SdkError::invalid("socket", "a connection route must be set"))?;
-        let (connection, origin) = match target {
+        if let Some(profile) = self.transport {
+            if profile != crate::TransportProfile::Client {
+                return Err(SdkError::Config {
+                    detail: format!(
+                        "embedded transport profile {} is unsupported by the remote SDK client",
+                        profile.as_str()
+                    ),
+                });
+            }
+            if !target.is_onion() {
+                return Err(SdkError::Config {
+                    detail: "the embedded client profile requires an explicitly configured Onion client route"
+                        .to_owned(),
+                });
+            }
+        }
+        let (port, origin) = match target {
             RemoteTarget::Unix(socket) => (
-                connect_unix(socket, options)
+                RemotePort::new(connect_unix(socket, options)
                     .await
                     .map_err(|error| SdkError::Session {
                         detail: error.to_string(),
-                    })?,
+                    })?),
                 RemoteSource::local(),
             ),
             RemoteTarget::Node {
                 context,
                 profile,
                 route,
-            } => context.connect(&profile, route, options).await?,
+            } => {
+                let (connection, origin) = context.connect(&profile, route, options).await?;
+                (RemotePort::new(connection), origin)
+            }
+            #[cfg(feature = "onion")]
+            RemoteTarget::Managed(target) => target.connect(options).await?,
         };
         Ok(RemoteHarwness {
-            port: Arc::new(RemotePort::new(connection)),
+            port: Arc::new(port),
             origin,
             approvals: self.approvals,
             label: self.label,
@@ -255,6 +328,7 @@ impl RemoteHarwness {
     pub fn builder() -> RemoteBuilder {
         RemoteBuilder {
             target: None,
+            transport: None,
             label: "harwness-sdk".to_owned(),
             approvals: default_handler(),
             compact: false,
@@ -379,6 +453,7 @@ impl RemoteHarwness {
             compact: self.compact,
             turn_timeout: self.turn_timeout,
             source: Some(source),
+            stream_end: None,
             tracker: StreamTracker::new(ack.head),
             resume: None,
             may_approve: ack.granted.approve,
@@ -407,6 +482,8 @@ pub struct RemoteSession {
     compact: bool,
     turn_timeout: Option<Duration>,
     source: Option<Box<dyn FrameSource>>,
+    // The terminal reason of this authenticated attachment survives stream exhaustion.
+    stream_end: Option<RemoteCallErrorKind>,
     /// Welche Ereignisse neu sind und welche Wiedergabe (siehe
     /// [`StreamTracker`]: ein Ereignis **auf** dem Stand des Anhängens ist neu,
     /// Wiedergabe liegt davor).
@@ -457,7 +534,9 @@ impl RemoteSession {
     /// [`SdkError::Turn`], wenn der Host ablehnt, die Warteschlange voll ist
     /// oder die Zeitgrenze überschritten wird; [`SdkError::Session`] bei
     /// einem Verbindungsfehler; [`SdkError::Approval`], wenn eine
-    /// Entscheidung nicht zugestellt werden kann.
+    /// Entscheidung nicht zugestellt werden kann. Fehler von Aufrufen oder
+    /// Ereignisströmen authentifizierter Knotenverbindungen werden als
+    /// [`SdkError::RemoteCall`] gemeldet.
     pub async fn send(&mut self, text: impl Into<String>) -> Result<TurnReport> {
         self.send_with(text, |_| {}).await
     }
@@ -494,7 +573,8 @@ impl RemoteSession {
     /// der Host merkt es erst, wenn der Strom bricht.
     ///
     /// # Fehler
-    /// [`SdkError::Session`], wenn der Host das Abhängen nicht bestätigt.
+    /// [`SdkError::Session`] oder [`SdkError::RemoteCall`], wenn der Host
+    /// das Abhängen nicht bestätigt.
     pub async fn detach(mut self) -> Result<()> {
         self.source = None;
         self.port
@@ -506,7 +586,8 @@ impl RemoteSession {
     /// Bricht den laufenden Turn ab.
     ///
     /// # Fehler
-    /// [`SdkError::Turn`], wenn der Host ablehnt (etwa mangels Recht).
+    /// [`SdkError::Turn`] oder [`SdkError::RemoteCall`], wenn der Host
+    /// ablehnt oder die Verbindung fehlschlägt.
     pub async fn cancel(&self) -> Result<()> {
         self.port
             .interrupt(InterruptParams {
@@ -526,7 +607,7 @@ impl RemoteSession {
         text: String,
         on_event: &mut dyn FnMut(&SdkEvent),
     ) -> Result<TurnReport> {
-        self.drain().await;
+        self.drain().await?;
         let ahead = self.submit(text).await?;
         // Die Ereignisse der Turns davor gehören nicht zu diesem Turn.
         let mut run = Run {
@@ -555,12 +636,31 @@ impl RemoteSession {
 
     /// Verbraucht bereits wartende Frames (Wiedergabe beim Anhängen, Ereignisse
     /// anderer Clients) und merkt sich ihre Position.
-    async fn drain(&mut self) {
-        let Some(source) = self.source.as_mut() else {
-            return;
-        };
-        while let Ok(Ok(Some(envelope))) = tokio::time::timeout(Duration::ZERO, source.next()).await
-        {
+    async fn drain(&mut self) -> Result<()> {
+        if let Some(kind) = self.stream_end {
+            return Err(SdkError::RemoteCall(kind));
+        }
+        let authenticated = !self.origin.is_local();
+        while let Some(source) = self.source.as_mut() {
+            let envelope = match tokio::time::timeout(Duration::ZERO, source.next()).await {
+                Ok(Ok(Some(envelope))) => envelope,
+                Ok(Err(error)) if authenticated => {
+                    return Err(self.end_stream(RemoteCallErrorKind::from_port(error)));
+                }
+                Ok(Ok(None)) if authenticated => {
+                    // A queued Lagged marker will reattach this subscription.
+                    if self
+                        .stash
+                        .back()
+                        .is_some_and(|frame| matches!(frame.frame, SessionFrame::Lagged { .. }))
+                    {
+                        break;
+                    }
+                    return Err(self.end_stream(RemoteCallErrorKind::Transport));
+                }
+                _ => break,
+            };
+            self.check_terminal_frame(&envelope.frame)?;
             match envelope.frame {
                 SessionFrame::Turn(_) | SessionFrame::Child { .. } => {
                     self.tracker
@@ -574,13 +674,36 @@ impl RemoteSession {
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    fn check_terminal_frame(&mut self, frame: &SessionFrame) -> Result<()> {
+        if self.origin.is_local() {
+            return Ok(());
+        }
+        let kind = match frame {
+            SessionFrame::Revoked => RemoteCallErrorKind::AuthorityRevoked,
+            SessionFrame::HostDraining { .. } => RemoteCallErrorKind::Transport,
+            _ => return Ok(()),
+        };
+        Err(self.end_stream(kind))
+    }
+
+    fn end_stream(&mut self, kind: RemoteCallErrorKind) -> SdkError {
+        self.source = None;
+        self.stream_end = Some(kind);
+        SdkError::RemoteCall(kind)
     }
 
     /// Sendet den Prompt; wiederholt bei veraltetem Stand (derselbe Schlüssel).
     /// Liefert, wie viele Turns vor dem eigenen laufen oder warten.
     async fn submit(&mut self, text: String) -> Result<usize> {
         let key = self.keys.next_key();
-        for _ in 0..MAX_SUBMIT_ATTEMPTS {
+        for attempt in 0..MAX_SUBMIT_ATTEMPTS {
+            if attempt > 0 && !self.origin.is_local() {
+                // A terminal marker can arrive while a submit awaits its Stale reply.
+                self.drain().await?;
+            }
             let result = self
                 .port
                 .submit(SubmitParams {
@@ -627,6 +750,12 @@ impl RemoteSession {
         })?;
         match source.next().await {
             Ok(Some(envelope)) => Ok(envelope),
+            Ok(None) if !self.origin.is_local() => {
+                Err(self.end_stream(RemoteCallErrorKind::Transport))
+            }
+            Err(error) if !self.origin.is_local() => {
+                Err(self.end_stream(RemoteCallErrorKind::from_port(error)))
+            }
             Ok(None) => {
                 self.source = None;
                 Err(SdkError::Session {
@@ -635,7 +764,7 @@ impl RemoteSession {
             }
             Err(error) => {
                 self.source = None;
-                Err(call_error(&self.origin, error, session_error))
+                Err(session_error(error))
             }
         }
     }
@@ -672,6 +801,7 @@ impl RemoteSession {
         run: &mut Run,
         on_event: &mut dyn FnMut(&SdkEvent),
     ) -> Result<()> {
+        self.check_terminal_frame(&envelope.frame)?;
         let identity = frame_identity(&envelope.frame);
         match envelope.frame {
             SessionFrame::Turn(event) if self.tracker.accept_event(&envelope.cursor, &identity) => {
@@ -717,9 +847,6 @@ impl RemoteSession {
                 run.tally.apply_snapshot(&assistant_text);
             }
             SessionFrame::ApprovalRequested(request) => self.approve(&request, run).await?,
-            SessionFrame::Revoked if !self.origin.is_local() => {
-                return Err(call_error(&self.origin, PortError::Revoked, session_error));
-            }
             SessionFrame::Resync { head, .. } => self.reattach(Some(head)).await?,
             SessionFrame::Lagged { resume_from } => self.reattach(Some(resume_from)).await?,
             _ => {}
@@ -1018,6 +1145,7 @@ mod tests {
             compact: false,
             turn_timeout: None,
             source: Some(Box::new(QueueSource(queue))),
+            stream_end: None,
             tracker: StreamTracker::new(head),
             resume: None,
             may_approve: true,
@@ -1146,7 +1274,7 @@ mod tests {
             },
         );
         let mut session = scripted(vec![waiting], vec![at(0, 0, 1, done())], head);
-        session.drain().await;
+        session.drain().await?;
         assert_eq!(session.stash.len(), 1, "the frame is stashed, not dropped");
         let next = session.next_frame().await?;
         assert!(matches!(next.frame, SessionFrame::Lagged { .. }));

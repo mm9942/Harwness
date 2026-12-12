@@ -78,7 +78,7 @@ private data class PinSettingsState(
     val enrolled: Boolean,
     val biometrics: VaultBiometricAvailability,
 )
-private enum class PinSettingsAction { Enable, Remove, ChangeScope }
+private enum class PinSettingsAction { Enable, Remove, ChangeScope, ChangePin }
 
 @Composable
 internal fun PinBiometricsSettings(
@@ -131,6 +131,7 @@ internal fun PinBiometricsSettings(
                 if (LocalUiaVaultReset.setAppPin(app, desired, current.profile)) appPin = desired
                 else message = R.string.pin_settings_save_failed
             }
+            if (completed == PinSettingsAction.ChangePin) message = R.string.workspace_pin_changed
             endAuth()
             revision++
         }
@@ -168,6 +169,11 @@ internal fun PinBiometricsSettings(
                 VaultBiometricAvailability.Enrolled, VaultBiometricAvailability.Interrupted,
                 VaultBiometricAvailability.RevocationPending, VaultBiometricAvailability.Revoked -> {
                     val enrolled = state?.biometrics == VaultBiometricAvailability.Enrolled
+                    if (enrolled && AndroidVaultBiometricSlot.supported(app)) {
+                        Button(enabled = !resetting, onClick = { authenticate(PinSettingsAction.ChangePin, VaultAccess.ChangePin) }) {
+                            Text(stringResource(R.string.workspace_pin_change_biometric))
+                        }
+                    }
                     if (!enrolled) Text(stringResource(R.string.pin_biometric_repair_detail))
                     Button(
                         enabled = !resetting,

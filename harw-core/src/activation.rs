@@ -167,7 +167,7 @@ pub const ALWAYS_AVAILABLE_TOOLS: &[&str] = &["skills.search", "skills.load"];
 /// act.enable_tool(ToolName::new("shell.exec"));
 /// assert!(act.is_tool_enabled(&ToolName::new("shell.exec")));
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionActivation {
     tool_profile: ToolProfile,
     /// Tools explicitly toggled off by this session (overrides profile allowlist).
@@ -475,6 +475,19 @@ mod tests {
 
     fn tool(name: &str) -> ToolName {
         ToolName::new(name)
+    }
+
+    #[test]
+    fn scoped_alias_respects_canonical_and_explicit_disable_after_mode_intersection() {
+        let alias = tool("remote_wiki_fs_read");
+        let mut local = SessionActivation::new(ToolProfile::Full);
+        let mode = SessionActivation::new(ToolProfile::Coding);
+        assert!(local.intersect(&mode).is_tool_enabled_as(&alias, "fs.read"));
+        local.disable_tool(alias.clone());
+        assert!(!local.intersect(&mode).is_tool_enabled_as(&alias, "fs.read"));
+        local.enable_tool(alias.clone());
+        local.disable_tool(tool("fs.read"));
+        assert!(!local.intersect(&mode).is_tool_enabled_as(&alias, "fs.read"));
     }
 
     #[test]

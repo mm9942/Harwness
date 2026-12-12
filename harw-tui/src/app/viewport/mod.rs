@@ -17,13 +17,26 @@ pub(super) fn draw_viewport(
     spinner: &Spinner,
     quit_hint: Option<&str>,
 ) -> Result<(), TuiError> {
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref() {
+        let size = guard.terminal().size().map_err(TuiError::from)?;
+        let mut workspace = workspace.borrow_mut();
+        if chat_modal_active(app) {
+            workspace.yield_to_chat_modal();
+        }
+        workspace.pump(remote_terminal::content_size(size.width, size.height.saturating_sub(1)));
+    }
     if app.full_redraw.take() {
         guard.terminal().clear().map_err(TuiError::from)?;
     }
-    guard
+    let _frame = guard
         .terminal()
         .draw(|frame| render_viewport(frame, app, spinner, quit_hint))
         .map_err(TuiError::from)?;
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref() {
+        workspace.borrow_mut().did_render(_frame.area);
+    }
     Ok(())
 }
 
@@ -39,6 +52,18 @@ pub(super) fn render_viewport(
     })
 }
 
+fn provider_spinner_prefix(spinner: &str, retry: Option<std::time::Duration>) -> String {
+    if let Some(wait) = retry {
+        let seconds = wait.as_secs().saturating_add(u64::from(wait.subsec_nanos() > 0));
+        return tr_args(
+            "chrome.provider_retry",
+            "{spinner} Rate limited · Retry in {seconds}s · ",
+            &[("spinner", spinner), ("seconds", &seconds.to_string())],
+        );
+    }
+    tr_args("chrome.thinking", "{spinner} thinking… · ", &[("spinner", spinner)])
+}
+
 pub(super) fn render_viewport_scoped(
     frame: &mut ratatui::Frame<'_>,
     app: &ChatApp,
@@ -51,6 +76,15 @@ pub(super) fn render_viewport_scoped(
     // das Rad wie bisher den Verlauf).
     app.last_regions
         .set(scroll_routing::FrameRegions::default());
+
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.as_ref().map(RefCell::borrow)
+        && workspace.visible()
+    {
+        frame.render_widget(Clear, area);
+        workspace.draw(frame);
+        return;
+    }
 
     // Vollflächige Overlays (Session-Picker, `/export`-, Modell/Provider-,
     // Effort-Auswahl) ersetzen die gesamte Viewport (Plan Schritt 6/7) —
@@ -82,6 +116,24 @@ pub(super) fn render_viewport_scoped(
             dialog.render(area, frame.buffer_mut(), theme);
             return;
         }
+        #[cfg(feature = "onion-dod")]
+        Some(Overlay::HostedDod(view)) => {
+            frame.render_widget(Clear, area);
+            view.render(frame);
+            return;
+        }
+        #[cfg(feature = "onion-cloud-files")]
+        Some(Overlay::HostedFiles(view)) => {
+            frame.render_widget(Clear, area);
+            view.render(frame);
+            return;
+        }
+        #[cfg(all(unix, feature = "onion-fleet"))]
+        Some(Overlay::HostedFleet(view)) => {
+            frame.render_widget(Clear, area);
+            view.render(frame);
+            return;
+        }
         Some(Overlay::View(view)) => {
             frame.render_widget(Clear, area);
             view.render(area, frame.buffer_mut(), theme);
@@ -89,6 +141,12 @@ pub(super) fn render_viewport_scoped(
         }
         None => {}
     }
+
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    let area = match app.command_workspace.as_ref() {
+        Some(workspace) if !chat_modal_active(app) => workspace.draw(frame, area),
+        _ => area,
+    };
 
     // Eingabehöhe wächst mit der Zeilenanzahl, begrenzt auf 3–10 — außer eine
     // Freigabefrage ist offen (Plan Schritt 3): dann ersetzt das
@@ -172,11 +230,13 @@ pub(super) fn render_viewport_scoped(
     );
     // PL-97 C2: Fenster, Warteschlange und Seitenpanels (`app/render.rs`);
     // danach folgen Statuszeile, Verlauf und Composer.
+    let top_rows = area.y.saturating_sub(frame.area().y);
     let body = render::compose_body(
         frame,
         app,
         queue_lines,
         render::BodyRows {
+            top_rows,
             status_rows,
             input_height,
             history_min,
@@ -257,11 +317,8 @@ pub(super) fn render_viewport_scoped(
     // Statuszeile ist die einzige dauerhaft sichtbare Zeile außerhalb der
     // History, deshalb landet die Animation hier statt am Input-Präfix.
     let spinner_prefix = if spinner.is_active() {
-        tr_args(
-            "chrome.thinking",
-            "{spinner} thinking… · ",
-            &[("spinner", spinner.glyph())],
-        )
+        let retry = app.provider_retry.as_ref().and_then(|progress| progress.remaining());
+        provider_spinner_prefix(spinner.glyph(), retry)
     } else {
         String::new()
     };
@@ -434,8 +491,8 @@ pub(super) fn render_viewport_scoped(
         Seg::new(
             150,
             vec![
-                format!(" {spinner_prefix}Shift+Tab: {permission}"),
-                format!(" {spinner_prefix}{permission}"),
+                if app.sandbox.is_some() { format!(" {spinner_prefix}Shift+Tab: {permission}") } else { format!(" {spinner_prefix}Hosted") },
+                if app.sandbox.is_some() { format!(" {spinner_prefix}{permission}") } else { format!(" {spinner_prefix}Hosted") },
             ],
         ),
         Seg::new(
@@ -767,7 +824,7 @@ pub(super) fn render_viewport_scoped(
     // im Shell-Modus (eigene Akzentfarbe für Rahmen und Prompt, eigener
     // Titel/Hinweis) — `is_shell_mode_input` ist eine reine Prädikatsfunktion
     // auf dem noch nicht abgeschickten Text, siehe dort.
-    let shell_mode = is_shell_mode_input(app.input.text());
+    let shell_mode = app.sandbox.is_some() && is_shell_mode_input(app.input.text());
     let prompt_style = if shell_mode {
         style::shell_mode_style(theme)
     } else {

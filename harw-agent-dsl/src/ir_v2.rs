@@ -1068,8 +1068,11 @@ pub struct ExecutionRequirements {
     pub process_exec: bool,
     /// A tool that acts on the host outside the sandbox is admitted.
     pub host_access: bool,
-    /// Network access.
+    /// Model/tool network egress.
     pub network: NetworkRequirement,
+    /// A separately provisioned job-scoped encrypted IPC broker is required.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_broker: bool,
     /// A tool that writes (workspace or elsewhere) is admitted.
     pub filesystem_write: bool,
     /// Sandbox guarantee levels.
@@ -1126,6 +1129,7 @@ impl ExecutionRequirements {
             process_exec: self.process_exec || child.process_exec,
             host_access: self.host_access || child.host_access,
             network: self.network.widest(&child.network),
+            local_broker: self.local_broker,
             filesystem_write: self.filesystem_write || child.filesystem_write,
             sandbox: self.sandbox.strongest(child.sandbox),
             resources: self.resources,
@@ -1548,6 +1552,7 @@ mod tests {
             process_exec: true,
             filesystem_write: true,
             network: NetworkRequirement::ProxyOnly,
+            local_broker: true,
             sandbox: SandboxRequirementLevels {
                 filesystem: RequirementLevel::Required,
                 network: RequirementLevel::BestEffort,
@@ -1569,6 +1574,7 @@ mod tests {
         assert!(union.process_exec && union.filesystem_write && !union.host_access);
         assert_eq!(union.targets, child.targets);
         assert_eq!(union.network, NetworkRequirement::ProxyOnly);
+        assert!(!union.local_broker);
         assert_eq!(union.sandbox.filesystem, RequirementLevel::Required);
         assert_eq!(union.sandbox.network, RequirementLevel::BestEffort);
         assert_eq!(union.sandbox.no_new_privs, RequirementLevel::NotNeeded);

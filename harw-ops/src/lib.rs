@@ -552,6 +552,8 @@ register_ops! {
         // PL-97 B2: der lesende Werkzeug-Index für das Modell (ohne Freigabe,
         // ohne Sandbox-Recht; statische Daten dieses Binaries).
         Arc::new(tool_index_op::ToolIndexOperation),
+        Arc::new(tool_index_op::ToolDescribeOperation),
+        Arc::new(tool_index_op::ToolDiscoverOperation),
     ];
 }
 
@@ -1384,6 +1386,8 @@ mod tests {
             "dod.sensors",
             // PL-97 B2: der lesende Werkzeug-Index.
             "tool.index",
+            harw_tools::spec::TOOL_DESCRIBE_NAME,
+            harw_tools::discovery::TOOL_DISCOVER_NAME,
             "plan",
             "goal",
             "explore",

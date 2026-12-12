@@ -501,8 +501,10 @@ mod background_results;
 mod completion;
 mod control;
 mod delegation;
+pub(crate) mod discovery;
 mod dispatch;
 mod persistence;
+pub(crate) mod retrieval;
 mod round_context;
 
 pub use api::{ApprovalResolution, TurnInput, TurnOutcome};
@@ -515,6 +517,7 @@ pub(crate) use delegation::generated_delegation_tool_available;
 use background_results::persist_background_results;
 use completion::{ModelStopOutcome, cancel_turn, cancel_turn_with_pending_calls, finish_model_stop, skip_calls_over_tool_budget};
 use delegation::*;
+use discovery::{AdmittedTool, finish_tool_discovery, prepare_tool_discovery};
 use dispatch::{ParallelOutcome, admit_tool_call, try_execute_parallel_calls};
 use persistence::*;
 use round_context::*;
@@ -620,29 +623,7 @@ pub async fn gather_context(
     session: &AgentSession,
     ctx: &TurnInputContext,
 ) -> Vec<harw_context::Fragment> {
-    let activation = session.activation();
-    let mut fragments = Vec::new();
-    for provider in session.registry().context_providers() {
-        if provider.declared_fragment_labels().is_some_and(|labels| {
-            labels.iter().all(|label| !activation.is_context_enabled(label))
-        }) {
-            tracing::debug!(provider = provider.namespace(), "context.provider_disabled");
-            continue;
-        }
-        let contributed = provider.contribute_v2(ctx).await;
-        for fragment in contributed {
-            let label_str = fragment.label.as_str();
-            let filter_label = if label_str.is_empty() {
-                "unlabeled"
-            } else {
-                label_str
-            };
-            if activation.is_context_enabled(filter_label) {
-                fragments.push(fragment);
-            }
-        }
-    }
-    fragments
+    retrieval::gather(session, ctx).await.fragments
 }
 
 /// Höchstzahl der Wunsch-Tags, die [`wanted_tags`] aus einem Text liest.
@@ -1388,48 +1369,63 @@ impl PreparedApprovals {
 /// - [`CoreError::DuplicateTool`]: two or more providers registered a tool
 ///   with the same name.
 pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
-    let activation = session.activation();
-    let mut specs = Vec::new();
+    Ok(
+        collect_tool_catalog(session, session.compact_tool_schemas())?
+            .into_iter()
+            .map(AdmittedTool::model_spec)
+            .collect(),
+    )
+}
+
+/// One canonical registry traversal for both the full model surface and metadata.
+fn collect_tool_catalog(
+    session: &AgentSession,
+    authored_help: bool,
+) -> CoreResult<Vec<AdmittedTool>> {
+    let mut entries = Vec::new();
     let mut names = BTreeSet::new();
     let providers = session.registry().tool_providers();
     for provider in providers {
-        for spec in provider.tools() {
-            let tool_name = match &spec {
-                ToolSpec::Function(function) => &function.name,
-            };
-            let conflicting_alias = matching_tool_providers(providers, tool_name)
+        let start = entries.len();
+        for full in provider.tools() {
+            let ToolSpec::Function(function) = &full;
+            let conflicting_alias = matching_tool_providers(providers, &function.name)
                 .all(|candidate| !Arc::ptr_eq(candidate, provider));
-            if conflicting_alias || !names.insert(tool_name.as_str().to_owned()) {
+            if conflicting_alias || !names.insert(full.name().to_owned()) {
                 return Err(CoreError::DuplicateTool {
-                    name: tool_name.as_str().to_owned(),
+                    name: full.name().to_owned(),
                 });
             }
-            if tool_enabled(activation, provider.as_ref(), tool_name) {
-                specs.push(spec);
+            if !tool_enabled(session, provider.as_ref(), &function.name) {
+                continue;
             }
+            let projected = if authored_help {
+                provider
+                    .model_tool_spec(&function.name)
+                    .map(|candidate| {
+                        harw_tools::model_schema::authored_model_spec(&full, candidate).map_err(
+                            |_| CoreError::InvalidToolProjection {
+                                name: full.name().to_owned(),
+                            },
+                        )
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            entries.push(AdmittedTool {
+                source: Arc::clone(provider),
+                full,
+                projected,
+            });
+        }
+        // A provider can retire while its catalog is being projected.
+        if entries.len() != start && !provider.tool_source_is_current() {
+            entries.truncate(start);
         }
     }
-    // Stabil nach Tool-Namen sortieren: Provider-Prompt-Caches brauchen ein
-    // byte-identisches Tool-Array über Runden hinweg; die Registrierungs-
-    // reihenfolge der `ToolProvider` ist dafür kein verlässliches Kriterium.
-    specs.sort_by(|a, b| a.name().cmp(b.name()));
-    // Runde 7, Teil L9: kleine Kontextfenster bekommen kompakte Schemas
-    // (deterministisch, damit der Prompt-Cache stabil bleibt).
-    if session.compact_tool_schemas() {
-        specs = specs.into_iter().map(compact_tool_spec).collect();
-    }
-    Ok(specs)
-}
-
-fn tool_enabled(
-    activation: &crate::activation::SessionActivation,
-    provider: &dyn harw_extension_api::ToolProvider,
-    name: &ToolName,
-) -> bool {
-    match provider.activation_name(name) {
-        Some(original) => activation.is_tool_enabled_as(name, original),
-        None => activation.is_tool_enabled(name),
-    }
+    entries.sort_by(|a, b| a.full.name().cmp(b.full.name()));
+    Ok(entries)
 }
 
 fn matching_tool_providers<'a>(
@@ -1446,82 +1442,36 @@ fn matching_tool_providers<'a>(
         .filter(move |provider| scoped.is_none_or(|owner| Arc::ptr_eq(owner, provider)))
 }
 
-/// Höchstlänge (Zeichen) einer Werkzeugbeschreibung im kompakten Schema.
+fn tool_enabled(
+    session: &AgentSession,
+    provider: &dyn harw_extension_api::ToolProvider,
+    name: &ToolName,
+) -> bool {
+    let activation = session.activation();
+    provider.tool_source_is_current()
+        && match provider.activation_name(name) {
+            Some(original) => {
+                session.scoped_tool_model_current() && activation.is_tool_enabled_as(name, original)
+            }
+            None => activation.is_tool_enabled(name),
+        }
+}
+
+/// Historical authoring hint for concise tool help; never a truncation boundary.
 pub const COMPACT_TOOL_DESCRIPTION_CHARS: usize = 160;
 
-/// Höchstlänge (Zeichen) einer Parameterbeschreibung im kompakten Schema.
+/// Historical authoring hint for parameter help; validation prose is never cut.
 pub const COMPACT_PARAMETER_DESCRIPTION_CHARS: usize = 80;
 
-/// Kompakte Form eines Werkzeugschemas für kleine Kontextfenster (Runde 7,
-/// Teil L9).
+/// Compatibility fallback for a tool without explicitly authored concise help.
 ///
-/// # Beschreibung
-/// Kürzt die Werkzeugbeschreibung auf ihren ersten Satz (höchstens
-/// [`COMPACT_TOOL_DESCRIPTION_CHARS`] Zeichen) und jede Parameter-
-/// beschreibung rekursiv auf [`COMPACT_PARAMETER_DESCRIPTION_CHARS`]
-/// Zeichen. Namen, Typen, `required`, `enum` und Vorgaben bleiben — der
-/// Vertrag des Werkzeugs ändert sich nicht.
-///
-/// # Arguments
-/// - `spec` (`ToolSpec`): das vollständige Schema.
-///
-/// # Returns
-/// Das kompakte Schema.
+/// Descriptions can contain essential validation and effect conditions, so a
+/// sentence/character limit cannot safely derive a shorter semantic contract.
+/// The provider's `model_tool_spec` is used by collect_tools when available.
+/// Otherwise retain the complete spec, including nested parameter help.
 #[must_use]
 pub fn compact_tool_spec(spec: ToolSpec) -> ToolSpec {
-    match spec {
-        ToolSpec::Function(mut function) => {
-            function.description = compact_text(
-                first_sentence(&function.description),
-                COMPACT_TOOL_DESCRIPTION_CHARS,
-            );
-            compact_schema_descriptions(&mut function.parameters);
-            ToolSpec::Function(function)
-        }
-    }
-}
-
-/// Der erste Satz eines Textes (bis einschließlich `. `, sonst alles).
-fn first_sentence(text: &str) -> &str {
-    let trimmed = text.trim();
-    match trimmed.find(". ") {
-        Some(index) => &trimmed[..=index],
-        None => trimmed,
-    }
-}
-
-/// Kürzt auf `max` Zeichen (mit „…").
-fn compact_text(text: &str, max: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single_line.chars().count() <= max {
-        return single_line;
-    }
-    let mut out: String = single_line.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-/// Kürzt Parameterbeschreibungen rekursiv (Runde 7, Teil L9).
-fn compact_schema_descriptions(schema: &mut JsonSchema) {
-    if let Some(description) = schema.description.take() {
-        schema.description = Some(compact_text(
-            &description,
-            COMPACT_PARAMETER_DESCRIPTION_CHARS,
-        ));
-    }
-    if let Some(properties) = schema.properties.as_mut() {
-        for property in properties.values_mut() {
-            compact_schema_descriptions(property);
-        }
-    }
-    if let Some(items) = schema.items.as_mut() {
-        compact_schema_descriptions(items);
-    }
-    if let Some(variants) = schema.any_of.as_mut() {
-        for variant in variants.iter_mut() {
-            compact_schema_descriptions(variant);
-        }
-    }
+    spec
 }
 
 /// Sucht den zuständigen `ToolExecutor` für einen Tool-Namen.
@@ -1546,7 +1496,7 @@ fn compact_schema_descriptions(schema: &mut JsonSchema) {
 /// to the session.
 pub fn find_executor(session: &AgentSession, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
     matching_tool_providers(session.registry().tool_providers(), name).find_map(|p| {
-        tool_enabled(session.activation(), p.as_ref(), name)
+        tool_enabled(session, p.as_ref(), name)
             .then(|| p.executor(name))
             .flatten()
     })
@@ -1596,7 +1546,7 @@ const NULL_STRING_ARGUMENT: &str = "null";
 /// Das Parameterschema eines aktivierten Werkzeugs (Runde 7, Teil B3).
 fn tool_parameters_schema(session: &AgentSession, name: &ToolName) -> Option<JsonSchema> {
     matching_tool_providers(session.registry().tool_providers(), name)
-        .filter(|provider| tool_enabled(session.activation(), provider.as_ref(), name))
+        .filter(|provider| tool_enabled(session, provider.as_ref(), name))
         .flat_map(|provider| provider.tools())
         .find_map(|spec| match spec {
             ToolSpec::Function(function) if &function.name == name => Some(function.parameters),
@@ -1662,7 +1612,7 @@ pub fn find_parallel_executor(
     name: &ToolName,
 ) -> Option<Arc<dyn ToolExecutor>> {
     matching_tool_providers(session.registry().tool_providers(), name).find_map(|provider| {
-        (tool_enabled(session.activation(), provider.as_ref(), name)
+        (tool_enabled(session, provider.as_ref(), name)
             && provider.parallel_safe(name))
         .then(|| provider.executor(name))
         .flatten()
@@ -2246,6 +2196,15 @@ fn append_hint(result: &mut ToolCallResult, hint: &str) {
             message.push_str(hint);
         }
     }
+}
+
+#[cfg(test)]
+fn attach_tool_description(
+    session: &AgentSession,
+    context: ToolExecutionContext,
+    call: &ToolCall,
+) -> ToolExecutionContext {
+    prepare_tool_discovery(session, context, call).0
 }
 
 /// Builds the authority passed across the final tool-execution boundary.
@@ -3287,7 +3246,11 @@ async fn resume_after_approval_with_store(
                                     control.cancel_token(),
                                 ) {
                                     Ok(execution_context) => {
-                                        let execution_context = execution_context.with_lifetime_guard(permit.lifetime_guard());
+                                        let (execution_context, discovered) = prepare_tool_discovery(
+                                            session, execution_context, &pending.call,
+                                        );
+                                        let execution_context = execution_context
+                                            .with_lifetime_guard(permit.lifetime_guard());
                                         let started = std::time::Instant::now();
                                         let (outcome, placement) = tokio::select! {
                                             biased;
@@ -3298,10 +3261,11 @@ async fn resume_after_approval_with_store(
                                         };
                                         let duration_ms = started.elapsed().as_millis() as u64;
                                         let cancelled = matches!(outcome, Err(ToolsError::Cancelled));
-                                        let result = match outcome {
+                                        let mut result = match outcome {
                                             Ok(output) => output_to_result(output),
                                             Err(e) => ToolCallResult::error(e.to_string()),
                                         };
+                                        finish_tool_discovery(session, discovered, &mut result);
                                         (result, duration_ms, cancelled, placement)
                                     }
                                     Err(error) => {
@@ -3544,7 +3508,7 @@ async fn drive_turn(
         // gehen in diese Runde (die UIA-Wurzel bekommt ihre über die TUI).
         persist_background_results(session, store, Vec::new()).await?;
         let continuation = continuation_instruction;
-        let mut request = assemble_round_request(
+        let Some((mut request, mut round_context)) = assemble_round_request(
             session,
             ctx,
             &control,
@@ -3553,7 +3517,19 @@ async fn drive_turn(
             continuation,
             max_output_override,
         )
-        .await?;
+        .await?
+        else {
+            return cancel_turn(
+                session,
+                handle,
+                total_usage,
+                control
+                    .cancel_token()
+                    .reason()
+                    .unwrap_or(CancelReason::User),
+            )
+            .await;
+        };
 
         // 4b. Pre-flight-Wächter (Welle 3): geschätzte Request-Größe gegen
         // das Fenster des aktiven Modells. Droht der Request das Fenster zu
@@ -3592,7 +3568,7 @@ async fn drive_turn(
             {
                 last_compaction_tokens_after = Some(outcome.tokens_after);
             }
-            request = assemble_round_request(
+            let Some(reassembled) = assemble_round_request(
                 session,
                 ctx,
                 &control,
@@ -3601,7 +3577,20 @@ async fn drive_turn(
                 continuation,
                 max_output_override,
             )
-            .await?;
+            .await?
+            else {
+                return cancel_turn(
+                    session,
+                    handle,
+                    total_usage,
+                    control
+                        .cancel_token()
+                        .reason()
+                        .unwrap_or(CancelReason::User),
+                )
+                .await;
+            };
+            (request, round_context) = reassembled;
             estimated_tokens = crate::context_budget::estimate_request_tokens(
                 &request,
                 session.token_calibration(),
@@ -3635,19 +3624,6 @@ async fn drive_turn(
             history_items_dropped: u32::try_from(history_items_dropped).unwrap_or(u32::MAX),
             observed_usage: None,
         };
-        tracing::info!(
-            size_bytes = estimated_bytes,
-            estimated_tokens,
-            system_bytes = request_size.system_bytes,
-            instruction_bytes = request_size.instruction_bytes,
-            data_bytes = request_size.data_bytes,
-            history_bytes = request_size.history_bytes,
-            media_bytes = request_size.media_bytes,
-            tool_schema_bytes = request_size.tool_schema_bytes,
-            legacy_context_bytes = request_size.legacy_context_bytes,
-            "model.request"
-        );
-
         // Races the model call itself against `control`'s `CancelToken`
         // (W4a A-LOOP Moduldoku: "Der Modellaufruf selbst läuft gegen
         // `CancelToken::cancelled`"). `biased` ensures an already-cancelled
@@ -3669,7 +3645,28 @@ async fn drive_turn(
                 )
                 .await;
             }
-            result = crate::model::with_current_session(respond_session, model.respond(request)) => result,
+            result = crate::model::with_current_session(
+                respond_session,
+                control.retry_progress(),
+                async {
+                    let attempt = round_context.before_dispatch(session, ctx, &request)?;
+                    tracing::info!(
+                        size_bytes = estimated_bytes,
+                        estimated_tokens,
+                        system_bytes = request_size.system_bytes,
+                        instruction_bytes = request_size.instruction_bytes,
+                        data_bytes = request_size.data_bytes,
+                        history_bytes = request_size.history_bytes,
+                        media_bytes = request_size.media_bytes,
+                        tool_schema_bytes = request_size.tool_schema_bytes,
+                        legacy_context_bytes = request_size.legacy_context_bytes,
+                        "model.request"
+                    );
+                    Ok::<_, CoreError>(crate::model::with_context_attempt(
+                        attempt, async { model.respond(request).await },
+                    ).await)
+                },
+            ) => result?,
         };
         // `ModelError::Cancelled` can also surface from inside `respond()`
         // itself (a cancel-aware provider observed the token before this
@@ -4609,6 +4606,7 @@ async fn drive_turn(
                             control.cancel_token(),
                         ) {
                             Ok(execution_context) => {
+                                let (execution_context, discovered) = prepare_tool_discovery(session, execution_context, &call);
                                 let execution_context = execution_context.with_lifetime_guard(permit.lifetime_guard());
                                 let started = std::time::Instant::now();
                                 // Fix B (Moduldoku „Siebter Nachtrag"): racet
@@ -4626,10 +4624,11 @@ async fn drive_turn(
                                 };
                                 let duration_ms = started.elapsed().as_millis() as u64;
                                 let cancelled = matches!(outcome, Err(ToolsError::Cancelled));
-                                let result = match outcome {
+                                let mut result = match outcome {
                                     Ok(output) => output_to_result(output),
                                     Err(e) => ToolCallResult::error(e.to_string()),
                                 };
+                                finish_tool_discovery(session, discovered, &mut result);
                                 (result, duration_ms, cancelled, placement)
                             }
                             Err(error) => {

@@ -1,65 +1,109 @@
 //! The CLI consumes the public SDK command port using its enrolled profile.
 
-use std::future::Future;
-use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+mod pins;
+mod receipts;
 
-use harw_types::ContentDigest;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use harw_tui::app::pinned_command::{CommandSource, CommandSourceFactory};
+use tokio::sync::OnceCell;
+
+use harw_node_transport::AuthHubSign as _;
 use harwness_sdk::{
-    ConnectionProfile, NodeContext, OperatorCommandChannel, OperatorCommandClient,
-    OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent, OperatorCommandReceipt,
-    OperatorCommandState, OperatorCommandStatus,
+    ConnectionProfile, NodeContext, NodeCredentials, NodeSigner, OperatorCommandChannel,
+    OperatorCommandClient, OperatorCommandConnection, OperatorCommandError, OperatorCommandEvent,
+    OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, SigningError,
 };
 
-use crate::attach_cmd::{NodeRoute, Target, load_node_identity_for_profile, resolve_target};
+use crate::attach_cmd::{
+    NodeCustodyConfig, NodeRoute, Target, alias_store, resolve_target, target_from_record,
+};
 use crate::cli::{AttachArgs, OperatorCommandAction, OperatorCommandArgs};
 
 mod output;
-mod receipts;
-
 use output::OutputText;
 
-struct CommandTarget {
+const STALE_CUSTODY: &str = "The enrolled AuthHub identity changed. Reopen this command client to select the current enrollment.";
+
+struct Custodian {
+    home: PathBuf,
+    profile: String,
+    selected: NodeCustodyConfig,
+}
+
+impl NodeSigner for Custodian {
+    fn sign<'a>(
+        &'a self,
+        key_id: &'a str,
+        message: &'a [u8],
+    ) -> harwness_sdk::BoxFuture<'a, Result<Vec<u8>, SigningError>> {
+        Box::pin(async move {
+            let current =
+                NodeCustodyConfig::load(&self.home, &self.profile).map_err(|_| SigningError)?;
+            if harw_home::active_profile_name(&self.home) != self.profile
+                || !current.same_custody(&self.selected)
+                || key_id != current.node.as_str()
+            {
+                return Err(SigningError);
+            }
+            // Reload the configured bearer credential for this operation. The
+            // SDK checks the signature against the selected public identity.
+            let signer =
+                crate::session_listener::HubSign(current.authhub().map_err(|_| SigningError)?);
+            signer
+                .sign_with_key(
+                    crate::session_listener::NODE_IDENTITY_NAMESPACE,
+                    key_id,
+                    message.to_vec(),
+                )
+                .await
+                .map_err(|_| SigningError)
+        })
+    }
+}
+
+struct CommandEnrollment {
     home: PathBuf,
     enrolled_profile: String,
     state_dir: PathBuf,
     pins: String,
-    target: Target,
-    alias: String,
-    caller_node: harw_types::NodeId,
-    caller_key: ContentDigest,
-    client: OperatorCommandClient,
+    custody: NodeCustodyConfig,
+    public_key: Vec<u8>,
+    context: NodeContext,
 }
 
-impl CommandTarget {
-    async fn new(target: Target, home: PathBuf) -> Result<Self, String> {
+struct EnrollmentPins {
+    state_dir: PathBuf,
+    pins: String,
+}
+
+impl EnrollmentPins {
+    fn load(home: &Path, enrolled_profile: &str) -> Result<Self, String> {
+        let state_dir =
+            crate::session_serve_remote::remote_state_dir_for_profile(home, enrolled_profile)?;
+        let pins = read_pins(&state_dir)?;
+        let (_, invalid) = crate::session_listener::parse_peers(&pins);
+        if invalid != 0 {
+            return Err("The enrolled profile contains invalid peer pins".into());
+        }
+        Ok(Self { state_dir, pins })
+    }
+
+    fn profile(&self, target: &Target) -> Result<ConnectionProfile, String> {
         let Target::Node {
             alias,
             endpoint,
             expected_node,
             route: NodeRoute::OnionOnly,
-        } = &target
+        } = target
         else {
             return Err("Operator commands require an explicitly pinned Onion host alias".into());
         };
-        let enrolled_profile = harw_home::active_profile_name(&home);
-        let state_dir =
-            crate::session_serve_remote::remote_state_dir_for_profile(&home, &enrolled_profile)?;
-        let pins = read_pins(&state_dir)?;
-        let (_, invalid) = crate::session_listener::parse_peers(&pins);
-        if invalid != 0 {
-            return Err("The enrolled profile contains invalid or duplicate peer pins".into());
-        }
-        let exact_pin = pins
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| line.split_once('|'))
-            .find_map(|(node, public_key)| {
-                (node.trim() == expected_node.as_str()).then(|| public_key.trim())
-            })
-            .ok_or("Selected command host has no pinned key in the enrolled profile")?;
-        let profile = ConnectionProfile::from_json(
+        let exact_pin = pins::selected_pin(&self.pins, expected_node)?;
+        ConnectionProfile::from_json(
             &serde_json::json!({
                 "version": 1,
                 "label": alias,
@@ -69,65 +113,142 @@ impl CommandTarget {
             })
             .to_string(),
         )
-        .map_err(|error| error.to_string())?;
-        let local = load_node_identity_for_profile(&home, &enrolled_profile).await?;
-        let caller_node = local.node_id().clone();
-        let caller_key = ContentDigest::of(&local.identity.public_key);
-        let tor_root = state_dir.join("operator-command-tor-client");
+        .map_err(|error| error.to_string())
+    }
+}
+
+impl CommandEnrollment {
+    async fn load(
+        home: PathBuf,
+        enrolled_profile: String,
+        pins: EnrollmentPins,
+        trusted: &[ConnectionProfile],
+    ) -> Result<Self, String> {
+        let custody = NodeCustodyConfig::load(&home, &enrolled_profile)?;
+        let public_key = custody.public_key(&custody.authhub()?).await?;
+        let signer = Custodian {
+            home: home.clone(),
+            profile: enrolled_profile.clone(),
+            selected: custody.clone(),
+        };
+        let credentials = NodeCredentials::new(custody.node.as_str(), public_key.clone(), signer)
+            .map_err(|error| error.to_string())?;
+        let tor_root = pins.state_dir.join("operator-command-tor-client");
         let state = tor_root.join("state");
         let cache = tor_root.join("cache");
         for path in [&tor_root, &state, &cache] {
             crate::session_serve::private_dir(path)?;
         }
-        let context = NodeContext::from_operator_transport_node(local, std::slice::from_ref(&profile))
+        let context = NodeContext::new(credentials, trusted)
             .map_err(|error| error.to_string())?
             .with_onion_storage(state, cache);
-        let client = context
-            .operator_commands(&profile)
-            .map_err(|error| error.to_string())?;
         Ok(Self {
             home,
             enrolled_profile,
-            state_dir,
-            pins,
-            alias: alias.clone(),
-            target,
-            caller_node,
-            caller_key,
-            client,
+            state_dir: pins.state_dir,
+            pins: pins.pins,
+            custody,
+            public_key,
+            context,
         })
     }
 
-    fn require_same_identity(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), String> {
         if harw_home::active_profile_name(&self.home) != self.enrolled_profile
-            || crate::session_serve_remote::remote_state_dir(&self.home)? != self.state_dir
             || read_pins(&self.state_dir)? != self.pins
-            || resolve_target(&selector(&self.alias))? != self.target
         {
             return Err("Enrolled profile or pins changed during the operator command".into());
         }
         Ok(())
     }
 
-    async fn verify_enrollment(&self) -> Result<(), String> {
-        self.require_same_identity()?;
-        let current = load_node_identity_for_profile(&self.home, &self.enrolled_profile).await?;
-        self.require_same_identity()?;
-        if current.node_id() != &self.caller_node
-            || ContentDigest::of(&current.identity.public_key) != self.caller_key
-        {
-            return Err("The operator command's enrolled caller changed".into());
+    async fn verify_custody(&self) -> Result<(), String> {
+        self.check()?;
+        let current = NodeCustodyConfig::load(&self.home, &self.enrolled_profile)?;
+        if !current.same_custody(&self.custody) {
+            return Err(STALE_CUSTODY.into());
+        }
+        // Query the live latest key. Rotation generates a fresh public key,
+        // which also changes the caller's receipt identity in the SDK.
+        let public_key = current.public_key(&current.authhub()?).await?;
+        self.check()?;
+        let after = NodeCustodyConfig::load(&self.home, &self.enrolled_profile)?;
+        if public_key != self.public_key || !after.same_custody(&current) {
+            return Err(STALE_CUSTODY.into());
         }
         Ok(())
     }
+}
 
-    async fn save_receipt(&self, receipt: &OperatorCommandReceipt) -> Result<PathBuf, String> {
-        let state_dir = self.state_dir.clone();
-        let alias = self.alias.clone();
-        let receipt = receipt.clone();
-        tokio::task::spawn_blocking(move || receipts::save(&state_dir, &alias, &receipt))
-            .await
-            .map_err(|error| error.to_string())?
+struct CommandTarget {
+    enrollment: Arc<CommandEnrollment>,
+    client: OperatorCommandClient,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    managed: Option<Arc<crate::attach_cmd::hosted::PinnedSource>>,
+}
+
+impl CommandTarget {
+    async fn new(target: Target, home: PathBuf) -> Result<Self, String> {
+        let enrolled_profile = harw_home::active_profile_name(&home);
+        let pins = EnrollmentPins::load(&home, &enrolled_profile)?;
+        let profile = pins.profile(&target)?;
+        let enrollment =
+            CommandEnrollment::load(home, enrolled_profile, pins, std::slice::from_ref(&profile))
+                .await?;
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let managed = crate::attach_cmd::target_rollover(&enrollment.home, target, None).await?;
+        Self::selected(
+            Arc::new(enrollment),
+            &profile,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            managed,
+        )
+        .await
+    }
+
+    async fn selected(
+        enrollment: Arc<CommandEnrollment>,
+        profile: &ConnectionProfile,
+        #[cfg(all(target_os = "linux", feature = "onion"))] managed: Option<Arc<crate::attach_cmd::hosted::PinnedSource>>,
+    ) -> Result<Self, String> {
+        let client = enrollment
+            .context
+            .operator_commands(profile)
+            .map_err(|error| error.to_string())?;
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let client = match &managed {
+            Some(source) => client
+                .with_managed_rollover(
+                    source
+                        .managed_owner()
+                        .await?
+                        .ok_or("Managed command enrollment changed")?,
+                )
+                .map_err(|error| error.to_string())?,
+            None => client,
+        };
+        Ok(Self {
+            enrollment,
+            client,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            managed,
+        })
+    }
+
+    fn require_same_identity(&self) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        match &self.managed {
+            Some(source) => source.require_managed()?,
+            None if crate::attach_cmd::target_rollover_present(
+                &self.enrollment.home,
+                self.client.label(),
+            )? =>
+            {
+                return Err("The command's managed Onion selection changed.".into());
+            }
+            None => {}
+        }
+        self.enrollment.check()
     }
 
     async fn connect(&self) -> Result<OperatorCommandConnection, String> {
@@ -137,16 +258,132 @@ impl CommandTarget {
             .connect()
             .await
             .map_err(|error| error.to_string())?;
-        self.verify_enrollment().await?;
+        self.check_current()?;
         Ok(connection)
     }
 }
 
-fn selector(alias: &str) -> AttachArgs {
-    AttachArgs {
+impl CommandSource for CommandTarget {
+    fn client(&self) -> &OperatorCommandClient {
+        &self.client
+    }
+
+    fn check_current(&self) -> Result<(), String> {
+        self.require_same_identity()?;
+        // A new locator for the original node preserves its pin. A repointed
+        // alias or a different credential profile requires fresh selection.
+        if !matches!(
+            resolve_alias(self.client.label())?,
+            Target::Node { route: NodeRoute::OnionOnly, expected_node, .. }
+                if expected_node == self.client.node_id()
+        ) {
+            return Err("The command alias no longer selects the original node".into());
+        }
+        Ok(())
+    }
+
+    fn verify_enrollment(&self) -> harwness_sdk::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async {
+            self.check_current()?;
+            self.enrollment.verify_custody().await?;
+            self.check_current()
+        })
+    }
+
+    fn save_receipt(&self, receipt: &OperatorCommandReceipt) -> Result<PathBuf, String> {
+        self.client
+            .validate_receipt(receipt)
+            .map_err(receipt_error)?;
+        self.check_current()?;
+        receipts::save(&self.enrollment.state_dir, self.client.label(), receipt)
+    }
+}
+
+fn resolve_alias(alias: &str) -> Result<Target, String> {
+    resolve_target(&AttachArgs {
+        rollover_preflight: false,
+        rollover_recover: None,
         host: Some(alias.into()),
         socket: None,
         session: None,
+    })
+}
+
+/// Shares one enrolled SDK context and Tor runtime across this TUI's commands.
+pub(crate) struct WorkspaceSources {
+    home: PathBuf,
+    profile: String,
+    enrollment: OnceCell<Arc<CommandEnrollment>>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    hosted: Option<Arc<crate::attach_cmd::hosted::PinnedSource>>,
+}
+
+impl WorkspaceSources {
+    pub(crate) fn new(home: PathBuf) -> Self {
+        Self {
+            profile: harw_home::active_profile_name(&home),
+            home,
+            enrollment: OnceCell::new(),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            hosted: None,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) fn with_hosted(
+        mut self,
+        source: Arc<crate::attach_cmd::hosted::PinnedSource>,
+    ) -> Self {
+        self.hosted = Some(source);
+        self
+    }
+
+    async fn target(&self, alias: &str) -> Result<CommandTarget, String> {
+        if harw_home::active_profile_name(&self.home) != self.profile {
+            return Err("The active enrollment changed after this command client started".into());
+        }
+        let target = resolve_alias(alias)?;
+        let pins = EnrollmentPins::load(&self.home, &self.profile)?;
+        let profile = pins.profile(&target)?;
+        let enrollment = self
+            .enrollment
+            .get_or_try_init(|| async {
+                // Alias records supply routes. Only keys in the enrolled peer
+                // registry can contribute to the SDK's verifier.
+                let mut trusted = vec![profile.clone()];
+                trusted.extend(
+                    alias_store()?
+                        .list()
+                        .map_err(|error| error.to_string())?
+                        .iter()
+                        .filter_map(|record| target_from_record(record).ok())
+                        .filter_map(|target| pins.profile(&target).ok()),
+                );
+                CommandEnrollment::load(self.home.clone(), self.profile.clone(), pins, &trusted)
+                    .await
+                    .map(Arc::new)
+            })
+            .await?;
+        enrollment.check()?;
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let managed =
+            crate::attach_cmd::target_rollover(&self.home, target, self.hosted.as_deref()).await?;
+        CommandTarget::selected(
+            Arc::clone(enrollment),
+            &profile,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            managed,
+        )
+        .await
+    }
+}
+
+impl CommandSourceFactory for WorkspaceSources {
+    fn select<'a>(
+        &'a self,
+        alias: &'a str,
+    ) -> harwness_sdk::BoxFuture<'a, Result<Box<dyn CommandSource>, String>> {
+        Box::pin(async move { Ok(Box::new(self.target(alias).await?) as Box<dyn CommandSource>) })
     }
 }
 
@@ -160,7 +397,7 @@ pub(crate) fn run(
     home_override: Option<PathBuf>,
 ) -> Result<u8, String> {
     let action = &args.action;
-    let target = resolve_target(&selector(action.host()))?;
+    let target = resolve_alias(action.host())?;
     let home = crate::home::resolve_home(home_override)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -172,11 +409,21 @@ pub(crate) fn run(
         if let OperatorCommandAction::Status { receipt, .. }
         | OperatorCommandAction::Cancel { receipt, .. } = action
         {
-            target.client.validate_receipt(receipt).map_err(receipt_error)?;
+            target
+                .client
+                .validate_receipt(receipt)
+                .map_err(receipt_error)?;
         }
         let mut connection = target.connect().await?;
         match action {
             OperatorCommandAction::Profiles { .. } => {
+                target.require_same_identity()?;
+                if connection.profiles().is_empty() {
+                    println!(
+                        "No operator command execution profiles are ready on {}",
+                        target.client.node_id()
+                    );
+                }
                 for profile in connection.profiles() {
                     println!(
                         "{} account={} workspace={} {:?}",
@@ -202,13 +449,14 @@ pub(crate) fn run(
             }
             OperatorCommandAction::Status { receipt, .. } => {
                 let status = connection.status(receipt).await.map_err(receipt_error)?;
-                target.verify_enrollment().await?;
+                target.require_same_identity()?;
                 println!("{}", summary(&status));
                 Ok(0)
             }
             OperatorCommandAction::Cancel { receipt, .. } => {
-                let status = connection.cancel(receipt).await.map_err(receipt_error)?;
                 target.verify_enrollment().await?;
+                let status = connection.cancel(receipt).await.map_err(receipt_error)?;
+                target.require_same_identity()?;
                 println!("{}", summary(&status));
                 Ok(0)
             }
@@ -233,7 +481,7 @@ async fn run_command(
         .prepare(execution_profile, workspace, argv)
         .map_err(|error| error.to_string())?;
     let receipt = intent.receipt();
-    let saved = target.save_receipt(&receipt).await?;
+    let saved = target.save_receipt(&receipt)?;
     target.verify_enrollment().await?;
     // A private, durable receipt is already available if stderr closes.
     eprintln!(
@@ -377,5 +625,108 @@ fn exit_code(
         OperatorCommandState::Cancelled => Ok(130),
         OperatorCommandState::TimedOut => Ok(124),
         state => Err(format!("Operator command ended in state {state:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The test fixture uses the same trusted config loader and an isolated
+    // AuthHub public-key responder. It stops before dialing a command target.
+    #[tokio::test]
+    async fn same_profile_reenrollment_and_rotated_hub_key_refuse_before_command_connect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let home = tempfile::tempdir()?;
+        let profile = harw_home::active_profile_name(home.path());
+        let state_dir =
+            crate::session_serve_remote::remote_state_dir_for_profile(home.path(), &profile)?;
+        crate::session_serve::private_dir(&state_dir)?;
+        let pins = "";
+        harw_fsutil::write_atomic(
+            &state_dir.join(crate::session_listener::PEERS_FILE),
+            pins.as_bytes(),
+            harw_fsutil::AtomicWriteOptions::private(),
+        )?;
+        let socket = home.path().join("auth.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let file = home.path().join("config.toml");
+        let configure = |node: &str, auth_socket: &Path| {
+            std::fs::write(
+                &file,
+                format!(
+                    "[session_listener]\nnode_id = \"{node}\"\n[infrastructure]\nauth_socket = \"{}\"\n",
+                    auth_socket.display(),
+                ),
+            )
+        };
+        configure("original", &socket)?;
+        let selected = NodeCustodyConfig::load(home.path(), &profile)?;
+        let signer = Custodian {
+            home: home.path().into(),
+            profile: profile.clone(),
+            selected: selected.clone(),
+        };
+        let key = vec![1; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+        let context =
+            NodeContext::new(NodeCredentials::new("original", key.clone(), signer)?, &[])?;
+        let enrollment = CommandEnrollment {
+            home: home.path().into(),
+            enrolled_profile: profile,
+            state_dir,
+            pins: pins.into(),
+            custody: selected,
+            public_key: key,
+            context,
+        };
+        configure("replacement", &socket)?;
+        assert_eq!(enrollment.verify_custody().await, Err(STALE_CUSTODY.into()));
+        configure("original", &home.path().join("replacement-auth.sock"))?;
+        assert_eq!(enrollment.verify_custody().await, Err(STALE_CUSTODY.into()));
+        configure("original", &socket)?;
+        let reply = async {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await?;
+            assert!(line.starts_with("GET /v1/keys/harw.node-identity/original/public "));
+            while !line.is_empty() && line != "\r\n" {
+                line.clear();
+                socket.read_line(&mut line).await?;
+            }
+            let rotated = [2; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\n\r\n",
+                rotated.len(),
+            );
+            socket.write_all(response.as_bytes()).await?;
+            socket.write_all(&rotated).await
+        };
+        let (result, replied) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(enrollment.verify_custody(), reply)
+        })
+        .await?;
+        replied?;
+        assert_eq!(result, Err(STALE_CUSTODY.into()));
+        Ok(())
+    }
+
+    #[test]
+    fn command_exit_codes_distinguish_normal_completion_timeout_and_cancel() {
+        assert_eq!(
+            exit_code(OperatorCommandState::Exited, Some(0), None),
+            Ok(0)
+        );
+        assert_eq!(
+            exit_code(OperatorCommandState::TimedOut, None, Some(9)),
+            Ok(124)
+        );
+        assert_eq!(
+            exit_code(OperatorCommandState::Cancelled, None, Some(9)),
+            Ok(130)
+        );
     }
 }

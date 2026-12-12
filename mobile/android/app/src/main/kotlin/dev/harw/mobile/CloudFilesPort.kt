@@ -13,11 +13,22 @@ internal interface CloudFilesSources : AutoCloseable {
 }
 
 internal data class CloudFileSource(val id: String, val label: String, val removable: Boolean)
-internal data class CloudFileExport(val id: String, val label: String)
+internal data class CloudFileExport(val id: String, val label: String, val absolutePath: String? = null)
 internal data class CloudFileEntry(
     val reference: String, val label: String, val isDirectory: Boolean, val size: Long?, val revision: String,
 )
-internal data class CloudFilePage(val entries: List<CloudFileEntry>, val nextCursor: String?)
+internal const val MaxCloudDirectoryEntries = 4096
+
+internal data class CloudFilePage(val entries: List<CloudFileEntry>, val nextCursor: String?) {
+    fun append(page: CloudFilePage, visited: Set<String>): CloudFilePage {
+        if (entries.size + page.entries.size > MaxCloudDirectoryEntries) throw CloudFileException(CloudFileIssue.TooLarge)
+        val known = entries.mapTo(HashSet()) { it.reference }
+        if (page.nextCursor?.let(visited::contains) == true || page.entries.any { !known.add(it.reference) }) {
+            throw CloudFileException(CloudFileIssue.Changed)
+        }
+        return CloudFilePage(entries + page.entries, page.nextCursor)
+    }
+}
 
 internal interface CloudFileStream : AutoCloseable {
     val length: Long

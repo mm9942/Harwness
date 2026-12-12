@@ -1,4 +1,4 @@
-use harw_protocol::operator_command::{CommandSpec, Receipt};
+use harw_protocol::operator_command::{CommandSpec, ProfileInfo, Receipt};
 use harw_types::NodeId;
 
 fn specification() -> CommandSpec {
@@ -53,4 +53,31 @@ fn request_rejects_traversal_and_unbounded_parameters() {
     input.argv[0] = "/usr/bin/printf".into();
     input.argv[1] = "x".repeat(16_384);
     assert!(input.digest().is_err());
+}
+
+#[test]
+fn owner_host_profile_binds_reserved_id_root_account_and_exact_cwd() {
+    for (id, account, cwd, valid) in [
+        ("owner-root", "root", "/root", true),
+        ("owner-root-check", "root", "/root", true),
+        ("owner-root-", "root", "/root", false),
+        ("owner-root", "isolated", "/root", false),
+        ("owner-root", "root", "scratch", false),
+        ("owner-root", "root", "/root/", false),
+        ("maintenance", "root", "scratch", false),
+        ("maintenance", "isolated", "/root", false),
+        ("maintenance", "isolated", "scratch", true),
+    ] {
+        let profile = ProfileInfo {
+            id: id.into(), account: account.into(), cwd: cwd.into(),
+            argv: vec!["/usr/bin/id".into()],
+        };
+        assert_eq!(profile.fingerprint().is_ok(), valid, "{id} {account} {cwd}");
+    }
+    let mut command = specification();
+    let isolated = command.digest().expect("isolated spec");
+    command.profile = "owner-root".into();
+    assert!(command.digest().is_err());
+    command.cwd = "/root".into();
+    assert_ne!(command.digest().expect("owner host spec"), isolated);
 }

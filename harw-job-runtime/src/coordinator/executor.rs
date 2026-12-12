@@ -235,6 +235,11 @@ pub struct StartedAttempt<I> {
     pub run: AttemptRun,
 }
 
+/// Bounded local preparation to run in the blocking pool after the attempt
+/// enters durable `Starting`. It may stage resources for this attempt only.
+/// The coordinator rechecks the lease and cancellation before `start`.
+pub type AttemptPreparation = Box<dyn FnOnce() -> Result<(), RuntimeError> + Send>;
+
 /// What a persisted identity corresponds to now (Job-Runtime-Doc §15).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -258,6 +263,13 @@ pub enum Probe {
 pub trait Executor: Send + Sync + 'static {
     /// Persistable recovery identity of a started process.
     type Identity: Clone + fmt::Debug + Serialize + DeserializeOwned + Send + Sync + 'static;
+
+    /// Optionally stages inputs for the exact claimed attempt before launch.
+    /// Constructing the preparation has no external effects. It must not
+    /// start a process or perform activation; it runs before the final fence.
+    fn prepare(&self, _spec: &JobSpec, _ctx: &AttemptContext) -> Option<AttemptPreparation> {
+        None
+    }
 
     /// Starts one attempt of `spec`.
     ///

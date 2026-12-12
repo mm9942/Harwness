@@ -69,6 +69,101 @@ fn accepted(intent: &Intent) -> CommandStatus {
 }
 
 #[tokio::test]
+async fn fleet_commit_lost_reply_keeps_the_original_c1_receipt_and_cannot_repeat() {
+    use harw_protocol::fleet_process::ProcessPlacement;
+    use harw_protocol::fleet_turn::FleetWorkerPeer;
+    use std::num::NonZeroU64;
+
+    let (node, mut connection, mut peer) = setup().await;
+    let profile = profile();
+    let id = "0000000000000000000000000000c101".to_owned();
+    let spec = CommandSpec {
+        node: node.clone(),
+        profile: profile.id.clone(),
+        cwd: profile.cwd.clone(),
+        argv: profile.argv.clone(),
+    };
+    let receipt = Receipt {
+        request_id: id.clone(),
+        digest: spec.digest().unwrap(),
+    };
+    let offer = ProcessOffer {
+        nonce: [33; 32],
+        placement: ProcessPlacement {
+            fleet: "fleet".into(),
+            tenant: "tenant".into(),
+            worker_epoch: NonZeroU64::MIN,
+            owner_epoch: NonZeroU64::MIN,
+            owner_instance: "worker".into(),
+            owner_onion: "client.onion:443".into(),
+            worker: FleetWorkerPeer {
+                node: node.as_str().into(),
+                fingerprint: [23; 32],
+                onion: "control.onion:443".into(),
+            },
+            profile: profile.id.clone(),
+            account: profile.account.clone(),
+            profile_fingerprint: profile.fingerprint().unwrap(),
+            receipt: receipt.clone(),
+        },
+    };
+    let (prepared, ()) = tokio::join!(
+        connection.prepare_fleet_process(&profile.id, id.clone()),
+        async {
+            assert!(
+                matches!(read_request(&mut peer).await, Client::FleetPrepareV1 { profile: requested, request_id }
+            if requested == profile.id && request_id == id)
+            );
+            send_control(
+                &mut peer,
+                Server::FleetOfferV1 {
+                    offer: offer.clone(),
+                },
+            )
+            .await;
+        }
+    );
+    assert_eq!(prepared, Ok(offer.clone()));
+    let (result, ()) = tokio::join!(connection.commit_fleet_process(&offer), async {
+        assert!(
+            matches!(read_request(&mut peer).await, Client::FleetCommitV1 { nonce } if nonce == offer.nonce)
+        );
+        drop(peer);
+    });
+    assert_eq!(result, Err(CommandError::OutcomeUnknown));
+    assert_eq!(
+        connection.commit_fleet_process(&offer).await,
+        Err(CommandError::Invalid)
+    );
+    let (_, mut attached, mut peer) = setup().await;
+    let final_status = CommandStatus {
+        receipt: receipt.clone(),
+        profile: profile.id,
+        cwd: profile.cwd,
+        state: CommandState::Exited,
+        exit_code: Some(0),
+        signal: None,
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        stdout_truncated: false,
+        stderr_truncated: false,
+    };
+    let (read, ()) = tokio::join!(attached.status(&receipt), async {
+        assert!(
+            matches!(read_request(&mut peer).await, Client::Status { receipt: original } if original == receipt)
+        );
+        send_control(
+            &mut peer,
+            Server::Status {
+                status: final_status.clone(),
+            },
+        )
+        .await;
+    });
+    assert_eq!(read, Ok(final_status));
+}
+
+#[tokio::test]
 async fn lost_ack_consumes_intent_and_reconciliation_only_requests_status() {
     let (node, mut connection, mut peer) = setup().await;
     let mut intent = intent(node);

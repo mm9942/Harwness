@@ -84,7 +84,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use harw_node_listener::{DeviceRecord, DeviceRegistry, NodeListener, RegistryIdentityMapper};
+use harw_node_listener::{DeviceRecord, DeviceRegistry, HostRevoker, NodeListener, RegistryIdentityMapper};
 use harw_node_transport::{
     NodeTransportServer, PinnedPeers, ServerOptions, TranscriptWrappedVerifier,
 };
@@ -169,21 +169,33 @@ impl TurnDriver for Driver {
                 turn_id: turn_id.clone(),
                 thread_id: ThreadId::new(),
             }));
-            if input.text == "request approval" {
+            if matches!(input.text.as_str(), "request approval" | "ask question") {
                 let requested_at = jiff::Timestamp::now();
+                let question = input.text == "ask question";
                 let request = ApprovalRequest {
                     id: ApprovalId::new(),
                     work_id: WorkId::new(),
                     kind: ApprovalKind::DynamicTool {
                         turn_id,
-                        tool_name: "fixture".into(),
-                        arguments: serde_json::Value::Null,
+                        tool_name: if question { "ask_user" } else { "fixture" }.into(),
+                        arguments: if question {
+                            serde_json::json!({"questions": [{
+                                "question": "Which report?",
+                                "options": [{"label": "Daily"}, {"label": "Weekly"}]
+                            }]})
+                        } else {
+                            serde_json::Value::Null
+                        },
                     },
                     summary: "Approval fixture".into(),
                     risk: RiskLevel::Low,
                     requested_at,
                     timeout_at: ApprovalRequest::default_timeout_at(requested_at),
-                    decisions: vec![ReviewDecision::Rejected],
+                    decisions: if question {
+                        vec![ReviewDecision::Approved, ReviewDecision::Rejected]
+                    } else {
+                        vec![ReviewDecision::Rejected]
+                    },
                 };
                 self.approvals.issue(&input.session_id, request.clone())?;
                 sink.emit(DriverEvent::ApprovalRequested(request));
@@ -238,6 +250,7 @@ struct HostFixture {
     profile: ServerProfile,
     driver: Arc<Driver>,
     host: Arc<SessionHost>,
+    revoker: HostRevoker,
     listener: JoinHandle<()>,
     dir: tempfile::TempDir,
     intake: harw_node_listener::StreamIntake,
@@ -246,6 +259,10 @@ struct HostFixture {
 
 impl HostFixture {
     async fn start() -> TestResult<Self> {
+        Self::start_with_approval(false).await
+    }
+
+    async fn start_with_approval(approve_optin: bool) -> TestResult<Self> {
         let dir = tempfile::tempdir()?;
         let phone = generate_identity("Phone".into())?;
         let phone_key = phone.private_key.clone();
@@ -268,7 +285,7 @@ impl HostFixture {
             tier: PermissionTier::Operator,
             revoked: false,
             label: "Phone".into(),
-            approve_optin: false,
+            approve_optin,
         })?;
         let driver = Arc::new(Driver {
             calls: AtomicUsize::new(0),
@@ -288,6 +305,7 @@ impl HostFixture {
             WsLimits::default(),
         );
         let intake = node_listener.intake();
+        let revoker = node_listener.revoker();
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let profile = ServerProfile {
             version: 1,
@@ -309,6 +327,7 @@ impl HostFixture {
             profile,
             driver,
             host,
+            revoker,
             listener,
             dir,
             intake,
@@ -329,7 +348,16 @@ async fn wait_for(
     id: &str,
     ready: impl Fn(&SessionSnapshot) -> bool,
 ) -> TestResult<SessionSnapshot> {
-    Ok(tokio::time::timeout(WAIT, async {
+    wait_for_within(core, id, WAIT, ready).await
+}
+
+async fn wait_for_within(
+    core: &MobileCore,
+    id: &str,
+    limit: Duration,
+    ready: impl Fn(&SessionSnapshot) -> bool,
+) -> TestResult<SessionSnapshot> {
+    Ok(tokio::time::timeout(limit, async {
         loop {
             let snapshot = core.snapshot(id.to_owned())?;
             if ready(&snapshot) {
@@ -524,6 +552,167 @@ async fn pending_approval_is_visible_but_phone_without_grant_cannot_resolve_it()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopening_waiting_chat_replays_request_without_reconnecting_other_chat() -> TestResult {
+    let fixture = HostFixture::start_with_approval(true).await?;
+    fixture.core.connect(fixture.profile.clone())?;
+    exercise_waiting_chat_replay(&fixture, WAIT).await
+}
+
+#[cfg(feature = "live-onion-approvals")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires live Tor and creates an ephemeral Onion test service"]
+async fn live_onion_waiting_chat_replays_request_without_reconnecting_other_chat() -> TestResult {
+    use harw_onion::{OnionServer, OnionServerConfig};
+
+    const NETWORK: Duration = Duration::from_secs(180);
+    const ATTACHMENT: Duration = Duration::from_secs(30);
+
+    let fixture = HostFixture::start_with_approval(true).await?;
+    tokio::time::timeout(WAIT, async {
+        while fixture.host.listener_enabled("node") != Some(true) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let root = fixture.dir.path();
+    let intake = fixture.intake.clone();
+    let server = OnionServer::launch_verified(
+        OnionServerConfig::new(root.join("service-state"), root.join("service-cache")),
+        |_| {},
+        move |stream| {
+            let intake = intake.clone();
+            async move {
+                let _ = intake.serve_onion(stream, ATTACHMENT).await;
+            }
+        },
+    )
+    .await?;
+
+    let result = async {
+        if !server.wait_reachable(NETWORK).await {
+            return Err("approval fixture Onion service did not publish".into());
+        }
+        let core = &fixture.core;
+        core.set_tor_directories(
+            root.join("client-state").to_string_lossy().into_owned(),
+            root.join("client-cache").to_string_lossy().into_owned(),
+        )?;
+        let mut profile = fixture.profile.clone();
+        profile.endpoint.clear();
+        profile.onion = Some(server.locator().to_string());
+        core.set_profile_route_preference(profile.clone(), RoutePreference::Onion)?;
+        core.connect(profile)?;
+        assert_eq!(core.status().route, Some(ConnectionRoute::Onion));
+        exercise_waiting_chat_replay(&fixture, ATTACHMENT).await?;
+        assert_eq!(core.status().route, Some(ConnectionRoute::Onion));
+        Ok(())
+    }
+    .await;
+
+    fixture.core.disconnect();
+    server.stop_and_join().await;
+    result
+}
+
+async fn exercise_waiting_chat_replay(fixture: &HostFixture, limit: Duration) -> TestResult {
+    let core = &fixture.core;
+    let other = core.create_session(None)?.session_id;
+    core.open_session(other.clone())?;
+    let other_visit = wait_for_within(core, &other, limit, |view| view.online)
+        .await?
+        .approval_visit
+        .ok_or("other chat visit")?;
+
+    let reply = serde_json::json!({
+        "answers": [{"question": "Which report?", "selected": ["Daily"]}]
+    })
+    .to_string();
+    for (prompt, decision, reply) in [
+        ("request approval", ApprovalDecision::Rejected, None),
+        ("ask question", ApprovalDecision::Approved, Some(reply)),
+    ] {
+        let id = core.create_session(None)?.session_id;
+        core.open_session(id.clone())?;
+        let head = wait_for_within(core, &id, limit, |view| view.can_submit)
+            .await?
+            .head
+            .ok_or("session head")?;
+        assert_eq!(
+            core.submit(id.clone(), prompt.into(), head, "request-draft".into())?.outcome,
+            SubmitOutcome::Accepted
+        );
+        let waiting =
+            |view: &SessionSnapshot| view.online && view.can_approve && !view.approvals.is_empty();
+        let first = wait_for_within(core, &id, limit, waiting).await?;
+        let request = first.approvals.first().ok_or("pending request")?;
+        assert_eq!(request.is_question, reply.is_some());
+        let first_visit = first.approval_visit.ok_or("initial request visit")?;
+        let stale = core.pin_approval_authorization_for_visit(
+            id.clone(), request.id.clone(), decision, reply.clone(), first_visit.clone(),
+        )?;
+
+        core.detach_session(id.clone())?;
+        core.open_session(id.clone())?;
+        let replayed = wait_for_within(core, &id, limit, waiting).await?;
+        assert_eq!(replayed.approvals.len(), 1);
+        let replayed_request = &replayed.approvals[0];
+        assert_eq!(replayed_request.id, request.id);
+        assert_eq!(replayed_request.decisions, request.decisions);
+        assert_eq!(replayed_request.is_question, request.is_question);
+        if request.is_question {
+            let question = replayed_request.questions.first().ok_or("replayed question form")?;
+            assert_eq!(question.question, "Which report?");
+            assert_eq!(question.options[0].label, "Daily");
+        }
+        let new_visit = replayed.approval_visit.ok_or("replayed request visit")?;
+        assert_ne!(first_visit, new_visit);
+        assert!(core.respond_pinned_approval(stale).is_err());
+        assert_eq!(
+            fixture.driver.approvals.pending(&SessionId::try_from_str(id.as_str())?)?.len(),
+            1
+        );
+
+        // Run an actual turn on the sibling chat while this request is
+        // still parked. The unchanged view token below also checks that the
+        // sibling did not reconnect across replay or resolution.
+        let other_head = wait_for_within(core, &other, limit, |view| view.can_submit)
+            .await?
+            .head
+            .ok_or("other chat head")?;
+        let probe = format!("other chat during {prompt}");
+        let expected = format!("Reply to {probe}");
+        assert_eq!(
+            core.submit(other.clone(), probe, other_head, format!("other-{prompt}"))?
+                .outcome,
+            SubmitOutcome::Accepted
+        );
+        let other_view = wait_for_within(core, &other, limit, |view| {
+            view.online && view.transcript.iter().any(|entry| entry.text == expected)
+        })
+        .await?;
+        assert_eq!(
+            other_view.approval_visit.as_deref(),
+            Some(other_visit.as_str())
+        );
+        assert_eq!(
+            fixture.driver.approvals.pending(&SessionId::try_from_str(id.as_str())?)?.len(),
+            1
+        );
+
+        let current = core.pin_approval_authorization_for_visit(
+            id.clone(), request.id.clone(), decision, reply, new_visit,
+        )?;
+        assert_eq!(core.respond_pinned_approval(current)?.outcome, ApprovalOutcome::Resolved);
+        wait_for_within(core, &id, limit, |view| view.online && view.approvals.is_empty()).await?;
+        assert_eq!(core.status().phase, ConnectionPhase::Connected);
+        let unaffected = core.snapshot(other.clone())?;
+        assert!(unaffected.online);
+        assert_eq!(unaffected.approval_visit.as_deref(), Some(other_visit.as_str()));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registry_denial_during_reconnect_preserves_identity_and_view() -> TestResult {
     let fixture = HostFixture::start().await?;
     let core = &fixture.core;
@@ -584,8 +773,9 @@ async fn policy_invalidation_clears_session_content_and_allows_explicit_reconnec
     })
     .await?;
     let enrollment = core.enrollment();
+    // The host can close the attachment before the listener counts remaining sockets.
     fixture
-        .host
+        .revoker
         .invalidate_device_policy(&DeviceId::try_from_str("phone-device")?);
     let status = tokio::time::timeout(WAIT, async {
         loop {
@@ -628,7 +818,7 @@ async fn network_available_never_lifts_revocation() -> TestResult {
     wait_for(core, &id, |view| view.online).await?;
     let enrollment = core.enrollment();
     fixture
-        .host
+        .revoker
         .invalidate_device_policy(&DeviceId::try_from_str("phone-device")?);
     tokio::time::timeout(WAIT, async {
         loop {
@@ -697,6 +887,7 @@ async fn network_available_is_noop_when_connected() -> TestResult {
 }
 
 const ONION_VECTOR: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443";
+const HUB_ONION_VECTOR: &str = "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443";
 
 fn host_profile(onion: Option<&str>) -> Result<ServerProfile, MobileError> {
     let enrollment = generate_identity("Host".into())?.enrollment;
@@ -726,6 +917,58 @@ fn onion_profile_round_trips_lowercased_and_none_is_omitted() -> TestResult {
     let json = profile_json(&plain);
     assert!(!json.contains("onion"));
     assert_eq!(parse_server_profile(json)?, plain);
+    Ok(())
+}
+
+#[test]
+fn imported_owner_status_hub_preserves_both_addresses_and_requires_independent_pins() -> TestResult {
+    let hub = generate_identity("Status Hub".into())?.enrollment;
+    let mut profile = host_profile(Some(ONION_VECTOR))?;
+    profile.owner_status_hub = Some(OwnerStatusHubPin {
+        node_id: hub.node_id,
+        public_key_hex: hub.public_key_hex,
+        onion: HUB_ONION_VECTOR.to_owned(),
+    });
+    let parsed = parse_server_profile(profile_json(&profile))?;
+    assert_eq!(parsed.onion.as_deref(), Some(ONION_VECTOR));
+    assert_eq!(parsed.owner_status_hub.as_ref().map(|pin| pin.onion.as_str()), Some(HUB_ONION_VECTOR));
+    assert_eq!(parsed, profile);
+
+    let mut invalid = profile_json(&profile).parse::<serde_json::Value>()?;
+    for (field, duplicate) in [
+        ("node_id", profile.server_node_id.as_str()),
+        ("public_key_hex", profile.server_public_key_hex.as_str()),
+        ("onion", ONION_VECTOR),
+    ] {
+        let previous = std::mem::replace(&mut invalid["owner_status_hub"][field], duplicate.into());
+        assert!(matches!(parse_server_profile(invalid.to_string()), Err(MobileError::InvalidProfile { .. })), "duplicate {field}");
+        invalid["owner_status_hub"][field] = previous;
+    }
+    invalid["onion"] = serde_json::Value::Null;
+    assert!(matches!(parse_server_profile(invalid.to_string()), Err(MobileError::InvalidProfile { .. })));
+    Ok(())
+}
+
+#[cfg(feature = "onion")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_status_offer_requires_an_onion_attachment_even_with_both_pins() -> TestResult {
+    let fixture = HostFixture::start().await?;
+    let core = &fixture.core;
+    let hub = generate_identity("Status Hub".into())?.enrollment;
+    let mut profile = fixture.profile.clone();
+    profile.onion = Some(ONION_VECTOR.to_owned());
+    profile.owner_status_hub = Some(OwnerStatusHubPin {
+        node_id: hub.node_id,
+        public_key_hex: hub.public_key_hex,
+        onion: HUB_ONION_VECTOR.to_owned(),
+    });
+    core.set_profile_route_preference(profile.clone(), RoutePreference::Direct)?;
+    core.connect(profile.clone())?;
+    let session = core.create_session(None)?.session_id;
+    core.open_session(session.clone())?;
+    wait_for(core, &session, |view| view.online).await?;
+
+    assert!(!core.can_read_fenced_owner_status(profile, session));
     Ok(())
 }
 

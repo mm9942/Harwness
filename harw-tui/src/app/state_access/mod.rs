@@ -204,8 +204,10 @@ impl ChatApp {
     /// # Rückgabe
     /// Referenz auf die in dieser Session eingefrorene [`SandboxSpec`].
     #[must_use]
-    pub(crate) fn sandbox(&self) -> &SandboxSpec {
-        &self.sandbox
+    pub(crate) fn sandbox(&self) -> Result<&SandboxSpec, TuiError> {
+        self.sandbox.as_ref().ok_or_else(|| {
+            TuiError::Core("local workspace authority is unavailable on a hosted attachment".into())
+        })
     }
 
     /// Gibt die stabile Session-ID zurück.

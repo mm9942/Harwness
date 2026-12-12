@@ -1,66 +1,21 @@
-# harw-probe-fs.service -- DoD fanotify probe, class CAP_SYS_ADMIN.
-#
-# Canonical source: deploy/systemd/ (Crypto Masterplan v2 §22, H10). Rendered
-# by harw-dod/scripts/install.sh (LIBEXECDIR).
-#
-# Pulled in by harw-dod.target (PL-100 WP1.6). The watch scope comes from
-# [probe_fs] in SYSCONFDIR/config.toml; without that table the built-in
-# defaults apply: /etc, the cron and at spools, the systemd and udev
-# directories below /usr and /lib, and below /home, /var/home, /root and
-# /var/roothome only .ssh, the systemd user units, autostart, environment.d
-# and the shell start files (harw-probe-fs/src/watch.rs). A missing or
-# untrusted --config refuses the start. --scope-root/--home-root/--home-entry
-# on the command line (drop-in with an empty `ExecStart=` line) replace the
-# configured scope.
-#
-# Landlock: hard start failure without full enforcement
-# (harw-probe-fs/src/landlock.rs::enforce_read_scope). Read access covers the
-# watch scope plus /proc (auid from /proc/<pid>/loginuid). The binary loads
-# the configuration, connects to the sentinel socket and places its fanotify
-# marks FIRST (a 0700 root such as /var/spool/cron is marked through its
-# nearest readable ancestor on the same filesystem) and only then restricts
-# itself; no event is read before that. A scope root, or a filesystem mounted
-# below one (/proc/self/mountinfo at start), that it could not mark is
-# reported once at start as sensor-degraded. Roots and mounts that appear
-# only after the start (cronie installed later, systemd-homed or autofs at
-# login) need a restart of this unit. Event descriptors and mark targets are
-# opened with O_NONBLOCK, so a FIFO below a root cannot stall the probe.
-#
-# The fanotify queue keeps the kernel bound (fs.fanotify.max_queued_events,
-# default 16384; no FAN_UNLIMITED_QUEUE): a backlog becomes a queue overflow,
-# reported as sensor-degraded, instead of unbounded kernel memory.
+# Compatibility unit for an unavailable filesystem sensor.
+# The path condition also keeps an old target.wants link inert after upgrade.
 
 [Unit]
-Description=Harw-DoD fanotify probe (push-only)
+Description=Harw-DoD filesystem probe (unavailable)
 Documentation=man:harw-probe-fs(1)
-PartOf=harw-dod.target
+ConditionPathExists=!/
 After=harw-sentinel.service
-Wants=harw-sentinel.service
-# Same reasoning as harw-probe-bpf.service: Wants=+After=, not Requires=.
-StartLimitIntervalSec=60
-StartLimitBurst=5
+PartOf=harw-dod.target
 
 [Service]
 Type=simple
 User=harw-probe-fs
 Group=harw-probe-fs
-# harw-dod-config: read access to SYSCONFDIR/config.toml ([probe_fs]); the
-# same group the sentinel and the eBPF probe use. CAP_SYS_ADMIN does not
-# bypass file permissions.
-SupplementaryGroups=harw-ipc harw-dod-config
 ExecStart=@LIBEXECDIR@/harw-probe-fs --log info --config @SYSCONFDIR@/config.toml --sentinel-socket /run/harw/sentinel.sock
-Restart=on-failure
-RestartSec=5
-
-# -- Hardening --
 NoNewPrivileges=yes
 ProtectSystem=strict
-# Observes (fanotify) and sends (Unix socket); never writes. The scope roots
-# stay readable under "strict". ProtectHome=read-only (not yes): the home
-# roots (/home, /root, /run/user) must stay visible so that fanotify can mark
-# them and the kernel can open event descriptors below them; "yes" would hide
-# every ~/.ssh and ~/.config/autostart write from the probe.
-ProtectHome=read-only
+ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelModules=yes
@@ -77,12 +32,6 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=fanotify_init fanotify_mark landlock_create_ruleset landlock_add_rule landlock_restrict_self
 SystemCallErrorNumber=EPERM
-CapabilityBoundingSet=CAP_SYS_ADMIN
-AmbientCapabilities=CAP_SYS_ADMIN
-# The only capability that permits fanotify_mark(FAN_MARK_FILESYSTEM) and the
-# FAN_UNLIMITED_MARKS flag this probe uses.
-
-[Install]
-WantedBy=harw-dod.target
+CapabilityBoundingSet=
+AmbientCapabilities=

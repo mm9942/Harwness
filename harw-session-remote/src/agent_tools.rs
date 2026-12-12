@@ -1,53 +1,89 @@
-//! R18 ToolPort for one dedicated pinned read-only workspace session.
+//! Client-side RemoteTools port from the dedicated authenticated internal probe.
 
-use std::collections::BTreeSet;
-use std::future::Future;
 use std::time::Duration;
 
-use harw_node_transport::node_key_fingerprint;
-use harw_onion::OnionLocator;
-use harw_protocol::methods::{METHOD_TOOL_CALL, METHOD_TOOL_CANCEL, METHOD_TOOL_LIST};
-use harw_protocol::session_wire::{
-    TOOL_GATEWAY_WIRE_MINOR, ToolCallParams, ToolCallResultFrame, ToolCancelParams,
-    ToolListParams, ToolListResult,
+use harw_protocol::agent_tools::{
+    self, AgentToolPort, BoundToolCall, InternalToolPublication, RUNTIME_PROOF_BYTES, ScopedTools,
 };
-use harw_protocol::{ClientCaps, PortError, PortFuture, ResultTrust, ToolCallResult, ToolPlacement, ToolPort, ToolRefusal};
-use harw_types::{NodeId, SessionId};
+use harw_protocol::session_port::{PortError, PortFuture};
+use harw_protocol::session_wire::{
+    ClientCaps, HelloAck, HelloParams, ToolCallResultFrame, ToolCancelParams,
+};
+use harw_types::NodeId;
 
-use crate::conn::Effect;
-use crate::{RemoteConnection, RemoteError};
+use crate::conn::{Effect, start};
+use crate::internal::InternalConnection;
+use crate::{
+    ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectOptions, ConnectStage,
+    RemoteConnection,
+};
 
 const TOOL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Exact peer and session supplied from the agent's own trusted configuration.
-/// A session profile, alias or provider credential cannot select this route.
-#[derive(Clone)]
-pub struct AgentToolTarget {
-    locator: OnionLocator,
+/// One pinned internal WebSocket with runtime proof and scoped hello complete.
+pub struct AgentToolConnection {
+    wire: RemoteConnection,
     node: NodeId,
-    public_key: Vec<u8>,
-    fingerprint: [u8; 32],
-    session: SessionId,
+    node_key: [u8; 32],
+    publication: InternalToolPublication,
 }
 
-impl AgentToolTarget {
-    /// Validate the independent listener pin before any dial.
-    pub fn new(
-        locator: OnionLocator,
-        node: NodeId,
-        public_key: Vec<u8>,
-        session: SessionId,
-    ) -> Result<Self, RemoteError> {
-        let fingerprint = node_key_fingerprint(&public_key).ok_or(RemoteError::SourceIdentity)?;
-        if node.as_str().trim().is_empty() || session.as_str().trim().is_empty() {
-            return Err(RemoteError::State("missing agent tool node or session".into()));
+impl AgentToolConnection {
+    pub async fn connect(
+        connection: InternalConnection,
+        proof: &[u8; RUNTIME_PROOF_BYTES],
+        cancel: &ConnectCancellation,
+    ) -> Result<Self, ConnectFailure> {
+        let node = connection.profile().node().clone();
+        let node_key = connection.profile().key_fingerprint();
+        let publication = InternalToolPublication {
+            service: connection.profile().service().as_str().to_owned(),
+            generation: connection.publication_generation(),
+            locator_generation: connection.profile().locator().generation().get(),
+        };
+        let mut socket = connection.upgrade_remote_tools(cancel).await?;
+        let authenticate = async {
+            if !harw_session_ws::agent_proof::send_runtime_proof(&mut socket, proof).await {
+                return Err(PortError::Transport(
+                    "private agent runtime proof could not be sent".into(),
+                ));
+            }
+            let mut options = ConnectOptions::new("Harwness standalone tool runtime");
+            options.requested_caps = Some(ClientCaps::TOOL_CALL);
+            options.features.push(agent_tools::FEATURE.to_owned());
+            start(socket, &options, Some(node.clone()), false).await
+        };
+        let stage = ConnectStage::SessionHello;
+        let wire = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ConnectFailure::new(stage, ConnectFailureKind::Cancelled)),
+            answer = tokio::time::timeout(Duration::from_secs(10), authenticate) => {
+                answer.map_err(|_| ConnectFailure::new(stage, ConnectFailureKind::Timeout))?
+                    .map_err(|error| ConnectFailure::new(stage, match error {
+                        PortError::Revoked => ConnectFailureKind::AuthorityRevoked,
+                        PortError::Denied(_) => ConnectFailureKind::AuthorityDenied,
+                        PortError::Transport(_) => ConnectFailureKind::Unavailable,
+                        _ => ConnectFailureKind::Protocol,
+                    }))?
+            }
+        };
+        let hello = wire.hello_ack();
+        if hello.granted != ClientCaps::TOOL_CALL
+            || hello.features.as_slice() != [agent_tools::FEATURE]
+            || hello.wire_minor < harw_protocol::session_wire::TOOL_GATEWAY_WIRE_MINOR
+        {
+            wire.abort_transport();
+            return Err(ConnectFailure::new(
+                stage,
+                ConnectFailureKind::AuthorityDenied,
+            ));
         }
-        Ok(Self { locator, node, public_key, fingerprint, session })
-    }
-
-    #[must_use]
-    pub fn locator(&self) -> &OnionLocator {
-        &self.locator
+        Ok(Self {
+            wire,
+            node,
+            node_key,
+            publication,
+        })
     }
 
     #[must_use]
@@ -56,88 +92,31 @@ impl AgentToolTarget {
     }
 
     #[must_use]
-    pub fn fingerprint(&self) -> [u8; 32] {
-        self.fingerprint
+    pub fn node_key(&self) -> [u8; 32] {
+        self.node_key
     }
 
     #[must_use]
-    pub fn session(&self) -> &SessionId {
-        &self.session
-    }
-
-    pub(crate) fn public_key(&self) -> &[u8] {
-        &self.public_key
-    }
-}
-
-/// One ToolPort with an exact session and peer. Pass it with that session to
-/// the existing RemoteToolProvider to expose the server's granted tools.
-pub struct AgentToolConnection {
-    wire: RemoteConnection,
-    node: NodeId,
-    session: SessionId,
-}
-
-impl AgentToolConnection {
-    pub(crate) fn from_wire(wire: RemoteConnection, target: &AgentToolTarget) -> Result<Self, PortError> {
-        let hello = wire.hello_ack();
-        if wire.authenticated_node() != Some(target.node()) || hello.granted != ClientCaps::TOOL_CALL
-            || hello.wire_minor < TOOL_GATEWAY_WIRE_MINOR || !hello.features.is_empty()
-        {
-            let error = PortError::Denied("dedicated R18 tool capability was not negotiated".into());
-            wire.abort_transport_with(&error);
-            return Err(error);
-        }
-        Ok(Self {
-            wire,
-            node: target.node.clone(),
-            session: target.session.clone(),
-        })
+    pub fn publication(&self) -> &InternalToolPublication {
+        &self.publication
     }
 
     #[must_use]
-    pub fn session(&self) -> &SessionId {
-        &self.session
-    }
-
-    #[must_use]
-    pub fn is_live(&self) -> bool {
-        self.wire.require_live().is_ok()
-    }
-
-    /// Stop this connection and fail its outstanding requests.
-    pub fn retire(&self) {
-        self.wire.abort_transport_with(&PortError::Transport("workspace agent connection retired".into()));
-    }
-
-    fn admit(&self, session: &SessionId) -> Result<(), PortError> {
-        if session != &self.session {
-            return Err(PortError::NotFound);
-        }
-        self.wire.require_live()
-    }
-
-    fn admits_placement(&self, placement: &ToolPlacement) -> bool {
-        matches!(placement, ToolPlacement::Gateway { node }
-            if node.as_deref().is_none_or(|node| node == self.node.as_str()))
-    }
-
-    fn invalid_reply(&self, message: &'static str) -> PortError {
-        let error = PortError::Protocol(message.into());
-        self.wire.abort_transport_with(&error);
-        error
+    pub fn host_epoch(&self) -> u64 {
+        self.wire.hello_ack().host_epoch
     }
 
     async fn bounded<T>(
         &self,
-        call: impl Future<Output = Result<T, PortError>>,
+        future: impl std::future::Future<Output = Result<T, PortError>>,
     ) -> Result<T, PortError> {
-        match tokio::time::timeout(TOOL_REQUEST_TIMEOUT, call).await {
+        match tokio::time::timeout(TOOL_REQUEST_TIMEOUT, future).await {
             Ok(result) => result,
             Err(_) => {
-                let error = PortError::Transport("workspace agent request deadline expired".into());
-                self.wire.abort_transport_with(&error);
-                Err(error)
+                self.wire.abort_transport();
+                Err(PortError::Transport(
+                    "agent tool request deadline expired".into(),
+                ))
             }
         }
     }
@@ -145,56 +124,38 @@ impl AgentToolConnection {
 
 impl Drop for AgentToolConnection {
     fn drop(&mut self) {
-        self.retire();
+        self.wire.abort_transport();
     }
 }
 
-impl ToolPort for AgentToolConnection {
-    fn list_tools(&self, params: ToolListParams) -> PortFuture<'_, ToolListResult> {
-        Box::pin(async move {
-            self.admit(&params.session_id)?;
-            let reply: ToolListResult = self.bounded(
-                self.wire.call(METHOD_TOOL_LIST, &params, Effect::None),
-            ).await?;
-            let mut names = BTreeSet::new();
-            if !reply.tools.iter().all(|tool| read_only_name(&tool.name)
-                && names.insert(tool.name.as_str()) && self.admits_placement(&tool.placement))
-            {
-                return Err(self.invalid_reply("gateway supplied an invalid read-only tool descriptor"));
-            }
-            Ok(reply)
+impl AgentToolPort for AgentToolConnection {
+    fn require_current(&self) -> Result<(), PortError> {
+        self.wire.require_live()
+    }
+
+    fn hello_agent_tools(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
+        Box::pin(async {
+            Err(PortError::Protocol(
+                "agent tool connection already negotiated".into(),
+            ))
         })
     }
 
-    fn call_tool(&self, params: ToolCallParams) -> PortFuture<'_, ToolCallResultFrame> {
+    fn list_scoped_tools(&self) -> PortFuture<'_, ScopedTools> {
+        Box::pin(self.bounded(self.wire.call(agent_tools::LIST, &(), Effect::None)))
+    }
+
+    fn call_bound_tool(&self, params: BoundToolCall) -> PortFuture<'_, ToolCallResultFrame> {
         Box::pin(async move {
-            self.admit(&params.session_id)?;
-            if !read_only_name(&params.tool_name) {
-                return Err(PortError::ToolRefused {
-                    refusal: ToolRefusal::NotGranted,
-                    detail: params.tool_name,
-                });
-            }
-            let reply: ToolCallResultFrame = self.bounded(
-                self.wire.call(METHOD_TOOL_CALL, &params, Effect::None),
-            ).await?;
-            if reply.call_id != params.call_id || !self.admits_placement(&reply.placement)
-                || (matches!(&reply.result, ToolCallResult::Success { .. }) && reply.trust != ResultTrust::Untrusted)
-            {
-                return Err(self.invalid_reply("gateway supplied an invalid read-only tool receipt"));
-            }
-            Ok(reply)
+            self.bounded(self.wire.call(agent_tools::CALL, &params, Effect::None))
+                .await
         })
     }
 
-    fn cancel_tool(&self, params: ToolCancelParams) -> PortFuture<'_, ()> {
+    fn cancel_bound_tool(&self, params: ToolCancelParams) -> PortFuture<'_, ()> {
         Box::pin(async move {
-            self.admit(&params.session_id)?;
-            self.bounded(self.wire.call(METHOD_TOOL_CANCEL, &params, Effect::None)).await
+            self.bounded(self.wire.call(agent_tools::CANCEL, &params, Effect::None))
+                .await
         })
     }
-}
-
-fn read_only_name(name: &str) -> bool {
-    matches!(name, "fs.read" | "fs.list")
 }

@@ -1,6 +1,6 @@
 //! Recipient-side polling for an explicitly pinned opaque ChildInfo broker.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use harw_node_listener::internal_probe::{
@@ -101,11 +101,13 @@ impl<O: ChildInfoOwner> BrokerRecipient<O> {
                     break;
                 }
                 let operation = task_cancellation.child_token();
+                let poll: Pin<Box<dyn Future<Output = bool> + Send + '_>> =
+                    Box::pin(self.poll(&courier, &operation));
                 let settled = tokio::select! {
                     biased;
                     () = task_cancellation.cancelled() => break,
                     () = self.monitor_owner(&operation) => break,
-                    settled = self.poll(&courier, &operation) => settled,
+                    settled = poll => settled,
                 };
                 delay = if settled { ACTIVE_INTERVAL } else { IDLE_INTERVAL };
             }

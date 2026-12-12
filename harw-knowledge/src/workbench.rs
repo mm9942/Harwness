@@ -55,8 +55,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use crate::artifact::{ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact};
 use crate::error::{KnowledgeError, KnowledgeResult};
 use crate::lock::KnowledgeLock;
-use crate::store::KnowledgeStore;
+use crate::store::{KnowledgeStore, parse_frontmatter};
 use crate::visibility::{AgentId, VisibilityScope};
+use harw_types::ContentDigest;
 
 /// Serialisiert die Read-Modify-Write-Zyklen dieses Moduls prozessweit.
 static WORKBENCH_LOCK: Mutex<()> = Mutex::new(());
@@ -536,6 +537,97 @@ pub fn load(store: &KnowledgeStore, scope: &WorkbenchScope) -> KnowledgeResult<W
         pinned,
         notes,
         hypotheses,
+    })
+}
+
+/// Bytes used by the automatic workbench projection. Notes are loaded only
+/// by explicit workbench reads. Keeping both inputs in this value binds the
+/// rendered projection to the exact bytes that were checked.
+pub struct WorkbenchContextSnapshot {
+    manifest: Option<String>,
+    hypotheses: Option<String>,
+}
+
+impl WorkbenchContextSnapshot {
+    /// Content revision over both files, distinguishing missing and empty.
+    #[must_use]
+    pub fn revision(&self) -> ContentDigest {
+        let mut digests = [0; 66];
+        for (entry, field) in [self.manifest.as_deref(), self.hypotheses.as_deref()]
+            .into_iter()
+            .zip(
+                digests
+                    .chunks_exact_mut(33)
+                    .map(|field| field.split_at_mut(1)),
+            )
+        {
+            if let Some(entry) = entry {
+                field.0[0] = 1;
+                field
+                    .1
+                    .copy_from_slice(ContentDigest::of(entry.as_bytes()).as_bytes());
+            }
+        }
+        ContentDigest::of(&digests)
+    }
+
+    /// Parse only data consumed by the automatic projection.
+    pub fn into_workbench(self, scope: WorkbenchScope) -> KnowledgeResult<Workbench> {
+        let pinned = self
+            .manifest
+            .map(|manifest| {
+                let (frontmatter, body) = parse_frontmatter(&manifest)?;
+                let mut pins = parse_manifest(&body);
+                attach_pin_times(&mut pins, &frontmatter);
+                Ok::<_, KnowledgeError>(pins)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let hypotheses = self
+            .hypotheses
+            .map(|hypotheses| {
+                let (_, body) = parse_frontmatter(&hypotheses)?;
+                Ok::<_, KnowledgeError>(parse_hypotheses(&body))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Workbench {
+            scope,
+            pinned,
+            notes: String::new(),
+            hypotheses,
+        })
+    }
+}
+
+/// Read the exact inputs used by automatic context. Each normal workbench
+/// write atomically replaces its file. Readers verify the combined revision
+/// again around assembly and immediately before dispatch.
+pub fn read_context_snapshot(
+    store: &KnowledgeStore,
+    scope: &WorkbenchScope,
+) -> KnowledgeResult<WorkbenchContextSnapshot> {
+    scope.validate()?;
+    let read = |file: WorkbenchFile| -> KnowledgeResult<Option<String>> {
+        let path = file.path(store, scope);
+        let result = std::fs::metadata(&path).and_then(|metadata| {
+            if !metadata.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "workbench context input is not a regular file",
+                ));
+            }
+            std::fs::read_to_string(path)
+        });
+        match result {
+            Ok(content) => Ok(Some(content)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    Ok(WorkbenchContextSnapshot {
+        manifest: read(WorkbenchFile::Manifest)?,
+        hypotheses: read(WorkbenchFile::Hypotheses)?,
     })
 }
 

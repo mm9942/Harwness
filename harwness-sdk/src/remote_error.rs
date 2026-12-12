@@ -25,6 +25,10 @@ pub enum RemoteConnectStage {
     SessionHello,
     /// Terminal hello and independent grant admission.
     TerminalHello,
+    /// Independently authenticated internal service probe.
+    InternalProbe,
+    /// Authenticated probe or reconciliation of an opted-in Onion rollover.
+    RolloverProbe,
     /// Human operator command hello and independent admission.
     OperatorCommandHello,
     /// An implementation stage outside this SDK's vocabulary.
@@ -109,6 +113,10 @@ impl std::error::Error for RemoteConnectError {}
 
 impl RemoteConnectError {
     pub(crate) fn from_remote(error: remote::ConnectFailure) -> SdkError {
+        SdkError::RemoteConnect(Self::from_failure(error))
+    }
+
+    pub(crate) fn from_failure(error: remote::ConnectFailure) -> Self {
         let stage = match error.stage() {
             remote::ConnectStage::Configuration => RemoteConnectStage::Configuration,
             remote::ConnectStage::Trust => RemoteConnectStage::Trust,
@@ -118,6 +126,8 @@ impl RemoteConnectError {
             remote::ConnectStage::Upgrade => RemoteConnectStage::Upgrade,
             remote::ConnectStage::SessionHello => RemoteConnectStage::SessionHello,
             remote::ConnectStage::TerminalHello => RemoteConnectStage::TerminalHello,
+            remote::ConnectStage::InternalProbe => RemoteConnectStage::InternalProbe,
+            remote::ConnectStage::RolloverProbe => RemoteConnectStage::RolloverProbe,
             remote::ConnectStage::OperatorCommandHello => RemoteConnectStage::OperatorCommandHello,
             _ => RemoteConnectStage::Unknown,
         };
@@ -139,11 +149,11 @@ impl RemoteConnectError {
             remote::ConnectFailureKind::Cancelled => RemoteConnectErrorKind::Cancelled,
             _ => RemoteConnectErrorKind::Unknown,
         };
-        SdkError::RemoteConnect(Self {
+        Self {
             stage,
             kind,
             retryable: error.is_retryable(),
-        })
+        }
     }
 }
 

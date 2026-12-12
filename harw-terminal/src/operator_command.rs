@@ -12,13 +12,15 @@ use harw_job_core::ExitOutcome;
 use harw_job_exec::TerminalDirectoryIdentity;
 use harw_protocol::operator_command::{
     Channel, CommandSpec, CommandState, CommandStatus, MAX_BLOCK_BYTES, MAX_OUTPUT_BYTES,
-    MAX_PROFILES, OutputBlock, ProfileInfo, Receipt, Refusal,
+    MAX_PROFILES, OutputBlock, ProfileInfo, Receipt, Refusal, is_owner_host_profile,
 };
 use harw_types::{DeviceId, NodeId, TenantId};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::{TerminalGrantTable, TerminalIdentity, load_trusted};
 use crate::state::{self, State};
+use crate::{ExecutionScope, OwnerExecutionGate};
+
 pub(crate) mod local;
 
 const MAX_SOCKETS: usize = 32;
@@ -41,10 +43,12 @@ pub struct OperatorCommandIdentity {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
+    #[serde(skip)]
+    execution_scope: ExecutionScope,
     info: ProfileInfo,
     launcher_uid: u32,
     socket: PathBuf,
-    custody: [u8; 32],
+    custody: Option<[u8; 32]>,
 }
 
 impl Profile {
@@ -53,18 +57,21 @@ impl Profile {
     }
 
     fn probe(&self) -> Result<[u8; 32], Refusal> {
-        let custody = local::probe(&self.socket, self.launcher_uid, &self.fingerprint()?)
-            .map_err(|_| Refusal::Unavailable)?;
-        if custody != self.custody {
+        let actual = local::probe(
+            &self.socket, self.launcher_uid, self.execution_scope, &self.fingerprint()?,
+        ).map_err(|_| Refusal::Unavailable)?;
+        if actual == [0; 32] || self.custody.is_some_and(|expected| actual != expected) {
             return Err(Refusal::Unavailable);
         }
-        Ok(custody)
+        Ok(actual)
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    execution_scope: ExecutionScope,
     node: NodeId,
     state_dir: PathBuf,
     state_dir_identity: TerminalDirectoryIdentity,
@@ -75,6 +82,8 @@ struct Config {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Recovery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
     profile: [u8; 32],
     custody: [u8; 32],
     id: String,
@@ -98,6 +107,8 @@ struct Table {
 
 /// Service composed only from a root-owned startup file and separate grants.
 pub struct OperatorCommandService {
+    execution_scope: ExecutionScope,
+    boot: Option<String>,
     node: NodeId,
     profiles: BTreeMap<String, Profile>,
     grants: TerminalGrantTable,
@@ -110,7 +121,8 @@ impl OperatorCommandService {
     pub fn from_file(path: &std::path::Path) -> io::Result<Arc<Self>> {
         let config: Config = load_trusted(path)?;
         let uid = rustix::process::geteuid().as_raw();
-        if uid == 0
+        let owner_host = config.execution_scope == ExecutionScope::OwnerHost;
+        if owner_host != (uid == 0)
             || rustix::process::getuid().as_raw() != uid
             || config.profiles.is_empty()
             || config.profiles.len() > MAX_PROFILES
@@ -119,11 +131,20 @@ impl OperatorCommandService {
                 "invalid operator command gateway identity or profiles",
             ));
         }
-        let profiles = indexed_profiles(config.profiles, uid)?;
-        let grants = TerminalGrantTable::from_command_file(config.grant_file)?;
-        let journal = State::open_configured(config.state_dir, Some(config.state_dir_identity))?;
+        if owner_host {
+            if config.state_dir == std::path::Path::new(harw_job_exec::OWNER_HOST_CWD) {
+                return Err(io::Error::other("owner command requires a separate journal directory"));
+            }
+            state::root_private_dir(&config.state_dir)?;
+        }
+        let boot = owner_host.then(state::boot_id).transpose()?;
+        let profiles = indexed_profiles(config.profiles, uid, config.execution_scope)?;
+        let grants = TerminalGrantTable::from_command_file(config.grant_file, config.execution_scope)?;
+        let journal = State::open(config.state_dir, config.state_dir_identity)?;
         let receipts = recover(&journal, &profiles, &config.node)?;
         Ok(Arc::new(Self {
+            execution_scope: config.execution_scope,
+            boot,
             node: config.node,
             profiles,
             grants,
@@ -155,10 +176,32 @@ impl OperatorCommandService {
         &self.node
     }
 
+    pub fn requires_owner(&self) -> bool {
+        self.execution_scope == ExecutionScope::OwnerHost
+    }
+
     pub fn admit(
         self: &Arc<Self>,
         identity: OperatorCommandIdentity,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<OperatorCommandAccess, Refusal> {
+        self.admit_scoped(identity, current, None)
+    }
+
+    pub fn admit_with_owner_gate(
+        self: &Arc<Self>,
+        identity: OperatorCommandIdentity,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        release_gate: Arc<OwnerExecutionGate>,
+    ) -> Result<OperatorCommandAccess, Refusal> {
+        self.admit_scoped(identity, current, Some(release_gate))
+    }
+
+    fn admit_scoped(
+        self: &Arc<Self>,
+        identity: OperatorCommandIdentity,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        release_gate: Option<Arc<OwnerExecutionGate>>,
     ) -> Result<OperatorCommandAccess, Refusal> {
         let identity = TerminalIdentity {
             tenant: identity.tenant,
@@ -196,6 +239,7 @@ impl OperatorCommandService {
                 service: Arc::clone(self),
                 identity,
                 current,
+                release_gate,
             },
             _permit: Arc::new(SocketPermit {
                 service: Arc::clone(self),
@@ -208,24 +252,32 @@ impl OperatorCommandService {
 fn indexed_profiles(
     configured: Vec<Profile>,
     gateway_uid: u32,
+    execution_scope: ExecutionScope,
 ) -> io::Result<BTreeMap<String, Profile>> {
     let mut profiles = BTreeMap::new();
     let mut sockets = BTreeSet::new();
     let mut launcher_uids = BTreeSet::new();
-    for profile in configured {
+    let owner_host = execution_scope == ExecutionScope::OwnerHost;
+    for mut profile in configured {
         if !profile.info.is_valid()
-            || profile.custody == [0; 32]
+            || profile.custody == Some([0; 32])
+            || !owner_host && profile.custody.is_none()
+            || is_owner_host_profile(&profile.info.id) != owner_host
             || !profile.socket.is_absolute()
-            || profile.launcher_uid == 0
-            || profile.launcher_uid == gateway_uid
+            || !execution_scope.permits_uid_pair(gateway_uid, profile.launcher_uid)
             || !sockets.insert(profile.socket.clone())
-            || !launcher_uids.insert(profile.launcher_uid)
-            || profiles.insert(profile.info.id.clone(), profile).is_some()
+            || !owner_host && !launcher_uids.insert(profile.launcher_uid)
+            || profiles.contains_key(&profile.info.id)
         {
             return Err(io::Error::other(
                 "invalid or duplicate operator command profile",
             ));
         }
+        if owner_host {
+            crate::local::check_owner_socket_path(&profile.socket)?;
+        }
+        profile.execution_scope = execution_scope;
+        profiles.insert(profile.info.id.clone(), profile);
     }
     Ok(profiles)
 }
@@ -259,6 +311,14 @@ impl OperatorCommandAccess {
         self.authority.ready()
     }
 
+    pub fn submit(
+        &self,
+        spec: CommandSpec,
+        receipt: Receipt,
+    ) -> Result<OperatorCommandSubmission, Refusal> {
+        self.authority.submit(spec, receipt, &|| true)
+    }
+
     pub fn submit_on_ingress(
         &self,
         spec: CommandSpec,
@@ -270,6 +330,10 @@ impl OperatorCommandAccess {
 
     pub fn status(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
         self.authority.status(receipt)
+    }
+
+    pub fn cancel(&self, receipt: &Receipt) -> Result<CommandStatus, Refusal> {
+        self.authority.lookup(receipt, true, &|| true)
     }
 
     pub fn cancel_on_ingress(
@@ -297,6 +361,7 @@ struct CommandAuthority {
     service: Arc<OperatorCommandService>,
     identity: TerminalIdentity,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
+    release_gate: Option<Arc<OwnerExecutionGate>>,
 }
 
 impl CommandAuthority {
@@ -339,6 +404,9 @@ impl CommandAuthority {
         receipt: Receipt,
         ingress_current: &dyn Fn() -> bool,
     ) -> Result<OperatorCommandSubmission, Refusal> {
+        if self.service.requires_owner() && self.release_gate.is_none() {
+            return Err(Refusal::Denied);
+        }
         if spec.node != self.identity.node
             || !receipt.is_valid()
             || spec.digest()? != receipt.digest
@@ -624,11 +692,13 @@ impl CommandAuthority {
             let lease = local::Prepared::open(
                 &profile.socket,
                 profile.launcher_uid,
+                profile.execution_scope,
                 &fingerprint,
                 &custody,
             )
             .map_err(|_| Refusal::Unavailable)?;
             let recovery = Recovery {
+                boot: self.service.boot.clone(),
                 profile: fingerprint,
                 custody,
                 id: lease.id.clone(),
@@ -648,7 +718,7 @@ impl CommandAuthority {
                 .unwrap_or(CommandState::Refused)
         };
         if persist_recovery
-            .and_then(|()| self.authorize_gate(run, profile, revision, || prepared.stage_exec()))
+            .and_then(|()| self.authorize_gate(run, profile, revision, false, || prepared.stage_exec()))
             .is_err()
         {
             return finish(denial(), prepared.abort().is_ok());
@@ -657,7 +727,7 @@ impl CommandAuthority {
             Ok(staged) => staged,
             Err(_) => return finish(denial(), try_recover(profile, &recovery)),
         };
-        match self.authorize_gate(run, profile, revision, || staged.release()) {
+        match self.authorize_gate(run, profile, revision, true, || staged.release()) {
             Ok(()) => {}
             Err(Refusal::Denied | Refusal::Busy) => {
                 return finish(denial(), staged.abort().is_ok());
@@ -760,6 +830,7 @@ impl CommandAuthority {
         run: &OperatorCommandRun,
         profile: &Profile,
         revision: u64,
+        releasing: bool,
         send: impl FnOnce() -> io::Result<()>,
     ) -> Result<(), Refusal> {
         use harw_protocol::terminal::TerminalErrorCode as PolicyRefusal;
@@ -767,19 +838,31 @@ impl CommandAuthority {
         if data.stop.is_some() {
             return Err(Refusal::Busy);
         }
-        self.service
-            .grants
-            .commit_at_revision(
+        let grants = &self.service.grants;
+        let send = || send().map_err(|_| PolicyRefusal::Unavailable);
+        let result = if releasing && self.service.requires_owner() {
+            let gate = self.release_gate.as_deref().ok_or(Refusal::Denied)?;
+            grants.commit_owner_at_revision(
+                &self.identity,
+                &profile.info.id,
+                revision,
+                gate,
+                || self.service.check_journal().is_ok(),
+                send,
+            )
+        } else {
+            grants.commit_at_revision(
                 &self.identity,
                 &profile.info.id,
                 revision,
                 || (self.current)() && self.service.check_journal().is_ok(),
-                || send().map_err(|_| PolicyRefusal::Unavailable),
+                send,
             )
-            .map_err(|error| match error {
-                PolicyRefusal::Denied => Refusal::Denied,
-                _ => Refusal::Unavailable,
-            })
+        };
+        result.map_err(|error| match error {
+            PolicyRefusal::Denied => Refusal::Denied,
+            _ => Refusal::Unavailable,
+        })
     }
 
     fn stop_state(
@@ -827,9 +910,18 @@ impl CommandAuthority {
 }
 
 fn try_recover(profile: &Profile, recovery: &Recovery) -> bool {
+    if profile.execution_scope == ExecutionScope::OwnerHost
+        && let Some(original) = &recovery.boot
+        && state::boot_id().is_ok_and(|current| &current != original)
+    {
+        // The old cgroup and all of its processes are gone on a new boot.
+        // The journal still records OutcomeUnknown for incomplete commands.
+        return true;
+    }
     local::recovered(
         &profile.socket,
         profile.launcher_uid,
+        profile.execution_scope,
         &recovery.profile,
         &recovery.custody,
         &recovery.id,
@@ -862,6 +954,7 @@ fn recover_with(
 ) -> io::Result<usize> {
     let mut rows = Vec::new();
     let mut unresolved = false;
+    let owner_host = profiles.values().any(|profile| profile.execution_scope == ExecutionScope::OwnerHost);
     for (index, row) in journal.records::<Record>()?.enumerate() {
         if index >= MAX_RECEIPTS {
             unresolved = true;
@@ -877,11 +970,16 @@ fn recover_with(
         if record.owner.node != *node
             || record.revision == 0
             || !record.status.is_valid()
+            || is_owner_host_profile(&record.status.profile) != owner_host
             || key != record_key(&record.owner, &record.status.receipt)?
             || record
                 .recovery
                 .as_ref()
-                .is_some_and(|lease| !state::valid_id(&lease.id))
+                .is_some_and(|lease| {
+                    !state::valid_id(&lease.id)
+                        || lease.boot.is_some() != owner_host
+                        || lease.boot.as_ref().is_some_and(|boot| uuid::Uuid::parse_str(boot).is_err())
+                })
         {
             unresolved = true;
             continue;
@@ -1006,3 +1104,6 @@ impl Capture {
         Ok(false)
     }
 }
+
+#[cfg(test)]
+mod tests;
