@@ -24,6 +24,8 @@ const NONCE_BYTES: usize = 32;
 
 #[cfg(feature = "hub-owner-process-custody")]
 mod custody;
+#[cfg(feature = "hub-owner-onion")]
+pub mod hub_observer;
 #[cfg(feature = "hub-owner-process-custody")]
 pub use custody::{LocalOwnerObservePolicy, OwnerProcessCustody};
 

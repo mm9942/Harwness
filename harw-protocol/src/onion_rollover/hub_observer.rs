@@ -10,6 +10,9 @@ use crate::channel::CLIENT_ONION_SERVICE;
 
 pub const HUB_OBSERVER_VERSION: u16 = 1;
 
+/// Fresh Owner-process proof on the exact committed managed Client publication.
+pub const HUB_SUCCESSOR_PROOF_PATH: &str = "/v1/hub/owner-observer-successor";
+
 /// Trusted bootstrap inputs. Fingerprints are BLAKE3 of the exact raw
 /// public keys. Copies from a peer, report or Client receipt are not trust.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
