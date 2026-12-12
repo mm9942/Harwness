@@ -701,3 +701,7 @@ mod live_files;
 #[cfg(all(target_os = "linux", feature = "live-onion-rollover"))]
 #[path = "listener_identity/live_desktop_chat_cutover.rs"]
 mod live_desktop_chat_cutover;
+
+#[cfg(all(target_os = "linux", feature = "live-onion-terminal-rollover"))]
+#[path = "listener_identity/live_desktop_terminal_cutover.rs"]
+mod live_desktop_terminal_cutover;

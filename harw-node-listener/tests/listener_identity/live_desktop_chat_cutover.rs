@@ -1,6 +1,8 @@
 //! Opt-in desktop Session carrier acceptance through two real Arti publishers.
 
 use super::*;
+#[cfg(feature = "live-onion-terminal-rollover")]
+use super::live_desktop_terminal_cutover as terminal;
 use aws_lc_rs::signature::ML_DSA_87_SIGNING;
 use harw_node_listener::rollover::{
     CommitReceiptAction, CommittedRoutes, RolloverAdmissionOwner, RolloverProbeOwner,
@@ -56,6 +58,11 @@ impl IdentityMapper for MemberMapper {
             }
             Ok(identity)
         })
+    }
+
+    #[cfg(feature = "live-onion-terminal-rollover")]
+    fn terminal_identity_current(&self, identity: &ClientIdentity) -> bool {
+        terminal::terminal_identity_current(&self.registry, identity, &self.member)
     }
 }
 
@@ -189,6 +196,12 @@ async fn chat_port(owner: &Arc<MountedRollover>, cancel: &ConnectCancellation) -
 #[tokio::test]
 #[ignore = "requires Tor reachability and two temporary real Arti publishers"]
 async fn desktop_chat_replays_only_unseen_transcript_after_signed_cutover() -> TestResult {
+    exercise_signed_cutover(#[cfg(feature = "live-onion-terminal-rollover")] None).await
+}
+
+pub(super) async fn exercise_signed_cutover(
+    #[cfg(feature = "live-onion-terminal-rollover")] launcher: Option<terminal::Launcher>,
+) -> TestResult {
     let base = tempfile::tempdir()?;
     DeviceRegistry::new(base.path()).enroll(&record("node-a", "dev-1", PermissionTier::Operator))?;
     let gateway = test_node("gateway", 1)?;
@@ -221,6 +234,16 @@ async fn desktop_chat_replays_only_unseen_transcript_after_signed_cutover() -> T
         mapper,
         WsLimits::default(),
     );
+    #[cfg(feature = "live-onion-terminal-rollover")]
+    let (listener, terminal_probe) = match launcher {
+        Some(launcher) => {
+            let (listener, probe) = launcher.mount(
+                listener, &base.path().join("terminal-broker"), gateway.id.clone(), &member,
+            )?;
+            (listener, Some(probe))
+        }
+        None => (listener, None),
+    };
     let _activated = listener.activate_accepted()?;
     let successor_generation = LocatorGeneration::new(2)?;
     let previous_spec = spec(base.path(), "chat-primary", LocatorGeneration::FIRST)?;
@@ -398,6 +421,11 @@ async fn desktop_chat_replays_only_unseen_transcript_after_signed_cutover() -> T
             let _ = outcome.send(result);
         }
     });
+    #[cfg(feature = "live-onion-terminal-rollover")]
+    let terminal_open = match terminal_probe {
+        Some(probe) => Some(probe.open(&owner, &cancel).await?),
+        None => None,
+    };
     let decided_at_ms = now_ms()?;
     let drain_until_ms = decided_at_ms + 120_000;
     let decision = RouteDecision {
@@ -439,6 +467,10 @@ async fn desktop_chat_replays_only_unseen_transcript_after_signed_cutover() -> T
     assert_eq!(next.durable, 2);
     assert_eq!(next.generation, shown.generation);
 
+    #[cfg(feature = "live-onion-terminal-rollover")]
+    if let Some(open) = terminal_open {
+        open.verify_successor(&owner, &cancel).await?;
+    }
     drop(new);
     drop(old);
     drop(owner);

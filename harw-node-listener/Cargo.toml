@@ -12,6 +12,7 @@ rust-version.workspace = true
 onion-internal-probe = ["dep:harw-onion", "dep:serde_json", "dep:aws-lc-rs"]
 onion-child-info-broker = ["onion-internal-probe", "dep:chacha20poly1305", "dep:getrandom", "dep:serde"]
 onion-rollover = ["onion-files", "dep:aws-lc-rs", "dep:serde_json"]
+live-onion-terminal-rollover = ["live-onion-rollover", "onion-terminal", "harw-session-remote/terminal"]
 live-onion-rollover = ["onion-rollover", "harw-onion/service", "harw-session-remote/onion"]
 live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion"]
 onion-files = ["dep:harw-onion", "harw-session-host/onion-files"]
