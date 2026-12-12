@@ -3,11 +3,11 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use harw_core::ModelProvider;
+use harw_job_runtime::detached::spawn_local_work_driver;
 use harw_job_runtime::{JobState, StoredJob};
 use harw_job_store::{RecordLock, RecordStore, StoreError};
 use harw_runtime::EntryKind;
@@ -19,7 +19,6 @@ use crate::job_worker::{
     JobRuntimeRoot, JobWorkerContext, JobWorkerOptions, run_admitted_work_driver,
 };
 
-const COMMAND: &str = "__local-work-driver";
 const LAUNCHES: &str = "work-driver-launches";
 const STARTUP_PROBE: Duration = Duration::from_millis(150);
 const OWNER_CHECK: Duration = Duration::from_millis(250);
@@ -146,21 +145,7 @@ fn launch(
 
     let log_path = harw_home::paths::logs_dir(home).join("work-driver.log");
     let log = open_worker_log(&log_path)?;
-    let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
-    command
-        .arg("--home")
-        .arg(home)
-        .arg("--profile")
-        .arg(profile)
-        .arg(COMMAND)
-        .arg(work_id.as_str())
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log));
-    crate::lifecycle::detach_command(&mut command);
-    let mut child = command
-        .spawn()
+    let mut child = spawn_local_work_driver(home, profile, cwd, work_id, log)
         .map_err(|error| format!("could not start WorkDriver: {error}"))?;
     std::thread::sleep(STARTUP_PROBE);
     match child.try_wait() {
@@ -387,7 +372,9 @@ fn open_worker_log(path: &Path) -> Result<std::fs::File, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, JobStore, Path, PathBuf, prepare, recover_ready, try_worker_owner};
+    use std::process::Command;
+
+    use super::{JobStore, Path, PathBuf, prepare, recover_ready, try_worker_owner};
     use crate::test_support::{TestError, TestResult, ctx, some_or};
     use harw_job_runtime::{Budget, Job, JobKind, JobScope, RetryPolicy, StoredJob};
     use harw_runtime::EntryKind;

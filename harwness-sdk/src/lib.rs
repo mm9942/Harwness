@@ -71,6 +71,8 @@ mod remote_node;
 mod remote_profile;
 #[cfg(feature = "remote")]
 mod remote_source;
+#[cfg(feature = "remote-workspace")]
+mod remote_workspace;
 #[cfg(feature = "operator-command")]
 mod operator_command;
 #[cfg(feature = "operator-command")]
@@ -122,6 +124,11 @@ pub use remote_node::NodeContext;
 pub use remote_profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError};
 #[cfg(feature = "remote")]
 pub use remote_source::{RemoteSessionRef, RemoteSource};
+#[cfg(feature = "remote-workspace")]
+pub use remote_workspace::{
+    UntrustedWorkspaceResult, WorkspaceAgentClient, WorkspaceAgentConnection,
+    WorkspaceAgentError, WorkspaceAgentTarget, WorkspaceAgentTool,
+};
 #[cfg(feature = "terminal")]
 pub use terminal::{
     PartialInputReceipt, TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError,

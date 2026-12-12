@@ -1366,8 +1366,8 @@ impl Warden {
         }
     }
 
-    // Ruft die zur Aktion passende Ausführungs-Trait-Methode auf. Freeze,
-    // Thaw und Kill bekommen das signierte Tripel (Prüfung am Deskriptor).
+    // Freeze, Thaw und Kill prüfen das signierte Tripel am Deskriptor.
+    // Isolation bekommt dieselbe signierte Kernel-ID für ihr Backend.
     fn dispatch(
         &self,
         verified: &VerifiedAuthorization,
@@ -1378,7 +1378,7 @@ impl Warden {
             WardenAction::FreezeCgroup { .. } => self.contain_and_freeze(verified, containment),
             // Auftauen hebt nur den Freeze auf, nie eine Netz-Isolation.
             WardenAction::ThawCgroup { .. } => self.release_freeze(target),
-            WardenAction::IsolateNetwork { cgroup } => self.isolator.isolate(cgroup),
+            WardenAction::IsolateNetwork { .. } => self.isolator.isolate(target),
             // Aufheben der Isolation lässt einen Freeze unberührt.
             WardenAction::LiftIsolation { cgroup } => self.isolator.release_isolation(cgroup),
             WardenAction::KillProcessTree { .. } => self.killer.kill(target),
@@ -2001,9 +2001,9 @@ mod tests {
     }
 
     impl NetworkIsolator for SwappingIsolator {
-        fn isolate(&self, cgroup: &CgroupId) -> WardenResult<()> {
-            self.observer.set(cgroup, self.replacement);
-            self.calls.isolate(cgroup)
+        fn isolate(&self, target: &CgroupTarget) -> WardenResult<()> {
+            self.observer.set(&target.path, self.replacement);
+            self.calls.isolate(target)
         }
 
         fn release_isolation(&self, cgroup: &CgroupId) -> WardenResult<()> {
@@ -2020,9 +2020,9 @@ mod tests {
     }
 
     impl NetworkIsolator for MissingNftIsolator {
-        fn isolate(&self, cgroup: &CgroupId) -> WardenResult<()> {
+        fn isolate(&self, target: &CgroupTarget) -> WardenResult<()> {
             if let Some(replacement) = self.replacement {
-                self.observer.set(cgroup, replacement);
+                self.observer.set(&target.path, replacement);
             }
             Err(WardenError::Io(std::io::Error::from(
                 std::io::ErrorKind::NotFound,

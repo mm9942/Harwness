@@ -368,6 +368,23 @@ impl OnionConnector {
         self
     }
 
+    /// Connects only to the independently pinned R18 workspace-agent route.
+    /// The caller must have selected the exact allowance's agent identity,
+    /// peer and session before reaching this operation.
+    pub async fn connect_workspace_agent(
+        &self,
+        target: &AgentToolTarget,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AgentToolConnection, ConnectFailure> {
+        check_cancelled(cancellation, ConnectStage::Configuration)?;
+        if !self.node.verifier.sealed_peer_verifier().is_some_and(|pins| {
+            pins.matches_pin(target.node(), target.public_key())
+        }) {
+            return Err(ConnectFailure::new(ConnectStage::Trust, ConnectFailureKind::PinMismatch));
+        }
+        connect_agent_tools(target, &self.node.local, &self.client, self.budgets, cancellation).await
+    }
+
     /// Selects one route and connects to the profile's authenticated session service.
     ///
     /// # Errors
