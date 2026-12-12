@@ -1187,6 +1187,54 @@
     "vi": "Không, tiếp tục lập kế hoạch — phản hồi: ",
     "hi": "नहीं, योजना जारी रखें — प्रतिक्रिया: "
   },
+  "dialogs.plan_work_driver_option": {
+    "en": "Start in WorkDriver (separate approval)",
+    "de": "Im WorkDriver starten (separate Freigabe)",
+    "es": "Iniciar en WorkDriver (autorización por separado)",
+    "fr": "Démarrer dans WorkDriver (autorisation distincte)",
+    "pt": "Iniciar no WorkDriver (aprovação separada)",
+    "ja": "WorkDriver で開始（別途承認）",
+    "zh-CN": "在 WorkDriver 中启动（单独审批）",
+    "ko": "WorkDriver에서 시작(별도 승인)",
+    "vi": "Bắt đầu trong WorkDriver (phê duyệt riêng)",
+    "hi": "WorkDriver में शुरू करें (अलग स्वीकृति)"
+  },
+  "dialogs.plan_work_driver_scope": {
+    "en": "WorkDriver execution scope",
+    "de": "Ausführungsumfang des WorkDrivers",
+    "es": "Alcance de ejecución de WorkDriver",
+    "fr": "Périmètre d’exécution de WorkDriver",
+    "pt": "Escopo de execução do WorkDriver",
+    "ja": "WorkDriver の実行範囲",
+    "zh-CN": "WorkDriver 执行范围",
+    "ko": "WorkDriver 실행 범위",
+    "vi": "Phạm vi thực thi của WorkDriver",
+    "hi": "WorkDriver का कार्यक्षेत्र"
+  },
+  "dialogs.plan_work_driver_markdown": {
+    "en": "Written plan",
+    "de": "Geschriebener Plan",
+    "es": "Plan escrito",
+    "fr": "Plan rédigé",
+    "pt": "Plano escrito",
+    "ja": "記載された計画",
+    "zh-CN": "书面计划",
+    "ko": "작성된 계획",
+    "vi": "Kế hoạch đã viết",
+    "hi": "लिखित योजना"
+  },
+  "dialogs.plan_work_driver_footer": {
+    "en": "↑↓ select · 1–4 direct · Enter confirm · PgUp/Down scroll plan · Esc closes",
+    "de": "↑↓ wählen · 1–4 direkt · Enter bestätigen · PgUp/Down Plan scrollen · Esc schließt",
+    "es": "↑↓ elegir · 1–4 directo · Enter confirmar · PgUp/Down desplazar plan · Esc cierra",
+    "fr": "↑↓ choisir · 1–4 direct · Entrée confirmer · PgUp/Down défiler · Échap ferme",
+    "pt": "↑↓ escolher · 1–4 direto · Enter confirmar · PgUp/Down rolar plano · Esc fecha",
+    "ja": "↑↓ 選択 · 1–4 直接選択 · Enter 確定 · PgUp/Down スクロール · Esc 閉じる",
+    "zh-CN": "↑↓ 选择 · 1–4 直接选择 · Enter 确认 · PgUp/Down 滚动计划 · Esc 关闭",
+    "ko": "↑↓ 선택 · 1–4 바로 선택 · Enter 확인 · PgUp/Down 계획 스크롤 · Esc 닫기",
+    "vi": "↑↓ chọn · 1–4 chọn trực tiếp · Enter xác nhận · PgUp/Down cuộn · Esc đóng",
+    "hi": "↑↓ चुनें · 1–4 सीधे चुनें · Enter पुष्टि · PgUp/Down योजना स्क्रॉल करें · Esc बंद करें"
+  },
   "dialogs.plan_confirm_option": {
     "en": "Yes, confirm — activate the plan and track it as a Goal",
     "de": "Ja, bestätigen — der Plan wird aktiv und als Goal verfolgt",

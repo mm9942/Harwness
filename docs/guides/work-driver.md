@@ -90,6 +90,15 @@ continues after the TUI closes. If the TUI closes between admission and the
 worker's claim, opening the same profile and workspace recovers the approved
 Ready job.
 
+From Plan mode, ask for a structured execution graph with Ready steps, explicit
+file scopes and verification. The planner can link that graph to its written
+plan by passing `work_driver_target` with the exact `plan_id` and
+`plan_revision` to `plan.exit`. Review the graph and written plan, then select
+**Start in WorkDriver**. When the planning turn ends, approve
+`work_driver.enqueue` to start the detached worker. A changed graph requires
+a fresh review. The Plan dialog also offers its existing foreground
+implementation options.
+
 **The UIA** may start a run too (R18 F6): the runtime gives the UIA root
 the caller `WorkDriverCaller::for_uia` — the UIA definition's own
 `[work_driver]` table if it has one, otherwise the default spec

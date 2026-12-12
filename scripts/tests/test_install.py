@@ -18,6 +18,59 @@ MANIFEST = Path(__file__).resolve().parents[1] / "release-manifest.sh"
 
 
 class SourceInstallTests(unittest.TestCase):
+    def test_source_install_selects_only_requested_linux_onion_launchers(self):
+        terminal = "harw-terminal-launcher"
+        command = "harw-operator-command-launcher"
+        cases = (
+            ("Linux", "GNU/Linux", "onion", ()),
+            ("Linux", "GNU/Linux", "onion-terminal", (terminal,)),
+            ("Linux", "GNU/Linux", "onion-operator-command", (command,)),
+            ("Linux", "GNU/Linux", "onion-terminal onion-operator-command", (terminal, command)),
+            ("Linux", "GNU/Linux", "onion-terminal,onion-operator-command", (terminal, command)),
+            ("Linux", "Android", "onion-terminal onion-operator-command", ()),
+            ("Darwin", "Darwin", "onion-terminal onion-operator-command", ()),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.executable(root / "uname", """#!/bin/sh
+case "$1" in
+  -s) printf '%s\\n' "$HARW_TEST_SYSTEM" ;;
+  -o) printf '%s\\n' "$HARW_TEST_OS" ;;
+  *) exit 1 ;;
+esac
+""")
+            for system, os_name, features, expected in cases:
+                with self.subTest(system=system, os_name=os_name, features=features):
+                    result = subprocess.run(
+                        [
+                            "make", "--dry-run", "install", "CARGO=false",
+                            f"HARW_FEATURES={features}", "HARW_HOST_TARGET=fixture-target",
+                            "HARW_VERSION=0.0.0", f"BINDIR={root}/bin",
+                        ],
+                        cwd=INSTALLER.parent.parent,
+                        env=dict(os.environ, PATH=f"{root}:/usr/bin:/bin",
+                                 HARW_TEST_SYSTEM=system, HARW_TEST_OS=os_name),
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    for binary in (terminal, command):
+                        self.assertEqual(f"--bin {binary}" in result.stdout, binary in expected)
+                        self.assertEqual(f"target/release/{binary}" in result.stdout, binary in expected)
+                    if expected:
+                        launchers = " ".join(f"target/release/{binary}" for binary in expected)
+                        self.assertIn(f'install -m 755 {launchers} "{root}/bin/"', result.stdout)
+                    self.assertNotIn("systemctl", result.stdout)
+
+            uninstall = subprocess.run(
+                ["make", "--dry-run", "uninstall", f"BINDIR={root}/bin"],
+                cwd=INSTALLER.parent.parent,
+                env=dict(os.environ, PATH=f"{root}:/usr/bin:/bin",
+                         HARW_TEST_SYSTEM="Linux", HARW_TEST_OS="GNU/Linux"),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+            self.assertIn(f'rm -f "{root}/bin/{terminal}" "{root}/bin/{command}"', uninstall.stdout)
+
     def test_make_install_uses_native_cargo_only_on_termux(self):
         installer = INSTALLER.read_text()
         self.assertIn(
