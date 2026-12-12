@@ -19,7 +19,11 @@ The selected #178 tip contains exact #177. The observed #180 planning tip `4bb28
 ## Plan compartments
 - [01-integration.md](01-integration.md): ancestry, overlap resolution, gates, migration ledger.
 - [04-source-closeout.md](04-source-closeout.md): inherited requirements, gaps, test evidence and acceptance for #177–#179.
-- Pending new-scope designs: persistent UIA lifecycle and authority, followed by Android monitoring and settings. The existing room and session boundaries remain enforceable during integration.
+- [02-persistent-uia.md](02-persistent-uia.md): persistent UIA lifecycle, execution and authority.
+- [03-android-monitoring.md](03-android-monitoring.md): Android settings, monitoring and E2E.
+- [05-personal-uia-experience.md](05-personal-uia-experience.md): continuous personal identity, conversation, learning and intent routing.
+- [06-cloud-clients-and-identity.md](06-cloud-clients-and-identity.md): shared identity, protocol and CLI/TUI, Android and Web clients.
+- [08-cognitive-workbench.md](08-cognitive-workbench.md): personal notebook, prospective memory, durable triggers, reminders, recurring web research and long-horizon work. All new features are proposed, not implemented.
 
 ## Current anchors (pinned)
 - [Runtime Assembly active UIA resolution](https://github.com/mm9942/Harwness/blob/c7b4ac1d19341d2a1bd67259d7c91e5cf44e8ef6/harw-runtime/src/assembly.rs#L4847): only Tui/OneShot; [runtime entry profile](https://github.com/mm9942/Harwness/blob/c7b4ac1d19341d2a1bd67259d7c91e5cf44e8ef6/harw-runtime/src/spec.rs#L314) ordinary SessionHost has different ceiling. Do not silently elevate all SessionHosts.
