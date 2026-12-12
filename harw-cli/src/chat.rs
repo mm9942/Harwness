@@ -628,6 +628,10 @@ impl TuiAssemblyFactory for ChatTuiFactory {
         root_session_id: Option<SessionId>,
     ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
         let wiring = TuiSessionWiring::new();
+        #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+        let wiring = wiring.with_remote_workspace(crate::tool_cmd::remote::tui_runner(
+            self.inputs.spec.home.clone(),
+        ));
         let mut builder = wiring.install(chat_builder(&self.inputs, (self.model)()));
         if let Some(id) = root_session_id {
             builder = builder.root_session_id(id);

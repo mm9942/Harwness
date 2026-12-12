@@ -45,6 +45,20 @@ harw tool remote read --target "$WORKSPACE_TARGET" notes.txt
 harw exec --remote-workspace "$WORKSPACE_TARGET" 'Summarize notes.txt in the selected remote workspace'
 ```
 
+The local TUI can use the same target file and direct read-only operations.
+Quote target or workspace paths that contain spaces.
+
+```text
+/remote-workspace list /private/workspace-target.toml
+/remote-workspace read /private/workspace-target.toml notes.txt
+/remote-workspace list-dir /private/workspace-target.toml docs
+/remote-workspace cancel
+```
+
+The TUI displays the selected gateway and session with each result. A result
+stays in the current view and is excluded from session history, exports and
+the model's context.
+
 In the one-shot run, the selected model must declare tool calling and a context
 window. The run exposes each admitted read under a separate
 `remote_<scope>_fs_read` or `remote_<scope>_fs_list` name. Local reads retain

@@ -15,6 +15,7 @@ use harw_session_remote::{
 };
 use harw_tool_remote::{RemoteToolProvider, RemoteWorkspaceProvider};
 use harw_tools::{ExecutionPlacement, ToolCall, ToolExecutionContext, ToolName, ToolOutput};
+use harw_tui::{RemoteWorkspaceAction, RemoteWorkspaceRequest, RemoteWorkspaceRunner};
 use harw_types::cancel::{CancelReason, CancelToken};
 use harw_types::{NodeId, SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
 use serde::Deserialize;
@@ -40,18 +41,21 @@ struct WorkspaceTarget {
 }
 
 pub(super) fn run(g: &GlobalArgs, action: &RemoteToolAction) -> Result<(), String> {
-    let (workspace, operation) = match action {
-        RemoteToolAction::List { workspace } => (workspace, None),
-        RemoteToolAction::Read { workspace, path } => (workspace, Some(("fs.read", workspace_path(path)?))),
-        RemoteToolAction::ListDir { workspace, path } => (workspace, Some(("fs.list", workspace_path(path)?))),
+    let (workspace, action) = match action {
+        RemoteToolAction::List { workspace } => (workspace, RemoteWorkspaceAction::List),
+        RemoteToolAction::Read { workspace, path } => {
+            (workspace, RemoteWorkspaceAction::Read(path.clone()))
+        }
+        RemoteToolAction::ListDir { workspace, path } => {
+            (workspace, RemoteWorkspaceAction::ListDir(path.clone()))
+        }
     };
+    let request = RemoteWorkspaceRequest { target: workspace.target.clone(), action };
     let home = crate::home::resolve_home(g.home.clone())?;
     let name = g
         .profile
         .clone()
         .unwrap_or_else(|| harw_home::active_profile_name(&home));
-    let (target, agent_node, fingerprint, client_state) =
-        load_target(&home, &name, &workspace.target)?;
     let printer = Printer::new(g.output());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -61,35 +65,14 @@ pub(super) fn run(g: &GlobalArgs, action: &RemoteToolAction) -> Result<(), Strin
     runtime.block_on(async {
         let connection_cancel = ConnectCancellation::new();
         let tool_cancel = CancelToken::new();
-        let command = async {
-            let (_connection, provider) = connect_target(
-                &home,
-                &name,
-                &client_state,
-                &target,
-                agent_node,
-                fingerprint,
-                &connection_cancel,
-            )
-            .await?;
-            match operation {
-                Some((tool, path)) => execute(
-                    &provider, &target, &client_state, tool, path, tool_cancel.clone(), printer,
-                ).await,
-                None => printer.value(
-                    &provider.tool_names().join("\n"),
-                    json!({
-                        "gateway": target.node().as_str(),
-                        "session": target.session().as_str(),
-                        "tools": provider.tools(),
-                    }),
-                ),
-            }
-        };
+        let command = request_workspace(&home, &name, &request, tool_cancel.clone(), &connection_cancel);
         tokio::pin!(command);
         tokio::select! {
             biased;
-            result = &mut command => result,
+            result = &mut command => {
+                let result = result?;
+                printer.value(&result.text, result.data)
+            },
             signal = tokio::signal::ctrl_c() => {
                 connection_cancel.cancel();
                 tool_cancel.cancel(CancelReason::User);
@@ -99,6 +82,82 @@ pub(super) fn run(g: &GlobalArgs, action: &RemoteToolAction) -> Result<(), Strin
             }
         }
     })
+}
+
+/// Direct human requests use the same read-only path as `harw tool remote`.
+pub(crate) fn tui_runner(home: PathBuf) -> RemoteWorkspaceRunner {
+    let name = harw_home::active_profile_name(&home);
+    Arc::new(move |request, tool_cancel| {
+        let home = home.clone();
+        let name = name.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                runtime.block_on(async {
+                    let connection_cancel = ConnectCancellation::new();
+                    let operation = request_workspace(
+                        &home, &name, &request, tool_cancel.clone(), &connection_cancel,
+                    );
+                    tokio::pin!(operation);
+                    tokio::select! {
+                        biased;
+                        () = tool_cancel.cancelled() => {
+                            connection_cancel.cancel();
+                            let _ = operation.await;
+                            Err(cancelled())
+                        },
+                        result = &mut operation => result.map(|result| format!(
+                            "Remote workspace {} / {} [untrusted]\n{}",
+                            result.node, result.session, result.text,
+                        )),
+                    }
+                })
+            })
+            .await
+            .map_err(|_| "Remote workspace task stopped".to_owned())?
+        })
+    })
+}
+
+struct WorkspaceResult {
+    node: NodeId,
+    session: SessionId,
+    text: String,
+    data: serde_json::Value,
+}
+
+async fn request_workspace(
+    home: &Path,
+    name: &str,
+    request: &RemoteWorkspaceRequest,
+    tool_cancel: CancelToken,
+    connection_cancel: &ConnectCancellation,
+) -> Result<WorkspaceResult, String> {
+    let operation = match &request.action {
+        RemoteWorkspaceAction::List => None,
+        RemoteWorkspaceAction::Read(path) => Some(("fs.read", workspace_path(path)?)),
+        RemoteWorkspaceAction::ListDir(path) => Some(("fs.list", workspace_path(path)?)),
+    };
+    let (target, agent_node, fingerprint, client_state) = load_target(home, name, &request.target)?;
+    let (_connection, provider) = connect_target(
+        home, name, &client_state, &target, agent_node, fingerprint, connection_cancel,
+    )
+    .await?;
+    let (text, data) = match operation {
+        Some((tool, path)) => execute(&provider, &target, &client_state, tool, path, tool_cancel).await?,
+        None => (
+            provider.tool_names().join("\n"),
+            json!({
+                "gateway": target.node().as_str(),
+                "session": target.session().as_str(),
+                "tools": provider.tools(),
+            }),
+        ),
+    };
+    Ok(WorkspaceResult { node: target.node().clone(), session: target.session().clone(), text, data })
 }
 
 /// Select the same owner-private target and connection used by the direct CLI.
@@ -219,8 +278,7 @@ async fn execute(
     tool: &str,
     path: &str,
     cancel: CancelToken,
-    printer: Printer,
-) -> Result<(), String> {
+) -> Result<(String, serde_json::Value), String> {
     let name = ToolName::new(tool);
     let executor = provider.executor(&name)
         .ok_or_else(|| format!("{tool} ist für diese Remote-Sitzung nicht freigegeben"))?;
@@ -255,13 +313,13 @@ async fn execute(
     if !matches!(result.placement, Some(ExecutionPlacement::Gateway { .. })) {
         return Err("Gateway-Platzierung der Tool-Antwort fehlt".into());
     }
-    printer.value(&text, json!({
+    Ok((text, json!({
         "gateway": target.node().as_str(),
         "session": target.session().as_str(),
         "tool": tool,
         "trust": "untrusted",
         "result": output,
-    }))
+    })))
 }
 
 fn workspace_path(path: &str) -> Result<&str, String> {

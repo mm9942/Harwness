@@ -73,6 +73,7 @@ impl ChatApp {
         if self.active_cancel.is_some() {
             changed |= operator_shell::poll_busy(self);
         }
+        changed |= super::remote_workspace::poll(self);
         // Runde 5, Teil P: Goal-Marke und Schritt-Verlaufszeilen (max. 1×/s).
         changed |= self.poll_goal_marker();
         // Plan R9, Teil F: Job-Ereignisse und Jobs-Gruppe (gedrosselt).

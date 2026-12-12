@@ -78,6 +78,7 @@ impl ChatApp {
             btw: btw::BtwState::new(),
             // Runde 6, Teil B.
             operator_shell: operator_shell::OperatorShellJobs::new(),
+            remote_workspace: remote_workspace::State::default(),
             active_cancel: None,
             cancel_requested_at: None,
             queue_kept_at: None,

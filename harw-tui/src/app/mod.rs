@@ -168,6 +168,7 @@ mod final_reply;
 pub(crate) mod export_capture;
 // Runde 6, Teil B: `!`-Befehle sofort und asynchron auf dem Host.
 mod operator_shell;
+pub(crate) mod remote_workspace;
 // Kleine Fenster: Mausrad nach Position, `scroll_panel_up/down`.
 pub(crate) mod scroll_routing;
 // PL-97 C2: Aufbau der Fläche zwischen Overlays und Statuszeile
@@ -963,6 +964,7 @@ pub struct ChatApp {
     /// Runde 6, Teil B: laufende `!`-Befehle (Host) und ihr Ergebniskanal
     /// (siehe [`operator_shell`]).
     operator_shell: operator_shell::OperatorShellJobs,
+    remote_workspace: remote_workspace::State,
     /// Kooperativer Abbruchgriff für den gerade laufenden Turn. `Ctrl+C`
     /// löst ihn auch dann aus, wenn kein Freigabe-Dialog sichtbar ist.
     active_cancel: Option<CancelToken>,
@@ -2847,6 +2849,7 @@ pub(crate) async fn run_loop(
     app.btw.set_waker(frame_req.clone());
     // Runde 6, Teil B: ein fertiger `!`-Befehl weckt die Schleife.
     app.operator_shell.set_waker(frame_req.clone());
+    app.remote_workspace.set_waker(frame_req.clone());
     // PL-97 D5: ein fertiger DoD-Markenabruf weckt die Schleife.
     app.dod_mark_waker = Some(frame_req.clone());
     // Hochformat: Zellproportion für die quadratischen Mission-Fenster.
@@ -3026,6 +3029,7 @@ pub(crate) async fn run_loop(
 
                     match tev {
                         TuiEvent::Draw => {
+                            remote_workspace::poll(app);
                             draw_viewport(guard, app, &spinner, app.pending_quit.map(|arm| arm.label))?;
                         }
                         TuiEvent::Key(key) => {
@@ -3108,6 +3112,10 @@ pub(crate) async fn run_loop(
                             // dem Host; Ausgabe und Folge-Turn kommen erst
                             // nach dem Ende (oben, `operator_shell::poll_idle`).
                             if operator_shell::intercept(app, &raw) {
+                                frame_req.schedule_frame();
+                                continue;
+                            }
+                            if remote_workspace::intercept(app, &raw) {
                                 frame_req.schedule_frame();
                                 continue;
                             }
@@ -5759,6 +5767,9 @@ fn route_busy_command(app: &mut ChatApp, raw: String) -> BusyKeyOutcome {
     // Runde 6, Teil B: `!`/`!!` läuft sofort (immediate) auf dem Host, nie
     // hinter dem Turn; das Ergebnis wird erst nach dem Ende eingereiht.
     if operator_shell::intercept(app, &raw) {
+        return BusyKeyOutcome::Redraw;
+    }
+    if remote_workspace::intercept(app, &raw) {
         return BusyKeyOutcome::Redraw;
     }
     if let Some(intercepted) = local_intercept_for(app, &raw) {
