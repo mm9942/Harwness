@@ -177,6 +177,10 @@ pub struct NodeActionRequest {
     /// Operator-supplied reason, recorded in `last_transition`.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Request this exact epoch for Activate or Undrain instead of allocating the next one.
+    /// `u64::MAX` is reserved for automatic allocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_epoch: Option<NonZeroU64>,
 }
 
 /// `GET /v1/health` response.

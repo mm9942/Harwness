@@ -84,6 +84,60 @@ fn snapshot() -> TerminalSnapshot {
     }
 }
 
+#[cfg(feature = "onion")]
+#[tokio::test]
+async fn saved_open_lookup_sends_only_list_and_requires_exact_receipt() -> TestResult {
+    let (mut client, mut peer) = pair().await?;
+    let profile = TerminalProfileInfo {
+        id: "ops".into(),
+        account: "harw-shell".into(),
+    };
+    let mut wrong_profile = snapshot();
+    wrong_profile.profile = "other".into();
+    let expected = snapshot();
+    let (observed, reply) = tokio::join!(
+        client.lookup_saved_open(REQUEST, &profile),
+        async {
+            assert_eq!(request(&mut peer).await?, Client::List);
+            text(&mut peer, Server::Listed { sessions: vec![expected.clone()] }).await
+        },
+    );
+    reply?;
+    assert_eq!(observed?, Some(expected));
+
+    let (observed, reply) = tokio::join!(
+        client.lookup_saved_open(REQUEST, &profile),
+        async {
+            assert_eq!(request(&mut peer).await?, Client::List);
+            text(&mut peer, Server::Listed { sessions: vec![wrong_profile] }).await
+        },
+    );
+    reply?;
+    assert!(observed?.is_none());
+    Ok(())
+}
+
+#[cfg(feature = "onion")]
+#[tokio::test]
+async fn saved_open_lookup_denies_changed_account_before_sending_list() -> TestResult {
+    let (mut client, mut peer) = pair().await?;
+    let profile = TerminalProfileInfo {
+        id: "ops".into(),
+        account: "other-account".into(),
+    };
+    assert!(matches!(
+        client.lookup_saved_open(REQUEST, &profile).await,
+        Err(TerminalError::Refused(Refusal::Denied))
+    ));
+    let sent = tokio::select! {
+        biased;
+        sent = peer.next() => sent.is_some(),
+        () = std::future::ready(()) => false,
+    };
+    assert!(!sent);
+    Ok(())
+}
+
 #[tokio::test]
 async fn revoked_socket_keeps_the_terminal_denial_reason() -> TestResult {
     let (mut client, mut peer) = pair().await?;
@@ -368,7 +422,7 @@ async fn pending_denial_closes_socket_without_a_conclusive_open_result() -> Test
     ));
     assert_eq!(
         client.begin_list().await,
-        Err(TerminalError::Disconnected(Disconnect::Transport))
+        Err(TerminalError::Disconnected(Disconnect::Denied))
     );
     Ok(())
 }

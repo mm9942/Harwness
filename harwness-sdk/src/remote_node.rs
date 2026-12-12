@@ -39,6 +39,14 @@ struct OnionRuntime {
 }
 
 impl NodeContext {
+    #[cfg(feature = "terminal")]
+    pub(crate) fn matches_rollover_recipient(
+        &self,
+        owner: &harw_session_remote::rollover::MountedRollover,
+    ) -> bool {
+        owner.matches_recipient(&self.local.identity)
+    }
+
     /// Configures the enrolled caller and explicitly trusts the server key
     /// in each supplied profile. Use profiles whose keys you have verified
     /// through a trusted channel. Route selection still happens per connection.

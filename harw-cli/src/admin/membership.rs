@@ -265,6 +265,27 @@ impl Registry {
         self.current_policy(device).map(|(binding, _)| binding)
     }
 
+    #[cfg(feature = "owner-placement-hub")]
+    pub(crate) fn owner_provisioning_membership(&self, device: &DeviceId) -> Result<VerifiedUserMembership> {
+        let _reader = self.read_lock().map_err(|error| error.to_string())?.ok_or_else(policy_error)?;
+        let enrolled = self.current_device(device)?;
+        let state = self.load()?;
+        let row = state.bindings.iter()
+            .find(|row| row.revoked_revision.is_none() && row.device == enrolled)
+            .ok_or_else(policy_error)?;
+        if self.current_device(device)? != enrolled {
+            return Err(policy_error());
+        }
+        Ok(VerifiedUserMembership {
+            user_id: row.user.clone(),
+            tenant: enrolled.tenant,
+            device: enrolled.device,
+            node: enrolled.node,
+            key_fingerprint: enrolled.fingerprint,
+            issued_revision: row.issued_revision,
+        })
+    }
+
     fn current_policy(&self, device: &DeviceId) -> Result<(DeviceBinding, DeviceRecord)> {
         self.require_pinned_path()?;
         let registry = DeviceRegistry::new(&self.path);
@@ -339,8 +360,8 @@ fn member_storage() -> HostError {
     HostError::Storage("User membership authority unavailable".into())
 }
 
-impl UserMembershipResolver for Registry {
-    fn resolve_current(&self, identity: &ClientIdentity)
+impl Registry {
+    fn resolve_member(&self, identity: &ClientIdentity, revision: Option<u64>)
         -> std::result::Result<Option<VerifiedUserMembership>, HostError>
     {
         if identity.zone != TrustZone::Remote || identity.strength != AuthStrength::MutualTls
@@ -365,6 +386,9 @@ impl UserMembershipResolver for Registry {
         let admitted = authorize()?;
         let Some(_reader) = lock else { return Ok(None); };
         let state = self.load().map_err(|_| member_storage())?;
+        if revision.is_some_and(|expected| state.revision != expected) {
+            return Ok(None);
+        }
         let Some(row) = state.bindings.iter()
             .find(|row| row.device == admitted && row.revoked_revision.is_none())
         else { return Ok(None); };
@@ -377,6 +401,20 @@ impl UserMembershipResolver for Registry {
             key_fingerprint: admitted.fingerprint,
             issued_revision: row.issued_revision,
         }))
+    }
+}
+
+impl UserMembershipResolver for Registry {
+    fn resolve_current(&self, identity: &ClientIdentity)
+        -> std::result::Result<Option<VerifiedUserMembership>, HostError>
+    {
+        self.resolve_member(identity, None)
+    }
+
+    fn resolve_rollover(&self, identity: &ClientIdentity, policy_revision: u64)
+        -> std::result::Result<Option<VerifiedUserMembership>, HostError>
+    {
+        self.resolve_member(identity, Some(policy_revision))
     }
 
     fn binding_is_current(&self, binding: &VerifiedUserMembership) -> std::result::Result<bool, HostError> {

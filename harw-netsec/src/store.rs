@@ -455,8 +455,33 @@ impl NetsecStore {
         by_uid: Option<u32>,
         reason: Option<String>,
     ) -> NetsecResult<NodeRecord> {
+        self.apply_event_with_epoch(id, event, now, by_uid, reason, None)
+    }
+
+    pub(crate) fn apply_event_with_epoch(
+        &self,
+        id: &NodeId,
+        event: NodeEvent,
+        now: Timestamp,
+        by_uid: Option<u32>,
+        reason: Option<String>,
+        activation_epoch: Option<NonZeroU64>,
+    ) -> NetsecResult<NodeRecord> {
         if let Some(reason) = &reason {
             crate::model::check_text("reason", reason, crate::model::MAX_REASON_CHARS)?;
+        }
+        let allocates_epoch = matches!(event, NodeEvent::Activate | NodeEvent::Undrain);
+        if activation_epoch.is_some() && !allocates_epoch {
+            return Err(NetsecError::InvalidField {
+                field: "activation_epoch",
+                reason: "is only supported by activate and undrain",
+            });
+        }
+        if activation_epoch.is_some_and(|epoch| epoch.get() == u64::MAX) {
+            return Err(NetsecError::InvalidField {
+                field: "activation_epoch",
+                reason: "must leave at least one successor for automatic allocation",
+            });
         }
         self.mutate(move |state| {
             let node =
@@ -478,12 +503,19 @@ impl NetsecStore {
                 reason,
             });
             let record = node.clone();
-            if to == NodeState::Active && matches!(event, NodeEvent::Activate | NodeEvent::Undrain) {
-                let epoch = state.activation_high_water.checked_add(1).and_then(NonZeroU64::new)
-                    .ok_or_else(|| NetsecError::Io {
-                        context: "allocate owner activation epoch",
-                        source: std::io::Error::other("activation epoch exhausted"),
-                    })?;
+            if to == NodeState::Active && allocates_epoch {
+                let high_water = state.activation_high_water;
+                let epoch = match activation_epoch {
+                    Some(epoch) if epoch.get() > high_water => epoch,
+                    Some(_) => return Err(NetsecError::ActivationEpochConflict),
+                    None => high_water
+                        .checked_add(1)
+                        .and_then(NonZeroU64::new)
+                        .ok_or_else(|| NetsecError::Io {
+                            context: "allocate owner activation epoch",
+                            source: std::io::Error::other("activation epoch exhausted"),
+                        })?,
+                };
                 state.activation_high_water = epoch.get();
                 state.activation_epochs.insert(id.as_str().to_owned(), epoch);
             }

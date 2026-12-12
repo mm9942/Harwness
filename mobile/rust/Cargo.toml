@@ -26,7 +26,7 @@ required-features = ["bindgen"]
 # Embedded Tor (arti) onion dialer; the Android build uses the default features.
 default = ["onion"]
 onion = ["harw-onion/client", "harw-session-remote/onion-files"]
-android-vpn = ["dep:harw-vpn", "dep:jni", "dep:rustix", "tokio/net"]
+android-vpn = ["dep:harw-vpn", "harw-session-remote/onion-vpn", "dep:jni", "dep:rustix", "tokio/net"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 # Explicit Android vault opt-in; not in the APK defaults.
 vault-pin-native = ["dep:argon2", "dep:jni"]

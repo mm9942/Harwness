@@ -307,7 +307,7 @@ pub struct HubTransportIngress<L, A> {
     issuer: Arc<()>,
     active: Arc<Semaphore>,
     #[cfg(feature = "hub-owner-process-proof")]
-    process_trust: OwnerProcessTrustSet,
+    process_trust: Arc<OwnerProcessTrustSet>,
     #[cfg(feature = "hub-owner-process-proof")]
     direct_links: OwnerDirectLinks,
     #[cfg(feature = "hub-owner-process-proof")]
@@ -328,7 +328,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             issuer: Arc::new(()),
             active: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             #[cfg(feature = "hub-owner-process-proof")]
-            process_trust: OwnerProcessTrustSet::default(),
+            process_trust: Arc::new(OwnerProcessTrustSet::default()),
             #[cfg(feature = "hub-owner-process-proof")]
             direct_links: OwnerDirectLinks::default(),
             #[cfg(feature = "hub-owner-process-proof")]
@@ -346,7 +346,15 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
     /// before any requests are bound. A new issuer invalidates pending
     /// admission; the default empty registry refuses all destination proofs.
     #[cfg(feature = "hub-owner-process-proof")]
-    pub fn with_owner_process_trust(mut self, trust: OwnerProcessTrustSet) -> Self {
+    pub fn with_owner_process_trust(self, trust: OwnerProcessTrustSet) -> Self {
+        self.with_shared_owner_process_trust(Arc::new(trust))
+    }
+
+    /// Use the same independently provisioned set as the local successor
+    /// checkpoint updater. A pin withdrawal then stops both consumers.
+    /// A new issuer refuses already-pending work.
+    #[cfg(feature = "hub-owner-process-proof")]
+    pub fn with_shared_owner_process_trust(mut self, trust: Arc<OwnerProcessTrustSet>) -> Self {
         self.process_trust = trust;
         self.issuer = Arc::new(());
         self
@@ -551,6 +559,11 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         let mut response = Response::new(harw_node_transport::empty_body());
         *response.status_mut() = StatusCode::NO_CONTENT;
         response
+    }
+
+    #[cfg(feature = "hub-owner-onion")]
+    pub(crate) fn proof_link_for_reporter(&self, node: &str) -> Option<Arc<crate::owner_direct_link::ConfiguredOwnerDirectLink>> {
+        self.direct_links.select(node)
     }
 
     /// Derive and check the exact session grant using the transport peer,
@@ -1016,6 +1029,14 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             return Err(HubIngressError::Unauthenticated);
         }
 
+        #[cfg(feature = "hub-owner-onion")]
+        let plan = if reservation.is_some() && proof_link.is_some()
+            && matches!(plan.endpoint(), crate::owner_direct_link::OwnerProofEndpoint::Onion(_))
+        {
+            plan.for_onion_lookup(Instant::now()).ok_or(HubIngressError::Expired)?
+        } else {
+            plan
+        };
         let expiry = plan.expires_at();
         let before = placement_nonce()?;
         let after = placement_nonce()?;
@@ -1046,8 +1067,8 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         }), after));
         entries.insert(after, PlacementLookupState::WaitingAfter { expiry, correlation });
         drop(entries);
-        // Release the proof connection at the original deadline even if
-        // the device goes away without ever attempting a lookup.
+        // Release the proof connection at the lookup deadline even if the
+        // device goes away without attempting a lookup.
         let lookups = Arc::clone(&self.placement_lookups);
         let _reap = tokio::spawn(async move {
             let _expiry_slot = expiry_slot;

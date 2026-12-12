@@ -42,6 +42,8 @@ pub(crate) fn run(global: &GlobalArgs, args: GatewayControlArgs) -> Result<(), S
         session: None,
         socket: args.socket,
         host: args.host,
+        rollover_preflight: false,
+        rollover_recover: None,
     })
     .map_err(|error| escape(&error))?;
     if direct_owner_status && !matches!(&target, crate::attach_cmd::Target::Node { .. }) {
@@ -129,11 +131,8 @@ fn run_fenced_owner_status(
     hub_alias: &str,
     session: SessionId,
 ) -> Result<(), String> {
-    let resolve = |alias: &str| crate::attach_cmd::resolve_target(&AttachArgs {
-        session: None,
-        socket: None,
-        host: Some(alias.to_owned()),
-    }).map_err(|_| "Fenced owner status: configured Onion alias unavailable".to_owned());
+    let resolve = |alias: &str| crate::attach_cmd::resolve_alias(alias)
+        .map_err(|_| "Fenced owner status: configured Onion alias unavailable".to_owned());
     let owner = resolve(owner_alias)?;
     let hub = resolve(hub_alias)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()

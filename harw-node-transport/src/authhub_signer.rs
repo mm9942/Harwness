@@ -69,16 +69,18 @@ use std::fmt;
 use std::sync::Arc;
 
 use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
+#[cfg(test)]
+use harw_dod_encrypt::HarwKeyPurpose;
 use harw_dod_encrypt::{
-    HarwKeyPurpose, HarwKeyRef, KeyUsagePolicy, NodeId as HarwNodeId, SignPurpose, SignTranscript,
+    HarwKeyRef, KeyUsagePolicy, NodeId as HarwNodeId, SignPurpose, SignTranscript,
 };
 use harw_types::NodeId;
 
 use crate::error::{SignerError, VerifyError};
 use crate::handshake::TRANSCRIPT_DOMAIN;
 use crate::identity::{
-    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, NodeSigner, NodeVerifier, SealedPeerVerifier,
-    SignFuture,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, NodeSigner, NodeVerifier,
+    SealedPeerVerifier, SignFuture,
 };
 
 /// Tag of the one field that carries the raw transport transcript inside
@@ -119,14 +121,14 @@ impl std::error::Error for WrapError {}
 ///   general signing oracle, masterplan §5).
 /// - [`WrapError::TooLarge`] above the KMS transcript limit.
 pub fn wrap_transcript(transcript: &[u8]) -> Result<Vec<u8>, WrapError> {
-    wrap(transcript).map(SignTranscript::into_bytes)
+    wrap(transcript, SignPurpose::NodeHandshake).map(SignTranscript::into_bytes)
 }
 
-fn wrap(transcript: &[u8]) -> Result<SignTranscript, WrapError> {
+pub(crate) fn wrap(transcript: &[u8], purpose: SignPurpose) -> Result<SignTranscript, WrapError> {
     if !transcript.starts_with(TRANSCRIPT_DOMAIN) {
         return Err(WrapError::NotATransportTranscript);
     }
-    SignTranscript::builder(SignPurpose::NodeHandshake)
+    SignTranscript::builder(purpose)
         .field(WRAPPED_TRANSCRIPT_FIELD, transcript)
         .build_for_kms()
         .map_err(|_| WrapError::TooLarge)
@@ -167,6 +169,7 @@ pub trait AuthHubSign: Send + Sync {
 pub struct AuthHubNodeSigner {
     hub: Arc<dyn AuthHubSign>,
     key: HarwKeyRef,
+    purpose: SignPurpose,
     expected_public_key: Option<Vec<u8>>,
 }
 
@@ -177,11 +180,32 @@ impl AuthHubNodeSigner {
     /// [`SignerError`] when `node` does not satisfy the hub key-name grammar
     /// (1..=64 bytes of `[A-Za-z0-9._-]`, not starting with `.`).
     pub fn new(hub: Arc<dyn AuthHubSign>, node: &NodeId) -> Result<Self, SignerError> {
+        Self::for_purpose(hub, node, SignPurpose::NodeHandshake)
+    }
+
+    /// AuthHub namespace for the independent service-purpose signer.
+    #[must_use]
+    pub const fn service_key_namespace() -> &'static str {
+        SignPurpose::ServiceHandshake.key_purpose().namespace()
+    }
+
+    /// Sign a transport handshake with the separate AuthHub service-identity
+    /// namespace and canonical ServiceHandshake transcript purpose.
+    pub fn for_service(hub: Arc<dyn AuthHubSign>, node: &NodeId) -> Result<Self, SignerError> {
+        Self::for_purpose(hub, node, SignPurpose::ServiceHandshake)
+    }
+
+    fn for_purpose(
+        hub: Arc<dyn AuthHubSign>,
+        node: &NodeId,
+        purpose: SignPurpose,
+    ) -> Result<Self, SignerError> {
         let owner = HarwNodeId::new(node.as_str())
             .map_err(|_| SignerError::new("node id is not a valid AuthHub key id"))?;
         Ok(Self {
             hub,
-            key: HarwKeyRef::latest(HarwKeyPurpose::NodeIdentity, owner),
+            key: HarwKeyRef::latest(purpose.key_purpose(), owner),
+            purpose,
             expected_public_key: None,
         })
     }
@@ -209,11 +233,12 @@ impl AuthHubNodeSigner {
     }
 
     async fn sign_wrapped(&self, transcript: &[u8]) -> Result<Vec<u8>, SignerError> {
-        let wrapped = wrap(transcript).map_err(|err| SignerError::new(err.to_string()))?;
+        let wrapped =
+            wrap(transcript, self.purpose).map_err(|err| SignerError::new(err.to_string()))?;
         // Mirror of the hub's `HarwUsageAuthorizer`: the node-identity key
         // signs only `NodeHandshake` transcripts.
         KeyUsagePolicy::authorize_sign(self.key.purpose(), &wrapped).map_err(|_| {
-            SignerError::new("wrapped transcript purpose does not match the node-identity key")
+            SignerError::new("wrapped transcript purpose does not match the transport identity key")
         })?;
         let wrapped = wrapped.into_bytes();
         let signature = self
@@ -262,12 +287,24 @@ impl fmt::Debug for AuthHubNodeSigner {
 /// It refuses non-transport payloads exactly like [`AuthHubNodeSigner`].
 pub struct TranscriptWrappedSigner<S> {
     inner: S,
+    purpose: SignPurpose,
 }
 
 impl<S: NodeSigner> TranscriptWrappedSigner<S> {
     /// Wraps `inner`.
     pub const fn new(inner: S) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            purpose: SignPurpose::NodeHandshake,
+        }
+    }
+
+    /// Fixture signer for the service-purpose transcript profile.
+    pub const fn for_service(inner: S) -> Self {
+        Self {
+            inner,
+            purpose: SignPurpose::ServiceHandshake,
+        }
     }
 
     /// The wrapped signer.
@@ -279,8 +316,9 @@ impl<S: NodeSigner> TranscriptWrappedSigner<S> {
 impl<S: NodeSigner> NodeSigner for TranscriptWrappedSigner<S> {
     fn sign<'a>(&'a self, transcript: &'a [u8]) -> SignFuture<'a> {
         Box::pin(async move {
-            let wrapped =
-                wrap_transcript(transcript).map_err(|err| SignerError::new(err.to_string()))?;
+            let wrapped = wrap(transcript, self.purpose)
+                .map_err(|err| SignerError::new(err.to_string()))?
+                .into_bytes();
             self.inner.sign(&wrapped).await
         })
     }
@@ -301,15 +339,33 @@ impl<S> fmt::Debug for TranscriptWrappedSigner<S> {
 /// A transcript that cannot be wrapped (no [`TRANSCRIPT_DOMAIN`] prefix,
 /// over the KMS limit) is `BadSignature`: nothing a peer signed can match
 /// it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TranscriptWrappedVerifier<V> {
     inner: V,
+    purpose: SignPurpose,
+}
+
+impl<V: NodeVerifier + Default> Default for TranscriptWrappedVerifier<V> {
+    fn default() -> Self {
+        Self::new(V::default())
+    }
 }
 
 impl<V: NodeVerifier> TranscriptWrappedVerifier<V> {
     /// Wraps `inner`.
     pub const fn new(inner: V) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            purpose: SignPurpose::NodeHandshake,
+        }
+    }
+
+    /// Verify the separate service-identity transcript purpose.
+    pub const fn for_service(inner: V) -> Self {
+        Self {
+            inner,
+            purpose: SignPurpose::ServiceHandshake,
+        }
     }
 
     /// The wrapped verifier (e.g. to pin or unpin keys).
@@ -337,13 +393,16 @@ impl<V: NodeVerifier> NodeVerifier for TranscriptWrappedVerifier<V> {
         if !self.inner.is_known(node) {
             return Err(VerifyError::UnknownPeer(node.clone()));
         }
-        let wrapped =
-            wrap_transcript(transcript).map_err(|_| VerifyError::BadSignature(node.clone()))?;
+        let wrapped = wrap(transcript, self.purpose)
+            .map_err(|_| VerifyError::BadSignature(node.clone()))?
+            .into_bytes();
         self.inner.verify(node, &wrapped, signature)
     }
 
     fn sealed_peer_verifier(&self) -> Option<SealedPeerVerifier<'_>> {
-        self.inner.sealed_peer_verifier()?.with_transcript_wrapper()
+        self.inner
+            .sealed_peer_verifier()?
+            .with_transcript_wrapper(self.purpose)
     }
 }
 

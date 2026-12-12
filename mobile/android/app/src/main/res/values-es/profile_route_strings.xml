@@ -18,4 +18,10 @@
     <string name="harw_route_profile_changed">El perfil guardado cambió. Revisa el perfil nuevo antes de elegir el tipo de conexión.</string>
     <string name="harw_route_save_failed">No se pudo guardar el tipo de conexión.</string>
     <string name="harw_route_unavailable">El tipo de conexión seleccionado no está disponible en este perfil. No se usó otro tipo de conexión.</string>
+    <string name="harw_onion_recovery_action">Recuperar la ruta Onion</string>
+    <string name="harw_onion_recovery_enrollment_required">Este perfil de servidor necesita una clave de rotación Onion registrada.</string>
+    <string name="harw_onion_recovery_invalid_file">Selecciona un archivo de recuperación Onion que no esté vacío y que no supere los 2 MiB.</string>
+    <string name="harw_onion_recovery_done">Ruta Onion verificada para la generación %1$s.</string>
+    <string name="harw_onion_role_import">Importar rol de rotación Onion</string>
+    <string name="harw_onion_role_requires_onion">Este perfil inscrito necesita su ruta Onion administrada.</string>
 </resources>

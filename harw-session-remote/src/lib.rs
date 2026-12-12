@@ -19,8 +19,13 @@
 #![forbid(unsafe_code)]
 
 pub mod alias;
+pub mod channel_manager;
+#[cfg(feature = "onion")]
+pub mod rollover;
 pub mod conn;
 mod connector;
+#[cfg(feature = "endpoint-credentials")]
+pub mod endpoint_credentials;
 mod owner_status;
 pub mod port;
 mod profile;
@@ -35,6 +40,7 @@ mod agent_tools;
 #[cfg(feature = "onion")]
 pub use agent_tools::{AgentToolConnection, AgentToolTarget};
 pub use alias::{AliasStore, HostAlias};
+pub use conn::ChannelLiveness;
 pub use conn::{
     ConnectOptions, Endpoint, NodeEndpoint, RemoteConnection, RemoteFrames, connect_io,
     connect_node, connect_unix,
@@ -51,6 +57,10 @@ pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
 pub use connector::connect_operator_command_over;
 #[cfg(feature = "terminal")]
 pub use connector::connect_terminal_over;
+#[cfg(feature = "onion")]
+pub use connector::rollover::{HandoverSource, ManagedOnionRollover};
+#[cfg(all(feature = "onion-vpn", unix))]
+pub use connector::rollover::{PlatformOnionNetwork, PlatformRolloverCarrier};
 #[cfg(feature = "onion")]
 pub use harw_onion::OnionClientConfig;
 pub use harw_onion::OnionLocator;
@@ -92,3 +102,6 @@ impl From<RemoteError> for PortError {
         }
     }
 }
+
+#[cfg(feature = "onion")]
+pub mod internal_probe;

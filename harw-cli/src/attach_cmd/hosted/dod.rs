@@ -9,7 +9,9 @@ use harw_tui::hosted_dod::{DodFuture, HostedDodConnector, HostedDodSource};
 use harw_types::ContentDigest;
 use harwness_sdk::{DodAnswerIntent, DodChoice, DodClient, DodQuestion, DodReceipt, DodRecovery, DodSnapshot};
 
-use super::super::{NodeRoute, Target, load_node_identity, resolve_target};
+use super::super::{NodeRoute, Target, load_node_identity, resolve_alias};
+#[cfg(target_os = "linux")]
+use super::super::require_unmanaged_alias;
 
 mod journal;
 
@@ -19,10 +21,34 @@ pub(in super::super) struct Connector {
     target: Target,
     profile: ConnectionProfile,
     binding: journal::Binding,
+    #[cfg(target_os = "linux")]
+    managed: Option<Arc<super::rollover::ManagedTarget>>,
 }
 
 impl Connector {
     pub(in super::super) async fn load(home: PathBuf, target: &Target) -> Result<Self, String> {
+        let source = Self::load_pinned(home, target).await?;
+        source.verify_profile()?;
+        Ok(source)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in super::super) async fn load_managed(
+        home: PathBuf,
+        target: &Target,
+        managed: Arc<super::rollover::ManagedTarget>,
+    ) -> Result<Self, String> {
+        let mut source = Self::load_pinned(home, target).await?;
+        if !managed.owner().matches_profile(&source.profile) {
+            return Err("The managed DoD source differs from the enrolled profile".into());
+        }
+        source.binding.route = managed.owner().enrollment_digest().to_string();
+        source.managed = Some(managed);
+        source.verify_profile()?;
+        Ok(source)
+    }
+
+    async fn load_pinned(home: PathBuf, target: &Target) -> Result<Self, String> {
         let Target::Node { alias, endpoint, expected_node, route: NodeRoute::OnionOnly } = target else {
             return Err("DoD requires a pinned Onion worker".into());
         };
@@ -37,7 +63,7 @@ impl Connector {
             "onion": endpoint,
         }).to_string()).map_err(display)?;
         let local = load_node_identity(&home).await?;
-        let source = Self {
+        Ok(Self {
             home,
             profile_dir,
             target: Target::Node {
@@ -52,18 +78,16 @@ impl Connector {
                 caller: caller(&local),
             },
             profile,
-        };
-        source.verify_profile()?;
-        Ok(source)
+            #[cfg(target_os = "linux")]
+            managed: None,
+        })
     }
 
     fn verify_profile(&self) -> Result<String, String> {
         if crate::session_serve_remote::remote_state_dir(&self.home)? != self.profile_dir {
             return Err("The active enrollment changed".into());
         }
-        let current = resolve_target(&crate::cli::AttachArgs {
-            session: None, socket: None, host: Some(self.binding.alias.clone()),
-        })?;
+        let current = resolve_alias(&self.binding.alias)?;
         if current != self.target {
             return Err("The pinned DoD worker changed".into());
         }
@@ -72,6 +96,12 @@ impl Connector {
             .ok_or("The pinned DoD key is invalid")?;
         if key.as_slice() != self.profile.public_key() {
             return Err("The pinned DoD worker key changed".into());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(managed) = &self.managed {
+            managed.verify_profile()?;
+        } else {
+            require_unmanaged_alias(&self.home, &self.binding.alias)?;
         }
         Ok(pins)
     }
@@ -87,7 +117,7 @@ impl Connector {
     }
 }
 
-fn selected_pin<'a>(pins: &'a str, node: &str) -> Result<&'a str, String> {
+pub(super) fn selected_pin<'a>(pins: &'a str, node: &str) -> Result<&'a str, String> {
     let mut keys = pins.lines().filter_map(|line| {
         let (id, key) = line.trim().split_once('|')?;
         (id.trim() == node).then_some(key.trim())
@@ -113,6 +143,16 @@ impl HostedDodConnector for Connector {
     fn dod(self: Arc<Self>) -> DodFuture<'static, Arc<dyn HostedDodSource>> {
         Box::pin(async move {
             let local = self.verified_caller().await?;
+            #[cfg(target_os = "linux")]
+            if let Some(managed) = &self.managed {
+                if !managed.owner().matches_recipient(&local.identity) {
+                    return Err("The managed DoD caller differs from the enrolled recipient".into());
+                }
+                let client = DodClient::from_managed_rollover(
+                    managed.profile().clone(), managed.owner().clone(),
+                ).map_err(display)?;
+                return Ok(Arc::new(Source { scope: self, client }) as Arc<dyn HostedDodSource>);
+            }
             let (peers, _) = crate::session_listener::parse_peers(&self.verify_profile()?);
             let root = self.profile_dir.join("attach-dod-tor-client");
             let state = root.join("state");

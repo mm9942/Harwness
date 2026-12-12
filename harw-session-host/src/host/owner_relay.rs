@@ -489,7 +489,7 @@ impl OwnerProcessPin {
         let coordinates = owner.owner_process.get().ok_or_else(unavailable)?;
         let active = || !owner.is_draining()
             && owner.epoch == epoch.get()
-            && owner.listeners.lock().is_ok_and(|listeners| listeners.iter().any(|listener| {
+            && owner.listeners.snapshot().is_ok_and(|listeners| listeners.iter().any(|listener| {
                 listener.enabled && matches!(listener.kind, harw_protocol::session_wire::ListenerKind::Node)
             }));
         if !active() || coordinates.node != node || coordinates.instance != instance {

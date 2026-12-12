@@ -22,8 +22,8 @@ mod connection_io;
 use self::connection_io::ConnectionIo;
 use crate::error::TransportError;
 use crate::handshake::{
-    AuthenticatedPeer, ClientFinish, ClientHello, HandshakePolicy, NONCE_LEN, ReplayCache,
-    Role, ServerHandshake, encode_server_accept, now_unix_ms,
+    AuthenticatedPeer, ClientFinish, ClientHello, HandshakePolicy, NONCE_LEN, ReplayCache, Role,
+    ServerHandshake, encode_server_accept, now_unix_ms,
 };
 use crate::identity::{LocalNode, NodeVerifier};
 use crate::owner_process_channel::{LiveOwnerProcessChannel, ServerOwnerProcessBinding};
@@ -106,6 +106,12 @@ impl NodeTransportServer {
         self.inner.local.node_id()
     }
 
+    /// Full configured public key for the node serving these handshakes.
+    #[must_use]
+    pub fn local_public_key(&self) -> &[u8] {
+        &self.inner.local.identity.public_key
+    }
+
     /// Serves `service` on `listener` until an accept error that is not
     /// per-connection. Every request handed to `service` carries an
     /// [`AuthenticatedPeer`] extension.
@@ -151,19 +157,27 @@ impl NodeTransportServer {
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
         F: Future<Output = ()>,
     {
-        self.serve_loop(listener, service, shutdown, false, || true)
-            .await
+        self.serve_loop(
+            listener,
+            service,
+            shutdown,
+            false,
+            || true,
+            std::future::pending,
+        )
+        .await
     }
 
     /// Shared accept loop of [`Self::serve_with_shutdown`] and
     /// `serve_upgradable`; `upgrades` enables HTTP/1 upgrades on connections.
-    pub(crate) async fn serve_loop<S, B, F, G>(
+    pub(crate) async fn serve_loop<S, B, F, G, C, R>(
         &self,
         listener: TcpListener,
         service: S,
         shutdown: F,
         upgrades: bool,
         admit: G,
+        retired: C,
     ) -> Result<(), TransportError>
     where
         S: tower_service::Service<Request<Incoming>, Response = Response<B>>
@@ -177,6 +191,8 @@ impl NodeTransportServer {
         B::Error: Into<Box<dyn StdError + Send + Sync>>,
         F: Future<Output = ()>,
         G: Fn() -> bool + Clone + Send + 'static,
+        C: Fn() -> R + Clone + Send + 'static,
+        R: Future<Output = ()> + Send,
     {
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
@@ -211,14 +227,18 @@ impl NodeTransportServer {
             let service = service.clone();
             let timeout = inner.options.handshake_timeout;
             let admit = admit.clone();
+            let retired = retired.clone();
             tokio::spawn(async move {
                 // The task might only have been scheduled after disable.
                 if !admit() {
                     return;
                 }
-                if let Err(err) =
-                    handle_connection(inner, tcp, permit, service, upgrades, timeout).await
-                {
+                let result = tokio::select! {
+                    biased;
+                    () = retired() => return,
+                    result = handle_connection(inner, tcp, permit, service, upgrades, timeout) => result,
+                };
+                if let Err(err) = result {
                     // `remote` is logged for operators only; it is never
                     // used as identity.
                     tracing::debug!(%remote, error = %err, "node transport connection ended");
@@ -358,10 +378,7 @@ where
         .map_err(|_| TransportError::HandshakeTimeout)?
 }
 
-async fn accept_untimed<I>(
-    inner: &ServerInner,
-    io: I,
-) -> Result<AcceptedNode<I>, TransportError>
+async fn accept_untimed<I>(inner: &ServerInner, io: I) -> Result<AcceptedNode<I>, TransportError>
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -435,8 +452,11 @@ where
     // Hyper transfers the underlying I/O on upgrade. Its slot follows the
     // stream, while the HTTP proof witness below expires with this driver.
     let io = ConnectionIo::new(io, permit);
-    let AcceptedNode { peer, peer_key_fingerprint, stream } =
-        accept_node(&inner, io, handshake_timeout).await?;
+    let AcceptedNode {
+        peer,
+        peer_key_fingerprint,
+        stream,
+    } = accept_node(&inner, io, handshake_timeout).await?;
     tracing::debug!(peer = %peer.node_id, "node transport peer authenticated");
     let exporter = tls::server_owner_process_exporter(stream.get_ref().1)?;
     let (_live_channel, owner_process_channel) =

@@ -6,7 +6,7 @@ use arti_client::StreamPrefs;
 use arti_client::config::BoolOrAuto;
 use arti_client::isolation::IsolationHelper;
 
-use crate::OnionLocator;
+use crate::{IsolationScope, OnionLocator};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -16,6 +16,19 @@ pub(super) enum Purpose {
     Terminal,
     OperatorCommand,
     Dod,
+    Scoped(IsolationScope),
+}
+
+impl Purpose {
+    pub(super) fn from_scope(scope: IsolationScope) -> Self {
+        if scope == IsolationScope::SESSION {
+            Self::Session
+        } else if scope == IsolationScope::FILES {
+            Self::Files
+        } else {
+            Self::Scoped(scope)
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

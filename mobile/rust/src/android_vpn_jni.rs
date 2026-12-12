@@ -31,6 +31,17 @@ const TOR_FAILED: i32 = 6;
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 static HUB: Mutex<Option<HubOwner>> = Mutex::new(None);
+// Access after HUB while holding its lock, so the route and lifetime always
+// describe the same physical or protected Arti owner.
+static HUB_ROUTE_EPOCH: std::sync::LazyLock<Mutex<tokio_util::sync::CancellationToken>> =
+    std::sync::LazyLock::new(|| Mutex::new(tokio_util::sync::CancellationToken::new()));
+
+fn retire_hub_route() {
+    let mut epoch = HUB_ROUTE_EPOCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    epoch.cancel();
+    *epoch = tokio_util::sync::CancellationToken::new();
+}
+
 
 struct HubOwner {
     token: i64,
@@ -48,7 +59,24 @@ pub(crate) fn hub_client(
     locator: &OnionLocator,
 ) -> Result<Option<Arc<ProtectedOnionClient>>, &'static str> {
     let hub = HUB.lock().map_err(|_| "VPN route is unavailable")?;
-    let Some(owner) = hub.as_ref() else {
+    hub_owner_client(hub.as_ref(), locator)
+}
+
+#[cfg(feature = "onion")]
+pub(crate) fn hub_rollover_route(
+    locator: &OnionLocator,
+) -> Result<(Option<Arc<ProtectedOnionClient>>, tokio_util::sync::CancellationToken), &'static str> {
+    let hub = HUB.lock().map_err(|_| "VPN route is unavailable")?;
+    let client = hub_owner_client(hub.as_ref(), locator)?;
+    let lifetime = HUB_ROUTE_EPOCH.lock().map_err(|_| "VPN route is unavailable")?.clone();
+    Ok((client, lifetime))
+}
+
+fn hub_owner_client(
+    owner: Option<&HubOwner>,
+    locator: &OnionLocator,
+) -> Result<Option<Arc<ProtectedOnionClient>>, &'static str> {
+    let Some(owner) = owner else {
         return Ok(None);
     };
     if owner.locator.as_ref() != Some(locator) {
@@ -88,6 +116,7 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeSetHubGate(
         else {
             return false;
         };
+        retire_hub_route();
         *hub = Some(HubOwner {
             token,
             locator: None,
@@ -95,6 +124,7 @@ pub extern "system" fn Java_dev_harw_mobile_HarwVpnService_nativeSetHubGate(
             dns: Arc::new(Mutex::new(dns)),
         });
     } else if hub.as_ref().is_some_and(|owner| owner.token == token) {
+        retire_hub_route();
         *hub = None;
     }
     true
@@ -117,6 +147,7 @@ fn attach_hub(token: i64, locator: OnionLocator, client: &Arc<ProtectedOnionClie
     let Some(owner) = hub.as_mut().filter(|owner| owner.token == token) else {
         return false;
     };
+    retire_hub_route();
     owner.locator = Some(locator);
     owner.client = Arc::downgrade(client);
     true
@@ -126,6 +157,7 @@ fn detach_hub(token: i64) {
     if let Ok(mut hub) = HUB.lock()
         && let Some(owner) = hub.as_mut().filter(|owner| owner.token == token)
     {
+        retire_hub_route();
         owner.locator = None;
         owner.client = Weak::new();
     }

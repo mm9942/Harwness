@@ -47,6 +47,7 @@ mod owner_status;
 pub(crate) mod cloud_assistant;
 pub(crate) mod auto_title;
 pub(crate) mod local_assistant_sessions;
+mod dod_route;
 
 use route::{Dialer, available_routes, route_label, route_plan};
 
@@ -491,6 +492,8 @@ impl MobileCore {
             return;
         }
         state.stop("Disconnected. This view is read-only");
+        #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+        self.shared.dialer.retire_managed_network();
         #[cfg(all(feature = "android-vpn", feature = "onion", unix))]
         if crate::android_vpn_jni::hub_is_held() {
             self.shared.dialer.retire_ordinary_tor();
@@ -1736,6 +1739,10 @@ impl MobileCore {
         });
         state.route_consent = consent;
         state.route_policy_epoch = state.route_policy_epoch.wrapping_add(1);
+        #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+        if state.run.is_none() || replacing_profile || state.active_preference() != prior {
+            self.shared.dialer.retire_managed_network();
+        }
         if state.profile.is_some() && (state.run.is_some() || state.retryable_failure)
             && (replacing_profile || state.active_preference() != prior)
         {
@@ -1824,7 +1831,7 @@ impl MobileCore {
                         detail: "Server and phone must have different node identities".into(),
                     });
                 }
-                let routes = route_plan(state.preference_for(&profile), &profile)?;
+                let routes = shared.dialer.session_plan(state.preference_for(&profile), &profile, &local)?;
                 let same_profile = state
                     .profile
                     .as_ref()
@@ -1843,6 +1850,8 @@ impl MobileCore {
                     return Ok(());
                 }
                 state.stop("Connection is being restarted");
+                #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+                shared.dialer.retire_managed_network();
                 if !same_profile {
                     state.sessions.clear();
                     state.detaching.clear();
@@ -2016,7 +2025,7 @@ async fn drive_connection(
         options.features.push(features::CLOUD_ASSISTANT_SHARED_V1.to_owned());
         let plan = {
             let preference = shared.state().preference_for(&profile);
-            route_plan(preference, &profile)
+            shared.dialer.session_plan(preference, &profile, &local)
         };
         let routes = match plan {
             Ok(routes) => routes,
@@ -2124,7 +2133,7 @@ async fn drive_connection(
         };
         let (failure, failure_rx) = watch::channel(None);
         let link = Arc::new(Link {
-            backend: Backend::remote(connection),
+            backend: connection,
             stop: run.child_token(),
             failure,
             // Bulk reattachment leaves request capacity for user actions.

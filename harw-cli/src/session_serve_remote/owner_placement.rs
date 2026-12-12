@@ -39,6 +39,9 @@ use zeroize::Zeroizing;
 
 use super::PeerPolicyGate;
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod observer;
+
 const PIN_FILE: &str = "owner-placement-hub.toml";
 const MAX_PIN_BYTES: u64 = 16 * 1024;
 const MAX_ASSIGNMENTS: usize = 4;
@@ -187,6 +190,8 @@ pub(super) struct ConfiguredPlacementAuthority {
     owner_epoch: NonZeroU64,
     ingress: OwnerProofIngress,
     assignments: Vec<ReportAssignment>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    observer: Option<Arc<observer::ConfiguredObserver>>,
 }
 
 fn decode_public_key(text: &str) -> Option<Vec<u8>> {
@@ -204,6 +209,8 @@ impl ConfiguredPlacementAuthority {
         instance: &str,
         node_bind: SocketAddr,
         onion_ingress: bool,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        observer_client_authority: Option<[u8; 32]>,
     ) -> Result<(Self, OwnerProcessCustody), String> {
         let error = || format!("direct owner placement requires a valid private {PIN_FILE}");
         let dir = HubPinGate::open_directory(directory).map_err(|_| error())?;
@@ -240,6 +247,20 @@ impl ConfiguredPlacementAuthority {
             &process_public_key, &local.identity.public_key,
         ).map_err(|_| "the independent owner process key pin is invalid")?;
         let assignments = configured_assignments(pin.report_assignments, local.node_id(), instance, pin.owner_epoch)?;
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let observer = match observer::ConfiguredObserver::open(directory, observer::ObserverPins {
+            owner: &local.identity,
+            process_key: &process_public_key,
+            hub: &gate,
+            hub_onion: pin.onion_locator.as_deref(),
+            client_authority: observer_client_authority,
+        }) {
+            Ok(observer) => observer.map(Arc::new),
+            Err(_) => {
+                tracing::warn!("Owner successor proof disabled because its independent observer enrollment is invalid");
+                None
+            }
+        };
         // Reject a missing or mismatched credential before consuming a new
         // durable host epoch. The selected key is not usable until composed
         // against the actually opened Host below.
@@ -250,7 +271,7 @@ impl ConfiguredPlacementAuthority {
         let (client, ingress) = match (pin.onion_locator, pin.loopback_address) {
             (Some(locator), None) if onion_ingress => (
                 prepare_onion_lookup(directory, &locator, local, hub)?,
-                OwnerProofIngress::EstablishedStreamOnly,
+                OwnerProofIngress::OnionOnly,
             ),
             (Some(_), None) => return Err("Onion owner placement needs [session_listener] onion = true".into()),
             (None, Some(address)) if node_bind.ip().is_loopback() => (
@@ -267,6 +288,8 @@ impl ConfiguredPlacementAuthority {
             owner_epoch: pin.owner_epoch,
             ingress,
             assignments,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            observer,
         }, custody))
     }
 
@@ -291,16 +314,30 @@ impl ConfiguredPlacementAuthority {
         &self,
         host: &SessionHost,
         custody: OwnerProcessCustody,
-    ) -> Result<Arc<dyn OwnerObserveProofHandler>, String> {
-        if self.owner_epoch.get() != host.epoch() {
-            return Err("the configured owner epoch does not match the newly opened host; provision fresh trust for its next epoch".into());
-        }
+    ) -> Result<Option<Arc<ConfiguredOwnerProof>>, String> {
         self.gate.current().map_err(|_| "current independent Hub trust was withdrawn during owner setup")?;
-        Ok(Arc::new(ConfiguredOwnerProof {
+        if !owner_epoch_allows_proof(self.owner_epoch, host.epoch())? {
+            tracing::warn!(
+                configured_epoch = self.owner_epoch.get(),
+                host_epoch = host.epoch(),
+                "Owner Status Hub disabled for this start because its pinned epoch is stale. Chat startup continues. Provision fresh owner trust for the next epoch."
+            );
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(ConfiguredOwnerProof {
             gate: Arc::clone(&self.gate),
             signer: PinnedReservedObserveSigner::new(host.clone(), custody, Arc::clone(&self.client)),
-        }))
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            observer: self.observer.clone(),
+        })))
     }
+}
+
+fn owner_epoch_allows_proof(configured: NonZeroU64, opened: u64) -> Result<bool, String> {
+    if configured.get() > opened {
+        return Err("the configured owner epoch does not match the newly opened host; provision fresh trust for its next epoch".into());
+    }
+    Ok(configured.get() == opened)
 }
 
 #[cfg(feature = "onion")]
@@ -410,6 +447,11 @@ pub(super) struct ConfiguredOwnerReporter {
 }
 
 impl ConfiguredOwnerReporter {
+    #[cfg(test)]
+    pub(super) fn fixture_client(&self) -> &OwnerPlacementLookupClient {
+        &self.client
+    }
+
     /// The caller starts this only after the selected owner ingress is up.
     /// No Report ever allocates a placement or modifies the selected host.
     pub(super) async fn run(self, listener: AbortHandle, mut stop: watch::Receiver<bool>) {
@@ -465,9 +507,18 @@ impl ConfiguredOwnerReporter {
     }
 }
 
-struct ConfiguredOwnerProof {
+pub(super) struct ConfiguredOwnerProof {
     gate: Arc<ProofGate>,
     signer: PinnedReservedObserveSigner,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    observer: Option<Arc<observer::ConfiguredObserver>>,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl ConfiguredOwnerProof {
+    pub(super) fn has_observer_successor(&self) -> bool {
+        self.observer.is_some()
+    }
 }
 
 impl OwnerObserveProofHandler for ConfiguredOwnerProof {
@@ -512,5 +563,20 @@ impl DirectOwnerPlacementAuthority for ConfiguredPlacementAuthority {
             check().await?;
             Ok(answer)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestResult, ctx, some_or};
+
+    #[test]
+    fn only_a_past_owner_epoch_can_continue_without_status() -> TestResult {
+        let configured = some_or(NonZeroU64::new(42), "configured owner epoch")?;
+        assert!(owner_epoch_allows_proof(configured, 42).map_err(ctx("matching epoch"))?);
+        assert!(!owner_epoch_allows_proof(configured, 43).map_err(ctx("past epoch"))?);
+        assert!(owner_epoch_allows_proof(configured, 41).is_err());
+        Ok(())
     }
 }

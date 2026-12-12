@@ -43,6 +43,8 @@ pub enum NetsecError {
         /// Requested event.
         event: NodeEvent,
     },
+    /// An exact activation epoch does not exceed the durable high-water mark.
+    ActivationEpochConflict,
     /// A node with this id is already registered.
     NodeExists {
         /// The duplicate id.
@@ -154,6 +156,9 @@ impl fmt::Display for NetsecError {
                 event.as_str(),
                 from.as_str()
             ),
+            Self::ActivationEpochConflict => {
+                f.write_str("activation epoch must exceed the durable high-water mark")
+            }
             Self::NodeExists { id } => write!(f, "node `{id}` is already registered"),
             Self::NodeNotFound { id } => write!(f, "node `{id}` is not registered"),
             Self::UnknownZone { zone } => write!(f, "zone `{zone}` is not configured"),

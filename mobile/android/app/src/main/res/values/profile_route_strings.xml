@@ -18,4 +18,10 @@
     <string name="harw_route_profile_changed">The saved profile changed. Review the new profile before choosing a route.</string>
     <string name="harw_route_save_failed">The route choice could not be saved.</string>
     <string name="harw_route_unavailable">The selected route is not available in this profile. No other route was used.</string>
+    <string name="harw_onion_recovery_action">Recover Onion route</string>
+    <string name="harw_onion_recovery_enrollment_required">This server profile needs an enrolled Onion rollover role.</string>
+    <string name="harw_onion_recovery_invalid_file">Select a nonempty Onion recovery file of at most 2 MiB.</string>
+    <string name="harw_onion_recovery_done">Onion route verified at generation %1$s.</string>
+    <string name="harw_onion_role_import">Import Onion rollover role</string>
+    <string name="harw_onion_role_requires_onion">This enrolled profile requires its managed Onion route.</string>
 </resources>

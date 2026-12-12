@@ -7,6 +7,7 @@ use std::time::Duration;
 use harw_node_transport::{ClientOptions, LocalNode, NodeTransportClient};
 use harw_session_remote::{ConnectOptions, RemoteConnection, RemoteError, connect_node};
 
+use crate::backend::Backend;
 use crate::identity::ValidatedProfile;
 use crate::{ConnectionRoute, MobileError, RoutePreference, TorBootstrap};
 
@@ -77,8 +78,17 @@ fn create_private_dir(path: &Path) -> Result<(), MobileError> {
         })
 }
 
+#[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+pub(crate) mod managed;
+
 #[derive(Default)]
 struct DialerInner {
+    #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+    managed: Mutex<std::collections::BTreeMap<String, Arc<managed::ProfileRollover>>>,
+    #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+    managed_channels: harw_session_remote::channel_manager::ChannelManager<RemoteConnection>,
+    #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+    managed_network: Mutex<managed::ManagedNetwork>,
     dirs: Mutex<Option<(PathBuf, PathBuf)>>,
     #[cfg(feature = "onion")]
     tor: Mutex<Option<Arc<harw_onion::OnionClient>>>,
@@ -150,6 +160,20 @@ impl Dialer {
         }
     }
 
+    pub(crate) fn session_plan(
+        &self,
+        preference: RoutePreference,
+        profile: &ValidatedProfile,
+        local: &LocalNode,
+    ) -> Result<Vec<ConnectionRoute>, MobileError> {
+        #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+        if self.managed_for(profile, local).is_some() {
+            return route_plan(RoutePreference::Onion, profile);
+        }
+        let _ = local;
+        route_plan(preference, profile)
+    }
+
     /// Dials the node and completes `session.hello` over `route`.
     pub(crate) async fn connect_session(
         &self,
@@ -157,7 +181,14 @@ impl Dialer {
         profile: &ValidatedProfile,
         local: &LocalNode,
         mut options: ConnectOptions,
-    ) -> Result<RemoteConnection, RemoteError> {
+    ) -> Result<Backend, RemoteError> {
+        #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+        if let Some(managed) = self.managed_for(profile, local) {
+            if route != ConnectionRoute::Onion {
+                return Err(RemoteError::State("Managed Onion enrollment requires its Onion route".into()));
+            }
+            return self.connect_managed_session(profile, &managed, options).await;
+        }
         #[cfg(all(feature = "android-vpn", unix))]
         if route == ConnectionRoute::Direct && crate::android_vpn_jni::hub_is_held() {
             return Err(RemoteError::Connect("VPN requires the hub Onion route".into()));
@@ -185,7 +216,7 @@ impl Dialer {
                 )
                 .await
             }
-        }
+        }.map(Backend::remote)
     }
 
     /// Dedicated file service. Only a client-created v3 Onion stream can enter this handshake.
@@ -194,6 +225,10 @@ impl Dialer {
         mut options: ConnectOptions,
     ) -> Result<RemoteConnection, super::cloud_files::CloudBrowseError> {
         use super::cloud_files::CloudBrowseError as Error;
+        #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+        if self.managed_for(target, local).is_some() {
+            return Err(Error::OnionRequired);
+        }
         #[cfg(feature = "onion")]
         {
             let locator = target.onion.as_ref().ok_or(Error::OnionRequired)?;
@@ -233,6 +268,12 @@ impl Dialer {
         profile: &ValidatedProfile,
         local: &LocalNode,
     ) -> Result<NodeTransportClient, MobileError> {
+        #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+        if self.managed_for(profile, local).is_some() {
+            return Err(MobileError::Denied {
+                detail: "This operation cannot use an unverified managed Onion route".into(),
+            });
+        }
         #[cfg(all(feature = "android-vpn", unix))]
         if route == ConnectionRoute::Direct && crate::android_vpn_jni::hub_is_held() {
             return Err(MobileError::Connect { detail: "VPN requires the hub Onion route".into() });

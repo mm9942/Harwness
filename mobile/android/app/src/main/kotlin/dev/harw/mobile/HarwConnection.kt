@@ -369,15 +369,28 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val commands = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(WorkspaceState())
     val state = mutableState.asStateFlow()
+    private val mutableDodAnswerFollowup = MutableStateFlow<RetainedDodAnswer?>(null)
+    val dodAnswerFollowup = mutableDodAnswerFollowup.asStateFlow()
 
     private val store by lazy { DeviceStore(context) }
+    private val onionRollover by lazy { AndroidOnionRollover(context) }
     private val cloudFilePins by lazy { CloudFilePins(store) }
 
     fun cloudFilesSources(): CloudFilesSources {
         val owner = state.value
         val profile = checkNotNull(owner.profile)
         val device = checkNotNull(owner.deviceNodeId)
-        return AndroidCloudFilesSources(profile, device, cloudFilePins, { loadCore() }) {
+        return AndroidCloudFilesSources(profile, device, cloudFilePins, { target ->
+            val native = loadCore()
+            withContext(Dispatchers.IO) {
+                try {
+                    onionRollover.mount(native, target)
+                } catch (_: Exception) {
+                    throw uniffi.harw_mobile_ffi.CloudBrowseException.IdentityChanged()
+                }
+            }
+            native
+        }) {
             val now = state.value
             !localBackend && !now.forgetting && !now.forgetRequired && !now.setupPending && !now.stopping &&
                 now.profile == profile && now.deviceNodeId == device && now.sessionResetEpoch == owner.sessionResetEpoch &&
@@ -476,6 +489,108 @@ internal class HarwConnection(private val context: Context, private val localBac
         }.use(::readProfileDocument)
     }
 
+    private fun onionRolloverVisit(): OnionRolloverProfileVisit? {
+        val selected = state.value
+        val profile = selected.profile?.takeIf { it.onion != null } ?: return null
+        val device = selected.deviceNodeId ?: return null
+        if (localBackend || selected.hasConnection || selected.stopping || !selected.canSetUp) return null
+        return OnionRolloverProfileVisit(profile, device, selected.sessionResetEpoch, lifecycle)
+    }
+
+    private fun matchesOnionRolloverVisit(visit: OnionRolloverProfileVisit): Boolean {
+        val selected = state.value
+        return !localBackend && !selected.hasConnection && !selected.stopping &&
+            selected.profile == visit.profile && selected.deviceNodeId == visit.deviceNodeId &&
+            selected.sessionResetEpoch == visit.sessionEpoch && lifecycle == visit.lifecycle
+    }
+
+    private fun requireOnionRolloverProfile(visit: OnionRolloverProfileVisit) {
+        check(matchesOnionRolloverVisit(visit) && store.readProfile()?.let(::parseServerProfile) == visit.profile) {
+            context.getString(R.string.harw_route_profile_changed)
+        }
+    }
+
+    fun reviewOnionRollover(uri: Uri, onReviewed: (ReviewedOnionRollover) -> Unit) {
+        val visit = onionRolloverVisit() ?: return
+        setup("Onion rollover") {
+            val native = loadCore()
+            val reviewed = withContext(Dispatchers.IO) {
+                val role = requireNotNull(context.contentResolver.openInputStream(uri)).use(::readOnionRolloverRole)
+                storageLock.withLock {
+                    requireOnionRolloverProfile(visit)
+                    ReviewedOnionRollover(visit, role, native.reviewOnionRollover(visit.profile, role))
+                }
+            }
+            if (matchesOnionRolloverVisit(visit)) onReviewed(reviewed)
+        }
+    }
+
+    fun installOnionRollover(reviewed: ReviewedOnionRollover) {
+        val visit = reviewed.visit
+        if (onionRolloverVisit() != visit) return
+        setup("Onion rollover") {
+            val native = loadCore()
+            withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    requireOnionRolloverProfile(visit)
+                    onionRollover.install(native, visit.profile, reviewed)
+                }
+            }
+            if (matchesOnionRolloverVisit(visit)) change {
+                it.copy(routePreference = RoutePreference.ONION, setupNotice = "Onion rollover role enrolled.")
+            }
+        }
+    }
+
+    fun prepareOnionRolloverRecovery(onReady: (OnionRolloverRecoveryTarget) -> Unit) {
+        val visit = onionRolloverVisit() ?: return
+        setup(context.getString(R.string.harw_onion_recovery_action)) {
+            val native = loadCore()
+            val role = withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    requireOnionRolloverProfile(visit)
+                    checkNotNull(onionRollover.mountRoleKey(native, visit.profile)) {
+                        context.getString(R.string.harw_onion_recovery_enrollment_required)
+                    }
+                }
+            }
+            if (matchesOnionRolloverVisit(visit)) onReady(OnionRolloverRecoveryTarget(visit, visit.profile, role))
+        }
+    }
+
+    fun recoverOnionRollover(target: OnionRolloverRecoveryTarget, uri: Uri) {
+        val visit = target.visit
+        if (onionRolloverVisit() != visit || target.profile != visit.profile) return
+        setup(context.getString(R.string.harw_onion_recovery_action)) {
+            check(matchesOnionRolloverVisit(visit)) {
+                context.getString(R.string.harw_route_profile_changed)
+            }
+            // A failed visible dial can still own an automatic retry. Stop it
+            // before the explicit, independent recovery operation takes over.
+            stopRetainedCloudDial()
+            val recoveryVisit = visit.copy(lifecycle = lifecycle)
+            val native = loadCore()
+            val generation = withContext(Dispatchers.IO) {
+                val invalid = context.getString(R.string.harw_onion_recovery_invalid_file)
+                val bundle = requireNotNull(context.contentResolver.openInputStream(uri)) { invalid }
+                    .use { readOnionRolloverRecovery(it, invalid) }
+                storageLock.withLock {
+                    requireOnionRolloverProfile(recoveryVisit)
+                    check(onionRollover.mountRoleKey(native, visit.profile) == target.roleKey) {
+                        context.getString(R.string.harw_onion_recovery_enrollment_required)
+                    }
+                }
+                native.recoverOnionRollover(visit.profile, target.roleKey, bundle)
+            }
+            if (matchesOnionRolloverVisit(recoveryVisit)) change {
+                it.copy(
+                    routePreference = RoutePreference.ONION,
+                    setupNotice = context.getString(R.string.harw_onion_recovery_done, generation.toString()),
+                )
+            }
+        }
+    }
+
     fun importScannedProfile(scanned: ScannedProfile) {
         importProfileDocument("Scan server profile") { scanned.documentJson }
     }
@@ -514,7 +629,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         require(allowOwnerStatusHub || profile.ownerStatusHub == null) {
             context.getString(R.string.chat_owner_status_import_required)
         }
-        if (profile.routePreferenceKey() != state.value.profile?.routePreferenceKey()) stopRetainedCloudDial()
+        if (profile != state.value.profile) stopRetainedCloudDial()
         val preference = withContext(Dispatchers.IO) {
             storageLock.withLock {
                 store.saveProfile(document)
@@ -645,11 +760,15 @@ internal class HarwConnection(private val context: Context, private val localBac
             // Remove any retryable native intent carrying the previously consented
             // mode before recording the new one. A network callback may not revive it.
             stopRetainedCloudDial()
+            val native = if (preference == RoutePreference.ONION) null else loadCore()
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
                     val saved = store.readProfile()?.let(::parseServerProfile)
-                    check(saved?.routePreferenceKey() == expectedProfile.routePreferenceKey()) {
+                    check(saved == expectedProfile) {
                         context.getString(R.string.harw_route_profile_changed)
+                    }
+                    check(native == null || !onionRollover.mount(native, expectedProfile)) {
+                        context.getString(R.string.harw_onion_role_requires_onion)
                     }
                     val key = expectedProfile.routePreferenceKey()
                     val previous = routePrefs.all[key] as? String
@@ -735,7 +854,18 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
                 val status = try {
                     withContext(Dispatchers.IO) {
-                        native.setProfileRoutePreference(profile, start.routePreference)
+                        val managed = storageLock.withLock {
+                            check(store.readProfile()?.let(::parseServerProfile) == profile) {
+                                context.getString(R.string.harw_route_profile_changed)
+                            }
+                            onionRollover.mount(native, profile)
+                        }
+                        if (managed) withContext(Dispatchers.Main.immediate) {
+                            if (request == lifecycle) change { it.copy(routePreference = RoutePreference.ONION) }
+                        }
+                        native.setProfileRoutePreference(
+                            profile, if (managed) RoutePreference.ONION else start.routePreference,
+                        )
                         native.connect(profile)
                         native.status()
                     }
@@ -1283,12 +1413,13 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (!current()) return DodReadResult.Unavailable
         val result = try {
             withContext(Dispatchers.IO) {
-                if (!native.dodReadSupported()) DodReadResult.Unsupported
-                else DodReadResult.Ready(native.dodSnapshot(includeVerdicts, feed, includeInbox, journalAfter), native.dodFeedSupported(), native.dodAnswerSupported())
+                val snapshot = native.dodSnapshot(includeVerdicts, feed, includeInbox, journalAfter)
+                DodReadResult.Ready(snapshot, native.dodFeedSupported(), native.dodAnswerSupported())
             }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
-            DodReadResult.Unavailable
+            if (error is MobileException.Denied) DodReadResult.Unsupported
+            else DodReadResult.Unavailable
         }
         return if (current()) result else DodReadResult.Unavailable
     }
@@ -1298,23 +1429,60 @@ internal class HarwConnection(private val context: Context, private val localBac
      */
     suspend fun answerDod(expectedScope: DodAlertScope, request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest): DodAnswerResult {
         val native = core ?: return DodAnswerResult.Unavailable
+        val source = dodFollowupScope(state.value) ?: return DodAnswerResult.Unavailable
         fun current() = !localBackend && gate.generation == expectedScope.generation && core === native &&
-            dodAlertScope(state.value) == expectedScope
+            dodAlertScope(state.value) == expectedScope && dodFollowupScope(state.value) == source
         if (!current()) return DodAnswerResult.Unavailable
+        val previous = mutableDodAnswerFollowup.value
+        val retained = RetainedDodAnswer(source, request)
+        if (previous?.scope == source || !mutableDodAnswerFollowup.compareAndSet(previous, retained)) {
+            return DodAnswerResult.Unavailable
+        }
+        val dispatching = java.util.concurrent.atomic.AtomicBoolean(false)
         val result = try {
             withContext(Dispatchers.IO) {
                 if (!current() || !native.dodAnswerSupported()) DodAnswerResult.Unavailable
                 else {
+                    if (!current()) return@withContext DodAnswerResult.Unavailable
+                    dispatching.set(true)
                     val receipt = native.dodAnswer(request)
                     if (receipt.request == request) DodAnswerResult.Accepted(receipt)
                     else DodAnswerResult.Unknown
                 }
             }
         } catch (error: Exception) {
+            if (!dispatching.get()) mutableDodAnswerFollowup.compareAndSet(retained, null)
             if (error is CancellationException) throw error
-            DodAnswerResult.Unknown
+            if (dispatching.get()) DodAnswerResult.Unknown else DodAnswerResult.Unavailable
         }
-        return if (current()) result else DodAnswerResult.Unknown
+        val stillCurrent = current()
+        if (!dispatching.get() || stillCurrent && result != DodAnswerResult.Unknown) {
+            mutableDodAnswerFollowup.compareAndSet(retained, null)
+        }
+        return if (stillCurrent) result else DodAnswerResult.Unknown
+    }
+
+    suspend fun lookupDodReceipt(
+        expectedScope: DodAlertScope,
+        request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest,
+    ): uniffi.harw_mobile_ffi.MobileDodAnswerReceipt? {
+        val native = core ?: return null
+        val retained = mutableDodAnswerFollowup.value ?: return null
+        if (retained.request != request) return null
+        fun current() = !localBackend && gate.generation == expectedScope.generation && core === native &&
+            dodAlertScope(state.value) == expectedScope && dodFollowupScope(state.value) == retained.scope
+        if (!current()) return null
+        val receipt = try {
+            withContext(Dispatchers.IO) {
+                if (current()) native.dodAnswerReceipt(request) else null
+            }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            null
+        }
+        return receipt?.takeIf {
+            current() && it.request == request && mutableDodAnswerFollowup.compareAndSet(retained, null)
+        }
     }
 
     /** Fuehrt eine Zeile aus; `onDone(null)` bei Fehler oder wenn ein Step-up offen ist. */

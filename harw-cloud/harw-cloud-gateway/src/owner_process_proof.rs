@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use harw_node_transport::{ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, node_key_fingerprint};
+#[cfg(feature = "hub-owner-onion")]
+use harw_protocol::onion_rollover::hub_observer::HubObserverScope;
 
 use crate::owner_directory::valid_id;
 use crate::route_admission::{CallerGrant, OwnerFence};
@@ -24,6 +26,8 @@ const NONCE_BYTES: usize = 32;
 
 #[cfg(feature = "hub-owner-process-custody")]
 mod custody;
+#[cfg(feature = "hub-owner-onion")]
+pub mod hub_observer;
 #[cfg(feature = "hub-owner-process-custody")]
 pub use custody::{LocalOwnerObservePolicy, OwnerProcessCustody};
 
@@ -170,7 +174,47 @@ impl OwnerProcessTrustSet {
 
     pub(crate) fn select(&self, fence: &OwnerFence) -> Result<&DestinationProcessKeyPin, ProcessProofError> {
         let epoch = NonZeroU64::new(fence.owner_epoch).ok_or(ProcessProofError::Scope)?;
-        let pin = self.pins.get(&(fence.node_id.clone(), fence.host_instance.clone(), epoch))
+        self.select_incarnation(&fence.node_id, &fence.host_instance, epoch)
+    }
+
+    /// Borrow the existing pin for one operator-configured observer and
+    /// exact Owner incarnation. The caller must supply independently
+    /// trusted scope, instance and epoch from local configuration.
+    /// Withdrawal invalidates this same pin in every consumer of the set.
+    ///
+    /// # Errors
+    /// Refuses malformed scope, mismatched key fingerprints, and any
+    /// missing or withdrawn process pin.
+    #[cfg(feature = "hub-owner-onion")]
+    pub fn select_observer_successor(
+        &self,
+        scope: &HubObserverScope,
+        instance: &str,
+        epoch: NonZeroU64,
+    ) -> Result<&DestinationProcessKeyPin, ProcessProofError> {
+        scope.commitment().map_err(|_| ProcessProofError::Scope)?;
+        if !valid_id(&scope.owner_node) || !valid_id(instance) {
+            return Err(ProcessProofError::Scope);
+        }
+        let pin = self.select_incarnation(&scope.owner_node, instance, epoch)?;
+        if pin.enrolled_key_fingerprint() != Some(scope.owner_transport_key)
+            || node_key_fingerprint(&pin.process_key) != Some(scope.owner_process_key)
+        {
+            return Err(ProcessProofError::Scope);
+        }
+        pin.ensure_live()?;
+        Ok(pin)
+    }
+
+    fn select_incarnation(
+        &self,
+        node: &str,
+        instance: &str,
+        epoch: NonZeroU64,
+    ) -> Result<&DestinationProcessKeyPin, ProcessProofError> {
+        let pin = self
+            .pins
+            .get(&(node.to_owned(), instance.to_owned(), epoch))
             .ok_or(ProcessProofError::InvalidPin)?;
         pin.ensure_live()?;
         Ok(pin)
@@ -305,4 +349,54 @@ fn observation_transcript(
         transcript.extend_from_slice(&value.to_be_bytes());
     }
     Ok(transcript)
+}
+
+#[cfg(all(test, feature = "hub-owner-onion"))]
+mod successor_trust_tests {
+    use super::*;
+
+    #[test]
+    fn successor_selection_shares_exact_pin_and_withdrawal() -> Result<(), ProcessProofError> {
+        let transport = [3; ML_DSA_65_PUBLIC_KEY_LEN];
+        let process = [4; ML_DSA_65_PUBLIC_KEY_LEN];
+        let epoch = NonZeroU64::MIN;
+        let trust = Arc::new(OwnerProcessTrustSet::new(vec![
+            DestinationProcessKeyPin::new("owner", "instance", epoch, &process, &transport)?,
+        ])?);
+        let ingress_trust = Arc::clone(&trust);
+        let mut scope = HubObserverScope {
+            deployment: "deployment".into(),
+            client_scope: [1; 32],
+            client_authority_key: [2; 32],
+            owner_node: "owner".into(),
+            owner_transport_key: node_key_fingerprint(&transport).ok_or(ProcessProofError::Scope)?,
+            owner_process_key: node_key_fingerprint(&process).ok_or(ProcessProofError::Scope)?,
+            hub_node: "hub".into(),
+            hub_transport_key: [5; 32],
+            hub_onion: format!("{}.onion:443", "a".repeat(56)),
+            observer_authority_id: "observer".into(),
+            observer_authority_version: 1,
+            observer_authority_key: [6; 32],
+        };
+
+        let selected = trust.select_observer_successor(&scope, "instance", epoch)?;
+        let same_pin = ingress_trust.select_observer_successor(&scope, "instance", epoch)?;
+        assert!(std::ptr::eq(selected, same_pin));
+        assert!(trust.select_observer_successor(&scope, "another-instance", epoch).is_err());
+        let next_epoch = NonZeroU64::new(2).ok_or(ProcessProofError::Scope)?;
+        assert!(trust.select_observer_successor(&scope, "instance", next_epoch).is_err());
+
+        let process_pin = scope.owner_process_key;
+        scope.owner_process_key = [7; 32];
+        assert!(trust.select_observer_successor(&scope, "instance", epoch).is_err());
+        scope.owner_process_key = process_pin;
+        let transport_pin = scope.owner_transport_key;
+        scope.owner_transport_key = [8; 32];
+        assert!(trust.select_observer_successor(&scope, "instance", epoch).is_err());
+        scope.owner_transport_key = transport_pin;
+        assert!(ingress_trust.withdraw("owner", "instance", epoch));
+        assert!(selected.ensure_live().is_err());
+        assert!(trust.select_observer_successor(&scope, "instance", epoch).is_err());
+        Ok(())
+    }
 }
