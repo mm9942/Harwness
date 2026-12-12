@@ -18,12 +18,12 @@ internal data class DodJournalUpdate(
     val notices: Set<DodJournalNotice> = emptySet(), val more: Boolean = false, val questionOpened: Boolean = false,
 )
 
-/** Scoped in-memory replay of the persistent dispatcher journal.
+/** Scoped replay of the persistent dispatcher journal.
  * Advance only on a continuous, current page; reset explicitly on loss.
  * The initial snapshot does not replay historical alerts.
  */
-internal class DodJournalTracker {
-    var cursor: DodJournalPosition? = null
+internal class DodJournalTracker(resume: DodJournalPosition? = null) {
+    var cursor: DodJournalPosition? = resume
         private set
 
     fun update(frame: DodJournalFrame?): DodJournalUpdate {

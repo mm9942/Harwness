@@ -5,18 +5,24 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Badge
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -29,7 +35,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -69,7 +78,9 @@ internal sealed interface DodReadResult {
 }
 
 @Composable
-internal fun HomeDestinationSwitch(selected: HomeDestination, enabled: Boolean, onSelect: (HomeDestination) -> Unit) {
+internal fun HomeDestinationSwitch(
+    selected: HomeDestination, enabled: Boolean, pendingDodQuestions: UInt?, onSelect: (HomeDestination) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     Surface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
@@ -86,7 +97,10 @@ internal fun HomeDestinationSwitch(selected: HomeDestination, enabled: Boolean, 
                     HomeDestination.Cloud -> stringResource(R.string.directory_cloud)
                     HomeDestination.Dod -> "DoD"
                 }
-                DodSegment(label, selected == destination, Modifier.weight(1f), enabled) { onSelect(destination) }
+                DodSegment(
+                    label, selected == destination, Modifier.weight(1f), enabled,
+                    pendingQuestions = pendingDodQuestions.takeIf { destination == HomeDestination.Dod },
+                ) { onSelect(destination) }
             }
         }
     }
@@ -98,6 +112,7 @@ private fun DodSegment(
     selected: Boolean,
     modifier: Modifier,
     enabled: Boolean = true,
+    pendingQuestions: UInt? = null,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -112,12 +127,31 @@ private fun DodSegment(
                 .heightIn(min = 48.dp).padding(horizontal = 3.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Text(label, style = MaterialTheme.typography.labelLarge)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, style = MaterialTheme.typography.labelLarge)
+                if (pendingQuestions != null && pendingQuestions > 0u) {
+                    val description = pluralStringResource(
+                        R.plurals.dod_pending_question_count,
+                        pendingQuestions.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt(),
+                        pendingQuestions.toString(),
+                    )
+                    Badge(Modifier.clearAndSetSemantics { contentDescription = description }) {
+                        Text(if (pendingQuestions > 99u) stringResource(R.string.dod_pending_question_overflow) else pendingQuestions.toString())
+                    }
+                }
+            }
         }
     }
 }
 
 private enum class DodSection { Overview, Sensors, Findings, Incidents, Decisions, Inbox }
+
+private enum class DodInboxFilter(val label: Int) {
+    All(R.string.dod_inbox_filter_all),
+    Open(R.string.dod_inbox_filter_open),
+    Unconfirmed(R.string.dod_inbox_filter_unconfirmed),
+    Answered(R.string.dod_inbox_filter_answered),
+}
 
 @Composable
 internal fun DodScreen(
@@ -126,6 +160,8 @@ internal fun DodScreen(
 ) {
     val scope = dodAlertScope(state)
     var section by remember(route.visit) { mutableStateOf(if (route.inbox) DodSection.Inbox else DodSection.Overview) }
+    var inboxSearch by remember(scope, route.visit) { mutableStateOf("") }
+    var inboxFilter by remember(scope, route.visit) { mutableStateOf(DodInboxFilter.All) }
     var questionAfter by remember(scope, route.visit) { mutableStateOf<MobileDodQuestionCursor?>(null) }
     var journalAfter by remember(scope, route.visit) { mutableStateOf<MobileDodJournalCursor?>(null) }
     var verdictBefore by remember(scope, route.visit) { mutableStateOf<MobileDodVerdictCursor?>(null) }
@@ -246,6 +282,10 @@ internal fun DodScreen(
                     ready.value.answerSupported && inbox?.answerScope != null, answer,
                     confirmationError, ready.receiptRequested, !loading && !checkingAnswer && !authorization.busy && scope != null && snapshot.healthStale == false &&
                         snapshot.source == "system", questionAfter, { questionAfter = it },
+                    search = inboxSearch,
+                    onSearch = { inboxSearch = it.take(160) },
+                    filter = inboxFilter,
+                    onFilter = { inboxFilter = it },
                     onCheck = { requestId -> preferredReceipt = requestId; refresh++ },
                     onAnswer = ::submit,
                 )
@@ -541,14 +581,31 @@ private fun LazyListScope.verdicts(
 private fun LazyListScope.operatorInbox(
     inbox: MobileDodInbox?, pagingSupported: Boolean, answerSupported: Boolean, answer: DodAnswerStatus,
     confirmationError: String?, receiptRequested: String?, ready: Boolean, after: MobileDodQuestionCursor?,
-    onPage: (MobileDodQuestionCursor?) -> Unit, onCheck: (String) -> Unit,
+    onPage: (MobileDodQuestionCursor?) -> Unit, search: String, onSearch: (String) -> Unit,
+    filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit, onCheck: (String) -> Unit,
     onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
 ) {
+    val terms = search.split(' ', '\t', '\n').filter(String::isNotBlank)
+    fun matches(kind: DodInboxFilter, vararg fields: String?): Boolean =
+        (filter == DodInboxFilter.All || filter == kind) &&
+            terms.all { term -> fields.any { field -> field?.contains(term, ignoreCase = true) == true } }
+
+    val unresolved = answer.unresolved.filter {
+        matches(DodInboxFilter.Unconfirmed, it.requestId, it.ticket.findingId, it.ticket.recordDigest)
+    }
+    val questions = inbox?.questions.orEmpty().filter {
+        matches(DodInboxFilter.Open, it.ticket.findingId, it.ticket.recordDigest, it.severity,
+            it.sensor, it.uid?.toString(), it.cgroupKid?.toString())
+    }
+    val receipts = inbox?.recentAnswers.orEmpty().filter {
+        matches(DodInboxFilter.Answered, it.request.requestId, it.request.ticket.findingId, it.request.ticket.recordDigest,
+            answerLabel(it.request.answer), receiptDescription(it))
+    }
     item { DodCard {
         Text("Operator inbox", style = MaterialTheme.typography.titleMedium)
         if (inbox == null) Text("Inbox unavailable.") else {
             Text("Pending · ${inbox.pendingTotal} · queued ${inbox.queued} · in flight ${inbox.inFlight}")
-            Text("Showing ${inbox.questions.size} open questions")
+            DodInboxSearch(search, onSearch, filter, onFilter)
             if (!inbox.sourceCurrent) Text("Source stale. Answers disabled.", color = MaterialTheme.colorScheme.error)
             if (inbox.skippedUnattributed > 0uL) Text("Skipped unattributed findings · ${inbox.skippedUnattributed}")
             if (inbox.questionGap) Text("Question history changed. Select the first page.")
@@ -566,7 +623,11 @@ private fun LazyListScope.operatorInbox(
         answer.receipt?.let { Text(receiptDescription(it)) }
         if (answer.sending) Text("Saving or reconciling answer…")
     } }
-    items(answer.unresolved, key = { "unresolved:" + it.requestId }) { pending ->
+    if (inbox != null && unresolved.isEmpty() && questions.isEmpty() && receipts.isEmpty() &&
+        (terms.isNotEmpty() || filter != DodInboxFilter.All)
+    ) item { DodCard { Text(stringResource(R.string.dod_inbox_no_matches)) } }
+
+    items(unresolved, key = { "unresolved:" + it.requestId }) { pending ->
         DodCard {
             Text("Answer outcome unconfirmed")
             Text("Request · ${pending.requestId}", style = MaterialTheme.typography.bodySmall)
@@ -578,14 +639,31 @@ private fun LazyListScope.operatorInbox(
     }
     if (inbox == null) return
     val canAnswer = ready && answerSupported && inbox.sourceCurrent
-    items(inbox.questions, key = { "question:" + it.ticket.ownerEpoch + ":" + it.ticket.revision }) { question ->
+    items(questions, key = { "question:" + it.ticket.ownerEpoch + ":" + it.ticket.revision }) { question ->
         DodQuestionCard(question, canAnswer && answer.mayAnswer(question.ticket)) { choice ->
             onAnswer(question, choice)
         }
     }
 
-    if (inbox.recentAnswers.isNotEmpty()) item { DodCard { Text("Recent durable receipts", style = MaterialTheme.typography.titleMedium) } }
-    items(inbox.recentAnswers) { DodReceiptCard(it) }
+    if (receipts.isNotEmpty()) item { DodCard { Text("Recent durable receipts", style = MaterialTheme.typography.titleMedium) } }
+    items(receipts, key = { "receipt:" + it.request.requestId }) { DodReceiptCard(it) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DodInboxSearch(
+    search: String, onSearch: (String) -> Unit, filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit,
+) {
+    OutlinedTextField(
+        value = search, onValueChange = onSearch, modifier = Modifier.fillMaxWidth(),
+        label = { Text(stringResource(R.string.dod_inbox_search_page)) }, singleLine = true,
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+    )
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        DodInboxFilter.entries.forEach { option ->
+            FilterChip(selected = filter == option, onClick = { onFilter(option) }, label = { Text(stringResource(option.label)) })
+        }
+    }
 }
 
 @Composable

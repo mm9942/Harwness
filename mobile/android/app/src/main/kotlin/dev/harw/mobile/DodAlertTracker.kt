@@ -47,16 +47,17 @@ internal fun dodAlertFrame(snapshot: MobileDodSnapshot): DodAlertFrame = DodAler
 
 internal data class DodAlertUpdate(val notices: Set<DodNotice>, val more: Boolean = false)
 
-/** One instance per authenticated connection generation. Not a delivery journal.
- * First attach establishes a baseline; only the server replay advances it.
+/** One instance per authenticated connection generation.
+ * First attach establishes a baseline; reconnects can restore a local checkpoint.
  * A coverage gap is itself visible, and uncertain historical rows do not
  * trigger a notification storm. The durable Sentinel export remains intact.
  */
-internal class DodAlertTracker {
-    var established: Boolean = false
+internal class DodAlertTracker(resume: DodFindingCheckpoint? = null) {
+    var established: Boolean = resume != null
         private set
-    var cursor: MobileDodCursor? = null
+    var cursor: MobileDodCursor? = resume?.position
         private set
+    val checkpoint: DodFindingCheckpoint? get() = if (established) DodFindingCheckpoint(cursor) else null
     private var observed = false
     private var coverageBad = false
     private var failures = 0
@@ -85,7 +86,11 @@ internal class DodAlertTracker {
             established = true
             return Replay(gap = frame.hasUnpositionedHistory)
         }
-        if (frame.verifiedEmpty) return Replay(gap = cursor != null)
+        if (frame.verifiedEmpty) {
+            val lostPosition = cursor != null
+            cursor = null
+            return Replay(gap = lostPosition)
+        }
         val page = frame.replay ?: return Replay(gap = true)
         if (page.gap || (page.count > 0 && page.next == cursor) || (page.more && page.count == 0)) {
             // Discard uncertain historical rows and explicitly rebaseline.

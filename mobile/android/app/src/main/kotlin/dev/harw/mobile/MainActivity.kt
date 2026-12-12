@@ -1420,7 +1420,12 @@ internal open class MainActivity : HarwLocaleActivity() {
                                 else ConnectionBadge(badgeState)
                             }
                         }
-                        HomeDestinationSwitch(homeDestination, homeNavigationEnabled, selectHomeDestination)
+                        val pendingDod by dodPendingQuestions.collectAsState()
+                        HomeDestinationSwitch(
+                            homeDestination, homeNavigationEnabled,
+                            pendingDod?.takeIf { it.scope == dodAlertScope(cloudState) }?.count,
+                            selectHomeDestination,
+                        )
                         if (dodTab != null) {
                             DisposableEffect(dodTab.visit) { onDispose { dodAuthorization.cancel() } }
                             DodScreen(cloud, cloudState, dodAuthorization, dodTab, Modifier.weight(1f)) {

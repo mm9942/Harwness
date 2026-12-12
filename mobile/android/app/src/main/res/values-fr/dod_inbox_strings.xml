@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_pending_question_count">
+        <item quantity="one">%s demande DoD ouverte</item>
+        <item quantity="other">%s demandes DoD ouvertes</item>
+    </plurals>
+    <string name="dod_pending_question_overflow">99+</string>
+    <string name="dod_inbox_search_page">Rechercher dans cette page</string>
+    <string name="dod_inbox_filter_all">Toutes</string>
+    <string name="dod_inbox_filter_open">Ouvertes</string>
+    <string name="dod_inbox_filter_unconfirmed">Non confirmées</string>
+    <string name="dod_inbox_filter_answered">Réponses reçues</string>
+    <string name="dod_inbox_no_matches">Aucun résultat sur cette page.</string>
+</resources>
