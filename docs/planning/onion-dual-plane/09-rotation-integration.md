@@ -33,6 +33,25 @@ ROT-01 pure locator shape + generation/identity constraints; ROT-02 durable per-
 
 Test pure locator shape incl nonzero/overflow/same host/stale generations. Wire golden vectors, wrong signature/recipient/key purpose, malformed frames, duplicate/canceled/skipped generations, signed chain continuity, time skew, conflicting decisions, receipt replay, property/fuzz tests. Storage failure injection at every fsync/rename/decision/send/stop; restart against both disk states; old backup cannot resurrect service. Test active chat while rotation + file transfer, DoD alerts, VPN handover and process death; pinned old+candidate coexist and independently authenticated, old no new traffic after fence, direct fallback never used. Rotate each plane separately, confirm untouched plane remains usable, max aggregate 3 publishers and bounded memory/circuit/stream budgets. Measure bootstrap, overlap, p95 interactive latency, failed reconnect, battery and recovery success; no fixed performance promise. Use temporary Arti dirs in ignored live tests and actual Android device after local compile; no production domain rotation during development.
 
+## Signed Desktop Terminal cutover fixture
+
+Use a disposable Linux VM with Tor reachability, a writable and correctly delegated cgroup v2 subtree, DevPTS, and the same launcher and `harw-job-exec` trampoline build as the test. The test binary runs under a dedicated non-root gateway UID. Launch `harw-terminal-launcher --config <fixture config>` under a different non-root UID. Set the test environment values to the launcher's Unix socket and numeric UID.
+
+The launcher config uses `account: "fixture-launcher"`, canonical root-owned paths for `program` and `trampoline`, and a root-owned startup file readable by the launcher. Use the VM's canonical `sleep` binary, `args: ["2700"]`, and `probe_args: ["0"]`. The launcher UID needs a private writable `workspace` and `state_dir` outside one another and the socket. Give the gateway UID permission to traverse the socket's parent and connect through the launcher's shared socket group. The broker owns its separate temporary state and enrolls only the test's authenticated fixture identity.
+
+Run under the non-root gateway account:
+
+```sh
+export HARW_TEST_TERMINAL_LAUNCHER_SOCKET=/run/harw-fixture/terminal.sock
+export HARW_TEST_TERMINAL_LAUNCHER_UID=12345  # Replace with the fixture launcher UID.
+cargo test --locked -p harw-node-listener --features live-onion-terminal-rollover \
+  --test listener_identity \
+  live_desktop_terminal_cutover::desktop_terminal_recovers_only_the_original_open_on_the_signed_successor \
+  -- --exact --ignored
+```
+
+The final `Revoked` receipt must include a process signal. The production launcher sends that outcome after it verifies termination of the owned cgroup, reaps the child, and completes workspace cleanup. The implementation retains the verified cgroup directory as a tombstone. An independent VM check can inspect its `cgroup.events` from the exact launcher's account and verify `populated 0`.
+
 ## Linux Client controller
 
 Set `HARW_ONION_ROLLOVER_CONFIG` to the private controller JSON on a Linux gateway with the `onion` feature and `onion = true`. The independently prepared publications must have private state and cache directories and their configured locators must match the existing keys. The configuration supplies the exact Client scope and recipient transport pin, the locator authority directory and public key, the journal directory, the genesis locator, and an independently retained journal checkpoint. First-time provisioning and recovery of a previously marked write use the explicit `provision` and `reconcile` settings respectively. When the isolated Internal role is configured alongside the managed Client controller, both publishers share one capacity inventory and release ingress only after both are live. Each lane with a configured candidate splits its capacity between the current publication and its candidate. Both lanes queue for the shared slot before writing a fresh signed reservation and keep serving their current receipts while waiting. The running candidate holds the slot until its shutdown or promotion is confirmed.

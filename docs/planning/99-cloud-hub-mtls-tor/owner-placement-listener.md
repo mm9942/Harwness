@@ -126,6 +126,39 @@ ordinary Chat follows the committed locator. Keep the Hub's separately
 pinned ingress identity and verify that the Chat session remains reachable
 throughout the Hub restart.
 
+### Status Hub observer enrollment
+
+The Hub operator independently provisions the exact managed Client scope,
+both locator authority keys, the Owner transport and process pins, and the
+Hub transport pin and Onion service. The observer locator authority uses a
+distinct signing key. Enrollment starts at a Client route whose placement,
+signed record and publication the operator has already verified. Routine Client
+rotation leaves the Hub's ingress locator and its existing Observe grants intact.
+
+The operator stores the initial observer checkpoint and its commitment in
+independently protected durable state. Refresh must verify the exact active
+Client chain against its own enrolled authority, then verify the observer
+checkpoint signature and the compare-and-swap predecessor commitment against
+the retained floor. A recovered checkpoint can skip physical predecessors only
+when the supplied Client history proves each intermediate decision. A restored
+or missing journal cannot reset the independently retained floor. The active
+generation and its floor advance together before new proof work can use them.
+
+Before committing a new proof route, the Hub needs a fresh authenticated
+connection to the exact successor with the Owner transport pin. The Owner
+must attest the requested observer scope, checkpoint and locator generation
+against its active managed publication, with the original challenged channel
+and nonce. This attestation needs its own read-only purpose. The Client
+candidate staging and commit acknowledgements act on the caller's Client
+scope and cannot provide it.
+
+The runtime composition must preserve exact staged Owner process verification,
+grant lookup, reservation, and read deadlines. A held or retired publication
+cannot emit or finish a usable proof. After switching, prepared connections
+belong to the selected checkpoint only. An unavailable successor never causes
+a request to try the predecessor, a different Owner, or TCP. The independent
+Hub process and exact proof endpoint remain separate from normal Chat.
+
 ### Liveness and exact client selection
 
 The fixed Hub listener accepts a bounded owner observation from the exact
