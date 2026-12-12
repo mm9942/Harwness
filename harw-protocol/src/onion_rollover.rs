@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod hub_observer;
+
 pub const VERSION: u16 = 1;
 pub const MAX_ROLLOVER_MESSAGE: usize = 32 * 1024;
 pub const MAX_ROLLOVER_STATE: usize = 64 * 1024;
