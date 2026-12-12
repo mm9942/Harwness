@@ -18,6 +18,7 @@ use harw_fsutil::{
     ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow, same_file_at,
     unlink_at, write_atomic_at_with_outcome,
 };
+use harw_protocol::onion_rollover::hub_observer::{HubObserverCheckpoint, HubObserverScope};
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -958,6 +959,93 @@ impl Replay {
                 self.pending,
             ),
         }
+    }
+}
+
+/// The committed physical routes of one independently enrolled Client
+/// lineage. It contains no recipient credentials or route activation handle.
+pub struct VerifiedHubClientHistory {
+    client_scope: RouteScope,
+    authority_key: Digest,
+    committed: Vec<(Digest, RouteVersion)>,
+}
+
+impl VerifiedHubClientHistory {
+    /// Verify that the retained floor is an actual committed predecessor of
+    /// the chain. An aborted or pending candidate is never in this history.
+    pub fn contains(
+        &self,
+        scope: &HubObserverScope,
+        checkpoint: &HubObserverCheckpoint,
+    ) -> Result<()> {
+        self.check_scope(scope, checkpoint)?;
+        if self.committed.iter().any(|(record, route)| {
+            *record == checkpoint.client_record && route == &checkpoint.owner_route
+        }) {
+            Ok(())
+        } else {
+            Err(RolloverError::Stale)
+        }
+    }
+
+    /// Verify that the observer names the exact latest committed Client route.
+    pub fn matches_latest(
+        &self,
+        scope: &HubObserverScope,
+        checkpoint: &HubObserverCheckpoint,
+    ) -> Result<()> {
+        self.check_scope(scope, checkpoint)?;
+        if self.committed.last().is_some_and(|(record, route)| {
+            *record == checkpoint.client_record && route == &checkpoint.owner_route
+        }) {
+            Ok(())
+        } else {
+            Err(RolloverError::Stale)
+        }
+    }
+
+    fn check_scope(
+        &self,
+        scope: &HubObserverScope,
+        checkpoint: &HubObserverCheckpoint,
+    ) -> Result<()> {
+        scope.matches_client(&self.client_scope, self.authority_key)?;
+        checkpoint.transcript(scope)?;
+        Ok(())
+    }
+}
+
+impl RolloverEnrollment {
+    /// Read-only signed replay for a separate Hub observer. The Client
+    /// enrollment contributes public trust only. No recipient carrier,
+    /// durable Client writes, receipts or candidate dials are used.
+    ///
+    /// The bundle must start at the independently enrolled genesis.
+    pub fn verify_hub_observer_history(
+        &self,
+        bundle: Option<&RecoveryBundle>,
+    ) -> Result<VerifiedHubClientHistory> {
+        let mut replay = Replay::new(self)?;
+        let mut committed = vec![(self.root_digest, self.root.clone())];
+        if let Some(bundle) = bundle {
+            let now = now_ms()?;
+            for (offer, decision) in bundle.transitions() {
+                check_decision_time(decision, now)?;
+                replay.reserve(self, offer)?;
+                replay.decide(self, offer, decision)?;
+                if matches!(decision.decision.kind, DecisionKind::Commit { .. }) {
+                    committed.push((replay.record, offer.offer.candidate.clone()));
+                }
+            }
+        }
+        if replay.active.generation() < self.minimum_observed {
+            return Err(RolloverError::Stale);
+        }
+        Ok(VerifiedHubClientHistory {
+            client_scope: self.scope.clone(),
+            authority_key: self.authority.fingerprint,
+            committed,
+        })
     }
 }
 

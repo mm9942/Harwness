@@ -38,6 +38,9 @@ use serde::Deserialize;
 
 use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, PEERS_FILE, decode_hex};
 
+#[cfg(feature = "owner-placement-hub-onion")]
+pub(crate) mod observer_floor;
+
 const CONFIG_MAX: u64 = 512 * 1024;
 const PEERS_MAX: u64 = 1024 * 1024;
 const MAX_OWNERS: usize = 64;

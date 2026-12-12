@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::ConnectionProfile;
 
 mod store;
-pub use store::{PinCheckpoint, RoutePinStore};
+pub use store::{PinCheckpoint, RoutePinStore, VerifiedHubClientHistory};
 const HISTORY_LIMIT: usize = 32;
 #[cfg(feature = "onion")]
 mod recovery_bundle;

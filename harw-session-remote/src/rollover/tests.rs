@@ -426,3 +426,77 @@ fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
         .open(path)?
         .write_all(data)
 }
+
+#[test]
+fn hub_observer_history_rejects_an_abort_as_a_live_client_route() -> TestResult {
+    use harw_protocol::onion_rollover::hub_observer::{
+        HUB_OBSERVER_VERSION, HubObserverCheckpoint, HubObserverScope,
+    };
+
+    let (enrollment, signer) = fixture()?;
+    let temp = tempfile::tempdir()?;
+    let store = RoutePinStore::provision(&temp.path().join("pins"), enrollment.clone())?;
+    let initial = store.current()?;
+    let first = signed_offer(&enrollment, &initial, 2, B, &signer)?;
+    let aborted = signed_abort(&first, &signer)?;
+    let staged = store.stage_at(initial.revision(), first.clone(), 150)?;
+    let after_abort = store.abort_at(staged.revision(), aborted.clone(), 301)?;
+    let second = signed_offer(&enrollment, &after_abort, 3, C, &signer)?;
+    let decision = RouteDecision {
+        version: VERSION,
+        offer_digest: second.offer.commitment()?,
+        rotation_id: second.offer.rotation_id,
+        candidate_generation: 3,
+        decided_at_ms: 150,
+        decision_epoch: 3,
+        kind: DecisionKind::Commit { drain_until_ms: 200 },
+    };
+    let signature = sign(&signer, &decision.transcript()?)?;
+    let committed = SignedDecision { decision, signature };
+    let shape = |transitions: &[(SignedOffer, SignedDecision)]| -> TestResult<RecoveryBundle> {
+        let wire = serde_json::json!({
+            "version": VERSION,
+            "transitions": transitions.iter()
+                .map(|(offer, decision)| serde_json::json!({"offer": offer, "decision": decision}))
+                .collect::<Vec<_>>(),
+        });
+        Ok(RecoveryBundle::from_json(&serde_json::to_vec(&wire)?)?)
+    };
+    let bundle = shape(&[(first.clone(), aborted.clone()), (second.clone(), committed.clone())])?;
+    let history = enrollment.verify_hub_observer_history(Some(&bundle))?;
+    let scope = HubObserverScope {
+        deployment: enrollment.scope().deployment.clone(),
+        client_scope: enrollment.scope().commitment()?,
+        client_authority_key: digest(signer.public_key().as_ref()),
+        owner_node: enrollment.scope().node.clone(),
+        owner_transport_key: enrollment.scope().transport_fingerprint,
+        owner_process_key: [3; 32],
+        hub_node: "hub".into(),
+        hub_transport_key: [4; 32],
+        hub_onion: format!("{}.onion:443", "r".repeat(56)),
+        observer_authority_id: "observer".into(),
+        observer_authority_version: 1,
+        observer_authority_key: [5; 32],
+    };
+    let mut checkpoint = HubObserverCheckpoint {
+        version: HUB_OBSERVER_VERSION,
+        scope: scope.commitment()?,
+        prior: None,
+        owner_route: enrollment.root.clone(),
+        client_record: initial.active_record(),
+    };
+    history.contains(&scope, &checkpoint)?;
+    assert!(history.matches_latest(&scope, &checkpoint).is_err());
+    checkpoint.owner_route = first.offer.candidate.clone();
+    checkpoint.client_record = aborted.decision.commitment()?;
+    assert!(history.contains(&scope, &checkpoint).is_err());
+    checkpoint.owner_route = second.offer.candidate.clone();
+    checkpoint.client_record = committed.decision.commitment()?;
+    history.matches_latest(&scope, &checkpoint)?;
+    let skipped = shape(&[(second, committed)])?;
+    assert!(enrollment.verify_hub_observer_history(Some(&skipped)).is_err());
+    let mut wrong = scope.clone();
+    wrong.client_authority_key = [9; 32];
+    assert!(history.matches_latest(&wrong, &checkpoint).is_err());
+    Ok(())
+}

@@ -8,7 +8,7 @@ use harw_node_transport::{
     ClientOptions, LocalNode, ML_DSA_65_SIGNATURE_LEN, NodeTransportClient,
     OwnerProcessChannelBinding, node_key_fingerprint,
 };
-use harw_onion::OnionClient;
+use harw_onion::{IsolationScope, OnionClient};
 use harw_protocol::onion_rollover::{
     Digest, hub_observer::{HubObserverCheckpoint, HubObserverScope},
 };
@@ -126,10 +126,14 @@ pub async fn prove_hub_successor<'a>(
     {
         return Err(HubIngressError::Forbidden);
     }
+    let mut label = b"harw.onion.hub-observer-successor/v1\0".to_vec();
+    label.extend_from_slice(&candidate.scope);
+    label.extend_from_slice(&checkpoint);
+    let isolation = IsolationScope::from_label(&label).map_err(|_| HubIngressError::Forbidden)?;
     let dial_deadline = limited_deadline(deadline, DIAL_BUDGET).map_err(|_| HubIngressError::Unavailable)?;
     let dial_budget = dial_deadline.saturating_duration_since(Instant::now());
     let mut client = tokio::time::timeout_at(dial_deadline.into(), async {
-        let stream = tor.dial(locator, dial_budget).await.map_err(|_| HubIngressError::Unavailable)?;
+        let stream = tor.dial_isolated(locator, isolation, dial_budget).await.map_err(|_| HubIngressError::Unavailable)?;
         NodeTransportClient::connect_over(stream, local, &identity.node_id, verifier, &ClientOptions::default())
             .await.map_err(|_| HubIngressError::Unavailable)
     })
