@@ -1,5 +1,6 @@
 //! The terminal route has its own Onion admission and WebSocket limits.
 
+use std::future::{Future, pending};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,15 +8,15 @@ use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use harw_node_transport::{owner_process_channel_binding_of, peer_of};
 use harw_protocol::terminal::{
-    MAX_TERMINAL_BINARY_BYTES, MAX_TERMINAL_CONTROL_BYTES, TERMINAL_FEATURE, TERMINAL_WS_PATH,
-    TERMINAL_WS_SUBPROTOCOL, TerminalBlock, TerminalClientControl as Client,
-    TerminalErrorCode as Refusal, TerminalServerControl as Server,
+    MAX_TERMINAL_BINARY_BYTES, MAX_TERMINAL_CONTROL_BYTES, TERMINAL_WS_PATH,
+    TerminalBlock, TerminalClientControl as Client, TerminalErrorCode as Refusal,
+    TerminalServerControl as Server, TerminalVersion,
 };
 use harw_session_host::ConnectionId;
 use harw_session_ws::upgrade;
 use harw_terminal::{
     TerminalAccess, TerminalAttachment, TerminalIdentity, TerminalOutput, TerminalService,
-    TerminalSocketPermit,
+    TerminalOutputWatch, TerminalResizeOutcome, TerminalSocketPermit,
 };
 use harw_types::{AuthStrength, PermissionTier, PrincipalKind, TrustZone};
 use http::{Request, Response, StatusCode};
@@ -87,13 +88,13 @@ impl TerminalRoute {
         {
             return status(StatusCode::FORBIDDEN, "");
         }
-        if let Err(error) =
-            upgrade::validate_upgrade_for(&request, TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL)
-        {
-            return upgrade::rejection_response(&error);
-        }
-        let Ok(port) = handler.host.connect(identity) else {
-            return status(StatusCode::FORBIDDEN, "");
+        let version = if upgrade::validate_upgrade_for(&request, TERMINAL_WS_PATH, TerminalVersion::V2.subprotocol()).is_ok() {
+            TerminalVersion::V2
+        } else {
+            if let Err(error) = upgrade::validate_upgrade_for(&request, TERMINAL_WS_PATH, TerminalVersion::V1.subprotocol()) {
+                return upgrade::rejection_response(&error);
+            }
+            TerminalVersion::V1
         };
         let Some(closed) = handler.live.register_channel(
             connection,
@@ -105,6 +106,9 @@ impl TerminalRoute {
         let guard = LiveGuard {
             live: handler.live.clone(),
             connection,
+        };
+        let Ok(port) = handler.host.connect(identity) else {
+            return status(StatusCode::FORBIDDEN, "");
         };
         let mapper = Arc::clone(&handler.mapper);
         let revoked = closed.clone();
@@ -167,7 +171,7 @@ impl TerminalRoute {
             request,
             config,
             TERMINAL_WS_PATH,
-            TERMINAL_WS_SUBPROTOCOL,
+            version.subprotocol(),
             move |socket| async move {
                 let _guard = guard;
                 let _owner_connection = owner_connection;
@@ -175,7 +179,7 @@ impl TerminalRoute {
                 tokio::select! {
                     biased;
                     () = scope.retired() => {}
-                    () = run(socket, access, closed, slot, available) => {}
+                    () = run(socket, access, closed, slot, available, version) => {}
                 }
             },
         ) {
@@ -200,6 +204,42 @@ async fn blocking<T: Send + 'static>(
 struct Attachment {
     terminal: Arc<TerminalAttachment>,
     output: u64,
+    wake: TerminalOutputWatch,
+    // Continue immediately after a block while retaining socket input fairness.
+    drain: bool,
+}
+
+impl Attachment {
+    async fn new(terminal: TerminalAttachment, output: u64) -> Result<Self, Refusal> {
+        let terminal = Arc::new(terminal);
+        let wake = terminal.watch_output().await?;
+        Ok(Self { terminal, output, wake, drain: true })
+    }
+}
+
+enum TerminalTurn<T> {
+    Inbound(T),
+    Output,
+}
+
+async fn next_terminal_turn<T>(
+    inbound: impl Future<Output = T>,
+    output: impl Future<Output = ()>,
+    prefer_output: bool,
+) -> TerminalTurn<T> {
+    if prefer_output {
+        tokio::select! {
+            biased;
+            () = output => TerminalTurn::Output,
+            message = inbound => TerminalTurn::Inbound(message),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            message = inbound => TerminalTurn::Inbound(message),
+            () = output => TerminalTurn::Output,
+        }
+    }
 }
 
 async fn run<S: AsyncRead + AsyncWrite + Unpin>(
@@ -208,13 +248,14 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     mut closed: watch::Receiver<bool>,
     mut slot: TerminalSocketPermit,
     available: impl Fn() -> bool,
+    version: TerminalVersion,
 ) {
     let negotiated = tokio::select! {
         biased;
         _ = closed.changed() => return,
         inbound = timeout(HELLO_TIMEOUT, socket.next()) => match inbound {
             Ok(Some(Ok(Message::Text(text)))) => match Client::decode(text.as_bytes()) {
-                Ok(Client::Hello { feature }) => feature == TERMINAL_FEATURE,
+                Ok(Client::Hello { feature }) => feature == version.feature(),
                 _ => false,
             },
             _ => false,
@@ -236,7 +277,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             if !send_control(
                 &mut socket,
                 Server::Ready {
-                    feature: TERMINAL_FEATURE.into(),
+                    feature: version.feature().into(),
                     profiles,
                     limits,
                 },
@@ -251,11 +292,12 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
     }
-    let mut attached = None;
+    let mut attached: Option<Attachment> = None;
     let mut turn = interval(OUTPUT_TURN);
     turn.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut idle_grants = interval(IDLE_GRANT_TURN);
     idle_grants.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut prefer_output = false;
     loop {
         if !available() {
             send_control(
@@ -277,9 +319,14 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
             return;
         }
-        tokio::select! {
-            change = closed.changed() => if change.is_err() { return },
-            _ = idle_grants.tick(), if attached.is_none() => {
+        let unattached = attached.is_none();
+        let io = tokio::select! {
+            biased;
+            change = closed.changed() => {
+                if change.is_err() { return }
+                continue;
+            }
+            _ = idle_grants.tick(), if unattached => {
                 slot = match blocking(move || slot.revalidate()).await {
                     Ok(active) => active,
                     Err(code) => {
@@ -287,52 +334,114 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                         return;
                     }
                 };
+                continue;
             }
-            inbound = socket.next() => {
+            io = next_terminal_turn(
+                socket.next(),
+                async {
+                    let Some(writer) = attached.as_mut() else { return pending().await };
+                    if !writer.drain {
+                        tokio::select! {
+                            _ = writer.wake.ready() => {},
+                            _ = turn.tick() => {},
+                        }
+                    }
+                },
+                prefer_output,
+            ) => io,
+        };
+        match io {
+            TerminalTurn::Inbound(inbound) => {
                 let Some(Ok(message)) = inbound else { return };
                 if !available() {
-                    send_control(&mut socket, Server::Error { code: Refusal::Unavailable }).await;
+                    send_control(
+                        &mut socket,
+                        Server::Error {
+                            code: Refusal::Unavailable,
+                        },
+                    )
+                    .await;
                     return;
                 }
+                // Send the receipt before choosing the PTY output turn. The
+                // next read can still win immediately if the echo is pending.
+                prefer_output = true;
                 let response = match message {
                     Message::Text(text) => match Client::decode(text.as_bytes()) {
                         Ok(control @ Client::Open { .. }) if access.requires_owner() => {
                             let Some(result) = open_while_current(
-                                &mut socket, &mut closed, access.clone(), &mut attached, control,
-                            ).await else { return };
+                                &mut socket,
+                                &mut closed,
+                                access.clone(),
+                                &mut attached,
+                                control,
+                                version,
+                            )
+                            .await
+                            else {
+                                return;
+                            };
                             result
                         }
-                        Ok(control) => dispatch(access.clone(), &mut attached, control).await,
+                        Ok(control) => {
+                            dispatch(access.clone(), &mut attached, control, version).await
+                        }
                         Err(_) => Err(Refusal::Invalid),
                     },
                     Message::Binary(bytes) => input(&attached, &bytes).await,
                     Message::Ping(_) | Message::Pong(_) => {
-                        if !matches!(timeout(WRITE_TIMEOUT, socket.flush()).await, Ok(Ok(()))) { return }
+                        if !matches!(timeout(WRITE_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
+                            return;
+                        }
                         continue;
                     }
                     _ => return,
                 };
                 let response = response.unwrap_or_else(|code| Server::Error { code });
-                let fatal = matches!(response, Server::Error { code: Refusal::Denied });
-                if !send_control(&mut socket, response).await || fatal { return }
+                if matches!(response, Server::ResizeRefused { .. })
+                    && (*closed.borrow() || !available())
+                {
+                    return;
+                }
+                let fatal = matches!(
+                    response,
+                    Server::Error {
+                        code: Refusal::Denied
+                    }
+                );
+                if !send_control(&mut socket, response).await || fatal {
+                    return;
+                }
             }
-            _ = turn.tick(), if attached.is_some() => {
-                let Some(writer) = attached.as_mut() else { continue };
+            TerminalTurn::Output => {
+                let Some(writer) = attached.as_mut() else {
+                    continue;
+                };
+                prefer_output = false;
+                writer.drain = false;
                 let terminal = Arc::clone(&writer.terminal);
                 let offset = writer.output;
                 match blocking(move || terminal.output(offset)).await {
-                    Ok(TerminalOutput::Pending) => {},
+                    Ok(TerminalOutput::Pending) => {}
                     Ok(TerminalOutput::Block(block)) => {
                         let Ok(bytes) = block.encode() else { return };
-                        if !send(&mut socket, Message::Binary(bytes.into())).await { return }
+                        if !send(&mut socket, Message::Binary(bytes.into())).await {
+                            return;
+                        }
                         writer.output = block.offset + block.bytes.len() as u64;
+                        writer.drain = true;
                     }
                     Ok(TerminalOutput::Gap { from, to }) => {
-                        if !send_control(&mut socket, Server::OutputGap { from, to }).await { return }
+                        if !send_control(&mut socket, Server::OutputGap { from, to }).await {
+                            return;
+                        }
                         writer.output = to;
+                        writer.drain = true;
                     }
                     Ok(TerminalOutput::State(session)) => {
-                        if !send_control(&mut socket, Server::Status { session }).await { return }
+                        if !send_control(&mut socket, Server::Status { session }).await {
+                            return;
+                        }
                         attached = None;
                     }
                     Err(code) => {
@@ -351,10 +460,11 @@ async fn open_while_current<S: AsyncRead + AsyncWrite + Unpin>(
     access: TerminalAccess,
     attached: &mut Option<Attachment>,
     control: Client,
+    version: TerminalVersion,
 ) -> Option<Result<Server, Refusal>> {
     // Keep observing the upgraded transport while the launch is staged.
     // A confirmed shell then follows the ordinary detach and reattach path.
-    let opened = dispatch(access, attached, control);
+    let opened = dispatch(access, attached, control, version);
     tokio::pin!(opened);
     loop {
         tokio::select! {
@@ -377,6 +487,7 @@ async fn dispatch(
     access: TerminalAccess,
     attached: &mut Option<Attachment>,
     control: Client,
+    version: TerminalVersion,
 ) -> Result<Server, Refusal> {
     match control {
         Client::Hello { .. } => Err(Refusal::Invalid),
@@ -396,10 +507,7 @@ async fn dispatch(
             let Some(terminal) = terminal else {
                 return Ok(Server::Status { session });
             };
-            *attached = Some(Attachment {
-                terminal: Arc::new(terminal),
-                output: 0,
-            });
+            *attached = Some(Attachment::new(terminal, 0).await?);
             Ok(Server::Opened { session })
         }
         Client::Attach {
@@ -411,17 +519,18 @@ async fn dispatch(
             }
             let (terminal, session) =
                 blocking(move || access.attach(&handle, output_offset)).await?;
-            *attached = Some(Attachment {
-                terminal: Arc::new(terminal),
-                output: output_offset,
-            });
+            *attached = Some(Attachment::new(terminal, output_offset).await?);
             Ok(Server::Attached { session })
         }
         Client::Resize { size } => {
             let terminal = Arc::clone(&attached.as_ref().ok_or(Refusal::Invalid)?.terminal);
-            blocking(move || terminal.resize(size))
-                .await
-                .map(|size| Server::Resized { size })
+            match blocking(move || terminal.resize(size)).await? {
+                TerminalResizeOutcome::Applied(size) => Ok(Server::Resized { size }),
+                TerminalResizeOutcome::Unchanged(unchanged) if version == TerminalVersion::V2 => {
+                    Ok(Server::ResizeRefused { requested: size, unchanged })
+                }
+                TerminalResizeOutcome::Unchanged(_) => Err(Refusal::Unavailable),
+            }
         }
         Client::Detach => {
             let terminal = attached.take().ok_or(Refusal::Invalid)?.terminal;
@@ -464,4 +573,30 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
         timeout(WRITE_TIMEOUT, socket.send(message)).await,
         Ok(Ok(()))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn terminal_turn_prefers_the_other_direction_only_if_it_is_ready() {
+        assert!(matches!(
+            next_terminal_turn(ready(7), ready(()), true).await,
+            TerminalTurn::Output,
+        ));
+        assert!(matches!(
+            next_terminal_turn(ready(7), ready(()), false).await,
+            TerminalTurn::Inbound(7),
+        ));
+        assert!(matches!(
+            next_terminal_turn(ready(7), pending(), true).await,
+            TerminalTurn::Inbound(7),
+        ));
+        assert!(matches!(
+            next_terminal_turn(pending::<()>(), ready(()), false).await,
+            TerminalTurn::Output,
+        ));
+    }
 }

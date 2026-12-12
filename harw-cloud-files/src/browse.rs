@@ -58,6 +58,7 @@ pub(crate) fn root_identity(file: &File) -> io::Result<String> {
 pub struct Publisher {
     policy: Policy,
     account: Account,
+    filesystem: Option<Account>,
     roots: Mutex<HashMap<String, (String, Arc<File>)>>,
     active: Mutex<HashMap<String, Instant>>,
     browsing: AtomicUsize,
@@ -76,6 +77,9 @@ impl Publisher {
         root_identity(&account.open_root(Path::new(""))?)?;
         let mut publisher = Self::new(Policy::open(state_dir, source)?, account);
         publisher.owner_only = true;
+        if publisher.policy.has_filesystem_export()? {
+            publisher.filesystem = Some(publisher.account.owner_filesystem()?);
+        }
         Ok(publisher)
     }
     /// Root publication adds an Owner ceiling to the per-device export grants.
@@ -86,6 +90,7 @@ impl Publisher {
         Self {
             policy,
             account,
+            filesystem: None,
             roots: Mutex::default(),
             active: Mutex::default(),
             browsing: AtomicUsize::new(0),
@@ -113,10 +118,20 @@ impl Publisher {
             tickets: HashMap::new(),
         }
     }
+    fn scope<'a>(&'a self, e: &'a Export) -> Result<(&'a Account, &'a Path)> {
+        if e.relative == Path::new("/") {
+            let account = self.filesystem.as_ref().ok_or(FilesError::NotShared)?;
+            Ok((account, Path::new("")))
+        } else {
+            Ok((&self.account, &e.relative))
+        }
+    }
+
     fn root(&self, e: &Export) -> Result<Arc<File>> {
         // Re-resolve the registered location, including all private-path checks.
         // A rename/replacement must not retarget an old grant or a pinned handle.
-        let current = self.account.open_root(&e.relative).map_err(changed)?;
+        let (account, relative) = self.scope(e)?;
+        let current = account.open_root(relative).map_err(changed)?;
         if root_identity(&current).map_err(changed)? != e.identity {
             return Err(FilesError::Changed);
         }
@@ -216,11 +231,11 @@ impl BrowseSession {
         Ok(r.clone())
     }
     fn object(&self, e: &Export, rel: &Path) -> Result<File> {
-        if !self.publisher.account.allowed(&e.relative.join(rel)) {
+        let (account, relative) = self.publisher.scope(e)?;
+        if !account.allowed(&relative.join(rel)) {
             return Err(FilesError::Changed);
         }
-        self.publisher
-            .account
+        account
             .open_entry(self.publisher.root(e)?.as_ref(), rel)
             .map_err(changed)
     }
@@ -294,10 +309,29 @@ impl BrowseSession {
             .map_err(unavailable)?;
         let mut exports = Vec::new();
         for e in records {
+            let Ok((account, relative)) = self.publisher.scope(&e) else {
+                continue;
+            };
+            let absolute_path = self
+                .publisher
+                .owner_only
+                .then(|| {
+                    if relative.as_os_str().is_empty() {
+                        account.home.clone()
+                    } else {
+                        account.home.join(relative)
+                    }
+                })
+                .and_then(|path| {
+                    path.to_str()
+                        .filter(|value| !value.chars().any(char::is_control))
+                        .map(str::to_owned)
+                });
             self.seen.insert(e.id.clone());
             exports.push(FileExport {
                 id: e.id,
                 label: e.label,
+                absolute_path,
             });
         }
         Ok(FilesReply::Exports { exports })
@@ -310,6 +344,7 @@ impl BrowseSession {
         cursor: Option<String>,
     ) -> Result<FilesReply> {
         let e = self.grant(id)?;
+        let (account, export_relative) = self.publisher.scope(&e)?;
         // Catalog-only and unauthorized connections consume no listing slots.
         // Keep the reservation until drop so idle references count toward the
         // source's aggregate memory budget.
@@ -362,10 +397,10 @@ impl BrowseSession {
             }
             let name = OsString::from_vec(bytes.to_vec());
             let child = rel.join(&name);
-            if !self.publisher.account.allowed(&e.relative.join(&child)) {
+            if !account.allowed(&export_relative.join(&child)) {
                 continue;
             }
-            let Ok(f) = self.publisher.account.child(&dir, &name) else {
+            let Ok(f) = account.child(&dir, &name) else {
                 continue;
             };
             let m = f.metadata().map_err(changed)?;

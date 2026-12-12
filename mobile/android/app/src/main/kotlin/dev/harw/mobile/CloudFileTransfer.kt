@@ -7,6 +7,22 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 internal const val MaxCloudFileSize = 256L * 1024 * 1024
+private const val MaxCloudClipboardBytes = 256 * 1024
+private val cloudTextExtensions = setOf("conf", "ini", "json", "kt", "py", "rs", "sh", "toml", "xml", "yaml", "yml")
+
+internal fun CloudFileEntry.canCopyText(): Boolean =
+    !isDirectory && (size ?: Long.MAX_VALUE) in 0..MaxCloudClipboardBytes.toLong() &&
+        (cloudViewerMime(label)?.startsWith("text/") == true ||
+            label.substringAfterLast('.', "").lowercase(Locale.ROOT) in cloudTextExtensions)
+
+internal fun readCloudClipboardText(file: java.io.File): String {
+    if (file.length() > MaxCloudClipboardBytes) throw CloudFileException(CloudFileIssue.TooLarge)
+    return try {
+        Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(file.readBytes())).toString()
+    } catch (_: java.nio.charset.CharacterCodingException) {
+        throw CloudFileException(CloudFileIssue.TransferFailed)
+    }
+}
 
 /** Remote labels are presentation only, including when passed to a document provider. */
 internal fun cloudDisplayName(label: String): String = label.asSequence()

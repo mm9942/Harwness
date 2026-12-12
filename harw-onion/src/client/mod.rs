@@ -248,6 +248,17 @@ impl OnionClient {
             })
     }
 
+    /// Opens one stream in the Owner Status circuit group. The caller must
+    /// authenticate the selected peer, and bootstrap and dial share `timeout`.
+    pub async fn dial_owner_status(
+        &self,
+        locator: &OnionLocator,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        let scope = isolation::owner_status_scope()?;
+        self.dial_inner(locator, scope, timeout, false, None).await
+    }
+
     /// Open neutral byte I/O in a caller-selected local isolation group.
     /// Bootstrap and rendezvous share one timeout. The stream retains the
     /// client across upgrades. Application authentication is separate.

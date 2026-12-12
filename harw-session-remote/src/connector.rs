@@ -34,7 +34,7 @@ use harw_protocol::channel::ClientChannel;
 use harw_protocol::operator_command as command_wire;
 #[cfg(feature = "terminal")]
 use harw_protocol::terminal::{
-    MAX_TERMINAL_BINARY_BYTES, TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL,
+    MAX_TERMINAL_BINARY_BYTES, TERMINAL_WS_OFFER, TERMINAL_WS_PATH, TerminalVersion,
 };
 #[cfg(any(feature = "terminal", feature = "operator-command"))]
 use harw_session_ws::{Role, WebSocketStream, WsLimits, upgrade};
@@ -694,9 +694,9 @@ async fn finish_terminal(
         ));
     }
     let deadline = checked_deadline(Instant::now(), Duration::from_secs(30))?;
-    let upgraded = during(ConnectStage::Upgrade, deadline, cancellation, async {
+    let (upgraded, version) = during(ConnectStage::Upgrade, deadline, cancellation, async {
         let (request, key) =
-            upgrade::client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL)
+            upgrade::client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_OFFER)
                 .map_err(|_| {
                     ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
                 })?;
@@ -704,7 +704,12 @@ async fn finish_terminal(
             .upgrade(request.map(|_| harw_node_transport::empty_body()))
             .await
             .map_err(terminal_upgrade_failure)?;
-        upgrade::verify_client_response_for(&upgraded.response, &key, TERMINAL_WS_SUBPROTOCOL)
+        let selected = upgraded.response.headers().get(http::header::SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|value| value.to_str().ok()).map(str::trim);
+        let version = [TerminalVersion::V2, TerminalVersion::V1].into_iter()
+            .find(|version| selected == Some(version.subprotocol()))
+            .ok_or_else(|| ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol))?;
+        upgrade::verify_client_response_for(&upgraded.response, &key, version.subprotocol())
             .map_err(|_| {
                 ConnectFailure::new(ConnectStage::Upgrade, ConnectFailureKind::Protocol)
             })?;
@@ -716,7 +721,7 @@ async fn finish_terminal(
                 ConnectFailureKind::PinMismatch,
             ));
         }
-        Ok::<_, ConnectFailure>(upgraded)
+        Ok::<_, ConnectFailure>((upgraded, version))
     })
     .await??;
     let limits = WsLimits {
@@ -735,7 +740,7 @@ async fn finish_terminal(
         ConnectStage::TerminalHello,
         deadline,
         cancellation,
-        TerminalConnection::negotiate(socket, upgraded.peer.node_id),
+        TerminalConnection::negotiate(socket, upgraded.peer.node_id, version),
     )
     .await?
     .map_err(terminal_hello_failure)

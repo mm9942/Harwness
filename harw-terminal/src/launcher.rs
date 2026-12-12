@@ -28,7 +28,7 @@ use harw_protocol::terminal::TerminalSize;
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
-use rustix::termios::{Winsize, tcsetwinsize};
+use rustix::termios::{Winsize, tcgetwinsize, tcsetwinsize};
 use serde::Deserialize;
 
 use crate::{ExecutionScope, local, state};
@@ -264,12 +264,15 @@ impl Launcher {
         if authority != self.authority {
             return Err(io::Error::other("terminal launcher custody changed"));
         }
-        if opcode == [local::RECOVER] {
+        if opcode == [local::RECOVER] || opcode == [local::ACTIVITY] {
             let mut id = [0; 32];
             socket.read_exact(&mut id)?;
             let id = std::str::from_utf8(&id).map_err(other)?;
             if !state::valid_id(id) {
                 return Err(io::Error::other("invalid terminal lease"));
+            }
+            if opcode == [local::ACTIVITY] {
+                return local::send_descriptor(socket, &self.cgroups.activity_file(id)?);
             }
             let active = self.leases.lock().map_err(other)?.cancel_active(id);
             let cleaned = !active && self.cgroups.retry_cleanup(id)?;
@@ -316,7 +319,7 @@ impl Launcher {
             ));
         }
         self.cgroups.check_state_path()?;
-        local::send_pty(socket, &master)?;
+        local::send_descriptor(socket, &master)?;
         if self.config.execution_scope == ExecutionScope::OwnerHost {
             socket.read_exact(&mut decision)?;
             if decision != [local::RELEASE] {
@@ -635,6 +638,11 @@ pub(crate) fn resize(fd: impl std::os::fd::AsFd, size: TerminalSize) -> io::Resu
         },
     )?;
     Ok(())
+}
+
+pub(crate) fn terminal_size(fd: impl std::os::fd::AsFd) -> io::Result<TerminalSize> {
+    let size = tcgetwinsize(fd)?;
+    Ok(TerminalSize { rows: size.ws_row, cols: size.ws_col })
 }
 
 fn other(error: impl std::fmt::Display) -> io::Error {

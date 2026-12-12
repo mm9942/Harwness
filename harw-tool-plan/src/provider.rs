@@ -81,6 +81,7 @@ pub struct PlanToolProvider {
     ui: Option<PlanUiSender>,
     exit_timeout: Duration,
     ask_timeout: Duration,
+    hosted_questions: bool,
     enter_timeout: Duration,
 }
 
@@ -97,8 +98,16 @@ impl PlanToolProvider {
             ui,
             exit_timeout: PLAN_EXIT_TIMEOUT,
             ask_timeout: ASK_USER_TIMEOUT,
+            hosted_questions: false,
             enter_timeout: PLAN_ENTER_TIMEOUT,
         }
+    }
+
+    /// Enables the hosted interaction description for the session root.
+    #[must_use]
+    pub fn with_hosted_questions(mut self) -> Self {
+        self.hosted_questions = true;
+        self
     }
 
     /// Nur Tests: kürzere Wartezeiten.
@@ -209,12 +218,18 @@ harw_tools::tool_provider! {
         ASK_USER_TOOL => {
             spec: Self::spec(
                 ASK_USER_TOOL,
-                "Ask the user 1-4 multiple-choice questions (2-4 options each, free text \
+                if provider.hosted_questions {
+                    "Ask the user 1-4 multiple-choice questions (2-4 options each, with free text). \
+                     The chat pauses until the user answers. Use this tool to clarify requirements \
+                     and choices that need the user's input. Read-only."
+                } else {
+                    "Ask the user 1-4 multiple-choice questions (2-4 options each, free text \
                  'Other' is always offered) in a selection window and get her answers. Use it \
                  to clarify requirements instead of guessing, and for every decision the user has \
                  to make: never end a message with a question in plain text when this tool is \
                  available. Read-only. Not available outside the interactive TUI: then make an \
-                 assumption and state it.",
+                 assumption and state it."
+                },
                 ask_user::parameter_schema(),
             ),
             permission: Permission::ReadWorkspace,

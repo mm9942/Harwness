@@ -158,7 +158,7 @@ pub use rollover::{
 pub use rollover_error::RolloverFailure;
 #[cfg(feature = "terminal")]
 pub use terminal::{
-    TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError, TerminalEvent,
+    PartialInputReceipt, TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError, TerminalEvent,
     TerminalLimits, TerminalOpenIntent, TerminalOutput, TerminalProfile, TerminalRef,
     TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
 };

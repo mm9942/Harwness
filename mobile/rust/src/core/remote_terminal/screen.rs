@@ -1,17 +1,56 @@
 //! VT parsing is local. Only cells, style and cursor metadata leave the parser.
 
+use std::sync::Arc;
+
 const SCROLLBACK: usize = 200;
 
 pub(super) struct VtBuffer {
     parser: vt100::Parser,
+    cached_rows: Vec<CachedRow>,
     pub(super) offset: u64,
 }
 
 pub(super) struct Projection {
-    pub(super) lines: Vec<String>,
-    pub(super) styles: Vec<Vec<MobileTerminalStyle>>,
+    pub(super) rows: Vec<Arc<RowProjection>>,
     pub(super) application_cursor: bool,
     pub(super) scrollback: u16,
+}
+
+struct CachedRow {
+    cells: Vec<CachedCell>,
+    cursor: Option<u16>,
+    output: Arc<RowProjection>,
+}
+
+struct CachedCell {
+    raw: Option<vt100::Cell>,
+    // Ends in the sanitized row, including any replacement space.
+    byte_end: u32,
+    utf16_end: u32,
+}
+
+impl CachedRow {
+    fn unchanged_text(&self, index: usize, cell: &vt100::Cell) -> Option<(&str, u32)> {
+        let cached = self.cells.get(index)?;
+        if cached.raw.as_ref() != Some(cell) {
+            return None;
+        }
+        let (byte_start, utf16_start) = if index == 0 {
+            (0, 0)
+        } else {
+            let previous = &self.cells[index - 1];
+            (previous.byte_end, previous.utf16_end)
+        };
+        Some((
+            &self.output.text[byte_start as usize..cached.byte_end as usize],
+            cached.utf16_end - utf16_start,
+        ))
+    }
+}
+
+pub(super) struct RowProjection {
+    pub(super) text: String,
+    pub(super) styles: Vec<MobileTerminalStyle>,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -41,6 +80,7 @@ impl VtBuffer {
     pub(super) fn new(rows: u16, cols: u16, offset: u64) -> Self {
         Self {
             parser: vt100::Parser::new(rows, cols, SCROLLBACK),
+            cached_rows: Vec::new(),
             offset,
         }
     }
@@ -79,65 +119,166 @@ impl VtBuffer {
         self.parser.set_scrollback(next.min(SCROLLBACK));
     }
 
-    pub(super) fn project(&self) -> Projection {
+    pub(super) fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
+
+    pub(super) fn application_cursor(&self) -> bool {
+        self.parser.screen().application_cursor()
+    }
+
+    pub(super) fn alternate_screen(&self) -> bool {
+        self.parser.screen().alternate_screen()
+    }
+
+    pub(super) fn scroll_input(&self, delta: i16, row: u16, col: u16) -> Option<Vec<u8>> {
+        use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+
+        let screen = self.parser.screen();
+        if screen.mouse_protocol_mode() == MouseProtocolMode::None {
+            if !screen.alternate_screen() {
+                return None;
+            }
+            // The conventional alternate-screen fallback sends cursor keys.
+            let key = match (screen.application_cursor(), delta > 0) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1bOB",
+                (false, true) => b"\x1b[A",
+                (false, false) => b"\x1b[B",
+            };
+            return Some(key.repeat(usize::from(delta.unsigned_abs().min(32))));
+        }
+        let (rows, cols) = screen.size();
+        let row = row.min(rows.saturating_sub(1)) + 1;
+        let col = col.min(cols.saturating_sub(1)) + 1;
+        let button = if delta > 0 { 64 } else { 65 };
+        let event = match screen.mouse_protocol_encoding() {
+            MouseProtocolEncoding::Sgr => format!("\x1b[<{button};{col};{row}M").into_bytes(),
+            MouseProtocolEncoding::Default => {
+                vec![
+                    27,
+                    b'[',
+                    b'M',
+                    (button + 32) as u8,
+                    (col.min(223) + 32) as u8,
+                    (row.min(223) + 32) as u8,
+                ]
+            }
+            MouseProtocolEncoding::Utf8 => {
+                let mut bytes = vec![27, b'[', b'M', (button + 32) as u8];
+                for coordinate in [col, row] {
+                    if let Some(value) = char::from_u32(u32::from(coordinate) + 32) {
+                        bytes.extend_from_slice(value.encode_utf8(&mut [0; 4]).as_bytes());
+                    }
+                }
+                bytes
+            }
+        };
+        Some(event.repeat(usize::from(delta.unsigned_abs().div_ceil(3).min(24))))
+    }
+
+    pub(super) fn project(&mut self) -> Projection {
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
         let cursor =
             (!screen.hide_cursor() && screen.scrollback() == 0).then(|| screen.cursor_position());
-        let mut lines = Vec::with_capacity(rows as usize);
-        let mut styles = Vec::with_capacity(rows as usize);
+        self.cached_rows.truncate(usize::from(rows));
         for row in 0..rows {
-            let mut line = String::new();
-            let mut spans: Vec<MobileTerminalStyle> = Vec::new();
-            let mut utf16 = 0;
-            for col in 0..cols {
-                let Some(cell) = screen.cell(row, col) else {
-                    continue;
-                };
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                let contents = cell.contents();
-                let start = utf16;
-                for character in contents
-                    .chars()
-                    .filter(|ch| !ch.is_control() && !invisible(*ch))
-                {
-                    line.push(character);
-                    utf16 += character.len_utf16() as u32;
-                }
-                if start == utf16 {
-                    line.push(' ');
-                    utf16 += 1;
-                }
-                let at_cursor = cursor == Some((row, col))
-                    || (cell.is_wide() && cursor == Some((row, col + 1)));
-                let span = MobileTerminalStyle {
-                    start,
-                    end: utf16,
-                    foreground: rgb(cell.fgcolor()),
-                    background: rgb(cell.bgcolor()),
-                    bold: cell.bold(),
-                    italic: cell.italic(),
-                    underline: cell.underline(),
-                    inverse: cell.inverse() ^ at_cursor,
-                };
-                if let Some(previous) = spans.last_mut().filter(|previous| previous.matching(&span))
-                {
-                    previous.end = span.end;
-                } else {
-                    spans.push(span);
-                }
+            let row_cursor = cursor
+                .filter(|&(position, _)| position == row)
+                .map(|(_, col)| col);
+            let index = usize::from(row);
+            if self.cached_rows.get(index).is_some_and(|cached| {
+                cached.cursor == row_cursor
+                    && cached.cells.len() == usize::from(cols)
+                    && (0..cols)
+                        .zip(&cached.cells)
+                        .all(|(col, previous)| previous.raw.as_ref() == screen.cell(row, col))
+            }) {
+                continue;
             }
-            lines.push(line);
-            styles.push(spans);
+            let cached = project_row(screen, row, cols, row_cursor, self.cached_rows.get(index));
+            if let Some(previous) = self.cached_rows.get_mut(index) {
+                *previous = cached;
+            } else {
+                self.cached_rows.push(cached);
+            }
         }
         Projection {
-            lines,
-            styles,
+            rows: self
+                .cached_rows
+                .iter()
+                .map(|row| row.output.clone())
+                .collect(),
             application_cursor: screen.application_cursor(),
             scrollback: screen.scrollback() as u16,
         }
+    }
+}
+
+fn project_row(
+    screen: &vt100::Screen,
+    row: u16,
+    cols: u16,
+    cursor: Option<u16>,
+    previous: Option<&CachedRow>,
+) -> CachedRow {
+    let mut text = String::with_capacity(usize::from(cols));
+    let mut styles: Vec<MobileTerminalStyle> = Vec::new();
+    let mut cells = Vec::with_capacity(usize::from(cols));
+    let mut utf16 = 0;
+    for col in 0..cols {
+        let raw = screen.cell(row, col);
+        if let Some(cell) = raw.filter(|cell| !cell.is_wide_continuation()) {
+            let start = utf16;
+            if cell.has_contents() {
+                if let Some((cached, utf16_len)) =
+                    previous.and_then(|row| row.unchanged_text(usize::from(col), cell))
+                {
+                    text.push_str(cached);
+                    utf16 += utf16_len;
+                } else {
+                    for character in cell
+                        .contents()
+                        .chars()
+                        .filter(|ch| !ch.is_control() && !invisible(*ch))
+                    {
+                        text.push(character);
+                        utf16 += character.len_utf16() as u32;
+                    }
+                }
+            }
+            if start == utf16 {
+                text.push(' ');
+                utf16 += 1;
+            }
+            let at_cursor = cursor == Some(col) || (cell.is_wide() && cursor == Some(col + 1));
+            let span = MobileTerminalStyle {
+                start,
+                end: utf16,
+                foreground: rgb(cell.fgcolor()),
+                background: rgb(cell.bgcolor()),
+                bold: cell.bold(),
+                italic: cell.italic(),
+                underline: cell.underline(),
+                inverse: cell.inverse() ^ at_cursor,
+            };
+            if let Some(previous) = styles.last_mut().filter(|previous| previous.matching(&span)) {
+                previous.end = span.end;
+            } else {
+                styles.push(span);
+            }
+        }
+        cells.push(CachedCell {
+            raw: raw.cloned(),
+            byte_end: text.len() as u32,
+            utf16_end: utf16,
+        });
+    }
+    CachedRow {
+        cells,
+        cursor,
+        output: Arc::new(RowProjection { text, styles }),
     }
 }
 

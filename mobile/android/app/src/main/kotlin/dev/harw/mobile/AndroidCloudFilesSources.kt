@@ -182,7 +182,7 @@ internal class AndroidCloudFilesSources(
         dropLink(sourceId)
     }
     override suspend fun exports(sourceId: String) = useSource(sourceId) { link ->
-        link.source.listExports().map { CloudFileExport(it.id, it.label) }
+        link.source.listExports().map { CloudFileExport(it.id, it.label, it.absolutePath) }
     }
     override suspend fun directory(sourceId: String, exportId: String, directory: String?, hidden: Boolean, cursor: String?) =
         useSource(sourceId) { link ->

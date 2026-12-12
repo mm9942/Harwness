@@ -160,6 +160,71 @@ pub fn answer_json(answer: &AskUserAnswer) -> serde_json::Value {
     })
 }
 
+/// Checks a hosted reply against the questions recorded with the request.
+pub fn parse_hosted_answer(
+    arguments: &serde_json::Value,
+    reply: &str,
+) -> Result<AskUserAnswer, String> {
+    if reply.len() > 32 * 1024 {
+        return Err("The answer is too long".into());
+    }
+    let args: AskUserArgs = serde_json::from_value(arguments.clone())
+        .map_err(|_| "Invalid question arguments".to_owned())?;
+    validate(&args)?;
+    let answer: AskUserAnswer = serde_json::from_str(reply)
+        .map_err(|_| "Invalid answer format".to_owned())?;
+    if answer.answers.len() != args.questions.len() {
+        return Err("Answer each question".into());
+    }
+    for (question, answer) in args.questions.iter().zip(&answer.answers) {
+        let count = answer.selected.len() + usize::from(answer.other.is_some());
+        if answer.question != question.question
+            || count == 0
+            || (!question.multi_select && count != 1)
+            || answer.selected.iter().enumerate().any(|(i, label)| {
+                answer.selected[..i].contains(label)
+                    || !question.options.iter().any(|option| &option.label == label)
+            })
+        {
+            return Err("The answer contains an unavailable choice".into());
+        }
+        if let Some(other) = &answer.other {
+            check_text(other, MAX_OTHER_CHARS, false)
+                .map_err(|why| format!("Free-text answer {why}"))?;
+        }
+    }
+    Ok(answer)
+}
+
+/// Parks the hosted root turn on the existing durable interaction channel.
+#[derive(Debug)]
+pub struct HostedQuestionApproval;
+
+impl harw_extension_api::ApprovalHandler for HostedQuestionApproval {
+    fn review<'a>(
+        &'a self,
+        call: &'a harw_extension_api::ToolCall,
+    ) -> harw_extension_api::ExtFuture<'a, harw_extension_api::ApprovalDecision> {
+        use harw_extension_api::ApprovalDecision;
+        Box::pin(async move {
+            if call.name.as_str() != crate::ASK_USER_TOOL {
+                return ApprovalDecision::Allow;
+            }
+            let args = serde_json::from_value(call.arguments.clone())
+                .map_err(|error| error.to_string())
+                .and_then(|args| validate(&args));
+            match args {
+                Ok(()) => ApprovalDecision::AskUser(harw_types::ItemId::new()),
+                Err(detail) => ApprovalDecision::Deny(detail),
+            }
+        })
+    }
+
+    fn label(&self) -> &'static str {
+        "hosted-user-question"
+    }
+}
+
 /// Das Parameterschema von `ask_user`.
 #[must_use]
 pub fn parameter_schema() -> JsonSchema {

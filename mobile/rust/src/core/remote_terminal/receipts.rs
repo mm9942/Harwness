@@ -3,13 +3,20 @@
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::PathBuf,
+    os::fd::AsFd,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
 
+use harw_fsutil::{
+    OpenMode, ensure_owned_directory, open_beneath, open_dir_nofollow, read_dir_names, same_file_at,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{MobileTerminalError as Error, MobileTerminalReceipt, Result};
+
+const MAX_RECORD_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,7 +60,7 @@ impl Receipts {
     }
 
     fn save(&self, receipt: &MobileTerminalReceipt) -> Result<()> {
-        if !valid_id(&receipt.request_id) {
+        if !valid_id(&receipt.request_id) || receipt.node_id != self.scope.server {
             return Err(Error::Storage);
         }
         match fs::DirBuilder::new().mode(0o700).create(&self.directory) {
@@ -61,7 +68,7 @@ impl Receipts {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err(Error::Storage),
         }
-        self.check_dir()?;
+        let directory = self.open_directory().map_err(|_| Error::Storage)?;
         let parent = self.directory.parent().ok_or(Error::Storage)?;
         File::open(parent)
             .and_then(|dir| dir.sync_all())
@@ -71,6 +78,9 @@ impl Receipts {
             receipt: receipt.clone(),
         })
         .map_err(|_| Error::Storage)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(Error::Storage);
+        }
         let mut file =
             tempfile::NamedTempFile::new_in(&self.directory).map_err(|_| Error::Storage)?;
         file.as_file()
@@ -78,24 +88,28 @@ impl Receipts {
             .map_err(|_| Error::Storage)?;
         file.write_all(&bytes).map_err(|_| Error::Storage)?;
         file.as_file().sync_all().map_err(|_| Error::Storage)?;
-        file.persist_noclobber(self.directory.join(format!("{}.json", receipt.request_id)))
+        let name = format!("{}.json", receipt.request_id);
+        let written = file
+            .persist_noclobber(self.directory.join(&name))
             .map_err(|_| Error::Storage)?;
-        File::open(&self.directory)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| Error::Storage)
+        if !same_file_at(directory.as_fd(), Path::new(&name), &written)
+            .map_err(|_| Error::Storage)?
+        {
+            return Err(Error::Storage);
+        }
+        directory.sync_all().map_err(|_| Error::Storage)
     }
 
     pub(super) fn list(&self) -> Result<Vec<MobileTerminalReceipt>> {
-        let paths = match fs::read_dir(&self.directory) {
-            Ok(paths) => paths,
+        let directory = match self.open_directory() {
+            Ok(directory) => directory,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(_) => return Err(Error::Storage),
         };
-        self.check_dir()?;
+        let owner = directory.metadata().map_err(|_| Error::Storage)?.uid();
         let mut receipts = Vec::new();
-        for path in paths {
-            let path = path.map_err(|_| Error::Storage)?;
-            let name = path.file_name();
+        let mut unreadable = false;
+        for name in read_dir_names(directory.as_fd()).map_err(|_| Error::Storage)? {
             let Some(id) = name
                 .to_str()
                 .and_then(|name| name.strip_suffix(".json"))
@@ -103,40 +117,62 @@ impl Receipts {
             else {
                 continue;
             };
-            let metadata = fs::symlink_metadata(path.path()).map_err(|_| Error::Storage)?;
-            if !metadata.is_file()
-                || metadata.permissions().mode() & 0o777 != 0o600
-                || metadata.len() > 4096
-            {
-                return Err(Error::Storage);
-            }
-            let mut bytes = Vec::new();
-            File::open(path.path())
-                .map_err(|_| Error::Storage)?
-                .take(4097)
-                .read_to_end(&mut bytes)
-                .map_err(|_| Error::Storage)?;
-            if bytes.len() > 4096 {
-                return Err(Error::Storage);
-            }
-            let record: Record = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
-            if record.receipt.request_id != id {
-                return Err(Error::Storage);
-            }
-            if record.scope == self.scope {
-                receipts.push((metadata.modified().ok(), record.receipt));
+            match Self::read(&directory, Path::new(&name), id, owner) {
+                Ok((record, modified)) if record.scope == self.scope => {
+                    receipts.push((modified, record.receipt));
+                }
+                Ok(_) => {}
+                Err(_) => unreadable = true,
             }
         }
-        receipts.sort_by(|(a, _), (b, _)| b.cmp(a));
+        if unreadable && receipts.is_empty() {
+            return Err(Error::Storage);
+        }
+        receipts.sort_by(|(time_a, a), (time_b, b)| {
+            time_b
+                .cmp(time_a)
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
         Ok(receipts.into_iter().map(|(_, receipt)| receipt).collect())
     }
 
-    fn check_dir(&self) -> Result<()> {
-        let metadata = fs::symlink_metadata(&self.directory).map_err(|_| Error::Storage)?;
-        if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
+    fn open_directory(&self) -> std::io::Result<File> {
+        let directory = File::from(open_dir_nofollow(&self.directory)?);
+        ensure_owned_directory(&directory)?;
+        if directory.metadata()?.permissions().mode() & 0o777 != 0o700 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(directory)
+    }
+
+    fn read(
+        directory: &File,
+        name: &Path,
+        id: &str,
+        owner: u32,
+    ) -> Result<(Record, Option<SystemTime>)> {
+        let file = open_beneath(directory.as_fd(), name, OpenMode::read_only())
+            .map_err(|_| Error::Storage)?;
+        let metadata = file.metadata().map_err(|_| Error::Storage)?;
+        if !metadata.is_file()
+            || metadata.uid() != owner
+            || metadata.permissions().mode() & 0o777 != 0o600
+            || metadata.len() > MAX_RECORD_BYTES
+        {
             return Err(Error::Storage);
         }
-        Ok(())
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Storage)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(Error::Storage);
+        }
+        let record: Record = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
+        if record.receipt.request_id != id || record.receipt.node_id != record.scope.server {
+            return Err(Error::Storage);
+        }
+        Ok((record, metadata.modified().ok()))
     }
 }
 
@@ -200,5 +236,37 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn remote_terminal_receipt_listing_keeps_valid_rows_beside_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Receipts::new(
+            dir.path().into(),
+            Scope {
+                server: "server".into(),
+                server_pin: "original".into(),
+                caller: "phone".into(),
+                caller_pin: "phone-pin".into(),
+            },
+        )
+        .unwrap();
+        let receipt = MobileTerminalReceipt {
+            request_id: "01".repeat(16),
+            node_id: "server".into(),
+            profile: "ops".into(),
+            account: "nonroot".into(),
+            rows: 24,
+            cols: 80,
+        };
+        store.save(&receipt).unwrap();
+        let valid = store.directory.join(format!("{}.json", receipt.request_id));
+        let broken = store.directory.join(format!("{}.json", "02".repeat(16)));
+        fs::write(&broken, b"{").unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert_eq!(store.list().unwrap(), vec![receipt]);
+        fs::remove_file(valid).unwrap();
+        assert_eq!(store.list(), Err(Error::Storage));
     }
 }

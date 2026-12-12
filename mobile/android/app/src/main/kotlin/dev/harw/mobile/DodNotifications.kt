@@ -4,13 +4,19 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.MobileDodFeedRequest
 import uniffi.harw_mobile_ffi.MobileDodInbox
 import uniffi.harw_mobile_ffi.MobileDodJournalCursor
@@ -19,22 +25,59 @@ import uniffi.harw_mobile_ffi.MobileDodQuery
 private const val AlertScheme = "harw-alert"
 private const val DodTagPrefix = "dod-alert:"
 
-internal fun dodAlertScope(state: WorkspaceState): DodAlertScope? {
-    if (!state.online || state.local || state.setupPending || state.forgetRequired || state.forgetting) return null
+private fun dodSourceScope(state: WorkspaceState): DodSourceScope? {
+    if (state.local || state.setupPending || state.forgetRequired || state.forgetting) return null
     val profile = if (state.workerProfile) state.sessionSourceKey() else state.profile?.dodSourceKey()
     if (profile == null) return null
     val device = state.deviceNodeId ?: return null
-    val generation = state.generation ?: return null
-    val link = state.dodLinkGeneration ?: return null
-    return DodAlertScope(DodSourceScope(profile, device), generation, link)
+    return DodSourceScope(profile, device)
 }
 
-/** Live-only delivery over the auxiliary DoD stream of the existing Cloud connection. */
+internal fun dodAlertScope(state: WorkspaceState): DodAlertScope? {
+    if (!state.online) return null
+    val source = dodSourceScope(state) ?: return null
+    val generation = state.generation ?: return null
+    val link = state.dodLinkGeneration ?: return null
+    return DodAlertScope(source, generation, link)
+}
+
+private fun dodCheckpointScope(state: WorkspaceState): DodCheckpointScope? {
+    val profileId = state.profileCatalog.activeId ?: return null
+    return DodCheckpointScope(profileId, dodSourceScope(state) ?: return null)
+}
+
+internal data class DodPendingQuestions(val scope: DodAlertScope, val count: UInt)
+
+private val pendingQuestions = MutableStateFlow<DodPendingQuestions?>(null)
+internal val dodPendingQuestions = pendingQuestions.asStateFlow()
+
+private data class DodAlertSubscription(
+    val live: DodAlertScope?, val checkpoint: DodCheckpointScope?, val revoked: Boolean,
+)
+
+/** Connected delivery with bounded replay from a previously verified local position. */
 internal suspend fun observeDodAlerts(service: Service, connection: HarwConnection, manager: NotificationManager) {
     val notifications = DodNotificationRenderer(service, manager)
+    val store = DeviceStore(service.applicationContext)
     notifications.install(dodAlertScope(connection.state.value))
-    connection.state.map(::dodAlertScope).distinctUntilChanged().collectLatest { scope ->
-        if (scope != null) DodAlertObservation(connection, notifications, scope).run()
+    connection.state.map { state ->
+        DodAlertSubscription(dodAlertScope(state), dodCheckpointScope(state), state.phase == ConnectionPhase.REVOKED)
+    }.distinctUntilChanged().collectLatest { subscription ->
+        val checkpoint = subscription.checkpoint
+        if (subscription.revoked && checkpoint != null) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    store.writeDodCheckpoint(checkpoint, null) {
+                        connection.state.value.let { it.phase == ConnectionPhase.REVOKED && dodCheckpointScope(it) == checkpoint }
+                    }
+                }
+            }
+        }
+        val live = subscription.live ?: return@collectLatest
+        val saved = checkpoint?.let {
+            withContext(Dispatchers.IO) { runCatching { store.readDodCheckpoint(it) }.getOrNull() }
+        }
+        DodAlertObservation(connection, notifications, live, store, checkpoint, saved).run()
     }
 }
 
@@ -42,10 +85,13 @@ private class DodAlertObservation(
     private val connection: HarwConnection,
     private val notifications: DodNotificationRenderer,
     private val scope: DodAlertScope,
+    private val store: DeviceStore,
+    private val checkpointScope: DodCheckpointScope?,
+    private var saved: DodReconnectCheckpoint?,
 ) {
-    private val findings = DodAlertTracker()
+    private var findings = DodAlertTracker(saved?.finding)
     private val questions = DodQuestionTracker()
-    private val journal = DodJournalTracker()
+    private var journal = DodJournalTracker(saved?.journal)
     private var ownerCurrent: Boolean? = null
 
     suspend fun run() {
@@ -58,10 +104,27 @@ private class DodAlertObservation(
             }
         } finally {
             notifications.cancelAll(scope)
+            clearPendingQuestions()
         }
     }
 
-    private fun current() = dodAlertScope(connection.state.value) == scope
+    private fun current() = connection.state.value.let {
+        dodAlertScope(it) == scope && dodCheckpointScope(it) == checkpointScope
+    }
+
+    private fun clearPendingQuestions() {
+        val previous = pendingQuestions.value
+        if (previous?.scope == scope) pendingQuestions.compareAndSet(previous, null)
+    }
+
+    private suspend fun persistCheckpoint(checkpoint: DodReconnectCheckpoint?) {
+        val key = checkpointScope ?: return
+        if (checkpoint == saved || !current()) return
+        val written = withContext(Dispatchers.IO) {
+            runCatching { store.writeDodCheckpoint(key, checkpoint, ::current) }.getOrDefault(false)
+        }
+        if (written) saved = checkpoint
+    }
 
     private suspend fun poll(): Boolean {
         val replay = if (findings.established) MobileDodFeedRequest(findings.cursor) else null
@@ -80,17 +143,27 @@ private class DodAlertObservation(
             is DodReadResult.Ready -> {
                 val update = if (result.value.feedSupported) findings.update(dodAlertFrame(result.value.snapshot))
                 else {
+                    findings = DodAlertTracker()
                     notifications.cancel(scope, DodNotificationKind.High)
                     notifications.cancel(scope, DodNotificationKind.Coverage)
                     DodAlertUpdate(emptySet())
                 }
                 postFindings(update)
                 val hasMore = updateInbox(result.value.snapshot.inbox)
+                // This checkpoint records an authenticated observation, not Android delivery.
+                // A crash between posting and saving can re-observe the same page.
+                val checkpoint = DodReconnectCheckpoint(findings.checkpoint, journal.cursor)
+                    .takeIf { it.finding != null || it.journal != null }
+                persistCheckpoint(checkpoint)
                 hasMore || update.more
             }
             DodReadResult.Unsupported -> {
                 notifications.cancelAll(scope)
+                clearPendingQuestions()
                 questions.invalidateDelivery()
+                findings = DodAlertTracker()
+                journal = DodJournalTracker()
+                persistCheckpoint(null)
                 false
             }
             DodReadResult.Busy -> false
@@ -116,6 +189,11 @@ private class DodAlertObservation(
 
     private fun updateInbox(inbox: MobileDodInbox?, authoritative: Boolean = true): Boolean {
         val update = journal.update(inbox?.journalFrame())
+        if (inbox?.sourceCurrent == true && current()) {
+            pendingQuestions.value = DodPendingQuestions(scope, inbox.pendingTotal)
+        } else {
+            clearPendingQuestions()
+        }
         val sourceRecovered = ownerCurrent == false && inbox?.sourceCurrent == true
         val sourceLost = when (inbox?.sourceCurrent) {
             false -> ownerCurrent != false
@@ -176,6 +254,25 @@ private enum class DodNotificationKind(
         "Harw dispatcher coverage", "Dispatcher coverage changed. Check DoD."),
 }
 
+internal sealed interface DodNotificationMute {
+    data object App : DodNotificationMute
+    data class Channels(val count: Int) : DodNotificationMute
+}
+
+/** Reads Android's delivery settings without creating channels or requesting permission. */
+internal fun readDodNotificationMute(context: Context): DodNotificationMute? {
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return null
+    if (!manager.areNotificationsEnabled()) return DodNotificationMute.App
+    val muted = DodNotificationKind.entries.count { manager.blocks(it) }
+    return if (muted > 0) DodNotificationMute.Channels(muted) else null
+}
+
+private fun NotificationManager.blocks(kind: DodNotificationKind): Boolean {
+    val channel = getNotificationChannel(kind.channel) ?: return false
+    return channel.importance == NotificationManager.IMPORTANCE_NONE ||
+        channel.group?.let { getNotificationChannelGroup(it)?.isBlocked } == true
+}
+
 private class DodNotificationRenderer(private val service: Service, private val manager: NotificationManager) {
     fun install(scope: DodAlertScope?) {
         for (kind in DodNotificationKind.entries) {
@@ -194,8 +291,7 @@ private class DodNotificationRenderer(private val service: Service, private val 
     }
 
     fun post(scope: DodAlertScope, kind: DodNotificationKind, message: String = kind.message): Boolean {
-        if (!manager.areNotificationsEnabled() ||
-            manager.getNotificationChannel(kind.channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+        if (!manager.areNotificationsEnabled() || manager.blocks(kind)) return false
         return runCatching {
             val notification = NotificationCompat.Builder(service, kind.channel)
                 .setSmallIcon(R.drawable.ic_harw_notification)

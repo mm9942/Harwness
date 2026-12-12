@@ -52,7 +52,7 @@ import uniffi.harw_mobile_ffi.ManageConfigEntry
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.setLocalImageConcurrency
 
-internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics, Vpn, Fleet }
+internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics, Vpn, Fleet, Terminal }
 
 /** Eltern-Route fuer Zurueck; `null` = Einstellungen schliessen. */
 internal fun settingsParent(route: SettingsRoute): SettingsRoute? = when (route) {
@@ -60,7 +60,7 @@ internal fun settingsParent(route: SettingsRoute): SettingsRoute? = when (route)
     SettingsRoute.Connection, SettingsRoute.Models, SettingsRoute.Commands,
     SettingsRoute.Providers, SettingsRoute.Agents, SettingsRoute.Jobs, SettingsRoute.LocalModels,
     SettingsRoute.Files, SettingsRoute.Termux, SettingsRoute.Uias, SettingsRoute.Knowledge,
-    SettingsRoute.PinBiometrics, SettingsRoute.Vpn, SettingsRoute.Fleet -> SettingsRoute.Hub
+    SettingsRoute.PinBiometrics, SettingsRoute.Vpn, SettingsRoute.Fleet, SettingsRoute.Terminal -> SettingsRoute.Hub
 }
 
 internal const val UI_PREFS = "harw_ui"
@@ -294,6 +294,9 @@ internal fun SettingsHub(
                 }
                 HubRow(stringResource(R.string.settings_hub_knowledge), stringResource(R.string.settings_hub_knowledge_detail), null) {
                     onOpen(SettingsRoute.Knowledge)
+                }
+                HubRow(stringResource(R.string.remote_terminal_title), stringResource(R.string.terminal_volume_settings), null) {
+                    onOpen(SettingsRoute.Terminal)
                 }
                 HubRow("Termux", stringResource(R.string.settings_hub_termux_detail), null) { onOpen(SettingsRoute.Termux) }
             }

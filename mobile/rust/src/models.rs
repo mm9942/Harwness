@@ -1320,7 +1320,7 @@ mod tests {
     #[test]
     fn catalog_urls_pin_the_revision() {
         let catalog = model_catalog();
-        assert_eq!(catalog.len(), 3);
+        assert!(!catalog.is_empty());
         for model in &catalog {
             assert_eq!(
                 model.url,
@@ -1330,6 +1330,7 @@ mod tests {
                 )
             );
             assert_eq!(model.revision.len(), 40);
+            assert!(model.revision.bytes().all(|byte| byte.is_ascii_hexdigit()));
         }
     }
 

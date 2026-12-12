@@ -14,6 +14,8 @@
     <string name="directory_cloud_library">Biblioteca en la nube</string>
     <string name="directory_on_gateway">En esta puerta de enlace</string>
     <string name="directory_new_session">Nueva sesión</string>
+    <string name="home_quick_actions">Menú</string>
+    <string name="home_collapse_menu">Contraer menú</string>
     <string name="directory_new_chat">Nuevo chat</string>
     <string name="directory_project">Proyecto</string>
     <string name="directory_topic_project">Sin proyecto seleccionado · crear uno según el tema</string>

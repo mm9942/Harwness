@@ -260,6 +260,12 @@ impl Surface {
                 self.parser.set_size(size.rows, size.cols);
                 *pending = None;
             }
+            TerminalEvent::ResizeRefused(_) => {
+                if !matches!(pending.take(), Some(Pending::Resize)) {
+                    return Err("unexpected terminal resize refusal".into());
+                }
+                self.notice = "Remote PTY kept its previous size · F12 Detach".into();
+            }
             TerminalEvent::Detached(snapshot) | TerminalEvent::State(snapshot) => {
                 return Ok(Some(TerminalViewOutcome {
                     snapshot,

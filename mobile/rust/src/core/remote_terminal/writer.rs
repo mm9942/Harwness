@@ -2,14 +2,16 @@
 
 pub(super) struct WriterGate {
     writer: Option<u64>,
+    replay_through: u64,
     sequence: u64,
     focus: Option<(u64, bool)>,
 }
 
 impl WriterGate {
-    pub(super) fn new(epoch: u64) -> Self {
+    pub(super) fn new(epoch: u64, replay_through: u64) -> Self {
         Self {
             writer: (epoch != 0).then_some(epoch),
+            replay_through,
             sequence: 0,
             focus: None,
         }
@@ -24,8 +26,15 @@ impl WriterGate {
         Some(self.sequence)
     }
 
-    pub(super) fn displayed(&mut self, lease: u64, epoch: u64) -> bool {
-        if self.writer != Some(epoch) || !self.focus.is_some_and(|(current, _)| current == lease) {
+    pub(super) fn replay_through(&self) -> u64 {
+        self.replay_through
+    }
+
+    pub(super) fn displayed(&mut self, lease: u64, epoch: u64, output_end: u64) -> bool {
+        if self.writer != Some(epoch)
+            || output_end < self.replay_through
+            || !self.focus.is_some_and(|(current, _)| current == lease)
+        {
             return false;
         }
         self.focus = Some((lease, true));

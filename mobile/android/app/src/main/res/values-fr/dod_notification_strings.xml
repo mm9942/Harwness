@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_notifications_app_muted">Les notifications Android pour Harw sont désactivées. Consultez les alertes et demandes de sécurité dans DoD.</string>
+    <plurals name="dod_notifications_channels_muted">
+        <item quantity="one">%d canal de notification DoD est désactivé. Consultez les alertes correspondantes dans DoD.</item>
+        <item quantity="other">%d canaux de notification DoD sont désactivés. Consultez les alertes correspondantes dans DoD.</item>
+    </plurals>
+</resources>

@@ -9,6 +9,30 @@ pub const TERMINAL_FEATURE: &str = "terminal_v1";
 pub const TERMINAL_WS_PATH: &str = "/v1/terminal-ws";
 /// Dedicated RFC 6455 subprotocol.
 pub const TERMINAL_WS_SUBPROTOCOL: &str = "harw.terminal.v1";
+/// Single upgrade offer, ordered by the client's supported versions.
+pub const TERMINAL_WS_OFFER: &str = "harw.terminal.v2, harw.terminal.v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalVersion {
+    V1,
+    V2,
+}
+
+impl TerminalVersion {
+    pub const fn subprotocol(self) -> &'static str {
+        match self {
+            Self::V1 => TERMINAL_WS_SUBPROTOCOL,
+            Self::V2 => "harw.terminal.v2",
+        }
+    }
+
+    pub const fn feature(self) -> &'static str {
+        match self {
+            Self::V1 => TERMINAL_FEATURE,
+            Self::V2 => "terminal_v2",
+        }
+    }
+}
 /// Text control envelope bound, applied before JSON decoding.
 pub const MAX_TERMINAL_CONTROL_BYTES: usize = 4096;
 /// Binary envelope bound, including the big-endian byte offset.
@@ -228,6 +252,11 @@ pub enum TerminalServerControl {
     },
     Resized {
         size: TerminalSize,
+    },
+    /// v2 only. The exact attached PTY still has the last confirmed grid.
+    ResizeRefused {
+        requested: TerminalSize,
+        unchanged: TerminalSize,
     },
     Detached {
         session: TerminalSnapshot,

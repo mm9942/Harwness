@@ -170,6 +170,17 @@ impl Cgroups {
         self.state.check_path()
     }
 
+    pub(super) fn activity_file(&self, id: &str) -> io::Result<OwnedFd> {
+        self.check_state_path()?;
+        let record = self.state.get::<OwnedRecord>(id)?
+            .filter(|record| record.boot == self.boot && record.scope == self.scope
+                && record.leaf.is_some() && !record.complete && !record.leaf_empty)
+            .ok_or_else(|| io::Error::other("terminal cgroup unavailable"))?;
+        let group = verify_cgroup(&self.root, &group_name(id), &record, true)?
+            .ok_or_else(|| io::Error::other("terminal cgroup unavailable"))?;
+        open_control(&group, "cpu.stat", OFlags::RDONLY)
+    }
+
     pub(super) fn check_available(&self) -> io::Result<()> {
         self.check_state_path()?;
         if self.scope == ExecutionScope::OwnerHost {

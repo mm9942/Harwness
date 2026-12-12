@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::Duration;
 
+use harw_mobile_core::ApprovalRequestIdentity;
 use harw_node_transport::{LocalNode, NodeBody, empty_body};
 use harw_protocol::session_wire::{
     ApprovalRespondParams, ArchiveParams, AttachParams, ClientCaps, CreateInParams, CreateParams,
@@ -16,7 +17,7 @@ use harw_session_remote::{BackoffPolicy, ConnectOptions, RemoteError};
 use harw_types::{ApprovalId, SessionId, TurnId};
 use http::Method;
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -79,6 +80,27 @@ pub struct MobileCore {
     shared: Arc<Shared>,
     local: LocalNode,
     enrollment: DeviceEnrollment,
+}
+
+/// Single-use decision bound to the exact request and attachment displayed before authentication.
+#[derive(uniffi::Object)]
+pub struct MobileApprovalAuthorization {
+    pending: Mutex<Option<PinnedApproval>>,
+}
+
+struct PinnedApproval {
+    session_id: SessionId,
+    approval_id: ApprovalId,
+    decision: ApprovalDecision,
+    reply: Option<String>,
+    source: PinnedApprovalSource,
+}
+
+struct PinnedApprovalSource {
+    link: Weak<Link>,
+    profile_epoch: u64,
+    visit: Arc<CancellationToken>,
+    request: ApprovalRequestIdentity,
 }
 
 #[cfg(all(unix, feature = "fleet-hub-publisher"))]
@@ -319,6 +341,21 @@ struct Link {
 }
 
 impl Link {
+    async fn approval_request<T>(
+        &self,
+        request: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, MobileError> {
+        match self.request_with_policy(REQUEST_TIMEOUT, request, false, Some(unconfirmed_approval())).await {
+            Err(MobileError::Revoked) if !self.stop.is_cancelled() => Err(MobileError::Denied {
+                detail: "The host revoked access to this approval.".into(),
+            }),
+            Err(MobileError::Disconnected | MobileError::Transport { .. }) => {
+                Err(unconfirmed_approval())
+            }
+            result => result,
+        }
+    }
+
     async fn request<T>(
         &self,
         request: impl Future<Output = Result<T, PortError>>,
@@ -340,6 +377,16 @@ impl Link {
         request: impl Future<Output = Result<T, PortError>>,
         revoke_link: bool,
     ) -> Result<T, MobileError> {
+        self.request_with_policy(timeout, request, revoke_link, None).await
+    }
+
+    async fn request_with_policy<T>(
+        &self,
+        timeout: Duration,
+        request: impl Future<Output = Result<T, PortError>>,
+        revoke_link: bool,
+        on_timeout: Option<MobileError>,
+    ) -> Result<T, MobileError> {
         let outcome = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(MobileError::Disconnected),
@@ -348,7 +395,10 @@ impl Link {
         let error = match outcome {
             Ok(Ok(value)) => return Ok(value),
             Ok(Err(error)) => error,
-            Err(_) => PortError::Transport("Server did not answer in time".into()),
+            Err(_) => match on_timeout {
+                Some(error) => return Err(error),
+                None => PortError::Transport("Server did not answer in time".into()),
+            },
         };
         match &error {
             PortError::Transport(detail) if revoked_close(detail) => {
@@ -1555,53 +1605,84 @@ impl MobileCore {
         approval_id: String,
         decision: ApprovalDecision,
     ) -> Result<ApprovalReceipt, MobileError> {
-        let id = parse_session_id(session_id)?;
-        let approval = ApprovalId::try_from_str(approval_id)
-            .map_err(|_| session_error("Invalid approval ID"))?;
-        let shared = Arc::clone(&self.shared);
-        self.run(async move {
-            let decision = decision.into();
-            let link = {
-                let mut state = shared.state();
-                let link = state.active()?;
-                state
-                    .session_mut(&id)?
-                    .begin_decision(&approval, decision)?;
-                shared.notifier.session(id.as_str());
-                link
-            };
-            let result = link
-                .request(link.backend.port().respond(ApprovalRespondParams {
-                    request_id: approval.clone(),
-                    decision,
-                    reason: None,
-                }))
-                .await;
-            {
-                let mut state = shared.state();
-                if state.same_link(&link)
-                    && let Ok(session) = state.session_mut(&id)
-                {
-                    let remove = matches!(
-                        result,
-                        Ok(RespondResult::Resolved
-                            | RespondResult::AlreadyResolved { .. }
-                            | RespondResult::Expired)
-                    );
-                    session.finish_decision(&approval, remove);
-                    shared.notifier.session(id.as_str());
-                }
-            }
-            let (outcome, detail) = match result? {
-                RespondResult::Resolved => (ApprovalOutcome::Resolved, None),
-                RespondResult::AlreadyResolved { by } => {
-                    (ApprovalOutcome::AlreadyResolved, Some(by))
-                }
-                RespondResult::Expired => (ApprovalOutcome::Expired, None),
-                RespondResult::Denied { reason } => (ApprovalOutcome::Denied, Some(reason)),
-            };
-            Ok(ApprovalReceipt { outcome, detail })
-        })
+        self.respond_to_approval(
+            parse_session_id(session_id)?,
+            parse_approval_id(approval_id)?,
+            decision,
+            None,
+            None,
+        )
+    }
+
+    /// Answer the exact question displayed on this attached session visit.
+    pub fn answer_question(
+        &self,
+        session_id: String,
+        approval_id: String,
+        reply: String,
+        approval_visit: String,
+    ) -> Result<ApprovalReceipt, MobileError> {
+        let authorization = self.pin_approval_authorization_for_visit(
+            session_id,
+            approval_id,
+            ApprovalDecision::Approved,
+            Some(reply),
+            approval_visit,
+        )?;
+        self.respond_pinned_approval(authorization)
+    }
+
+    /// Retain the displayed approval and its attachment during platform authentication.
+    pub fn pin_approval_authorization_for_visit(
+        &self,
+        session_id: String,
+        approval_id: String,
+        decision: ApprovalDecision,
+        reply: Option<String>,
+        approval_visit: String,
+    ) -> Result<Arc<MobileApprovalAuthorization>, MobileError> {
+        if reply.as_ref().is_some_and(|text| text.len() > 32 * 1024) {
+            return Err(MobileError::Denied { detail: "The response is too long.".into() });
+        }
+        let session_id = parse_session_id(session_id)?;
+        let approval_id = parse_approval_id(approval_id)?;
+        let state = self.shared.state();
+        let link = state.active()?;
+        let session = state.session(&session_id)?;
+        let visit = session.pin_approval_visit(
+            &approval_id,
+            decision.into(),
+            reply.is_some(),
+            &approval_visit,
+        )?;
+        let request = approval_identity(session, &approval_id)?;
+        Ok(Arc::new(MobileApprovalAuthorization {
+            pending: Mutex::new(Some(PinnedApproval {
+                session_id,
+                approval_id,
+                decision,
+                reply,
+                source: PinnedApprovalSource {
+                    link: Arc::downgrade(&link),
+                    profile_epoch: state.profile_epoch,
+                    visit,
+                    request,
+                },
+            })),
+        }))
+    }
+
+    /// Consume one authorization. An ambiguous reply requires a fresh review.
+    pub fn respond_pinned_approval(
+        &self,
+        authorization: Arc<MobileApprovalAuthorization>,
+    ) -> Result<ApprovalReceipt, MobileError> {
+        let pending = authorization.pending.lock()
+            .map_err(|_| internal("Approval authorization unavailable"))?
+            .take().ok_or_else(|| session_error("Select the approval again before responding"))?;
+        self.respond_to_approval(
+            pending.session_id, pending.approval_id, pending.decision, pending.reply, Some(pending.source),
+        )
     }
 
     /// Registers the platform shell and file access used by the on-device agent's device
@@ -1755,6 +1836,82 @@ impl Drop for MobileCore {
 }
 
 impl MobileCore {
+    fn respond_to_approval(
+        &self,
+        id: SessionId,
+        approval: ApprovalId,
+        decision: ApprovalDecision,
+        reason: Option<String>,
+        pinned: Option<PinnedApprovalSource>,
+    ) -> Result<ApprovalReceipt, MobileError> {
+        let shared = Arc::clone(&self.shared);
+        self.run(async move {
+            let decision = decision.into();
+            let (link, visit, request_identity, attempt, profile_epoch) = {
+                let mut state = shared.state();
+                let link = state.active()?;
+                let session = state.session(&id)?;
+                let visit = session.approval_visit().clone();
+                let request = session.approval_request(&approval).ok_or_else(approval_unavailable)?;
+                let request_identity = ApprovalRequestIdentity::from_request(request)
+                    .ok_or_else(approval_unavailable)?;
+                if pinned.as_ref().is_some_and(|source| {
+                    source.profile_epoch != state.profile_epoch
+                        || !Weak::ptr_eq(&source.link, &Arc::downgrade(&link))
+                        || !Arc::ptr_eq(&source.visit, &visit)
+                        || request_identity != source.request
+                }) || (pinned.is_none() && request.kind.question_arguments().is_some()) {
+                    return Err(MobileError::Denied {
+                        detail: "Select the approval on its current attachment before responding.".into(),
+                    });
+                }
+                let attempt = state.session_mut(&id)?.begin_decision(&approval, decision, reason.is_some())?;
+                shared.notifier.session(id.as_str());
+                (link, visit, request_identity, attempt, state.profile_epoch)
+            };
+            let result = tokio::select! {
+                biased;
+                () = visit.cancelled() => Err(unconfirmed_approval()),
+                reply = link.approval_request(link.backend.port().respond(ApprovalRespondParams {
+                    request_id: approval.clone(),
+                    decision,
+                    reason,
+                })) => reply,
+            };
+            {
+                let mut state = shared.state();
+                let same_visit = state.same_link(&link);
+                if state.profile_epoch == profile_epoch
+                    && state.active().is_ok_and(|active| active.backend.host_epoch() == link.backend.host_epoch())
+                    && let Ok(session) = state.session_mut(&id)
+                {
+                    let same_visit = same_visit && Arc::ptr_eq(&visit, session.approval_visit());
+                    if same_visit {
+                        session.release_decision(&approval, &attempt);
+                    }
+                    let terminal = matches!(&result, Ok(RespondResult::Resolved
+                        | RespondResult::AlreadyResolved { .. } | RespondResult::Expired));
+                    let ambiguous = matches!(&result, Err(MobileError::Ambiguous { .. }));
+                    if terminal {
+                        session.reconcile_confirmed_approval(&id, request_identity);
+                    } else if ambiguous {
+                        session.reconcile_uncertain_approval(&id, &request_identity);
+                    }
+                    if same_visit || terminal || ambiguous {
+                        shared.notifier.session(id.as_str());
+                    }
+                }
+            }
+            let (outcome, detail) = match result? {
+                RespondResult::Resolved => (ApprovalOutcome::Resolved, None),
+                RespondResult::AlreadyResolved { by } => (ApprovalOutcome::AlreadyResolved, Some(by)),
+                RespondResult::Expired => (ApprovalOutcome::Expired, None),
+                RespondResult::Denied { reason } => (ApprovalOutcome::Denied, Some(reason)),
+            };
+            Ok(ApprovalReceipt { outcome, detail })
+        })
+    }
+
     fn replace_route_consent(&self, consent: Option<(ValidatedProfile, RoutePreference)>) {
         let mut state = self.shared.state();
         let prior = state.active_preference();
@@ -2610,14 +2767,16 @@ fn start_attachment(
     shared.notifier.session(id.as_str());
     let from = session.resume(link.backend.host_epoch());
     let stop = link.stop.child_token();
+    let refresh = Arc::new(Notify::new());
     let task = tokio::spawn(drive_attachment(
         Arc::clone(shared),
         id,
         link,
         stop.clone(),
+        refresh.clone(),
         from,
     ));
-    session.worker = Some(SessionWorker { stop, task });
+    session.worker = Some(SessionWorker { stop, task, refresh });
 }
 
 #[derive(Default)]
@@ -2642,6 +2801,7 @@ async fn drive_attachment(
     id: SessionId,
     link: Arc<Link>,
     stop: CancellationToken,
+    refresh: Arc<Notify>,
     mut from: Option<Cursor>,
 ) {
     let worker = tokio::task::id();
@@ -2697,33 +2857,39 @@ async fn drive_attachment(
         let mut attachment_lifetime = shared.diagnostics.begin_attachment();
         let mut diagnostic_cursor = ack.head;
         let (next_from, refreshed) = loop {
-            let envelope = match stop.run_until_cancelled(source.next()).await {
-                Some(Ok(Some(envelope))) => envelope,
-                Some(Err(PortError::Transport(detail))) if revoked_close(&detail) => {
+            let frame = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = refresh.notified() => break (None, true),
+                frame = source.next() => frame,
+            };
+            let envelope = match frame {
+                Ok(Some(envelope)) => envelope,
+                Err(PortError::Transport(detail)) if revoked_close(&detail) => {
                     if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::Revoked); }
                     link.fail(LinkIssue::revoked());
                     return;
                 }
-                Some(Err(PortError::Transport(detail))) => {
+                Err(PortError::Transport(detail)) => {
                     if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::ConnectionError); }
                     link.fail(LinkIssue::transport(detail));
                     return;
                 }
-                Some(Err(PortError::Revoked)) => {
+                Err(PortError::Revoked) => {
                     if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::Revoked); }
                     link.fail(LinkIssue::revoked());
                     return;
                 }
-                Some(Err(PortError::Protocol(detail))) => {
+                Err(PortError::Protocol(detail)) => {
                     if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::ProtocolError); }
                     link.fail(LinkIssue::protocol(detail));
                     return;
                 }
-                Some(Err(error)) => {
+                Err(error) => {
                     end_attachment(&shared, &id, &link, worker, &error.to_string());
                     return;
                 }
-                Some(Ok(None)) => {
+                Ok(None) => {
                     if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::EndOfStream); }
                     drop(attachment_lifetime.take());
                     // A frame source can end while the base connection is healthy.
@@ -2766,7 +2932,6 @@ async fn drive_attachment(
                     from = resume;
                     continue 'attach;
                 }
-                None => return,
             };
             if envelope.session_id != id {
                 end_attachment(
@@ -3155,6 +3320,25 @@ fn validate_submission_parts(text: &str, id: &str, attached: bool) -> Result<(),
 
 fn parse_session_id(id: String) -> Result<SessionId, MobileError> {
     SessionId::try_from_str(id).map_err(|_| session_error("Invalid session ID"))
+}
+
+fn parse_approval_id(id: String) -> Result<ApprovalId, MobileError> {
+    ApprovalId::try_from_str(id).map_err(|_| session_error("Invalid approval ID"))
+}
+
+fn approval_identity(session: &SessionState, id: &ApprovalId) -> Result<ApprovalRequestIdentity, MobileError> {
+    session.approval_request(id).and_then(ApprovalRequestIdentity::from_request)
+        .ok_or_else(approval_unavailable)
+}
+
+fn approval_unavailable() -> MobileError {
+    MobileError::Denied { detail: "Approval is no longer pending or the decision is unavailable".into() }
+}
+
+fn unconfirmed_approval() -> MobileError {
+    MobileError::Ambiguous {
+        detail: "The decision was not confirmed. Check this request before trying again.".into(),
+    }
 }
 
 fn internal(detail: impl Into<String>) -> MobileError {

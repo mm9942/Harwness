@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use harw_protocol::ApprovalRequest;
-use harw_types::{ApprovalActor, ApprovalId, ReviewDecision, SessionId};
+use harw_types::{APPROVAL_TIMEOUT_REASON, ApprovalActor, ApprovalId, ReviewDecision, SessionId};
 
 use crate::error::HostError;
 use crate::identity::actor_label;
@@ -22,10 +22,25 @@ pub enum ResolveOutcome {
     NotFound,
 }
 
+/// Displayable requests recovered from a session's approval store.
+#[derive(Default)]
+pub struct ApprovalReplay {
+    pub requests: Vec<ApprovalRequest>,
+    pub incomplete: bool,
+}
+
 /// Durable approval state as the host needs it.
 pub trait ApprovalBackend: Send + Sync {
-    /// Pending requests of one session (sent as frames on attach).
+    /// Strict read of the pending requests of one session.
     fn pending(&self, session: &SessionId) -> Result<Vec<ApprovalRequest>, HostError>;
+
+    /// Read the requests that can be shown when attaching a session.
+    fn pending_for_attachment(&self, session: &SessionId) -> Result<ApprovalReplay, HostError> {
+        Ok(ApprovalReplay {
+            requests: self.pending(session)?,
+            incomplete: false,
+        })
+    }
 
     /// Session a request belongs to, if the request exists.
     fn session_of(&self, request: &ApprovalId) -> Result<Option<SessionId>, HostError>;
@@ -39,6 +54,17 @@ pub trait ApprovalBackend: Send + Sync {
         actor: &ApprovalActor,
         now: jiff::Timestamp,
     ) -> Result<ResolveOutcome, HostError>;
+
+    /// Record a timeout on the exact parked request. A true result means
+    /// a host timeout was persisted. A user decision cannot be overwritten.
+    fn expire(
+        &self,
+        _session: &SessionId,
+        _request: &ApprovalRequest,
+        _now: jiff::Timestamp,
+    ) -> Result<bool, HostError> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug)]
@@ -50,6 +76,7 @@ enum Entry {
     Resolved {
         session: SessionId,
         by: String,
+        timed_out: bool,
     },
 }
 
@@ -70,6 +97,9 @@ impl MemoryApprovals {
     /// Record a new pending request for `session`.
     pub fn issue(&self, session: &SessionId, request: ApprovalRequest) -> Result<(), HostError> {
         let mut entries = self.lock()?;
+        if entries.contains_key(&request.id) {
+            return Err(HostError::Protocol("approval request already issued".into()));
+        }
         entries.insert(
             request.id.clone(),
             Entry::Pending {
@@ -114,8 +144,8 @@ impl ApprovalBackend for MemoryApprovals {
     fn resolve(
         &self,
         request: &ApprovalId,
-        _decision: ReviewDecision,
-        _reason: Option<String>,
+        decision: ReviewDecision,
+        reason: Option<String>,
         actor: &ApprovalActor,
         now: jiff::Timestamp,
     ) -> Result<ResolveOutcome, HostError> {
@@ -124,6 +154,7 @@ impl ApprovalBackend for MemoryApprovals {
             return Ok(ResolveOutcome::NotFound);
         };
         match entry {
+            Entry::Resolved { timed_out: true, .. } => Ok(ResolveOutcome::Expired),
             Entry::Resolved { by, .. } => Ok(ResolveOutcome::AlreadyResolved { by: by.clone() }),
             Entry::Pending {
                 session,
@@ -132,16 +163,82 @@ impl ApprovalBackend for MemoryApprovals {
                 if pending.is_expired(now) {
                     return Ok(ResolveOutcome::Expired);
                 }
+                validate_response(pending, decision, reason.as_deref())?;
                 let session = session.clone();
                 entries.insert(
                     request.clone(),
                     Entry::Resolved {
                         session,
                         by: actor_label(actor),
+                        timed_out: false,
                     },
                 );
                 Ok(ResolveOutcome::Resolved)
             }
         }
     }
+
+    fn expire(
+        &self,
+        session: &SessionId,
+        request: &ApprovalRequest,
+        now: jiff::Timestamp,
+    ) -> Result<bool, HostError> {
+        let mut entries = self.lock()?;
+        match entries.get(&request.id) {
+            Some(Entry::Pending { session: owner, request: pending })
+                if owner == session && same_approval(pending, request) && pending.is_expired(now) =>
+            {
+                entries.insert(request.id.clone(), Entry::Resolved {
+                    session: session.clone(),
+                    by: "approval timeout".into(),
+                    timed_out: true,
+                });
+                Ok(true)
+            }
+            Some(Entry::Resolved { session: owner, timed_out: true, .. }) => Ok(owner == session),
+            _ => Ok(false),
+        }
+    }
+}
+
+pub(crate) fn same_approval(left: &ApprovalRequest, right: &ApprovalRequest) -> bool {
+    left.id == right.id && left.work_id == right.work_id
+        && left.requested_at == right.requested_at && left.timeout_at == right.timeout_at
+}
+
+/// Decode the reply for the exact question payload stored by the host.
+pub fn question_result(
+    request: &ApprovalRequest,
+    reply: Option<&str>,
+) -> Result<Option<serde_json::Value>, HostError> {
+    let Some(arguments) = request.kind.question_arguments() else {
+        return Ok(None);
+    };
+    let reply =
+        reply.ok_or_else(|| HostError::Denied("Answer the questions before submitting".into()))?;
+    let answer = harw_tool_plan::ask_user::parse_hosted_answer(arguments, reply)
+        .map_err(HostError::Denied)?;
+    Ok(Some(harw_tool_plan::ask_user::answer_json(&answer)))
+}
+
+pub(crate) fn validate_response(
+    request: &ApprovalRequest,
+    decision: ReviewDecision,
+    reason: Option<&str>,
+) -> Result<(), HostError> {
+    if !request.decisions.contains(&decision) {
+        return Err(HostError::Denied(
+            "This decision is unavailable for the request".into(),
+        ));
+    }
+    if reason == Some(APPROVAL_TIMEOUT_REASON) {
+        return Err(HostError::Denied(
+            "The host records approval timeouts".into(),
+        ));
+    }
+    if decision != ReviewDecision::Rejected {
+        question_result(request, reason)?;
+    }
+    Ok(())
 }

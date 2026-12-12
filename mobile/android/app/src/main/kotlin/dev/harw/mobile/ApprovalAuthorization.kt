@@ -16,7 +16,11 @@ import androidx.compose.runtime.setValue
 
 /** One platform authentication for one explicitly selected approval decision. */
 internal class ApprovalAuthorization(private val activity: ComponentActivity) {
-    private class Request(val result: (String?) -> Unit, val cancellation: CancellationSignal = CancellationSignal())
+    private class Request(
+        val result: (String?) -> Unit,
+        val onAbandoned: (() -> Unit)?,
+        val cancellation: CancellationSignal = CancellationSignal(),
+    )
 
     private var pending by mutableStateOf<Request?>(null)
     var awaitingCredential by mutableStateOf(false)
@@ -36,9 +40,17 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
         awaitingCredential = awaiting
     }
 
-    fun confirm(decisionLabel: String, title: String = "Confirm Harw approval decision", result: (String?) -> Unit) {
-        if (busy) return
-        val request = Request(result)
+    fun confirm(
+        decisionLabel: String,
+        title: String = "Confirm Harw approval decision",
+        onAbandoned: (() -> Unit)? = null,
+        result: (String?) -> Unit,
+    ) {
+        if (busy) {
+            onAbandoned?.invoke()
+            return
+        }
+        val request = Request(result, onAbandoned)
         pending = request
         try {
             if (Build.VERSION.SDK_INT >= 30) {
@@ -56,6 +68,7 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
         val request = pending ?: return
         pending = null
         request.cancellation.cancel()
+        request.onAbandoned?.invoke()
     }
 
     @RequiresApi(30)

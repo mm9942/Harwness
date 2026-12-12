@@ -7,18 +7,33 @@ internal data class CloudCatalogRow(
 internal fun visibleCloudSources(rows: List<CloudCatalogRow>, previous: Set<String>): List<CloudCatalogRow> =
     rows.filter { it.exports.isNotEmpty() || (it.source.id in previous && it.issue == CloudFileIssue.Offline) }
 
-internal data class CloudCrumb(val id: String?, val label: String)
+internal data class CloudCrumb(val id: String?, val label: String, val name: String = label)
 internal data class CloudFolder(
     val source: CloudFileSource, val export: CloudFileExport,
-    val crumbs: List<CloudCrumb> = listOf(CloudCrumb(null, "/")),
+    val crumbs: List<CloudCrumb> = listOf(CloudCrumb(null, export.absolutePath ?: if (export.label == "Home") "~" else ".")),
 ) {
+    val displayPath: String
+        get() = joinPath(crumbs.drop(1).map { it.label })
+
+    fun copyPath(entry: CloudFileEntry): String = joinPath(crumbs.drop(1).map { it.name } + entry.label)
+
+    private fun joinPath(parts: List<String>): String =
+        if (parts.isEmpty()) crumbs.first().label else (listOf(crumbs.first().label.trimEnd('/')) + parts).joinToString("/")
+
     fun child(entry: CloudFileEntry): CloudFolder? {
         if (!entry.isDirectory) return null
-        return copy(crumbs = crumbs + CloudCrumb(entry.reference, cloudDisplayName(entry.label)))
+        return copy(crumbs = crumbs + CloudCrumb(entry.reference, cloudDisplayName(entry.label), entry.label))
     }
 
     fun ancestor(index: Int): CloudFolder? =
         if (index in crumbs.indices) copy(crumbs = crumbs.take(index + 1)) else null
+
+    fun parent(exports: List<CloudFileExport>): CloudFolder? {
+        ancestor(crumbs.lastIndex - 1)?.let { return it }
+        val path = export.absolutePath?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: return null
+        val parent = path.substringBeforeLast('/', "").ifEmpty { "/" }
+        return exports.firstOrNull { it.absolutePath == parent }?.let { CloudFolder(source, it) }
+    }
 }
 internal enum class CloudFilesTab { Devices, Folders, Profiles }
 

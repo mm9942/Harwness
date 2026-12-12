@@ -54,6 +54,11 @@ use crate::items::{ResultTrust, ToolCallResult, ToolPlacement};
 /// - 5: optional durable archive checkpoint and exact inclusive fork (no edit).
 pub const SESSION_WIRE_MINOR: u32 = 5;
 
+/// Maximum frames in the initial approval and readiness controls of one attach.
+pub const INITIAL_ATTACH_CONTROL_MAX_FRAMES: usize = 1024;
+/// Maximum total serialized envelope bytes of the initial attach controls.
+pub const INITIAL_ATTACH_CONTROL_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// First wire minor with feature `archive_checkpoint_v1`.
 pub const ARCHIVE_CHECKPOINT_WIRE_MINOR: u32 = 5;
 

@@ -3647,9 +3647,9 @@ impl RuntimeAssemblyBuilder {
         // 12e. Runde 5, Teil F: Plan-Modus der Wurzel. `plan.write`,
         //      `plan.exit`, `plan.enter`, `ask_user` hängen NUR an dieser
         //      Wurzel-Registry (Kind-Fabriken bekommen sie nie) und prüfen
-        //      zusätzlich die hier gebundene Wurzel-Sitzung. Den Fragekanal
-        //      gibt es nur für `EntryKind::Tui`; jeder andere Einstieg
-        //      antwortet fail-closed. Die `PlanModeGate` sperrt im Plan-Modus
+        //      zusätzlich die hier gebundene Wurzel-Sitzung. Die TUI nutzt
+        //      ihren PlanUi-Kanal. Gehostete Rückfragen pausieren den Turn
+        //      bis zur Antwort. `PlanModeGate` sperrt im Plan-Modus
         //      sofort (auch mitten im Turn) alles außerhalb der
         //      Plan-Positivliste; der angeheftete Plan ist ein Kontextbeitrag
         //      je Anfrage und übersteht so jede Verdichtung.
@@ -3660,8 +3660,7 @@ impl RuntimeAssemblyBuilder {
         plan_session.bind_root(root_session_id.as_str());
         // Runde 5, Teil P: `plan_ui_sender`/`plan_ui_receiver` stammen aus
         // Schritt 11 (vor `Arc::new(services)`).
-        // Nur Einstiege mit der vollen Modell-Werkzeugfläche (TUI, One-Shot,
-        // Doctor); Jobs, Gateways und reine Befehlsflächen bleiben unverändert.
+        // Nur Einstiege mit der vollen Modell-Werkzeugfläche.
         let registry_builder = if matches!(
             registry_profile,
             RegistryProfile::NoTools | RegistryProfile::WorkspaceEdit
@@ -3669,11 +3668,19 @@ impl RuntimeAssemblyBuilder {
         {
             registry_builder
         } else {
+            let provider = harw_tool_plan::PlanToolProvider::new(plan_session.clone(), plan_ui_sender);
+            let (registry_builder, provider) = if spec.entry == EntryKind::SessionHost {
+                (
+                    registry_builder.approval_handler(Arc::new(
+                        harw_tool_plan::ask_user::HostedQuestionApproval,
+                    )),
+                    provider.with_hosted_questions(),
+                )
+            } else {
+                (registry_builder, provider)
+            };
             registry_builder
-                .tool_provider(Arc::new(harw_tool_plan::PlanToolProvider::new(
-                    plan_session.clone(),
-                    plan_ui_sender,
-                )))
+                .tool_provider(Arc::new(provider))
                 .approval_handler(Arc::new(harw_tool_plan::PlanModeGate::new(
                     plan_session.lock().clone(),
                     InteractionMode::Plan

@@ -19,6 +19,7 @@ class WorkspaceRevocationTest {
     @Test
     fun invalidationClearsSessionViewsAndPreservesEnrollmentForReconnect() {
         val view = SessionSnapshot(
+            approvalVisit = "attachment-1",
             sessionId = "session-a", head = null, online = true,
             canSubmit = true, canApprove = true, canInterrupt = false,
             runningTurnId = null, lastTurnInterrupted = false, turnContext = null,

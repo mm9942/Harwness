@@ -46,6 +46,11 @@ use harw_types::{
     RiskLevel, TurnId, WorkId,
 };
 
+/// Compatibility notice in an attach's control frames when the approval
+/// roster is incomplete. Older clients can display it as a session error.
+pub const APPROVAL_REPLAY_INCOMPLETE_NOTICE: &str =
+    "Some questions or approval requests could not be loaded. Reopen this chat to try again.";
+
 /// Welche Art von Aktion eine [`ApprovalRequest`] betrifft.
 ///
 /// # Beschreibung
@@ -79,6 +84,15 @@ pub enum ApprovalKind {
 }
 
 impl ApprovalKind {
+    /// Structured question payload using the existing dynamic-tool wire shape.
+    #[must_use]
+    pub fn question_arguments(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::DynamicTool { tool_name, arguments, .. } if tool_name == "ask_user" => Some(arguments),
+            _ => None,
+        }
+    }
+
     /// Gibt die `TurnId` zurück, der diese Anfrage entstammt.
     ///
     /// # Returns

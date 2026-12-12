@@ -11,9 +11,11 @@ import android.util.AtomicFile
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.security.KeyStore
 import java.util.UUID
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -26,6 +28,7 @@ internal class DeviceStore(private val context: Context) {
     private val profileFile = AtomicFile(File(context.noBackupFilesDir, "server-profile.json"))
     private val fleetOriginFile = AtomicFile(File(context.noBackupFilesDir, "fleet-origin-v1.json"))
     private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
+    private val dodCheckpointFile = AtomicFile(File(context.noBackupFilesDir, "dod-reconnect-v1.aes"))
     private val resetMarker = AtomicFile(File(context.noBackupFilesDir, "setup-reset.pending"))
     private val siwcHostFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-host-id"))
     private val siwcRegistrationFile = AtomicFile(File(context.noBackupFilesDir, "chatgpt-registration.json"))
@@ -89,39 +92,87 @@ internal class DeviceStore(private val context: Context) {
         fleetOriginFile.writeAtomically(bytes, durableDirectory = true)
     }
 
-    fun readDodAnswer(): ByteArray? = dodAnswerFile.readIfPresent { input ->
-        val wrapped = ByteArray(MaxDodAnswerBytes + 1 + IvBytes + TagBytes + 1)
+    fun readDodAnswer(): ByteArray? = readDodState(dodAnswerFile, MaxDodAnswerBytes, DodAssociatedData)
+
+    private class MalformedDodState : IllegalArgumentException("Invalid stored DoD state.")
+
+    private fun readDodState(file: AtomicFile, maxBytes: Int, associatedData: ByteArray): ByteArray? = file.readIfPresent { input ->
+        val wrapped = ByteArray(maxBytes + 1 + IvBytes + TagBytes + 1)
         var size = 0
         while (size < wrapped.size) {
             val read = input.read(wrapped, size, wrapped.size - size)
             if (read < 0) break
             size += read
         }
-        require(size > 1 + IvBytes + TagBytes && size < wrapped.size)
-        require(wrapped[0] == FormatVersion)
+        if (size <= 1 + IvBytes + TagBytes || size >= wrapped.size || wrapped[0] != FormatVersion) {
+            throw MalformedDodState()
+        }
         val cipher = Cipher.getInstance(Transformation).apply {
-            init(Cipher.DECRYPT_MODE, answerKey(), GCMParameterSpec(TagBytes * 8, wrapped, 1, IvBytes))
-            updateAAD(DodAssociatedData)
+            init(Cipher.DECRYPT_MODE, identityWrappingKey(), GCMParameterSpec(TagBytes * 8, wrapped, 1, IvBytes))
+            updateAAD(associatedData)
         }
         cipher.doFinal(wrapped, 1 + IvBytes, size - 1 - IvBytes)
     }
 
     fun writeDodAnswer(plain: ByteArray) {
-        require(plain.size in 1..MaxDodAnswerBytes)
+        writeDodState(dodAnswerFile, plain, MaxDodAnswerBytes, DodAssociatedData)
+    }
+
+    private fun writeDodState(file: AtomicFile, plain: ByteArray, maxBytes: Int, associatedData: ByteArray) {
+        require(plain.size in 1..maxBytes)
         val cipher = Cipher.getInstance(Transformation).apply {
-            init(Cipher.ENCRYPT_MODE, answerKey())
-            updateAAD(DodAssociatedData)
+            init(Cipher.ENCRYPT_MODE, identityWrappingKey())
+            updateAAD(associatedData)
         }
         check(cipher.iv.size == IvBytes)
         val wrapped = byteArrayOf(FormatVersion) + cipher.iv + cipher.doFinal(plain)
-        dodAnswerFile.writeAtomically(wrapped, durableDirectory = true)
+        file.writeAtomically(wrapped, durableDirectory = true)
     }
 
     fun clearDodAnswer() = dodAnswerFile.deleteChecked()
 
-    private fun answerKey(): SecretKey {
+    private fun identityWrappingKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KeyStoreName).apply { load(null) }
         return checkNotNull(keyStore.getKey(KeyAlias, null) as? SecretKey)
+    }
+
+    // Null means the disposable cache was confirmed damaged. Platform I/O
+    // and Keystore failures propagate without replacing potentially valid rows.
+    private fun dodCheckpoints(): DodNotificationCheckpoints? {
+        val plain = try {
+            readDodState(dodCheckpointFile, MaxDodCheckpointBytes, DodCheckpointAssociatedData)
+        } catch (_: MalformedDodState) {
+            return null
+        } catch (_: AEADBadTagException) {
+            return null
+        } ?: return DodNotificationCheckpoints()
+        return try {
+            DodNotificationCheckpoints.decode(plain)
+        } catch (_: IOException) {
+            // This decoder reads an in-memory byte array, never the device filesystem.
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    fun readDodCheckpoint(scope: DodCheckpointScope): DodReconnectCheckpoint? =
+        synchronized(DodCheckpointStorageLock) { dodCheckpoints()?.get(scope) }
+
+    fun writeDodCheckpoint(
+        scope: DodCheckpointScope, checkpoint: DodReconnectCheckpoint?, current: () -> Boolean,
+    ): Boolean = synchronized(DodCheckpointStorageLock) {
+        if (!current() || hasPendingReset()) return@synchronized false
+        val before = dodCheckpoints() ?: if (checkpoint != null) {
+            // A confirmed live position can replace a damaged cache atomically.
+            DodNotificationCheckpoints()
+        } else return@synchronized true
+        val after = before.record(scope, checkpoint)
+        if (!current() || hasPendingReset()) return@synchronized false
+        if (after != before) {
+            writeDodState(dodCheckpointFile, after.encode(), MaxDodCheckpointBytes, DodCheckpointAssociatedData)
+        }
+        true
     }
 
     fun hasSavedSetup(): Boolean = atomicFileExists(identityFile.baseFile) || atomicFileExists(profileFile.baseFile)
@@ -197,6 +248,7 @@ internal class DeviceStore(private val context: Context) {
             runCatching { profileFile.deleteChecked() }.exceptionOrNull(),
             runCatching { VpnSettingsStore(context).clearPolicy() }.exceptionOrNull(),
             runCatching { clearDodAnswer() }.exceptionOrNull(),
+            runCatching { synchronized(DodCheckpointStorageLock) { dodCheckpointFile.deleteChecked() } }.exceptionOrNull(),
             runCatching { siwcHostFile.deleteChecked() }.exceptionOrNull(),
             runCatching { siwcRegistrationFile.deleteChecked() }.exceptionOrNull(),
             runCatching { filePins.deleteChecked() }.exceptionOrNull(),
@@ -301,6 +353,7 @@ internal class DeviceStore(private val context: Context) {
 
     private companion object {
         val FleetOriginStorageLock = Any()
+        val DodCheckpointStorageLock = Any()
         const val KeyStoreName = "AndroidKeyStore"
         const val KeyAlias = "dev.harw.mobile.identity.v1"
         const val Transformation = "AES/GCM/NoPadding"
@@ -311,5 +364,6 @@ internal class DeviceStore(private val context: Context) {
         const val TagBytes = 16
         val AssociatedData = KeyAlias.toByteArray(Charsets.UTF_8)
         val DodAssociatedData = "$KeyAlias:exact-dod-answer-v1".encodeToByteArray()
+        val DodCheckpointAssociatedData = "$KeyAlias:dod-reconnect-v1".encodeToByteArray()
     }
 }

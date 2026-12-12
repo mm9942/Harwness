@@ -2791,7 +2791,7 @@ pub async fn resume_after_approval(
     actor: ApprovalActor,
     resolution: ApprovalResolution,
 ) -> CoreResult<TurnOutcome> {
-    resume_after_approval_with_store(session, model, store, None, actor, resolution).await
+    resume_after_approval_with_store(session, model, store, None, false, actor, ApprovalReply::Decision(resolution)).await
 }
 
 /// Resumes an approval only after atomically consuming the durable request.
@@ -2805,8 +2805,44 @@ pub async fn resume_after_approval_durable(
     actor: ApprovalActor,
     resolution: ApprovalResolution,
 ) -> CoreResult<TurnOutcome> {
-    resume_after_approval_with_store(session, model, store, Some(approvals), actor, resolution)
+    resume_after_approval_with_store(session, model, store, Some(approvals), true, actor, ApprovalReply::Decision(resolution))
         .await
+}
+
+/// Continue an approval consumed by the host while keeping later requests durable.
+pub async fn resume_after_resolved_approval(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    store: &dyn StateStore,
+    approvals: &ApprovalStore,
+    actor: ApprovalActor,
+    resolution: ApprovalResolution,
+) -> CoreResult<TurnOutcome> {
+    resume_after_approval_with_store(session, model, store, Some(approvals), false, actor, ApprovalReply::Decision(resolution)).await
+}
+
+/// Continue the exact parked question using a structured response validated by the host.
+pub async fn resume_after_resolved_question(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    store: &dyn StateStore,
+    approvals: &ApprovalStore,
+    actor: ApprovalActor,
+    request: &harw_types::ItemId,
+    call_id: &ToolCallId,
+    result: serde_json::Value,
+) -> CoreResult<TurnOutcome> {
+    let reply = ApprovalReply::Question { request, call_id, result };
+    resume_after_approval_with_store(session, model, store, Some(approvals), false, actor, reply).await
+}
+
+enum ApprovalReply<'a> {
+    Decision(ApprovalResolution),
+    Question {
+        request: &'a harw_types::ItemId,
+        call_id: &'a ToolCallId,
+        result: serde_json::Value,
+    },
 }
 
 async fn resume_after_approval_with_store(
@@ -2814,10 +2850,19 @@ async fn resume_after_approval_with_store(
     model: &dyn ModelProvider,
     store: &dyn StateStore,
     approvals: Option<&ApprovalStore>,
+    consume: bool,
     actor: ApprovalActor,
-    resolution: ApprovalResolution,
+    reply: ApprovalReply<'_>,
 ) -> CoreResult<TurnOutcome> {
-    if let Some(approvals) = approvals {
+    if let ApprovalReply::Question { request, call_id, .. } = &reply
+        && !session.pending_approval().is_some_and(|pending| {
+            &pending.request == *request && &pending.call.id == *call_id
+                && pending.call.name.as_str() == "ask_user"
+        })
+    {
+        return Err(CoreError::TurnRejected("response does not match the parked question".to_owned()));
+    }
+    if let Some(approvals) = approvals && consume && let ApprovalReply::Decision(resolution) = &reply {
         let pending = session.pending_approval().ok_or_else(|| {
             CoreError::TurnRejected("durable approval resume without a pending request".to_owned())
         })?;
@@ -2883,8 +2928,20 @@ async fn resume_after_approval_with_store(
     // Übergangsfunktion aufgerufen wird, bevor es zurückgegeben wird.
     let title_seed_pending = control.title_seed_pending();
     let outcome: CoreResult<TurnOutcome> = async {
-        match resolution {
-            ApprovalResolution::Reject { reason } => {
+        match reply {
+            ApprovalReply::Question { result, .. } => {
+                let result = ToolCallResult::success(result);
+                let call_id = pending.call.id;
+                notify_tool_outcome(session, "ask_user", &pending.call.arguments, &result);
+                notify_tool_progress(session);
+                session.history_mut().push_tool_result(call_id.clone(), result.clone(), 0);
+                persist_last(session, store).await?;
+                emit(session, TurnEvent::ToolCallCompleted {
+                    turn_id: ctx.turn_id.clone(), call_id, result, duration_ms: 0, placement: None,
+                });
+                drive_turn(session, model, store, approvals, &ctx, handle, control).await
+            }
+            ApprovalReply::Decision(ApprovalResolution::Reject { reason }) => {
                 let denied_result = ToolCallResult::error(format!("denied by user: {reason}"));
                 notify_tool_outcome(
                     session,
@@ -2899,7 +2956,7 @@ async fn resume_after_approval_with_store(
                 persist_last(session, store).await?;
                 drive_turn(session, model, store, approvals, &ctx, handle, control).await
             }
-            ApprovalResolution::Approve => {
+            ApprovalReply::Decision(ApprovalResolution::Approve) => {
                 // Zulassung beim `ToolCallMeter` (falls registriert): der nun
                 // genehmigte Aufruf wird gebucht, bevor er ausgeführt oder
                 // gespawnt wird — derselbe Haken wie im sequenziellen Pfad von

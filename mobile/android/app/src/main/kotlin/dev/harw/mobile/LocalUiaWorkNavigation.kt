@@ -31,7 +31,6 @@ import androidx.lifecycle.SavedStateHandle
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.delay
-import uniffi.harw_mobile_ffi.ApprovalDecision
 import uniffi.harw_mobile_ffi.LocalAssistantSessionAccess
 import uniffi.harw_mobile_ffi.MobileSession
 
@@ -177,8 +176,8 @@ internal fun LocalUiaWorkConversation(
     connection: HarwConnection,
     allowed: () -> Boolean,
     authorizingApproval: Boolean,
-    onDecide: (String, Long, String, ApprovalDecision) -> Unit,
     onBack: () -> Unit,
+    onRespond: ((String, Long, ChatApprovalResponse) -> Unit)? = null,
     windowOverride: HarwWindowModel? = null,
     expectLocal: Boolean = true,
 ) {
@@ -212,7 +211,7 @@ internal fun LocalUiaWorkConversation(
                 session = workSession,
                 connection = connection,
                 authorizingApproval = authorizingApproval,
-                onDecide = onDecide,
+                onRespond = onRespond,
                 archiveMenu = archiveMenu,
                 agentVersion = agentVersion,
                 modifier = Modifier.weight(1f),

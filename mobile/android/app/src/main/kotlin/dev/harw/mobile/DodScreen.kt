@@ -1,16 +1,28 @@
 package dev.harw.mobile
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Card
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Badge
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -23,7 +35,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -63,25 +82,80 @@ internal sealed interface DodReadResult {
 }
 
 @Composable
-internal fun HomeDestinationSwitch(selected: HomeDestination, enabled: Boolean, onSelect: (HomeDestination) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        HomeDestination.entries.forEach { destination ->
-            FilterChip(
-                selected = selected == destination,
-                onClick = { onSelect(destination) },
-                enabled = enabled,
-                label = { Text(when (destination) {
+internal fun HomeDestinationSwitch(
+    selected: HomeDestination, enabled: Boolean, pendingDodQuestions: UInt?, onSelect: (HomeDestination) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
+        shape = RoundedCornerShape(15.dp),
+        color = colors.surfaceContainer,
+    ) {
+        Row(
+            Modifier.selectableGroup().padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            HomeDestination.entries.forEach { destination ->
+                val label = when (destination) {
                     HomeDestination.Local -> stringResource(R.string.directory_local)
                     HomeDestination.Cloud -> stringResource(R.string.directory_cloud)
                     HomeDestination.Dod -> "DoD"
-                }) },
-                modifier = Modifier.weight(1f),
-            )
+                }
+                DodSegment(
+                    label, selected == destination, Modifier.weight(1f), enabled,
+                    pendingQuestions = pendingDodQuestions.takeIf { destination == HomeDestination.Dod },
+                ) { onSelect(destination) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DodSegment(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier,
+    enabled: Boolean = true,
+    pendingQuestions: UInt? = null,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(11.dp),
+        color = if (selected) colors.primaryContainer else colors.surfaceContainer,
+        contentColor = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+    ) {
+        Box(
+            Modifier.selectable(selected, enabled = enabled, role = Role.Tab, onClick = onClick)
+                .heightIn(min = 48.dp).padding(horizontal = 3.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, style = MaterialTheme.typography.labelLarge)
+                if (pendingQuestions != null && pendingQuestions > 0u) {
+                    val description = pluralStringResource(
+                        R.plurals.dod_pending_question_count,
+                        pendingQuestions.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt(),
+                        pendingQuestions.toString(),
+                    )
+                    Badge(Modifier.clearAndSetSemantics { contentDescription = description }) {
+                        Text(if (pendingQuestions > 99u) stringResource(R.string.dod_pending_question_overflow) else pendingQuestions.toString())
+                    }
+                }
+            }
         }
     }
 }
 
 private enum class DodSection { Overview, Sensors, Findings, Incidents, Decisions, Inbox }
+
+private enum class DodInboxFilter(val label: Int) {
+    All(R.string.dod_inbox_filter_all),
+    Open(R.string.dod_inbox_filter_open),
+    Unconfirmed(R.string.dod_inbox_filter_unconfirmed),
+    Answered(R.string.dod_inbox_filter_answered),
+}
 
 @Composable
 internal fun DodScreen(
@@ -90,6 +164,8 @@ internal fun DodScreen(
 ) {
     val scope = dodAlertScope(state)
     var section by remember(route.visit) { mutableStateOf(if (route.inbox) DodSection.Inbox else DodSection.Overview) }
+    var inboxSearch by remember(scope, route.visit) { mutableStateOf("") }
+    var inboxFilter by remember(scope, route.visit) { mutableStateOf(DodInboxFilter.All) }
     var questionAfter by remember(scope, route.visit) { mutableStateOf<MobileDodQuestionCursor?>(null) }
     var journalAfter by remember(scope, route.visit) { mutableStateOf<MobileDodJournalCursor?>(null) }
     var verdictBefore by remember(scope, route.visit) { mutableStateOf<MobileDodVerdictCursor?>(null) }
@@ -108,6 +184,13 @@ internal fun DodScreen(
     var checkingAnswer by remember(fence) { mutableStateOf(false) }
     val confirmationJobs = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val context = LocalContext.current
+    var notificationMute by remember(context) { mutableStateOf<DodNotificationMute?>(null) }
+    LaunchedEffect(context, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            notificationMute = readDodNotificationMute(context)
+        }
+    }
     val ready = (read as? DodReadResult.Ready)?.takeIf { scope != null && dodAlertScope(connection.state.value) == scope }
     val snapshot = ready?.value?.snapshot
     val inbox = snapshot?.inbox
@@ -189,10 +272,14 @@ internal fun DodScreen(
 
     LazyColumn(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { DodSectionSwitcher(state, section, loading, onRefresh = { refresh++ }) { section = it } }
+        notificationMute?.let { muted -> item(key = "dod-notification-mute") { DodNotificationMuteNotice(muted) } }
         if (snapshot == null || ready == null) {
             item { DodUnavailable(state, read, loading) }
         } else {
             item { DodSourceCard(snapshot, state.profile?.serverNodeId) }
+            if (snapshot.healthStale != false || snapshot.inbox?.sourceCurrent == false || snapshot.inbox?.coverageGap == true) {
+                item { DodSourceNotice(snapshot) }
+            }
             when (section) {
                 DodSection.Overview -> overview(snapshot)
                 DodSection.Sensors -> sensors(snapshot)
@@ -207,11 +294,26 @@ internal fun DodScreen(
                     ready.value.answerSupported && inbox?.answerScope != null, answer,
                     confirmationError, ready.receiptRequested, !loading && !checkingAnswer && !authorization.busy && scope != null && snapshot.healthStale == false &&
                         snapshot.source == "system", questionAfter, { questionAfter = it },
+                    search = inboxSearch,
+                    onSearch = { inboxSearch = it.take(160) },
+                    filter = inboxFilter,
+                    onFilter = { inboxFilter = it },
                     onCheck = { requestId -> preferredReceipt = requestId; refresh++ },
                     onAnswer = ::submit,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun DodNotificationMuteNotice(muted: DodNotificationMute) {
+    val message = when (muted) {
+        DodNotificationMute.App -> stringResource(R.string.dod_notifications_app_muted)
+        is DodNotificationMute.Channels -> pluralStringResource(R.plurals.dod_notifications_channels_muted, muted.count, muted.count)
+    }
+    DodCard {
+        Text(message, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
     }
 }
 
@@ -240,10 +342,12 @@ private fun DodSectionSwitcher(
                 Text(stringResource(R.string.unified_home_refresh))
             }
         }
-        DodSection.entries.chunked(3).forEach { group ->
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                group.forEach { tab ->
-                    FilterChip(selected = section == tab, onClick = { onSelection(tab) }, label = { Text(tab.name) })
+        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            DodSection.entries.chunked(3).forEach { group ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    group.forEach { tab ->
+                        DodSegment(tab.name, section == tab, Modifier.weight(1f)) { onSelection(tab) }
+                    }
                 }
             }
         }
@@ -266,15 +370,34 @@ private fun DodUnavailable(state: WorkspaceState, read: DodReadResult, loading: 
 @Composable
 private fun DodSourceCard(snapshot: MobileDodSnapshot, node: String?) {
     DodCard {
-        Text("Pinned node · ${node ?: "Unknown"}")
-        Text(if (snapshot.source == "system") "Verified Sentinel export" else "Unverified or unavailable export")
-        Text("Snapshot · ${dodTime(snapshot.asOfUnix)}")
-        snapshot.healthWrittenUnix?.let { Text("Sensor health · ${dodTime(it)}") }
-        snapshot.ownerStatus?.let { Text("Dispatcher · $it") }
-        if (snapshot.healthStale != false) Text("Sensor health stale or unknown", color = MaterialTheme.colorScheme.error)
-        snapshot.inbox?.let { inbox ->
-            if (!inbox.sourceCurrent) Text("Dispatcher source stale or unavailable", color = MaterialTheme.colorScheme.error)
-            if (inbox.coverageGap) Text("Dispatcher source history has a gap", color = MaterialTheme.colorScheme.error)
+        Text("Pinned node · ${node ?: "Unknown"}", style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            if (snapshot.source == "system") "Verified Sentinel export" else "Unverified or unavailable export",
+            style = MaterialTheme.typography.titleLarge,
+        )
+        Text("Snapshot · ${dodTime(snapshot.asOfUnix)}", style = MaterialTheme.typography.bodyMedium)
+        snapshot.healthWrittenUnix?.let { Text("Sensor health · ${dodTime(it)}", style = MaterialTheme.typography.bodyMedium) }
+        snapshot.ownerStatus?.let { Text("Dispatcher · $it", style = MaterialTheme.typography.bodyMedium) }
+        Text("${snapshot.sensors.count { it.state == "bound" }} / ${snapshot.sensors.size} reported sensors bound",
+            style = MaterialTheme.typography.labelLarge)
+        snapshot.inbox?.let { Text("Operator questions · ${it.pendingTotal} · queued ${it.queued}", style = MaterialTheme.typography.labelLarge) }
+    }
+}
+
+@Composable
+private fun DodSourceNotice(snapshot: MobileDodSnapshot) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = colors.errorContainer,
+        contentColor = colors.onErrorContainer,
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (snapshot.healthStale != false) Text("Sensor health stale or unknown")
+            if (snapshot.inbox?.sourceCurrent == false) Text("Dispatcher source stale or unavailable")
+            if (snapshot.inbox?.coverageGap == true) Text("Dispatcher source history has a gap")
         }
     }
 }
@@ -285,12 +408,9 @@ private fun LazyListScope.overview(snapshot: MobileDodSnapshot) {
             Text("Installation · " + if (snapshot.installed) "detected" else "not detected")
             Text("Warden enablement · ${snapshot.warden}")
             Text("Health export · ${snapshot.health}")
-            Text("Reported sensors · ${snapshot.sensors.size}")
-            Text("Bound · ${snapshot.sensors.count { it.state == "bound" }}")
             Text("Retrying, degraded or unknown · ${snapshot.sensors.count { it.state != "bound" }}")
             Text("Findings export · ${snapshot.findingsState}")
             Text("Recent findings · ${snapshot.findings.size}" + if (snapshot.findingsComplete) "" else " (partial page)")
-            snapshot.inbox?.let { Text("Operator questions · ${it.pendingTotal} · queued ${it.queued}") }
         }
     }
     if (snapshot.probes == null) item { DodCard { Text("Probe IPC counters · Unknown") } }
@@ -484,14 +604,31 @@ private fun LazyListScope.verdicts(
 private fun LazyListScope.operatorInbox(
     inbox: MobileDodInbox?, pagingSupported: Boolean, answerSupported: Boolean, answer: DodAnswerStatus,
     confirmationError: String?, receiptRequested: String?, ready: Boolean, after: MobileDodQuestionCursor?,
-    onPage: (MobileDodQuestionCursor?) -> Unit, onCheck: (String) -> Unit,
+    onPage: (MobileDodQuestionCursor?) -> Unit, search: String, onSearch: (String) -> Unit,
+    filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit, onCheck: (String) -> Unit,
     onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
 ) {
+    val terms = search.split(' ', '\t', '\n').filter(String::isNotBlank)
+    fun matches(kind: DodInboxFilter, vararg fields: String?): Boolean =
+        (filter == DodInboxFilter.All || filter == kind) &&
+            terms.all { term -> fields.any { field -> field?.contains(term, ignoreCase = true) == true } }
+
+    val unresolved = answer.unresolved.filter {
+        matches(DodInboxFilter.Unconfirmed, it.requestId, it.ticket.findingId, it.ticket.recordDigest)
+    }
+    val questions = inbox?.questions.orEmpty().filter {
+        matches(DodInboxFilter.Open, it.ticket.findingId, it.ticket.recordDigest, it.severity,
+            it.sensor, it.uid?.toString(), it.cgroupKid?.toString())
+    }
+    val receipts = inbox?.recentAnswers.orEmpty().filter {
+        matches(DodInboxFilter.Answered, it.request.requestId, it.request.ticket.findingId, it.request.ticket.recordDigest,
+            answerLabel(it.request.answer), receiptDescription(it))
+    }
     item { DodCard {
         Text("Operator inbox", style = MaterialTheme.typography.titleMedium)
         if (inbox == null) Text("Inbox unavailable.") else {
             Text("Pending · ${inbox.pendingTotal} · queued ${inbox.queued} · in flight ${inbox.inFlight}")
-            Text("Showing ${inbox.questions.size} open questions")
+            DodInboxSearch(search, onSearch, filter, onFilter)
             if (!inbox.sourceCurrent) Text("Source stale. Answers disabled.", color = MaterialTheme.colorScheme.error)
             if (inbox.skippedUnattributed > 0uL) Text("Skipped unattributed findings · ${inbox.skippedUnattributed}")
             if (inbox.questionGap) Text("Question history changed. Select the first page.")
@@ -509,7 +646,11 @@ private fun LazyListScope.operatorInbox(
         answer.receipt?.let { Text(receiptDescription(it)) }
         if (answer.sending) Text("Saving or reconciling answer…")
     } }
-    items(answer.unresolved, key = { "unresolved:" + it.requestId }) { pending ->
+    if (inbox != null && unresolved.isEmpty() && questions.isEmpty() && receipts.isEmpty() &&
+        (terms.isNotEmpty() || filter != DodInboxFilter.All)
+    ) item { DodCard { Text(stringResource(R.string.dod_inbox_no_matches)) } }
+
+    items(unresolved, key = { "unresolved:" + it.requestId }) { pending ->
         DodCard {
             Text("Answer outcome unconfirmed")
             Text("Request · ${pending.requestId}", style = MaterialTheme.typography.bodySmall)
@@ -521,20 +662,41 @@ private fun LazyListScope.operatorInbox(
     }
     if (inbox == null) return
     val canAnswer = ready && answerSupported && inbox.sourceCurrent
-    items(inbox.questions, key = { "question:" + it.ticket.ownerEpoch + ":" + it.ticket.revision }) { question ->
+    items(questions, key = { "question:" + it.ticket.ownerEpoch + ":" + it.ticket.revision }) { question ->
         DodQuestionCard(question, canAnswer && answer.mayAnswer(question.ticket)) { choice ->
             onAnswer(question, choice)
         }
     }
 
-    if (inbox.recentAnswers.isNotEmpty()) item { DodCard { Text("Recent durable receipts", style = MaterialTheme.typography.titleMedium) } }
-    items(inbox.recentAnswers) { DodReceiptCard(it) }
+    if (receipts.isNotEmpty()) item { DodCard { Text("Recent durable receipts", style = MaterialTheme.typography.titleMedium) } }
+    items(receipts, key = { "receipt:" + it.request.requestId }) { DodReceiptCard(it) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DodInboxSearch(
+    search: String, onSearch: (String) -> Unit, filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit,
+) {
+    OutlinedTextField(
+        value = search, onValueChange = onSearch, modifier = Modifier.fillMaxWidth(),
+        label = { Text(stringResource(R.string.dod_inbox_search_page)) }, singleLine = true,
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+    )
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        DodInboxFilter.entries.forEach { option ->
+            FilterChip(selected = filter == option, onClick = { onFilter(option) }, label = { Text(stringResource(option.label)) })
+        }
+    }
 }
 
 @Composable
 private fun DodCard(content: @Composable () -> Unit) {
-    Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
+    Surface(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
     }
 }
 

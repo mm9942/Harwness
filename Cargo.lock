@@ -5528,6 +5528,7 @@ dependencies = [
  "harw-types",
  "tempfile",
  "thiserror 2.0.21",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -5552,6 +5553,7 @@ dependencies = [
  "harw-protocol",
  "harw-sandbox",
  "harw-session-store",
+ "harw-tool-plan",
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",
@@ -5676,6 +5678,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "tracing",
  "uuid",
 ]
