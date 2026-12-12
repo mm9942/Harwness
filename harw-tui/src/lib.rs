@@ -109,6 +109,7 @@ pub(crate) mod tui_event;
 pub(crate) mod workbench_pane;
 
 pub use app::{ChatApp, TuiError};
+pub use app::remote_workspace::{RemoteWorkspaceAction, RemoteWorkspaceRequest, RemoteWorkspaceRunner};
 pub use approval::{
     ApprovalDriver, ApprovalDriverError, ApprovalPrompt, ApprovalScope, ChildTurnDriver,
     ResumeStage, TuiApprovalHandler,
