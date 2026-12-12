@@ -4,6 +4,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.app.NotificationCompat
@@ -253,6 +254,25 @@ private enum class DodNotificationKind(
         "Harw dispatcher coverage", "Dispatcher coverage changed. Check DoD."),
 }
 
+internal sealed interface DodNotificationMute {
+    data object App : DodNotificationMute
+    data class Channels(val count: Int) : DodNotificationMute
+}
+
+/** Reads Android's delivery settings without creating channels or requesting permission. */
+internal fun readDodNotificationMute(context: Context): DodNotificationMute? {
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return null
+    if (!manager.areNotificationsEnabled()) return DodNotificationMute.App
+    val muted = DodNotificationKind.entries.count { manager.blocks(it) }
+    return if (muted > 0) DodNotificationMute.Channels(muted) else null
+}
+
+private fun NotificationManager.blocks(kind: DodNotificationKind): Boolean {
+    val channel = getNotificationChannel(kind.channel) ?: return false
+    return channel.importance == NotificationManager.IMPORTANCE_NONE ||
+        channel.group?.let { getNotificationChannelGroup(it)?.isBlocked } == true
+}
+
 private class DodNotificationRenderer(private val service: Service, private val manager: NotificationManager) {
     fun install(scope: DodAlertScope?) {
         for (kind in DodNotificationKind.entries) {
@@ -271,8 +291,7 @@ private class DodNotificationRenderer(private val service: Service, private val 
     }
 
     fun post(scope: DodAlertScope, kind: DodNotificationKind, message: String = kind.message): Boolean {
-        if (!manager.areNotificationsEnabled() ||
-            manager.getNotificationChannel(kind.channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+        if (!manager.areNotificationsEnabled() || manager.blocks(kind)) return false
         return runCatching {
             val notification = NotificationCompat.Builder(service, kind.channel)
                 .setSmallIcon(R.drawable.ic_harw_notification)

@@ -35,10 +35,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -180,6 +184,13 @@ internal fun DodScreen(
     var checkingAnswer by remember(fence) { mutableStateOf(false) }
     val confirmationJobs = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val context = LocalContext.current
+    var notificationMute by remember(context) { mutableStateOf<DodNotificationMute?>(null) }
+    LaunchedEffect(context, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            notificationMute = readDodNotificationMute(context)
+        }
+    }
     val ready = (read as? DodReadResult.Ready)?.takeIf { scope != null && dodAlertScope(connection.state.value) == scope }
     val snapshot = ready?.value?.snapshot
     val inbox = snapshot?.inbox
@@ -261,6 +272,7 @@ internal fun DodScreen(
 
     LazyColumn(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { DodSectionSwitcher(state, section, loading, onRefresh = { refresh++ }) { section = it } }
+        notificationMute?.let { muted -> item(key = "dod-notification-mute") { DodNotificationMuteNotice(muted) } }
         if (snapshot == null || ready == null) {
             item { DodUnavailable(state, read, loading) }
         } else {
@@ -291,6 +303,17 @@ internal fun DodScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun DodNotificationMuteNotice(muted: DodNotificationMute) {
+    val message = when (muted) {
+        DodNotificationMute.App -> stringResource(R.string.dod_notifications_app_muted)
+        is DodNotificationMute.Channels -> pluralStringResource(R.plurals.dod_notifications_channels_muted, muted.count, muted.count)
+    }
+    DodCard {
+        Text(message, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
     }
 }
 
