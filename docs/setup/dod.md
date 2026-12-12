@@ -656,6 +656,18 @@ it refuse a file that contains it — update every DoD component (sentinel,
 probes, harw) before adding the table. The shipped files show it commented
 out.
 
+**Optional kernel Audit authentication coverage.** When using the separately
+packaged `harw-probe-netlink` service, include its dedicated account by name in
+the effective `probe_peer_users` list alongside any other enabled probes.
+Sentinel uses its existing Unix socket and kernel-verified peer UID. The
+`audit-auth-ipc` row in `health.json` reports `bound` after a fresh authentication
+observation, `stale` without any such observation in the past hour,
+`unsupported` if the dedicated account or the IPC listener is unavailable,
+and `probe_degraded` after a probe fault until a newer observation arrives.
+The last three are `degrade_reason` values. Quiet hosts can show `stale`.
+The row reports evidence observed from the probe. It does not attest that
+every kernel Audit record was delivered.
+
 **Sysfs alias roots (PL-100 WP1.10).** The entries of `/sys/class/thermal`,
 `/sys/block` and `/sys/class/drm` are symlinks into `/sys/devices`. The
 thermal, blockio and GPU sensors therefore read them through alias roots

@@ -122,7 +122,7 @@ use crate::rule::{CgroupRule, Hook, chain_name};
 use crate::uapi::{
     CHAIN_PRIORITY_FILTER, NF_ACCEPT, NF_DROP, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END,
     NFNL_SUBSYS_NFTABLES, NFPROTO_INET, NFPROTO_UNSPEC, NFT_CMP_EQ, NFT_MSG_DELCHAIN,
-    NFT_MSG_DELRULE, NFT_MSG_DELTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWRULE, NFT_MSG_NEWTABLE,
+    NFT_MSG_DELRULE, NFT_MSG_DELTABLE, NFT_MSG_GETTABLE, NFT_MSG_NEWCHAIN, NFT_MSG_NEWRULE, NFT_MSG_NEWTABLE,
     NFT_REG_1, NFT_REG_VERDICT, NFT_SOCKET_CGROUPV2, NFTA_CHAIN_HOOK, NFTA_CHAIN_NAME,
     NFTA_CHAIN_POLICY, NFTA_CHAIN_TABLE, NFTA_CHAIN_TYPE, NFTA_CMP_DATA, NFTA_CMP_OP,
     NFTA_CMP_SREG, NFTA_DATA_VALUE, NFTA_DATA_VERDICT, NFTA_EXPR_DATA, NFTA_EXPR_NAME,
@@ -137,6 +137,22 @@ use crate::wire::{MessageHeader, MessageStart, NestStart, NlWriter};
 /// wird berührt. Muss mit `NFT_TABLE_NAME` in `harw-warden`
 /// (`isolation.rs`) übereinstimmen.
 pub const TABLE_NAME: &str = "harw_warden";
+
+/// One targeted lookup of the owned table. Successful lookups return
+/// NEWTABLE and failed lookups return NLMSG_ERROR without requesting an ACK.
+pub(crate) fn get_table_request(seq: u32) -> NftResult<Vec<u8>> {
+    let mut writer = NlWriter::with_limit(64);
+    let message = writer.begin_message(MessageHeader {
+        msg_type: (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETTABLE,
+        flags: NLM_F_REQUEST,
+        seq,
+        family: NFPROTO_INET,
+        res_id: 0,
+    })?;
+    writer.attr_cstr(NFTA_TABLE_NAME, TABLE_NAME)?;
+    writer.end_message(message)?;
+    Ok(writer.into_bytes())
+}
 
 /// Obergrenze eines kodierten Batches in Byte (eine Seite).
 ///
