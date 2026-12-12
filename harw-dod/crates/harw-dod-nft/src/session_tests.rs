@@ -42,6 +42,8 @@ const BEGIN: u16 = 0x10;
 const END: u16 = 0x11;
 /// `(10 << 8) | NFT_MSG_NEWTABLE` (`nf_tables.h:111`).
 const NEWTABLE: u16 = 0x0a00;
+/// `(10 << 8) | NFT_MSG_GETTABLE` (`nf_tables.h`, message type 1).
+const GETTABLE: u16 = 0x0a01;
 /// `(10 << 8) | NFT_MSG_DELTABLE` (`nf_tables.h:113`).
 const DELTABLE: u16 = 0x0a02;
 /// `(10 << 8) | NFT_MSG_NEWCHAIN` (`nf_tables.h:114`).
@@ -1154,5 +1156,83 @@ fn test_a_failed_operation_still_advances_the_sequence() -> TestResult {
             "second batch does not continue the sequence".to_owned(),
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn reconciled_release_queries_only_the_owned_table_after_a_missing_reply() -> TestResult {
+    for chain_suffix in [None, Some(SUFFIX)] {
+        let batch = match chain_suffix {
+            None => release_all_batch(FIRST)?,
+            Some(_) => release_batch(&rule()?, FIRST)?,
+        };
+        let query_seq = batch.end_seq().wrapping_add(1);
+        let kernel = FakeKernel::answering(vec![
+            vec![],
+            vec![
+                Step::from_sender(reply(query_seq, -ENOENT, GETTABLE, 20)?, Some(5)),
+                Step::kernel(reply(query_seq.wrapping_sub(1), -ENOENT, GETTABLE, 20)?),
+                Step::kernel(reply(query_seq, -ENOENT, GETTABLE, 20)?),
+            ],
+        ]);
+        let mut session = Session::new(kernel, FIRST);
+        assert_eq!(session.release_reconciled(chain_suffix)?, Outcome::TableAbsent);
+
+        let [mutation, lookup] = session.transport().sent.as_slice() else {
+            return Err(TestError::Unexpected("expected one mutation and one lookup".into()));
+        };
+        assert_eq!(mutation, batch.as_bytes());
+        let mut exact_lookup = Vec::new();
+        exact_lookup.extend(36_u32.to_ne_bytes());
+        exact_lookup.extend(GETTABLE.to_ne_bytes());
+        exact_lookup.extend(1_u16.to_ne_bytes()); // REQUEST, neither DUMP nor ACK
+        exact_lookup.extend(query_seq.to_ne_bytes());
+        exact_lookup.extend(0_u32.to_ne_bytes()); // port ID
+        exact_lookup.extend([1, 0, 0, 0]); // inet, version, resource ID
+        exact_lookup.extend(16_u16.to_ne_bytes());
+        exact_lookup.extend(1_u16.to_ne_bytes()); // NFTA_TABLE_NAME
+        exact_lookup.extend(b"harw_warden\0");
+        assert_eq!(lookup, &exact_lookup);
+
+        let events = &session.transport().events;
+        let mut lookup_reads = events.iter().rev().take_while(|event| **event != Event::Send);
+        assert!(lookup_reads.all(|event| *event == Event::Recv(RecvMode::Poll)));
+    }
+    Ok(())
+}
+
+#[test]
+fn reconciled_release_preserves_ambiguous_or_definite_errors_without_proof() -> TestResult {
+    let batch = release_all_batch(FIRST)?;
+    let query_seq = batch.end_seq().wrapping_add(1);
+    let valid_negative = reply(query_seq, -ENOENT, GETTABLE, 20)?;
+    let mut duplicate = reply(query_seq, -ENOENT, GETTABLE, 20)?;
+    duplicate.extend(reply(query_seq, -ENOENT, GETTABLE, 20)?);
+    let mut positive = valid_negative.clone();
+    let message_type = positive.get_mut(4..6).ok_or_else(missing("lookup reply type"))?;
+    message_type.copy_from_slice(&NEWTABLE.to_ne_bytes());
+
+    for answers in [
+        vec![],
+        vec![Step::kernel(positive)],
+        vec![Step::kernel(reply(query_seq, 0, GETTABLE, 0)?)],
+        vec![Step::kernel(reply(query_seq, -ENOENT, NEWTABLE, 20)?)],
+        vec![Step::kernel(duplicate)],
+        vec![Step::Datagram {
+            full_len: Some(valid_negative.len() + 1),
+            bytes: valid_negative,
+            sender: Some(0),
+        }],
+    ] {
+        let kernel = FakeKernel::answering(vec![vec![], answers]);
+        let mut session = Session::new(kernel, FIRST);
+        assert_eq!(session.release_reconciled(None), Err(NftError::NoReply));
+        assert_eq!(session.transport().sent.len(), 2);
+    }
+
+    let kernel = FakeKernel::answering(vec![vec![Step::kernel(reply(FIRST, -EPERM, BEGIN, 4)?)]]);
+    let mut session = Session::new(kernel, FIRST);
+    assert_eq!(session.release_reconciled(None), Err(NftError::PermissionDenied));
+    assert_eq!(session.transport().sent.len(), 1);
     Ok(())
 }

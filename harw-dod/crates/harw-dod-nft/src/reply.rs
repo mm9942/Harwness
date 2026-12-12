@@ -132,7 +132,7 @@ use crate::batch::{Batch, MessageKind};
 use crate::error::{NftError, NftResult};
 use crate::uapi::{
     EEXIST, ENOBUFS, ENOENT, EOPNOTSUPP, EPERM, NLMSG_ALIGNTO, NLMSG_ERROR, NLMSG_HDRLEN,
-    NLMSGERR_LEN,
+    NLMSGERR_LEN, NFNL_SUBSYS_NFTABLES, NFT_MSG_GETTABLE, NFT_MSG_NEWTABLE,
 };
 
 /// Eine `NLMSG_ERROR`-Antwort, reduziert auf das, was die Entscheidung
@@ -168,6 +168,9 @@ pub(crate) enum Outcome {
     /// Aufheben: der Kernel meldete `ENOENT` auf jede Löschnachricht und
     /// keinen anderen Fehler.
     AlreadyGone,
+    /// The release reply was ambiguous, and a targeted lookup proved the
+    /// entire owned table absent.
+    TableAbsent,
 }
 
 // Kopf einer Netlink-Nachricht (Host-Reihenfolge).
@@ -229,6 +232,56 @@ const fn malformed(reason: &'static str) -> NftError {
 /// eine Kopie mit anderer Sequenznummer.
 pub(crate) fn parse_datagram(datagram: &[u8]) -> NftResult<Vec<Ack>> {
     let mut acks = Vec::new();
+    visit_messages(datagram, |header, message| {
+        if header.msg_type == NLMSG_ERROR {
+            acks.push(parse_error(header, message)?);
+        }
+        Ok(())
+    })?;
+    Ok(acks)
+}
+
+/// Interprets one reply to the targeted GETTABLE request. Only the matching
+/// kernel ENOENT proves absence. A positive reply conservatively rules it out.
+pub(crate) fn read_table_absence(datagram: &[u8], seq: u32) -> NftResult<Option<bool>> {
+    const GETTABLE: u16 = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETTABLE;
+    const NEWTABLE: u16 = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWTABLE;
+
+    let mut absent = None;
+    visit_messages(datagram, |header, message| {
+        if header.seq != seq {
+            return Ok(());
+        }
+        if absent.is_some() {
+            return Err(malformed("duplicate table lookup reply"));
+        }
+        absent = Some(match header.msg_type {
+            NEWTABLE => false,
+            NLMSG_ERROR => {
+                let error = parse_error(header, message)?;
+                if error.echoed_type != GETTABLE {
+                    return Err(malformed("table lookup reply echoed a different request"));
+                }
+                if error.errno != ENOENT {
+                    return Err(if error.errno == 0 {
+                        malformed("table lookup unexpectedly acknowledged")
+                    } else {
+                        batch_error(error.errno)
+                    });
+                }
+                true
+            }
+            _ => return Err(malformed("unexpected table lookup reply")),
+        });
+        Ok(())
+    })?;
+    Ok(absent)
+}
+
+fn visit_messages(
+    datagram: &[u8],
+    mut visit: impl FnMut(Header, &[u8]) -> NftResult<()>,
+) -> NftResult<()> {
     let mut rest = datagram;
     while !rest.is_empty() {
         let (head, _) = rest
@@ -243,9 +296,7 @@ pub(crate) fn parse_datagram(datagram: &[u8]) -> NftResult<Vec<Ack>> {
         let (message, after) = rest
             .split_at_checked(len)
             .ok_or(malformed("nlmsg_len beyond the datagram"))?;
-        if header.msg_type == NLMSG_ERROR {
-            acks.push(parse_error(header, message)?);
-        }
+        visit(header, message)?;
         // Nächste Nachricht bei NLMSG_ALIGN(len); fehlt die Füllung der
         // letzten, ist das Datagramm zu Ende.
         let padding = len
@@ -254,7 +305,7 @@ pub(crate) fn parse_datagram(datagram: &[u8]) -> NftResult<Vec<Ack>> {
             .ok_or(malformed("nlmsg_len beyond the datagram"))?;
         rest = after.get(padding..).unwrap_or_default();
     }
-    Ok(acks)
+    Ok(())
 }
 
 // Liest `struct nlmsgerr` einer `NLMSG_ERROR`-Nachricht.

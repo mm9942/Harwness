@@ -21,7 +21,7 @@
 //!
 //! # IPC-Empfangspfad: `SOCK_SEQPACKET`, nicht ein Ringpuffer
 //! Die privilegierten Sonden dieses Programms (`harw-probe-fs`,
-//! `harw-probe-bpf`, künftig ein `harw-probe-netlink`) senden ihre
+//! `harw-probe-bpf`, optional `harw-probe-netlink`) senden ihre
 //! Ereignisse über einen `SOCK_SEQPACKET`-Unix-Socket an diesen Prozess
 //! (Modul [`ipc`]). Drei Gründe, warum kein Ringpuffer im geteilten
 //! Speicher: **Nachrichtengrenzen** (ein `recv()` liefert genau ein
@@ -756,6 +756,8 @@ impl SettingSource {
     }
 }
 
+const AUDIT_PROBE_USER: &str = "harw-probe-netlink";
+
 /// Die wirksamen Sonden-Konten der `SO_PEERCRED`-Zulassung.
 ///
 /// # Description
@@ -1141,6 +1143,22 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // Optionaler Gesundheitsexport (`--health-export`, Vorgabe: `health.json`
     // neben dem Befundexport); sein Verzeichnis braucht dieselbe Regel.
     let mut health = build_health_exporter(&cli, &settings);
+    if peer_users.iter().any(|entry| entry == AUDIT_PROBE_USER) {
+        let probe_uid = peers
+            .resolved
+            .iter()
+            .find(|peer| peer.entry == AUDIT_PROBE_USER)
+            .map(|peer| peer.uid)
+            .filter(|&uid| {
+                bound_ipc.is_some()
+                    && uid != peer_allow::ROOT_UID
+                    && !peers
+                        .resolved
+                        .iter()
+                        .any(|peer| peer.uid == uid && peer.entry != AUDIT_PROBE_USER)
+            });
+        health = health.map(|exporter| exporter.with_auth_probe(probe_uid));
+    }
 
     let roots = landlock_roots(
         &cli,
@@ -1768,7 +1786,7 @@ fn poll_once(
     sink: &dyn TelemetrySink,
     rules: &mut findings::RuleCycle,
     exporter: Option<&mut export::FindingsExporter>,
-    health: Option<&mut health_export::HealthExporter>,
+    mut health: Option<&mut health_export::HealthExporter>,
     resolver: Option<&mut cgroup_resolve::CgroupResolver>,
 ) {
     let now = Timestamp::now();
@@ -1786,7 +1804,7 @@ fn poll_once(
         "poll cycle complete"
     );
 
-    let cgroup_kids = drain_external_events(sentinel, inbox, resolver);
+    let cgroup_kids = drain_external_events(sentinel, inbox, resolver, health.as_deref_mut());
 
     let reported = rules.evaluate(sentinel.buffer(), sink, now, &cgroup_kids, exporter);
     tracing::debug!(
@@ -2009,6 +2027,7 @@ fn build_findings_exporter(
 /// - `inbox` (`Option<&`[`IpcInboxHandle`]`>`): siehe [`poll_once`].
 /// - `resolver` (`Option<&mut cgroup_resolve::CgroupResolver>`): siehe
 ///   [`poll_once`].
+/// - `health`: optional tracker for the configured Audit probe.
 ///
 /// # Returns
 /// Die Kernel-IDs der in diesem Aufruf aufgelösten Cgroup-Pfade
@@ -2026,6 +2045,7 @@ fn drain_external_events(
     sentinel: &mut Sentinel,
     inbox: Option<&IpcInboxHandle>,
     mut resolver: Option<&mut cgroup_resolve::CgroupResolver>,
+    mut health: Option<&mut health_export::HealthExporter>,
 ) -> cgroup_resolve::CgroupKids {
     let mut cgroup_kids = cgroup_resolve::CgroupKids::default();
     let Some(inbox) = inbox else {
@@ -2083,7 +2103,11 @@ fn drain_external_events(
     if let Some(resolver) = resolver.as_deref_mut() {
         resolver.begin_batch();
     }
+    let received_at = Timestamp::now();
     for mut item in received {
+        if let Some(health) = health.as_deref_mut() {
+            health.note_auth_probe_event(item.peer.uid, &item.event, received_at);
+        }
         // Rohe cgroup-ID der Sonde -> Pfad unter `--cgroup-root`, oder
         // keine cgroup (PL-97 E4, siehe `cgroup_resolve`).
         // Die Kernel-ID bleibt für diesen Zyklus neben dem Pfad erhalten
@@ -2122,6 +2146,7 @@ fn drain_external_events(
     _sentinel: &mut Sentinel,
     _inbox: Option<&IpcInboxHandle>,
     _resolver: Option<&mut cgroup_resolve::CgroupResolver>,
+    _health: Option<&mut health_export::HealthExporter>,
 ) -> cgroup_resolve::CgroupKids {
     cgroup_resolve::CgroupKids::default()
 }
@@ -4742,7 +4767,8 @@ egress_allow_cidrs = []
                 SentinelConfig::default(),
             );
 
-            let kids = drain_external_events(&mut sentinel, Some(&inbox), Some(&mut resolver));
+            let kids =
+                drain_external_events(&mut sentinel, Some(&inbox), Some(&mut resolver), None);
 
             let path = job.to_str().ok_or(TestError::Missing("utf-8 path"))?;
             assert_eq!(kids.kid_of(path), Some(job_id));
