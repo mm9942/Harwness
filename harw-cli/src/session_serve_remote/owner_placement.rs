@@ -39,6 +39,9 @@ use zeroize::Zeroizing;
 
 use super::PeerPolicyGate;
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod observer;
+
 const PIN_FILE: &str = "owner-placement-hub.toml";
 const MAX_PIN_BYTES: u64 = 16 * 1024;
 const MAX_ASSIGNMENTS: usize = 4;
@@ -187,6 +190,8 @@ pub(super) struct ConfiguredPlacementAuthority {
     owner_epoch: NonZeroU64,
     ingress: OwnerProofIngress,
     assignments: Vec<ReportAssignment>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    observer: Option<Arc<observer::ConfiguredObserver>>,
 }
 
 fn decode_public_key(text: &str) -> Option<Vec<u8>> {
@@ -204,6 +209,8 @@ impl ConfiguredPlacementAuthority {
         instance: &str,
         node_bind: SocketAddr,
         onion_ingress: bool,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        observer_client_authority: Option<[u8; 32]>,
     ) -> Result<(Self, OwnerProcessCustody), String> {
         let error = || format!("direct owner placement requires a valid private {PIN_FILE}");
         let dir = HubPinGate::open_directory(directory).map_err(|_| error())?;
@@ -240,6 +247,20 @@ impl ConfiguredPlacementAuthority {
             &process_public_key, &local.identity.public_key,
         ).map_err(|_| "the independent owner process key pin is invalid")?;
         let assignments = configured_assignments(pin.report_assignments, local.node_id(), instance, pin.owner_epoch)?;
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let observer = match observer::ConfiguredObserver::open(directory, observer::ObserverPins {
+            owner: &local.identity,
+            process_key: &process_public_key,
+            hub: &gate,
+            hub_onion: pin.onion_locator.as_deref(),
+            client_authority: observer_client_authority,
+        }) {
+            Ok(observer) => observer.map(Arc::new),
+            Err(_) => {
+                tracing::warn!("Owner successor proof disabled because its independent observer enrollment is invalid");
+                None
+            }
+        };
         // Reject a missing or mismatched credential before consuming a new
         // durable host epoch. The selected key is not usable until composed
         // against the actually opened Host below.
@@ -267,6 +288,8 @@ impl ConfiguredPlacementAuthority {
             owner_epoch: pin.owner_epoch,
             ingress,
             assignments,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            observer,
         }, custody))
     }
 
@@ -291,7 +314,7 @@ impl ConfiguredPlacementAuthority {
         &self,
         host: &SessionHost,
         custody: OwnerProcessCustody,
-    ) -> Result<Option<Arc<dyn OwnerObserveProofHandler>>, String> {
+    ) -> Result<Option<Arc<ConfiguredOwnerProof>>, String> {
         self.gate.current().map_err(|_| "current independent Hub trust was withdrawn during owner setup")?;
         if !owner_epoch_allows_proof(self.owner_epoch, host.epoch())? {
             tracing::warn!(
@@ -304,6 +327,8 @@ impl ConfiguredPlacementAuthority {
         Ok(Some(Arc::new(ConfiguredOwnerProof {
             gate: Arc::clone(&self.gate),
             signer: PinnedReservedObserveSigner::new(host.clone(), custody, Arc::clone(&self.client)),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            observer: self.observer.clone(),
         })))
     }
 }
@@ -482,9 +507,18 @@ impl ConfiguredOwnerReporter {
     }
 }
 
-struct ConfiguredOwnerProof {
+pub(super) struct ConfiguredOwnerProof {
     gate: Arc<ProofGate>,
     signer: PinnedReservedObserveSigner,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    observer: Option<Arc<observer::ConfiguredObserver>>,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl ConfiguredOwnerProof {
+    pub(super) fn has_observer_successor(&self) -> bool {
+        self.observer.is_some()
+    }
 }
 
 impl OwnerObserveProofHandler for ConfiguredOwnerProof {

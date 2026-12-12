@@ -159,6 +159,18 @@ belong to the selected checkpoint only. An unavailable successor never causes
 a request to try the predecessor, a different Owner, or TCP. The independent
 Hub process and exact proof endpoint remain separate from normal Chat.
 
+### Managed Status Hub Owner proof route
+
+With `owner-placement-hub-onion`, an individual `[[owners]]` row can opt into `[owners.managed_observer]`. That row leaves the static `proof_onion` and `proof_addr` fields absent. Loopback and static Onion rows keep their existing behavior.
+
+The managed section takes `scope` (the `HubObserverScope` table), `client_scope` (the original Client `RouteScope` table), `client_genesis_onion`, `client_authority_public_key_hex`, `client_recipient_public_key_hex`, and `observer_public_key_hex`. These are public enrollment inputs from the independent provisioning authority. The Client recipient is the original Client device and remains distinct from the Status Hub.
+
+Specify `signed_checkpoint_file`, the absolute path to the owner-private JSON file containing `checkpoint` and the observer authority's `signature`. Specify `client_history_file`, the owner-private JSON export containing the entire signed Client chain from genesis. Genesis can omit the history file. Keep these files outside `retention_directory`. Specify existing private `runtime_directory` and `retention_directory`. Protect retention independently from the Hub's runtime and backups.
+
+Set `provision_once = true` only in the commissioning invocation for one Owner. It verifies the selected signed checkpoint with `prior = null`, confirms the pinned Owner process at that exact current publication, installs the independent floor, and exits before mounting the Hub. Remove the flag for ordinary startup. Ordinary startup opens only a previously provisioned floor and refuses an absent, conflicting, or unverified file.
+
+For a signed Client cutover, atomically replace the complete signed history and signed successor checkpoint files. Their contents must agree on the latest committed Client route. The next Hub incarnation verifies both histories, challenges the exact successor Owner, and advances the independent checkpoint from its exact predecessor before creating any prepared connections. The Hub monitors the identity of the signed files and shuts down cleanly with a failing exit on replacement so its service supervisor can restart it. Prepared handles belong to the previous incarnation. The persistent Hub Onion identity and separate Chat service are unaffected.
+
 ### Liveness and exact client selection
 
 The fixed Hub listener accepts a bounded owner observation from the exact

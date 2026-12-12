@@ -190,6 +190,12 @@ impl ConfiguredRollover {
         Ok(self.proposal.as_ref().is_some_and(|proposal| proposal.locator != active.locator))
     }
 
+    /// Fingerprint of the authority verified by the opened Client journal.
+    #[cfg(feature = "direct-owner-placement")]
+    pub(crate) fn client_observer_authority_fingerprint(&self) -> Digest {
+        harw_protocol::onion_rollover::digest(self.journal.public_key())
+    }
+
     pub(crate) fn active_spec(&self) -> Result<OnionServiceSpec> {
         let view = self.journal.current()?;
         self.spec(&view.active)

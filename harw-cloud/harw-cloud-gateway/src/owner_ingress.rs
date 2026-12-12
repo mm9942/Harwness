@@ -307,7 +307,7 @@ pub struct HubTransportIngress<L, A> {
     issuer: Arc<()>,
     active: Arc<Semaphore>,
     #[cfg(feature = "hub-owner-process-proof")]
-    process_trust: OwnerProcessTrustSet,
+    process_trust: Arc<OwnerProcessTrustSet>,
     #[cfg(feature = "hub-owner-process-proof")]
     direct_links: OwnerDirectLinks,
     #[cfg(feature = "hub-owner-process-proof")]
@@ -328,7 +328,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             issuer: Arc::new(()),
             active: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             #[cfg(feature = "hub-owner-process-proof")]
-            process_trust: OwnerProcessTrustSet::default(),
+            process_trust: Arc::new(OwnerProcessTrustSet::default()),
             #[cfg(feature = "hub-owner-process-proof")]
             direct_links: OwnerDirectLinks::default(),
             #[cfg(feature = "hub-owner-process-proof")]
@@ -346,7 +346,15 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
     /// before any requests are bound. A new issuer invalidates pending
     /// admission; the default empty registry refuses all destination proofs.
     #[cfg(feature = "hub-owner-process-proof")]
-    pub fn with_owner_process_trust(mut self, trust: OwnerProcessTrustSet) -> Self {
+    pub fn with_owner_process_trust(self, trust: OwnerProcessTrustSet) -> Self {
+        self.with_shared_owner_process_trust(Arc::new(trust))
+    }
+
+    /// Use the same independently provisioned set as the local successor
+    /// checkpoint updater. A pin withdrawal then stops both consumers.
+    /// A new issuer refuses already-pending work.
+    #[cfg(feature = "hub-owner-process-proof")]
+    pub fn with_shared_owner_process_trust(mut self, trust: Arc<OwnerProcessTrustSet>) -> Self {
         self.process_trust = trust;
         self.issuer = Arc::new(());
         self
