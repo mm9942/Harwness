@@ -104,6 +104,28 @@ prepare one short-lived connection to that exact configured Owner. A status
 request still needs a fresh reservation and signed proof. Cold Tor bootstrap
 or slow rendezvous can still fail the operation without a TCP retry.
 
+### Update the Hub after a managed Chat locator cutover
+
+The managed Client publisher accepts Owner proofs at its committed locator.
+When it stops admitting new work, the old publisher also stops issuing new
+proofs. The Hub independently pins one proof locator for each Owner. A Client
+rollover offer, device recovery bundle, or Owner report does not update that
+pin.
+
+After the managed Client controller has durably committed the successor,
+verify the signed decision against the enrolled locator authority and confirm
+reachability at the committed generation. From that verified record, update
+the exact Owner's `[[owners]].proof_onion` in the Hub's private configuration.
+Keep that row's Owner node, instance, process key and epoch when the same
+Owner process hosts the session. Restart only the Hub process to load the
+updated pin. After the Owner reports again, run a fresh fenced status read as
+the original enrolled device.
+
+A Hub with the predecessor pin can temporarily lose status access while
+ordinary Chat follows the committed locator. Keep the Hub's separately
+pinned ingress identity and verify that the Chat session remains reachable
+throughout the Hub restart.
+
 ### Liveness and exact client selection
 
 The fixed Hub listener accepts a bounded owner observation from the exact
