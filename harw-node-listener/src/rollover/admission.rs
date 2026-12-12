@@ -270,6 +270,23 @@ impl ScopedPublication {
         self.admission.with_current_publication(&self.publication, effect)
     }
 
+    pub(crate) fn is_same_launch(&self, accepted: &OnionPublication) -> bool {
+        self.publication.same_launch(accepted)
+    }
+
+    pub(crate) fn with_hub_successor<T>(
+        &self,
+        effect: impl FnOnce(&Arc<RouteScope>, &RouteVersion, Digest) -> T,
+    ) -> Option<T> {
+        with_mutating_routes(&self.admission.routes, |routes| {
+            if !self.admission.matches_current(routes, &self.publication) {
+                return None;
+            }
+            let record = hub_successor_record(routes, &self.admission.scope)?;
+            Some(effect(&self.admission.scope, &routes.active, record))
+        })
+    }
+
     pub(crate) fn logical_locator(&self) -> Option<&OnionLocator> {
         self.mutating().then_some(&self.admission.genesis)
     }
@@ -532,6 +549,35 @@ impl StreamIntake {
     }
 }
 
+/// Take the exact Commit from the trusted controller's durable route state.
+/// A candidate or an uncommitted handover cannot provide this record.
+fn hub_successor_record(routes: &CommittedRoutes, scope: &RouteScope) -> Option<Digest> {
+    // The local signed controller bounds its complete history to 32 entries.
+    if routes.active.generation <= 1 || routes.completed.len() > 32 {
+        return None;
+    }
+    let mut record = None;
+    for state in routes.completed.iter() {
+        let offer = &state.offer.offer;
+        if offer.scope != *scope || offer.candidate != routes.active {
+            continue;
+        }
+        let decision = &state.decision.as_ref()?.decision;
+        if !matches!(decision.kind, DecisionKind::Commit { .. }) {
+            continue;
+        }
+        if decision.candidate_generation != routes.active.generation
+            || decision.rotation_id != offer.rotation_id
+            || decision.offer_digest != offer.commitment().ok()?
+            || record.is_some()
+        {
+            return None;
+        }
+        record = Some(decision.commitment().ok()?);
+    }
+    record
+}
+
 fn matches_version(version: &RouteVersion, publication: &OnionPublication) -> bool {
     publication.locator_generation().get() == version.generation
         && publication.locator().to_string() == version.locator
@@ -541,6 +587,85 @@ fn matches_version(version: &RouteVersion, publication: &OnionPublication) -> bo
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn hub_successor_requires_the_exact_completed_commit() {
+        use harw_protocol::onion_rollover::{HandoverProgress, RouteDecision, RouteOffer, SignedDecision};
+
+        let scope = RouteScope {
+            deployment: "deployment".into(),
+            service: CLIENT_ONION_SERVICE.into(),
+            plane: RolloverPlane::Client,
+            node: "owner".into(),
+            transport_fingerprint: [1; 32],
+            tenant: "tenant".into(),
+            recipient_node: "recipient".into(),
+            recipient_fingerprint: [2; 32],
+            enrollment_revision: 1,
+            policy_revision: 1,
+            authority_id: "authority".into(),
+            authority_version: 1,
+        };
+        let prior = RouteVersion {
+            generation: 1,
+            locator: format!("{}.onion:443", "a".repeat(56)),
+        };
+        let active = RouteVersion {
+            generation: 2,
+            locator: format!("{}.onion:443", "b".repeat(56)),
+        };
+        let offer = RouteOffer {
+            version: VERSION,
+            scope: scope.clone(),
+            prior: prior.clone(),
+            prior_record: [3; 32],
+            prior_lineage: [4; 32],
+            prior_high_water: 1,
+            candidate: active.clone(),
+            rotation_id: [5; 16],
+            probe_nonce: [6; 32],
+            not_before_ms: 10,
+            expires_at_ms: 50,
+        };
+        let decision = RouteDecision {
+            version: VERSION,
+            offer_digest: offer.commitment().expect("offer"),
+            rotation_id: offer.rotation_id,
+            candidate_generation: 2,
+            decided_at_ms: 20,
+            decision_epoch: 1,
+            kind: DecisionKind::Commit { drain_until_ms: 30 },
+        };
+        let record = decision.commitment().expect("decision");
+        let commit = HandoverState {
+            offer: SignedOffer { offer, signature: Vec::new() },
+            decision: Some(SignedDecision { decision, signature: Vec::new() }),
+            progress: HandoverProgress { required: 1, staged: 1, committed: 1 },
+        };
+        let mut routes = CommittedRoutes {
+            active: active.clone(),
+            admit_mutations: true,
+            candidate: None,
+            draining: None,
+            handover: Some(commit.clone()),
+            completed: Arc::from([]),
+        };
+        assert_eq!(hub_successor_record(&routes, &scope), None);
+        routes.completed = Arc::from([commit.clone()]);
+        assert_eq!(hub_successor_record(&routes, &scope), Some(record));
+        routes.active = prior;
+        assert_eq!(hub_successor_record(&routes, &scope), None);
+        routes.active = active;
+        let mut other_scope = scope.clone();
+        other_scope.recipient_node = "different".into();
+        assert_eq!(hub_successor_record(&routes, &other_scope), None);
+        routes.completed = Arc::from([commit.clone(), commit.clone()]);
+        assert_eq!(hub_successor_record(&routes, &scope), None);
+        let mut aborted = commit;
+        aborted.decision.as_mut().expect("existing decision").decision.kind = DecisionKind::Abort;
+        routes.completed = Arc::from([aborted]);
+        assert_eq!(hub_successor_record(&routes, &scope), None);
+    }
 
     #[test]
     fn rollover_hold_waits_for_current_mutation_and_refuses_the_next() {

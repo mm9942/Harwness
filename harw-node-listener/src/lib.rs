@@ -43,6 +43,11 @@ use harw_protocol::channel::{
     CLIENT_DOD_PATH, CLIENT_FILES_PATH, ClientChannel, is_dod_method, is_files_method,
 };
 use harw_protocol::owner_placement::OWNER_PROOF_PATH;
+use harw_protocol::onion_rollover::hub_observer::HUB_SUCCESSOR_PROOF_PATH;
+#[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+mod hub_successor;
+#[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+pub use hub_successor::{HubSuccessorProofHandler, HubSuccessorPublication};
 use harw_protocol::session_wire::{GatewayListenerInfo, ListenerKind};
 use harw_session_host::listeners::{ListenerAdmission, ListenerLease};
 use harw_session_host::{ConnectionId, HostConnection, HostError, OwnerProcessPin, SessionHost};
@@ -590,6 +595,8 @@ pub struct ListenerService {
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
     owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    hub_successor_proof: Option<Arc<dyn HubSuccessorProofHandler>>,
     proof_configured: bool,
     admission: Arc<OnceLock<ListenerAdmission>>,
     handler: Arc<UpgradeHandler>,
@@ -628,6 +635,20 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 Ok(box_response(status(StatusCode::SERVICE_UNAVAILABLE, "listener disabled")))
             });
         };
+        if request.uri().path() == HUB_SUCCESSOR_PROOF_PATH {
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            {
+                let proof = self.hub_successor_proof.clone();
+                let host = Arc::clone(&self.handler.host);
+                let onion = self.onion.clone();
+                let route = self.rollover.clone();
+                return Box::pin(async move {
+                    Ok(hub_successor::serve(request, proof, admission, host, onion, route).await)
+                });
+            }
+            #[cfg(not(all(target_os = "linux", feature = "onion-rollover")))]
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+        }
         if matches!(request.uri().path(), harw_protocol::onion_rollover::PROBE_PATH
             | harw_protocol::onion_rollover::STATE_PATH | harw_protocol::onion_rollover::COMMITTED_PATH)
         {
@@ -827,6 +848,8 @@ pub struct NodeListener {
     provider_link: Option<Arc<dyn ProviderLink>>,
     direct_owner_status: Option<Arc<OwnerProcessPin>>,
     owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    hub_successor_proof: Option<Arc<dyn HubSuccessorProofHandler>>,
     admission: Arc<OnceLock<ListenerAdmission>>,
     server: NodeTransportServer,
     handler: Arc<UpgradeHandler>,
@@ -851,6 +874,8 @@ impl NodeListener {
             provider_link: None,
             direct_owner_status: None,
             owner_observe_proof: None,
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            hub_successor_proof: None,
             admission: Arc::new(OnceLock::new()),
             handler: Arc::new(UpgradeHandler::new(host, mapper, limits)),
         }
@@ -911,6 +936,17 @@ impl NodeListener {
         self
     }
 
+    /// Opt in to the fixed Hub successor proof route after independently
+    /// provisioning the Client authority and Hub/Owner trust in the handler.
+    /// Only a managed publication backed by a completed Commit can serve it.
+    /// Genesis enrollment requires a separate operator-verified path.
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    #[must_use]
+    pub fn with_hub_successor_proof(mut self, proof: Arc<dyn HubSuccessorProofHandler>) -> Self {
+        self.hub_successor_proof = Some(proof);
+        self
+    }
+
     fn owner_lane(&self, lane: OwnerProofIngress) -> ListenerService {
         let established = lane == OwnerProofIngress::EstablishedStreamOnly;
         let signed = self
@@ -931,6 +967,8 @@ impl NodeListener {
             provider_link: self.provider_link.clone(),
             direct_owner_status: self.direct_owner_status.clone(),
             owner_observe_proof: signed,
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            hub_successor_proof: if established { self.hub_successor_proof.clone() } else { None },
             proof_configured: self.owner_observe_proof.is_some(),
             admission: self.admission.clone(),
             handler: self.handler.clone(),

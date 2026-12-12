@@ -351,6 +351,32 @@ impl PinnedReservedObserveSigner {
     ) -> Self {
         Self { host, custody, hub }
     }
+
+    /// Answers a successor challenge with the mounted Owner's process key
+    /// on the already pinned Hub channel.
+    #[cfg(feature = "hub-owner-onion")]
+    pub async fn handle_hub_successor<B>(
+        &self,
+        request: Request<B>,
+        policy: crate::owner_process_proof::hub_observer::LocalHubSuccessorPolicy<'_>,
+    ) -> Response<NodeBody>
+    where
+        B: BodyExt + Unpin + Send,
+        B::Data: AsRef<[u8]> + Send,
+    {
+        if self.host.is_draining()
+            || !harw_node_transport::owner_process_channel_binding_of(&request)
+                .is_some_and(|channel| self.hub.accepts_hub_channel(&channel))
+        {
+            return refusal();
+        }
+        crate::owner_process_proof::hub_observer::owner_hub_successor_response(
+            request,
+            &self.custody,
+            policy,
+        )
+        .await
+    }
 }
 
 #[cfg(feature = "hub-owner-process-custody")]
