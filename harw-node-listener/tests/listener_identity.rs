@@ -697,3 +697,7 @@ async fn intake_refuses_a_device_missing_from_the_registry_with_403() -> TestRes
 #[cfg(all(target_os = "linux", feature = "live-onion-files"))]
 #[path = "listener_identity/live_files.rs"]
 mod live_files;
+
+#[cfg(all(target_os = "linux", feature = "live-onion-rollover"))]
+#[path = "listener_identity/live_desktop_chat_cutover.rs"]
+mod live_desktop_chat_cutover;

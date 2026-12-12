@@ -4806,6 +4806,7 @@ dependencies = [
  "harw-protocol",
  "harw-session-host",
  "harw-session-remote",
+ "harw-session-store",
  "harw-session-ws",
  "harw-terminal",
  "harw-types",
