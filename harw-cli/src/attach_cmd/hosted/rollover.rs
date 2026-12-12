@@ -241,8 +241,51 @@ impl ManagedTarget {
         let cancellation = ConnectCancellation::new();
         self.owner.synchronize_channel_before(deadline, &cancellation).await
             .map_err(|error| error.to_string())?;
+        self.connect_session_before(options, deadline, &cancellation).await
+    }
+
+    pub(in crate::attach_cmd) async fn connect_visit(
+        &self,
+        options: ConnectOptions,
+        newer_than: Option<u64>,
+    ) -> Result<Option<(RemotePort, u64)>, String> {
+        self.verify().await?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let cancellation = ConnectCancellation::new();
+        self.owner
+            .synchronize_channel_before(deadline, &cancellation)
+            .await
+            .map_err(|error| error.to_string())?;
+        let generation = self.active_generation_before(deadline).await?;
+        if newer_than.is_some_and(|previous| generation <= previous) {
+            return Ok(None);
+        }
+        let port = self.connect_session_before(options, deadline, &cancellation).await?;
+        if self.active_generation_before(deadline).await? != generation
+            || port.connection().route_retired()
+        {
+            port.connection().abort_transport();
+            return Err("The signed Onion generation changed during attach".into());
+        }
+        Ok(Some((port, generation)))
+    }
+
+    async fn active_generation_before(&self, deadline: Instant) -> Result<u64, String> {
+        tokio::time::timeout_at(deadline, self.owner.status())
+            .await
+            .map_err(|_| "The managed Onion generation could not be checked in time")?
+            .map(|status| status.active_generation.get())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn connect_session_before(
+        &self,
+        options: ConnectOptions,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<RemotePort, String> {
         let connection = self.owner.acquire_channel(
-            ClientChannel::Session, b"desktop-attach", options, deadline, &cancellation,
+            ClientChannel::Session, b"desktop-attach", options, deadline, cancellation,
         ).await.map_err(|error| error.to_string())?;
         if let Err(error) = self.verify().await {
             connection.abort_transport();

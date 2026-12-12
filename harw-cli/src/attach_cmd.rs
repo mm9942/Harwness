@@ -342,9 +342,33 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
         };
         let options = ConnectOptions::new("harw attach");
         #[cfg(all(target_os = "linux", feature = "onion"))]
-        let connection = match managed {
-            Some(owner) => owner.connect(options).await?,
-            None => target.connect_unmanaged(home_override, options).await?,
+        let (connection, reconnect) = match managed {
+            Some(owner) => {
+                let (port, generation) = owner.connect_visit(options.clone(), None).await?
+                    .ok_or("The enrolled Onion connection was unavailable")?;
+                let host_epoch = port.connection().hello_ack().host_epoch;
+                let reconnect = harw_tui::attach::AttachReconnect::new(generation, move |previous| {
+                    let owner = owner.clone();
+                    let options = options.clone();
+                    Box::pin(async move {
+                        let next = owner.connect_visit(options, Some(previous)).await
+                            .map_err(harw_tui::attach::AttachError::Port)?;
+                        let Some((port, generation)) = next else {
+                            return Ok(None);
+                        };
+                        let hello = port.connection().hello_ack();
+                        if hello.host_epoch != host_epoch || !hello.granted.observe {
+                            port.connection().abort_transport();
+                            return Err(harw_tui::attach::AttachError::Port(
+                                "The successor did not grant Observe for the original host epoch".into(),
+                            ));
+                        }
+                        Ok(Some((Arc::new(port) as Arc<dyn SessionPort>, generation)))
+                    })
+                });
+                (port, Some(reconnect))
+            }
+            None => (target.connect_unmanaged(home_override, options).await?, None),
         };
         #[cfg(not(all(target_os = "linux", feature = "onion")))]
         let connection = target.connect_unmanaged(home_override, options).await?;
@@ -357,6 +381,13 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
             ),
             None => None,
         };
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Some(reconnect) = reconnect {
+            let dod = dod.map(|connector| Arc::new(connector) as Arc<dyn harw_tui::hosted_dod::HostedDodConnector>);
+            return harw_tui::attach::run_attach_with_managed_route(port, session, dod, reconnect)
+                .await
+                .map_err(|error| error.to_string());
+        }
         #[cfg(all(unix, feature = "onion"))]
         if let Some(dod) = dod {
             return harw_tui::attach::run_attach_with_dod(port, session, Arc::new(dod))

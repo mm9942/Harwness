@@ -330,8 +330,7 @@ impl ScopedPublication {
         }
     }
 
-    /// Terminal writers cannot retain the old publication during reply drain.
-    #[cfg(feature = "onion-terminal")]
+    /// New terminal work and owner proofs cannot use an old publication during reply drain.
     pub(crate) async fn mutations_retired(&self) {
         let mut routes = self.admission.routes.clone();
         loop {

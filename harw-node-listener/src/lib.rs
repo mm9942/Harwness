@@ -161,9 +161,9 @@ impl ClientStreamScope {
         self.admission.with_live_registration(upgrade)
     }
 
-    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
-    async fn terminal_retired(&self) {
-        #[cfg(feature = "onion-rollover")]
+    /// Stop new work as soon as the current route stops admitting it.
+    async fn current_retired(&self) {
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
         if let Some(rollover) = &self.rollover {
             tokio::select! {
                 () = self.admission.retired() => {},
@@ -655,7 +655,9 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 return Box::pin(async { Ok(box_response(status(StatusCode::SERVICE_UNAVAILABLE, ""))) });
             }
             let path = request.uri().path();
-            let admitted_path = channel.session_wire_route().is_some_and(|(route, _)| path == route);
+            let admitted_path = channel.session_wire_route().is_some_and(|(route, _)| path == route)
+                || path == OWNER_PROOF_PATH
+                    && matches!(&self.owner_observe_proof, Some((OwnerProofIngress::OnionOnly, _)));
             #[cfg(feature = "onion-terminal")]
             let admitted_path = admitted_path || path == harw_protocol::terminal::TERMINAL_WS_PATH;
             if !admitted_path {
@@ -696,28 +698,30 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
         }
         if request.uri().path() == OWNER_PROOF_PATH {
             let proof = self.owner_proof();
-            #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
-            let onion = self.onion.clone();
+            let scope = ClientStreamScope {
+                admission,
+                onion: self.onion.clone(),
+                #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+                rollover: self.rollover.clone(),
+            };
             let host = Arc::clone(&self.handler.host);
             return Box::pin(async move {
                 let Some(proof) = proof else {
                     return Ok(box_response(status(StatusCode::NOT_FOUND, "")));
                 };
-                let live = || {
-                    #[cfg(any(feature = "onion-files", feature = "onion-terminal"))]
-                    if onion.as_ref().is_some_and(|ingress| !ingress.is_client()) {
-                        return false;
+                let live = || scope.current() && !host.is_draining();
+                if !live() {
+                    return Ok(box_response(status(StatusCode::FORBIDDEN, "")));
+                }
+                // A proof starts a one-use Observe exchange, so a predecessor
+                // may not keep signing it during its ordinary reply drain.
+                tokio::select! {
+                    biased;
+                    () = scope.current_retired() => Ok(box_response(status(StatusCode::FORBIDDEN, ""))),
+                    answer = proof.handle(request) => {
+                        if live() { Ok(answer) } else { Ok(box_response(status(StatusCode::FORBIDDEN, ""))) }
                     }
-                    admission.enabled() && !host.is_draining()
-                };
-                if !live() {
-                    return Ok(box_response(status(StatusCode::FORBIDDEN, "")));
                 }
-                let answer = proof.handle(request).await;
-                if !live() {
-                    return Ok(box_response(status(StatusCode::FORBIDDEN, "")));
-                }
-                Ok(answer)
             });
         }
         let peer = peer_of(&request);

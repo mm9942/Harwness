@@ -1849,16 +1849,71 @@ mod tests {
             !live,
         );
         assert!(current.pending_owner_reporter.is_some());
+        // The authorized live fixture takes the production managed inlet on
+        // Linux. Its configured genesis is the current durable route.
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        let managed = if let Some(onion) = onion.as_ref() {
+            use harw_node_listener::rollover::{CommittedRoutes, RolloverAdmissionOwner};
+            use harw_protocol::channel::CLIENT_ONION_SERVICE;
+            use harw_protocol::onion_rollover::{RolloverPlane, RouteScope, RouteVersion};
+
+            let scope = RouteScope {
+                deployment: "fixture-deployment".into(),
+                service: CLIENT_ONION_SERVICE.into(),
+                plane: RolloverPlane::Client,
+                node: gateway.id.as_str().into(),
+                transport_fingerprint: harw_node_transport::node_key_fingerprint(
+                    &gateway.identity.public_key,
+                )
+                .ok_or("fixture gateway key")?,
+                tenant: tenant.as_str().into(),
+                recipient_node: phone.id.as_str().into(),
+                recipient_fingerprint: phone_key,
+                enrollment_revision: 1,
+                policy_revision: 1,
+                authority_id: "fixture-authority".into(),
+                authority_version: 1,
+            };
+            let routes = CommittedRoutes {
+                active: RouteVersion {
+                    generation: 1,
+                    locator: onion.owner_locator.to_string(),
+                },
+                admit_mutations: true,
+                candidate: None,
+                draining: None,
+                handover: None,
+                completed: Arc::from([]),
+            };
+            Some(RolloverAdmissionOwner::from_durable_routes(
+                scope,
+                onion.owner_locator.clone(),
+                routes,
+            )?)
+        } else {
+            None
+        };
         #[cfg(feature = "owner-placement-hub-onion")]
         let publication = if let Some(onion) = onion.as_ref() {
             let intake = current.intake();
+            #[cfg(target_os = "linux")]
+            let managed_route = managed.as_ref().map(|(_, route, _)| route.clone());
             Some(
                 harw_onion::OnionServer::launch_verified(
                     onion.owner_config.clone(),
                     |_| {},
                     move |stream| {
                         let intake = intake.clone();
+                        #[cfg(target_os = "linux")]
+                        let route = managed_route.clone();
                         async move {
+                            #[cfg(target_os = "linux")]
+                            if let Some(route) = route {
+                                let _ = intake
+                                    .serve_managed_rollover(stream, route, None, Duration::from_secs(30))
+                                    .await;
+                                return;
+                            }
                             let _ = intake.serve_onion(stream, Duration::from_secs(30)).await;
                         }
                     },
@@ -1891,6 +1946,26 @@ mod tests {
             onion.as_ref(),
         )
         .await?;
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        if let (Some((owner, _, _)), Some(onion)) = (&managed, &onion) {
+            owner.hold_current_mutations();
+            let io = wait_for_fixture_onion(&onion.proof, &onion.owner_locator).await?;
+            let mut connection = NodeTransportClient::connect_over(
+                io,
+                &hub.local,
+                &gateway.id,
+                &client_verifier,
+                &Default::default(),
+            )
+            .await?;
+            let request = http::Request::post(harw_protocol::owner_placement::OWNER_PROOF_PATH)
+                .header(http::header::HOST, "localhost")
+                .body(empty_body())?;
+            assert_eq!(
+                connection.send_request(request).await?.status(),
+                http::StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
         #[cfg(feature = "owner-placement-hub-onion")]
         if let Some(publication) = publication {
             publication.stop_and_join().await;

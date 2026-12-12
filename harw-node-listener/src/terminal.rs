@@ -172,7 +172,7 @@ impl TerminalRoute {
                         let _guard = guard;
                         tokio::select! {
                             biased;
-                            () = carrier.terminal_retired() => {},
+                            () = carrier.current_retired() => {},
                             () = run(socket, access, closed, slot, version) => {},
                         }
                     },

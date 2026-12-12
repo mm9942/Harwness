@@ -13,11 +13,13 @@
 //! host reports it (replay and live therefore look the same).
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::Write;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use harw_protocol::session_wire::{
-    ApprovalRespondParams, AttachParams, CreateParams, DEFAULT_TAIL_ITEMS, InterruptParams,
+    ApprovalRespondParams, AttachAck, AttachParams, CreateParams, DEFAULT_TAIL_ITEMS, InterruptParams,
     RespondResult, SubmitParams, SubmitResult,
 };
 use harw_protocol::{
@@ -47,6 +49,8 @@ pub enum AttachError {
     NotImplemented(&'static str),
     /// The session port failed.
     Port(String),
+    /// The connection ended before a call or stream could be completed.
+    Transport(String),
     /// The caller's authority was revoked.
     Revoked,
     /// No session matches the given id or prefix.
@@ -68,7 +72,7 @@ impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotImplemented(what) => write!(f, "not implemented: {what}"),
-            Self::Port(detail) => write!(f, "session port: {detail}"),
+            Self::Port(detail) | Self::Transport(detail) => write!(f, "session port: {detail}"),
             Self::Revoked => f.write_str("session access revoked"),
             Self::NoMatch(id) => write!(f, "no session matches `{id}`"),
             Self::Ambiguous(list) => write!(f, "several sessions match; choose one: {list}"),
@@ -87,6 +91,7 @@ impl From<PortError> for AttachError {
     fn from(error: PortError) -> Self {
         match error {
             PortError::Revoked => Self::Revoked,
+            error @ PortError::Transport(_) => Self::Transport(error.to_string()),
             other => Self::Port(other.to_string()),
         }
     }
@@ -142,7 +147,7 @@ pub async fn run_attach(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
 ) -> Result<(), AttachError> {
-    run_stdio(port, session, #[cfg(feature = "onion-dod")] None).await
+    run_stdio(port, session, None, #[cfg(feature = "onion-dod")] None).await
 }
 
 /// Mounts `/dod` on an interactive attachment to its already-selected source.
@@ -152,12 +157,43 @@ pub async fn run_attach_with_dod(
     session: Option<SessionId>,
     dod: Arc<dyn crate::hosted_dod::HostedDodConnector>,
 ) -> Result<(), AttachError> {
-    run_stdio(port, session, Some(dod)).await
+    run_stdio(port, session, None, Some(dod)).await
+}
+
+/// The authenticated successor and its signed locator generation.
+pub type AttachReconnectFuture =
+    Pin<Box<dyn Future<Output = Result<Option<(Arc<dyn SessionPort>, u64)>, AttachError>> + Send>>;
+
+/// One managed desktop attachment and its exact successor selector.
+pub struct AttachReconnect {
+    generation: u64,
+    connect: Box<dyn Fn(u64) -> AttachReconnectFuture + Send + Sync>,
+}
+
+impl AttachReconnect {
+    pub fn new(
+        generation: u64,
+        connect: impl Fn(u64) -> AttachReconnectFuture + Send + Sync + 'static,
+    ) -> Self {
+        Self { generation, connect: Box::new(connect) }
+    }
+}
+
+/// Run a managed attachment whose verified successor can resume the same view.
+#[cfg(feature = "onion-dod")]
+pub async fn run_attach_with_managed_route(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+    reconnect: AttachReconnect,
+) -> Result<(), AttachError> {
+    run_stdio(port, session, Some(reconnect), dod).await
 }
 
 async fn run_stdio(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
+    reconnect: Option<AttachReconnect>,
     #[cfg(feature = "onion-dod")] dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
 ) -> Result<(), AttachError> {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -186,6 +222,7 @@ async fn run_stdio(
     attach_loop_inner(port, session, AttachInput {
         lines: rx,
         advance: Some(advance),
+        reconnect,
         #[cfg(feature = "onion-dod")]
         dod,
     }, &mut out).await
@@ -357,6 +394,8 @@ struct View<'a> {
     port: Arc<dyn SessionPort>,
     session: SessionId,
     head: Cursor,
+    replay_cursor: Cursor,
+    host_epoch: u64,
     can_steer: bool,
     can_approve: bool,
     pending: VecDeque<ApprovalRequest>,
@@ -447,6 +486,7 @@ impl View<'_> {
             }
             _ => {}
         }
+        self.replay_cursor = self.replay_cursor.max(env.cursor);
         Ok(Flow::Continue)
     }
 
@@ -655,6 +695,7 @@ pub async fn attach_loop(
     attach_loop_inner(port, session, AttachInput {
         lines: input,
         advance: None,
+        reconnect: None,
         #[cfg(feature = "onion-dod")]
         dod: None,
     }, out).await
@@ -663,6 +704,7 @@ pub async fn attach_loop(
 struct AttachInput {
     lines: mpsc::UnboundedReceiver<String>,
     advance: Option<std::sync::mpsc::Sender<()>>,
+    reconnect: Option<AttachReconnect>,
     #[cfg(feature = "onion-dod")]
     dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
 }
@@ -696,9 +738,11 @@ async fn attach_loop_inner(
         writeln!(out, "/dod opens the security view for this pinned worker")?;
     }
     let mut view = View {
-        port: Arc::clone(&port),
+        port,
         session: session_id.clone(),
         head: ack.head,
+        replay_cursor: ack.replay_from,
+        host_epoch: ack.host_epoch,
         can_steer: ack.granted.steer,
         can_approve: ack.granted.approve,
         pending: VecDeque::new(),
@@ -707,7 +751,7 @@ async fn attach_loop_inner(
     };
     let result = pump(&mut view, frames, &mut input).await;
     // Best effort: the attachment may already be gone.
-    let _ = port.detach(session_id).await;
+    let _ = view.port.detach(session_id).await;
     result
 }
 
@@ -724,16 +768,22 @@ async fn pump(
     input: &mut AttachInput,
 ) -> Result<(), AttachError> {
     let mut reattaches = 0_u32;
+    let mut discard_predecessor_input = false;
     loop {
         let event = tokio::select! {
             frame = frames.next() => Event::Frame(Box::new(frame)),
             line = input.lines.recv() => Event::Line(line),
         };
         match event {
-            Event::Frame(frame) => match *frame {
-                Ok(Some(env)) => match view.on_frame(&env)? {
-                    Flow::Continue => reattaches = 0,
-                    Flow::Reattach(from) => {
+            Event::Frame(frame) => {
+                let handled = match *frame {
+                    Ok(Some(env)) => view.on_frame(&env),
+                    Ok(None) => Err(AttachError::StreamEnded),
+                    Err(error) => Err(error.into()),
+                };
+                match handled {
+                    Ok(Flow::Continue) => reattaches = 0,
+                    Ok(Flow::Reattach(from)) => {
                         reattaches += 1;
                         if reattaches > MAX_REATTACH {
                             return Err(AttachError::Port(
@@ -741,17 +791,38 @@ async fn pump(
                             ));
                         }
                         let session = view.session.clone();
-                        let (head, new_frames) = reattach(&view.port, &session, from).await?;
-                        view.head = head;
-                        view.pending.clear();
-                        frames = new_frames;
+                        match reattach(&view.port, &session, from).await {
+                            Ok((ack, new_frames)) => {
+                                view.head = ack.head;
+                                view.replay_cursor = ack.replay_from;
+                                view.pending.clear();
+                                frames = new_frames;
+                            }
+                            Err(error) => {
+                                frames = reconnect_managed(view, input.reconnect.as_mut(), error).await?;
+                                discard_predecessor_input = input.advance.is_some();
+                                reattaches = 0;
+                            }
+                        }
                     }
-                },
-                Ok(None) => return Err(AttachError::StreamEnded),
-                Err(error) => return Err(error.into()),
-            },
+                    Err(error) => {
+                        frames = reconnect_managed(view, input.reconnect.as_mut(), error).await?;
+                        // The line reader may already own stdin on the predecessor.
+                        // Its one outstanding line must not act on the new view.
+                        discard_predecessor_input = input.advance.is_some();
+                        reattaches = 0;
+                    }
+                }
+            }
             Event::Line(None) => return Ok(()),
             Event::Line(Some(line)) => {
+                if std::mem::take(&mut discard_predecessor_input) {
+                    writeln!(view.out, "! Input from the prior view was discarded. Enter your command again.")?;
+                    if let Some(advance) = &input.advance {
+                        let _ = advance.send(());
+                    }
+                    continue;
+                }
                 #[cfg(feature = "onion-dod")]
                 if line.trim() == "/dod" {
                     if let Some(connector) = input.dod.clone() {
@@ -767,8 +838,15 @@ async fn pump(
                     }
                     continue;
                 }
-                if view.on_input(&line).await? {
-                    return Ok(());
+                match view.on_input(&line).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(error @ AttachError::Transport(_)) if input.reconnect.is_some() => {
+                        frames = reconnect_managed(view, input.reconnect.as_mut(), error).await?;
+                        writeln!(view.out, "! Check the result of your last command before trying it again.")?;
+                        reattaches = 0;
+                    }
+                    Err(error) => return Err(error),
                 }
                 if let Some(advance) = &input.advance {
                     let _ = advance.send(());
@@ -778,11 +856,51 @@ async fn pump(
     }
 }
 
+async fn reconnect_managed(
+    view: &mut View<'_>,
+    reconnect: Option<&mut AttachReconnect>,
+    error: AttachError,
+) -> Result<Box<dyn FrameSource>, AttachError> {
+    if !matches!(
+        error,
+        AttachError::StreamEnded | AttachError::Transport(_) | AttachError::HostDraining { .. }
+    ) {
+        return Err(error);
+    }
+    let Some(reconnect) = reconnect else {
+        return Err(error);
+    };
+    let Some((port, generation)) = (reconnect.connect)(reconnect.generation).await? else {
+        return Err(error);
+    };
+    if generation <= reconnect.generation {
+        return Err(error);
+    }
+    let (ack, frames) = reattach(&port, &view.session, view.replay_cursor).await?;
+    if ack.session.session_id != view.session
+        || ack.host_epoch != view.host_epoch || !ack.granted.observe
+    {
+        let _ = port.detach(view.session.clone()).await;
+        return Err(AttachError::Port(
+            "The successor did not serve the original session and host epoch".into(),
+        ));
+    }
+    view.port = port;
+    view.head = ack.head;
+    view.replay_cursor = ack.replay_from;
+    view.can_steer &= ack.granted.steer;
+    view.can_approve &= ack.granted.approve;
+    view.pending.clear();
+    reconnect.generation = generation;
+    writeln!(view.out, "-- resumed this session on signed Onion generation {generation}")?;
+    Ok(frames)
+}
+
 async fn reattach(
     port: &Arc<dyn SessionPort>,
     session: &SessionId,
     from: Cursor,
-) -> Result<(Cursor, Box<dyn FrameSource>), AttachError> {
+) -> Result<(AttachAck, Box<dyn FrameSource>), AttachError> {
     let (ack, frames) = port
         .attach(AttachParams {
             session_id: session.clone(),
@@ -791,7 +909,7 @@ async fn reattach(
             tail_items: DEFAULT_TAIL_ITEMS,
         })
         .await?;
-    Ok((ack.head, frames))
+    Ok((ack, frames))
 }
 
 async fn pick_session(
@@ -864,8 +982,14 @@ mod tests {
     struct Fake {
         sessions: Vec<SessionSummary>,
         attach_error: Option<PortError>,
+        attach_head: Cursor,
+        attach_from: Cursor,
+        attach_epoch: Option<u64>,
+        attaches: Mutex<Vec<AttachParams>>,
         frames: Mutex<Vec<FrameEnvelope>>,
+        stream_error: Option<PortError>,
         submits: Mutex<Vec<SubmitParams>>,
+        submit_error: Option<PortError>,
         submit_result: Mutex<Option<SubmitResult>>,
         responds: Mutex<Vec<ApprovalRespondParams>>,
         detached: Mutex<u32>,
@@ -890,6 +1014,9 @@ mod tests {
             if let Some(e) = self.attach_error.clone() {
                 return Box::pin(async move { Err(e) });
             }
+            if let Ok(mut attaches) = self.attaches.lock() {
+                attaches.push(p.clone());
+            }
             let frames: VecDeque<_> = self
                 .frames
                 .lock()
@@ -897,7 +1024,11 @@ mod tests {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|f| Ok(Some(f)))
+                .chain(self.stream_error.clone().map(Err))
                 .collect();
+            let head = self.attach_head;
+            let replay_from = self.attach_from;
+            let host_epoch = self.attach_epoch.unwrap_or(1);
             Box::pin(async move {
                 let ack = AttachAck {
                     session: summary(p.session_id.as_str()),
@@ -908,9 +1039,9 @@ mod tests {
                         control: false,
                         ..ClientCaps::default()
                     },
-                    head: Cursor::default(),
-                    replay_from: Cursor::default(),
-                    host_epoch: 1,
+                    head,
+                    replay_from,
+                    host_epoch,
                 };
                 Ok((ack, Box::new(Frames(frames)) as Box<dyn FrameSource>))
             })
@@ -927,6 +1058,9 @@ mod tests {
         fn submit(&self, p: SubmitParams) -> PortFuture<'_, SubmitResult> {
             if let Ok(mut s) = self.submits.lock() {
                 s.push(p);
+            }
+            if let Some(error) = self.submit_error.clone() {
+                return Box::pin(async move { Err(error) });
             }
             let r = self
                 .submit_result
@@ -1002,6 +1136,135 @@ mod tests {
         });
         let (result, _) = drive(fake, Some("s1"), &[]).await;
         assert!(matches!(result, Err(AttachError::Revoked)));
+    }
+
+    #[tokio::test]
+    async fn managed_reattach_uses_rendered_cursor_and_discards_predecessor_input()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        let session = SessionId::from_str("same-session");
+        let shown = Cursor { generation: 1, durable: 8, live: 3 };
+        let predecessor = Arc::new(Fake {
+            attach_head: Cursor { durable: 15, ..shown },
+            attach_from: Cursor { durable: 4, ..shown },
+            frames: Mutex::new(vec![FrameEnvelope {
+                session_id: session.clone(),
+                cursor: shown,
+                frame: SessionFrame::Heartbeat,
+            }]),
+            stream_error: Some(PortError::Transport("predecessor retired".into())),
+            ..Fake::default()
+        });
+        let successor = Arc::new(Fake::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (advance, _reader) = std::sync::mpsc::channel();
+        let next = successor.clone();
+        let reconnect = AttachReconnect::new(4, move |previous| {
+            assert_eq!(previous, 4);
+            let tx = tx.clone();
+            let port = Arc::clone(&next) as Arc<dyn SessionPort>;
+            Box::pin(async move {
+                let _ = tx.send("predecessor text".into());
+                let _ = tx.send("/detach".into());
+                Ok(Some((port, 5)))
+            })
+        });
+        let mut out = Vec::new();
+        let input = AttachInput {
+            lines: rx,
+            advance: Some(advance),
+            reconnect: Some(reconnect),
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            attach_loop_inner(predecessor.clone(), Some(session.clone()), input, &mut out),
+        ).await??;
+        let attaches = successor.attaches.lock().map_err(|_| "attach lock")?;
+        assert_eq!(attaches.len(), 1);
+        assert_eq!(attaches[0].from, Some(shown));
+        assert_eq!(attaches[0].session_id, session);
+        assert!(predecessor.submits.lock().map_err(|_| "submit lock")?.is_empty());
+        assert!(successor.submits.lock().map_err(|_| "submit lock")?.is_empty());
+        assert_eq!(*successor.detached.lock().map_err(|_| "detach lock")?, 1);
+        assert!(String::from_utf8_lossy(&out).contains("prior view was discarded"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_reattach_never_resends_a_submit_with_unknown_outcome()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        let predecessor = Arc::new(Fake {
+            submit_error: Some(PortError::Transport("outcome unknown".into())),
+            ..Fake::default()
+        });
+        let successor = Arc::new(Fake::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send("original submit".into())?;
+        let next = successor.clone();
+        let reconnect = AttachReconnect::new(1, move |_| {
+            let tx = tx.clone();
+            let port = Arc::clone(&next) as Arc<dyn SessionPort>;
+            Box::pin(async move {
+                let _ = tx.send("/detach".into());
+                Ok(Some((port, 2)))
+            })
+        });
+        let mut out = Vec::new();
+        let input = AttachInput {
+            lines: rx,
+            advance: None,
+            reconnect: Some(reconnect),
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            attach_loop_inner(predecessor.clone(), Some(SessionId::from_str("s1")), input, &mut out),
+        ).await??;
+        let submits = predecessor.submits.lock().map_err(|_| "submit lock")?;
+        assert_eq!(submits.len(), 1);
+        assert_eq!(submits[0].text, "original submit");
+        assert!(successor.submits.lock().map_err(|_| "submit lock")?.is_empty());
+        assert!(String::from_utf8_lossy(&out).contains("Check the result of your last command"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_reattach_refuses_revocation_and_a_changed_host_epoch()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        for error in [PortError::Revoked, PortError::Transport("closed".into())] {
+            let revoked = matches!(error, PortError::Revoked);
+            let predecessor = Arc::new(Fake {
+                stream_error: Some(error),
+                ..Fake::default()
+            });
+            let successor = Arc::new(Fake { attach_epoch: Some(2), ..Fake::default() });
+            let next = successor.clone();
+            let reconnect = AttachReconnect::new(1, move |_| {
+                let port = Arc::clone(&next) as Arc<dyn SessionPort>;
+                Box::pin(async move { Ok(Some((port, 2))) })
+            });
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let mut out = Vec::new();
+            let result = attach_loop_inner(predecessor, Some(SessionId::from_str("s1")), AttachInput {
+                lines: rx,
+                advance: None,
+                reconnect: Some(reconnect),
+                #[cfg(feature = "onion-dod")]
+                dod: None,
+            }, &mut out).await;
+            if revoked {
+                assert!(matches!(result, Err(AttachError::Revoked)));
+                assert!(successor.attaches.lock().map_err(|_| "attach lock")?.is_empty());
+            } else {
+                assert!(matches!(result, Err(AttachError::Port(reason)) if reason.contains("host epoch")));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1098,6 +1361,8 @@ mod tests {
             port: fake.clone(),
             session: SessionId::from_str("s1"),
             head: Cursor::default(),
+            replay_cursor: Cursor::default(),
+            host_epoch: 1,
             can_steer: true,
             can_approve: true,
             pending: VecDeque::new(),
