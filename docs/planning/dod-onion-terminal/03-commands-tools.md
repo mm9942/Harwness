@@ -59,6 +59,13 @@ The TUI displays the selected gateway and session with each result. A result
 stays in the current view and is excluded from session history, exports and
 the model's context.
 
+Rust embedders can enable `harwness-sdk/remote-workspace`. Construct a
+`WorkspaceAgentTarget` from the exact listener Onion address, independent
+listener key and granted session. Supply the enrolled agent's `NodeCredentials`
+and the application's private Tor storage to `WorkspaceAgentClient`. A
+connection lists the currently granted operations and can be consumed by
+`read` or `list_dir`. The SDK exposes each returned value as untrusted data.
+
 In the one-shot run, the selected model must declare tool calling and a context
 window. The run exposes each admitted read under a separate
 `remote_<scope>_fs_read` or `remote_<scope>_fs_list` name. Local reads retain

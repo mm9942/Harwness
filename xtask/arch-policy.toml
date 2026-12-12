@@ -328,6 +328,14 @@ layer = "D"
 tcb = true
 [packages."harw-dod-workspace"]
 layer = "D"
+# PL-100 WP 3.2: independent authorization and signing for the Warden.
+[packages."harw-escalator"]
+layer = "D"
+tcb = true
+# Reconciles exact Warden receipts in the protected Escalator journal.
+[packages."harw-escalator-audit"]
+layer = "D"
+tcb = true
 [packages."harw-sentinel"]
 layer = "D"
 [packages."harw-probe-fs"]
@@ -359,6 +367,9 @@ layer = "A"
 [packages."harw-channel-telegram-transport"]
 layer = "A"
 [packages."harw-cli"]
+layer = "A"
+# Owner-scoped, read-only publication for the Harwness session host.
+[packages."harw-cloud-files"]
 layer = "A"
 [packages."harw-core"]
 layer = "A"
@@ -501,6 +512,12 @@ layer = "A"
 layer = "A"
 [packages."harw-tailscale"]
 layer = "A"
+# Gateway broker and launchers compose job isolation with terminal grants.
+[packages."harw-terminal"]
+layer = "A"
+# Phone VPN composition uses the application-layer Onion relay adapter.
+[packages."harw-vpn"]
+layer = "A"
 [packages."harw-web"]
 layer = "A"
 [packages."harwness-sdk"]
@@ -537,6 +554,27 @@ allowed_internal = ["harw-macros", "harw-types"]
 # Abhängigkeit (harw-test-support nur als Dev-Abhängigkeit).
 [tcb."harw-dod-nft"]
 allowed_internal = []
+
+[tcb."harw-escalator"]
+allowed_internal = [
+    "harw-dod-ladder",
+    "harw-dod-rules",
+    "harw-dod-sentinel",
+    "harw-dod-signals",
+    "harw-dod-warden",
+    "harw-dod-warden-proto",
+    "harw-escalator-audit",
+    "harw-fsutil",
+    "harw-types",
+]
+
+[tcb."harw-escalator-audit"]
+allowed_internal = [
+    "harw-dod-sentinel",
+    "harw-dod-warden-proto",
+    "harw-fsutil",
+    "harw-types",
+]
 
 [tcb."harw-dod-readfs"]
 allowed_internal = ["harw-dod-cap", "harw-macros"]
