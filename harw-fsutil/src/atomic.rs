@@ -175,6 +175,22 @@ pub fn write_atomic_with_outcome(
     write_atomic_with_sync(path, bytes, opts, sync_parent)
 }
 
+/// Replace a single entry relative to an already opened parent directory.
+/// The write, rename and directory sync use that same descriptor even if its
+/// former pathname is replaced. The caller must control directory access.
+pub fn write_atomic_at_with_outcome(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    bytes: &[u8],
+    opts: AtomicWriteOptions,
+) -> io::Result<AtomicWriteOutcome> {
+    let mut parts = Path::new(name).components();
+    if parts.next() != Some(Component::Normal(name)) || parts.next().is_some() {
+        return Err(invalid_input("write_atomic_at: expected one file name"));
+    }
+    write_atomic_at_with_sync(dir, name, bytes, opts, sync_parent)
+}
+
 fn write_atomic_with_sync(
     path: &Path,
     bytes: &[u8],
@@ -191,7 +207,16 @@ fn write_atomic_with_sync(
     };
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let dir = retry_on_intr(|| rustix::fs::openat(CWD, parent, dir_flags, Mode::empty()))?;
-    let dir = dir.as_fd();
+    write_atomic_at_with_sync(dir.as_fd(), name, bytes, opts, sync)
+}
+
+fn write_atomic_at_with_sync(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    bytes: &[u8],
+    opts: AtomicWriteOptions,
+    sync: impl FnOnce(BorrowedFd<'_>) -> io::Result<()>,
+) -> io::Result<AtomicWriteOutcome> {
     ensure_not_shared_writable(dir)?;
 
     let (temp_name, file) = create_temp(dir, name)?;

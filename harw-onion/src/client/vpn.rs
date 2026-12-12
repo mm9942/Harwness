@@ -114,6 +114,32 @@ impl ProtectedOnionClient {
         .map(crate::DialedOnionStream)
     }
 
+    /// Use the protected relay sockets and a separate Terminal circuit group.
+    pub async fn dial_hub_terminal(
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
+    ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
+        self.dial(&self.hub, target.host(), target.port(), preferences(target, Purpose::Terminal, false), timeout)
+            .await
+            .map(|io| crate::DialedTerminalOnionStream {
+                io: Box::pin(super::RetainedOnionStream { io, _client: Arc::clone(&self.hub) }),
+                locator: target.clone(),
+            })
+    }
+
+    /// Connect to the pinned operator command route with the VPN-protected Tor context.
+    pub async fn dial_hub_operator_command(
+        &self, target: &OnionLocator, timeout: Duration,
+    ) -> Result<crate::DialedOperatorCommandOnionStream, OnionError> {
+        self.dial(&self.hub, target.host(), target.port(), preferences(target, Purpose::OperatorCommand, false), timeout)
+            .await
+            .map(|io| crate::DialedOperatorCommandOnionStream {
+                io: Box::pin(super::RetainedOnionStream { io, _client: Arc::clone(&self.hub) }),
+                locator: target.clone(),
+            })
+    }
+
     pub async fn dial_app_onion(
         &self,
         target: &OnionLocator,

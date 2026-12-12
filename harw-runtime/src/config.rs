@@ -99,6 +99,19 @@ pub fn load_config(spec: &RuntimeSpec) -> RuntimeResult<(ResolvedConfig, ConfigT
     load_config_with_agents(spec).map(|(config, _agents, trust)| (config, trust))
 }
 
+/// Loads configuration for a profile the caller already selected. Both
+/// profile configuration and profile-scoped project settings use that name.
+///
+/// # Errors
+/// The same discovery, trust and validation errors as [`load_config`].
+pub fn load_config_for_profile(
+    spec: &RuntimeSpec,
+    profile: &str,
+) -> RuntimeResult<(ResolvedConfig, ConfigTrustReport)> {
+    load_config_with_agents_for_profile(spec, profile)
+        .map(|(config, _agents, trust)| (config, trust))
+}
+
 /// Wie [`load_config`], liefert aber zusätzlich die gesenkten
 /// Agentendefinitionen ([`ConfigAgents`]).
 ///
@@ -118,8 +131,16 @@ pub fn load_config(spec: &RuntimeSpec) -> RuntimeResult<(ResolvedConfig, ConfigT
 pub fn load_config_with_agents(
     spec: &RuntimeSpec,
 ) -> RuntimeResult<(ResolvedConfig, ConfigAgents, ConfigTrustReport)> {
-    let report =
-        harw_home::config_layers_report_at(&spec.home, &spec.cwd).map_err(map_home_error)?;
+    let profile = active_profile_name(&spec.home);
+    load_config_with_agents_for_profile(spec, &profile)
+}
+
+fn load_config_with_agents_for_profile(
+    spec: &RuntimeSpec,
+    profile: &str,
+) -> RuntimeResult<(ResolvedConfig, ConfigAgents, ConfigTrustReport)> {
+    let report = harw_home::paths::config_layers_report_at_profile(&spec.home, profile, &spec.cwd)
+        .map_err(map_home_error)?;
     let LayerReport {
         mut layers,
         untrusted_repo,
@@ -143,14 +164,13 @@ pub fn load_config_with_agents(
     // Repo-Layer in die vertrauenswürdige Präzedenzkette. Der Loader wählt
     // dort `settings.toml`; fehlt diese Datei, bleibt `config.toml` der
     // rückwärtskompatible Fallback.
-    let profile = active_profile_name(&spec.home);
     let markers = base_config
         .harness
         .project_root_markers
         .clone()
         .unwrap_or_default();
     let project = discover_project(&spec.cwd, &markers).map_err(map_home_error)?;
-    let settings_dir = project_settings_dir(&spec.home, &profile, &project_key(&project.root))
+    let settings_dir = project_settings_dir(&spec.home, profile, &project_key(&project.root))
         .map_err(map_home_error)?;
     let settings_path = settings_dir.join("settings.toml");
     if settings_path.is_file() || settings_dir.join("config.toml").is_file() {

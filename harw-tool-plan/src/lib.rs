@@ -74,7 +74,8 @@ pub use gate::{PLAN_MODE_GATE_LABEL, PlanModeGate};
 pub use plan_file::{PlanDir, PlanEntry, PlanFileError};
 pub use prompt::{
     AskUserAnswer, AskUserPrompt, PlanEnterPrompt, PlanExitDecision, PlanExitPrompt,
-    PlanUiReceiver, PlanUiRequest, PlanUiSender, QuestionAnswer, plan_ui_channel,
+    PlanExitWorkDriverTarget, PlanUiReceiver, PlanUiRequest, PlanUiSender, QuestionAnswer,
+    plan_ui_channel,
 };
 pub use provider::PlanToolProvider;
 pub use session::{PinnedPlan, PinnedPlanDoc, PlanModeLock, PlanSession};

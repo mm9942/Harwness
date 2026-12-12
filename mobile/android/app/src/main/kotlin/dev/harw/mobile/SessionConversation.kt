@@ -247,7 +247,7 @@ internal fun SessionConversation(
     val manageSupport = state.manage.support
     val manageOn = manageSupport?.manage == true
     var commandsOpen by rememberSaveable(sessionId) { mutableStateOf(false) }
-    var managedRead by remember(connection, sessionId, state.generation) { mutableStateOf<ComposerManagedRequest?>(null) }
+    var managedRead by remember(connection, sessionId, state.generation, state.sessionResetEpoch) { mutableStateOf<ComposerManagedRequest?>(null) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val titleFallback = rememberAutomaticChatTitle(
         context = ctx, connection = connection, profile = state.profile, deviceNodeId = state.deviceNodeId,
@@ -278,13 +278,22 @@ internal fun SessionConversation(
     if (requestedRead != null && generation != null) {
         val expectedProfile = state.profile
         val expectedNode = state.deviceNodeId
+        val expectedReset = state.sessionResetEpoch
+        DisposableEffect(requestedRead) {
+            onDispose { requestedRead.dispose() }
+        }
         val currentSession = {
             val now = connection.state.value
-            managedRead === requestedRead && window.sessionId == sessionId && now.online &&
+            requestedRead.active && managedRead === requestedRead && window.sessionId == sessionId && now.online &&
                 now.generation == generation && now.profile == expectedProfile && now.deviceNodeId == expectedNode &&
-                now.windows[sessionId]?.generation == generation
+                now.sessionResetEpoch == expectedReset && now.windows[sessionId]?.let {
+                    it.generation == generation && it.snapshot?.online == true && !it.answerReloadPending
+                } == true
         }
-        val closeRead = { managedRead = null }
+        val closeRead = {
+            requestedRead.dispose()
+            managedRead = null
+        }
         ModalBottomSheet(
             onDismissRequest = closeRead,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1526,10 +1535,11 @@ private fun ConversationFeed(
                 TranscriptKind.TOOL -> entry.toolState?.let { "Werkzeug · ${it.displayName()}" } ?: "Werkzeug"
                 TranscriptKind.ERROR -> "Fehler"
                 TranscriptKind.REASONING -> "Denkprozess"
+                TranscriptKind.NOTICE -> "Hintergrundmeldung"
             }
             val exactRow = entry.id.isNotBlank() && entry.id !in ambiguousIds
             val fork = when {
-                !exactRow -> null
+                !exactRow || entry.kind == TranscriptKind.NOTICE -> null
                 index in 0 until readOnlyFrom && onFork != null -> {
                     { onFork(displayedForkPrefix(shown, index)) }
                 }
@@ -1648,7 +1658,8 @@ private fun MessageBlock(
     val (background, foreground) = when (kind) {
         TranscriptKind.USER -> colors.primaryContainer to colors.onPrimaryContainer
         TranscriptKind.ASSISTANT -> colors.surfaceContainerLowest to colors.onSurface
-        TranscriptKind.TOOL, TranscriptKind.REASONING -> colors.surfaceContainer to colors.onSurfaceVariant
+        TranscriptKind.TOOL, TranscriptKind.REASONING, TranscriptKind.NOTICE ->
+            colors.surfaceContainer to colors.onSurfaceVariant
         TranscriptKind.ERROR -> colors.errorContainer to colors.onErrorContainer
     }
     Box(Modifier.fillMaxWidth(), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
@@ -2173,7 +2184,8 @@ private fun ApprovalScreen(
 }
 
 @Composable
-internal fun SessionActivityPanel(state: WorkspaceState, session: MobileSession?, view: WindowState?, modifier: Modifier) {
+internal fun SessionActivityPanel(state: WorkspaceState, sessionId: String, session: MobileSession?, modifier: Modifier) {
+    val view = state.windows[sessionId]
     val snapshot = view?.snapshot
     val tools = snapshot?.transcript.orEmpty().filter { it.kind == TranscriptKind.TOOL }.takeLast(8).asReversed()
     LazyColumn(
@@ -2182,6 +2194,9 @@ internal fun SessionActivityPanel(state: WorkspaceState, session: MobileSession?
     ) {
         item { Text("Aktivität", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
         sessionStatus(state, session, view)?.let { status -> item { StatusMessage(status) } }
+        currentTurnContext(state, sessionId)?.let { context ->
+            item { SessionContextUsage(context) }
+        }
         snapshot?.lastSyncMillis?.let { millis ->
             item {
                 val time = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(ShortTime)

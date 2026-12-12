@@ -8,6 +8,8 @@
 //! [`NftNetlink::release_chains`] (ohne Kernel-ID) und
 //! [`NftNetlink::release_all`]. Jede Operation ist **ein** Batch, also eine
 //! nftables-Transaktion: ganz oder gar nicht, idempotent (Modul `batch`).
+//! Die optionalen Methoden zur Bestandsprüfung können bei einer unklaren
+//! Antwort zusätzlich die eigene Tabelle gezielt abfragen.
 //! Erfolg heißt: der Kernel hat jede Objektnachricht des Batches einzeln
 //! fehlerfrei bestätigt und — auf Kerneln, die Batch-Nachrichten bestätigen
 //! — auch die Übernahme (`BATCH_END`, Modul `reply`).
@@ -58,11 +60,11 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::NftResult;
+#[cfg(not(target_os = "linux"))]
+use crate::error::NftError;
 use crate::rule::CgroupRule;
 use crate::transport::{Operation, Session};
 
-#[cfg(not(target_os = "linux"))]
-use crate::error::NftError;
 #[cfg(not(target_os = "linux"))]
 use crate::transport::{Received, RecvMode, Transport};
 
@@ -149,7 +151,7 @@ impl Transport for NoSocket {
 /// Isolationsregeln des Wardens.
 ///
 /// # Description
-/// Siehe Moduldoku. Jede Methode sendet genau einen Batch und wartet auf
+/// Siehe Moduldoku. Jede Änderung sendet einen Batch und wartet auf
 /// die Antworten, die der Erfolg verlangt (Modul `reply`).
 ///
 /// # Rechte
@@ -291,6 +293,32 @@ impl NftNetlink {
     /// Wie [`Self::isolate`].
     pub fn release_all(&self) -> NftResult<()> {
         self.apply(Operation::ReleaseAll)
+    }
+
+    /// Releases the owned table with a targeted readback if the batch reply
+    /// is missing or malformed. A matching kernel ENOENT establishes that
+    /// the table and all its isolation chains are absent.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::release_all`] when readback cannot establish
+    /// absence. A definite rejection is returned immediately.
+    pub fn release_all_reconciled(&self) -> NftResult<()> {
+        self.release_reconciled(None)
+    }
+
+    /// Releases the two owned chains for one target. After an ambiguous batch
+    /// reply, absence of the entire owned table also proves both chains gone.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::release_chains`] when readback cannot
+    /// establish absence. A definite rejection is returned immediately.
+    pub fn release_chains_reconciled(&self, chain_suffix: &str) -> NftResult<()> {
+        self.release_reconciled(Some(chain_suffix))
+    }
+
+    fn release_reconciled(&self, chain_suffix: Option<&str>) -> NftResult<()> {
+        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        session.release_reconciled(chain_suffix).map(|_outcome| ())
     }
 
     // Eine Operation unter dem Lock; das Ergebnis im Detail (z. B. ob

@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-rust-version = "1.92"
-# arti 0.48 (arti-v2.8.0) needs Rust 1.92; the workspace MSRV (1.89) is unaffected for crates built without this dependency.
+rust-version.workspace = true
+# The locator also builds without Arti. Arti 0.48 enforces its Rust 1.92
+# requirement transitively when the client or service feature is enabled.
 description = "Tor onion transport for the harw node listener and the phone: embedded arti onion-service accept loop and onion dialer behind cargo features; Tor is only a byte transport, identity stays with harw-node-transport"
 
 [features]

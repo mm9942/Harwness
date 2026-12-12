@@ -31,6 +31,7 @@ harw-completions = { path = "../../../harw-completions", features = ["clap-args"
 # durch die obige Kette vorhanden
 # (`harw-dod-warden-proto` hängt selbst von `serde`/`serde_json` ab) — kein
 # neues Blatt-Crate.
+serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 # Version identisch zu `harw-sentinel`/`harw-probe-fs` — ein Sink für

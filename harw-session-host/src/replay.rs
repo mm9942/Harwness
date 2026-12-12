@@ -435,14 +435,7 @@ fn canonical_fork_prefix(
     let mut unique = std::collections::HashSet::with_capacity(items.len());
     let mut target = None;
     for (offset, item) in items.iter().enumerate() {
-        let id = match item {
-            TurnItem::UserMessage(m) => m.id.as_str(),
-            TurnItem::AssistantMessage(m) => m.id.as_str(),
-            TurnItem::Reasoning(m) => m.id.as_str(),
-            TurnItem::ToolCall(m) => m.id.as_str(),
-            TurnItem::ToolResult(m) => m.id.as_str(),
-            TurnItem::Error(m) => m.id.as_str(),
-        };
+        let id = item.id().as_str();
         if !unique.insert(id) {
             return Err(ambiguous());
         }
@@ -607,9 +600,8 @@ impl TranscriptSource for MemoryTranscripts {
 
 /// Deterministic turn id for a replayed item: `replay-<sequence>`.
 ///
-/// The runtime persists bare [`TurnItem`]s without their turn id, so replay
-/// cannot recover the original one. The fallback is stable across attaches
-/// and hosts, so the same record always yields the same frame.
+/// Used when a durable item does not include its original turn ID. The
+/// fallback is stable across attaches and hosts.
 #[must_use]
 pub fn replay_turn_id(sequence: u64) -> Option<TurnId> {
     TurnId::try_from_str(format!("replay-{sequence}")).ok()
@@ -633,7 +625,15 @@ pub fn record_to_frame(record: &TranscriptRecord) -> Option<SessionFrame> {
                     return None;
                 }
             };
-            let turn_id = replay_turn_id(record.sequence)?;
+            let turn_id = match &item {
+                TurnItem::BackgroundResult(background) => {
+                    if !background.result.valid_for(&record.session_id) {
+                        return None;
+                    }
+                    background.turn.clone()
+                }
+                _ => replay_turn_id(record.sequence)?,
+            };
             Some(SessionFrame::Turn(TurnEvent::ItemAdded { turn_id, item }))
         }
         RecordKind::Lifecycle => {
@@ -899,6 +899,39 @@ mod tests {
     }
 
     #[test]
+    fn background_result_replays_with_its_original_turn_and_recipient() -> TestResult {
+        use harw_protocol::items::BackgroundResultItem;
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let result = BackgroundResult::capture(
+            session(),
+            BackgroundSource::ChildMessage {
+                child: SessionId::from_str("child-a"),
+                question: false,
+            },
+            "work in progress".to_owned(),
+        )
+        .ok_or("valid background result")?;
+        let turn = TurnId::try_from_str("original-turn")?;
+        let item = TurnItem::BackgroundResult(BackgroundResultItem {
+            turn: turn.clone(),
+            result: result.clone(),
+        });
+        let mut archived = record(7, RecordKind::Item, serde_json::to_value(item)?);
+        assert!(matches!(
+            record_to_frame(&archived),
+            Some(SessionFrame::Turn(TurnEvent::ItemAdded {
+                turn_id,
+                item: TurnItem::BackgroundResult(item),
+            })) if turn_id == turn && item.turn == turn && item.result == result
+        ));
+
+        archived.session_id = SessionId::from_str("session-b");
+        assert!(record_to_frame(&archived).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn assistant_item_record_maps_too() -> TestResult {
         let item = TurnItem::AssistantMessage(AssistantMessageItem {
             id: ItemId::from_str("a-1"),
@@ -1073,8 +1106,9 @@ mod tests {
 
         let frames = replay(&source, &session(), 0, 0, 100)?;
         assert_eq!(durables(&frames), vec![1, 3, 4]);
+        // Backward pagination uses the canonical suffix after the rewrite.
         let older = history_before(&source, &session(), 0, 3, 10)?;
-        assert_eq!(durables(&older), vec![1, 3]);
+        assert_eq!(durables(&older), vec![3]);
         Ok(())
     }
 

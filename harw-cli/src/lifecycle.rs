@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 
 use harw_extension_api::approval_mode::ApprovalMode;
 use harw_extension_api::contributors::ApprovalHandlerKind;
+use harw_job_runtime::detached::detach_command;
 use harw_install::{
     Platform, RenderPaths, ServiceKind, ServiceManager, ServiceSpec, UninstallScope,
     detect_service_manager,
@@ -1090,28 +1091,6 @@ fn spawn_detached(spec: &ServiceSpec, log_path: &Path) -> Result<std::process::C
         .spawn()
         .map_err(|error| format!("Gateway-Prozess {program} nicht startbar: {error}"))
 }
-
-/// Löst den Kindprozess von Terminal und Prozessgruppe des Aufrufers, damit
-/// Ctrl-C bzw. das Schließen der Shell ihn nicht mitbeendet.
-#[cfg(unix)]
-fn detach_command(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-/// Löst den Kindprozess von Terminal und Prozessgruppe des Aufrufers, damit
-/// Ctrl-C bzw. das Schließen der Konsole ihn nicht mitbeendet.
-#[cfg(windows)]
-fn detach_command(command: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt as _;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-}
-
-/// Ohne Unix/Windows gibt es keine Loslösung; der Prozess erbt die Gruppe.
-#[cfg(not(any(unix, windows)))]
-fn detach_command(_command: &mut std::process::Command) {}
 
 /// Stoppt den losgelösten Gateway: geordnet, nach [`DETACHED_STOP_GRACE`] hart.
 fn detached_stop(pid_path: &Path) -> Result<(), String> {

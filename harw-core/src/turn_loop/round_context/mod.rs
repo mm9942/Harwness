@@ -1,6 +1,8 @@
 //! Round request assembly, budgeting and compaction.
 
 use super::*;
+use harw_extension_api::InstructionsProvider;
+use harw_instructions::WorkflowInstructionsProvider;
 
 /// Prüft die [`crate::auto_compact::AutoCompactPolicy`] der Session und
 /// verdichtet bei Bedarf die Historie an einer sicheren Grenze.
@@ -213,9 +215,9 @@ impl RoundBudget {
 /// Limit).
 ///
 /// PL-95 S3: die getriggerten Skill-Auszüge der Sitzung
-/// ([`crate::skill_injection::SkillInjector`]) kommen als Fragmente der
-/// Sektion `skills.triggered` hinter den cache-stabilen Präfix (siehe
-/// [`prepare_skill_injection`] und [`append_skill_blocks`]). Festgehalten
+/// ([`crate::skill_injection::SkillInjector`]) share the main assembly's
+/// admission and budget; selected excerpts render after the stable prefix
+/// (see [`prepare_skill_injection`]). Festgehalten
 /// (`injection`-Ereignis) werden sie erst, wenn das Modell den Request
 /// beantwortet hat ([`record_skill_injections`] in `drive_turn`).
 ///
@@ -258,7 +260,6 @@ pub(super) async fn assemble_round_request(
     let skill_fragments = prepare_skill_injection(session)
         .map(|round| round.fragments)
         .unwrap_or_default();
-    let mut instructions = load_instructions(session).await;
     let mut tools = collect_tools(session)?;
     let mut workflow_delegation_available = false;
 
@@ -308,6 +309,10 @@ pub(super) async fn assemble_round_request(
         }
     }
 
+    // Load the baseline only after tools and generated handoffs are composed.
+    let tool_names: Vec<&str> = tools.iter().map(ToolSpec::name).collect();
+    let mut instructions = load_instructions_inner(session, Some(&tool_names)).await;
+
     // Workflow guidance is derived from the final tool surface, not the
     // baseline identity captured before composition. Static text only: no
     // repository content or user text is promoted to instruction trust. The
@@ -319,21 +324,22 @@ pub(super) async fn assemble_round_request(
             .map(ToolSpec::name)
             .filter(|name| *name != "delegate_wave" || workflow_delegation_available)
             .collect();
-        let workflow = harw_instructions::workflow_capabilities(
+        let workflow = WorkflowInstructionsProvider::new(
             &names,
             session.mode() == crate::mode::InteractionMode::Plan,
         );
-        if !workflow.is_empty() {
-            instructions.fragments.push(workflow);
+        if workflow
+            .fragment_id(0)
+            .is_some_and(|id| session.activation().is_instructions_enabled(id))
+        {
+            instructions
+                .fragments
+                .extend(workflow.load().await.fragments);
         }
     }
 
-    // Programm- und Decken-bewusste Montage (siehe
-    // `ModelRequest::with_context_program`s Moduldoku, Abschnitt „Zwei
-    // Wege zur Kontextmontage"): läuft nur, wenn die Sitzung **beide**
-    // deklariert; sonst fällt sie intern auf denselben Byte-Budget-Pfad
-    // zurück — eine Sitzung ohne `ContextProgram` sieht dadurch keine
-    // Änderung.
+    // A granted ceiling governs both ordinary context and the skill suffix.
+    // The default program does not enlarge that ceiling.
     let program = session.context_program();
     let ceiling = session
         .spawn_context()
@@ -352,15 +358,17 @@ pub(super) async fn assemble_round_request(
     });
 
     // 4. Model-Call (provider-neutral).
-    let mut request = ModelRequest::with_context_program(
+    let assembled = ModelRequest::with_context_program_parts(
         instructions,
         fragments,
+        &skill_fragments,
         session.history().clone(),
         tools,
         session.context_budget(),
         program,
         ceiling,
-    )?
+    )?;
+    let request = assembled.request
     .with_reasoning_effort(session.reasoning_effort())
     .with_model_id(session.active_model().cloned())
     .with_provider_id(session.active_provider().cloned())
@@ -368,14 +376,9 @@ pub(super) async fn assemble_round_request(
     .with_max_output_tokens(max_output_tokens)
     .with_cancel_token(control.cancel_token().clone())
     .with_identity(request_identity(session));
-    // PL-95 S3: die Auszüge hinter den cache-stabilen Präfix; danach trägt
-    // der Injektor nur noch, was dieser Request tatsächlich enthält.
-    let skill_labels = match ceiling {
-        Some(ceiling) if !skill_fragments.is_empty() => {
-            append_skill_blocks(&mut request, skill_fragments, program, ceiling)
-        }
-        _ => Vec::new(),
-    };
+    // Reconcile only exact selected skill excerpts, not another provider
+    // with an identically named fragment.
+    let skill_labels = assembled.included_skill_labels;
     if let Some(injector) = session.skill_injector() {
         for label in injector.reconcile(&skill_labels) {
             tracing::debug!(%label, "skills.triggered.omitted");
@@ -388,6 +391,8 @@ pub(super) async fn assemble_round_request(
             turn_id.as_str(),
             facts,
             &request.context_assembly,
+            assembled.selected_facts.as_deref(),
+            assembled.omitted_facts.as_deref(),
         );
     }
     Ok(match stream_sink_for_round(session, turn_id, total_usage) {
@@ -498,116 +503,6 @@ pub(super) async fn record_skill_injections(
             "skills.triggered.injected"
         );
     }
-}
-
-/// Rendert die Skill-Auszüge einer Runde hinter den cache-stabilen Präfix
-/// (PL-95 S3).
-///
-/// # Description
-/// Die Auszüge laufen durch eine eigene Montage gegen das Kontextprogramm
-/// der Sitzung (`exclude`, `must_include`, Detailgrad; ohne Programm ein
-/// leeres) und ihre Decke (Sektion, Vertrauen, Sektionsbudget). Als
-/// Gesamtbudget bleibt, was die reguläre Montage von der Decke übrig lässt.
-///
-/// Platzierung: jeder Provider rendert `system_prompt` und danach
-/// `instruction_fragments` der Reihe nach. Der Instruktionsblock wird
-/// deshalb als **letztes** Element an [`ModelRequest::instruction_fragments`]
-/// gehängt — System-Prompt, gebundene Skill-Fragmente und L0-Katalog bleiben
-/// ein byte-identischer Präfix, auch wenn ein neuer Auszug hinzukommt. Der
-/// Datenblock (importierte Skills, `Evidence`) kommt in
-/// [`ModelRequest::data_block`] hinter den Verlauf. Ohne Programm liest kein
-/// Provider `ModelRequest::context` (F-016/G-023); dieser eine Weg gilt
-/// deshalb für beide Pfade. Ein Montagefehler wird geloggt; der Request
-/// bleibt dann ohne Auszüge.
-///
-/// # Returns
-/// Die Labels der aufgenommenen Auszüge.
-pub(super) fn append_skill_blocks(
-    request: &mut ModelRequest,
-    fragments: Vec<harw_context::Fragment>,
-    program: Option<&harw_agent_dsl::executable::ContextProgram>,
-    ceiling: &harw_context::ContextCeiling,
-) -> Vec<String> {
-    let empty_program = harw_agent_dsl::executable::ContextProgram::default();
-    // Programmpfad: die reguläre Montage hat ihren Teil des Gesamtbudgets
-    // der Decke schon verbraucht (ohne Programm montiert sie nicht).
-    let spent = match program {
-        Some(_) => {
-            u32::try_from(request.context_assembly.estimated_context_bytes).unwrap_or(u32::MAX)
-        }
-        None => 0,
-    };
-    let budget = harw_context::ContextBudgetSpec {
-        total: harw_lens_types::BudgetSpec {
-            total: ceiling.budget.total.total.saturating_sub(spent),
-        },
-        per_section: ceiling.budget.per_section.clone(),
-    };
-    let assembled = match crate::context_budget::Assembly::gather(fragments)
-        .admit(program.unwrap_or(&empty_program), ceiling)
-        .and_then(|admitted| admitted.budget(&budget))
-    {
-        Ok(budgeted) => budgeted.render(),
-        Err(error) => {
-            tracing::warn!(%error, "turn_loop.skill_injection_montage_failed");
-            return Vec::new();
-        }
-    };
-    let included: Vec<&harw_context::Fragment> = assembled
-        .sections
-        .iter()
-        .flat_map(|section| section.fragments.iter())
-        .collect();
-    let instruction_rank = harw_context::TrustClass::Instruction.trust_rank();
-    let has_instruction = included
-        .iter()
-        .any(|fragment| fragment.trust.trust_rank() == instruction_rank);
-    let has_data = included
-        .iter()
-        .any(|fragment| fragment.trust.trust_rank() != instruction_rank);
-    let labels: Vec<String> = included
-        .iter()
-        .map(|fragment| fragment.label.as_str().to_owned())
-        .collect();
-    let detail = program
-        .map(crate::model::section_detail_map)
-        .unwrap_or_default();
-    let blocks = assembled.render_trust_blocks_with_detail(&harw_observe::NullSink, &detail);
-    if has_instruction {
-        request.instruction_fragments.push(blocks.instruction_block);
-    }
-    if has_data {
-        request.data_block = Some(match request.data_block.take() {
-            Some(mut existing) => {
-                existing.push_str("\n\n");
-                existing.push_str(&blocks.data_block);
-                existing
-            }
-            None => blocks.data_block,
-        });
-    }
-    let assembly = &mut request.context_assembly;
-    assembly
-        .included_fragment_labels
-        .extend(labels.iter().cloned());
-    assembly.estimated_context_bytes = assembly
-        .estimated_context_bytes
-        .saturating_add(assembled.spent.0 as usize);
-    for (label, reason) in &assembled.omissions {
-        let text = match reason {
-            harw_context::OmissionReason::OverBudget => "over-budget",
-            harw_context::OmissionReason::BelowCeiling => "below-ceiling",
-            harw_context::OmissionReason::ExcludedByProgram => "excluded-by-program",
-            harw_context::OmissionReason::Superseded => "superseded",
-        };
-        assembly
-            .omitted_fragment_labels
-            .push(label.as_str().to_owned());
-        assembly
-            .omission_reasons
-            .push((label.as_str().to_owned(), text.to_owned()));
-    }
-    labels
 }
 
 /// Setzt den Skill-Injektor der Sitzung nach einer echten Verdichtung zurück

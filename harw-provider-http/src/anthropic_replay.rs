@@ -91,6 +91,7 @@ fn wire_count(messages: &[ModelMessage]) -> usize {
     for message in messages {
         let (role, array, merge) = match message {
             ModelMessage::User { images, .. } => ("user", !images.is_empty(), false),
+            ModelMessage::BackgroundData { .. } => ("user", false, false),
             ModelMessage::Assistant { .. } => ("assistant", false, false),
             ModelMessage::ToolCall { .. } => ("assistant", true, true),
             ModelMessage::ToolResult { .. } => ("user", true, true),

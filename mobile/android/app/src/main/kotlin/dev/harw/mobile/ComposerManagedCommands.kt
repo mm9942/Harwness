@@ -22,7 +22,14 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import uniffi.harw_mobile_ffi.ManageCommand
 
-internal class ComposerManagedRequest(val draft: String)
+internal class ComposerManagedRequest(val draft: String) {
+    var active = true
+        private set
+
+    fun dispose() {
+        active = false
+    }
+}
 
 /**
  * Exact no-argument Observe forms in harw-ops' RemotePolicy.
@@ -125,13 +132,18 @@ internal fun ComposerManagedCommandSheet(
         else available.singleOrNull { entry -> entry.names().any { it == originalLine } }
     } else null
     val chosen = selected?.let { read -> available.firstOrNull { it.read == read } } ?: exact
+    val contextRead = (chosen?.read ?: originalLine?.takeIf { chooseExact }?.let { ComposerManagedRead.parse(it) })
+        ?.takeIf { it == ComposerManagedRead.Status || it == ComposerManagedRead.Usage }
     val busy = state.manage.running != null || state.manage.stepUp != null
 
     Column(
         Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        HarwHeader(title = chosen?.read?.line ?: stringResource(R.string.chat_slash_title), onBack = onClose) {}
+        HarwHeader(title = chosen?.read?.line ?: contextRead?.line ?: stringResource(R.string.chat_slash_title), onBack = onClose) {}
+        if (contextRead != null && currentSession()) {
+            SessionContextUsage(currentTurnContext(state, sessionId))
+        }
         if (advertised == null) {
             Text(stringResource(R.string.chat_slash_host_loading))
         } else if (available.isEmpty() || !currentSession()) {

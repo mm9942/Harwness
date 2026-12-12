@@ -56,7 +56,7 @@
 //! Tool-Output; Meldungen nennen nur den vom Modell übergebenen relativen Pfad.
 
 use crate::error::FsToolError;
-use crate::symlink::open_start;
+use crate::symlink::open_read_start;
 use crate::tree::{MAX_LINE_BYTES, MAX_OUTPUT_BYTES, MAX_SCAN_FILE_BYTES, normalize_relative};
 use harw_authority::Permission;
 use harw_tools::{
@@ -336,13 +336,8 @@ impl FsReadExecutor {
         // Symlinks im Pfad: nach innen frei, nach außen nur mit Freigabe;
         // geöffnet wird danach strikt symlinkfrei (kein TOCTOU, siehe
         // `crate::symlink`). Eine Ablehnung nennt Link und Ziel.
-        let opened = open_start(
-            ctx.sandbox().workspace().canonical_root(),
-            &relative,
-            "fs.read",
-            &args.path,
-        )
-        .and_then(|start| start.workspace.open_any(&start.rel));
+        let opened = open_read_start(ctx, &relative, "fs.read", &args.path)
+            .and_then(|start| start.workspace.open_any(&start.rel));
         let mut file = match opened {
             Ok(file) => file,
             Err(err) => {

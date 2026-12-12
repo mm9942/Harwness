@@ -20,10 +20,20 @@
 
 pub mod alias;
 pub mod conn;
+mod connector;
 mod owner_status;
 pub mod port;
+mod profile;
 pub mod reconnect;
+#[cfg(feature = "operator-command")]
+pub mod operator_command;
+#[cfg(feature = "terminal")]
+pub mod terminal;
+#[cfg(feature = "onion")]
+mod agent_tools;
 
+#[cfg(feature = "onion")]
+pub use agent_tools::{AgentToolConnection, AgentToolTarget};
 pub use alias::{AliasStore, HostAlias};
 pub use conn::{
     ConnectOptions, Endpoint, NodeEndpoint, RemoteConnection, RemoteFrames, connect_io,
@@ -31,10 +41,24 @@ pub use conn::{
 };
 #[cfg(feature = "onion-files")]
 pub use conn::connect_node_onion_over;
+pub use connector::{
+    ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectStage, DirectConnector,
+    RoutePolicy, connect_pinned_direct,
+};
+#[cfg(feature = "onion")]
+pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
+#[cfg(feature = "operator-command")]
+pub use connector::connect_operator_command_over;
+#[cfg(feature = "terminal")]
+pub use connector::connect_terminal_over;
+#[cfg(feature = "onion")]
+pub use harw_onion::OnionClientConfig;
+pub use harw_onion::OnionLocator;
 pub use owner_status::{
     FencedOwnerStatusLink, OwnerStatusDevice, OwnerStatusHubLink, ReservedOwnerStatus,
 };
 pub use port::RemotePort;
+pub use profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError};
 pub use reconnect::{BackoffPolicy, ResumeCursors};
 
 use harw_protocol::PortError;

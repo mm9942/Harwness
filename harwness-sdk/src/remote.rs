@@ -3,7 +3,8 @@
 //! # Beschreibung
 //! Ein `harw gateway --session-socket` hostet Sitzungen und spricht
 //! `harw.session.v1` (WebSocket über einen Unix-Socket). [`RemoteHarwness`]
-//! verbindet sich damit; [`RemoteSession`] ist eine angehängte Sitzung. Die
+//! verbindet sich damit oder mit einem gepinnten Knoten. [`RemoteSession`]
+//! ist eine angehängte Sitzung. Die
 //! Fläche gleicht der lokalen [`crate::Session`]: [`RemoteSession::send`]
 //! fährt einen Turn zu Ende und liefert einen [`TurnReport`], die Ereignisse
 //! sind dieselben [`SdkEvent`], Freigaben beantwortet derselbe
@@ -49,14 +50,16 @@ use harw_session_client::{
     AnsweredSet, IdempotencyKeys, MAX_SUBMIT_ATTEMPTS, RespondStep, StreamTracker, SubmitStep,
     TurnEnd, TurnTally, describe, hosted_state_word, interpret_respond, interpret_submit, review,
 };
-use harw_session_remote::{ConnectOptions, RemotePort, connect_unix};
+use harw_session_remote::{ConnectOptions, RemotePort, RoutePolicy, connect_unix};
 use harw_types::ApprovalId;
 
 use crate::approval::{ApprovalHandler, ApprovalRequest, Decision, default_handler};
 use crate::error::{Result, SdkError};
 use crate::event::{EventSource, SdkEvent, Usage, map_turn_event};
 use crate::ids::SessionId;
+use crate::remote_error::call_error;
 use crate::session::{TurnReport, TurnStatus};
+use crate::{ConnectionProfile, NodeContext, RemoteCallErrorKind, RemoteSessionRef, RemoteSource};
 
 /// Eine Sitzung des Hosts, wie `sessions` sie auflistet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +75,15 @@ pub struct RemoteSessionInfo {
     pub state: String,
     /// Wie viele Clients gerade angehängt sind.
     pub attached: u32,
+    reference: RemoteSessionRef,
+}
+
+impl RemoteSessionInfo {
+    /// A reference to the session observed in this list entry.
+    #[must_use]
+    pub fn session_ref(&self) -> RemoteSessionRef {
+        self.reference.clone()
+    }
 }
 
 /// Übersetzt einen Portfehler an der Grenze in den SDK-Fehler.
@@ -83,28 +95,70 @@ fn session_error(error: PortError) -> SdkError {
 
 /// Baut eine [`RemoteHarwness`]; siehe [`RemoteHarwness::builder`].
 pub struct RemoteBuilder {
-    socket: Option<PathBuf>,
+    target: Option<RemoteTarget>,
     label: String,
     approvals: Arc<dyn ApprovalHandler>,
     compact: bool,
     turn_timeout: Option<Duration>,
 }
 
+enum RemoteTarget {
+    Unix(PathBuf),
+    Node {
+        context: NodeContext,
+        profile: ConnectionProfile,
+        route: RoutePolicy,
+    },
+}
+
 impl std::fmt::Debug for RemoteBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let route = self.target.as_ref().map(|target| match target {
+            RemoteTarget::Unix(_) => "unix",
+            RemoteTarget::Node { route, .. } => match route {
+                RoutePolicy::DirectOptIn => "direct",
+                RoutePolicy::OnionOnly => "onion",
+                _ => "unknown",
+            },
+        });
         f.debug_struct("RemoteBuilder")
-            .field("socket", &self.socket)
+            .field("route", &route)
             .field("label", &self.label)
             .finish_non_exhaustive()
     }
 }
 
 impl RemoteBuilder {
-    /// Der Unix-Socket des Hosts (Pflicht), z. B.
-    /// `$XDG_RUNTIME_DIR/harw/session.sock`.
+    /// Wählt den Unix-Socket des Hosts, z. B.
+    /// `$XDG_RUNTIME_DIR/harw/session.sock`, als einzige Verbindungsroute.
     #[must_use]
     pub fn socket(mut self, path: impl Into<PathBuf>) -> Self {
-        self.socket = Some(path.into());
+        self.target = Some(RemoteTarget::Unix(path.into()));
+        self
+    }
+
+    /// Selects the profile's direct IP route. The context must trust its pin.
+    /// This explicitly enables a direct connection and replaces a prior route.
+    #[must_use]
+    pub fn direct(mut self, context: &NodeContext, profile: &ConnectionProfile) -> Self {
+        self.target = Some(RemoteTarget::Node {
+            context: context.clone(),
+            profile: profile.clone(),
+            route: RoutePolicy::DirectOptIn,
+        });
+        self
+    }
+
+    /// Selects the profile's Onion route exclusively, replacing a prior route.
+    /// The context must trust its pin and have Onion storage configured.
+    #[cfg(feature = "onion")]
+    #[must_use]
+    pub fn onion(mut self, context: &NodeContext, profile: &ConnectionProfile) -> Self {
+        self.target = Some(RemoteTarget::Node {
+            context: context.clone(),
+            profile: profile.clone(),
+            route: RoutePolicy::OnionOnly,
+        });
         self
     }
 
@@ -142,19 +196,32 @@ impl RemoteBuilder {
     /// `session.hello` aus.
     ///
     /// # Fehler
-    /// [`SdkError::InvalidInput`] ohne Socket; [`SdkError::Session`], wenn der
-    /// Host nicht erreichbar ist oder die Verbindung ablehnt.
+    /// [`SdkError::InvalidInput`] ohne gewählte Route, [`SdkError::Session`]
+    /// bei einem Unix-Verbindungsfehler und [`SdkError::RemoteConnect`] mit
+    /// der Fehlerklasse bei einer authentifizierten Knotenverbindung.
     pub async fn connect(self) -> Result<RemoteHarwness> {
-        let socket = self
-            .socket
-            .ok_or_else(|| SdkError::invalid("socket", "must be set"))?;
-        let connection = connect_unix(socket, ConnectOptions::new(self.label.clone()))
-            .await
-            .map_err(|error| SdkError::Session {
-                detail: error.to_string(),
-            })?;
+        let options = ConnectOptions::new(self.label.clone());
+        let target = self
+            .target
+            .ok_or_else(|| SdkError::invalid("socket", "a connection route must be set"))?;
+        let (connection, origin) = match target {
+            RemoteTarget::Unix(socket) => (
+                connect_unix(socket, options)
+                    .await
+                    .map_err(|error| SdkError::Session {
+                        detail: error.to_string(),
+                    })?,
+                RemoteSource::local(),
+            ),
+            RemoteTarget::Node {
+                context,
+                profile,
+                route,
+            } => context.connect(&profile, route, options).await?,
+        };
         Ok(RemoteHarwness {
             port: Arc::new(RemotePort::new(connection)),
+            origin,
             approvals: self.approvals,
             label: self.label,
             compact: self.compact,
@@ -167,6 +234,7 @@ impl RemoteBuilder {
 #[derive(Clone)]
 pub struct RemoteHarwness {
     port: Arc<dyn SessionPort>,
+    origin: RemoteSource,
     approvals: Arc<dyn ApprovalHandler>,
     label: String,
     compact: bool,
@@ -186,7 +254,7 @@ impl RemoteHarwness {
     #[must_use]
     pub fn builder() -> RemoteBuilder {
         RemoteBuilder {
-            socket: None,
+            target: None,
             label: "harwness-sdk".to_owned(),
             approvals: default_handler(),
             compact: false,
@@ -194,19 +262,34 @@ impl RemoteHarwness {
         }
     }
 
+    /// The source scope used by this connected client and its clones.
+    #[must_use]
+    pub fn source(&self) -> &RemoteSource {
+        &self.origin
+    }
+
     /// Die Sitzungen, die der Host kennt und die dieser Client sehen darf.
     ///
     /// # Fehler
-    /// [`SdkError::Session`] bei einem Verbindungs- oder Zugriffsfehler.
+    /// [`SdkError::Session`] oder [`SdkError::RemoteCall`] bei einem
+    /// Verbindungs- oder Zugriffsfehler.
     pub async fn sessions(&self) -> Result<Vec<RemoteSessionInfo>> {
-        let list = self.port.list().await.map_err(session_error)?;
+        let list = self
+            .port
+            .list()
+            .await
+            .map_err(|error| call_error(&self.origin, error, session_error))?;
         Ok(list
             .into_iter()
-            .map(|summary| RemoteSessionInfo {
-                id: SessionId::from_core(&summary.session_id),
-                title: summary.title,
-                state: hosted_state_word(&summary.state).to_owned(),
-                attached: summary.attached,
+            .map(|summary| {
+                let reference = self.session_ref(&summary.session_id);
+                RemoteSessionInfo {
+                    id: reference.id().clone(),
+                    title: summary.title,
+                    state: hosted_state_word(&summary.state).to_owned(),
+                    attached: summary.attached,
+                    reference,
+                }
             })
             .collect())
     }
@@ -214,7 +297,10 @@ impl RemoteHarwness {
     /// Legt eine neue Sitzung an und hängt sich an.
     ///
     /// # Fehler
-    /// [`SdkError::Session`], wenn der Host ablehnt (etwa mangels Recht).
+    /// [`SdkError::Session`] oder [`SdkError::RemoteCall`] bei einem
+    /// fehlgeschlagenen Create-Aufruf. [`SdkError::RemoteAttachAfterCreate`]
+    /// enthält die Referenz, wenn der Host das Anlegen bestätigt hat und
+    /// das anschließende Anhängen fehlgeschlagen ist.
     pub async fn create_session(&self, title: Option<&str>) -> Result<RemoteSession> {
         let created = self
             .port
@@ -224,24 +310,53 @@ impl RemoteHarwness {
                 fork_from: None,
             })
             .await
-            .map_err(session_error)?;
-        self.open(created.session_id, None).await
+            .map_err(|error| call_error(&self.origin, error, session_error))?;
+        let session = self.session_ref(&created.session_id);
+        self.open(created.session_id, None).await.map_err(|error| {
+            SdkError::RemoteAttachAfterCreate {
+                session,
+                kind: RemoteCallErrorKind::from_port(error),
+            }
+        })
     }
 
-    /// Hängt sich an eine vorhandene Sitzung an.
+    /// Hängt sich anhand einer ausdrücklich gewählten Kennung an eine
+    /// vorhandene Sitzung dieses Hosts an.
+    ///
+    /// Verwende [`Self::attach_ref`], wenn die Kennung von einem anderen
+    /// SDK-Sitzungsgriff oder einer Sitzungsliste stammt.
     ///
     /// # Fehler
     /// [`SdkError::InvalidInput`] bei einer ungültigen Kennung;
-    /// [`SdkError::Session`], wenn der Host ablehnt oder sie nicht kennt.
+    /// [`SdkError::Session`] oder [`SdkError::RemoteCall`], wenn der Host
+    /// ablehnt oder die Sitzung nicht kennt.
     pub async fn attach(&self, id: &SessionId) -> Result<RemoteSession> {
-        self.open(id.to_core()?, None).await
+        self.open(id.to_core()?, None)
+            .await
+            .map_err(|error| call_error(&self.origin, error, session_error))
+    }
+
+    /// Attaches using a session reference issued by this client or its clone.
+    ///
+    /// # Errors
+    /// [`SdkError::ForeignSessionSource`] for a different client scope.
+    /// This check runs before sending any request to the host.
+    pub async fn attach_ref(&self, session: &RemoteSessionRef) -> Result<RemoteSession> {
+        if self.source() != session.source() {
+            return Err(SdkError::ForeignSessionSource);
+        }
+        self.attach(session.id()).await
+    }
+
+    fn session_ref(&self, id: &harw_types::SessionId) -> RemoteSessionRef {
+        RemoteSessionRef::new(SessionId::from_core(id), self.origin.clone())
     }
 
     async fn open(
         &self,
         session: harw_types::SessionId,
         from: Option<Cursor>,
-    ) -> Result<RemoteSession> {
+    ) -> Result<RemoteSession, PortError> {
         let (ack, source) = self
             .port
             .attach(AttachParams {
@@ -254,10 +369,10 @@ impl RemoteHarwness {
                 },
                 tail_items: DEFAULT_TAIL_ITEMS,
             })
-            .await
-            .map_err(session_error)?;
+            .await?;
         Ok(RemoteSession {
             id: SessionId::from_core(&session),
+            origin: self.origin.clone(),
             wire_id: session,
             port: Arc::clone(&self.port),
             approvals: Arc::clone(&self.approvals),
@@ -285,6 +400,7 @@ struct Run {
 /// Eine angehängte Sitzung eines Hosts.
 pub struct RemoteSession {
     id: SessionId,
+    origin: RemoteSource,
     wire_id: harw_types::SessionId,
     port: Arc<dyn SessionPort>,
     approvals: Arc<dyn ApprovalHandler>,
@@ -319,6 +435,12 @@ impl RemoteSession {
     #[must_use]
     pub fn id(&self) -> &SessionId {
         &self.id
+    }
+
+    /// A reference to this session in the originating client scope.
+    #[must_use]
+    pub fn session_ref(&self) -> RemoteSessionRef {
+        RemoteSessionRef::new(self.id.clone(), self.origin.clone())
     }
 
     /// `true`, wenn der Host diesem Client das Recht `approve` erteilt hat.
@@ -378,7 +500,7 @@ impl RemoteSession {
         self.port
             .detach(self.wire_id.clone())
             .await
-            .map_err(session_error)
+            .map_err(|error| call_error(&self.origin, error, session_error))
     }
 
     /// Bricht den laufenden Turn ab.
@@ -392,8 +514,10 @@ impl RemoteSession {
                 turn_id: None,
             })
             .await
-            .map_err(|error| SdkError::Turn {
-                detail: error.to_string(),
+            .map_err(|error| {
+                call_error(&self.origin, error, |error| SdkError::Turn {
+                    detail: error.to_string(),
+                })
             })
     }
 
@@ -416,6 +540,7 @@ impl RemoteSession {
         let summary = run.tally.summary();
         Ok(TurnReport {
             session_id: self.id.clone(),
+            remote_session: Some(self.session_ref()),
             status: status_of(summary.end),
             text: summary.text,
             usage: summary
@@ -469,8 +594,10 @@ impl RemoteSession {
                     rewind_before: None,
                 })
                 .await
-                .map_err(|error| SdkError::Turn {
-                    detail: error.to_string(),
+                .map_err(|error| {
+                    call_error(&self.origin, error, |error| SdkError::Turn {
+                        detail: error.to_string(),
+                    })
                 })?;
             match interpret_submit(result) {
                 SubmitStep::Accepted { ahead } => return Ok(ahead),
@@ -508,7 +635,7 @@ impl RemoteSession {
             }
             Err(error) => {
                 self.source = None;
-                Err(session_error(error))
+                Err(call_error(&self.origin, error, session_error))
             }
         }
     }
@@ -531,7 +658,7 @@ impl RemoteSession {
                 tail_items: DEFAULT_TAIL_ITEMS,
             })
             .await
-            .map_err(session_error)?;
+            .map_err(|error| call_error(&self.origin, error, session_error))?;
         self.may_approve = ack.granted.approve;
         self.tracker.reattached(from, ack.head);
         self.source = Some(source);
@@ -557,6 +684,7 @@ impl RemoteSession {
                     session_id: self.id.clone(),
                     parent: None,
                     role: "assistant".to_owned(),
+                    remote_source: Some(self.origin.clone()),
                 };
                 if let Some(mapped) = map_turn_event(source, event) {
                     on_event(&mapped);
@@ -579,6 +707,7 @@ impl RemoteSession {
                             .map_or_else(|| self.id.clone(), SessionId::from_core),
                     ),
                     role,
+                    remote_source: Some(self.origin.clone()),
                 };
                 if let Some(mapped) = map_turn_event(source, event) {
                     on_event(&mapped);
@@ -588,6 +717,9 @@ impl RemoteSession {
                 run.tally.apply_snapshot(&assistant_text);
             }
             SessionFrame::ApprovalRequested(request) => self.approve(&request, run).await?,
+            SessionFrame::Revoked if !self.origin.is_local() => {
+                return Err(call_error(&self.origin, PortError::Revoked, session_error));
+            }
             SessionFrame::Resync { head, .. } => self.reattach(Some(head)).await?,
             SessionFrame::Lagged { resume_from } => self.reattach(Some(resume_from)).await?,
             _ => {}
@@ -605,7 +737,7 @@ impl RemoteSession {
             return Ok(());
         }
         run.approvals += 1;
-        let asked = to_sdk_request(&self.id, describe(request));
+        let asked = to_sdk_request(self.session_ref(), describe(request));
         let (decision, reason) = match self.approvals.decide(&asked).await {
             Decision::Approve => review(true, None),
             Decision::Deny { reason } => review(false, Some(reason)),
@@ -624,9 +756,9 @@ impl RemoteSession {
                 // Die Entscheidung kam nicht an: eine Wiederholung der Anfrage
                 // nach dem Neuanhängen muss wieder beantwortet werden.
                 self.answered.forget(request.id.as_str());
-                SdkError::Approval {
+                call_error(&self.origin, error, |error| SdkError::Approval {
                     detail: error.to_string(),
-                }
+                })
             })?;
         match interpret_respond(answer) {
             // Ein anderes Gerät war schneller oder die Frist lief ab: der Turn
@@ -662,11 +794,12 @@ fn status_of(end: TurnEnd) -> TurnStatus {
 
 /// Die Beschreibung einer Freigabeanfrage des Hosts in der SDK-Form.
 fn to_sdk_request(
-    session: &SessionId,
+    session: RemoteSessionRef,
     summary: harw_session_client::ApprovalSummary,
 ) -> ApprovalRequest {
     ApprovalRequest {
-        session_id: session.clone(),
+        session_id: session.id().clone(),
+        remote_session: Some(session),
         request_id: summary.request_id,
         call_id: summary.call_id,
         tool: summary.tool,
@@ -690,7 +823,7 @@ mod tests {
     fn the_host_description_becomes_the_sdk_request() -> TestResult {
         let session = SessionId::new("s1")?;
         let asked = to_sdk_request(
-            &session,
+            RemoteSessionRef::new(session.clone(), RemoteSource::local()),
             ApprovalSummary {
                 request_id: "a1".to_owned(),
                 call_id: "w1".to_owned(),
@@ -878,6 +1011,7 @@ mod tests {
         });
         let session = RemoteSession {
             id: SessionId::from_core(&harw_types::SessionId::from_str("s1")),
+            origin: RemoteSource::local(),
             wire_id: harw_types::SessionId::from_str("s1"),
             port,
             approvals: default_handler(),

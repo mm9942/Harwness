@@ -31,9 +31,9 @@
 //! und Größe am geöffneten Deskriptor geprüft
 //! (`crate::health_export::read_regular_bounded`). Eine fehlende Datei ist der
 //! normale erste Start. Eine unlesbare, zu große, defekte oder fremde Datei
-//! führt zu `ListenerHistory::new()` — der folgende Lernzyklus übernimmt
-//! dann **jeden** gerade offenen Listener ungeprüft, auch eine eben
-//! geöffnete Hintertür. Das geschieht deshalb nie still: der Grund
+//! führt zu einer leeren Historie. Vor der ersten erfolgreichen Auswertung
+//! wird diese ohne Listener vorbereitet: beobachtete Listener werden als neu
+//! ausgewertet, erst danach gelernt. Der Grund
 //! ([`LoadFailure`]) steht als `degraded` im Objekt `listener_history` von
 //! `health.json` (für die ganze Laufzeit dieses Prozesses), auf `warn` (nur
 //! der Grund, kein Pfad) und als `SensorDegraded`-Ereignis
@@ -54,7 +54,8 @@
 //! if state.load_failure().is_some() {
 //!     sentinel.record_external_event(degraded_event(now));
 //! }
-//! // je Zyklus: auswerten mit `state.history()`, dann lernen und speichern
+//! // je Zyklus: vorbereiten, auswerten mit `state.history()`, dann lernen
+//! state.prepare_for_evaluation(now);
 //! state.learn(&delta.events, now, Some(&rule_config));
 //! state.persist_if_due(now);
 //! ```
@@ -192,7 +193,8 @@ impl ListenerState {
     /// # Returns
     /// Den Zustand: die geladene Historie, sonst `ListenerHistory::new()` —
     /// nach einem Ladefehler mit [`Self::load_failure`] gesetzt und einer
-    /// Warnung (nur der Grund).
+    /// Warnung (nur der Grund). Der Aufrufer muss vor der Regelauswertung
+    /// [`Self::prepare_for_evaluation`] mit der Zykluszeit aufrufen.
     #[must_use]
     pub fn open(path: Option<PathBuf>) -> Self {
         let (history, load_failure) = match path.as_deref().map(read_history) {
@@ -213,8 +215,7 @@ impl ListenerState {
             Some(Err(failure)) => {
                 tracing::warn!(
                     reason = failure.label(),
-                    "listener history unusable; starting a new learning cycle that accepts \
-                     every currently open listener unchecked"
+                    "listener history unusable; observed listeners will be evaluated as new"
                 );
                 (ListenerHistory::new(), Some(failure))
             }
@@ -227,6 +228,19 @@ impl ListenerState {
             urgent: false,
             last_persist: None,
             failing: false,
+        }
+    }
+
+    /// Nach einem Ladefehler die leere Historie mit der injizierten Zykluszeit
+    /// vorbereiten, bevor Regeln die Beobachtungen sehen. Ein fehlender Zustand
+    /// beim echten ersten Start behält den bisherigen stillen Lernzyklus.
+    ///
+    /// Wiederholte Aufrufe ändern eine bereits vorbereitete Historie nicht.
+    pub fn prepare_for_evaluation(&mut self, now: Timestamp) {
+        if self.load_failure.is_some() && !self.history.is_primed() {
+            self.history.observe(&[], now);
+            self.dirty = true;
+            self.urgent = true;
         }
     }
 
@@ -352,7 +366,7 @@ impl ListenerState {
                 } else {
                     tracing::warn!(
                         error = %error,
-                        "listener history not writable; a restart relearns every open listener"
+                        "listener history not writable; restart may require baseline recovery"
                     );
                 }
                 self.failing = true;
@@ -543,19 +557,30 @@ mod tests {
         Ok(())
     }
 
-    /// Ein defekter Zustand führt zu einem neuen Lernzyklus, nie zum
-    /// Abbruch, und ist sichtbar (`degraded` mit Grund).
+    /// Ein defekter Zustand führt zu einer leeren, vor der Auswertung
+    /// vorbereiteten Historie und bleibt sichtbar (`degraded` mit Grund).
     #[test]
     fn test_corrupt_state_starts_new_and_reports_degraded() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         std::fs::write(state_path(&dir), b"{\"version\": 1, \"primed_at\"")
             .map_err(ctx("write corrupt state"))?;
-        let state = ListenerState::open(Some(state_path(&dir)));
+        let mut state = ListenerState::open(Some(state_path(&dir)));
         assert_eq!(state.load_failure(), Some(LoadFailure::Invalid));
-        assert!(!state.history().is_primed(), "a fresh history");
+        assert!(!state.history().is_primed(), "not yet evaluated");
+        state.prepare_for_evaluation(at(10)?);
+        assert!(state.history().is_primed());
+        assert!(state.history().is_empty());
+        assert!(!state.history().contains(&key(4444)?));
+        state.prepare_for_evaluation(at(11)?);
+        assert_eq!(state.history().primed_at(), Some(at(10)?));
         let health = state.health();
         assert!(health.is_degraded());
         assert_eq!(health.degrade_reason(), Some("state_invalid"));
+        assert!(state.persist_if_due(at(10)?), "persist even an empty recovered baseline");
+        let restarted = ListenerState::open(Some(state_path(&dir)));
+        assert_eq!(restarted.load_failure(), None);
+        assert!(restarted.history().is_primed());
+        assert!(restarted.history().is_empty());
 
         std::fs::write(
             state_path(&dir),

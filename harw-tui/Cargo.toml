@@ -8,10 +8,23 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+onion-terminal = [
+    "dep:harw-session-remote", "harw-session-remote/terminal", "dep:vt100",
+    "dep:futures-util", "rustix/termios", "crossterm/event-stream", "tokio/signal",
+]
+onion-dod = ["dep:harwness-sdk", "harwness-sdk/dod-shared-carrier"]
+
 [dependencies]
+harwness-sdk = { path = "../harwness-sdk", optional = true, default-features = false }
 toml = { workspace = true }
 harw-authority = { path = "../harw-authority" }
 crossterm = "0.29.0"
+harw-session-remote = { path = "../harw-session-remote", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+# Compatible with Ratatui's exact unicode-width requirement. The parser
+# stays in memory and its vte dependency bounds OSC buffering by default.
+vt100 = { version = "=0.15.2", optional = true }
 # PL-97 M3: Aktivitäts-Reducer (PL-71) hinter den Werkzeugzellen
 # (`src/app/activity_glue.rs`): Gruppierung, Job-Lebenszyklus, Fehlschlag-Bursts.
 harw-activity = { path = "../harw-activity" }

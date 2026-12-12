@@ -139,6 +139,11 @@ pub const UNIT_CLASSES: &[UnitClass] = &[
         // `CAP_NET_ADMIN` nur über das Isolations-Drop-in (PL-100 WP3.1).
         expected_capabilities: &["CAP_DAC_OVERRIDE"],
     },
+    UnitClass {
+        binary: "harw-escalator",
+        service_file: "harw-escalator.service",
+        expected_capabilities: &[],
+    },
 ];
 
 /// Eine geparste systemd-Unit: Abschnittsnamen auf ihre `Schlüssel=Wert`-

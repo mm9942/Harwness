@@ -1,0 +1,245 @@
+use super::*;
+use harw_session_ws::Role;
+use tokio::io::DuplexStream;
+
+fn profile() -> ProfileInfo {
+    ProfileInfo {
+        id: "diagnostics".into(),
+        account: "command".into(),
+        cwd: "scratch".into(),
+        argv: vec!["/usr/bin/uname".into()],
+    }
+}
+
+async fn setup() -> (
+    NodeId,
+    Connection<DuplexStream>,
+    WebSocketStream<DuplexStream>,
+) {
+    let node = NodeId::try_from_str("command-node").expect("fixture node");
+    let (client, server) = tokio::io::duplex(8192);
+    let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let (connection, ()) = tokio::join!(Connection::negotiate(client, node.clone()), async {
+        assert!(matches!(read_request(&mut server).await, Client::Hello));
+        send_control(
+            &mut server,
+            Server::Ready {
+                profiles: vec![profile()],
+            },
+        )
+        .await;
+    });
+    (node, connection.expect("ready command socket"), server)
+}
+
+async fn read_request(socket: &mut WebSocketStream<DuplexStream>) -> Client {
+    let Message::Text(text) = socket.next().await.expect("request").expect("valid frame") else {
+        panic!("expected command control")
+    };
+    decode(text.as_bytes()).expect("valid control")
+}
+
+async fn send_control(socket: &mut WebSocketStream<DuplexStream>, control: Server) {
+    let json = serde_json::to_string(&control).expect("valid reply");
+    socket
+        .send(Message::Text(json.into()))
+        .await
+        .expect("send command control");
+}
+
+fn intent(node: NodeId) -> Intent {
+    let profile = profile();
+    Intent::new(node, profile.id, profile.cwd, profile.argv).expect("valid intent")
+}
+
+fn accepted(intent: &Intent) -> CommandStatus {
+    CommandStatus {
+        receipt: intent.receipt.clone(),
+        profile: intent.spec.profile.clone(),
+        cwd: intent.spec.cwd.clone(),
+        state: CommandState::Pending,
+        exit_code: None,
+        signal: None,
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        stdout_truncated: false,
+        stderr_truncated: false,
+    }
+}
+
+#[tokio::test]
+async fn lost_ack_consumes_intent_and_reconciliation_only_requests_status() {
+    let (node, mut connection, mut peer) = setup().await;
+    let mut intent = intent(node);
+    let receipt = intent.receipt().clone();
+    let (result, ()) = tokio::join!(connection.submit(&mut intent), async {
+        assert!(
+            matches!(read_request(&mut peer).await, Client::Submit { receipt: wire, .. } if wire == receipt)
+        );
+        drop(peer);
+    });
+    assert_eq!(result, Err(CommandError::OutcomeUnknown));
+    let (_, mut fresh, mut peer) = setup().await;
+    assert_eq!(fresh.submit(&mut intent).await, Err(CommandError::Invalid));
+    let mut status = accepted(&intent);
+    status.state = CommandState::OutcomeUnknown;
+    let (result, ()) = tokio::join!(fresh.status(&receipt), async {
+        assert!(
+            matches!(read_request(&mut peer).await, Client::Status { receipt: wire } if wire == receipt)
+        );
+        send_control(
+            &mut peer,
+            Server::Status {
+                status: status.clone(),
+            },
+        )
+        .await;
+    });
+    assert_eq!(result, Ok(status));
+}
+
+#[tokio::test]
+async fn independent_output_offsets_must_agree_with_the_final_receipt() {
+    let (node, mut connection, mut peer) = setup().await;
+    let mut intent = intent(node);
+    let status = accepted(&intent);
+    let (result, ()) = tokio::join!(connection.submit(&mut intent), async {
+        assert!(matches!(
+            read_request(&mut peer).await,
+            Client::Submit { .. }
+        ));
+        send_control(
+            &mut peer,
+            Server::Submitted {
+                status: status.clone(),
+                streaming: true,
+            },
+        )
+        .await;
+    });
+    assert_eq!(result, Ok(status.clone()));
+    for (channel, bytes) in [(Channel::Stdout, b"out"), (Channel::Stderr, b"err")] {
+        let frame = OutputBlock {
+            channel,
+            offset: 0,
+            bytes: bytes.to_vec(),
+        }
+        .encode()
+        .expect("valid output");
+        peer.send(Message::Binary(frame.into()))
+            .await
+            .expect("send raw block");
+        assert!(
+            matches!(connection.next_event().await, Ok(Event::Output(block)) if block.channel == channel && block.bytes == bytes)
+        );
+    }
+    let finished = CommandStatus {
+        state: CommandState::Exited,
+        exit_code: Some(0),
+        stdout_bytes: 3,
+        stderr_bytes: 4,
+        ..status
+    };
+    send_control(&mut peer, Server::Finished { status: finished }).await;
+    assert!(matches!(
+        connection.next_event().await,
+        Err(CommandError::OutcomeUnknown)
+    ));
+}
+
+#[tokio::test]
+async fn authenticated_stream_denial_withdraws_output_without_claiming_an_execution_result() {
+    for (response, expected) in [
+        (Some(Refusal::Denied), CommandError::StreamDenied),
+        (Some(Refusal::Unavailable), CommandError::OutcomeUnknown),
+        (None, CommandError::OutcomeUnknown),
+    ] {
+        let (node, mut connection, mut peer) = setup().await;
+        let mut intent = intent(node);
+        let status = accepted(&intent);
+        let (result, ()) = tokio::join!(connection.submit(&mut intent), async {
+            assert!(matches!(
+                read_request(&mut peer).await,
+                Client::Submit { .. }
+            ));
+            send_control(
+                &mut peer,
+                Server::Submitted {
+                    status: status.clone(),
+                    streaming: true,
+                },
+            )
+            .await;
+        });
+        assert_eq!(result, Ok(status));
+
+        let block = OutputBlock {
+            channel: Channel::Stdout,
+            offset: 0,
+            bytes: b"out".to_vec(),
+        };
+        let frame = block.encode().expect("valid output");
+        peer.send(Message::Binary(frame.into()))
+            .await
+            .expect("send output");
+        assert!(matches!(
+            connection.next_event().await,
+            Ok(Event::Output(_))
+        ));
+        if let Some(code) = response {
+            send_control(&mut peer, Server::Error { code }).await;
+        }
+        drop(peer);
+        assert!(matches!(connection.next_event().await, Err(actual) if actual == expected));
+        assert!(!connection.is_streaming());
+        assert_eq!(
+            connection.submit(&mut intent).await,
+            Err(CommandError::Invalid)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_error_does_not_claim_that_a_started_cancel_was_refused() {
+    let (node, mut connection, mut peer) = setup().await;
+    let receipt = intent(node).receipt().clone();
+    let committed = std::sync::atomic::AtomicBool::new(false);
+    let (result, ()) = tokio::join!(connection.cancel(&receipt), async {
+        assert!(
+            matches!(read_request(&mut peer).await, Client::Cancel { receipt: wire } if wire == receipt)
+        );
+        // The real broker sets its live stop flag before persisting the
+        // cancelling receipt. Failure of that write can return Unavailable
+        // while the command worker is already stopping the process.
+        committed.store(true, std::sync::atomic::Ordering::Release);
+        send_control(
+            &mut peer,
+            Server::Error {
+                code: Refusal::Unavailable,
+            },
+        )
+        .await;
+    });
+    assert!(committed.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(result, Err(CommandError::OutcomeUnknown));
+}
+
+#[tokio::test]
+async fn read_only_status_error_remains_a_retryable_query_failure() {
+    let (node, mut connection, mut peer) = setup().await;
+    let receipt = intent(node).receipt().clone();
+    let (result, ()) = tokio::join!(connection.status(&receipt), async {
+        assert!(
+            matches!(read_request(&mut peer).await, Client::Status { receipt: wire } if wire == receipt)
+        );
+        send_control(
+            &mut peer,
+            Server::Error {
+                code: Refusal::Unavailable,
+            },
+        )
+        .await;
+    });
+    assert_eq!(result, Err(CommandError::Refused(Refusal::Unavailable)));
+}

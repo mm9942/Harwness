@@ -497,6 +497,7 @@
 //!   Reserve.
 //!
 mod api;
+mod background_results;
 mod completion;
 mod control;
 mod delegation;
@@ -511,6 +512,7 @@ pub use control::{
 };
 pub use delegation::{AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, HANDOFF_DESCRIPTION_CHARS};
 pub(crate) use delegation::generated_delegation_tool_available;
+use background_results::persist_background_results;
 use completion::{ModelStopOutcome, cancel_turn, cancel_turn_with_pending_calls, finish_model_stop, skip_calls_over_tool_budget};
 use delegation::*;
 use dispatch::{ParallelOutcome, admit_tool_call, try_execute_parallel_calls};
@@ -621,6 +623,12 @@ pub async fn gather_context(
     let activation = session.activation();
     let mut fragments = Vec::new();
     for provider in session.registry().context_providers() {
+        if provider.declared_fragment_labels().is_some_and(|labels| {
+            labels.iter().all(|label| !activation.is_context_enabled(label))
+        }) {
+            tracing::debug!(provider = provider.namespace(), "context.provider_disabled");
+            continue;
+        }
         let contributed = provider.contribute_v2(ctx).await;
         for fragment in contributed {
             let label_str = fragment.label.as_str();
@@ -755,61 +763,6 @@ fn delegation_targets_fragment(
 /// Hintergrund-Kinder sieht (kein Modellaufruf, keine Tokens).
 const BACKGROUND_RESULT_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Legt die Abschlussmeldungen der Hintergrund-Kinder dieser Sitzung als
-/// Nutzer-Nachricht in den Verlauf.
-///
-/// # Description
-/// Nur für Kind-Sitzungen (Orchestratoren unter der UIA): die UIA-Wurzel
-/// holt ihre Meldungen über die TUI (Auto-Turn). Früher blieben die
-/// Meldungen der Enkel im Register liegen — ein Orchestrator-Kind erfuhr nie,
-/// was seine Hintergrund-Kinder geliefert hatten.
-///
-/// Zustellung genau einmal: die Meldungen werden nur gelesen, in den Verlauf
-/// gelegt und erst **nach** erfolgreichem Persistieren bestätigt. Scheitert
-/// das Schreiben, wird der Eintrag aus dem Verlauf zurückgenommen und die
-/// Meldungen bleiben im Register — ein Neuversuch stellt sie zu.
-///
-/// # Returns
-/// `true`, wenn mindestens eine Meldung zugestellt wurde.
-///
-/// # Errors
-/// Fehler des [`StateStore`] (dann ist nichts bestätigt).
-async fn inject_background_notices(
-    session: &mut AgentSession,
-    store: &dyn StateStore,
-) -> CoreResult<bool> {
-    if session.parent_session_id().is_none() {
-        return Ok(false);
-    }
-    let Some(spawner) = session.registry().spawner().cloned() else {
-        return Ok(false);
-    };
-    let notices = spawner.pending_background_notices(session.id());
-    if notices.is_empty() {
-        return Ok(false);
-    }
-    let mark = session.history().len();
-    let text = notices
-        .iter()
-        .map(|notice| notice.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    session.history_mut().push_user_text(text);
-    if let Err(error) = persist_last(session, store).await {
-        session.history_mut().truncate(mark);
-        return Err(error);
-    }
-    let children: Vec<harw_types::SessionId> =
-        notices.into_iter().map(|notice| notice.child).collect();
-    spawner.acknowledge_background_notices(session.id(), &children);
-    tracing::info!(
-        session = %session.id(),
-        notices = children.len(),
-        "turn_loop.background_notices_delivered"
-    );
-    Ok(true)
-}
-
 /// Bricht die noch laufenden Hintergrund-Kinder einer abgebrochenen
 /// Kind-Sitzung ab.
 ///
@@ -888,7 +841,7 @@ async fn await_background_results(
             .or_else(|| control.tool_checkpoint(0))
         {
             cancel_owned_background_children(session, reason);
-            inject_background_notices(session, store).await?;
+            persist_background_results(session, store, Vec::new()).await?;
             tracing::info!(
                 session = %session.id(),
                 ?reason,
@@ -896,7 +849,7 @@ async fn await_background_results(
             );
             return Ok(BackgroundWait::Stopped(reason));
         }
-        if inject_background_notices(session, store).await? {
+        if persist_background_results(session, store, Vec::new()).await? {
             return Ok(BackgroundWait::Delivered);
         }
         if spawner.running_background_children(session.id()) == 0 {
@@ -1137,6 +1090,13 @@ fn extract_thinking_text(reasoning: &OpaqueReasoning) -> Option<String> {
 /// # Concurrency
 /// `async`; no locks held across `.await` points.
 pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
+    load_instructions_inner(session, None).await
+}
+
+async fn load_instructions_inner(
+    session: &AgentSession,
+    effective_tools: Option<&[&str]>,
+) -> LoadedInstructions {
     let activation = session.activation();
     let mut combined = LoadedInstructions::default();
     for (provider_idx, provider) in session
@@ -1145,7 +1105,10 @@ pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
         .iter()
         .enumerate()
     {
-        let loaded = provider.load().await;
+        let loaded = match effective_tools {
+            Some(tools) => provider.load_for_tools(tools).await,
+            None => provider.load().await,
+        };
         // System prompt: first non-empty one wins with label "baseline";
         // subsequent providers' system_prompts are implicitly labelled
         // "extra_<n>" and skipped if already combined (existing logic).
@@ -1158,7 +1121,11 @@ pub async fn load_instructions(session: &AgentSession) -> LoadedInstructions {
         // Fragments: each gets a deterministic label for filtering.
         for (frag_idx, fragment) in loaded.fragments.into_iter().enumerate() {
             let label = format!("fragment_{provider_idx}_{frag_idx}");
-            if activation.is_instructions_enabled(&label) {
+            if activation.is_instructions_enabled(&label)
+                && provider
+                    .fragment_id(frag_idx)
+                    .is_none_or(|id| activation.is_instructions_enabled(id))
+            {
                 combined.fragments.push(fragment);
             }
         }
@@ -1424,20 +1391,20 @@ pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
     let activation = session.activation();
     let mut specs = Vec::new();
     let mut names = BTreeSet::new();
-    for provider in session.registry().tool_providers() {
+    let providers = session.registry().tool_providers();
+    for provider in providers {
         for spec in provider.tools() {
-            let name = match &spec {
-                ToolSpec::Function(function) => function.name.as_str(),
+            let tool_name = match &spec {
+                ToolSpec::Function(function) => &function.name,
             };
-            if !names.insert(name.to_owned()) {
+            let conflicting_alias = matching_tool_providers(providers, tool_name)
+                .all(|candidate| !Arc::ptr_eq(candidate, provider));
+            if conflicting_alias || !names.insert(tool_name.as_str().to_owned()) {
                 return Err(CoreError::DuplicateTool {
-                    name: name.to_owned(),
+                    name: tool_name.as_str().to_owned(),
                 });
             }
-            let tool_name = match &spec {
-                ToolSpec::Function(f) => &f.name,
-            };
-            if activation.is_tool_enabled(tool_name) {
+            if tool_enabled(activation, provider.as_ref(), tool_name) {
                 specs.push(spec);
             }
         }
@@ -1452,6 +1419,31 @@ pub fn collect_tools(session: &AgentSession) -> CoreResult<Vec<ToolSpec>> {
         specs = specs.into_iter().map(compact_tool_spec).collect();
     }
     Ok(specs)
+}
+
+fn tool_enabled(
+    activation: &crate::activation::SessionActivation,
+    provider: &dyn harw_extension_api::ToolProvider,
+    name: &ToolName,
+) -> bool {
+    match provider.activation_name(name) {
+        Some(original) => activation.is_tool_enabled_as(name, original),
+        None => activation.is_tool_enabled(name),
+    }
+}
+
+fn matching_tool_providers<'a>(
+    providers: &'a [Arc<dyn harw_extension_api::ToolProvider>],
+    name: &ToolName,
+) -> impl Iterator<Item = &'a Arc<dyn harw_extension_api::ToolProvider>> + 'a {
+    // An alias remains reserved while its source is disconnected. A local
+    // provider that refreshes its catalog cannot take over a remote call.
+    let scoped = providers
+        .iter()
+        .find(|provider| provider.activation_name(name).is_some());
+    providers
+        .iter()
+        .filter(move |provider| scoped.is_none_or(|owner| Arc::ptr_eq(owner, provider)))
 }
 
 /// Höchstlänge (Zeichen) einer Werkzeugbeschreibung im kompakten Schema.
@@ -1553,14 +1545,11 @@ fn compact_schema_descriptions(schema: &mut JsonSchema) {
 /// Synchronous; safe to call from any thread while holding a shared reference
 /// to the session.
 pub fn find_executor(session: &AgentSession, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
-    if !session.activation().is_tool_enabled(name) {
-        return None;
-    }
-    session
-        .registry()
-        .tool_providers()
-        .iter()
-        .find_map(|p| p.executor(name))
+    matching_tool_providers(session.registry().tool_providers(), name).find_map(|p| {
+        tool_enabled(session.activation(), p.as_ref(), name)
+            .then(|| p.executor(name))
+            .flatten()
+    })
 }
 
 /// Entfernt Top-Level-Argumente mit dem String `"null"`, die im Schema des
@@ -1606,13 +1595,8 @@ const NULL_STRING_ARGUMENT: &str = "null";
 
 /// Das Parameterschema eines aktivierten Werkzeugs (Runde 7, Teil B3).
 fn tool_parameters_schema(session: &AgentSession, name: &ToolName) -> Option<JsonSchema> {
-    if !session.activation().is_tool_enabled(name) {
-        return None;
-    }
-    session
-        .registry()
-        .tool_providers()
-        .iter()
+    matching_tool_providers(session.registry().tool_providers(), name)
+        .filter(|provider| tool_enabled(session.activation(), provider.as_ref(), name))
         .flat_map(|provider| provider.tools())
         .find_map(|spec| match spec {
             ToolSpec::Function(function) if &function.name == name => Some(function.parameters),
@@ -1677,19 +1661,12 @@ pub fn find_parallel_executor(
     session: &AgentSession,
     name: &ToolName,
 ) -> Option<Arc<dyn ToolExecutor>> {
-    if !session.activation().is_tool_enabled(name) {
-        return None;
-    }
-    session
-        .registry()
-        .tool_providers()
-        .iter()
-        .find_map(|provider| {
-            provider
-                .parallel_safe(name)
-                .then(|| provider.executor(name))
-                .flatten()
-        })
+    matching_tool_providers(session.registry().tool_providers(), name).find_map(|provider| {
+        (tool_enabled(session.activation(), provider.as_ref(), name)
+            && provider.parallel_safe(name))
+        .then(|| provider.executor(name))
+        .flatten()
+    })
 }
 
 /// Sucht den registrierten `context.load`-Ausführer über [`find_executor`] und
@@ -2461,6 +2438,26 @@ async fn run_turn_with_approvals(
         ).await?;
         input.control.notify_history_replaced();
     }
+    if input.background_only {
+        if input.user_text.is_some() || !input.user_images.is_empty()
+            || !input.files.is_empty() || !input.file_context.is_empty()
+        {
+            return Err(CoreError::TurnRejected(
+                "a background-only turn cannot carry user input".to_owned(),
+            ));
+        }
+        if session.history().is_empty() {
+            let history = store.load_history(session.id()).await
+                .map_err(|error| state_store_error(error, "history load"))?;
+            if history.is_empty() {
+                return Err(CoreError::TurnRejected(
+                    "background-only delivery requires existing session history".to_owned(),
+                ));
+            }
+            *session.history_mut() = history;
+            session.restore_skill_injector_from_store(store).await;
+        }
+    }
     let handle = session
         .try_start_turn()
         .map_err(|r| CoreError::TurnRejected(r.to_string()))?;
@@ -2502,8 +2499,11 @@ async fn run_turn_with_approvals(
     // Hydrate it before appending the new user item so the model sees the
     // complete transcript and the live session remains the single append
     // authority for the rest of this turn.
-    let has_user_input = input.user_text.is_some() || !input.user_images.is_empty() || !input.files.is_empty();
-    if has_user_input && session.history().is_empty() {
+    let has_user_input = input.user_text.is_some()
+        || !input.user_images.is_empty()
+        || !input.files.is_empty()
+        || !input.file_context.is_empty();
+    if (has_user_input || !input.background_results.is_empty()) && session.history().is_empty() {
         let history = match store.load_history(session.id()).await {
             Ok(history) => history,
             Err(error) => {
@@ -2539,7 +2539,7 @@ async fn run_turn_with_approvals(
             session.set_active_turn_control(control.clone());
         }
         let text = input.user_text.unwrap_or_default();
-        if input.user_images.is_empty() && input.files.is_empty() {
+        if input.user_images.is_empty() && input.files.is_empty() && input.file_context.is_empty() {
             session.history_mut().push_user_text(text);
         } else {
             session
@@ -2561,6 +2561,20 @@ async fn run_turn_with_approvals(
             transition_after_turn_failure(session, &ctx, &error);
             return Err(error);
         }
+    }
+
+    let delivered = match persist_background_results(
+        session, store, std::mem::take(&mut input.background_results),
+    ).await {
+        Ok(delivered) => delivered,
+        Err(error) => {
+            transition_after_turn_failure(session, &ctx, &error);
+            return Err(error);
+        }
+    };
+    if input.background_only && !delivered {
+        session.complete_turn(handle, harw_types::TokenUsage::default())?;
+        return Ok(TurnOutcome::Completed);
     }
 
     // Addendum D: harte Verdichtung am Beginn eines neuen Auftrags-Turns
@@ -2837,7 +2851,16 @@ pub async fn resume_after_approval(
     actor: ApprovalActor,
     resolution: ApprovalResolution,
 ) -> CoreResult<TurnOutcome> {
-    resume_after_approval_with_store(session, model, store, None, actor, resolution).await
+    resume_after_approval_with_store(
+        session,
+        model,
+        store,
+        None,
+        false,
+        actor,
+        ApprovalReply::Decision(resolution),
+    )
+    .await
 }
 
 /// Resumes an approval only after atomically consuming the durable request.
@@ -2851,8 +2874,71 @@ pub async fn resume_after_approval_durable(
     actor: ApprovalActor,
     resolution: ApprovalResolution,
 ) -> CoreResult<TurnOutcome> {
-    resume_after_approval_with_store(session, model, store, Some(approvals), actor, resolution)
+    resume_after_approval_with_store(
+        session,
+        model,
+        store,
+        Some(approvals),
+        true,
+        actor,
+        ApprovalReply::Decision(resolution),
+    )
+    .await
+}
+
+/// Continue an approval consumed by the host while keeping later requests durable.
+pub async fn resume_after_resolved_approval(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    store: &dyn StateStore,
+    approvals: &ApprovalStore,
+    actor: ApprovalActor,
+    resolution: ApprovalResolution,
+) -> CoreResult<TurnOutcome> {
+    if matches!(&resolution, ApprovalResolution::Approve)
+        && session
+            .pending_approval()
+            .is_some_and(|pending| pending.call.name.as_str() == "ask_user")
+    {
+        return Err(CoreError::TurnRejected(
+            "the parked question requires a structured answer".to_owned(),
+        ));
+    }
+    resume_after_approval_with_store(
+        session,
+        model,
+        store,
+        Some(approvals),
+        false,
+        actor,
+        ApprovalReply::Decision(resolution),
+    )
+    .await
+}
+
+/// Continue the exact parked question using a structured response validated by the host.
+pub async fn resume_after_resolved_question(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    store: &dyn StateStore,
+    approvals: &ApprovalStore,
+    actor: ApprovalActor,
+    request: &harw_types::ItemId,
+    call_id: &ToolCallId,
+    result: serde_json::Value,
+) -> CoreResult<TurnOutcome> {
+    let reply = ApprovalReply::Question { request, call_id, result };
+    resume_after_approval_with_store(session, model, store, Some(approvals), false, actor, reply)
         .await
+}
+
+enum ApprovalReply<'a> {
+    Decision(ApprovalResolution),
+    Question {
+        request: &'a harw_types::ItemId,
+        call_id: &'a ToolCallId,
+        result: serde_json::Value,
+    },
 }
 
 async fn resume_after_approval_with_store(
@@ -2860,10 +2946,25 @@ async fn resume_after_approval_with_store(
     model: &dyn ModelProvider,
     store: &dyn StateStore,
     approvals: Option<&ApprovalStore>,
+    consume: bool,
     actor: ApprovalActor,
-    resolution: ApprovalResolution,
+    reply: ApprovalReply<'_>,
 ) -> CoreResult<TurnOutcome> {
-    if let Some(approvals) = approvals {
+    if let ApprovalReply::Question { request, call_id, .. } = &reply
+        && !session.pending_approval().is_some_and(|pending| {
+            &pending.request == *request
+                && &pending.call.id == *call_id
+                && pending.call.name.as_str() == "ask_user"
+        })
+    {
+        return Err(CoreError::TurnRejected(
+            "response does not match the parked question".to_owned(),
+        ));
+    }
+    if let Some(approvals) = approvals
+        && consume
+        && let ApprovalReply::Decision(resolution) = &reply
+    {
         let pending = session.pending_approval().ok_or_else(|| {
             CoreError::TurnRejected("durable approval resume without a pending request".to_owned())
         })?;
@@ -2929,8 +3030,29 @@ async fn resume_after_approval_with_store(
     // Übergangsfunktion aufgerufen wird, bevor es zurückgegeben wird.
     let title_seed_pending = control.title_seed_pending();
     let outcome: CoreResult<TurnOutcome> = async {
-        match resolution {
-            ApprovalResolution::Reject { reason } => {
+        match reply {
+            ApprovalReply::Question { result, .. } => {
+                let result = ToolCallResult::success(result);
+                let call_id = pending.call.id;
+                notify_tool_outcome(session, "ask_user", &pending.call.arguments, &result);
+                notify_tool_progress(session);
+                session
+                    .history_mut()
+                    .push_tool_result(call_id.clone(), result.clone(), 0);
+                persist_last(session, store).await?;
+                emit(
+                    session,
+                    TurnEvent::ToolCallCompleted {
+                        turn_id: ctx.turn_id.clone(),
+                        call_id,
+                        result,
+                        duration_ms: 0,
+                        placement: None,
+                    },
+                );
+                drive_turn(session, model, store, approvals, &ctx, handle, control).await
+            }
+            ApprovalReply::Decision(ApprovalResolution::Reject { reason }) => {
                 let denied_result = ToolCallResult::error(format!("denied by user: {reason}"));
                 notify_tool_outcome(
                     session,
@@ -2945,7 +3067,7 @@ async fn resume_after_approval_with_store(
                 persist_last(session, store).await?;
                 drive_turn(session, model, store, approvals, &ctx, handle, control).await
             }
-            ApprovalResolution::Approve => {
+            ApprovalReply::Decision(ApprovalResolution::Approve) => {
                 // Zulassung beim `ToolCallMeter` (falls registriert): der nun
                 // genehmigte Aufruf wird gebucht, bevor er ausgeführt oder
                 // gespawnt wird — derselbe Haken wie im sequenziellen Pfad von
@@ -3420,7 +3542,7 @@ async fn drive_turn(
         // Kompaktierung baut den Request über denselben Weg neu.
         // Abschlussmeldungen von Hintergrund-Kindern eines Orchestrator-Kindes
         // gehen in diese Runde (die UIA-Wurzel bekommt ihre über die TUI).
-        inject_background_notices(session, store).await?;
+        persist_background_results(session, store, Vec::new()).await?;
         let continuation = continuation_instruction;
         let mut request = assemble_round_request(
             session,
@@ -3500,10 +3622,29 @@ async fn drive_turn(
         // Emit model.request event: geschätzte Request-Größe (System-Prompt,
         // Instruktions-Fragmente, Datenblock, Verlauf, Tool-Schemas) — dieselbe
         // Byte-Zahl, mit der die Kalibrierung nach der Antwort nachgeführt wird.
-        let estimated_bytes = crate::context_budget::estimate_request_bytes(&request);
+        let request_size = crate::context_budget::request_size_breakdown(&request);
+        let estimated_bytes = request_size.total_bytes();
+        let mut request_diagnostics = harw_types::RequestDiagnostics {
+            size: request_size,
+            estimated_prompt_tokens: estimated_tokens,
+            offered_tools: u32::try_from(request.tools.len()).unwrap_or(u32::MAX),
+            included_fragments: u32::try_from(request.context_assembly.included_fragment_labels.len())
+                .unwrap_or(u32::MAX),
+            omitted_fragments: u32::try_from(request.context_assembly.omitted_fragment_labels.len())
+                .unwrap_or(u32::MAX),
+            history_items_dropped: u32::try_from(history_items_dropped).unwrap_or(u32::MAX),
+            observed_usage: None,
+        };
         tracing::info!(
             size_bytes = estimated_bytes,
             estimated_tokens,
+            system_bytes = request_size.system_bytes,
+            instruction_bytes = request_size.instruction_bytes,
+            data_bytes = request_size.data_bytes,
+            history_bytes = request_size.history_bytes,
+            media_bytes = request_size.media_bytes,
+            tool_schema_bytes = request_size.tool_schema_bytes,
+            legacy_context_bytes = request_size.legacy_context_bytes,
             "model.request"
         );
 
@@ -3604,6 +3745,11 @@ async fn drive_turn(
                 final_round: true,
             },
         );
+        // A provider with no usage reporting returns the default aggregate.
+        // Do not present this as measured zero prompt or cache tokens.
+        if response.usage != harw_types::TokenUsage::default() {
+            request_diagnostics.observed_usage = Some(response.usage.clone());
+        }
         emit(
             session,
             TurnEvent::ContextUpdated {
@@ -3617,6 +3763,7 @@ async fn drive_turn(
                 estimated_next_tokens: (budget.window_tokens > 0).then_some(estimated_tokens),
                 threshold_tokens: budget.threshold_tokens,
                 reserve_tokens: (budget.window_tokens > 0).then_some(budget.reserve_tokens),
+                diagnostics: Some(request_diagnostics),
             },
         );
 

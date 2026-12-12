@@ -1,0 +1,297 @@
+//! Private credential-checked gateway/launcher protocol.
+
+use std::fs::File;
+use std::io::{self, IoSlice, IoSliceMut, Read as _, Write as _};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use harw_job_core::ExitOutcome;
+use harw_protocol::terminal::TerminalSize;
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
+
+pub(crate) const PROBE: u8 = b'P';
+pub(crate) const PREPARE: u8 = b'T';
+pub(crate) const PREPARED: u8 = b'W';
+pub(crate) const COMMIT: u8 = b'M';
+pub(crate) const CANCEL: u8 = b'X';
+pub(crate) const STARTED: u8 = b'S';
+pub(crate) const RECOVER: u8 = b'R';
+pub(crate) const CLOSE: u8 = b'C';
+pub(crate) const READY: u8 = b'Y';
+pub(crate) const FAILED: u8 = b'F';
+pub(crate) const EXIT: u8 = b'E';
+pub(crate) type LauncherIdentity = [u8; 32];
+pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(crate) fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
+    Ok(rustix::net::sockopt::socket_peercred(socket)?.uid.as_raw())
+}
+
+pub(crate) fn connect(path: &Path, uid: u32) -> io::Result<UnixStream> {
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    connect(&fd, &SocketAddrUnix::new(path)?)?;
+    let socket = UnixStream::from(fd);
+    socket.set_nonblocking(false)?;
+    if peer_uid(&socket)? != uid || uid == 0 || uid == rustix::process::geteuid().as_raw() {
+        return Err(io::Error::other("terminal launcher peer account mismatch"));
+    }
+    socket.set_read_timeout(Some(OPEN_TIMEOUT))?;
+    socket.set_write_timeout(Some(OPEN_TIMEOUT))?;
+    Ok(socket)
+}
+
+pub(crate) fn probe(path: &Path, uid: u32) -> io::Result<LauncherIdentity> {
+    let mut socket = connect(path, uid)?;
+    socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    socket.write_all(&[PROBE])?;
+    receive_ready(&mut socket)?;
+    let mut authority = [0; 32];
+    socket.read_exact(&mut authority)?;
+    Ok(authority)
+}
+
+pub(crate) fn recovery_complete(
+    path: &Path,
+    uid: u32,
+    authority: &LauncherIdentity,
+    id: &str,
+) -> io::Result<()> {
+    let mut socket = connect(path, uid)?;
+    socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    socket.write_all(&[RECOVER])?;
+    socket.write_all(authority)?;
+    socket.write_all(id.as_bytes())?;
+    receive_ready(&mut socket)
+}
+
+pub(crate) fn receive_ready(socket: &mut UnixStream) -> io::Result<()> {
+    let mut marker = [0];
+    socket.read_exact(&mut marker)?;
+    if marker != [READY] {
+        return Err(io::Error::other("terminal launcher unavailable"));
+    }
+    Ok(())
+}
+
+pub(crate) struct Lease {
+    pub(crate) master: File,
+    socket: UnixStream,
+    exit: [u8; 6],
+    exit_read: usize,
+    closing: bool,
+}
+
+/// A stopped, uncommitted lease. Dropping this socket cancels it.
+pub(crate) struct PreparedLease {
+    pub(crate) id: String,
+    socket: UnixStream,
+}
+
+impl PreparedLease {
+    pub(crate) fn prepare(
+        path: &Path,
+        uid: u32,
+        authority: &LauncherIdentity,
+        size: TerminalSize,
+    ) -> io::Result<Self> {
+        let mut socket = connect(path, uid)?;
+        let mut request = Vec::with_capacity(37);
+        request.push(PREPARE);
+        request.extend_from_slice(authority);
+        request.extend_from_slice(&size.rows.to_be_bytes());
+        request.extend_from_slice(&size.cols.to_be_bytes());
+        socket.write_all(&request)?;
+        let (marker, id) = receive_prepared(&mut socket)?;
+        if marker != PREPARED || !crate::state::valid_id(&id) {
+            return Err(io::Error::other(
+                "terminal launcher did not prepare a lease",
+            ));
+        }
+        Ok(Self { id, socket })
+    }
+
+    /// Write only the commit byte, at the caller's live authority decision.
+    pub(crate) fn commit(&mut self) -> io::Result<()> {
+        let count = rustix::net::send(
+            &self.socket,
+            &[COMMIT],
+            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+        )?;
+        if count == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::other("terminal commit byte was not accepted"))
+        }
+    }
+
+    pub(crate) fn cancel(mut self) {
+        let _ = self.socket.write_all(&[CANCEL]);
+    }
+
+    pub(crate) fn started(mut self) -> io::Result<Lease> {
+        let master = receive_pty(&self.socket)?;
+        let mut marker = [0];
+        self.socket.read_exact(&mut marker)?;
+        if marker != [STARTED] {
+            return Err(io::Error::other(
+                "terminal launcher could not release the exec image",
+            ));
+        }
+        self.socket.set_nonblocking(true)?;
+        Ok(Lease {
+            master: master.into(),
+            socket: self.socket,
+            exit: [0; 6],
+            exit_read: 0,
+            closing: false,
+        })
+    }
+}
+
+pub(crate) fn receive_prepared(socket: &mut UnixStream) -> io::Result<(u8, String)> {
+    let mut marker = [0];
+    socket.read_exact(&mut marker)?;
+    if marker != [PREPARED] {
+        return Err(io::Error::other("terminal launcher refused prepare"));
+    }
+    let mut id = [0; 32];
+    socket.read_exact(&mut id)?;
+    Ok((
+        marker[0],
+        String::from_utf8(id.to_vec()).map_err(io::Error::other)?,
+    ))
+}
+
+pub(crate) fn send_prepared(mut socket: &UnixStream, id: &str) -> io::Result<()> {
+    socket.write_all(&[PREPARED])?;
+    socket.write_all(id.as_bytes())
+}
+
+impl Lease {
+    pub(crate) fn close(&mut self) -> io::Result<()> {
+        if !self.closing {
+            self.socket.write_all(&[CLOSE])?;
+            self.closing = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn outcome(&mut self) -> io::Result<Option<ExitOutcome>> {
+        match self.socket.read(&mut self.exit[self.exit_read..]) {
+            Ok(0) => Err(io::Error::other("terminal launcher disconnected")),
+            Ok(count) => {
+                self.exit_read += count;
+                if self.exit[0] != EXIT {
+                    return Err(io::Error::other("terminal launcher failed cleanup"));
+                }
+                if self.exit_read < self.exit.len() {
+                    return Ok(None);
+                }
+                let code =
+                    i32::from_be_bytes([self.exit[2], self.exit[3], self.exit[4], self.exit[5]]);
+                let outcome = match self.exit[1] {
+                    0 => ExitOutcome::Exited(code),
+                    1 => ExitOutcome::Signaled {
+                        signal: code,
+                        core_dumped: false,
+                    },
+                    _ => ExitOutcome::Unknown,
+                };
+                Ok(Some(outcome))
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub(crate) fn send_outcome(socket: &UnixStream, outcome: ExitOutcome) -> io::Result<()> {
+    send_marked_outcome(socket, EXIT, outcome)
+}
+
+pub(crate) fn send_marked_outcome(
+    mut socket: &UnixStream,
+    marker: u8,
+    outcome: ExitOutcome,
+) -> io::Result<()> {
+    let (kind, code) = match outcome {
+        ExitOutcome::Exited(code) => (0, code),
+        ExitOutcome::Signaled { signal, .. } => (1, signal),
+        _ => (2, 0),
+    };
+    let mut response = [marker, kind, 0, 0, 0, 0];
+    response[2..].copy_from_slice(&code.to_be_bytes());
+    socket.write_all(&response)
+}
+
+pub(crate) fn send_pty(socket: &UnixStream, master: &OwnedFd) -> io::Result<()> {
+    let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut storage);
+    let descriptors = [master.as_fd()];
+    if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors))
+        || sendmsg(
+            socket,
+            &[IoSlice::new(&[READY])],
+            &mut ancillary,
+            SendFlags::NOSIGNAL,
+        )? != 1
+    {
+        return Err(io::Error::other("could not hand off terminal master"));
+    }
+    Ok(())
+}
+
+fn receive_pty(socket: &UnixStream) -> io::Result<OwnedFd> {
+    let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut storage);
+    let mut marker = [0];
+    let result = recvmsg(
+        socket,
+        &mut [IoSliceMut::new(&mut marker)],
+        &mut ancillary,
+        RecvFlags::CMSG_CLOEXEC,
+    )?;
+    if result.bytes != 1 || marker != [READY] || result.flags.contains(ReturnFlags::CTRUNC) {
+        return Err(io::Error::other("terminal launcher refused master"));
+    }
+    let mut messages = ancillary.drain();
+    let Some(RecvAncillaryMessage::ScmRights(mut fds)) = messages.next() else {
+        return Err(io::Error::other("missing terminal master"));
+    };
+    let Some(fd) = fds.next() else {
+        return Err(io::Error::other("empty terminal master handoff"));
+    };
+    if fds.next().is_some() || messages.next().is_some() {
+        return Err(io::Error::other("unexpected terminal descriptor count"));
+    }
+    if rustix::pty::ptsname(&fd, Vec::new()).is_err()
+        || !rustix::termios::isatty(&fd)
+        || !rustix::fs::fcntl_getfl(&fd)?.contains(rustix::fs::OFlags::NONBLOCK)
+    {
+        return Err(io::Error::other(
+            "terminal master did not have expected PTY flags",
+        ));
+    }
+    Ok(fd)
+}

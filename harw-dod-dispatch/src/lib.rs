@@ -131,8 +131,8 @@ pub use budget::{
     PartitionedBudget, TOKEN_UNITS,
 };
 pub use dispatcher::{
-    AskAnswer, DispatchAction, DispatchConfig, DispatchCounters, DispatchState, Dispatcher,
-    DropCounters, MAX_PENDING_ASKS, MAX_STARVED_EPISODES, StarvedCause,
+    AskAnswer, AskRefusal, AskTicket, DispatchAction, DispatchConfig, DispatchCounters, DispatchState, Dispatcher,
+    DropCounters, MAX_PENDING_ASKS, MAX_STARVED_EPISODES, PendingQuestion, StarvedCause,
 };
 pub use error::DispatchError;
 pub use finding::{

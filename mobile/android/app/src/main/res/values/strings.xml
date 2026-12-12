@@ -119,4 +119,16 @@
     <string name="local_backup_failed">Backup could not be completed. Check the file, password and available space.</string>
     <string name="local_backup_disconnect_action">Disconnect local workspace</string>
     <string name="harw_app_version">App version %1$s (%2$d)</string>
+    <string name="chat_context_title">Context and tokens</string>
+    <string name="chat_context_unknown">unknown</string>
+    <string name="chat_context_unavailable">No context data received for this chat yet.</string>
+    <string name="chat_context_window">Context window %1$s / %2$s tokens. Next request estimate %3$s, compaction threshold %4$s, output reserve %5$s.</string>
+    <string name="chat_context_estimates_unavailable">Request breakdown unavailable. History items dropped %1$s.</string>
+    <string name="chat_context_estimate">Last observed model round estimated at %1$s input tokens, %2$s bytes.</string>
+    <string name="chat_context_parts">Estimated bytes by category include system %1$s, instructions %2$s, data %3$s, history %4$s, media equivalent %5$s, tool schemas %6$s. Legacy context %7$s bytes separately.</string>
+    <string name="chat_context_counts">Tools offered %1$s. Fragments included %2$s, omitted %3$s. History items dropped %4$s.</string>
+    <string name="chat_context_observed">Tokens reported by the provider for input %1$s, cache read %2$s, cache write %3$s, output %4$s, reasoning %5$s.</string>
+    <string name="chat_context_cache_separate">The provider reports cache tokens separately from input.</string>
+    <string name="chat_context_compaction">Turn compaction reduced %1$s → %2$s items, estimated %3$s → %4$s tokens, tool results elided %5$s.</string>
+    <string name="chat_context_compaction_summary">Compaction added a summary.</string>
 </resources>

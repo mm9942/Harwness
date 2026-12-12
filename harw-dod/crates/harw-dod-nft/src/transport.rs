@@ -61,9 +61,11 @@
 //! Siehe [`NftError`]: Transportfehler werden unverändert weitergereicht,
 //! Antworten entscheidet `crate::reply::ReplyTracker`.
 
-use crate::batch::{Batch, isolate_batch, release_all_batch, release_chains_batch};
+use crate::batch::{
+    Batch, get_table_request, isolate_batch, release_all_batch, release_chains_batch,
+};
 use crate::error::{NftError, NftResult};
-use crate::reply::{Intent, Outcome, ReplyTracker, parse_datagram};
+use crate::reply::{Intent, Outcome, ReplyTracker, parse_datagram, read_table_absence};
 use crate::rule::{CgroupRule, validate_chain_suffix};
 
 /// Port-ID des Kernels als Absender (`nl_pid` = 0, netlink(7): „0 if the
@@ -179,6 +181,15 @@ impl<T: Transport> Session<T> {
     /// Eingabe- und Kodierfehler (vor dem Senden), Transportfehler und die
     /// Fehler der Antwortauswertung (Modul `reply`).
     pub(crate) fn apply(&mut self, operation: Operation<'_>) -> NftResult<Outcome> {
+        self.execute(operation, false)
+    }
+
+    /// Reconcile an ambiguous release only when the owned table is proven absent.
+    pub(crate) fn release_reconciled(&mut self, chain_suffix: Option<&str>) -> NftResult<Outcome> {
+        self.execute(chain_suffix.map_or(Operation::ReleaseAll, Operation::Release), true)
+    }
+
+    fn execute(&mut self, operation: Operation<'_>, reconcile_release: bool) -> NftResult<Outcome> {
         let first_seq = self.next_seq;
         let (batch, intent) = match operation {
             Operation::Isolate(rule) => (isolate_batch(rule, first_seq)?, Intent::Isolate),
@@ -195,7 +206,39 @@ impl<T: Transport> Session<T> {
         let mut buf = vec![0_u8; RECV_BUFFER_LEN];
         self.drain(&mut buf)?;
         self.transport.send(batch.as_bytes())?;
-        self.collect(&batch, intent, &mut buf)
+        let outcome = self.collect(&batch, intent, &mut buf);
+        if reconcile_release
+            && matches!(&outcome, Err(NftError::NoReply | NftError::MalformedReply { .. }))
+            && self.table_absent(&mut buf) == Ok(true)
+        {
+            return Ok(Outcome::TableAbsent);
+        }
+        outcome
+    }
+
+    // Targeted, non-dump requests are handled inside sendto. Poll only:
+    // missing, truncated or inconclusive readback retains the original error.
+    fn table_absent(&mut self, buf: &mut [u8]) -> NftResult<bool> {
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1);
+        self.drain(buf)?;
+        self.transport.send(&get_table_request(seq)?)?;
+        for _ in 0..MAX_EXTRA_DATAGRAMS {
+            let (len, full_len) = match self.transport.recv(buf, RecvMode::Poll)? {
+                Received::Nothing => break,
+                Received::Interrupted => continue,
+                Received::Datagram {
+                    sender: Some(KERNEL_PORT_ID),
+                    len,
+                    full_len,
+                } => (len, full_len),
+                Received::Datagram { .. } => continue,
+            };
+            if let Some(absent) = read_table_absence(complete_datagram(buf, len, full_len)?, seq)? {
+                return Ok(absent);
+            }
+        }
+        Err(NftError::NoReply)
     }
 
     // Räumt verspätete Antworten früherer Operationen ab (ohne Warten).
@@ -234,15 +277,7 @@ impl<T: Transport> Session<T> {
                 // Nicht vom Kernel: übergehen.
                 Received::Datagram { .. } => continue,
             };
-            if full_len > len {
-                return Err(NftError::MalformedReply {
-                    reason: "reply larger than the receive buffer",
-                });
-            }
-            let datagram = buf.get(..len).ok_or(NftError::MalformedReply {
-                reason: "reply length beyond the receive buffer",
-            })?;
-            for ack in parse_datagram(datagram)? {
+            for ack in parse_datagram(complete_datagram(buf, len, full_len)?)? {
                 tracker.record(ack)?;
             }
             mode = if tracker.wait_for_more() {
@@ -253,4 +288,15 @@ impl<T: Transport> Session<T> {
         }
         tracker.decide()
     }
+}
+
+fn complete_datagram(buf: &[u8], len: usize, full_len: usize) -> NftResult<&[u8]> {
+    if full_len > len {
+        return Err(NftError::MalformedReply {
+            reason: "reply larger than the receive buffer",
+        });
+    }
+    buf.get(..len).ok_or(NftError::MalformedReply {
+        reason: "reply length beyond the receive buffer",
+    })
 }

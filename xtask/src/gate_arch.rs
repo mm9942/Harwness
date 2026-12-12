@@ -22,8 +22,9 @@
 //!    Ausnahmeliste kann dadurch nur schrumpfen, nie still veralten.
 //! 4. **TCB-Allowlisten.** Ein Paket mit `tcb = true` darf direkt nur auf
 //!    die in `[tcb."<name>"].allowed_internal` genannten internen Crates
-//!    zeigen (§23: „Warden may depend only on allowlisted crates"). Eine
-//!    Allowlist-Zeile ohne Kante ist ebenfalls veraltet (Ratsche).
+//!    zeigen (§23: „Warden may depend only on allowlisted crates"). Die
+//!    aufgelösten Manifest-Kanten schließen Target- und Build-Kanten ein.
+//!    Allowlist-Zeilen ohne Kante sind ebenfalls veraltet (Ratsche).
 //! 5. **`*-sys`-Verbot.** Schichten mit `forbid_sys_crates = true` und —
 //!    bei `[sys_crates].forbid_for_tcb` — jedes TCB-Paket dürfen in ihrer
 //!    transitiven Hülle (einschließlich `[build-dependencies]`) keine Crate
@@ -58,8 +59,10 @@
 //! Plattform- noch Feature-Filter und führt auch Build-Abhängigkeiten
 //! externer Crates; die Hülle ist deshalb eine **Überschätzung** dessen, was
 //! der Graph sieht — sie meldet etwa `windows-sys`, das auf Linux nie gebaut
-//! wird. Solche Fälle stehen begründet in der Allowlist. Blind ist sie für
-//! Target-Tabellen (siehe den nächsten Abschnitt). Eine externe Crate ohne
+//! wird. Solche Fälle stehen begründet in der Allowlist. Für TCB-Wurzeln
+//! folgt auch diese Hülle den aufgelösten Manifest-Kanten, einschließlich
+//! Target- und Build-Tabellen. Für andere Wurzeln bleibt die bisherige
+//! Graph-basierte Prüfung bestehen. Eine externe Crate ohne
 //! `Cargo.lock`-Eintrag ist ein Verstoß: die Hülle wäre sonst still
 //! unvollständig.
 //!
@@ -86,7 +89,8 @@
 //! `[target.'cfg(..)'.dependencies]` samt den `build-`/`dev-`Varianten sieht
 //! der [`WorkspaceGraph`] nicht — dieselbe Grenze wie bei `edges` und
 //! `privileges`. Dort deklarierte Kanten fehlen der Schichtregel, den
-//! TCB-Allowlisten **und** der `*-sys`-Hülle (nicht aber der
+//! graph-basierten `*-sys`-Hülle außerhalb der TCB (nicht aber den
+//! TCB-Allowlisten, der TCB-`*-sys`-Hülle oder der
 //! `[[forbidden_crates]]`-Hülle, siehe oben): bei einer J-Crate, die ihre
 //! plattformspezifischen Abhängigkeiten nur dort deklariert (etwa
 //! `harw-job-linux` mit `rustix`/`landlock`), prüft die `*-sys`-Regel genau
@@ -896,8 +900,8 @@ fn evaluate(graph: &WorkspaceGraph, policy: &Policy, lock: &LockIndex) -> GateRe
 /// Graphen samt Lockfile und Manifesten prüfbar ist, einschließlich ihres
 /// roten Zweigs. Für die `[[forbidden_crates]]`-Hülle folgt ein lokales
 /// Paket den Kanten aus `manifests`, falls dort verzeichnet, sonst denen des
-/// Graphen; Schichtregel, TCB-Allowlisten und `*-sys`-Hülle folgen immer dem
-/// Graphen.
+/// Graphen. Die TCB-Allowlisten und native Hüllen der TCB folgen ebenfalls
+/// den Manifesten; Schichtregel und nicht-TCB-native Hüllen bleiben unverändert.
 ///
 /// # Arguments
 /// - `graph` (`&WorkspaceGraph`): der Abhängigkeitsgraph.
@@ -938,8 +942,8 @@ pub fn evaluate_with_manifests(
         .map(|node| (node.name.as_str(), node))
         .collect();
 
-    check_internal_edges(graph, policy, &by_name, &mut report);
-    let used_sys = check_sys_hulls(graph, policy, lock, &by_name, &mut report);
+    check_internal_edges(graph, policy, manifests, &by_name, &mut report);
+    let used_sys = check_sys_hulls(graph, policy, lock, manifests, &by_name, &mut report);
     check_forbidden_hulls(graph, policy, lock, manifests, &by_name, &mut report);
 
     for name in policy.sys_allowed.keys() {
@@ -953,11 +957,12 @@ pub fn evaluate_with_manifests(
     report
 }
 
-// Keep the layer and TCB diagnostics interleaved per edge, then report stale
-// exceptions and TCB allowlist entries in the original phase order.
+// Keep ordinary layer rules unchanged. TCB admission is independent of
+// the graph's normal-dependency view and follows shipped manifest edges.
 fn check_internal_edges(
     graph: &WorkspaceGraph,
     policy: &Policy,
+    manifests: &ManifestEdges,
     by_name: &HashMap<&str, &CrateNode>,
     report: &mut GateReport,
 ) {
@@ -1000,7 +1005,31 @@ fn check_internal_edges(
                 ));
             }
 
-            if from_class.tcb {
+        }
+
+        if from_class.is_some_and(|class| class.tcb) {
+            let internal: BTreeSet<&str> = match manifests.deps_of(&node.name) {
+                Some(deps) => deps
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|dep| {
+                        by_name.contains_key(*dep)
+                            || manifests.deps_of(dep).is_some()
+                            || policy.packages.contains_key(*dep)
+                    })
+                    .collect(),
+                None => node
+                    .deps
+                    .iter()
+                    .chain(
+                        node.build_deps
+                            .iter()
+                            .filter(|dep| by_name.contains_key(dep.as_str())),
+                    )
+                    .map(String::as_str)
+                    .collect(),
+            };
+            for dep in internal {
                 check_tcb_edge(node, dep, policy, &mut used_tcb, report);
             }
         }
@@ -1052,6 +1081,7 @@ fn check_sys_hulls<'policy>(
     graph: &WorkspaceGraph,
     policy: &'policy Policy,
     lock: &LockIndex,
+    manifests: &ManifestEdges,
     by_name: &HashMap<&str, &CrateNode>,
     report: &mut GateReport,
 ) -> HashSet<&'policy str> {
@@ -1063,7 +1093,8 @@ fn check_sys_hulls<'policy>(
         if !policy.forbids_sys(class) {
             continue;
         }
-        let hull = sys_hull(node, by_name, lock);
+        let resolved = class.tcb.then_some(manifests);
+        let hull = sys_hull_impl(node, by_name, lock, None, resolved);
         report.checked += hull.visited;
         for missing in &hull.unresolved {
             report.violations.push(format!(
@@ -1073,7 +1104,7 @@ fn check_sys_hulls<'policy>(
         }
         for (sys, path) in &hull.sys_crates {
             if sys.as_str() == CC {
-                check_cc_route(node, by_name, lock, sys, report);
+                check_cc_route(node, by_name, lock, resolved, sys, report);
                 continue;
             }
             if let Some((name, _)) = policy.sys_allowed.get_key_value(sys) {
@@ -1090,6 +1121,7 @@ fn check_cc_route(
     node: &CrateNode,
     by_name: &HashMap<&str, &CrateNode>,
     lock: &LockIndex,
+    manifests: Option<&ManifestEdges>,
     sys: &str,
     report: &mut GateReport,
 ) {
@@ -1098,7 +1130,7 @@ fn check_cc_route(
     // `blake3` läuft (siehe CC_EXCEPTION_VIA-Doku). Dazu wird
     // die Hülle ohne diese Zwischenstation neu gebildet — bleibt
     // `cc` darin erreichbar, führt ein Pfad an ihr vorbei.
-    let bypass = sys_hull_excluding(node, by_name, lock, CC_EXCEPTION_VIA);
+    let bypass = sys_hull_impl(node, by_name, lock, Some(CC_EXCEPTION_VIA), manifests);
     if let Some(bypass_path) = bypass.sys_crates.get(sys) {
         report.violations.push(format!(
             "{} erreicht die C-Bauhelfer-Crate '{sys}' über {} — nicht über '{CC_EXCEPTION_VIA}', die einzig begründete Ausnahme (Tier C/A, dependency-review.md)",
@@ -1185,45 +1217,19 @@ struct SysHull {
     unresolved: BTreeSet<String>,
 }
 
-/// Bildet die transitive Hülle von `root` per Breitensuche.
-///
-/// # Description
-/// Interne Knoten folgen ihren `[dependencies]` (intern und extern) und
-/// ihren `[build-dependencies]` aus dem Graphen, externe Knoten den Kanten
-/// in `Cargo.lock`.
-/// Die Breitensuche liefert zu jedem Fund den kürzesten Pfad, damit die
-/// Meldung zeigt, **über wen** die Crate hereinkommt.
-fn sys_hull(root: &CrateNode, by_name: &HashMap<&str, &CrateNode>, lock: &LockIndex) -> SysHull {
-    sys_hull_impl(root, by_name, lock, None)
-}
-
-/// Wie [`sys_hull`], aber tritt nicht durch `blocked`: dessen Kanten werden
-/// nicht weiterverfolgt, `blocked` selbst bleibt ein Sackgassen-Knoten.
-///
-/// # Description
-/// Dient der `cc`-Ausnahme in [`evaluate_with_manifests`]: bleibt eine
-/// gesuchte Crate auch ohne die Zwischenstation [`CC_EXCEPTION_VIA`]
-/// erreichbar, führt mindestens ein Pfad an ihr vorbei — die Ausnahme gilt
-/// dann nicht.
-fn sys_hull_excluding(
-    root: &CrateNode,
-    by_name: &HashMap<&str, &CrateNode>,
-    lock: &LockIndex,
-    blocked: &str,
-) -> SysHull {
-    sys_hull_impl(root, by_name, lock, Some(blocked))
-}
-
+/// Native dependency hull, optionally using resolved target/build manifest
+/// edges. Blocking a package is used to prove every cc path crosses blake3.
 fn sys_hull_impl(
     root: &CrateNode,
     by_name: &HashMap<&str, &CrateNode>,
     lock: &LockIndex,
     blocked: Option<&str>,
+    manifests: Option<&ManifestEdges>,
 ) -> SysHull {
-    hull_matching(root, by_name, lock, blocked, None, &is_native_build_crate)
+    hull_matching(root, by_name, lock, blocked, manifests, &is_native_build_crate)
 }
 
-/// Breitensuche wie [`sys_hull`]; gemeldet wird jeder erreichte Name, für den
+/// Breitensuche wie [`sys_hull_impl`]; gemeldet wird jeder erreichte Name, für den
 /// `matches` gilt (im Feld `sys_crates`, mit kürzestem Pfad).
 ///
 /// # Description
@@ -1534,6 +1540,62 @@ version = "0.2.0"
                 .violations
                 .iter()
                 .any(|v| v.contains("t (TCB) → i") && v.contains("allowed_internal")),
+            "{:?}",
+            report.violations
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_tcb_target_and_build_edges_use_resolved_names() -> TestResult {
+        let policy = Policy::parse(POLICY).map_err(TestError::Unexpected)?;
+        let lock = LockIndex::parse(LOCK).map_err(TestError::Unexpected)?;
+        let graph = graph(base_crates_with(node("t", &[], &[])));
+        let manifests = manifest_edges(
+            "[workspace]\n",
+            &[(
+                "t",
+                r#"
+[package]
+name = "t"
+[target.'cfg(unix)'.dependencies]
+allowed_alias = { package = "f", path = "../f" }
+[target.'cfg(unix)'.build-dependencies]
+denied_alias = { package = "i", path = "../i" }
+[target.'cfg(unix)'.dev-dependencies]
+j = { path = "../j" }
+"#,
+            )],
+        )?;
+        let report = evaluate_with_manifests(&graph, &policy, &lock, &manifests);
+        assert_eq!(report.violations.len(), 1, "{:?}", report.violations);
+        assert!(report.violations.iter().any(|v| v.contains("t (TCB) → i")));
+        Ok(())
+    }
+
+    #[test]
+    fn test_tcb_native_hull_sees_transitive_target_dependency() -> TestResult {
+        let policy = Policy::parse(POLICY).map_err(TestError::Unexpected)?;
+        let lock = LockIndex::parse(&format!(
+            "{LOCK}\n[[package]]\nname = \"example-sys\"\nversion = \"1.0.0\"\n"
+        ))
+        .map_err(TestError::Unexpected)?;
+        let manifests = manifest_edges(
+            "[workspace]\n",
+            &[
+                ("t", "[dependencies]\nf = { path = \"../f\" }\n"),
+                (
+                    "f",
+                    "[target.'cfg(unix)'.build-dependencies]\nnative = { package = \"example-sys\", version = \"1\" }\n",
+                ),
+            ],
+        )?;
+        let report = evaluate_with_manifests(&graph(base_crates()), &policy, &lock, &manifests);
+        assert!(
+            report.violations.iter().any(|v| {
+                v.contains("t erreicht die -sys-Crate 'example-sys'")
+                    && v.contains("t → f → example-sys")
+            }),
             "{:?}",
             report.violations
         );

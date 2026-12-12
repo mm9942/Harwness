@@ -47,6 +47,7 @@ pub mod durable_approvals;
 pub mod cloud_assistant;
 pub mod membership;
 pub mod durable_replay;
+pub mod dod_read;
 pub mod error;
 pub mod fanout;
 pub mod host;
@@ -81,3 +82,5 @@ pub use tool_host::{
     GatewaySandbox, NoGatewaySandbox, SessionScope, ToolApprovalIssuer, ToolHost, ToolHostBuilder,
     ToolRegistration, WorkspaceGatewaySandbox, WorkspaceSandboxConfig,
 };
+#[cfg(feature = "read-only-workspace-tools")]
+pub use tool_host::ReadOnlyWorkspaceToolScope;

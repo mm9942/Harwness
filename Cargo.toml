@@ -69,6 +69,7 @@ members = [
     # On-device GGUF inference (llama.cpp via llama-cpp-2 behind feature `engine`).
     "harw-llama",
     "harw-node-listener",
+    "harw-terminal",
     "harw-mobile-core",
     "harw-mobile-term",
     "harw-reverse-proxy",
@@ -194,6 +195,8 @@ members = [
     "harw-dod/crates/harw-dod-cpu",
     "harw-dod/crates/harw-dod-encrypt",
     "harw-dod/crates/harw-dod-escalate",
+    "harw-dod/crates/harw-escalator",
+    "harw-dod/crates/harw-escalator-audit",
     "harw-dod/crates/harw-dod-fixtures",
     "harw-dod/crates/harw-dod-flow",
     "harw-dod/crates/harw-dod-fsmon",

@@ -877,11 +877,11 @@ fn build_shell_turn_message_includes_command_and_exit_code() -> TestResult {
     // Runde 6, Teil B: die Folge-Nachricht nennt „Host“ und cwd.
     assert!(
         message.starts_with(
-            "Ich habe `! ls -la` auf dem Host ausgeführt (cwd `/projekt`, Exit 0):"
+            "Operator command `! ls -la` ran on the host (cwd `/projekt`, Exit 0):"
         ),
         "{message}"
     );
-    assert!(message.contains("Host"));
+    assert!(message.contains("host"));
     assert!(message.contains("```text\ntotal 0\n\n```"));
     Ok(())
 }
@@ -917,50 +917,22 @@ fn shell_outcome(command: &str, exit_code: i64, combined_output: &str) -> ShellR
     }
 }
 
-/// Ist gerade kein Turn unterwegs (`submitted == None`, der Normalfall
-/// direkt nach einem `!`-Befehl im Idle-Pfad), wird der Folge-Turn sofort
-/// zum nächsten zu treibenden Turn — derselbe Pfad wie `HarwEvent::Submit`.
 #[test]
-fn queue_shell_follow_up_turn_submits_immediately_when_idle() -> TestResult {
+fn queue_shell_result_keeps_submission_separate_and_retains_exact_request() -> TestResult {
+    use harw_types::{ItemId, background_result::BackgroundSource};
     let mut app = test_chat_app()?;
-    let mut submitted: Option<String> = None;
+    app.pending_turns.push_back("bereits abgeschickte Nachricht".into());
+    let request = ItemId::new();
+    queue_shell_result(&mut app, shell_outcome("pwd", 1, "err\n"), request.clone(), true);
 
-    queue_shell_follow_up_turn(
-        &mut app,
-        &mut submitted,
-        shell_outcome("echo hi", 0, "hi\n"),
-    );
-
-    let text = submitted.ok_or(TestError::Missing("turn queued immediately"))?;
-    assert!(text.starts_with("Ich habe `! echo hi` auf dem Host ausgeführt"));
-    assert!(text.contains("Exit 0"));
-    assert!(app.pending_turns.is_empty());
-    assert_eq!(app.last_shell_command.as_deref(), Some("echo hi"));
-    assert_eq!(
-        app.pending_turn_user_cell_override.as_deref(),
-        Some("↳ Ausgabe von ! echo hi an den Agenten übergeben")
-    );
-    Ok(())
-}
-
-/// Läuft bereits ein Turn (`submitted.is_some()`), wird der Folge-Turn
-/// stattdessen an `app.pending_turns` gehängt statt den belegten Platz zu
-/// überschreiben.
-#[test]
-fn queue_shell_follow_up_turn_queues_when_turn_already_submitted() -> TestResult {
-    let mut app = test_chat_app()?;
-    let mut submitted: Option<String> = Some("bereits abgeschickte Nachricht".to_owned());
-
-    queue_shell_follow_up_turn(&mut app, &mut submitted, shell_outcome("pwd", 1, "err\n"));
-
-    assert_eq!(submitted.as_deref(), Some("bereits abgeschickte Nachricht"));
-    assert_eq!(app.pending_turns.len(), 1);
-    assert!(
-        app.pending_turns
-            .front()
-            .ok_or(TestError::Missing("queued follow-up turn"))?
-            .starts_with("Ich habe `! pwd` auf dem Host ausgeführt (cwd `/projekt`, Exit 1):")
-    );
+    assert_eq!(app.pending_turns[0], "bereits abgeschickte Nachricht");
+    let pending = background_agents::pending_notices(&app);
+    let result = pending.first().ok_or(TestError::Missing("shell result"))?;
+    assert_eq!(result.source(), &BackgroundSource::OperatorShell { request });
+    assert!(result.body().contains("Exit 1"));
+    assert!(background_agents::take_auto_turn(&mut app).is_some());
+    assert!(background_agents::take_auto_turn(&mut app).is_none());
+    assert_eq!(background_agents::pending_notices(&app), pending);
     Ok(())
 }
 
@@ -5410,8 +5382,9 @@ fn mention_popup_opens_and_accept_replaces_token() -> TestResult {
 
 #[test]
 fn expand_mentions_without_root_keeps_text() {
-    let (text, note) = expand_mentions_for_turn("", "hallo @datei.rs");
+    let (text, file_context, note) = expand_mentions_for_turn("", "hallo @datei.rs");
     assert_eq!(text, "hallo @datei.rs");
+    assert!(file_context.is_empty());
     assert!(note.is_none());
 }
 
@@ -5631,6 +5604,7 @@ fn dock_test_running_agent(app: &mut ChatApp, id: &str, role: &str) {
             estimated_next_tokens: None,
             threshold_tokens: None,
             reserve_tokens: None,
+            diagnostics: None,
         }),
     };
     app.agent_monitor.apply(&event);

@@ -317,6 +317,7 @@ internal class HarwConnectionService : Service() {
         alertObservation = scope.launch {
             launch { observeAlerts(connection, alertTracker) }
             launch { observeAlerts(localConnection, localAlertTracker) }
+            launch { observeDodAlerts(this@HarwConnectionService, connection, notifications) }
         }
     }
 

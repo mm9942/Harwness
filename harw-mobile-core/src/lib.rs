@@ -17,7 +17,7 @@ pub use controller::Controller;
 use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::session_wire::{Cursor, FrameEnvelope, PresenceEntry, SessionFrame};
 use harw_protocol::{ApprovalRequest, TurnEvent};
-use harw_types::{ApprovalId, ReviewDecision, TurnId};
+use harw_types::{ApprovalId, ReviewDecision, SessionId, TurnId};
 
 /// What the client must do after a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +79,8 @@ pub enum EntryKind {
         /// Where it stands.
         state: ToolState,
     },
+    /// Background data delivered into the visible transcript.
+    Notice(String),
     /// A turn-level error item.
     Error(String),
 }
@@ -162,7 +164,7 @@ impl SessionView {
         }
         self.cursor = Some(envelope.cursor);
         match &envelope.frame {
-            SessionFrame::Turn(event) => self.turn(event),
+            SessionFrame::Turn(event) => self.turn(&envelope.session_id, event),
             SessionFrame::ApprovalRequested(request) => {
                 self.pending.retain(|open| open.id != request.id);
                 self.pending.push(request.clone());
@@ -201,7 +203,7 @@ impl SessionView {
         Action::None
     }
 
-    fn turn(&mut self, event: &TurnEvent) {
+    fn turn(&mut self, session: &SessionId, event: &TurnEvent) {
         match event {
             TurnEvent::TurnStarted { turn_id, .. } => {
                 self.activity = Activity::Running(turn_id.clone());
@@ -216,7 +218,14 @@ impl SessionView {
                 self.live = None;
                 self.last_failure = Some(reason.clone());
             }
-            TurnEvent::ItemAdded { item, .. } => self.item(item),
+            TurnEvent::ItemAdded { turn_id, item } => {
+                if let TurnItem::BackgroundResult(background) = item
+                    && (&background.turn != turn_id || !background.result.valid_for(session))
+                {
+                    return;
+                }
+                self.item(item);
+            }
             TurnEvent::ToolCallCompleted {
                 call_id, result, ..
             } => {
@@ -280,6 +289,10 @@ impl SessionView {
                     name: call.tool_name.clone(),
                     state: ToolState::Running,
                 },
+            ),
+            TurnItem::BackgroundResult(item) => (
+                item.result.id().as_str(),
+                EntryKind::Notice(item.result.body().to_owned()),
             ),
             TurnItem::Error(e) => (e.id.as_str(), EntryKind::Error(e.message.clone())),
             TurnItem::Reasoning(reasoning) => {

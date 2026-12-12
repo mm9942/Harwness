@@ -1445,6 +1445,32 @@ impl VerdictStore {
         .map(|(_, records)| records)
     }
 
+    /// Read the verified chain, retaining at most the newest 64 records.
+    /// A corrupt older segment still fails the read. The result is bounded
+    /// independently of retention length, in oldest-first order.
+    ///
+    /// # Errors
+    /// As for [`Self::verify_chain`].
+    pub fn recent_records(
+        &self,
+        limit: usize,
+    ) -> VerdictStoreResult<(VerdictChainSummary, Vec<VerdictRecord>)> {
+        let limit = limit.min(64);
+        self.read_verified(
+            || std::collections::VecDeque::with_capacity(limit),
+            |recent, record| {
+                if limit == 0 {
+                    return;
+                }
+                if recent.len() == limit {
+                    let _ = recent.pop_front();
+                }
+                recent.push_back(record.clone());
+            },
+        )
+        .map(|(summary, recent)| (summary, recent.into_iter().collect()))
+    }
+
     /// Entfernt abgelaufene Segmente, ohne die Prüfbarkeit der Kette zu
     /// verlieren.
     ///
@@ -3221,6 +3247,25 @@ mod tests {
         let stored_second = records.get(1).ok_or(TestError::Missing("second record"))?;
         assert_eq!(stored_second.prev_hash(), first.verdict_digest);
         assert_eq!(stored_second.record_hash(), second.verdict_digest);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_recent_records_still_verify_old_segments() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = VerdictStore::new(temp.path()).with_segment_limit(1);
+        let id = finding("finding-a")?;
+        for text in ["old evidence", "middle evidence", "recent evidence"] {
+            store.append(&verdict(&id, text, at(BASE_SECOND)?)).map_err(ctx("append"))?;
+        }
+        let (summary, rows) = store.recent_records(2).map_err(ctx("recent"))?;
+        assert_eq!(summary.records, 3);
+        assert_eq!(rows.iter().map(VerdictRecord::seq).collect::<Vec<_>>(), vec![2, 3]);
+        assert!(store.recent_records(0).map_err(ctx("zero"))?.1.is_empty());
+        let segments = listed_segments(&store)?;
+        let (_, first) = segments.first().ok_or(TestError::Missing("first segment"))?;
+        tamper_segment(first, "old evidence", "changed evidence")?;
+        assert!(store.recent_records(1).is_err());
         Ok(())
     }
 

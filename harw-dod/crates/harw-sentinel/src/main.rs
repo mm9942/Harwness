@@ -21,7 +21,7 @@
 //!
 //! # IPC-Empfangspfad: `SOCK_SEQPACKET`, nicht ein Ringpuffer
 //! Die privilegierten Sonden dieses Programms (`harw-probe-fs`,
-//! `harw-probe-bpf`, künftig ein `harw-probe-netlink`) senden ihre
+//! `harw-probe-bpf`, optional `harw-probe-netlink`) senden ihre
 //! Ereignisse über einen `SOCK_SEQPACKET`-Unix-Socket an diesen Prozess
 //! (Modul [`ipc`]). Drei Gründe, warum kein Ringpuffer im geteilten
 //! Speicher: **Nachrichtengrenzen** (ein `recv()` liefert genau ein
@@ -756,6 +756,8 @@ impl SettingSource {
     }
 }
 
+const AUDIT_PROBE_USER: &str = "harw-probe-netlink";
+
 /// Die wirksamen Sonden-Konten der `SO_PEERCRED`-Zulassung.
 ///
 /// # Description
@@ -870,8 +872,8 @@ fn plan_container_sensors(
 /// # Description
 /// Läuft wie der Landlock- und der Listener-Historien-Fall vor dem ersten
 /// [`poll_once`], damit die Regel `sensor-degraded` die Blindheit im
-/// ersten Zyklus meldet (Befund und Exportzeile) — einmal je Start, denn
-/// die Anordnung ändert sich nicht während des Laufs.
+/// ersten Zyklus meldet (Befund und Exportzeile). Der Laufzeit-Watcher
+/// reicht weitere Degradationsepisoden vor dem jeweiligen Poll nach.
 ///
 /// # Arguments
 /// - `unsupported` (`&[container_plan::UnsupportedLayout]`): aus dem Plan.
@@ -1141,6 +1143,22 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // Optionaler Gesundheitsexport (`--health-export`, Vorgabe: `health.json`
     // neben dem Befundexport); sein Verzeichnis braucht dieselbe Regel.
     let mut health = build_health_exporter(&cli, &settings);
+    if peer_users.iter().any(|entry| entry == AUDIT_PROBE_USER) {
+        let probe_uid = peers
+            .resolved
+            .iter()
+            .find(|peer| peer.entry == AUDIT_PROBE_USER)
+            .map(|peer| peer.uid)
+            .filter(|&uid| {
+                bound_ipc.is_some()
+                    && uid != peer_allow::ROOT_UID
+                    && !peers
+                        .resolved
+                        .iter()
+                        .any(|peer| peer.uid == uid && peer.entry != AUDIT_PROBE_USER)
+            });
+        health = health.map(|exporter| exporter.with_auth_probe(probe_uid));
+    }
 
     let roots = landlock_roots(
         &cli,
@@ -1216,15 +1234,21 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // PL-100 WP1.8: nicht unterstützte Container-Anordnungen ebenso (keine
     // stille Blindheit).
     record_unsupported_container_layouts(&containers.unsupported, &mut sentinel, Timestamp::now());
+    let mut container_watch = container_plan::UnsupportedLayoutWatch::from_plan(&containers);
 
     let mut resolver = cgroup_resolve::CgroupResolver::new(cli.cgroup_root.clone());
 
     let mut rules = build_rule_cycle(&cli, &settings, &home, host_rule_config, spool);
+    if let Some(escalator_spool) = spool_writer::EscalatorSpoolWriter::open(&home) {
+        rules = rules.with_escalator_spool(escalator_spool);
+    }
     // PL-100 WP1.6: eine verworfene Listener-Historie wird nie still neu
     // gelernt (vor dem ersten Zyklus, wie der Landlock-Fall).
     record_listener_load_failure(&rules, &mut sentinel, Timestamp::now());
 
     loop {
+        let newly_degraded = container_watch.poll(&cli.cgroup_root);
+        record_unsupported_container_layouts(&newly_degraded, &mut sentinel, Timestamp::now());
         poll_once(
             &mut sentinel,
             inbox.as_ref(),
@@ -1762,7 +1786,7 @@ fn poll_once(
     sink: &dyn TelemetrySink,
     rules: &mut findings::RuleCycle,
     exporter: Option<&mut export::FindingsExporter>,
-    health: Option<&mut health_export::HealthExporter>,
+    mut health: Option<&mut health_export::HealthExporter>,
     resolver: Option<&mut cgroup_resolve::CgroupResolver>,
 ) {
     let now = Timestamp::now();
@@ -1780,7 +1804,7 @@ fn poll_once(
         "poll cycle complete"
     );
 
-    let cgroup_kids = drain_external_events(sentinel, inbox, resolver);
+    let cgroup_kids = drain_external_events(sentinel, inbox, resolver, health.as_deref_mut());
 
     let reported = rules.evaluate(sentinel.buffer(), sink, now, &cgroup_kids, exporter);
     tracing::debug!(
@@ -2003,6 +2027,7 @@ fn build_findings_exporter(
 /// - `inbox` (`Option<&`[`IpcInboxHandle`]`>`): siehe [`poll_once`].
 /// - `resolver` (`Option<&mut cgroup_resolve::CgroupResolver>`): siehe
 ///   [`poll_once`].
+/// - `health`: optional tracker for the configured Audit probe.
 ///
 /// # Returns
 /// Die Kernel-IDs der in diesem Aufruf aufgelösten Cgroup-Pfade
@@ -2020,6 +2045,7 @@ fn drain_external_events(
     sentinel: &mut Sentinel,
     inbox: Option<&IpcInboxHandle>,
     mut resolver: Option<&mut cgroup_resolve::CgroupResolver>,
+    mut health: Option<&mut health_export::HealthExporter>,
 ) -> cgroup_resolve::CgroupKids {
     let mut cgroup_kids = cgroup_resolve::CgroupKids::default();
     let Some(inbox) = inbox else {
@@ -2077,15 +2103,29 @@ fn drain_external_events(
     if let Some(resolver) = resolver.as_deref_mut() {
         resolver.begin_batch();
     }
+    let received_at = Timestamp::now();
     for mut item in received {
+        if let Some(health) = health.as_deref_mut() {
+            health.note_auth_probe_event(item.peer.uid, &item.event, received_at);
+        }
         // Rohe cgroup-ID der Sonde -> Pfad unter `--cgroup-root`, oder
         // keine cgroup (PL-97 E4, siehe `cgroup_resolve`).
         // Die Kernel-ID bleibt für diesen Zyklus neben dem Pfad erhalten
         // (`cgroup_kid` der Befunde, PL-100 WP0.4/WP0.9).
-        if let Some(actor) = item.event.actor.as_mut() {
-            let kid = cgroup_resolve::resolve_actor_cgroup(actor, resolver.as_deref_mut());
-            if let (Some(kid), Some(path)) = (kid, actor.cgroup.as_ref()) {
+        let kid = item.event.actor.as_mut().and_then(|actor| {
+            cgroup_resolve::resolve_actor_cgroup(actor, resolver.as_deref_mut())
+        });
+        if let Some(kid) = kid {
+            if let Some(path) = item
+                .event
+                .actor
+                .as_ref()
+                .and_then(|actor| actor.cgroup.as_ref())
+            {
                 cgroup_kids.record(path.as_str(), kid);
+            }
+            if dropped == 0 {
+                cgroup_kids.record_probe_event(&item.event, kid);
             }
         }
         tracing::debug!(
@@ -2106,6 +2146,7 @@ fn drain_external_events(
     _sentinel: &mut Sentinel,
     _inbox: Option<&IpcInboxHandle>,
     _resolver: Option<&mut cgroup_resolve::CgroupResolver>,
+    _health: Option<&mut health_export::HealthExporter>,
 ) -> cgroup_resolve::CgroupKids {
     cgroup_resolve::CgroupKids::default()
 }
@@ -4126,10 +4167,9 @@ egress_allow_cidrs = []
     }
 
     /// PL-100 WP1.6: eine unbrauchbare gespeicherte Historie bricht den
-    /// Start nicht ab, wird aber nie still neu gelernt — der erste Zyklus
-    /// exportiert einen `sensor-degraded`-Befund, `health.json` meldet
-    /// `listener_history` als `degraded`, und die neu gelernte Historie ist
-    /// danach wieder gültig gespeichert.
+    /// Start nicht ab. Der erste Zyklus exportiert `sensor-degraded` und
+    /// bewertet die beobachteten Listener gegen eine leere Historie.
+    /// `health.json` bleibt degraded; danach wird die Historie gespeichert.
     #[test]
     fn test_unusable_listener_history_is_reported_as_sensor_degraded_and_in_health() -> TestResult {
         let home = tempfile::tempdir().map_err(ctx("tempdir"))?;
@@ -4151,10 +4191,13 @@ egress_allow_cidrs = []
             Some(&mut health),
         )?;
 
-        assert_eq!(exporter.written(), 1, "exactly the sensor-degraded finding");
+        assert_eq!(exporter.written(), 2, "degradation and new listener");
         let lines = client_lines(&findings)?;
-        let line = lines.first().ok_or(TestError::Missing("export line"))?;
-        assert_eq!(line.rule_id, "sensor-degraded");
+        assert!(lines.iter().any(|line| line.rule_id == "listener-new"));
+        let line = lines
+            .iter()
+            .find(|line| line.rule_id == "sensor-degraded")
+            .ok_or(TestError::Missing("sensor-degraded export line"))?;
         assert!(
             line.summary
                 .contains(listener_state::LISTENER_HISTORY_STATUS_SENSOR_ID),
@@ -4724,7 +4767,8 @@ egress_allow_cidrs = []
                 SentinelConfig::default(),
             );
 
-            let kids = drain_external_events(&mut sentinel, Some(&inbox), Some(&mut resolver));
+            let kids =
+                drain_external_events(&mut sentinel, Some(&inbox), Some(&mut resolver), None);
 
             let path = job.to_str().ok_or(TestError::Missing("utf-8 path"))?;
             assert_eq!(kids.kid_of(path), Some(job_id));

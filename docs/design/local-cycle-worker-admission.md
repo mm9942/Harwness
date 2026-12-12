@@ -1,10 +1,28 @@
 # Local cycle execution: deferred pending shared admission
 
-Status: design investigation only. No automatic TUI worker is installed or
-started by this change. `make install` remains binary installation; existing
-configuration and the `serve` worker are unchanged. Cycle tool registration is
-already enabled by the existing planning default, but registration does not
-supply an executing worker.
+Status: generic local cycle execution awaits shared admission. The scoped
+WorkDriver implementation below uses a shared profile lock and needs the
+multi-process acceptance run.
+
+## Scoped WorkDriver process
+
+The local TUI asks the operator for the exact active Plan or Goal
+revision. After approval, it binds the proposal ID to the canonical project
+root before admission. Once the durable job exists, the TUI can start a
+separate worker for that ID. The worker claims only the admitted WorkDriver
+record and uses the existing job lease, cancellation, cycle budgets and
+verification. Planning must use persisted stores.
+
+`harw serve` and the detached worker share a cap-relative lock in the profile
+job store. `serve` holds it while its WorkDriver lane is active. The detached
+worker waits for that lock and rechecks its exact job before claiming it.
+The lock is released when the active work ends or its process exits. Existing
+jobs without a project binding retain the configured `serve` execution path.
+Upgrade all consumers of the profile before running them together. Older
+workers lack the shared lock.
+
+The lower LIVE pane follows the durable WorkDriver job and its verification
+state. The multi-process acceptance below still applies.
 
 ## Why the prototype was withdrawn
 

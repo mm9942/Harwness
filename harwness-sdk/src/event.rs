@@ -84,9 +84,18 @@ pub struct EventSource {
     pub parent: Option<SessionId>,
     /// Anzeigename der Rolle (z. B. `assistant`, `explorer`).
     pub role: String,
+    #[cfg(feature = "remote")]
+    pub(crate) remote_source: Option<crate::RemoteSource>,
 }
 
 impl EventSource {
+    /// Source scope of the connection that delivered the event, if remote.
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn remote_source(&self) -> Option<&crate::RemoteSource> {
+        self.remote_source.as_ref()
+    }
+
     /// `true` für die Wurzelsitzung (kein Elternteil).
     #[must_use]
     pub fn is_root(&self) -> bool {
@@ -128,6 +137,36 @@ pub enum FinishStatus {
     Aborted,
 }
 
+/// Origin of a background result delivered by the session owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackgroundResultOrigin {
+    /// An admitted child completed.
+    ChildCompletion {
+        /// Producing child session.
+        child: SessionId,
+    },
+    /// A message from an admitted child.
+    ChildMessage {
+        /// Producing child session.
+        child: SessionId,
+        /// Whether the original question was still pending at delivery.
+        question: bool,
+    },
+    /// An existing managed job reported progress or completion.
+    Job {
+        /// Session that started the job.
+        owner: SessionId,
+        /// Identity of the managed job.
+        job_id: String,
+    },
+    /// Output from a local operator command.
+    OperatorShell {
+        /// Identity of the operator request.
+        request: String,
+    },
+}
+
 /// Ein stabiles Live-Ereignis.
 ///
 /// # Stabilität
@@ -164,6 +203,21 @@ pub enum SdkEvent {
         text: String,
         /// `true`, wenn dies die abschließende Antwort des Turns ist.
         final_answer: bool,
+    },
+    /// Background result recorded in this session's transcript.
+    BackgroundResult {
+        /// Session that received the record.
+        source: EventSource,
+        /// Turn in which this result was committed.
+        turn_id: String,
+        /// Stable transcript item ID.
+        item_id: String,
+        /// Digest of the immutable result and its source binding.
+        digest: String,
+        /// Original result producer.
+        origin: BackgroundResultOrigin,
+        /// Untrusted result body.
+        text: String,
     },
     /// Das Modell fordert einen Werkzeugaufruf an.
     ToolCall {
@@ -263,6 +317,7 @@ impl SdkEvent {
             | Self::TextDelta { source, .. }
             | Self::ReasoningDelta { source, .. }
             | Self::Message { source, .. }
+            | Self::BackgroundResult { source, .. }
             | Self::ToolCall { source, .. }
             | Self::ToolResult { source, .. }
             | Self::ChildSpawned { source, .. }
@@ -301,6 +356,8 @@ pub(crate) fn map_agent_event(event: AgentEvent) -> Option<SdkEvent> {
         session_id: SessionId::from_core(&agent),
         parent: parent.as_ref().map(SessionId::from_core),
         role,
+        #[cfg(feature = "remote")]
+        remote_source: None,
     };
     match kind {
         AgentEventKind::Turn(turn) => map_turn_event(source, turn),
@@ -325,6 +382,45 @@ pub(crate) fn map_turn_event(source: EventSource, event: TurnEvent) -> Option<Sd
             text: assistant_text(&message),
             final_answer: matches!(message.phase, Some(harw_types::MessagePhase::FinalAnswer)),
         }),
+        TurnEvent::ItemAdded {
+            turn_id,
+            item: TurnItem::BackgroundResult(item),
+        } if item.turn == turn_id
+            && item.result.recipient().as_str() == source.session_id.as_str()
+            && item.result.is_valid() =>
+        {
+            use harw_types::background_result::BackgroundSource;
+            let origin = match item.result.source() {
+                BackgroundSource::ChildCompletion { child, .. } => {
+                    BackgroundResultOrigin::ChildCompletion {
+                        child: SessionId::from_core(child),
+                    }
+                }
+                BackgroundSource::ChildMessage { child, question } => {
+                    BackgroundResultOrigin::ChildMessage {
+                        child: SessionId::from_core(child),
+                        question: *question,
+                    }
+                }
+                BackgroundSource::Job { owner, job_id } => BackgroundResultOrigin::Job {
+                    owner: SessionId::from_core(owner),
+                    job_id: job_id.clone(),
+                },
+                BackgroundSource::OperatorShell { request } => {
+                    BackgroundResultOrigin::OperatorShell {
+                        request: request.as_str().to_owned(),
+                    }
+                },
+            };
+            Some(SdkEvent::BackgroundResult {
+                source,
+                turn_id: item.turn.as_str().to_owned(),
+                item_id: item.result.id().as_str().to_owned(),
+                digest: item.result.digest().to_string(),
+                origin,
+                text: item.result.body().to_owned(),
+            })
+        }
         TurnEvent::ToolCallRequested {
             call_id,
             tool_name,
@@ -492,6 +588,8 @@ mod tests {
             session_id: SessionId::from_core(&harw_types::SessionId::from_str("root")),
             parent: None,
             role: "assistant".into(),
+            #[cfg(feature = "remote")]
+            remote_source: None,
         }
     }
 

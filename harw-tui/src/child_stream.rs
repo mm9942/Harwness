@@ -864,6 +864,14 @@ impl ChildStreamBlock {
                 ))));
                 true
             }
+            TurnEvent::ItemAdded { item: TurnItem::BackgroundResult(item), .. } => {
+                if !item.result.is_valid() {
+                    return false;
+                }
+                self.open_group = None;
+                self.push_entry(BlockEntry::Notice(redact_text(item.result.body())));
+                true
+            }
             TurnEvent::ItemAdded {
                 item: TurnItem::Error(error),
                 ..

@@ -11,7 +11,8 @@ use aws_lc_rs::{
 use harw_onion::{AcceptLimits, OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
 use harw_protocol::{ClientCaps, SessionPort, cloud_files::*, session_wire::features};
 use harw_session_remote::{
-    ConnectOptions, NodeEndpoint, RemotePort, connect_node, connect_node_onion_over,
+    ConnectCancellation, ConnectOptions, ConnectionProfile, NodeEndpoint, OnionConnectBudgets,
+    OnionConnector, RemotePort, RoutePolicy, connect_node, connect_node_onion_over,
 };
 use std::{
     fs,
@@ -387,10 +388,10 @@ async fn live_onion_cloud_files() -> TestResult {
     let a = Source::new("fixture-a", 17, &admin, &home)?;
     let b = Source::new("fixture-b", 29, &admin, &home)?;
     let dir = tempfile::tempdir()?;
-    let tor = OnionClient::launch(&OnionClientConfig::new(
+    let tor = Arc::new(OnionClient::launch(&OnionClientConfig::new(
         dir.path().join("state"),
         dir.path().join("cache"),
-    ))?;
+    ))?);
     let ((onion_a, direct, _stop_a), (onion_b, _, _stop_b)) =
         tokio::try_join!(a.serve(&phone, key), b.serve(&phone, key))?;
     // Even the correct Onion address cannot substitute a different source key.
@@ -415,10 +416,49 @@ async fn live_onion_cloud_files() -> TestResult {
         .is_err()
     );
 
-    let (port_a, port_b) = tokio::try_join!(
-        connect_files(&tor, &onion_a, &a.node, &phone),
-        connect_files(&tor, &onion_b, &b.node, &phone),
+    let public_profile = |source: &Source, onion: &OnionServer| {
+        let identity = &source.node.identity;
+        let json = serde_json::json!({
+            "version": 1,
+            "label": identity.node_id.as_str(),
+            "server_node_id": identity.node_id.as_str(),
+            "server_public_key_hex": identity.public_key.iter()
+                .map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "onion": onion.locator().to_string(),
+        });
+        ConnectionProfile::from_json(&json.to_string())
+    };
+    let profile_a = public_profile(&a, &onion_a)?;
+    let profile_b = public_profile(&b, &onion_b)?;
+    let mut trusted = PinnedPeers::new();
+    trusted.pin_identity(&a.node.identity)?;
+    trusted.pin_identity(&b.node.identity)?;
+    let runtime = Arc::downgrade(&tor);
+    let connector = OnionConnector::with_client(phone.local.clone(), Arc::new(trusted), tor)
+        .with_budgets(OnionConnectBudgets {
+            bootstrap: NETWORK,
+            dial: SESSION,
+            node_handshake: SESSION,
+        });
+    let cancel = ConnectCancellation::new();
+    let mut session_options = ConnectOptions::new("public Onion connector session");
+    session_options.limits.hello_timeout = SESSION;
+    let (port_a, port_b, session) = tokio::try_join!(
+        connector.connect_files(&profile_a, options(), &cancel),
+        connector.connect_files(&profile_b, options(), &cancel),
+        connector.connect(&profile_a, RoutePolicy::OnionOnly, session_options, &cancel),
     )?;
+    assert_eq!(port_a.authenticated_node(), Some(&a.node.id));
+    assert_eq!(port_b.authenticated_node(), Some(&b.node.id));
+    for connection in [&port_a, &port_b] {
+        assert_eq!(connection.hello_ack().granted, ClientCaps::NONE);
+        assert!(connection.hello_ack().features.iter().any(|f| f == features::CLOUD_FILES_V1));
+    }
+    drop(connector);
+    assert!(runtime.upgrade().is_some(), "open websocket must own the Arti runtime");
+    let session = RemotePort::new(session);
+    session.list().await?;
+    let (port_a, port_b) = (RemotePort::new(port_a), RemotePort::new(port_b));
     for (port, source) in [(&port_a, &a), (&port_b, &b)] {
         assert!(
             matches!(port.cloud_files(FilesCommand::ListExports).await?, FilesReply::Exports{ exports } if exports.is_empty())

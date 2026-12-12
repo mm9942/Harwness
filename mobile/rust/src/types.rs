@@ -203,6 +203,8 @@ pub struct SessionSnapshot {
     pub running_turn_id: Option<String>,
     /// An acknowledged root turn abort or host-restart interruption.
     pub last_turn_interrupted: bool,
+    /// The latest observed root turn's context; absent during attachment catch-up.
+    pub turn_context: Option<MobileTurnContext>,
     pub transcript: Vec<TranscriptEntry>,
     pub live_text: Option<String>,
     pub live_reasoning: Option<String>,
@@ -216,6 +218,86 @@ pub struct SessionSnapshot {
     pub finished: Vec<FinishedCategory>,
 }
 
+/// Numeric projection of root turn events on the current session attachment.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileTurnContext {
+    pub turn_id: String,
+    pub round: Option<MobileContextRound>,
+    pub compaction: Option<MobileContextCompaction>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileContextRound {
+    pub used_tokens: Option<u64>,
+    pub window_tokens: Option<u64>,
+    pub estimated_next_tokens: Option<u64>,
+    pub threshold_tokens: Option<u64>,
+    pub reserve_tokens: Option<u64>,
+    pub history_items_dropped: u32,
+    pub diagnostics: Option<MobileRequestDiagnostics>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileContextCompaction {
+    pub items_before: u32,
+    pub items_after: u32,
+    pub tokens_before: Option<u64>,
+    pub tokens_after: Option<u64>,
+    pub summarized: bool,
+    pub elided_results: u32,
+}
+
+/// UniFFI representation of the shared RequestDiagnostics. Provider usage
+/// remains optional, including individual cache and reasoning counters.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileRequestDiagnostics {
+    pub estimated_prompt_tokens: u64,
+    pub estimated_payload_bytes: u64,
+    pub system_bytes: u64,
+    pub instruction_bytes: u64,
+    pub data_bytes: u64,
+    pub history_bytes: u64,
+    pub media_bytes: u64,
+    pub tool_schema_bytes: u64,
+    pub legacy_context_bytes: u64,
+    pub offered_tools: u32,
+    pub included_fragments: u32,
+    pub omitted_fragments: u32,
+    pub observed_input_tokens: Option<u64>,
+    pub observed_output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cache_separate: bool,
+}
+
+impl From<&harw_types::RequestDiagnostics> for MobileRequestDiagnostics {
+    fn from(diagnostics: &harw_types::RequestDiagnostics) -> Self {
+        let size = &diagnostics.size;
+        let observed = diagnostics.observed_usage.as_ref();
+        Self {
+            estimated_prompt_tokens: diagnostics.estimated_prompt_tokens,
+            estimated_payload_bytes: size.total_bytes(),
+            system_bytes: size.system_bytes,
+            instruction_bytes: size.instruction_bytes,
+            data_bytes: size.data_bytes,
+            history_bytes: size.history_bytes,
+            media_bytes: size.media_bytes,
+            tool_schema_bytes: size.tool_schema_bytes,
+            legacy_context_bytes: size.legacy_context_bytes,
+            offered_tools: diagnostics.offered_tools,
+            included_fragments: diagnostics.included_fragments,
+            omitted_fragments: diagnostics.omitted_fragments,
+            observed_input_tokens: observed.map(|usage| usage.input_tokens),
+            observed_output_tokens: observed.map(|usage| usage.output_tokens),
+            cache_read_tokens: observed.and_then(|usage| usage.cached_tokens),
+            cache_write_tokens: observed.and_then(|usage| usage.cache_write_tokens),
+            reasoning_tokens: observed.and_then(|usage| usage.reasoning_tokens),
+            cache_separate: observed.is_some_and(|usage| usage.cache_separate),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum TranscriptKind {
     User,
@@ -223,6 +305,7 @@ pub enum TranscriptKind {
     Tool,
     Error,
     Reasoning,
+    Notice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]

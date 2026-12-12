@@ -168,7 +168,7 @@ internal fun WorkspaceScreen(
                     if (separateActivity) {
                         VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         SessionActivityPanel(
-                            state, session, state.windows[sessionId],
+                            state, sessionId, session,
                             Modifier.width(if (roomy) 210.dp else 170.dp).fillMaxHeight(),
                         )
                     }

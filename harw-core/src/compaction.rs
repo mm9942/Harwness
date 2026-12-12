@@ -1016,6 +1016,8 @@ fn model_item_bytes(item: &TurnItem) -> u64 {
         TurnItem::ToolResult(result) => {
             (result.call_id.as_str().len() as u64).saturating_add(json_len(&result.result))
         }
+        TurnItem::BackgroundResult(item) =>
+            crate::context_budget::background_result_data(item.result.body()).len() as u64,
         TurnItem::Reasoning(_) | TurnItem::Error(_) => return 0,
     };
     payload.saturating_add(MESSAGE_FRAMING_BYTES)
@@ -1409,6 +1411,12 @@ fn render_item(out: &mut String, item: &TurnItem) {
             out.push_str("Error: ");
             out.push_str(&error.message);
             out.push('\n');
+        }
+        TurnItem::BackgroundResult(item) => {
+            if item.result.is_valid() {
+                out.push_str(&crate::context_budget::background_result_data(item.result.body()));
+                out.push('\n');
+            }
         }
         TurnItem::Reasoning(_) => {}
     }
@@ -2019,7 +2027,8 @@ fn progress_note_item(
                             .replace('\n', " ")
                     ));
                 }
-                TurnItem::UserMessage(_) | TurnItem::ToolResult(_) | TurnItem::Reasoning(_) => {}
+                TurnItem::UserMessage(_) | TurnItem::ToolResult(_) | TurnItem::Reasoning(_)
+                | TurnItem::BackgroundResult(_) => {}
             }
         }
     }

@@ -14,14 +14,10 @@
 //! gedeckeltes) Ergebnis als Benachrichtigung ab
 //! (`ManagedAgentSpawner::finish_background_child`). Die Ereignisschleife
 //! holt sie im Leerlauf ab ([`collect_finished`]):
-//! - **idle** → [`take_auto_turn`] startet einen UIA-Turn
-//!   „[Hintergrund-Agent … fertig] …", die UIA fasst zusammen;
-//! - **busy** → die Benachrichtigung wartet und geht dem nächsten Turn als
-//!   Kontext voran ([`attach_queued_notices`]).
-//!
-//! [`enqueue_background_notice`] ist die wiederverwendbare Einreihung (auch
-//! für andere Meldungen an die UIA, z. B. `parent.message`).
-//!
+//! Idle terminal results can trigger a model turn with typed Data. During a
+//! busy turn, pending records are delivered at the next admitted boundary.
+//! Producer records survive until their durable transcript item is observed.
+
 //! # Freigaben im Leerlauf
 //! Ein Hintergrund-Kind kann sudo- und Host-Permit-Fragen stellen, während
 //! kein UIA-Turn läuft. [`poll_idle_prompts`] holt sie im Leerlauf ab und
@@ -64,7 +60,7 @@ use harw_core::{
 };
 use harw_protocol::TurnEvent;
 use harw_protocol::items::{ToolCallResult, TurnItem};
-use harw_types::{SessionId, ToolCallId, TurnId};
+use harw_types::{SessionId, ToolCallId, TurnId, background_result::BackgroundResult};
 use ratatui::text::Line;
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -78,63 +74,6 @@ use crate::approval::ChildTurnDriver;
 use crate::choice_dialog::ChoiceAction;
 use crate::host_permit_dialog::HostPermitPromptReceiver;
 use crate::tui_event::TuiEvent;
-
-/// Der Nutzertext eines automatisch gestarteten Turns; die Benachrichtigung
-/// selbst steht davor ([`attach_queued_notices`]).
-pub(crate) const AUTO_TURN_PROMPT: &str = "Ein Hintergrund-Agent hat sich gemeldet (siehe oben). \
-     Fasse das Ergebnis für die Nutzerin kurz zusammen und nenne, falls nötig, die nächsten \
-     Schritte. Das vollständige Ergebnis liefert agent.result {child_id}.";
-
-/// Trenner zwischen eingereihten Meldungen und dem Turn-Text
-/// ([`attach_queued_notices`]).
-const NOTICE_SEPARATOR: &str = "\n\n---\n";
-
-/// Anfänge eingespeister Meldungen ([`format_notice`],
-/// `ParentMessage::to_model_text`, `stale_model_text`) — auch mit dem `↩ `
-/// der Anzeige-Überschreibung eines Auto-Turns ([`take_auto_turn`]).
-const NOTICE_PREFIXES: &[&str] = &["[Hintergrund-Agent ", "[Nachricht von ", "[Frage von "];
-
-/// Ob `text` mit einer eingespeisten Meldung beginnt.
-fn starts_with_notice(text: &str) -> bool {
-    let text = text.trim_start();
-    let text = text.strip_prefix('↩').map_or(text, str::trim_start);
-    NOTICE_PREFIXES
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
-}
-
-/// Übersetzt den Text einer Nutzerzelle in Export-Einträge und trennt dabei
-/// eingespeiste Meldungen (Hintergrund-Agenten, Kind-Nachrichten, die
-/// Auto-Turn-Anweisung) von dem, was die Nutzerin tatsächlich schrieb.
-///
-/// # Beschreibung
-/// Eingespeiste Meldungen stehen im Verlauf als Nutzernachricht (die
-/// Historie kennt keine Herkunft), gehören im Export aber nicht unter
-/// `## Du`:
-/// - ein Auto-Turn (endet mit [`AUTO_TURN_PROMPT`]) bzw. seine Anzeige
-///   (`↩ [Hintergrund-Agent …]`) wird vollständig zur
-///   [`ExportEntry::Notice`];
-/// - vor einem getippten Turn eingereihte Meldungen
-///   (`<Meldungen>\n\n---\n<Text>`) werden getrennt: Meldungen als
-///   `Notice`, der Rest als `User`;
-/// - alles andere bleibt `User`.
-pub(crate) fn user_text_export_entries(text: &str) -> Vec<crate::export::ExportEntry> {
-    use crate::export::ExportEntry;
-    if text.trim_end().ends_with(AUTO_TURN_PROMPT) || starts_with_notice(text) {
-        if let Some((notices, typed)) = text.rsplit_once(NOTICE_SEPARATOR)
-            && starts_with_notice(notices)
-            && !typed.trim_end().ends_with(AUTO_TURN_PROMPT)
-            && !typed.trim().is_empty()
-        {
-            return vec![
-                ExportEntry::Notice(notices.to_owned()),
-                ExportEntry::User(typed.to_owned()),
-            ];
-        }
-        return vec![ExportEntry::Notice(text.to_owned())];
-    }
-    vec![ExportEntry::User(text.to_owned())]
-}
 
 /// Zeitfenster, in dem ein zweites `/quit` trotz laufender Hintergrund-Agenten
 /// beendet.
@@ -159,10 +98,8 @@ pub(crate) const START_SURVIVED_NOTE: &str = "Der startende Turn wurde während 
 /// Eine eingereihte Meldung an die UIA.
 #[derive(Debug, Clone)]
 struct QueuedNotice {
-    /// Voller Text für das Modell.
-    text: String,
-    /// Einzeilige Anzeige für die Nutzerzelle eines Auto-Turns.
-    display: String,
+    record: BackgroundResult,
+    local_delivery: bool,
     /// Ob die Meldung im Leerlauf einen eigenen Turn auslöst.
     auto_turn: bool,
 }
@@ -444,84 +381,60 @@ pub(crate) fn attach_launcher(
 
 // ── Benachrichtigungen und Auto-Turn ──────────────────────────────────────────
 
-/// Reiht eine Meldung an die UIA ein.
-///
-/// # Beschreibung
-/// Wiederverwendbar für jede Meldung, die die UIA außerhalb eines Turns
-/// erreichen soll (Hintergrund-Ergebnisse, `parent.message`). Die Meldung
-/// geht dem nächsten Turn als Kontext voran; mit `auto_turn = true` startet
-/// die TUI im Leerlauf selbst einen Turn ([`take_auto_turn`]).
-///
-/// # Argumente
-/// - `app`: die App.
-/// - `text`: der volle Text für das Modell (erste Zeile = Anzeige).
-/// - `auto_turn`: ob die Meldung im Leerlauf einen Turn auslöst.
+/// Queue the exact producer record once for this active local session.
 pub(crate) fn enqueue_background_notice(
     app: &mut ChatApp,
-    text: impl Into<String>,
+    record: BackgroundResult,
     auto_turn: bool,
-) {
-    let text = text.into();
-    let display = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("Hintergrund-Meldung")
-        .chars()
-        .take(160)
-        .collect();
-    app.background.queued.push_back(QueuedNotice {
-        text,
-        display,
-        auto_turn,
-    });
+) -> bool {
+    remember_notice(app, record, auto_turn, true)
 }
 
-/// Formatiert eine Abschlussmeldung für das Modell.
+pub(crate) fn observe_background_notice(app: &mut ChatApp, record: BackgroundResult, auto_turn: bool) -> bool {
+    remember_notice(app, record, auto_turn, false)
+}
+
+fn remember_notice(app: &mut ChatApp, record: BackgroundResult, auto_turn: bool, local_delivery: bool) -> bool {
+    if !record.valid_for(app.session_id()) {
+        return false;
+    }
+    if let Some(entry) = app
+        .background
+        .queued
+        .iter_mut()
+        .find(|entry| entry.record.id() == record.id())
+    {
+        // A producer observation can become stale while waiting in the UI.
+        // Retire that exact trigger without changing the historical record.
+        if !local_delivery && !entry.local_delivery && !auto_turn && entry.record == record {
+            entry.auto_turn = false;
+        }
+        return false;
+    }
+    app.background.queued.push_back(QueuedNotice { record, auto_turn, local_delivery });
+    true
+}
+
 pub(crate) fn format_notice(notice: &BackgroundNotice) -> String {
-    let verb = match notice.status {
-        BackgroundStatus::Completed | BackgroundStatus::Running => "fertig",
-        BackgroundStatus::Failed => "fehlgeschlagen",
-        BackgroundStatus::Cancelled => "abgebrochen",
-    };
-    // Anzeige `<provider>/<modell>` des Kindes, falls bekannt.
-    let route = notice
-        .model_route
-        .as_deref()
-        .map(|route| format!(" ({route})"))
-        .unwrap_or_default();
-    format!(
-        "[Hintergrund-Agent {} {}{route} {verb} nach {} s]\n{}",
-        notice.role,
-        notice.child,
-        notice.elapsed.as_secs(),
-        notice.text
-    )
+    notice.model_text()
 }
 
-/// Holt die Abschlussmeldungen der Wurzel aus dem Register des Spawners und
-/// reiht sie ein (mit Auto-Turn); je Meldung eine Systemzeile.
-///
-/// # Returns
-/// `true`, wenn neue Meldungen eingereiht wurden.
+/// Observe completions without removing them from the spawner's inbox.
 pub(crate) fn collect_finished(app: &mut ChatApp) -> bool {
     let Some(spawner) = app.managed_spawner().cloned() else {
         return false;
     };
-    let notices = spawner.background_children().take_notices(app.session_id());
-    let any = !notices.is_empty();
-    for notice in notices {
+    let mut any = false;
+    for notice in spawner.background_children().peek_notices(app.session_id()) {
+        let Some(record) = notice.record() else { continue; };
+        if !observe_background_notice(app, record, true) {
+            continue;
+        }
+        any = true;
         app.push_line(
             Role::System,
-            format!(
-                "Hintergrund-Agent {} ({}) {}.",
-                notice.role,
-                notice.child,
-                notice.status.label_de()
-            ),
+            format!("Hintergrund-Agent {} ({}) {}.", notice.role, notice.child, notice.status.label_de()),
         );
-        let text = format_notice(&notice);
-        // Runde 6, Teil C: Ende samt Benachrichtigungstext in den Export.
         super::export_capture::export_agent_event(
             app,
             crate::export::ExportAgentEntry {
@@ -529,43 +442,41 @@ pub(crate) fn collect_finished(app: &mut ChatApp) -> bool {
                 role: Some(notice.role.clone()),
                 parent_id: Some(notice.parent.as_str().to_owned()),
                 status: Some(notice.status.as_str().to_owned()),
-                summary: Some(text.clone()),
+                summary: Some(format_notice(&notice)),
             },
         );
-        enqueue_background_notice(app, text, true);
     }
     any
 }
 
-/// Startet im Leerlauf einen Auto-Turn, wenn eine Meldung ihn verlangt.
-///
-/// # Returns
-/// `Some(turn_text)` für `run_loop` (die Meldungen selbst hängt
-/// [`attach_queued_notices`] davor); `None` ohne auslösende Meldung.
+/// Consume one idle trigger without removing its delivery. A failed
+/// admission or write cannot cause this record to start another auto-turn.
 pub(crate) fn take_auto_turn(app: &mut ChatApp) -> Option<String> {
-    let trigger = app
-        .background
-        .queued
-        .iter()
-        .find(|notice| notice.auto_turn)?;
-    let display = format!("↩ {}", trigger.display);
-    app.pending_turn_user_cell_override = Some(display);
-    Some(AUTO_TURN_PROMPT.to_owned())
+    let session = app.session_id().clone();
+    app.background.queued.retain(|entry| entry.record.recipient() == &session);
+    let Some(trigger) = app.background.queued.iter_mut().find(|notice| notice.auto_turn) else {
+        return None;
+    };
+    trigger.auto_turn = false;
+    Some(String::new())
 }
 
-/// Stellt alle eingereihten Meldungen dem Turn-Text voran und leert die
-/// Warteschlange.
-pub(crate) fn attach_queued_notices(app: &mut ChatApp, turn_text: String) -> String {
-    if app.background.queued.is_empty() {
-        return turn_text;
-    }
-    let notices: Vec<String> = app
-        .background
-        .queued
-        .drain(..)
-        .map(|notice| notice.text)
-        .collect();
-    format!("{}{NOTICE_SEPARATOR}{turn_text}", notices.join("\n\n"))
+pub(crate) fn pending_notices(app: &ChatApp) -> Vec<BackgroundResult> {
+    app.background.queued.iter()
+        .filter(|entry| entry.local_delivery && entry.record.recipient() == app.session_id())
+        .map(|entry| entry.record.clone())
+        .collect()
+}
+
+pub(crate) fn acknowledge_persisted(app: &mut ChatApp, history: &harw_core::ConversationHistory) {
+    let session = app.session_id().clone();
+    app.background.queued.retain(|entry| {
+        entry.record.recipient() == &session
+            && !history.items().iter().any(|item| matches!(
+                item, TurnItem::BackgroundResult(saved) if saved.result.id() == entry.record.id()
+                    && (!entry.local_delivery || saved.result == entry.record)
+            ))
+    });
 }
 
 /// Das Register des Spawners, um im Leerlauf auf neue Meldungen zu warten.

@@ -119,4 +119,16 @@
     <string name="local_backup_failed">Backup-Vorgang fehlgeschlagen. Prüfe Datei, Passwort und freien Speicher.</string>
     <string name="local_backup_disconnect_action">Lokalen Workspace trennen</string>
     <string name="harw_app_version">App-Version %1$s (%2$d)</string>
+    <string name="chat_context_title">Kontext und Tokens</string>
+    <string name="chat_context_unknown">unbekannt</string>
+    <string name="chat_context_unavailable">Für diesen Chat liegen noch keine Kontextdaten vor.</string>
+    <string name="chat_context_window">Kontextfenster %1$s / %2$s Tokens. Schätzung der nächsten Anfrage %3$s, Kompaktierungsschwelle %4$s, Ausgabereserve %5$s.</string>
+    <string name="chat_context_estimates_unavailable">Keine Aufschlüsselung der Anfrage verfügbar. Ausgelassene Verlaufseinträge %1$s.</string>
+    <string name="chat_context_estimate">Schätzung der letzten beobachteten Modellrunde mit %1$s Eingabe-Tokens und %2$s Byte.</string>
+    <string name="chat_context_parts">Geschätzte Byte für System %1$s, Instruktionen %2$s, Daten %3$s, Verlauf %4$s, Medienäquivalent %5$s, Tool-Schemas %6$s. Legacy-Kontext separat mit %7$s Byte.</string>
+    <string name="chat_context_counts">Angebotene Tools %1$s. Aufgenommene Fragmente %2$s, ausgelassene %3$s. Ausgelassene Verlaufseinträge %4$s.</string>
+    <string name="chat_context_observed">Vom Provider gemeldete Tokens für Eingabe %1$s, Cache-Lesen %2$s, Cache-Schreiben %3$s, Ausgabe %4$s, Reasoning %5$s.</string>
+    <string name="chat_context_cache_separate">Der Provider meldet Cache-Tokens getrennt von der Eingabe.</string>
+    <string name="chat_context_compaction">Die Kompaktierung im Turn reduzierte %1$s → %2$s Einträge, geschätzt %3$s → %4$s Tokens, ausgelassene Tool-Ergebnisse %5$s.</string>
+    <string name="chat_context_compaction_summary">Die Kompaktierung hat eine Zusammenfassung erstellt.</string>
 </resources>

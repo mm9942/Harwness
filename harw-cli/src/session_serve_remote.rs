@@ -150,6 +150,9 @@ mod writer_creation;
 #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
 mod writer_readiness_lane;
 
+#[cfg(all(unix, feature = "onion-agent-tools"))]
+pub(crate) mod agent_tools;
+
 /// Directory below the profile's session-host state that belongs to the
 /// remote ingress.
 const REMOTE_DIR_NAME: &str = "remote";
@@ -162,8 +165,11 @@ const REMOTE_DIR_NAME: &str = "remote";
 /// # Errors
 /// An invalid active profile name.
 pub(crate) fn remote_state_dir(home: &Path) -> Result<PathBuf, String> {
-    let profile = harw_home::active_profile_name(home);
-    let dir = harw_home::profile_dir(home, &profile)
+    remote_state_dir_for_profile(home, &harw_home::active_profile_name(home))
+}
+
+pub(crate) fn remote_state_dir_for_profile(home: &Path, profile: &str) -> Result<PathBuf, String> {
+    let dir = harw_home::profile_dir(home, profile)
         .map_err(|error| format!("Profilverzeichnis '{profile}' nicht auflösbar: {error}"))?;
     Ok(dir
         .join(crate::session_serve::STATE_DIR_NAME)
@@ -232,6 +238,13 @@ pub struct RemoteServeConfig {
     pub(crate) private_writer_creation_receipts: bool,
     /// Separate, opted-in co-located Unix proof-only endpoint.
     pub(crate) private_writer_readiness: bool,
+    /// Root-owned terminal policy selected by trusted startup on the Onion inlet.
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    pub(crate) terminal_config: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    pub(crate) operator_command_config: Option<PathBuf>,
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    pub(crate) agent_tools: Option<agent_tools::ConfiguredAgentTools>,
     /// The launcher must have selected the actual Onion inlet for owner proof.
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     pub(crate) owner_onion_ingress: bool,
@@ -408,6 +421,12 @@ impl RemoteServeConfig {
             private_remote_writer: false,
             private_writer_creation_receipts: false,
             private_writer_readiness: false,
+            #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+            terminal_config: None,
+            #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+            operator_command_config: None,
+            #[cfg(all(unix, feature = "onion-agent-tools"))]
+            agent_tools: None,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_onion_ingress: false,
             #[cfg(test)]
@@ -507,7 +526,7 @@ pub(crate) fn read_peer_pins(path: &Path) -> Result<String, String> {
 
 /// Stronger, path-bound trust source for the optional two-peer status command.
 /// Ordinary attach retains its existing policy-file compatibility.
-#[cfg(feature = "onion")]
+#[cfg(all(unix, any(feature = "onion", feature = "onion-terminal-client", feature = "onion-operator-command-client")))]
 pub(crate) fn read_private_peer_pins(directory: &Path) -> Result<String, String> {
     use std::fs::File;
     use std::os::{fd::AsFd as _, unix::fs::MetadataExt as _};
@@ -618,6 +637,24 @@ struct PolicyIdentityMapper {
 }
 
 impl IdentityMapper for PolicyIdentityMapper {
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    fn terminal_identity_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        let Some(node) = identity.authenticated_node.as_ref() else { return false };
+        let Some(key) = identity.authenticated_key_fingerprint else { return false };
+        self.proof_only_hub.as_ref() != Some(node) && self.pins.current()
+            && self.pins.fingerprints.get(node.as_str()) == Some(&key)
+            && self.mapper.enrolled_terminal_identity(identity)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    fn operator_command_identity_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        let Some(node) = identity.authenticated_node.as_ref() else { return false };
+        let Some(key) = identity.authenticated_key_fingerprint else { return false };
+        self.proof_only_hub.as_ref() != Some(node) && self.pins.current()
+            && self.pins.fingerprints.get(node.as_str()) == Some(&key)
+            && self.mapper.enrolled_human_identity(identity)
+    }
+
     fn files_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
         let Some(node) = identity.authenticated_node.as_ref() else { return false };
         let Some(key) = identity.authenticated_key_fingerprint else { return false };
@@ -628,6 +665,12 @@ impl IdentityMapper for PolicyIdentityMapper {
 
     fn files_owner_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
         self.files_current(identity) && self.mapper.enrolled_owner_for_files(identity)
+    }
+
+    fn dod_owner_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        // Identity/pin revalidation only; the independently installed DoD grant
+        // is checked in the host, never inherited from Cloud Files.
+        self.files_owner_current(identity)
     }
 
     fn map(
@@ -1046,19 +1089,27 @@ async fn start_remote_composed(
         .map_err(|error| format!("remote approvals: {error}"))?;
     let services = DaemonServices::new(driver, Arc::new(transcripts), Arc::new(approvals));
     let manage = share.is_some();
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    let tool_host = match &config.agent_tools {
+        Some(agent) => agent.tool_host(&host_dir, &config.cwd)?,
+        None => ToolHost::disabled(),
+    };
+    #[cfg(not(all(unix, feature = "onion-agent-tools")))]
+    let tool_host = ToolHost::disabled();
     let host = match share {
-        None => SessionHost::open(
+        None => SessionHost::open_with_tools(
             HostConfig::new(host_dir),
             services.driver,
             services.transcripts,
             services.approvals,
+            tool_host,
         ),
         Some(shared) => SessionHost::open_with_profile(
             HostConfig::new(host_dir),
             services.driver,
             services.transcripts,
             services.approvals,
-            ToolHost::disabled(),
+            tool_host,
             ProfileShare {
                 settings: shared.settings,
                 index: shared.index,
@@ -1073,8 +1124,65 @@ async fn start_remote_composed(
         host.install_owner_creation_authority(authority, guarded)
             .map_err(|error| format!("private writer creation authority: {error}"))?;
     }
+    if std::env::var_os("HARW_DOD_ADVISORY_MODEL").is_some()
+        && !cfg!(all(target_os = "linux", feature = "onion"))
+    {
+        return Err("DoD advisory model needs the Linux Onion dispatcher build".into());
+    }
     #[cfg(all(target_os = "linux", feature = "onion"))]
     {
+        // Explicit startup opt-in, exact enrolled Owner and pinned key. No
+        // DoD provider is mounted by default or on a direct TCP connection.
+        let advisory_pin = std::env::var("HARW_DOD_ADVISORY_MODEL");
+        let advisory = match advisory_pin {
+            Ok(raw) => {
+                if std::env::var("HARW_DOD_WATCH_OWNER").as_deref() != Ok("1")
+                    || std::env::var("HARW_DOD_MOBILE_READ_GRANT").is_err()
+                {
+                    return Err("DoD advisory requires an explicitly enabled dispatcher owner and read grant".into());
+                }
+                let (provider_id, model_id) = raw.split_once('/')
+                    .ok_or("HARW_DOD_ADVISORY_MODEL must specify provider/model")?;
+                let model = assistant_model.as_ref()
+                    .ok_or("no independently pinned DoD advisory model is available")?;
+                Some(harw_runtime::dod_watch::DodAdvisoryWorker::from_pin(
+                    Arc::clone(model), provider_id, model_id,
+                ).map_err(str::to_owned)?)
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err("invalid DoD advisory model encoding".into()),
+        };
+        if let Ok(raw) = std::env::var("HARW_DOD_MOBILE_READ_GRANT") {
+            let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
+                .ok_or_else(|| "invalid HARW_DOD_MOBILE_READ_GRANT".to_owned())?;
+            let home = config.home.clone();
+            let watch = if std::env::var("HARW_DOD_WATCH_OWNER").as_deref() == Ok("1") {
+                Some(Arc::new(harw_runtime::dod_watch::DodWatch::open(&home)
+                    .map_err(|_| "DoD dispatcher owner unavailable".to_owned())?))
+            } else { None };
+            let (answer, receipt) = match std::env::var("HARW_DOD_MOBILE_ANSWER_GRANT") {
+                Ok(raw) => {
+                    let grant = harw_session_host::dod_read::DodReadGrant::parse(&raw)
+                        .ok_or_else(|| "invalid HARW_DOD_MOBILE_ANSWER_GRANT".to_owned())?;
+                    let owner = watch.as_ref().cloned().ok_or("DoD answer requires an explicit dispatcher owner")?;
+                    let lookup_owner = Arc::clone(&owner);
+                    let answer: harw_session_host::dod_read::DodAnswerProvider = Arc::new(move |actor, request, current| {
+                        owner.answer(actor, request, || current())
+                    });
+                    let receipt: harw_session_host::dod_read::DodReceiptProvider = Arc::new(move |actor, request, current| {
+                        lookup_owner.answer_receipt(actor, request, || current())
+                    });
+                    (Some((grant, answer)), Some(receipt))
+                }
+                Err(std::env::VarError::NotPresent) => (None, None),
+                Err(_) => return Err("invalid DoD answer grant encoding".into()),
+            };
+            let source = watch.clone();
+            host.install_dod_owner_with_receipts(grant, Arc::new(move |request| {
+                mobile_dod_snapshot(&home, request, source.as_deref())
+            }), watch.is_some(), answer, receipt).map_err(|error| format!("DoD read service: {error}"))?;
+            if let Some(owner) = watch { owner.start_with_advisory(advisory); }
+        }
         let files = remote_dir.join("cloud-files-v1");
         if files.try_exists().unwrap_or(false) {
             let install = if std::env::var("HARW_CLOUD_FILES_OWNER_ROOT").as_deref() == Ok("1") {
@@ -1115,13 +1223,18 @@ async fn start_remote_composed(
     let proof_hub = placement_authority.as_ref().map(|(authority, _)| authority.hub_node().clone());
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     let proof_hub = proof_hub.or_else(|| readiness.as_ref().map(|lane| lane.hub().clone()));
-    let authenticated_local_node = local.node_id().clone();
-    let server = NodeTransportServer::new(local, verifier, ServerOptions::default())
-        .map_err(|error| format!("node transport: {error}"))?;
     // Validate bounded owner policy before accepting authenticated connections.
     let devices = DeviceRegistry::new(&remote_dir)
         .scan_bounded(POLICY_MAX_BYTES)
         .map_err(|error| format!("remote device policy: {error}"))?;
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    let agent_publication = match &config.agent_tools {
+        Some(agent) => Some(agent.publish(Arc::clone(&host), &local, &pins, &devices).await?),
+        None => None,
+    };
+    let authenticated_local_node = local.node_id().clone();
+    let server = NodeTransportServer::new(local, verifier, ServerOptions::default())
+        .map_err(|error| format!("node transport: {error}"))?;
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     if let Some(lane) = &readiness
         && (!devices.rejected.is_empty() || devices.records.iter().any(|row| &row.node_id == lane.hub()))
@@ -1156,6 +1269,31 @@ async fn start_remote_composed(
         proof_only_hub: None,
     });
     let node_listener = NodeListener::new(server, Arc::clone(&host), mapper, WsLimits::default());
+    #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
+    let node_listener = if let Some(path) = &config.terminal_config {
+        let path = path.clone();
+        let broker = tokio::task::spawn_blocking(move || harw_terminal::TerminalService::from_file(&path))
+            .await.map_err(|_| "terminal broker startup task failed".to_owned())?
+            .map_err(|error| format!("terminal broker startup: {error}"))?;
+        node_listener.with_terminal(broker).map_err(|error| error.to_string())?
+    } else {
+        node_listener
+    };
+    #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
+    let node_listener = if let Some(path) = &config.operator_command_config {
+        let path = path.clone();
+        let service = tokio::task::spawn_blocking(move || {
+            harw_terminal::operator_command::OperatorCommandService::from_file(&path)
+        })
+        .await
+        .map_err(|_| "operator command startup task failed".to_owned())?
+        .map_err(|error| format!("operator command startup: {error}"))?;
+        node_listener
+            .with_operator_commands(service)
+            .map_err(|error| error.to_string())?
+    } else {
+        node_listener
+    };
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     let mut pending_owner_reporter = None;
     let node_listener = if let Some(instance) = &config.direct_owner_status_instance {
@@ -1207,6 +1345,10 @@ async fn start_remote_composed(
         }
     });
     let mut guards: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    if let Some(publication) = agent_publication {
+        guards.push(Box::new(publication));
+    }
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     if let Some(lane) = readiness {
         guards.push(Box::new(lane.start(task.abort_handle(), shutdown.subscribe())));
@@ -2278,7 +2420,10 @@ mod tests {
         )?;
         std::fs::write(
             profile_dir.join("config.toml"),
-            "active_uia_definition = \"harwness.agent.fixture-uia@1\"\n",
+            // The recording provider is injected; the catalog entry supplies
+            // a context window large enough for the full gateway tool set.
+            "active_uia_definition = \"harwness.agent.fixture-uia@1\"\n\
+             default_model = \"claude-haiku-4-5-20251001\"\n",
         )?;
         Ok(())
     }
@@ -2450,6 +2595,7 @@ mod tests {
     #[tokio::test]
     async fn tui_session_continued_over_remote_host_sees_earlier_entries() -> TestResult {
         use harw_protocol::session_wire::{AttachParams, SubmitParams, SubmitResult};
+        use harw_protocol::{SessionEvent, SessionFrame, TurnEvent};
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         write_fixture_uia(dir)?;
@@ -2473,7 +2619,7 @@ mod tests {
         )
         .await?;
         let mobile = dial_projects(ingress.addr(), &gateway, &phone).await?;
-        let (ack, frames) = mobile
+        let (ack, mut frames) = mobile
             .attach(AttachParams {
                 session_id: id.clone(),
                 from: None,
@@ -2498,15 +2644,37 @@ mod tests {
             matches!(submitted, SubmitResult::Accepted { .. }),
             "{submitted:?}"
         );
-        let mut request = None;
-        for _ in 0..100 {
-            request = model.last();
-            if request.is_some() {
-                break;
+        let request = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                // Context preparation and later rounds can bookend the actual
+                // turn. Look through all recorded requests for the exact input.
+                if let Some(request) = model.recorded().into_iter().find(|request| {
+                    request.history.items().iter().any(|item| matches!(
+                        item,
+                        harw_protocol::TurnItem::UserMessage(message) if message.content.iter().any(|part| matches!(
+                            part, harw_protocol::ContentPart::Text { text } if text == "continue-from-phone",
+                        )),
+                    ))
+                }) {
+                    return Ok(request);
+                }
+                match tokio::time::timeout(Duration::from_millis(100), frames.next()).await {
+                    Ok(Ok(Some(frame))) => match frame.frame {
+                        SessionFrame::Session(SessionEvent::SessionError { message, .. })
+                        | SessionFrame::Session(SessionEvent::SessionFailed { reason: message, .. })
+                        | SessionFrame::Turn(TurnEvent::TurnFailed { reason: message, .. }) => {
+                            return Err(message);
+                        }
+                        _ => {}
+                    },
+                    Ok(Ok(None)) => return Err("the attachment ended before the model call".into()),
+                    Ok(Err(error)) => return Err(error.to_string()),
+                    Err(_) => {}
+                }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let request = request.ok_or("the model was never called")?;
+        })
+        .await
+        .map_err(|_| "the model never received the submitted turn")??;
         let history = format!("{:?}", request.history.items());
         assert!(
             history.contains("earlier-entry-marker"),
@@ -2644,4 +2812,171 @@ mod tests {
         assert!(open_share(&config).is_err());
         Ok(())
     }
+}
+
+/// Project the existing bounded DoD reader into a dedicated phone DTO.
+/// No request-derived path, raw evidence, configuration or Warden authority.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn mobile_dod_snapshot(home: &std::path::Path, request: harw_protocol::dod::SnapshotRequest,
+    owner: Option<&harw_runtime::dod_watch::DodWatch>) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
+    use harw_dod_client::{DodClientContext, ExportState, SensorHealthState};
+    use harw_protocol::dod as wire;
+    let now = time::OffsetDateTime::now_utc();
+    let ctx = DodClientContext::new(home, now);
+    let mut snapshot = harw_ops::dod::read_snapshot(&ctx);
+    let mut verified = false;
+    if let Some(owner) = owner {
+        match owner.checked_observation(now) {
+            Ok((findings, health)) => {
+                verified = true;
+                snapshot.findings = findings;
+                snapshot.status.findings_export = if snapshot.findings.is_some() {
+                    ExportState::Readable
+                } else {
+                    ExportState::Missing
+                };
+                snapshot.status.health = health;
+                snapshot.status.health_export = if snapshot.status.health.is_some() {
+                    ExportState::Readable
+                } else {
+                    ExportState::Missing
+                };
+            }
+            Err(_) => {
+                snapshot.findings = None;
+                snapshot.status.health = None;
+                snapshot.status.findings_export = ExportState::Unreadable {
+                    reason: "pinned findings unavailable".into(),
+                };
+                snapshot.status.health_export = ExportState::Unreadable {
+                    reason: "pinned health unavailable".into(),
+                };
+            }
+        }
+    }
+    let status = &snapshot.status;
+    let health = status.health.as_ref().filter(|report| report.schema_version == 1);
+    let health_stale = health.map(|report| report.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE));
+    let bounded = |raw: &str, max: usize| -> String {
+        let mut out = String::new();
+        for c in raw.chars() {
+            if out.len() + c.len_utf8() > max { break; }
+            out.push(if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { ' ' } else { c });
+        }
+        out
+    };
+    let state = |state: &ExportState| match state {
+        ExportState::Readable => wire::ReadState::Readable,
+        ExportState::Missing => wire::ReadState::Missing,
+        ExportState::Unreadable { .. } => wire::ReadState::Unreadable,
+    };
+    let sensors = health.filter(|_| health_stale == Some(false)).map(|report| report.sensors.iter().take(wire::MAX_SENSORS).map(|row| wire::SensorRow {
+        id: bounded(&row.id, wire::MAX_LABEL_BYTES),
+        state: match row.health {
+            SensorHealthState::Bound => wire::SensorState::Bound,
+            SensorHealthState::Retrying => wire::SensorState::Retrying,
+            SensorHealthState::Degraded => wire::SensorState::Degraded,
+            SensorHealthState::Unknown => wire::SensorState::Unknown,
+        },
+        last_ok_unix: row.last_ok_at.map(|t| t.unix_timestamp()),
+        readings: row.readings_total,
+        errors: row.errors_total,
+        reason: row.degrade_reason.as_deref().map(|s| bounded(s, wire::MAX_LABEL_BYTES)),
+    }).collect()).unwrap_or_default();
+    let finding_row = |row: &harw_dod_client::FindingLine| {
+        let position = row.instance.as_ref().zip(row.seq);
+        wire::FindingRow {
+            id: bounded(row.finding_id.as_str(), wire::MAX_LABEL_BYTES),
+            rule: bounded(&row.rule_id, wire::MAX_LABEL_BYTES),
+            severity: row.severity.to_string(), observed_unix: row.observed_at.unix_timestamp(),
+            summary: bounded(&row.summary, wire::MAX_SUMMARY_BYTES),
+            instance: position.map(|(instance, _)| instance.clone()),
+            sequence: position.map(|(_, seq)| seq),
+            scope_obfuscated: row.scope_obfuscated,
+        }
+    };
+    let findings = snapshot.findings.as_ref().map(|tail| tail.lines.iter().rev()
+        .take(wire::MAX_FINDINGS).map(&finding_row).collect()).unwrap_or_default();
+    let cursor_row = |cursor: harw_dod_client::FindingsCursor| wire::FeedCursor {
+        instance: cursor.instance, sequence: cursor.seq,
+    };
+    let feed_head = if verified {
+        snapshot.findings.as_ref().and_then(|tail| tail.lines.iter().rev()
+            .find_map(harw_dod_client::FindingsCursor::of)).map(cursor_row)
+    } else { None };
+    let feed = request.feed.as_ref().and_then(|input| {
+        if !verified { return None; }
+        let tail = snapshot.findings.as_ref()?.clone();
+        let after = input.after.as_ref().map(|cursor| harw_dod_client::FindingsCursor {
+            instance: cursor.instance.clone(), seq: cursor.sequence,
+        });
+        let page = harw_dod_client::cursor::replay_page(tail, after.as_ref(), wire::MAX_FINDINGS);
+        Some(wire::FeedPage { gap: page.gap, more: page.more,
+            next: page.cursor.map(cursor_row), rows: page.lines.iter().map(&finding_row).collect() })
+    });
+    let verdicts = request.include_verdicts.then(|| {
+        let store = harw_session_store::dod_verdict::VerdictStore::new(home);
+        match store.recent_records(wire::MAX_VERDICTS) {
+            Ok((summary, rows)) => wire::VerdictPage {
+                state: wire::ReadState::Readable,
+                retained_total: Some(summary.records),
+                rows: rows.iter().map(|record| wire::VerdictRow {
+                    sequence: record.seq(),
+                    finding_id: bounded(record.finding_id().as_str(), wire::MAX_LABEL_BYTES),
+                    record_digest: record.record_digest().to_string(),
+                    verdict_digest: record.record_hash().to_string(),
+                    classification: record.classification().as_str().into(),
+                    severity: record.severity().as_str().into(),
+                    suggested_response: record.suggested_response().map(|r| r.as_str().into()),
+                    rationale: bounded(record.rationale(), wire::MAX_SUMMARY_BYTES),
+                    model: record.model().map(|m| bounded(m, wire::MAX_LABEL_BYTES)),
+                    created_unix: record.created_at().as_second(),
+                }).collect(),
+            },
+            Err(_) => wire::VerdictPage { state: wire::ReadState::Unreadable, retained_total: None, rows: Vec::new() },
+        }
+    });
+    let (defense_audit, defense_audit_unreadable) =
+        match harw_runtime::dod_watch::checked_defense_audit(now.unix_timestamp()) {
+            Ok(audit) => (Some(audit), false),
+            Err(error) => (None, error.kind() != std::io::ErrorKind::NotFound),
+        };
+    let result = wire::Snapshot {
+        as_of_unix: now.unix_timestamp(),
+        source: if verified { wire::ExportSource::System } else { wire::ExportSource::Unverified },
+        installed: status.suite_installed(),
+        warden: match status.warden {
+            harw_dod_client::WardenState::Enabled => wire::WardenState::Enabled,
+            harw_dod_client::WardenState::Disabled => wire::WardenState::Disabled,
+            harw_dod_client::WardenState::Unknown => wire::WardenState::Unknown,
+        },
+        health: match (health, &status.health_export) {
+            (Some(_), _) => wire::ReadState::Readable,
+            (None, ExportState::Missing) => wire::ReadState::Missing,
+            (None, _) => wire::ReadState::Unreadable,
+        },
+        health_written_unix: health.map(|r| r.written_at.unix_timestamp()),
+        health_stale,
+        sensors,
+        probes: health.filter(|_| health_stale == Some(false)).and_then(|r| r.ipc).map(|i| wire::ProbeCounters {
+            connected: i.probes_connected, events: i.events_total, dropped: i.dropped_total,
+            rejected: i.peers_rejected_total, decode_errors: i.decode_errors_total,
+        }),
+        findings_state: if snapshot.findings.is_some() { wire::ReadState::Readable }
+            else if status.findings_export == ExportState::Readable { wire::ReadState::Unreadable }
+            else { state(&status.findings_export) },
+        findings_complete: snapshot.findings.as_ref().is_some_and(|t| !t.truncated && t.lines.len() <= wire::MAX_FINDINGS),
+        defense_audit,
+        defense_audit_unreadable,
+        findings,
+        verdicts,
+        feed_head,
+        feed,
+        inbox: if request.include_inbox {
+            Some(owner.ok_or_else(|| harw_protocol::PortError::Denied("DoD inbox unavailable".into()))?
+                .inbox_after(time::OffsetDateTime::now_utc().unix_timestamp(), request.journal_after.as_ref())?)
+        } else { None },
+    };
+    result.validate()?;
+    Ok(result)
 }

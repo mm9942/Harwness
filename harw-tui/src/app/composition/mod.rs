@@ -78,6 +78,7 @@ impl ChatApp {
             btw: btw::BtwState::new(),
             // Runde 6, Teil B.
             operator_shell: operator_shell::OperatorShellJobs::new(),
+            remote_workspace: remote_workspace::State::default(),
             active_cancel: None,
             cancel_requested_at: None,
             queue_kept_at: None,
@@ -140,6 +141,7 @@ impl ChatApp {
             sudo: crate::sudo_dialog::SudoUi::default(),
             // Runde 5, Teil F.
             plan_ui: crate::plan_dialog::PlanUi::default(),
+            plan_work_driver: Default::default(),
             pending_permission_stage: None,
             mode_before_plan: None,
             overlay: None,
@@ -156,7 +158,6 @@ impl ChatApp {
             hard_quit_requested: false,
             jobs_ui: jobs_glue::JobsUi::default(),
             last_shell_command: None,
-            pending_turn_user_cell_override: None,
             needs_terminal_reassert: false,
             workbench: WorkbenchPane::new(),
             mention_popup: None,

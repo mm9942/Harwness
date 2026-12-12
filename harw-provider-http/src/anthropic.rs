@@ -533,6 +533,7 @@ fn push_content_block(messages: &mut Vec<Value>, role: &str, block: Value) {
 /// System-Prompt + Instruction-Fragmente werden zum `system`-Feld
 /// zusammengefasst; der Verlauf wird auf `messages[]` projiziert:
 /// - `User` → `user` mit reinem Text-Content.
+/// - `BackgroundData` → eigener Eingabeblock mit bereits geschütztem Dateninhalt.
 /// - `Assistant` → `assistant` mit reinem Text-Content.
 /// - `ToolCall` → `assistant`-Message mit einem `tool_use`-Content-Block
 ///   (`{"type":"tool_use","id":<call_id>,"name":<tool_name>,"input":<args>}`).
@@ -610,6 +611,9 @@ pub fn build_messages_body(model: &str, max_tokens: u32, request: &ModelRequest)
                     "role": "user",
                     "content": crate::images::anthropic_user_content(text, &images),
                 }));
+            }
+            harw_core::ModelMessage::BackgroundData { text } => {
+                messages.push(serde_json::json!({ "role": "user", "content": text }));
             }
             harw_core::ModelMessage::Assistant { text } => {
                 messages.push(serde_json::json!({ "role": "assistant", "content": text }));

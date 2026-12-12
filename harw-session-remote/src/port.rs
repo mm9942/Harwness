@@ -326,6 +326,63 @@ impl SessionPort for RemotePort {
         })
     }
 
+    fn dod_snapshot(&self, request: harw_protocol::dod::SnapshotRequest)
+        -> PortFuture<'_, harw_protocol::dod::Snapshot> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_READ_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD read not negotiated".into()));
+            }
+            request.validate()?;
+            if request.include_inbox && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_INBOX_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD inbox not negotiated".into()));
+            }
+            if request.feed.is_some() && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_FEED_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD feed not negotiated".into()));
+            }
+            if request.include_verdicts && !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_VERDICTS_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD verdicts not negotiated".into()));
+            }
+            let snapshot: harw_protocol::dod::Snapshot = self.connection.call(
+                harw_protocol::methods::METHOD_DOD_SNAPSHOT, &request, Effect::None).await?;
+            snapshot.validate()?;
+            Ok(snapshot)
+        })
+    }
+
+    fn dod_answer(&self, request: harw_protocol::dod::AnswerRequest)
+        -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD answer not negotiated".into()));
+            }
+            request.validate()?;
+            let receipt: harw_protocol::dod::AnswerReceipt = self.connection.call(
+                harw_protocol::methods::METHOD_DOD_ASK_ANSWER, &request, Effect::None).await?;
+            receipt.validate()?;
+            if receipt.request != request { return Err(harw_protocol::PortError::Protocol("DoD receipt mismatch".into())); }
+            Ok(receipt)
+        })
+    }
+
+    fn dod_answer_receipt(&self, request: harw_protocol::dod::AnswerRequest)
+        -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
+        Box::pin(async move {
+            if !self.connection.hello_ack().features.iter().any(|f| f == features::DOD_ANSWER_RECEIPT_V1) {
+                return Err(harw_protocol::PortError::Denied("DoD receipt lookup not negotiated".into()));
+            }
+            request.validate()?;
+            let receipt: Option<harw_protocol::dod::AnswerReceipt> = self.connection.call(
+                harw_protocol::methods::METHOD_DOD_ASK_RECEIPT, &request, Effect::None).await?;
+            if let Some(receipt) = &receipt {
+                receipt.validate()?;
+                if receipt.request != request {
+                    return Err(harw_protocol::PortError::Protocol("DoD receipt mismatch".into()));
+                }
+            }
+            Ok(receipt)
+        })
+    }
+
     fn cloud_files(
         &self, command: harw_protocol::cloud_files::FilesCommand,
     ) -> PortFuture<'_, harw_protocol::cloud_files::FilesReply> {

@@ -419,6 +419,7 @@ pub(super) fn handle_turn_event_scoped(
             estimated_next_tokens,
             threshold_tokens,
             reserve_tokens,
+            diagnostics,
             ..
         } => {
             // Nur Root-Ereignisse erreichen `turn_event_rx` (siehe oben);
@@ -430,6 +431,7 @@ pub(super) fn handle_turn_event_scoped(
                 threshold_tokens,
                 reserve_tokens,
             );
+            app.session_controller.record_request_diagnostics(diagnostics);
             // Die Werte der Statuszeile liest weiterhin der Agenten-Monitor
             // (Bus); hier nur ein Redraw-Anstoß.
             app.drain_agent_events();
@@ -466,6 +468,10 @@ pub(super) fn handle_turn_event_scoped(
             // `TurnEventState::last_commentary_text`-Doku und
             // `drive_turn_animated`.
             state.last_commentary_text = Some(text);
+            true
+        }
+        TurnEvent::ItemAdded { item: TurnItem::BackgroundResult(item), .. } => {
+            app.push_background_result(&item.result);
             true
         }
         TurnEvent::ItemAdded {

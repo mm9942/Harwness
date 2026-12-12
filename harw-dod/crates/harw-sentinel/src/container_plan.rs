@@ -61,9 +61,9 @@
 //! `<cgroup>/docker/<id>` ab, ohne `.scope`-Namen: kein Container-Sensor
 //! sieht sie. Existiert dieses Verzeichnis, nennt der Plan die Anordnung in
 //! [`ContainerPlan::unsupported`] (bei `auto` und `on`); der Sentinel
-//! reicht dafür einmal beim Start ein `SensorDegraded`-Ereignis
-//! ([`UnsupportedLayout::degraded_event`]) nach — keine stille Blindheit
-//! (THREAT-MODEL B19).
+//! meldet die Anordnung beim Start und prüft sie in jedem Poll erneut
+//! ([`UnsupportedLayoutWatch`]). Ein `SensorDegraded`-Ereignis je
+//! Degradationsepisode verhindert stille Blindheit (THREAT-MODEL B19).
 //!
 //! # Erwartete Container
 //! Der Sentinel kennt keine Liste der Container, die harw selbst gestartet
@@ -256,8 +256,68 @@ impl UnsupportedLayout {
 
     // Ob das Verzeichnis der Anordnung unter `cgroup_root` existiert.
     fn detected(self, cgroup_root: &Path) -> bool {
-        std::fs::symlink_metadata(cgroup_root.join(self.cgroup_dir()))
-            .is_ok_and(|meta| meta.is_dir())
+        self.probe(cgroup_root).is_ok_and(|present| present)
+    }
+
+    fn probe(self, cgroup_root: &Path) -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(cgroup_root.join(self.cgroup_dir())) {
+            Ok(meta) => Ok(meta.is_dir()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Tracks unsupported layouts across existing Sentinel polls. One metadata
+/// probe per known layout, no recursive walk or additional Landlock roots.
+#[derive(Debug)]
+pub struct UnsupportedLayoutWatch {
+    enabled: bool,
+    degraded: Vec<UnsupportedLayout>,
+}
+
+impl UnsupportedLayoutWatch {
+    /// Seed with layouts already reported by the startup plan.
+    #[must_use]
+    pub fn from_plan(plan: &ContainerPlan) -> Self {
+        Self {
+            enabled: plan.mode != ContainerSensorMode::Off,
+            degraded: plan.unsupported.clone(),
+        }
+    }
+
+    /// Return newly degraded layouts; a confirmed absence ends an episode.
+    /// An I/O error is degraded evidence, not proof of an existing layout.
+    #[must_use]
+    pub fn poll(&mut self, cgroup_root: &Path) -> Vec<UnsupportedLayout> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let mut newly_degraded = Vec::new();
+        for layout in UnsupportedLayout::ALL {
+            match layout.probe(cgroup_root) {
+                Ok(false) => self.degraded.retain(|entry| *entry != layout),
+                result => {
+                    if self.degraded.contains(&layout) {
+                        continue;
+                    }
+                    match result {
+                        Err(error) => tracing::warn!(
+                            layout = layout.label(),
+                            kind = ?error.kind(),
+                            "unsupported container layout check unavailable"
+                        ),
+                        Ok(_) => tracing::warn!(
+                            layout = layout.label(),
+                            "unsupported container layout detected during poll"
+                        ),
+                    }
+                    self.degraded.push(layout);
+                    newly_degraded.push(layout);
+                }
+            }
+        }
+        newly_degraded
     }
 }
 
@@ -629,6 +689,41 @@ mod tests {
         assert!(
             plan(ContainerSensorMode::On, host.cgroup.path(), host.run.path())
                 .unsupported
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unsupported_layout_watch_reports_transitions_only() -> TestResult {
+        let host = host()?;
+        mark_cgroup_v2(&host)?;
+        let planned = plan(ContainerSensorMode::Auto, host.cgroup.path(), host.run.path());
+        let mut watch = super::UnsupportedLayoutWatch::from_plan(&planned);
+        assert!(watch.poll(host.cgroup.path()).is_empty());
+
+        let docker = host.cgroup.path().join("docker");
+        fs::create_dir(&docker).map_err(ctx("late docker layout"))?;
+        assert_eq!(
+            watch.poll(host.cgroup.path()),
+            vec![UnsupportedLayout::DockerCgroupfs]
+        );
+        assert!(watch.poll(host.cgroup.path()).is_empty());
+        fs::remove_dir(&docker).map_err(ctx("remove docker layout"))?;
+        assert!(watch.poll(host.cgroup.path()).is_empty());
+        fs::create_dir(&docker).map_err(ctx("recreate docker layout"))?;
+        assert_eq!(
+            watch.poll(host.cgroup.path()),
+            vec![UnsupportedLayout::DockerCgroupfs]
+        );
+
+        let startup = plan(ContainerSensorMode::On, host.cgroup.path(), host.run.path());
+        let mut already_reported = super::UnsupportedLayoutWatch::from_plan(&startup);
+        assert!(already_reported.poll(host.cgroup.path()).is_empty());
+        let off = plan(ContainerSensorMode::Off, host.cgroup.path(), host.run.path());
+        assert!(
+            super::UnsupportedLayoutWatch::from_plan(&off)
+                .poll(host.cgroup.path())
                 .is_empty()
         );
         Ok(())

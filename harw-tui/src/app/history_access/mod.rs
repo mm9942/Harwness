@@ -31,11 +31,7 @@ impl ChatApp {
             self.activity.next_turn();
         }
         match role {
-            // Eingespeiste Hintergrund-Meldungen stehen im Verlauf als
-            // Nutzernachricht, im Export aber nicht unter `## Du`.
-            Role::User => self
-                .export_entries
-                .extend(background_agents::user_text_export_entries(&text)),
+            Role::User => self.export_entries.push(ExportEntry::User(text.clone())),
             Role::Assistant => self
                 .export_entries
                 .push(ExportEntry::Assistant(text.clone())),
@@ -53,6 +49,15 @@ impl ChatApp {
         self.cells.push(cell);
         // Neuer Inhalt: kein Scroll-Sprung (Anker folgt in `sync_layout`).
         self.scroll.on_new_content();
+    }
+
+    pub(crate) fn push_background_result(&mut self, result: &harw_types::background_result::BackgroundResult) {
+        if result.is_valid() {
+            self.close_tool_group();
+            let text = crate::sanitize::sanitize_display(result.body());
+            self.export_entries.push(ExportEntry::Notice(text.clone()));
+            self.push_lines(text.lines().map(|line| Line::from(line.to_owned())).collect());
+        }
     }
 
     /// Hängt eine `PlainHistoryCell` mit vorgerenderten Zeilen an den Log an.

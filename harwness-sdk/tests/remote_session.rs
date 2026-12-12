@@ -199,9 +199,15 @@ async fn send_runs_a_turn_through_an_approval_and_reports_it() -> TestResult {
     assert_eq!(report.text.as_deref(), Some("answer 1"));
     assert_eq!(report.approvals, 1);
     assert_eq!(&report.session_id, session.id());
+    let session_ref = session.session_ref();
+    assert_eq!(report.remote_session(), Some(&session_ref));
+    assert!(session_ref.source().is_local());
+    assert_eq!(session_ref.source().node_id(), None);
+    assert_eq!(session_ref.source().key_fingerprint(), None);
 
     let asked = seen.lock().map_err(|e| e.to_string())?.clone();
     assert_eq!(asked.len(), 1, "the handler is asked once");
+    assert_eq!(asked[0].remote_session(), Some(&session_ref));
     assert_eq!(asked[0].tool, "shell");
     assert_eq!(asked[0].arguments, serde_json::json!({ "cmd": "ls" }));
     assert_eq!(
@@ -223,6 +229,12 @@ async fn send_runs_a_turn_through_an_approval_and_reports_it() -> TestResult {
         "the answer is reported as a final message"
     );
     assert!(events.last().is_some_and(SdkEvent::is_root_finish));
+    assert!(
+        events
+            .iter()
+            .filter_map(SdkEvent::source)
+            .all(|event_source| event_source.remote_source() == Some(harwness.source()))
+    );
     daemon.stop().await;
     Ok(())
 }
@@ -286,6 +298,10 @@ async fn a_second_client_can_attach_later_and_send_on_the_same_session() -> Test
         .turn_timeout(Duration::from_secs(10))
         .connect()
         .await?;
+    assert_eq!(
+        second.attach_ref(&a.session_ref()).await.unwrap_err(),
+        SdkError::ForeignSessionSource,
+    );
     let mut b = second.attach(a.id()).await?;
     let report_b = b.send("two").await?;
     assert_eq!(

@@ -284,6 +284,8 @@ fn test_assets_are_sorted_unique_and_kinded_by_extension() {
             AssetKind::Sysusers
         } else if asset.path.starts_with("deploy/tmpfiles.d/") {
             AssetKind::Tmpfiles
+        } else if asset.path.starts_with("deploy/polkit/") {
+            AssetKind::Polkit
         } else if asset.path.ends_with(".service") {
             AssetKind::SystemdService
         } else if asset.path.ends_with(".socket") {
@@ -314,6 +316,8 @@ fn test_dod_manifest_matches_the_dod_package_assets() -> TestResult {
             format!("deploy/sysusers.d/{name}")
         } else if let Some(name) = line.strip_prefix("tmpfiles/") {
             format!("deploy/tmpfiles.d/{name}")
+        } else if let Some(name) = line.strip_prefix("polkit/") {
+            format!("deploy/polkit/{name}")
         } else {
             continue;
         };
@@ -455,7 +459,7 @@ fn test_every_unit_is_well_formed_ini_with_its_expected_sections() -> TestResult
             AssetKind::SystemdService => &["Unit", "Service", "Install"],
             AssetKind::SystemdSocket => &["Unit", "Socket", "Install"],
             AssetKind::SystemdTarget => &["Unit", "Install"],
-            AssetKind::Sysusers | AssetKind::Tmpfiles => {
+            AssetKind::Sysusers | AssetKind::Tmpfiles | AssetKind::Polkit => {
                 return Err(TestError::Unexpected(format!(
                     "{} is not a unit",
                     asset.path

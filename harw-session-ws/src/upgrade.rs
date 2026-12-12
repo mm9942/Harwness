@@ -87,10 +87,19 @@ impl std::error::Error for UpgradeRejection {}
 
 /// Validate a server-side upgrade request (headers only, generic over the body).
 pub fn validate_upgrade<B>(request: &Request<B>) -> Result<(), UpgradeRejection> {
+    validate_upgrade_for(request, SESSION_WS_PATH, SESSION_WS_SUBPROTOCOL)
+}
+
+/// Validate a WebSocket handshake for a fixed application route and protocol.
+pub fn validate_upgrade_for<B>(
+    request: &Request<B>,
+    path: &str,
+    subprotocol: &str,
+) -> Result<(), UpgradeRejection> {
     if request.method() != Method::GET {
         return Err(UpgradeRejection::WrongMethod);
     }
-    if request.uri().path() != SESSION_WS_PATH {
+    if request.uri().path() != path {
         return Err(UpgradeRejection::WrongPath);
     }
     let headers = request.headers();
@@ -108,7 +117,7 @@ pub fn validate_upgrade<B>(request: &Request<B>) -> Result<(), UpgradeRejection>
         _ => return Err(UpgradeRejection::MissingKey),
     }
     let offers_subprotocol = header_tokens(headers, &header::SEC_WEBSOCKET_PROTOCOL)
-        .any(|token| token == SESSION_WS_SUBPROTOCOL);
+        .any(|token| token == subprotocol);
     if !offers_subprotocol {
         return Err(UpgradeRejection::MissingSubprotocol);
     }
@@ -123,7 +132,15 @@ pub fn validate_upgrade<B>(request: &Request<B>) -> Result<(), UpgradeRejection>
 pub fn accept_response<B>(
     request: &Request<B>,
 ) -> Result<Response<Empty<Bytes>>, UpgradeRejection> {
-    validate_upgrade(request)?;
+    accept_response_for(request, SESSION_WS_PATH, SESSION_WS_SUBPROTOCOL)
+}
+
+fn accept_response_for<B>(
+    request: &Request<B>,
+    path: &str,
+    subprotocol: &'static str,
+) -> Result<Response<Empty<Bytes>>, UpgradeRejection> {
+    validate_upgrade_for(request, path, subprotocol)?;
     let key = single_value(request.headers(), &header::SEC_WEBSOCKET_KEY)
         .ok_or(UpgradeRejection::MissingKey)?;
     // Base64 output is always a valid header value; fail closed regardless.
@@ -138,7 +155,7 @@ pub fn accept_response<B>(
     headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
     headers.insert(
         header::SEC_WEBSOCKET_PROTOCOL,
-        HeaderValue::from_static(SESSION_WS_SUBPROTOCOL),
+        HeaderValue::from_static(subprotocol),
     );
     Ok(response)
 }
@@ -186,7 +203,23 @@ where
     F: FnOnce(WebSocketStream<TokioIo<Upgraded>>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let response = accept_response(&request)?;
+    upgrade_server_for(request, config, SESSION_WS_PATH, SESSION_WS_SUBPROTOCOL, on_socket)
+}
+
+/// Serve a fixed WebSocket route on the caller's already authenticated request.
+pub fn upgrade_server_for<B, F, Fut>(
+    request: Request<B>,
+    config: WebSocketConfig,
+    path: &str,
+    subprotocol: &'static str,
+    on_socket: F,
+) -> Result<Response<Empty<Bytes>>, UpgradeRejection>
+where
+    B: Send + 'static,
+    F: FnOnce(WebSocketStream<TokioIo<Upgraded>>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let response = accept_response_for(&request, path, subprotocol)?;
     let on_upgrade = hyper::upgrade::on(request);
     tokio::spawn(async move {
         match on_upgrade.await {
@@ -210,16 +243,25 @@ where
 /// Client side upgrade request for `authority` (Host header) with a fresh
 /// key. Returns the request and the key (for [`verify_client_response`]).
 pub fn client_request(authority: &str) -> Result<(Request<Empty<Bytes>>, String), http::Error> {
+    client_request_for(authority, SESSION_WS_PATH, SESSION_WS_SUBPROTOCOL)
+}
+
+/// Build the HTTP upgrade for a fixed route over an established transport.
+pub fn client_request_for(
+    authority: &str,
+    path: &str,
+    subprotocol: &str,
+) -> Result<(Request<Empty<Bytes>>, String), http::Error> {
     let key = generate_key();
     let request = Request::builder()
         .method(Method::GET)
-        .uri(SESSION_WS_PATH)
+        .uri(path)
         .header(header::HOST, authority)
         .header(header::CONNECTION, "Upgrade")
         .header(header::UPGRADE, "websocket")
         .header(header::SEC_WEBSOCKET_VERSION, WS_VERSION)
         .header(header::SEC_WEBSOCKET_KEY, key.as_str())
-        .header(header::SEC_WEBSOCKET_PROTOCOL, SESSION_WS_SUBPROTOCOL)
+        .header(header::SEC_WEBSOCKET_PROTOCOL, subprotocol)
         .body(Empty::new())?;
     Ok((request, key))
 }
@@ -230,6 +272,15 @@ pub fn client_request(authority: &str) -> Result<(Request<Empty<Bytes>>, String)
 pub fn verify_client_response<B>(
     response: &Response<B>,
     key: &str,
+) -> Result<(), UpgradeRejection> {
+    verify_client_response_for(response, key, SESSION_WS_SUBPROTOCOL)
+}
+
+/// Check the exact selected protocol and response key for a fixed route.
+pub fn verify_client_response_for<B>(
+    response: &Response<B>,
+    key: &str,
+    subprotocol: &str,
 ) -> Result<(), UpgradeRejection> {
     let headers = response.headers();
     if response.status() != StatusCode::SWITCHING_PROTOCOLS
@@ -245,7 +296,7 @@ pub fn verify_client_response<B>(
     }
     // The server must select exactly one protocol, and it must be ours.
     match single_value(headers, &header::SEC_WEBSOCKET_PROTOCOL) {
-        Some(protocol) if protocol.trim() == SESSION_WS_SUBPROTOCOL => Ok(()),
+        Some(protocol) if protocol.trim() == subprotocol => Ok(()),
         _ => Err(UpgradeRejection::MissingSubprotocol),
     }
 }
@@ -341,6 +392,17 @@ mod tests {
             .get(name)
             .ok_or_else(|| format!("missing header {name}"))?;
         ctx(value.to_str(), "header to str")
+    }
+
+    #[test]
+    fn terminal_upgrade_is_distinct_from_the_session_handshake() -> TestResult {
+        use harw_protocol::terminal::{TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL};
+
+        let (request, key) = ctx(client_request_for("localhost", TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL), "terminal request")?;
+        let response = ctx(accept_response_for(&request, TERMINAL_WS_PATH, TERMINAL_WS_SUBPROTOCOL), "terminal accept")?;
+        ctx(verify_client_response_for(&response, &key, TERMINAL_WS_SUBPROTOCOL), "terminal response")?;
+        ensure(validate_upgrade(&request) == Err(UpgradeRejection::WrongPath), "terminal request must not open chat")?;
+        ensure(verify_client_response(&response, &key) == Err(UpgradeRejection::MissingSubprotocol), "terminal response must not negotiate chat")
     }
 
     #[test]

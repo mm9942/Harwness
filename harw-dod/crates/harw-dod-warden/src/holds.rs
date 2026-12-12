@@ -322,6 +322,18 @@ impl HoldStore {
         Ok(self.lock()?.holds.clone())
     }
 
+    /// Read the exact current durable hold without mutating timer state.
+    pub(crate) fn durable_hold(&self, path: &CgroupId) -> WardenResult<Option<HoldEntry>> {
+        let state = self.lock()?;
+        if state.unsaved {
+            return Err(WardenError::LedgerUnavailable {
+                ledger: "holds",
+                reason: "current hold state has not been persisted",
+            });
+        }
+        Ok(state.holds.iter().find(|hold| &hold.target.path == path).cloned())
+    }
+
     // Die Sperre um den Stand.
     fn lock(&self) -> WardenResult<std::sync::MutexGuard<'_, HoldState>> {
         self.state.lock().map_err(|_| WardenError::StatePoisoned)

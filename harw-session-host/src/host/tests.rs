@@ -570,6 +570,76 @@ async fn approval_race_has_one_winner_and_actor_is_server_derived() -> TestResul
 }
 
 #[tokio::test]
+async fn restart_expires_only_the_unresumable_hosted_turn_approval() -> TestResult {
+    let fx = fixture_with(|driver| driver.park = true)?;
+    let identity = local(1, PermissionTier::Operator);
+    let first = connect(&fx.host, identity.clone()).await?;
+    let session = first.create(CreateParams::default()).await?.session_id;
+    let (_, mut frames) = first.attach(attach(&session, None)).await?;
+    first.submit(submit(&session, "wait", "before-restart", Cursor::default())).await?;
+    let frame = wait_for(&mut frames, |f| matches!(f, SessionFrame::ApprovalRequested(_))).await?;
+    let SessionFrame::ApprovalRequested(orphan) = frame.frame else {
+        return Err("expected a parked approval".into());
+    };
+    let mut external = orphan.clone();
+    external.id = ApprovalId::new();
+    external.work_id = WorkId::new();
+    let mut legacy = orphan.clone();
+    legacy.id = ApprovalId::new();
+    legacy.work_id = WorkId::new();
+    let root = fx._dir.path();
+    let durable = crate::DurableApprovals::open(root)?;
+    durable.issue(&session, &orphan, &identity.actor, None)?;
+    durable.issue(&session, &external, &identity.actor, None)?;
+    let store = harw_session_store::ApprovalStore::new(root);
+    store.mark_hosted_turn(&session, &ItemId::try_from_str(orphan.id.as_str())?)?;
+    store.issue_with_payload(&harw_session_store::ApprovalRecord {
+        request: ItemId::try_from_str(legacy.id.as_str())?,
+        session: session.clone(),
+        call_id: harw_types::ToolCallId::new(),
+        actor: identity.actor.clone(),
+        issued_at: legacy.requested_at,
+        tenant: None,
+    }, &serde_json::to_value(&legacy)?)?;
+    drop(frames);
+    drop(first);
+
+    let restarted_driver = Arc::new(FakeDriver::new(
+        Arc::clone(&fx.driver.transcripts), Arc::new(MemoryApprovals::new()),
+    ));
+    let second = SessionHost::open(
+        HostConfig::new(root.to_path_buf()),
+        restarted_driver,
+        Arc::clone(&fx.driver.transcripts) as Arc<dyn crate::replay::TranscriptSource>,
+        Arc::new(crate::DurableApprovals::open(root)?),
+    )?;
+    let client = connect(&second, identity).await?;
+    let (ack, mut frames) = client.attach(attach(&session, None)).await?;
+    assert_eq!(ack.session.state, HostedState::Interrupted);
+    let mut replayed = Vec::new();
+    loop {
+        match next_frame(&mut frames).await?.frame {
+            SessionFrame::ApprovalRequested(request) => replayed.push(request.id),
+            SessionFrame::Presence { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(replayed, vec![external.id.clone()]);
+
+    client.resume(session.clone()).await?;
+    wait_idle(&client, &session).await?;
+    let approve = |request_id| ApprovalRespondParams {
+        request_id,
+        decision: ReviewDecision::Approved,
+        reason: None,
+    };
+    assert_eq!(client.respond(approve(orphan.id)).await?, RespondResult::Expired);
+    assert_eq!(client.respond(approve(legacy.id)).await?, RespondResult::Expired);
+    assert_eq!(client.respond(approve(external.id)).await?, RespondResult::Resolved);
+    Ok(())
+}
+
+#[tokio::test]
 async fn observer_cannot_approve_or_submit() -> TestResult {
     let fx = fixture_with(|driver| driver.park = true)?;
     let operator = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
