@@ -29,6 +29,7 @@ The selected #178 tip contains exact #177 and entered #180 in signed merge `3472
 - [11-conversation-first-and-capability-parity.md](11-conversation-first-and-capability-parity.md): conversational freedom, role overlays and governed CLI tool parity.
 - [12-personal-uia-turn-engine.md](12-personal-uia-turn-engine.md): purpose-aware context assembly, independent conversation/work/event lanes, exact approval ownership and background-result integration.
 - [13-federated-memory-and-private-spaces.md](13-federated-memory-and-private-spaces.md): independent device/cloud/server/private memory spaces, scoped read/write profiles, explicit grants, destination checks, local inference with remote recall and device-private isolation.
+- [14-assistant-guided-system-setup.md](14-assistant-guided-system-setup.md): assistant-guided bootstrap, system setup and recovery.
 
 ## Current anchors (pinned)
 - [Runtime Assembly active UIA resolution](https://github.com/mm9942/Harwness/blob/c7b4ac1d19341d2a1bd67259d7c91e5cf44e8ef6/harw-runtime/src/assembly.rs#L4847): only Tui/OneShot; [runtime entry profile](https://github.com/mm9942/Harwness/blob/c7b4ac1d19341d2a1bd67259d7c91e5cf44e8ef6/harw-runtime/src/spec.rs#L314) ordinary SessionHost has different ceiling. Do not silently elevate all SessionHosts.
