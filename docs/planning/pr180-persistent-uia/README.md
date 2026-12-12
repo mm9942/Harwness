@@ -17,6 +17,7 @@ Owner goal: one persistent personal UIA visible in the APK, configurable in Sett
 The selected #178 tip contains exact #177. The observed #180 planning tip `4bb280d4` has two documentation commits on `bf43d8ab`. The preview bringing in the three additional #178 commits is clean. The following three-way preview with #179 from `530c0bda` has 185 conflicting paths (110 content, 75 add/add). Full Git diffs of the actual source PR ranges count 392 / 178 / 156 paths and 66 direct overlaps. The path-overlap measure uses the PR bases. The conflict measure uses the actual merge base and includes divergent #179 ancestry. Review both. _Preview only. No merge result has been published._
 
 ## Plan compartments
+- [13-federated-memory-and-private-spaces.md](13-federated-memory-and-private-spaces.md): independent device/cloud/server/private memory spaces, scoped read/write profiles, explicit grants, destination checks, local inference with remote recall and device-private isolation.
 - [11-conversation-first-and-capability-parity.md](11-conversation-first-and-capability-parity.md): conversational freedom, role overlays and governed CLI tool parity.
 - [12-personal-uia-turn-engine.md](12-personal-uia-turn-engine.md): purpose-aware context assembly, independent conversation/work/event lanes, exact approval ownership and background-result integration.
 - [09-proactive-personal-interaction.md](09-proactive-personal-interaction.md): owner-controlled spontaneous conversation, scoped Dream candidates, persona-consistent composition and durable delivery.
