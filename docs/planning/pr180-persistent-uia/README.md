@@ -17,6 +17,8 @@ Owner goal: one persistent personal UIA visible in the APK, configurable in Sett
 The selected #178 tip contains exact #177. The observed #180 planning tip `4bb280d4` has two documentation commits on `bf43d8ab`. The preview bringing in the three additional #178 commits is clean. The following three-way preview with #179 from `530c0bda` has 185 conflicting paths (110 content, 75 add/add). Full Git diffs of the actual source PR ranges count 392 / 178 / 156 paths and 66 direct overlaps. The path-overlap measure uses the PR bases. The conflict measure uses the actual merge base and includes divergent #179 ancestry. Review both. _Preview only. No merge result has been published._
 
 ## Plan compartments
+- [09-proactive-personal-interaction.md](09-proactive-personal-interaction.md): owner-controlled spontaneous conversation, scoped Dream candidates, persona-consistent composition and durable delivery.
+- [10-named-uia-navigation.md](10-named-uia-navigation.md): selected UIA name in navigation, shared identity/settings and all-client presentation; legacy private rooms stay separate.
 - [01-integration.md](01-integration.md): ancestry, overlap resolution, gates, migration ledger.
 - [04-source-closeout.md](04-source-closeout.md): inherited requirements, gaps, test evidence and acceptance for #177–#179.
 - [02-persistent-uia.md](02-persistent-uia.md): persistent UIA lifecycle, execution and authority.
