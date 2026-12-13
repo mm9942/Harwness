@@ -263,15 +263,27 @@ impl HostFixture {
     }
 
     async fn start_with_approval(approve_optin: bool) -> TestResult<Self> {
+        Self::start_with_mapper(approve_optin, |registry, _, _, _| Ok(Arc::new(registry))).await
+    }
+
+    async fn start_with_mapper(
+        approve_optin: bool,
+        mount: impl FnOnce(
+            RegistryIdentityMapper,
+            &SessionHost,
+            &DeviceEnrollment,
+            &DeviceEnrollment,
+        ) -> TestResult<Arc<dyn harw_node_listener::IdentityMapper>>,
+    ) -> TestResult<Self> {
         let dir = tempfile::tempdir()?;
         let phone = generate_identity("Phone".into())?;
         let phone_key = phone.private_key.clone();
         let (server, local) = crate::identity::restore_identity(&[11; 32], "Server".into())?;
-        let phone_id = NodeId::try_from_str(phone.enrollment.node_id)?;
+        let phone_id = NodeId::try_from_str(phone.enrollment.node_id.as_str())?;
         let mut pins = PinnedPeers::new();
         pins.pin(
             phone_id.clone(),
-            hex::decode(phone.enrollment.public_key_hex)?,
+            hex::decode(&phone.enrollment.public_key_hex)?,
         )?;
         let server_transport = NodeTransportServer::new(
             local,
@@ -301,7 +313,12 @@ impl HostFixture {
         let node_listener = NodeListener::new(
             server_transport,
             Arc::clone(&host),
-            Arc::new(RegistryIdentityMapper::new(dir.path())),
+            mount(
+                RegistryIdentityMapper::new(dir.path()),
+                &host,
+                &phone.enrollment,
+                &server,
+            )?,
             WsLimits::default(),
         );
         let intake = node_listener.intake();
@@ -692,16 +709,30 @@ async fn reconnect_replays_two_simultaneous_chat_requests_without_crossing_answe
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "live-onion-approvals"))]
+mod personal_uia_discovery;
+
 #[cfg(feature = "live-onion-approvals")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires live Tor and creates an ephemeral Onion test service"]
 async fn live_onion_waiting_chat_replays_request_without_reconnecting_other_chat() -> TestResult {
+    let fixture = HostFixture::start_with_approval(true).await?;
+    with_live_onion(&fixture, async |_, timeout| {
+        exercise_waiting_chat_replay(&fixture, timeout).await
+    })
+    .await
+}
+
+#[cfg(feature = "live-onion-approvals")]
+async fn with_live_onion(
+    fixture: &HostFixture,
+    exercise: impl AsyncFnOnce(ServerProfile, Duration) -> TestResult,
+) -> TestResult {
     use harw_onion::{OnionServer, OnionServerConfig};
 
     const NETWORK: Duration = Duration::from_secs(180);
     const ATTACHMENT: Duration = Duration::from_secs(30);
 
-    let fixture = HostFixture::start_with_approval(true).await?;
     tokio::time::timeout(WAIT, async {
         while fixture.host.listener_enabled("node") != Some(true) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -724,7 +755,7 @@ async fn live_onion_waiting_chat_replays_request_without_reconnecting_other_chat
 
     let result = async {
         if !server.wait_reachable(NETWORK).await {
-            return Err("approval fixture Onion service did not publish".into());
+            return Err("mobile fixture Onion service did not publish".into());
         }
         let core = &fixture.core;
         core.set_tor_directories(
@@ -735,9 +766,9 @@ async fn live_onion_waiting_chat_replays_request_without_reconnecting_other_chat
         profile.endpoint.clear();
         profile.onion = Some(server.locator().to_string());
         core.set_profile_route_preference(profile.clone(), RoutePreference::Onion)?;
-        core.connect(profile)?;
+        core.connect(profile.clone())?;
         assert_eq!(core.status().route, Some(ConnectionRoute::Onion));
-        exercise_waiting_chat_replay(&fixture, ATTACHMENT).await?;
+        exercise(profile, ATTACHMENT).await?;
         assert_eq!(core.status().route, Some(ConnectionRoute::Onion));
         Ok(())
     }
