@@ -61,6 +61,12 @@ The [PR quality gate](https://github.com/mm9942/Harwness/pull/180#issuecomment-7
 | `kotlin:S899` in `CloudFileHandoff.kt` L81–82 and `ChatFileRequests.kt` L93 and L140 | `AaJsdHpzKfqhY_KdLdhy`, `AaJsdHpzKfqhY_KdLdhz`, `AaJsdHouKfqhY_KdLdhs`, `AaJsdHouKfqhY_KdLdhr` | `dcf7251a` revokes the transfer grant and retires the owned private copy. Exercise revoked, delayed and failed handoffs. |
 | `kotlin:S899` in `ChatFiles.kt` L164 and `ChatFilesTest.kt` L137 | `AaJsdHk0KfqhY_KdLdhJ`, `AaJsdHq3KfqhY_KdLdh8` | `dcf7251a` distinguishes absence from failed deletion and keeps failed cleanup pending. Run [ChatFilesTest](../../../mobile/android/app/src/test/kotlin/dev/harw/mobile/ChatFilesTest.kt) in both variants. |
 
+### Integrated checkpoint `07b41539`
+
+The [draft branch](https://github.com/mm9942/Harwness/commit/07b4153977d2c1b7378de251c849d82a413884cb) includes the three selected source heads and the first V0 implementation. GitHub accepted the update to the protected feature ref under its configured exception and identified unverified signatures, the direct update and pending or missing checks. The local architecture gates checked dependency edges, privilege rules, Warden dependencies, architecture, process creation and operator decisions. This is separate from the hosted review and production acceptance.
+
+SonarCloud reported security C as the remaining failed condition on this checkpoint. The open bug and vulnerability query on 2026-12-13 returned `AaJtAiO22JiwiDhID4zv` and `AaJtcJj4As383l2ySyPy`, both `pythonsecurity:S8707`. Nine of the ten earlier records were absent from the returned open set. `b73c73ab` makes the installed and build-input readers use the same anchored traversal. They match directory entries under checked descriptors, reject special files and multiple links before opening, and compare the selected and opened inode. All 14 local Owner script tests passed, including replacement during open. A new hosted scan and the final candidate review remain required.
+
 ## Wave I3 — PR structure
 Separate commits for integration, regression fixes, identity/entry policy, model config, observation, durable orchestration, mobile settings, mobile Inbox, tests. Keep each runnable. Include migration ledger with PR/source SHA, code/tests and status. Re-evaluate current heads before merge; if source PRs continue, explicitly incorporate their newer commits or document exclusion with owner approval. Do not mark ready, merge dev, close PRs, publish OTA, or restart live services until actual acceptance and operator review.
 

@@ -54,6 +54,53 @@ The tests named in the matrices are fixture anchors. Only the results in the evi
 - Android `6770ae0000f8b8588aebe5847384643ddb78cd91` adds separate verified status health in connection settings. `d9da53f3` holds the optional network and VPN-owner lifetime through the ordinary Owner Status exchange. At the Beta 74 source checkpoint `4a4d7a2a`, managed Client and active protected VPN status reads are both denied. In the later integration, `mobile/rust/src/core/owner_status.rs::require_static_owner_status` still refuses managed routes. The static route uses an exact current Chat owner and separate Hub pin, independent Owner Status circuit groups and attachment-scoped cancellation. Under VPN, `ProtectedOnionClient::dial_owner_status` uses that protected client for both peers and returns errors directly. Verify both transitions on an enrolled phone and require the Chat attachment to survive a Hub-only failure.
 - Remaining live fixture: independently enroll both authorities and exact original Chat device/session, provision floor under distinct retention, start Hub at a verified committed generation, maintain established Chat, cut over Owner to signed successor, replace only authenticated artifacts and restart only Hub. Verify old/late proof denied, floor CAS/restart and rollback refusal, refreshed prepared links tied to exact chosen commitment, same verified Hub ingress and resumed status authorized only for original device. Test changed/missing signed files, wrong proof pin/epoch, concurrent old report, revoked grant and no fallback. Hot renewal and protected/managed handset status stay separate acceptance rows.
 
+### Android managed Owner Status admission at `07b41539`
+
+The Android Client enrollment already establishes the successor alias for the
+**Client publication**. `MountedRollover::synchronize_guarded` verifies the
+signed transition and authenticates the candidate with the enrollment's
+unchanged Owner transport fingerprint. The journal and independent
+checkpoint advance under the exact proof. An unconfirmed transition cannot
+produce a regular managed channel. `acquire_verified` compares the
+retained checkpoint before and after the channel handshake. The managed
+carrier binds the selected locator, generation and signed record to channel
+retirement and to the selected physical or VPN-protected network.
+
+The Hub enrolment independently authorizes its **Owner process proof route**.
+`HubObserverScope::matches_client` checks the exact Client scope and locator
+authority, while the Hub has a separately pinned observer signing key, Owner
+process key and Hub transport identity. The Hub authenticates its own
+successor connection on `/v1/hub/owner-observer-successor`, verifies an exact
+completed Client Commit on the current publication and compares-and-sets
+its retained observer checkpoint before choosing its Owner proof route.
+The Android device is the original Client recipient. It cannot consume that
+channel-bound Hub challenge as its own Owner Status authority.
+
+The current Android Status helper can only open a static, separately pinned
+Owner WebSocket and Hub transport. It has no typed managed Status acquisition
+that carries the retained Client checkpoint, exact current publication and
+optional-channel lifetime through its reservation and reply. Ordinary
+managed Session upgrade allows implicit publication at generation one and
+its driver permits queued replies during the Chat drain. Reusing the saved genesis locator
+or exporting the current locator into the static helper would omit those
+managed gates. The Hub's ordinary placement-pair reply binds a reservation,
+session, Owner node and instance, placement generation and host epoch.
+Those last two counters do not identify the Onion locator generation or
+the Hub observer's active signed Client record. The reply cannot establish
+that the observer and Android Status visit selected the same publication.
+
+Keep the existing typed refusal. A supported managed read needs a separate
+OBSERVE-only visit on the authenticated current Owner publication, held
+through the original reservation, placement checks and reply. It must bind
+the Hub's current verified observer route to that same signed Client
+record before status can complete. The independently pinned Hub address
+stays fixed. Exercise matching records and refusal under different/stale
+Client or observer records, wrong Owner process epoch, absent or uncertain
+retained floors, retired original publication and VPN/network rebind.
+Hold Chat open and verify that neither a failed Status visit nor a Hub-only
+restart cancels it. Do not retry on genesis, predecessor, direct TCP or
+unprotected Tor.
+
 ## Cross-PR live and failure cases
 
 All cases use disposable private fixtures and independently provisioned test identities. For signed transitions record the exact prior commitment, authority purpose, enrolled recipient, publication generation and accepted receipt. Preserve one logical SessionHost and the original session, tenant and device throughout each cutover.
@@ -66,7 +113,7 @@ All cases use disposable private fixtures and independently provisioned test ide
 | Signed Client cutover with #179 concurrent Android traffic | Begin a signed handover while one enrolled Android client has active Chat, Files and DoD visits and a foreground shell. Check actual attachment cursor, scoped Files restart and old ticket refusal, DoD cursor/receipt, PTY generation and no uncertain-input replay. Repeat across VPN rebinding, app process death and restart. Keep the Internal publisher live. Reject any unprotected fallback during protected transport. | Source Desktop Chat passed independently. The physical concurrent Android case is open. |
 | Independent Chat and Status Hub publishers | Keep the established Chat connection live through a separate Hub stop and restart on its pinned address. Reject ordinary Session upgrade on the Hub. Verify independently authorized Status recovery in a separate pass. | `live_chat_and_status_hub_use_independent_onion_routes` at `harw-cli/src/session_serve_remote.rs` is an ignored static-pin fixture from `76390ee0`. It exercises Chat continuity and rejects Hub Session upgrade under a no-Status-grant fixture. The 76.30 s authorized Status read and managed successor restart are distinct evidence. |
 | Android enrollment, rollback and status from #179 | Import the existing profile and separate Status Hub pin. Display their saved Onion addresses and independently verified health in connection settings. On the original enrolled phone, run the exact open-chat status read. Repeat with stale Hub pin, revoked device, inactive attachment, no Hub and lost Keystore floor. Verify ordinary Chat stays attached and old restored state is refused. | Static ordinary Onion status has a Linux source pass. The original handset and its enrolled session have no recorded pass. |
-| Android managed Owner Status and protected VPN Owner Status | Exercise these as separate cases. Managed Status must select the currently verified Owner route while preserving the separately pinned Hub. Protected Status must dial both roles through the selected protected network epoch and revoke on a network change. Each must preserve Chat and refuse stale authority. | Managed access still returns a typed refusal pending an independently authorized owner alias. Static protected access is implemented after the Beta 74 checkpoint and still needs exact-device proof. |
+| Android managed Owner Status and protected VPN Owner Status | Exercise these as separate cases. Managed Status must select the currently verified Owner route while preserving the separately pinned Hub. Protected Status must dial both roles through the selected protected network epoch and revoke on a network change. Each must preserve Chat and refuse stale authority. | Managed access returns a typed refusal pending a scoped managed visit and a match between its signed Client record and the Hub observer floor. Static protected access is implemented after Beta 74 and still needs exact-device proof. |
 | Status Hub restart after signed Owner cutover | Start the Hub at a verified committed Client generation above genesis. Keep Chat attached, commit the signed successor and replace the authenticated history and observer checkpoint. Restart only the Hub process. Verify unchanged Hub ingress identity, correct floor CAS, old and late proof refusal, fresh exact Owner process proof and authorized status recovery. Exercise stale floor, mismatched key/epoch, revoked Observe grant and missing or inconsistent artifacts. | Managed startup/restart is implemented. Production provisioning and the integrated real Tor restart fixture are open. |
 | Status Hub in-process successor activation | While the Hub runs, present a signed successor with valid history and fresh exact Owner proof. Switch only after retained-floor CAS succeeds. Cancel old prepared and in-flight proof transports and deny stale reports. On unavailable successor or failed CAS, refuse new proof work from stale authority. | The integrated implementation exits for a supervised restart. This in-process case remains open. |
 | Terminal VM and command receipts from #177 | Run the [signed Desktop Terminal fixture](../onion-dual-plane/09-rotation-integration.md#signed-desktop-terminal-cutover-fixture) with distinct non-root gateway and launcher UIDs and delegated cgroup v2. Lose an Open receipt at cutover and reconcile only its immutable original ID on a fresh authorized socket. Confirm revocation signal, reaped process, and `cgroup.events populated 0`. Exercise fixed command and Fleet receipt recovery independently. | Fixture source exists. Track exact integrated test-target compilation, real VM execution, and command and Fleet cutover receipts. |
