@@ -1526,6 +1526,40 @@ mod tests {
     }
 
     #[test]
+    fn chat_done_without_usable_content_fails_the_turn() -> TestResult {
+        let cases = [
+            "",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":",
+                "{\"reasoning_content\":\"Still thinking\"},\"finish_reason\":null}]}\n\n",
+            ),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":",
+                "{\"content\":\" \\n\\t\"},\"finish_reason\":\"stop\"}]}\n\n",
+            ),
+        ];
+        for events in cases {
+            let raw = format!("{events}data: [DONE]\n\n");
+            let mut accumulator = ChatStreamAccumulator::default();
+            for frame in decode_all(&raw)? {
+                if accumulator.push(&frame, None)? {
+                    break;
+                }
+            }
+            let body = completed_chat_body(accumulator)?;
+            assert!(
+                matches!(
+                    crate::interpret_chat(&body, "xai", "grok-4.6", &[]),
+                    Err(ModelError::EmptyResponse)
+                ),
+                "empty completion reported success for SSE events: {events}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn empty_chat_stream_has_an_interruption_without_fabricated_content() -> TestResult {
         let NativeStreamOutcome::Interrupted(partial) =
             ChatStreamAccumulator::default().finish()

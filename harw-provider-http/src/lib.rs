@@ -3548,6 +3548,7 @@ fn interpret_chat(
         };
     }
 
+    let text = text.filter(|text| !text.trim().is_empty());
     let stop = match finish {
         Some("length") => StopReason::MaxTokens,
         Some("content_filter") => StopReason::ContentFilter,
@@ -3560,7 +3561,7 @@ fn interpret_chat(
             StopReason::Other(code.to_owned())
         }),
     };
-    if !suppress_tools && text.is_none() && tool_calls.is_empty() && refusal.is_none() {
+    if matches!(stop, StopReason::EndTurn) && text.is_none() {
         return Err(ModelError::EmptyResponse);
     }
     if matches!(stop, StopReason::Refusal { .. }) {

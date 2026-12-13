@@ -1321,7 +1321,7 @@ mod tests {
             &selected,
             "First xAI prompt",
             "rejected-fixture-key",
-            true,
+            FixtureReply::RejectKey,
         )
         .await?;
         let reason = rejected.expect_err("a rejected bearer key must fail the turn");
@@ -1341,13 +1341,34 @@ mod tests {
             .resolver()
             .store("route-xai", b"rotated-fixture-key".to_vec().into())
             .map_err(|error| error.diagnostic())?;
+        let (empty, _) = run_fixture_api_turn(
+            port,
+            &listener,
+            &selected,
+            "Reasoning only xAI prompt",
+            "rotated-fixture-key",
+            FixtureReply::ReasoningOnly,
+        )
+        .await?;
+        let reason = empty.expect_err("reasoning without an answer must fail the turn");
+        assert!(
+            reason.contains("model returned no usable response"),
+            "{reason}"
+        );
+        wait_for_fixture_idle(port, &selected).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+
         let (reply, completed) = run_fixture_api_turn(
             port,
             &listener,
             &selected,
-            "Second xAI prompt",
+            "Next xAI prompt",
             "rotated-fixture-key",
-            false,
+            FixtureReply::Answer,
         )
         .await?;
         assert_eq!(reply?, "Local fixture reply");
@@ -1434,16 +1455,22 @@ mod tests {
         Ok(())
     }
 
+    enum FixtureReply {
+        Answer,
+        RejectKey,
+        ReasoningOnly,
+    }
+
     async fn run_fixture_api_turn(
         port: &dyn SessionPort,
         listener: &tokio::net::TcpListener,
         session_id: &harw_types::SessionId,
         prompt: &str,
         expected_key: &str,
-        reject: bool,
+        reply: FixtureReply,
     ) -> TestResult<(Result<String, String>, Cursor)> {
         let (request, result) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::try_join!(serve_fixture_reply(listener, expected_key, reject), async {
+            tokio::try_join!(serve_fixture_reply(listener, expected_key, reply), async {
                 let mut frames = send_fixture_turn(port, session_id.clone(), prompt).await?;
                 Ok(read_fixture_turn(&mut *frames).await?)
             })
@@ -1497,7 +1524,7 @@ mod tests {
         let session = port.create(CreateParams::default()).await?.session_id;
         let (request, (reply, _)) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::try_join!(
-                serve_fixture_reply(&listener, "fixture-key", false),
+                serve_fixture_reply(&listener, "fixture-key", FixtureReply::Answer),
                 async {
                     let mut frames = send_fixture_turn(port, session, "Synchronous prompt").await?;
                     Ok(read_fixture_turn(&mut *frames).await?)
@@ -1521,7 +1548,7 @@ mod tests {
             &streaming,
             "Streaming prompt",
             "fixture-key",
-            false,
+            FixtureReply::Answer,
         )
         .await?;
         assert_eq!(reply?, "Local fixture reply");
@@ -1607,7 +1634,7 @@ mod tests {
     async fn serve_fixture_reply(
         listener: &tokio::net::TcpListener,
         expected_key: &str,
-        reject: bool,
+        reply: FixtureReply,
     ) -> TestResult<serde_json::Value> {
         let (socket, _) = listener.accept().await?;
         let mut request = BufReader::new(socket);
@@ -1635,11 +1662,20 @@ mod tests {
         let mut payload = vec![0; length];
         request.read_exact(&mut payload).await?;
         let payload: serde_json::Value = serde_json::from_slice(&payload)?;
-        let (status, content_type, body) = if reject {
+        let (status, content_type, body) = if matches!(reply, FixtureReply::RejectKey) {
             (
                 "401 Unauthorized",
                 "application/json",
                 r#"{"error":{"message":"API key rejected","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+            )
+        } else if matches!(reply, FixtureReply::ReasoningOnly) {
+            (
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Still thinking\"},\"finish_reason\":null}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
             )
         } else if !payload["stream"].as_bool().unwrap_or(false) {
             (
