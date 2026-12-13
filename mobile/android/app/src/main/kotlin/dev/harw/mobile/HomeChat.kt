@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import java.text.Normalizer
 import uniffi.harw_mobile_ffi.MobileProject
+import uniffi.harw_mobile_ffi.UiaProfile
 
 internal const val NoProjectsSupportText =
     "Dieser Host kennt keine Projekte. Die Session bleibt ohne Projekt, der Titel wird aus der Nachricht abgeleitet."
@@ -371,9 +372,29 @@ internal data class NewChatDraft(
     fun targets(localBackend: Boolean): Boolean =
         local == localBackend && (uiaId == null || (local && uiaId.isNotBlank()))
 
-    fun uiaReady(profiles: List<uniffi.harw_mobile_ffi.UiaProfile>?): Boolean =
+    fun uiaReady(profiles: List<UiaProfile>?): Boolean =
         uiaId == null || (local && profiles?.any { it.id == uiaId } == true)
 }
+
+internal data class DraftUiaOption(val id: String, val name: String, val ordinal: Int?, val effective: Boolean)
+
+/** Match the directory's numbering while keeping the explicit ID ahead of project and profile defaults. */
+internal fun draftUiaOptions(
+    profiles: List<UiaProfile>,
+    explicit: String?,
+    inherited: String?,
+    unnamed: String,
+): List<DraftUiaOption> {
+    val names = profiles.map { it.name.ifBlank { unnamed } }
+    val ordinals = personalUiaNameOrdinals(names)
+    return profiles.mapIndexed { index, profile ->
+        DraftUiaOption(profile.id, names[index], ordinals[index], profile.id == (explicit ?: inherited))
+    }
+}
+
+@Composable
+private fun DraftUiaOption.label(): String =
+    ordinal?.let { stringResource(R.string.personal_uia_distinct_saved, name, it) } ?: name
 
 /**
  * Neuer Chat: die normale Unterhaltungsansicht als Entwurf. Oben Lokal|Cloud und Modell, in der Mitte die
@@ -408,7 +429,7 @@ internal fun NewChatScreen(
     val localLabel by rememberLocalModelLabel(0, pendingSelection = draft.model.takeIf { draft.local })
     var refreshUias by remember(draft.draftId) { mutableIntStateOf(0) }
     val agents by key(draft.draftId, draft.projectKey, draft.uiaId, targetState.generation, refreshUias) {
-        produceState<Pair<List<uniffi.harw_mobile_ffi.UiaProfile>, String?>?>(null) {
+        produceState<Pair<List<UiaProfile>, String?>?>(null) {
             if (draft.local) value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching {
                     uniffi.harw_mobile_ffi.UiaStore(context.filesDir.path).use { store ->
@@ -419,7 +440,7 @@ internal fun NewChatScreen(
                         }
                         profiles to inherited
                     }
-                }.getOrElse { emptyList<uniffi.harw_mobile_ffi.UiaProfile>() to null }
+                }.getOrElse { emptyList<UiaProfile>() to null }
             }
         }
     }
@@ -449,13 +470,16 @@ internal fun NewChatScreen(
                     enabled = !busy,
                     label = { Text(localLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 )
-                val selectedAgent = agents?.first?.firstOrNull { it.id == (draft.uiaId ?: agents?.second) }
                 val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
+                val options = remember(agents, draft.uiaId, unnamed) {
+                    draftUiaOptions(agents?.first.orEmpty(), draft.uiaId, agents?.second, unnamed)
+                }
+                val selectedAgent = options.firstOrNull { it.effective }
                 Box {
                     AssistChip(
                         onClick = { agentsOpen = true },
                         enabled = !busy && (missingUia || agents?.first?.isNotEmpty() == true),
-                        label = { Text(selectedAgent?.displayName(unnamed)?.let { "UIA · $it" } ?: "UIA") },
+                        label = { Text(selectedAgent?.label()?.let { "UIA · $it" } ?: "UIA") },
                     )
                     DropdownMenu(expanded = agentsOpen && draft.local, onDismissRequest = { agentsOpen = false }) {
                         if (missingUia) {
@@ -464,12 +488,17 @@ internal fun NewChatScreen(
                                 refreshUias++
                             })
                         }
-                        DropdownMenuItem(text = { Text("Projekt-/Profil-Standard") }, onClick = {
+                        DropdownMenuItem(text = {
+                            Text(if (draft.uiaId == null) "✓ Projekt-/Profil-Standard" else "Projekt-/Profil-Standard")
+                        }, onClick = {
                             onUia(null)
                             agentsOpen = false
                         })
-                        agents?.first.orEmpty().forEach { agent ->
-                            DropdownMenuItem(text = { Text(agent.displayName(unnamed)) }, onClick = {
+                        options.forEach { agent ->
+                            DropdownMenuItem(text = {
+                                val label = agent.label()
+                                Text(if (agent.id == draft.uiaId) "✓ $label" else label)
+                            }, onClick = {
                                 onUia(agent.id)
                                 agentsOpen = false
                             })

@@ -231,6 +231,20 @@ class HomeNavigationTest {
     }
 
     @Test
+    fun draftLabelsKeepTheExactChoiceWhenOtherDefinitionsShareItsName() {
+        val profiles = listOf(
+            UiaProfile("active", "Ari", true),
+            UiaProfile("other", "Zoe", false),
+            UiaProfile("chosen", "Ari", false),
+        )
+        val options = draftUiaOptions(profiles, "chosen", "active", "Unnamed")
+        assertEquals(listOf(1, null, 2), options.map { it.ordinal })
+        assertEquals(DraftUiaOption("chosen", "Ari", 2, true), options.single { it.effective })
+        assertEquals("other", draftUiaOptions(profiles, null, "other", "Unnamed").single { it.effective }.id)
+        assertFalse(draftUiaOptions(profiles, "deleted", "active", "Unnamed").any { it.effective })
+    }
+
+    @Test
     fun localUiaNamePresentationUsesTheNativeProjection() {
         val row = UiaProfile(id = "local-definition", name = "Ari 👩‍💻", active = true)
         assertEquals("Ari 👩‍💻", row.displayName("Unnamed"))
