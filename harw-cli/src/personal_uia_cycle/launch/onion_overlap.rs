@@ -120,7 +120,7 @@ impl LiveHost {
         pins.pin_identity(&phone.identity)?;
         let verifier: Arc<dyn NodeVerifier> = Arc::new(TranscriptWrappedVerifier::new(pins));
         let mut config = RemoteServeConfig::new(&profile.join(STATE_DIR_NAME), home, profile);
-        let peer_file = fs::read(remote.join(crate::session_listener::PEERS_FILE))?;
+        let peer_file = tokio::fs::read(remote.join(crate::session_listener::PEERS_FILE)).await?;
         config.peer_pins_digest = Some(*blake3::hash(&peer_file).as_bytes());
         let ingress = open_host(&config, &node, &verifier).await?;
         let intake = Arc::new(Mutex::new(Some(ingress.intake())));

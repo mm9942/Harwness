@@ -54,7 +54,7 @@ tower-service = "0.3"
 # Client tests run against the real host through the real server transport.
 harw-session-host = { path = "../harw-session-host" }
 tempfile = { workspace = true }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "net", "macros", "io-util", "test-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "net", "macros", "io-util", "test-util", "fs"] }
 
 [lints]
 workspace = true

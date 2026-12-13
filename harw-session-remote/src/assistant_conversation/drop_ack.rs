@@ -298,7 +298,9 @@ impl AssistantPresentationPort for Reader {
             if request.instance != self.instance || request.config_revision != NonZeroU64::MIN {
                 return Err(PortError::NotFound);
             }
-            let bytes = std::fs::read(&self.receipt).map_err(|_| PortError::NotFound)?;
+            let bytes = tokio::fs::read(&self.receipt)
+                .await
+                .map_err(|_| PortError::NotFound)?;
             let stored: StoredReceipt =
                 serde_json::from_slice(&bytes).map_err(|_| PortError::NotFound)?;
             let history_matches = if request.instance == stored.instance {
@@ -622,7 +624,7 @@ async fn exercise() -> TestResult {
     assert_eq!(endpoint.submit_calls.load(Ordering::SeqCst), 1);
     drop(conversation);
 
-    let durable = std::fs::read(&endpoint.receipt)?;
+    let durable = tokio::fs::read(&endpoint.receipt).await?;
     let stored: StoredReceipt = serde_json::from_slice(&durable)?;
     let persisted_checkpoint: serde_json::Value = serde_json::from_slice(&checkpoint)?;
     assert_eq!(
@@ -688,6 +690,6 @@ async fn exercise() -> TestResult {
         1,
         "no automatic resubmit"
     );
-    assert_eq!(std::fs::read(&endpoint.receipt)?, durable);
+    assert_eq!(tokio::fs::read(&endpoint.receipt).await?, durable);
     Ok(())
 }
