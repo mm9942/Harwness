@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import android.content.ContentResolver
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,25 +59,8 @@ internal fun PersonalUiaWorkExport(
             started = true
             notice = null
             try {
-                val document = connection.exportPersonalUiaWorkReference(ticket.source, ticket.entry)
-                if (document != null) {
-                    try {
-                        if (!current()) return@repeatOnLifecycle
-                        val written = withContext(Dispatchers.IO) {
-                            ensureActive()
-                            if (!connection.personalUiaWorkExportCurrent(ticket.source, ticket.entry)) return@withContext false
-                            requireNotNull(resolver.openOutputStream(destination, "wt")).use { stream ->
-                                ensureActive()
-                                if (!connection.personalUiaWorkExportCurrent(ticket.source, ticket.entry)) return@withContext false
-                                stream.write(document)
-                            }
-                            true
-                        }
-                        if (current() && written) notice = R.string.personal_uia_work_export_done
-                    } finally {
-                        document.fill(0)
-                    }
-                } else if (current()) notice = R.string.personal_uia_work_export_failed
+                val outcome = exportWorkReference(connection, resolver, ticket, destination, ::current)
+                if (outcome != null && current()) notice = outcome
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -95,4 +79,40 @@ internal fun PersonalUiaWorkExport(
         }) { Text(stringResource(R.string.personal_uia_work_export)) }
     }
     notice?.let { Text(stringResource(it)) }
+}
+
+private suspend fun exportWorkReference(
+    connection: HarwConnection,
+    resolver: ContentResolver,
+    ticket: WorkExportTicket,
+    destination: Uri,
+    current: () -> Boolean,
+): Int? {
+    val document = connection.exportPersonalUiaWorkReference(ticket.source, ticket.entry)
+        ?: return R.string.personal_uia_work_export_failed
+    try {
+        if (!current()) return null
+        val written = writeWorkReference(resolver, destination, document) {
+            connection.personalUiaWorkExportCurrent(ticket.source, ticket.entry)
+        }
+        return R.string.personal_uia_work_export_done.takeIf { written }
+    } finally {
+        document.fill(0)
+    }
+}
+
+private suspend fun writeWorkReference(
+    resolver: ContentResolver,
+    destination: Uri,
+    document: ByteArray,
+    current: () -> Boolean,
+): Boolean = withContext(Dispatchers.IO) {
+    ensureActive()
+    if (!current()) return@withContext false
+    requireNotNull(resolver.openOutputStream(destination, "wt")).use { stream ->
+        ensureActive()
+        if (!current()) return@withContext false
+        stream.write(document)
+    }
+    true
 }

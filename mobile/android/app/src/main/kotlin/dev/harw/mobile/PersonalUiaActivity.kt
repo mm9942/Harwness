@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import android.content.ContentResolver
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -79,27 +80,7 @@ internal fun PersonalUiaActivityPanel(
             status = null
             failed = false
             try {
-                if (pending.document == null) {
-                    val result = connection.readSavedPersonalUiaActivity(pending.source, pending.entry, pending.reauthorize)
-                    if (current()) status = result
-                } else {
-                    val visit = connection.reopenPersonalUiaVisit(pending.source, pending.entry, activityOnly = true)
-                    if (visit != null) {
-                        try {
-                            val document = withContext(Dispatchers.IO) {
-                                requireNotNull(resolver.openInputStream(pending.document)).use(::readPersonalUiaSelection)
-                            }
-                            val reference = try { visit.importActivity(document) } finally { document.fill(0) }
-                            val result = reference?.let { visit.activity(it) }
-                            if (current() && result != null) {
-                                connection.rememberPersonalUiaActivity(pending.source, pending.entry, reference)
-                                status = result
-                            }
-                        } finally {
-                            visit.retire()
-                        }
-                    }
-                }
+                readActivity(connection, resolver, pending, ::current) { status = it }
                 if (current() && status == null) failed = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -126,8 +107,6 @@ internal fun PersonalUiaActivityPanel(
                 read = ActivityRead(source, entry)
             }
         }) { Text(stringResource(R.string.personal_uia_activity_check)) }
-    }
-    if (entry.activity != null) {
         OutlinedButton(enabled = available, onClick = {
             if (source != null && connection.personalUiaActivityCurrent(source, entry)) {
                 onProtectActivity()
@@ -137,25 +116,62 @@ internal fun PersonalUiaActivityPanel(
     }
     if (read != null) Text(stringResource(R.string.personal_uia_activity_checking))
     if (failed) Text(stringResource(R.string.personal_uia_activity_failed_read))
-    status?.let { observed ->
-        val label = when (observed.state) {
-            MobilePersonalUiaActivityState.PENDING -> R.string.personal_uia_activity_pending
-            MobilePersonalUiaActivityState.READY -> R.string.personal_uia_activity_ready
-            MobilePersonalUiaActivityState.RUNNING -> R.string.personal_uia_activity_running
-            MobilePersonalUiaActivityState.OUTCOME_UNKNOWN -> R.string.personal_uia_activity_outcome_unknown
-            MobilePersonalUiaActivityState.BLOCKED -> R.string.personal_uia_activity_blocked
-            MobilePersonalUiaActivityState.COMPLETED -> R.string.personal_uia_activity_completed
-            MobilePersonalUiaActivityState.FAILED -> R.string.personal_uia_activity_failed
-            MobilePersonalUiaActivityState.TIMED_OUT -> R.string.personal_uia_activity_timed_out
-            MobilePersonalUiaActivityState.CANCELLED -> R.string.personal_uia_activity_cancelled
+    status?.let { ActivityStatusText(it) }
+}
+
+private suspend fun readActivity(
+    connection: HarwConnection,
+    resolver: ContentResolver,
+    pending: ActivityRead,
+    current: () -> Boolean,
+    onStatus: (MobilePersonalUiaActivityStatus?) -> Unit,
+) {
+    val uri = pending.document
+    if (uri == null) {
+        val result = connection.readSavedPersonalUiaActivity(pending.source, pending.entry, pending.reauthorize)
+        if (current()) onStatus(result)
+        return
+    }
+
+    val visit = connection.reopenPersonalUiaVisit(pending.source, pending.entry, activityOnly = true) ?: return
+    try {
+        val document = withContext(Dispatchers.IO) {
+            requireNotNull(resolver.openInputStream(uri)).use(::readPersonalUiaSelection)
         }
-        Text(stringResource(label))
-        Text(stringResource(R.string.personal_uia_activity_updated, observed.updatedAt))
-        observed.verifiedCriteria?.let { count ->
-            Text(stringResource(R.string.personal_uia_activity_verified_criteria, count.toLong()))
-            if (observed.requiresOwnerAcceptance) {
-                Text(stringResource(R.string.personal_uia_activity_owner_acceptance))
-            }
+        val reference = try {
+            visit.importActivity(document)
+        } finally {
+            document.fill(0)
+        }
+        val result = reference?.let { visit.activity(it) }
+        if (current() && result != null) {
+            connection.rememberPersonalUiaActivity(pending.source, pending.entry, reference)
+            onStatus(result)
+        }
+    } finally {
+        visit.retire()
+    }
+}
+
+@Composable
+private fun ActivityStatusText(observed: MobilePersonalUiaActivityStatus) {
+    val label = when (observed.state) {
+        MobilePersonalUiaActivityState.PENDING -> R.string.personal_uia_activity_pending
+        MobilePersonalUiaActivityState.READY -> R.string.personal_uia_activity_ready
+        MobilePersonalUiaActivityState.RUNNING -> R.string.personal_uia_activity_running
+        MobilePersonalUiaActivityState.OUTCOME_UNKNOWN -> R.string.personal_uia_activity_outcome_unknown
+        MobilePersonalUiaActivityState.BLOCKED -> R.string.personal_uia_activity_blocked
+        MobilePersonalUiaActivityState.COMPLETED -> R.string.personal_uia_activity_completed
+        MobilePersonalUiaActivityState.FAILED -> R.string.personal_uia_activity_failed
+        MobilePersonalUiaActivityState.TIMED_OUT -> R.string.personal_uia_activity_timed_out
+        MobilePersonalUiaActivityState.CANCELLED -> R.string.personal_uia_activity_cancelled
+    }
+    Text(stringResource(label))
+    Text(stringResource(R.string.personal_uia_activity_updated, observed.updatedAt))
+    observed.verifiedCriteria?.let { count ->
+        Text(stringResource(R.string.personal_uia_activity_verified_criteria, count.toLong()))
+        if (observed.requiresOwnerAcceptance) {
+            Text(stringResource(R.string.personal_uia_activity_owner_acceptance))
         }
     }
 }
