@@ -37,7 +37,10 @@ import androidx.lifecycle.repeatOnLifecycle
 import java.io.InputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
@@ -139,7 +142,9 @@ private class PersonalUiaSend(
     val receipt: PersonalUiaReceiptEntry,
 )
 
-private class PersonalUiaStatusRead(val source: PersonalUiaSource, val receipt: PersonalUiaReceiptEntry)
+private class PersonalUiaStatusRead(val source: PersonalUiaSource, val receipt: PersonalUiaReceiptEntry) {
+    var check: Job? = null
+}
 
 internal fun personalUiaReceiptNotice(status: MobilePersonalUiaReceiptStatus, canExportWork: Boolean): Int = when (status) {
     MobilePersonalUiaReceiptStatus.UNKNOWN -> R.string.personal_uia_receipt_unknown
@@ -292,13 +297,16 @@ private fun PersonalUiaVisitLifecycle(
     DisposableEffect(lifecycle, source, selected) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE && state.selection.access === selected) {
+                // Receipt lookup owns a separate reader. Cancel it before
+                // releasing a history slot, even if composition is suspended.
+                state.selection.receiptRead?.check?.cancel()
+                state.selection.receiptRead = null
                 selected?.retire()
                 state.selection.access = null
                 state.conversation.historyRead = null
                 state.conversation.history = null
                 state.conversation.send?.let { discardUnstarted(connection, it) }
                 state.conversation.send = null
-                state.selection.receiptRead = null
                 state.selection.receiptNotice = null
                 state.conversation.submitStatus = null
                 state.selection.unavailable = false
@@ -479,7 +487,12 @@ private fun PersonalUiaReceiptEffect(
             lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaSourceCurrent(pending.source)
         try {
             if (!current()) return@LaunchedEffect
-            val status = connection.readPersonalUiaReceipt(pending.source, pending.receipt)
+            pending.check = coroutineContext[Job]
+            // UniFFI frees the Rust future in finally. Let cancellation on
+            // the main thread reach that cleanup without waiting for a frame.
+            val status = withContext(Dispatchers.Main.immediate) {
+                connection.readPersonalUiaReceipt(pending.source, pending.receipt)
+            }
             if (current() && status != null) {
                 state.selection.receiptNotice = personalUiaReceiptNotice(status, pending.receipt.handle.hasOwnerWorkReference())
                 state.conversation.submitStatus = null
@@ -495,6 +508,7 @@ private fun PersonalUiaReceiptEffect(
                 if (!pending.receipt.handle.isRecoverable()) connection.forgetPersonalUiaReceipt(pending.receipt)
             }
         } finally {
+            pending.check = null
             if (state.selection.receiptRead === pending) state.selection.receiptRead = null
         }
     }

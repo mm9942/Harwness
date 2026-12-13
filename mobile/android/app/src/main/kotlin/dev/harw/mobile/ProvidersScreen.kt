@@ -67,6 +67,19 @@ internal data class RouteValidation(
         if (persisted && result.outcome == ValidationOutcome.VALID) result.models else emptyList()
 }
 
+// Reordering a provider's catalog does not activate its new first model.
+// Show the saved profile choice until the owner explicitly activates another.
+internal data class ProviderOverview(
+    val routes: List<ProviderRoute> = emptyList(),
+    val activeProvider: String? = null,
+    val activeModel: String? = null,
+) {
+    fun activeLabel(route: ProviderRoute): String? {
+        if (route.id != activeProvider || activeModel.isNullOrBlank()) return null
+        return if (activeModel == route.defaultModel) "Aktiv" else "Im Profil aktiv · $activeModel"
+    }
+}
+
 internal enum class ProviderCredentialAction { Enter, Replace }
 
 internal fun providerCredentialAction(hasSecret: Boolean, imported: Boolean): ProviderCredentialAction? = when {
@@ -119,7 +132,8 @@ internal fun ProvidersScreen(
     var presetId by remember { mutableStateOf<String?>(null) }
     var modelQuery by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    var routes by remember { mutableStateOf<List<ProviderRoute>>(emptyList()) }
+    var overview by remember { mutableStateOf(ProviderOverview()) }
+    val routes = overview.routes
     var busy by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<RouteValidation?>(null) }
@@ -135,7 +149,11 @@ internal fun ProvidersScreen(
 
     suspend fun reloadRoutes() {
         try {
-            routes = withContext(Dispatchers.IO) { store.routes() }
+            overview = withContext(Dispatchers.IO) {
+                val catalog = store.routes()
+                val profile = store.homeInfo()
+                ProviderOverview(catalog, profile.activeProvider, profile.activeModel)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -242,8 +260,9 @@ internal fun ProvidersScreen(
                         if (keyMissing) {
                             Text("Schlüssel fehlt", color = MaterialTheme.colorScheme.error)
                         }
-                        if (route.active) {
-                            Text("Aktiv", color = MaterialTheme.colorScheme.primary)
+                        val activeLabel = overview.activeLabel(route)
+                        if (activeLabel != null) {
+                            Text(activeLabel, color = MaterialTheme.colorScheme.primary)
                         } else if (route.hasSecret) {
                             Text("Schlüssel gespeichert", style = MaterialTheme.typography.labelMedium)
                         }
