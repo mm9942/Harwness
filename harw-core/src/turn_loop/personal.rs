@@ -29,6 +29,7 @@ pub(super) struct PersonalTurn {
     purpose: PersonalTurnPurpose,
     pub(super) message_id: Option<ItemId>,
     pub(super) recall: Option<Fragment>,
+    pub(super) persona: Option<Fragment>,
 }
 
 impl PersonalTurn {
@@ -41,6 +42,7 @@ impl PersonalTurn {
             purpose,
             message_id: None,
             recall: None,
+            persona: None,
         };
         selected.check_session(session)?;
         Ok(selected)

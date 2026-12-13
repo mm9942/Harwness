@@ -287,6 +287,17 @@ pub(super) async fn assemble_round_request(
             }
             fragments.push(recall.clone());
         }
+        if let Some(persona) = personal.persona.as_ref() {
+            if !session
+                .activation()
+                .is_context_enabled(persona.label.as_str())
+            {
+                return Err(CoreError::TurnRejected(
+                    "personal persona context is disabled".to_owned(),
+                ));
+            }
+            fragments.push(persona.clone());
+        }
         retrieval::Gathered {
             fragments,
             revisions: retrieval::ContextRevisions::default(),
@@ -467,6 +478,16 @@ pub(super) async fn assemble_round_request(
         {
             return Err(CoreError::TurnRejected(
                 "personal recall did not fit the admitted context".to_owned(),
+            ));
+        }
+        if personal.persona.is_some()
+            && (!labels
+                .iter()
+                .any(|label| label == TurnControl::PERSONAL_PERSONA_SECTION)
+                || assembled.request.data_block.is_none())
+        {
+            return Err(CoreError::TurnRejected(
+                "personal persona did not fit the admitted data context".to_owned(),
             ));
         }
     }

@@ -304,6 +304,17 @@ pub mod codes {
         "create `missing.md` next to `definition.toml`, or point `instructions_file` at an existing relative file such as `system.md`"
     );
 
+    code!(
+        SCHEMA_PERSONA,
+        "HARW-SCHEMA-008",
+        Schema,
+        Error,
+        "unsupported persona declaration",
+        "only a user-interface definition can declare typed top-level persona metadata",
+        "[patch.persona]\nreplace = {}",
+        "declare `[persona.identity]` directly in the owner UIA definition",
+    );
+
     // ── RESOLVE ────────────────────────────────────────────────────────
     code!(
         RESOLVE_MISSING_BASE,
@@ -734,6 +745,7 @@ pub const CATALOG: &[DiagnosticCode] = &[
     codes::SCHEMA_ALIAS_CONFLICT,
     codes::SCHEMA_EMPTY_SPECIALIZATION,
     codes::SCHEMA_INSTRUCTIONS,
+    codes::SCHEMA_PERSONA,
     codes::RESOLVE_MISSING_BASE,
     codes::RESOLVE_MISSING_MIXIN,
     codes::RESOLVE_CYCLE,
@@ -922,6 +934,9 @@ impl Diagnostic {
             }
             DslError::IllegalRoleForMixin { location, .. } => {
                 (&codes::ROLE_MIXIN, location.field_path.clone())
+            }
+            DslError::InvalidPersona { location, .. } => {
+                (&codes::SCHEMA_PERSONA, location.field_path.clone())
             }
             DslError::InvalidSkill { location, .. } => {
                 (&codes::SKILL_INVALID, location.field_path.clone())
@@ -1283,11 +1298,22 @@ pub fn parse_source(file: &SourceFile) -> Result<crate::raw::RawAgentDefinition,
                 .into(),
         );
     }
-    toml::from_str::<crate::raw::RawAgentDefinition>(&file.text).map_err(|error| {
-        Diagnostic::new(&codes::PARSE_STRUCTURE, error.message().to_owned())
-            .with_span(span_of(&error))
-            .into()
-    })
+    let raw = toml::from_str::<crate::raw::RawAgentDefinition>(&file.text).map_err(|error| {
+        Diagnostics::from(
+            Diagnostic::new(&codes::PARSE_STRUCTURE, error.message().to_owned())
+                .with_span(span_of(&error)),
+        )
+    })?;
+    raw.validate_persona_source().map_err(|error| {
+        let index = SourceIndex::new(std::slice::from_ref(file), None);
+        let diagnostic = Diagnostic::from_dsl_error(&error);
+        let span = diagnostic
+            .path
+            .as_deref()
+            .and_then(|path| index.span_for(path));
+        Diagnostics::from(diagnostic.with_span(span))
+    })?;
+    Ok(raw)
 }
 
 #[cfg(test)]

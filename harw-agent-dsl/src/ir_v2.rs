@@ -42,9 +42,14 @@ use crate::context_program::SectionStrength;
 use crate::diagnostics::Diagnostic;
 use crate::ids::{DefinitionId, Version};
 use crate::roles::AgentRoleId;
+use crate::persona::PersonaDefinition;
 
 /// Schema label of [`AgentIr`].
 pub const AGENT_IR_SCHEMA: &str = "harwness.agent-ir/v2";
+
+/// Runner capability for artifacts that contain typed persona metadata.
+/// Legacy definitions do not require this extension.
+pub const PERSONA_IR_CAPABILITY: &str = "agent-ir-persona-v1";
 
 /// Domain tag of the v7 snapshot hash.
 pub const AGENT_IR_SNAPSHOT_DOMAIN: &str = "harwness.agent-ir.snapshot/v7";
@@ -1167,6 +1172,9 @@ pub struct AgentIr {
     pub name: Option<String>,
     /// Description.
     pub description: Option<String>,
+    /// Typed persona metadata. Absent metadata contributes no canonical bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<PersonaDefinition>,
     /// Authoritative role.
     pub role: AgentRoleId,
     /// Non-empty specialization.
@@ -1275,9 +1283,15 @@ impl AgentIr {
     /// computation (same domain, same digest).
     #[must_use]
     pub fn verify_snapshot(&self) -> bool {
-        self.snapshot
+        self.has_valid_persona_role() && self.snapshot
             .as_ref()
             .is_some_and(|snapshot| *snapshot == self.compute_snapshot())
+    }
+
+    /// The role and persona must also agree at trust boundaries that decode an IR.
+    #[must_use]
+    pub fn has_valid_persona_role(&self) -> bool {
+        self.persona.is_none() || self.role == AgentRoleId::UserInterface
     }
 
     /// The skill names, resolution order.

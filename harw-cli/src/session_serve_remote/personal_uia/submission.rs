@@ -3,7 +3,10 @@ use std::{num::NonZeroU64, path::Path, sync::Arc};
 use harw_core::{cancel::CancelToken, turn_loop::PersonalTurnPurpose};
 use harw_local_host::{
     build_personal_uia_composer,
-    personal_uia::{PersonalForegroundMessage, compose_personal_message_with_horizon_and_recall},
+    personal_uia::{
+        PersonalForegroundDisclosure, PersonalForegroundMessage,
+        compose_personal_message_with_horizon_and_disclosure,
+    },
 };
 use harw_node_listener::PersonalUiaSubmitPort;
 use harw_protocol::{
@@ -108,6 +111,14 @@ impl PersonalUiaSubmitPort for Submission {
                 &admission,
                 &message,
             )?;
+            let persona = crate::personal_uia_recall::for_persona(
+                &self.recall_directory,
+                &self.record,
+                &composer,
+                &connection,
+                &admission,
+                &message,
+            )?;
             // End all borrows of the non-Sync composer before blocking I/O.
             let recall = match recall {
                 Some(input) => Some(
@@ -117,14 +128,19 @@ impl PersonalUiaSubmitPort for Submission {
                 ),
                 None => None,
             };
-            let result = compose_personal_message_with_horizon_and_recall(
+            let persona = match persona {
+                Some(input) => Some(tokio::task::spawn_blocking(move || input.open_persona())
+                    .await.map_err(|_| PortError::Denied("personal persona disclosure unavailable".into()))??),
+                None => None,
+            };
+            let result = compose_personal_message_with_horizon_and_disclosure(
                 &mut composer,
                 Arc::clone(&connection),
                 horizon,
                 message,
                 HISTORY_BYTES,
                 CancelToken::new(),
-                recall,
+                PersonalForegroundDisclosure { recall, persona },
             )
             .await;
             let catalog = Arc::clone(&self.catalog);

@@ -61,8 +61,9 @@ pub mod uia_worker_routing;
 mod test_support;
 
 pub use approval::ApprovalChain;
-pub use assembly::personal_recall;
+pub use assembly::{personal_persona, personal_recall};
 pub use assembly::{
+    PersonalContextDisclosure,
     PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
     PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder,
     RuntimeNarrowing, RuntimeStores, SessionLifecycleHook, TurnLimits, default_approval_mode,

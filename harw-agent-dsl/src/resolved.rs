@@ -17,6 +17,7 @@ use time::OffsetDateTime;
 use crate::authority::AuthorityCeiling;
 use crate::ids::{DefinitionId, Version};
 use crate::roles::AgentRoleId;
+use crate::persona::PersonaDefinition;
 
 /// Vollständig aufgelöste Agentendefinition (§17 Compiler-Ergebnis).
 ///
@@ -81,11 +82,33 @@ pub struct ResolvedAgentDefinition {
     /// Auditpfad der Auflösung.
     pub trace: ResolutionTrace,
 
+    /// Persona declared on this definition, never imported from a base or mixin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<PersonaDefinition>,
+
     /// Nicht-autoritative konfigurierbare Tabellen (z. B. `[work]`, `[context]`).
     pub config: toml::Table,
 }
 
 impl ResolvedAgentDefinition {
+    pub(crate) fn validate_persona(&self) -> Result<(), crate::error::DslError> {
+        if crate::raw::has_untyped_persona(&self.config) {
+            return Err(crate::raw::persona_error(
+                &self.id,
+                "persona",
+                "untyped persona is unsupported",
+            ));
+        }
+        if self.persona.is_some() && self.role != AgentRoleId::UserInterface {
+            return Err(crate::raw::persona_error(
+                &self.id,
+                "persona",
+                "only a user-interface agent can carry persona",
+            ));
+        }
+        Ok(())
+    }
+
     /// Die aufgelösten Skills dieser Definition (Vereinigung über
     /// `extends`/Mixins/Schichten, siehe [`crate::skills`]).
     ///

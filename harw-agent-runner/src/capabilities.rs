@@ -21,7 +21,7 @@
 use serde::Serialize;
 
 use harw_agent_artifact::{FORMAT_VERSION, TRANSPORT_MANIFEST_VERSION};
-use harw_agent_dsl::AGENT_IR_SCHEMA;
+use harw_agent_dsl::{AGENT_IR_SCHEMA, ir_v2::PERSONA_IR_CAPABILITY};
 use harw_job_runtime::{HostReport, SandboxReport};
 
 /// Schema label of the capabilities answer (mirrors
@@ -147,7 +147,10 @@ fn capabilities() -> Capabilities {
         artifact_formats: vec![FORMAT_VERSION],
         ir_schema: AGENT_IR_SCHEMA,
         interfaces: compiled_interfaces(),
-        features: compiled_features(),
+        features: compiled_features()
+            .into_iter()
+            .chain([PERSONA_IR_CAPABILITY])
+            .collect(),
         child_protocol: Some(CHILD_PROTOCOL),
         transport_manifest_versions: [TRANSPORT_MANIFEST_VERSION],
         transport_profiles: harw_runtime::deployment::compiled_transport_profiles()

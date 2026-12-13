@@ -1671,6 +1671,7 @@ forbidden = [{forbidden}]
         specialization: raw.specialization,
         name: raw.name,
         description: raw.description,
+        persona: None,
         authority: harw_agent_dsl::authority::AuthorityCeiling::default(),
         trace: harw_agent_dsl::resolved::ResolutionTrace { steps: Vec::new() },
         config: raw.tables,

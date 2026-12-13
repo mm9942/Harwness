@@ -124,8 +124,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 mod personal_uia;
 use personal_uia::PersonalAssemblySelection;
+pub use personal_uia::persona as personal_persona;
 pub use personal_uia::recall as personal_recall;
 pub use personal_uia::{
+    PersonalContextDisclosure,
     PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
     PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer,
 };

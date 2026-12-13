@@ -250,6 +250,12 @@ impl TurnControl {
     /// Maximum bytes in one personal fact before context admission.
     pub const MAX_PERSONAL_RECALL_BYTES: usize = 4096;
 
+    /// Separate data section for an explicitly disclosed persona projection.
+    pub const PERSONAL_PERSONA_SECTION: &'static str = "personal.persona";
+
+    /// Maximum bytes for all disclosed persona fields together.
+    pub const MAX_PERSONAL_PERSONA_BYTES: usize = 4096;
+
     pub(super) fn rewind_media(&self) -> Option<Arc<RewindMediaCheck>> {
         self.rewind_media.clone()
     }
@@ -379,6 +385,33 @@ impl TurnControl {
             ));
         }
         personal.recall = Some(fragment);
+        Ok(self)
+    }
+
+    /// Attach the exact Data fragment already authorized by the personal
+    /// coordinator. The caller must enforce separate disclosure consent before
+    /// assembly, at HTTP dispatch and before delivering the response.
+    ///
+    /// # Errors
+    /// Rejects unbound, duplicate or invalid persona fragments.
+    pub fn with_personal_persona(mut self, fragment: harw_context::Fragment) -> CoreResult<Self> {
+        let personal = self.personal_turn.as_mut().ok_or_else(|| {
+            CoreError::TurnRejected("persona context requires a personal turn".to_owned())
+        })?;
+        if personal.message_id.is_none()
+            || personal.persona.is_some()
+            || fragment.label.as_str() != Self::PERSONAL_PERSONA_SECTION
+            || fragment.section.as_str() != Self::PERSONAL_PERSONA_SECTION
+            || fragment.trust != harw_context::TrustClass::Data
+            || fragment.body.is_empty()
+            || fragment.body.len() > Self::MAX_PERSONAL_PERSONA_BYTES
+            || fragment.digest != harw_types::ContentDigest::of(fragment.body.as_bytes())
+        {
+            return Err(CoreError::TurnRejected(
+                "invalid personal persona fragment".to_owned(),
+            ));
+        }
+        personal.persona = Some(fragment);
         Ok(self)
     }
 

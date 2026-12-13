@@ -1,0 +1,227 @@
+//! Extends the real Client Onion submission fixture with local Owner consent.
+
+use std::io::Write as _;
+
+use clap::Parser as _;
+
+use super::*;
+
+const PERSONA_NAME: &str = "fixture persona name";
+const PERSONA_BODY: &str = "fixture persona self description";
+const PERSONA_STYLE: &str = "fixture persona delivery style";
+const EXCLUDED_DESCRIPTION: &str = "generic private job description";
+const PERSONA_REQUEST: &str = "/persona How would you describe yourself?";
+
+pub(super) fn write_projection(profile: &Path) -> TestResult {
+    let mut definition = fs::OpenOptions::new()
+        .append(true)
+        .open(profile.join("agents/fixture-uia/definition.toml"))?;
+    writeln!(
+        definition,
+        "name = {PERSONA_NAME:?}\ndescription = {EXCLUDED_DESCRIPTION:?}\n\n[persona.identity]\nself_description = {PERSONA_BODY:?}\n\n[persona.personality]\ncommunication_style = {PERSONA_STYLE:?}"
+    )?;
+    Ok(())
+}
+
+/// The CLI's real local coordinator lookup uses an isolated AuthHub UDS.
+/// The test server serves a public key only and cannot authorize a turn.
+fn owner_socket(home: &Path, gateway: &TestNode) -> TestResult<AbortModelOnDrop> {
+    let socket = home.join("fixture-auth.sock");
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    let expected = format!(
+        "/v1/keys/{}/{}/public",
+        crate::session_listener::NODE_IDENTITY_NAMESPACE,
+        gateway.id
+    );
+    let public = Bytes::from(gateway.identity.public_key.clone());
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let expected = expected.clone();
+            let public = public.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |request: Request<Incoming>| {
+                    let authorized =
+                        request.method() == http::Method::GET && request.uri().path() == expected;
+                    let body = if authorized {
+                        public.clone()
+                    } else {
+                        Bytes::new()
+                    };
+                    async move {
+                        Response::builder()
+                            .status(if authorized { 200 } else { 404 })
+                            .header("content-type", "application/octet-stream")
+                            .body(Full::new(body))
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "[session_listener]\nenabled = true\nonion = true\nonion_only = true\nnode_id = {:?}\n\n[infrastructure]\nauth_socket = {:?}\n",
+            gateway.id.as_str(),
+            socket.to_str().ok_or("test socket path is not UTF-8")?,
+        ),
+    )?;
+    Ok(AbortModelOnDrop(task))
+}
+
+async fn owner_cli(home: &Path, device: &NodeId, action: &[&str]) -> TestResult<Value> {
+    let args = [
+        "harw",
+        "--home",
+        home.to_str().ok_or("test home path is not UTF-8")?,
+        "uia",
+        "persona",
+        "--device",
+        device.as_str(),
+    ];
+    let cli = crate::cli::Cli::try_parse_from(args.into_iter().chain(action.iter().copied()))?;
+    let Some(crate::cli::Command::Uia {
+        action: crate::cli::UiaAction::Persona(args),
+    }) = cli.command
+    else {
+        return Err("test command did not resolve to owner Persona consent".into());
+    };
+    Ok(tokio::task::spawn_blocking(move || {
+        crate::personal_uia_memory::run_persona_json(&cli.global, args)
+    })
+    .await??)
+}
+
+pub(super) struct AdmissionFixture<'a> {
+    pub(super) root: &'a Path,
+    pub(super) gateway: &'a TestNode,
+    pub(super) owner_device: &'a NodeId,
+    pub(super) instance: &'a AssistantInstanceRef,
+    pub(super) revision: NonZeroU64,
+    pub(super) authorized: &'a mut AssistantConversationConnection,
+    pub(super) other_device: &'a mut AssistantConversationConnection,
+    pub(super) requests: &'a mut mpsc::Receiver<Value>,
+    pub(super) cancel: &'a ConnectCancellation,
+}
+
+pub(super) async fn exercise_admission(fixture: AdmissionFixture<'_>) -> TestResult {
+    let AdmissionFixture {
+        root,
+        gateway,
+        owner_device,
+        instance,
+        revision,
+        authorized,
+        other_device,
+        requests,
+        cancel,
+    } = fixture;
+    let home = root.join("home");
+    let _socket = owner_socket(&home, gateway)?;
+    let deadline = Timestamp::now()
+        .checked_add(SignedDuration::from_secs(300))?
+        .to_string();
+    assert!(
+        owner_cli(&home, owner_device, &["grant", "--expires-at", &deadline])
+            .await
+            .is_err()
+    );
+    let preview = owner_cli(
+        &home,
+        owner_device,
+        &[
+            "grant",
+            "--expires-at",
+            &deadline,
+            "--allow-canonical-readership",
+        ],
+    )
+    .await?;
+    assert_eq!(
+        preview["projection"],
+        json!({
+            "name": PERSONA_NAME, "self_description": PERSONA_BODY, "communication_style": PERSONA_STYLE,
+        })
+    );
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["model_route"]["model"], MODEL);
+    assert!(matches!(
+        submit(authorized, instance, revision, PERSONA_REQUEST, cancel).await?,
+        AssistantSubmitOutcome::RefreshRequired
+    ));
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let token = preview["confirmation"]
+        .as_str()
+        .ok_or("test approval confirmation missing")?;
+    let applied = owner_cli(
+        &home,
+        owner_device,
+        &[
+            "grant",
+            "--expires-at",
+            &deadline,
+            "--allow-canonical-readership",
+            "--confirm",
+            token,
+        ],
+    )
+    .await?;
+    assert_eq!(applied["state"], "applied");
+    assert!(matches!(
+        submit(authorized, instance, revision, "Ordinary question", cancel).await?,
+        AssistantSubmitOutcome::Completed { .. }
+    ));
+    assert!(
+        !next_request(requests)
+            .await?
+            .to_string()
+            .contains(PERSONA_BODY)
+    );
+    assert!(matches!(
+        submit(other_device, instance, revision, PERSONA_REQUEST, cancel).await?,
+        AssistantSubmitOutcome::RefreshRequired
+    ));
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    assert!(matches!(
+        submit(authorized, instance, revision, PERSONA_REQUEST, cancel).await?,
+        AssistantSubmitOutcome::Completed { .. }
+    ));
+    let payload = next_request(requests).await?;
+    let messages = payload["messages"]
+        .as_array()
+        .ok_or("provider messages missing")?;
+    let data = messages
+        .iter()
+        .find(|msg| msg["content"].to_string().contains(PERSONA_BODY))
+        .ok_or("explicit Persona text missing from provider data")?;
+    assert_eq!(data["role"], "user");
+    let text = data["content"].to_string();
+    assert!(text.contains("personal.persona") && text.contains("trust=Data"));
+    assert!(text.contains(PERSONA_NAME) && text.contains(PERSONA_STYLE));
+    assert!(!payload.to_string().contains(EXCLUDED_DESCRIPTION));
+
+    let revoke = owner_cli(&home, owner_device, &["revoke"]).await?;
+    let token = revoke["confirmation"]
+        .as_str()
+        .ok_or("test revoke confirmation missing")?;
+    let applied = owner_cli(&home, owner_device, &["revoke", "--confirm", token]).await?;
+    assert_eq!(applied["state"], "applied");
+    assert!(matches!(
+        submit(authorized, instance, revision, PERSONA_REQUEST, cancel).await?,
+        AssistantSubmitOutcome::RefreshRequired
+    ));
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    Ok(())
+}

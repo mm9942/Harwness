@@ -157,6 +157,18 @@ pub fn resolve_definition(
     let authoritative_role = base_target.role;
     for definition in &target_layers {
         check_schema(definition, AGENT_SCHEMAS)?;
+        definition.validate_persona_source()?;
+    }
+    let persona = target_layers
+        .iter()
+        .rev()
+        .find_map(|definition| definition.persona.clone());
+    if persona.is_some() && authoritative_role != crate::roles::AgentRoleId::UserInterface {
+        return Err(crate::raw::persona_error(
+            target_id,
+            "persona",
+            "an overlay cannot change the authoritative role",
+        ));
     }
 
     let mut ctx = ResolveCtx {
@@ -200,6 +212,7 @@ pub fn resolve_definition(
         specialization: target.specialization.clone(),
         name: target.name.clone(),
         description: target.description.clone(),
+        persona,
         authority: ctx.authority,
         reasoning_effort: ctx.reasoning_effort,
         trace: ResolutionTrace { steps: ctx.steps },
@@ -288,6 +301,7 @@ fn resolve_extends(
     }
 
     check_schema(base, AGENT_SCHEMAS)?;
+    base.validate_persona_source()?;
     active_extends.push((base.id.clone(), base.version.clone()));
     resolve_extends(base, ctx, active_extends)?;
     active_extends.pop();
@@ -318,6 +332,14 @@ fn apply_mixins(
                 location: DiagLocation::field(format!("mixins[{mixin_idx}]")),
             })?;
         check_schema(mixin, MIXIN_SCHEMAS)?;
+        mixin.validate_persona_source()?;
+        if mixin.persona.is_some() {
+            return Err(crate::raw::persona_error(
+                &mixin.id,
+                "persona",
+                "persona cannot be contributed through a mixin",
+            ));
+        }
         // Mixins dürfen die Rolle nicht ändern (§6)
         if mixin.role != authoritative_role {
             return Err(DslError::IllegalRoleForMixin {

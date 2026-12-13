@@ -8,7 +8,10 @@ use harw_local_host::personal_uia::{PersonalForegroundMessage, PersonalForegroun
 use harw_memory::FactScope;
 use harw_protocol::PortError;
 use harw_runtime::{
-    PersonalUiaComposer,
+    PersonalTurnCheck, PersonalUiaComposer,
+    personal_persona::{
+        PersonalPersonaApproval, PersonalPersonaCheck, PersonalPersonaDisclosureAuthority,
+    },
     personal_recall::{
         CurrentFactAccess, MemoryStorageScope, PersonalFactNamespace, PersonalRecallAuthority,
         PersonalRecallCheck, PersonalRecallSendCheck, ProcessorDestination,
@@ -22,7 +25,26 @@ use harw_session_host::{
 use harw_types::{ContentDigest, ItemId};
 use jiff::Timestamp;
 
-use crate::personal_uia_memory::{MemoryRecord, RecallDirectory, valid_fact_name};
+use crate::personal_uia_memory::{
+    MemoryRecord, PERSONA_DISCLOSURE_SLOT, RecallDirectory, valid_fact_name,
+};
+
+fn asks_for_persona(text: &str) -> Result<bool, PortError> {
+    let Some(rest) = text.strip_prefix("/persona") else {
+        return Ok(false);
+    };
+    if rest.starts_with(|c: char| !c.is_whitespace()) {
+        return Ok(false);
+    }
+    if rest.trim().is_empty() {
+        return Err(persona_unavailable());
+    }
+    Ok(true)
+}
+
+fn persona_unavailable() -> PortError {
+    PortError::Denied("personal persona disclosure unavailable".into())
+}
 
 /// The directive remains part of the authenticated text. A lost ACK can
 /// therefore only be resolved for the same selection and message bytes.
@@ -70,6 +92,46 @@ pub(crate) fn for_message(
     let Some(name) = selection(&message.text)? else {
         return Ok(None);
     };
+    bind_request(
+        directory, record, composer, connection, admission, message, name,
+    )
+    .map(Some)
+    .map_err(|_| unavailable())
+}
+
+pub(crate) fn for_persona(
+    directory: &RecallDirectory,
+    record: &PersonalUiaRecord,
+    composer: &PersonalUiaComposer,
+    connection: &Arc<HostConnection>,
+    admission: &AssistantAdmission,
+    message: &PersonalForegroundMessage,
+) -> Result<Option<Request>, PortError> {
+    if !asks_for_persona(&message.text)? {
+        return Ok(None);
+    }
+    bind_request(
+        directory,
+        record,
+        composer,
+        connection,
+        admission,
+        message,
+        PERSONA_DISCLOSURE_SLOT,
+    )
+    .map(Some)
+    .map_err(|_| persona_unavailable())
+}
+
+fn bind_request(
+    directory: &RecallDirectory,
+    record: &PersonalUiaRecord,
+    composer: &PersonalUiaComposer,
+    connection: &Arc<HostConnection>,
+    admission: &AssistantAdmission,
+    message: &PersonalForegroundMessage,
+    name: &str,
+) -> Result<Request, PortError> {
     let binding = composer.binding();
     if message.purpose != PersonalTurnPurpose::Converse
         || &binding.instance != admission.instance()
@@ -96,7 +158,7 @@ pub(crate) fn for_message(
         &message.client_message_id,
     )
     .map_err(|_| unavailable())?;
-    Ok(Some(Request {
+    Ok(Request {
         directory: directory.clone(),
         record: record.clone(),
         admission: admission.clone(),
@@ -109,7 +171,7 @@ pub(crate) fn for_message(
             .recall_processor_route()
             .ok_or_else(unavailable)?
             .to_owned(),
-    }))
+    })
 }
 
 impl Request {
@@ -134,6 +196,9 @@ impl Request {
     }
 
     pub(crate) fn open(self) -> Result<PersonalForegroundRecall, PortError> {
+        if self.name == PERSONA_DISCLOSURE_SLOT {
+            return Err(unavailable());
+        }
         let grant = self.current().ok_or_else(unavailable)?;
         let store = self
             .directory
@@ -151,13 +216,23 @@ impl Request {
         })
     }
 
-    fn matches(&self, check: &PersonalRecallCheck<'_>) -> bool {
-        let turn = check.turn;
+    pub(crate) fn open_persona(
+        self,
+    ) -> Result<Arc<dyn PersonalPersonaDisclosureAuthority>, PortError> {
+        if self.name != PERSONA_DISCLOSURE_SLOT {
+            return Err(persona_unavailable());
+        }
+        let grant = self.current().ok_or_else(persona_unavailable)?;
+        Ok(Arc::new(PersonaGrant(Arc::new(BoundGrant {
+            request: self,
+            grant,
+        }))))
+    }
+
+    fn matches_turn(&self, turn: &PersonalTurnCheck<'_>) -> bool {
         let binding = turn.binding;
         let target = &self.target;
-        let namespace = PersonalFactNamespace::from_instance(&target.instance.key);
-        check.name == self.name
-            && binding.instance == target.instance
+        binding.instance == target.instance
             && binding.canonical_session == target.canonical_session
             && binding.config_revision == target.config_revision
             && binding.definition == target.definition
@@ -167,6 +242,14 @@ impl Request {
             && turn.purpose == PersonalTurnPurpose::Converse
             && turn.provider == &target.model_route.provider
             && turn.model == &target.model_route.model
+    }
+
+    fn matches(&self, check: &PersonalRecallCheck<'_>) -> bool {
+        let turn = check.turn;
+        let target = &self.target;
+        let namespace = PersonalFactNamespace::from_instance(&target.instance.key);
+        check.name == self.name
+            && self.matches_turn(turn)
             && check.source.owner == namespace.owner
             && check.source.space == namespace.space
             && check.source.scope == MemoryStorageScope::LegacyFacts(FactScope::Project)
@@ -219,6 +302,28 @@ impl PersonalRecallAuthority for RecallGrant {
         }
         let bound = Arc::clone(&self.0);
         Some(Arc::new(move || bound.is_current()))
+    }
+}
+
+struct PersonaGrant(Arc<BoundGrant>);
+
+impl PersonalPersonaDisclosureAuthority for PersonaGrant {
+    fn current_disclosure(
+        &self,
+        check: &PersonalPersonaCheck<'_>,
+    ) -> Option<PersonalPersonaApproval> {
+        if !self.0.request.matches_turn(&check.turn)
+            || self.0.request.route != check.processor_route
+            || self.0.grant.fact_digest != check.projection_digest
+            || !self.0.is_current()
+        {
+            return None;
+        }
+        let bound = Arc::clone(&self.0);
+        Some(PersonalPersonaApproval {
+            allow_canonical_readership: true,
+            revalidate: Arc::new(move || bound.is_current()),
+        })
     }
 }
 

@@ -28,6 +28,9 @@ pub enum UiaAction {
     /// Verwaltet explizite, zeitlich begrenzte Freigaben einzelner Erinnerungen.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Memory(crate::personal_uia_memory::MemoryArgs),
+    /// Verwaltet die ausdrückliche Persona-Offenlegung für dieses Gerät.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Persona(crate::personal_uia_memory::PersonaArgs),
     /// Prüft und startet einen bestätigten Auftrag oder liest dessen Beleg erneut.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     CyclePersonal(crate::personal_uia_cycle::UiaCycleArgs),

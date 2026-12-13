@@ -234,6 +234,13 @@ pub fn build(
                 .cloned()
                 .collect();
             let mut problems = capabilities.problems(&report.interfaces, &feature_list);
+            let needs_persona = ir.persona.is_some() || compiled.unit.agents.iter()
+                .any(|agent| agent.ir.get("persona").is_some_and(|persona| !persona.is_null()));
+            if needs_persona && !capabilities.features.iter().any(|feature| {
+                feature == harw_agent_dsl::ir_v2::PERSONA_IR_CAPABILITY
+            }) {
+                problems.push("it does not read typed UIA persona metadata".to_owned());
+            }
             if let Some(problem) = compiled
                 .unit
                 .transport

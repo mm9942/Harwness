@@ -31,6 +31,11 @@ pub const INSTRUCTIONS_PAYLOAD_PATH: &str = "instructions/system.md";
 /// # Errors
 /// [`CompileError::Other`] if the IR cannot be serialized (not expected).
 pub fn header_value(ir: &AgentIr) -> Result<serde_json::Value, CompileError> {
+    if !ir.has_valid_persona_role() {
+        return Err(CompileError::Other(
+            "non-UIA IR cannot carry persona metadata".into(),
+        ));
+    }
     let mut header = ir.clone();
     header.trace = Trace::default();
     serde_json::to_value(&header)
@@ -106,9 +111,7 @@ pub fn bundle_of(artifact: &Artifact) -> Result<Bundle, CompileError> {
 /// no `AgentIr` v2.
 pub fn ir_from_artifact(artifact: &Artifact) -> Result<AgentIr, CompileError> {
     let bundle = bundle_of(artifact)?;
-    serde_json::from_value(bundle.header.ir).map_err(|error| {
-        CompileError::Other(format!("artifact header holds no AgentIr v2: {error}"))
-    })
+    decode_ir(bundle.header.ir, "artifact header")
 }
 
 /// The IR of one agent entry of a bundle.
@@ -120,6 +123,16 @@ pub fn entry_ir(bundle: &Bundle, id: &str) -> Result<AgentIr, CompileError> {
         .agents
         .get(id)
         .ok_or_else(|| CompileError::Other(format!("no agent entry {id}")))?;
-    serde_json::from_value(entry.ir.clone())
-        .map_err(|error| CompileError::Other(format!("agent entry {id}: {error}")))
+    decode_ir(entry.ir.clone(), &format!("agent entry {id}"))
+}
+
+fn decode_ir(value: serde_json::Value, context: &str) -> Result<AgentIr, CompileError> {
+    let ir: AgentIr = serde_json::from_value(value)
+        .map_err(|error| CompileError::Other(format!("{context} holds no AgentIr v2: {error}")))?;
+    if !ir.has_valid_persona_role() {
+        return Err(CompileError::Other(format!(
+            "{context} contains persona metadata on a non-UIA role"
+        )));
+    }
+    Ok(ir)
 }

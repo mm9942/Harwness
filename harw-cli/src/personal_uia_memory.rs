@@ -1,5 +1,6 @@
 //! Owner-only opt-in for one exact Personal UIA fact disclosure.
 
+mod persona;
 mod storage;
 
 use std::{
@@ -27,7 +28,13 @@ use crate::{
 
 #[cfg(test)]
 pub(crate) use storage::open_fact_store;
+pub(crate) use persona::{PersonaArgs, run as run_persona};
+#[cfg(test)]
+pub(crate) use persona::run_json as run_persona_json;
 pub(crate) use storage::{MemoryRecord, RecallDirectory};
+
+// A private selector in its own digest domain. It is not a valid fact name.
+pub(crate) const PERSONA_DISCLOSURE_SLOT: &str = "persona/definition";
 
 const MAX_STDIN_BYTES: usize = 3 * 1024;
 const MAX_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
@@ -102,7 +109,8 @@ struct ResultSource {
 }
 
 struct GrantInput {
-    body: Zeroizing<String>,
+    body: Option<Zeroizing<String>>,
+    processor_route: Option<String>,
     digest: ContentDigest,
     expires_at: Timestamp,
     result_source: Option<ResultSource>,
@@ -117,7 +125,8 @@ impl GrantInput {
         let digest = fact_text_projection_digest(FACT_DESCRIPTION, &body)
             .map_err(|_| HostError::Protocol("Der Personal-UIA-Fakt ist zu groß.".into()))?;
         Ok(Self {
-            body,
+            body: Some(body),
+            processor_route: None,
             digest,
             expires_at,
             result_source,
@@ -268,19 +277,25 @@ fn review(
         })?;
         let send = target.current_send_grant()?;
         check_expiry(Timestamp::now(), grant.expires_at, send.expires_at)?;
-        let profile = harw_home::profile_dir(home, target.profile_name())
-            .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
-        let config = harw_config::discover_config(&[home.to_path_buf(), profile])
-            .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
-        let processor_route = processor_route_for_config(
-            &config,
-            &route.provider,
-            &route.model,
-            catalog.config_revision,
-        )
-        .map_err(|_| {
-            HostError::Denied("Die bestätigte Personal-UIA-Modellroute ist nicht verfügbar.".into())
-        })?;
+        let processor_route = if let Some(processor) = &grant.processor_route {
+            processor.clone()
+        } else {
+            let profile = harw_home::profile_dir(home, target.profile_name())
+                .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
+            let config = harw_config::discover_config(&[home.to_path_buf(), profile])
+                .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
+            processor_route_for_config(
+                &config,
+                &route.provider,
+                &route.model,
+                catalog.config_revision,
+            )
+            .map_err(|_| {
+                HostError::Denied(
+                    "Die bestätigte Personal-UIA-Modellroute ist nicht verfügbar.".into(),
+                )
+            })?
+        };
         let next = MemoryRecord::grant(
             catalog,
             member,
@@ -313,7 +328,7 @@ fn review(
                     &target.instance_dir(),
                     current.as_ref(),
                     &next,
-                    grant.map(|request| request.body.as_str()),
+                    grant.and_then(|request| request.body.as_ref().map(|body| body.as_str())),
                 )
             };
             if let Some(send) = &send_grant {
@@ -347,7 +362,7 @@ fn review(
         result_source: result_source.cloned(),
         result_preview: grant
             .filter(|request| preview && request.result_source.is_some())
-            .map(|request| request.body.as_str().to_owned()),
+            .and_then(|request| request.body.as_ref().map(|body| body.as_str().to_owned())),
         confirmation: preview.then_some(token),
     })
 }

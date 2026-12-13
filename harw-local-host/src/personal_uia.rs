@@ -16,7 +16,8 @@ use harw_core::{
 use harw_extension_api::ExtFuture;
 use harw_protocol::{Cursor, items::TurnItem, uia::AssistantCapability};
 use harw_runtime::{
-    PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
+    PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
+    personal_persona::PersonalPersonaDisclosureAuthority,
     PersonalTurnMessage, PersonalUiaComposer, RuntimeError,
 };
 use harw_session_host::{
@@ -27,6 +28,13 @@ use harw_session_store::SessionStoreError;
 use harw_types::{ContentDigest, ItemId};
 
 pub use harw_runtime::personal_recall::PersonalRecallInput as PersonalForegroundRecall;
+
+/// Separate disclosure inputs supplied only by the authenticated submission handler.
+#[derive(Default)]
+pub struct PersonalForegroundDisclosure {
+    pub recall: Option<PersonalForegroundRecall>,
+    pub persona: Option<Arc<dyn PersonalPersonaDisclosureAuthority>>,
+}
 
 /// A foreground message and the caller's last verified durable cursor.
 pub struct PersonalForegroundMessage {
@@ -72,7 +80,7 @@ pub async fn compose_personal_message(
             max_history_bytes,
         },
         message,
-        None,
+        PersonalForegroundDisclosure::default(),
         cancel,
     )
     .await
@@ -114,6 +122,31 @@ pub async fn compose_personal_message_with_horizon_and_recall(
     cancel: CancelToken,
     recall: Option<PersonalForegroundRecall>,
 ) -> CoreResult<Option<PersonalForegroundReceipt>> {
+    compose_personal_message_with_horizon_and_disclosure(
+        composer,
+        connection,
+        horizon,
+        message,
+        max_history_bytes,
+        cancel,
+        PersonalForegroundDisclosure {
+            recall,
+            persona: None,
+        },
+    )
+    .await
+}
+
+/// Compose from the authenticated horizon with independently authorized context.
+pub async fn compose_personal_message_with_horizon_and_disclosure(
+    composer: &mut PersonalUiaComposer,
+    connection: Arc<HostConnection>,
+    horizon: AssistantSubmitHorizon,
+    message: PersonalForegroundMessage,
+    max_history_bytes: NonZeroU64,
+    cancel: CancelToken,
+    disclosure: PersonalForegroundDisclosure,
+) -> CoreResult<Option<PersonalForegroundReceipt>> {
     let messages = Arc::new(Mutex::new(DurableMessages::default()));
     let text_digest = ContentDigest::of(message.text.as_bytes());
     let outcome = compose_message(
@@ -125,7 +158,7 @@ pub async fn compose_personal_message_with_horizon_and_recall(
             max_history_bytes,
         },
         message,
-        recall,
+        disclosure,
         cancel,
     )
     .await?;
@@ -164,7 +197,7 @@ async fn compose_message(
     composer: &mut PersonalUiaComposer,
     authority: HostTurnAuthority,
     message: PersonalForegroundMessage,
-    recall: Option<PersonalForegroundRecall>,
+    disclosure: PersonalForegroundDisclosure,
     cancel: CancelToken,
 ) -> CoreResult<TurnOutcome> {
     let id = canonical_persistent_uia_user_message_id(
@@ -179,19 +212,32 @@ async fn compose_message(
         id,
         text: message.text,
     };
-    if let Some(recall) = recall {
-        let prepared = composer
-            .prepare_recall(expected_head, purpose, &message, recall)
+    let recall = match disclosure.recall {
+        Some(recall) => Some(
+            composer
+                .prepare_recall(expected_head, purpose, &message, recall)
+                .await?,
+        ),
+        None => None,
+    };
+    if let Some(persona) = disclosure.persona {
+        let persona = composer
+            .prepare_persona(expected_head, purpose, &message, persona)
             .await?;
-        composer
-            .compose_with_recall(
+        return composer
+            .compose_with_persona(
                 &authority,
                 expected_head,
                 purpose,
                 message,
                 cancel,
-                prepared,
+                PersonalContextDisclosure { persona, recall },
             )
+            .await;
+    }
+    if let Some(recall) = recall {
+        composer
+            .compose_with_recall(&authority, expected_head, purpose, message, cancel, recall)
             .await
     } else {
         composer

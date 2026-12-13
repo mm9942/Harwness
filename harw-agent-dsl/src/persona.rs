@@ -1,8 +1,8 @@
 //! Typed, optional personal UIA metadata for an owner-authored definition.
 //!
 //! This standalone schema validates persona input without reading a clock,
-//! resolving a timezone, or changing either executable IR. Fields describe
-//! presentation. Initiative and learning preferences require independent
+//! resolving a timezone, or deriving effective age. Both executable IRs carry
+//! the declared metadata as presentation data. Initiative and learning preferences require independent
 //! policy before any runtime activity can use them.
 
 use std::{collections::BTreeSet, fmt};

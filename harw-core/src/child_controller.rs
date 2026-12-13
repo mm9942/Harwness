@@ -10107,6 +10107,7 @@ specialization = "child-controller-test"
             specialization: raw.specialization,
             name: raw.name,
             description: raw.description,
+            persona: None,
             reasoning_effort: raw.reasoning_effort,
             authority: AuthorityCeiling::default(),
             trace: ResolutionTrace { steps: Vec::new() },

@@ -18,6 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{DiagLocation, DslError};
+use crate::persona::PersonaDefinition;
 use crate::ids::{DefinitionId, DefinitionRef, Version};
 use crate::roles::AgentRoleId;
 
@@ -106,6 +108,10 @@ pub struct RawAgentDefinition {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
 
+    /// Optional declaration belonging to this UIA definition alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<PersonaDefinition>,
+
     /// Alle weiteren TOML-Tabellen (z. B. `[work]`, `[context]`, `[tools]`).
     /// Compiler-Erweiterungen deserialisieren diese Felder später.
     #[serde(flatten)]
@@ -114,6 +120,49 @@ pub struct RawAgentDefinition {
     /// Patch-Operationen aus `[patch.*]`-Sektionen (§7).
     #[serde(default)]
     pub patch: toml::Table,
+}
+
+impl RawAgentDefinition {
+    pub(crate) fn validate_persona_source(&self) -> Result<(), DslError> {
+        if self.persona.is_some()
+            && (self.role != AgentRoleId::UserInterface
+                || self.schema != crate::resolve::AGENT_SCHEMA)
+        {
+            return Err(persona_error(
+                &self.id,
+                "persona",
+                "only a user-interface agent can declare persona",
+            ));
+        }
+        if has_untyped_persona(&self.tables) || has_untyped_persona(&self.patch) {
+            return Err(persona_error(
+                &self.id,
+                "persona",
+                "declare persona as a top-level typed table; metadata and patches are unsupported",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn has_untyped_persona(tables: &toml::Table) -> bool {
+    let persona_key = |key: &String| key == "persona" || key.starts_with("persona.");
+    tables.keys().any(persona_key)
+        || tables
+            .get("metadata")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|table| table.keys().any(persona_key))
+        || tables
+            .keys()
+            .any(|key| key == "metadata.persona" || key.starts_with("metadata.persona."))
+}
+
+pub(crate) fn persona_error(id: &DefinitionId, path: &str, reason: &'static str) -> DslError {
+    DslError::InvalidPersona {
+        of: Box::new(id.clone()),
+        reason,
+        location: DiagLocation::field(path),
+    }
 }
 
 /// Mixin-Deklaration: Alias für [`DefinitionRef`] für semantische Klarheit.

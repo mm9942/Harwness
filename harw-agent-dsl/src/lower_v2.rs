@@ -320,7 +320,9 @@ pub fn diagnostic_for_error(
     target: &DefinitionId,
 ) -> Diagnostic {
     let owner = match error {
-        DslError::SchemaMismatch { of, .. } | DslError::InvalidSkill { of, .. } => of.to_string(),
+        DslError::SchemaMismatch { of, .. }
+        | DslError::InvalidSkill { of, .. }
+        | DslError::InvalidPersona { of, .. } => of.to_string(),
         _ => target.to_string(),
     };
     let index = SourceIndex::new(files, Some(owner.as_str()));
@@ -1874,6 +1876,9 @@ pub fn lower_v2(
         diagnostics: Diagnostics::new(),
     };
 
+    if let Err(error) = resolved.validate_persona() {
+        cx.push_error(&error);
+    }
     if resolved.specialization.trim().is_empty() {
         cx.report(
             &codes::SCHEMA_EMPTY_SPECIALIZATION,
@@ -1944,6 +1949,7 @@ pub fn lower_v2(
         version: resolved.version.clone(),
         name: resolved.name.clone(),
         description: resolved.description.clone(),
+        persona: resolved.persona.clone(),
         role: resolved.role,
         specialization: resolved.specialization.clone(),
         reasoning_effort,

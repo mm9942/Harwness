@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::personal_uia_provision::{open_private, private_child};
 
-use super::{FACT_DESCRIPTION, valid_fact_name};
+use super::{FACT_DESCRIPTION, PERSONA_DISCLOSURE_SLOT, valid_fact_name};
 
 const DIR: &str = "memory-disclosures";
 const LOCK: &str = ".disclosures.lock";
@@ -250,7 +250,10 @@ pub(crate) fn open_fact_store(
     instance_dir: &Path,
     record: &MemoryRecord,
 ) -> Result<Arc<FactStore>, HostError> {
-    if record.revoked || Timestamp::now() >= record.expires_at {
+    if record.fact_name == PERSONA_DISCLOSURE_SLOT
+        || record.revoked
+        || Timestamp::now() >= record.expires_at
+    {
         return Err(HostError::Revoked);
     }
     let instance = open_private(instance_dir)?;
@@ -277,7 +280,8 @@ pub(super) fn publish(
     body: Option<&str>,
 ) -> Result<(), HostError> {
     let revision = expected.map_or(Some(NonZeroU64::MIN), |row| row.revision.checked_add(1));
-    if Some(next.revision) != revision || next.revoked == body.is_some() {
+    let body_required = !next.revoked && next.fact_name != PERSONA_DISCLOSURE_SLOT;
+    if Some(next.revision) != revision || body.is_some() != body_required {
         return Err(HostError::Revoked);
     }
     let directory = private_child(instance, DIR)?;
@@ -298,15 +302,15 @@ pub(super) fn publish(
     {
         return Err(HostError::Revoked);
     }
+    let reopened = open_private(instance_path)?;
+    if !same_identity(instance, &reopened)? {
+        return Err(HostError::Revoked);
+    }
     if let Some(body) = body {
-        let reopened = open_private(instance_path)?;
-        if !same_identity(instance, &reopened)? {
-            return Err(HostError::Revoked);
-        }
         write_fact(&directory, instance_path, next, body)?;
-        if Timestamp::now() >= next.expires_at {
-            return Err(HostError::Revoked);
-        }
+    }
+    if !next.revoked && Timestamp::now() >= next.expires_at {
+        return Err(HostError::Revoked);
     }
     let bytes = serde_json::to_vec(next).map_err(|_| storage_error())?;
     if bytes.len() > MAX_RECORD_BYTES {
@@ -428,12 +432,16 @@ pub(super) fn same_identity(expected: &File, actual: &File) -> io::Result<bool> 
 }
 
 fn slot_name(device: &DeviceId, fact_name: &str) -> Result<String, HostError> {
-    if !valid_fact_name(fact_name) {
+    let domain = if fact_name == PERSONA_DISCLOSURE_SLOT {
+        "harw.personal-uia.persona-slot/v1"
+    } else if valid_fact_name(fact_name) {
+        "harw.personal-uia.memory-slot/v1"
+    } else {
         return Err(HostError::Protocol(
             "Ungültiger Personal-UIA-Faktname.".into(),
         ));
-    }
-    let value = serde_json::to_vec(&("harw.personal-uia.memory-slot/v1", device, fact_name))
+    };
+    let value = serde_json::to_vec(&(domain, device, fact_name))
         .map_err(|_| storage_error())?;
     Ok(ContentDigest::of(&value).to_string())
 }
@@ -666,6 +674,84 @@ mod tests {
             "fixture-route",
             now
         ));
+        Ok(())
+    }
+    #[test]
+    fn persona_uses_an_exact_revocable_disclosure_without_fact_content() -> TestResult {
+        let local = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = local.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = open_private(&path).map_err(ctx("private fixture directory"))?;
+        let (uia, member, send, now) = fixture().map_err(ctx("fixture authority"))?;
+        assert!(!valid_fact_name(PERSONA_DISCLOSURE_SLOT));
+        let projection = ContentDigest::of(b"exact persona JSON");
+        let record = MemoryRecord::grant(
+            &uia,
+            &member,
+            &send,
+            super::super::GrantDetails {
+                fact_name: PERSONA_DISCLOSURE_SLOT.to_owned(),
+                fact_digest: projection,
+                processor_route: "fixture-route".to_owned(),
+                expires_at: now
+                    .checked_add(SignedDuration::from_secs(300))
+                    .map_err(ctx("deadline"))?,
+            },
+            NonZeroU64::MIN,
+        )
+        .map_err(ctx("draft owner grant"))?;
+        assert!(publish(&instance, &path, None, &record, Some("unreviewed input")).is_err());
+        publish(&instance, &path, None, &record, None)
+            .map_err(ctx("publish projection binding"))?;
+        assert!(
+            !path
+                .join(DIR)
+                .join(record.generation().map_err(ctx("reserved generation"))?)
+                .exists()
+        );
+        assert!(open_fact_store(&path, &record).is_err());
+        let reopened = RecallDirectory::new(
+            path.clone(),
+            Arc::new(instance.try_clone().map_err(ctx("directory"))?),
+        );
+        let snapshot = reopened
+            .with_current_disclosure(&member.device, PERSONA_DISCLOSURE_SLOT, |row| {
+                if row.fact_digest != projection
+                    || !row.permits(
+                        &uia,
+                        &member,
+                        send.revision,
+                        send.expires_at,
+                        "fixture-route",
+                        now,
+                    )
+                {
+                    return Err(HostError::Revoked);
+                }
+                Ok(())
+            })
+            .map_err(ctx("read exact projection binding"))?;
+        assert!(snapshot == record);
+        let revoked = record.revoke(some_or(record.revision.checked_add(1), "next revision")?);
+        publish(&instance, &path, Some(&record), &revoked, None)
+            .map_err(ctx("revoke projection"))?;
+        assert!(
+            reopened
+                .with_current_disclosure(&member.device, PERSONA_DISCLOSURE_SLOT, |row| {
+                    if row.permits(
+                        &uia,
+                        &member,
+                        send.revision,
+                        send.expires_at,
+                        "fixture-route",
+                        now,
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(HostError::Revoked)
+                    }
+                })
+                .is_err()
+        );
         Ok(())
     }
 }

@@ -2192,6 +2192,7 @@ contract = "{}"
                 specialization: raw.specialization,
                 name: raw.name,
                 description: raw.description,
+                persona: None,
                 authority: AuthorityCeiling::default(),
                 trace: ResolutionTrace { steps: Vec::new() },
                 config: raw.tables,

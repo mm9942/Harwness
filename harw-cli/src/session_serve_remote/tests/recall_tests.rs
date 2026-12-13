@@ -50,6 +50,8 @@ use crate::{
     session_serve_remote::personal_uia::{CONFIG_FILE, Config},
 };
 
+mod persona;
+
 const OWNER: &str = "u_10000000000000000000000000000000";
 const OTHER_OWNER: &str = "u_20000000000000000000000000000000";
 const DEFINITION: &str = "harwness.agent.fixture-uia@1";
@@ -237,6 +239,7 @@ async fn run_fixture() -> TestResult {
 
 fn write_model_profile(home: &Path, profile: &Path, endpoint: SocketAddr) -> TestResult {
     write_fixture_uia(home)?;
+    persona::write_projection(profile)?;
     fs::create_dir(profile.join("providers"))?;
     fs::create_dir(profile.join("models"))?;
     fs::write(profile.join("Cargo.toml"), "[workspace]\n")?;
@@ -482,6 +485,19 @@ async fn exercise_ingress(
             requests.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+
+        persona::exercise_admission(persona::AdmissionFixture {
+            root,
+            gateway,
+            owner_device: &phone.id,
+            instance,
+            revision,
+            authorized: &mut authorized,
+            other_device: &mut different_device,
+            requests: &mut requests,
+            cancel: &cancel,
+        })
+        .await?;
 
         let page = authorized
             .history(instance, revision, None, NonZeroU16::MIN, &cancel)

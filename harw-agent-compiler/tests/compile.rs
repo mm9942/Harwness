@@ -755,3 +755,87 @@ fn test_children_sharing_a_skill_store_it_once() -> TestResult {
     assert_eq!(report.agents.len(), 3);
     Ok(())
 }
+
+#[test]
+fn owner_persona_round_trips_in_a_compiled_uia_bundle() -> TestResult {
+    use harw_agent_compiler::{
+        artifact_out::{entry_ir, header_value, ir_from_artifact},
+        backend::{BuildOptions, build},
+    };
+    use harw_agent_dsl::{ExecutableAgentIr, ir_v2::PERSONA_IR_CAPABILITY, roles::AgentRoleId};
+
+    struct PersonaAwareRunner;
+    impl RunnerProbe for PersonaAwareRunner {
+        fn capabilities(&self, runner: &Path) -> Result<RunnerCapabilities, CompileError> {
+            let mut capabilities = FullRunner.capabilities(runner)?;
+            capabilities.features.push(PERSONA_IR_CAPABILITY.to_owned());
+            Ok(capabilities)
+        }
+    }
+
+    let source = r#"
+schema = "harwness.agent/v1"
+id = "user.agent.persona-example@1"
+version = "1.0.0"
+role = "user-interface"
+specialization = "terminal-ui"
+name = "Persona fixture"
+"#;
+    let persona = r#"
+[persona.identity]
+self_description = "synthetic private presentation canary"
+pronouns = ["they", "them"]
+"#;
+    let authored = format!("{source}{persona}");
+    let (_root, env) = home_with(&[("persona-example", &authored)])?;
+    let compiled = compile(&env, "persona-example")?;
+    let artifact = Artifact::from_bytes(&compiled.artifact.to_bytes())?;
+    let bundle = Bundle::from_artifact(&artifact)?;
+    let root = ir_from_artifact(&artifact)?;
+    assert!(root.verify_snapshot());
+    assert!(root.persona.is_some());
+    assert_eq!(root.persona, compiled.unit.ir.persona);
+    assert_eq!(
+        entry_ir(&bundle, &bundle.header.root)?.persona,
+        root.persona
+    );
+    let view = ExecutableAgentIr::from(&root);
+    assert_eq!(view.persona(), root.persona.as_ref());
+    assert!(
+        !root
+            .instructions
+            .text
+            .contains("synthetic private presentation canary")
+    );
+    let mut invalid = root.clone();
+    invalid.role = AgentRoleId::Worker;
+    assert!(header_value(&invalid.with_snapshot()).is_err());
+
+    std::fs::write(
+        env.home.join("agents/persona-example/definition.toml"),
+        source,
+    )?;
+    let plain = compile(&env, "persona-example")?;
+    assert!(plain.unit.ir.persona.is_none());
+    assert_eq!(root.instructions, plain.unit.ir.instructions);
+    assert_eq!(root.permissions, plain.unit.ir.permissions);
+    let mut stripped = root;
+    stripped.persona = None;
+    assert!(!stripped.verify_snapshot());
+    assert_eq!(stripped.canonical_json(), plain.unit.ir.canonical_json());
+    assert_ne!(artifact.digest(), plain.artifact.digest());
+
+    let runner = env.cwd.join("runner");
+    std::fs::write(&runner, b"test runner")?;
+    let options = BuildOptions {
+        runner: Some(runner),
+        ..BuildOptions::default()
+    };
+    assert!(
+        matches!(build(&env, &compiled, &options, &FullRunner, &mut |_| {}),
+        Err(CompileError::RunnerIncompatible { reason, .. }) if reason.contains("typed UIA persona"))
+    );
+    build(&env, &plain, &options, &FullRunner, &mut |_| {})?;
+    build(&env, &compiled, &options, &PersonaAwareRunner, &mut |_| {})?;
+    Ok(())
+}

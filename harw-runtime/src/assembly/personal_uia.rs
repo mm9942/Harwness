@@ -22,7 +22,9 @@ use harw_types::{AgentRole, ContentDigest, ItemId, ModelId, ProviderId, SessionI
 use super::{RuntimeAssembly, context_budget_for_window, session_model_limits};
 use crate::{RuntimeError, RuntimeResult};
 
+pub mod persona;
 pub mod recall;
+use persona::{DeclaredPersona, PersonalPersonaDisclosureAuthority, PersonalPersonaSendCheck, PreparedPersonalPersona};
 use recall::{
     BoundPersonalRecall, PersonalRecallInput, PersonalRecallSendCheck, PreparedPersonalRecall,
 };
@@ -108,6 +110,14 @@ pub struct PersonalUiaComposer {
     model_id: ModelId,
     binding: PersonalUiaBinding,
     recall_route_id: Option<String>,
+    persona: Option<Arc<DeclaredPersona>>,
+}
+
+/// Explicit context projections for one personal turn. A persona disclosure
+/// can accompany a separately approved memory recall.
+pub struct PersonalContextDisclosure {
+    pub persona: PreparedPersonalPersona,
+    pub recall: Option<PreparedPersonalRecall>,
 }
 
 impl RuntimeAssembly {
@@ -142,6 +152,7 @@ impl RuntimeAssembly {
         ceiling.sections = [
             SectionName::try_new("personal.role").map_err(|_| unbound())?,
             SectionName::try_new(TurnControl::PERSONAL_RECALL_SECTION).map_err(|_| unbound())?,
+            SectionName::try_new(TurnControl::PERSONAL_PERSONA_SECTION).map_err(|_| unbound())?,
         ].into();
         spawn.allowed_child_orchestrators.clear();
         spawn.approval_actor = None;
@@ -199,6 +210,13 @@ impl RuntimeAssembly {
             .map_err(|_| unbound())?
             .take()
             .ok_or_else(unbound)?;
+        let persona = self.config_agents.executable_agents.get(&binding.definition.id)
+            .filter(|definition| {
+                definition.snapshot_id().to_string().parse::<ContentDigest>().ok()
+                    == Some(binding.definition.digest)
+            })
+            .and_then(DeclaredPersona::from_definition)
+            .map(Arc::new);
         Ok(PersonalUiaComposer {
             session,
             provider: Arc::clone(self.model()),
@@ -206,6 +224,7 @@ impl RuntimeAssembly {
             model_id,
             binding,
             recall_route_id,
+            persona,
         })
     }
 }
@@ -258,6 +277,44 @@ impl PersonalUiaComposer {
             .map_err(|_| recall_unavailable())
     }
 
+    /// Identify the bounded data that a trusted Owner approval would cover.
+    /// This local computation confers no permission to send it.
+    pub fn persona_projection_digest(&self) -> CoreResult<ContentDigest> {
+        self.persona.as_ref().ok_or_else(persona_unavailable)?.digest().map_err(|_| persona_unavailable())
+    }
+
+    /// Prepare explicit Owner-approved persona data for one exact foreground
+    /// request. Only the exact configured HTTP route can receive it.
+    ///
+    /// # Errors
+    /// Rejects unavailable metadata, a noncanonical message, an unsupported
+    /// provider or missing independent consent.
+    pub async fn prepare_persona(
+        &mut self,
+        expected_head: Cursor,
+        purpose: PersonalTurnPurpose,
+        message: &PersonalTurnMessage,
+        authority: Arc<dyn PersonalPersonaDisclosureAuthority>,
+    ) -> CoreResult<PreparedPersonalPersona> {
+        if expected_head.live != 0 || message.text.trim().is_empty() {
+            return Err(persona_unavailable());
+        }
+        let persona = self.persona.clone().ok_or_else(persona_unavailable)?;
+        let route = self.recall_processor_route().ok_or_else(persona_unavailable)?.to_owned();
+        let binding = self.binding.clone();
+        let provider = self.provider_id.clone();
+        let model = self.model_id.clone();
+        let message_id = message.id.clone();
+        let message_digest = ContentDigest::of(message.text.as_bytes());
+        tokio::task::spawn_blocking(move || {
+            let turn = PersonalTurnCheck {
+                binding: &binding, expected_head, message_id: &message_id, message_digest,
+                provider: &provider, model: &model, purpose,
+            };
+            persona.prepare(turn, &route, authority.as_ref())
+        }).await.map_err(|_| persona_unavailable())?.map_err(|_| persona_unavailable())
+    }
+
     /// Compose one authorized foreground reply in the canonical transcript.
     ///
     /// The trusted coordinator supplies the authority for the authenticated
@@ -273,7 +330,7 @@ impl PersonalUiaComposer {
         message: PersonalTurnMessage,
         cancel: CancelToken,
     ) -> CoreResult<TurnOutcome> {
-        self.compose_inner(authority, expected_head, purpose, message, cancel, None).await
+        self.compose_inner(authority, expected_head, purpose, message, cancel, (None, None)).await
     }
 
     /// Compose using one explicitly admitted fact. The prepared recall must
@@ -292,7 +349,25 @@ impl PersonalUiaComposer {
         cancel: CancelToken,
         recall: PreparedPersonalRecall,
     ) -> CoreResult<TurnOutcome> {
-        self.compose_inner(authority, expected_head, purpose, message, cancel, Some(recall)).await
+        self.compose_inner(authority, expected_head, purpose, message, cancel, (Some(recall), None)).await
+    }
+
+    /// Compose with explicit independently authorized persona data. The
+    /// normal compose entries never disclose persona metadata.
+    ///
+    /// # Errors
+    /// Rejects a mismatched or withdrawn consent and any normal turn error.
+    pub async fn compose_with_persona(
+        &mut self,
+        authority: &dyn PersonalTurnAuthority,
+        expected_head: Cursor,
+        purpose: PersonalTurnPurpose,
+        message: PersonalTurnMessage,
+        cancel: CancelToken,
+        disclosure: PersonalContextDisclosure,
+    ) -> CoreResult<TurnOutcome> {
+        self.compose_inner(authority, expected_head, purpose, message, cancel,
+            (disclosure.recall, Some(disclosure.persona))).await
     }
 
     async fn compose_inner(
@@ -302,7 +377,7 @@ impl PersonalUiaComposer {
         purpose: PersonalTurnPurpose,
         message: PersonalTurnMessage,
         cancel: CancelToken,
-        recall: Option<PreparedPersonalRecall>,
+        (recall, persona): (Option<PreparedPersonalRecall>, Option<PreparedPersonalPersona>),
     ) -> CoreResult<TurnOutcome> {
         if expected_head.live != 0 || message.text.trim().is_empty() {
             return Err(CoreError::TurnRejected(
@@ -333,6 +408,18 @@ impl PersonalUiaComposer {
         } else {
             None
         };
+        let persona_provider_check = if let Some(persona) = persona {
+            let processor = self.recall_processor_route().ok_or_else(persona_unavailable)?;
+            let (fragment, current) = persona.for_turn(&check, processor).map_err(|_| persona_unavailable())?;
+            let before = Arc::clone(&current);
+            if !tokio::task::spawn_blocking(move || before()).await.unwrap_or(false) {
+                return Err(persona_unavailable());
+            }
+            control = control.with_personal_persona(fragment)?;
+            Some(current)
+        } else {
+            None
+        };
         let lease = authority
             .acquire(check)
             .await
@@ -350,6 +437,7 @@ impl PersonalUiaComposer {
             provider: &self.provider_id,
             model: &self.model_id,
             recall_provider_check,
+            persona_provider_check,
         };
         run_turn(
             &mut self.session,
@@ -428,6 +516,7 @@ struct AdmittedModel<'a> {
     provider: &'a ProviderId,
     model: &'a ModelId,
     recall_provider_check: Option<PersonalRecallSendCheck>,
+    persona_provider_check: Option<PersonalPersonaSendCheck>,
 }
 
 impl ModelProvider for AdmittedModel<'_> {
@@ -439,9 +528,10 @@ impl ModelProvider for AdmittedModel<'_> {
             request.stream = None;
             request.identity = None;
             let check = self.lease.provider_pre_send().ok_or_else(model_revoked)?;
-            let recall_check = self.recall_provider_check.clone();
+            let disclosures = [self.recall_provider_check.clone(), self.persona_provider_check.clone()];
+            let send_disclosures = disclosures.clone();
             let response = ExactRequestAdmission::with_scope(
-                move || check() && recall_check.as_ref().is_none_or(|check| check()),
+                move || check() && send_disclosures.iter().flatten().all(|check| check()),
                 async { self.inner.respond(request).await },
             )
             .await;
@@ -452,10 +542,9 @@ impl ModelProvider for AdmittedModel<'_> {
                     error
                 }
             })?;
-            if let Some(recheck) = self.recall_provider_check.clone()
-                && !tokio::task::spawn_blocking(move || recheck())
-                    .await
-                    .unwrap_or(false)
+            if disclosures.iter().any(Option::is_some)
+                && !tokio::task::spawn_blocking(move || disclosures.iter().flatten().all(|check| check()))
+                    .await.unwrap_or(false)
             {
                 return Err(model_revoked());
             }
@@ -478,6 +567,10 @@ fn unavailable() -> CoreError {
 
 fn recall_unavailable() -> CoreError {
     CoreError::TurnRejected("personal recall processor admission unavailable".to_owned())
+}
+
+fn persona_unavailable() -> CoreError {
+    CoreError::TurnRejected("personal persona processor admission unavailable".to_owned())
 }
 
 fn denied_transcript_operation() -> SessionStoreError {
