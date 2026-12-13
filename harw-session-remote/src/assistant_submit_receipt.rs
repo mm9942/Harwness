@@ -511,6 +511,29 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn historical_receipts_require_the_optional_feature_on_an_observe_only_link() {
+        let options = connect_options();
+        let mut ack = HelloAck {
+            wire_minor: SESSION_WIRE_MINOR,
+            features: vec![ASSISTANT_SUBMIT_STATUS_FEATURE.into()],
+            host_epoch: 2,
+            granted: ClientCaps::OBSERVE,
+        };
+        // Same-epoch status remains available on existing servers.
+        assert!(assistant_presentation::negotiated(&ack, &options));
+        ack.features
+            .push(ASSISTANT_HISTORICAL_RECEIPT_FEATURE.into());
+        assert!(assistant_presentation::negotiated(&ack, &options));
+        ack.granted.steer = true;
+        assert!(!assistant_presentation::negotiated(&ack, &options));
+        ack.granted = ClientCaps::OBSERVE;
+        ack.features.reverse();
+        assert!(!assistant_presentation::negotiated(&ack, &options));
+        ack.features.pop();
+        assert!(!assistant_presentation::negotiated(&ack, &options));
+    }
+
     #[tokio::test]
     async fn lookup_only_exports_correlated_durable_completion()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -659,6 +682,10 @@ mod tests {
                 let query: AssistantSubmitStatusRequest =
                     serde_json::from_value(lookup.params).map_err(|_| "lookup parameters")?;
                 assert!(query.instance == selected);
+                assert!(
+                    query.historical.is_none(),
+                    "legacy status cannot receive the witness"
+                );
                 assert_eq!(query.config_revision, revision);
                 assert_eq!(query.request_id, original_id);
                 let assistant_id = if attempt == 3 {
