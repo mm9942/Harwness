@@ -231,6 +231,7 @@ mod tool_call_tests;
 mod child_info_sender;
 
 const WORKER_ID: &str = "harw-serve-job-worker";
+pub(crate) const PERSONAL_CYCLE_WORKER_ID: &str = "personal-uia-cycle";
 pub(crate) const LEASE_TTL_SECONDS: i64 = 120;
 const MAX_REASON_BYTES: usize = 160;
 
@@ -1635,7 +1636,11 @@ fn check_prompt_claim_scope(
 // diesem Worker und genau diesem Job, Tenant und Workspace sind gültige
 // Kennungen.
 fn check_claim_fence(claim: &JobClaim) -> Result<(), String> {
-    if claim.lease.holder != WORKER_ID {
+    check_claim_fence_for(claim, WORKER_ID)
+}
+
+fn check_claim_fence_for(claim: &JobClaim, expected_worker: &str) -> Result<(), String> {
+    if claim.lease.holder != expected_worker {
         return Err("scope: the job lease is held by another worker".to_owned());
     }
     if claim.lease.work_id != claim.job.id || claim.token.work_id != claim.job.id {

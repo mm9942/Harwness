@@ -584,9 +584,9 @@ fn run_overlap_fixture(
         run_detached_in_scope(home.clone(), workspace.clone(), work.clone(), replacement)?;
         assert!(run_detached_in_scope(home, workspace.clone(), work.clone(), replacement).is_err());
     }
-    // Only the parallel conversation replaces its SessionHost. A detached
-    // worker, reissued launch ticket or Client rotation must leave it alone.
-    let expected_epoch = epoch.get() + u64::from(overlap.is_some());
+    // The local script advances the epoch on its first response. The live
+    // conversation restarts its SessionHost. Client rotation alone preserves it.
+    let expected_epoch = epoch.get() + u64::from(live.is_none() || overlap.is_some());
     assert_eq!(records.durable_epoch()?.get(), expected_epoch);
     let completed = jobs.get(&work)?;
     // JobStore counts requeues in attempts and successful claims in the lease epoch.
@@ -1101,8 +1101,9 @@ fn run_goal_overlap(
     assert_eq!(activity.work_id, work);
     assert_eq!(activity.state, JobState::Completed);
     assert_eq!(activity.verification, Some("verification passed"));
+    // Reopen after the detached worker's write. The original handle caches the admission snapshot.
     assert!(
-        goal_store
+        FileGoalStore::new(&goals)?
             .current()?
             .evidence
             .iter()

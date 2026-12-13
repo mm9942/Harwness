@@ -199,8 +199,9 @@ fn detached_goal_worker_keeps_one_attempt_after_launcher_exit() -> TestResult {
     assert_eq!(latest.state, JobState::Completed);
     assert_eq!(latest.verification, Some("verification passed"));
     assert_eq!(model.first_requests.load(Ordering::SeqCst), 1);
+    // Reopen after the detached worker's write. The original handle caches the admission snapshot.
     assert!(
-        goal_store
+        FileGoalStore::new(&goals)?
             .current()?
             .evidence
             .iter()

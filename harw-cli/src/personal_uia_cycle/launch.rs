@@ -222,7 +222,7 @@ fn run_detached_in_scope(
             let claim = jobs.claim_exact(
                 &job,
                 &ClaimRequest {
-                    worker_id: "personal-uia-cycle".to_owned(),
+                    worker_id: crate::job_worker::PERSONAL_CYCLE_WORKER_ID.to_owned(),
                     lease_ttl: ttl,
                     now: Timestamp::now(),
                 },

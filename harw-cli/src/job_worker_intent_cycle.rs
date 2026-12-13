@@ -191,6 +191,19 @@ pub(super) fn is_intent_cycle_kind(kind: &JobKind) -> bool {
     matches!(kind, JobKind::Custom(name) if name == INTENT_CYCLE_JOB_KIND)
 }
 
+// The durable job determines the expected holder. The generic worker and
+// the detached Personal UIA launcher cannot use each other's claims.
+fn check_cycle_claim_fence(
+    claim: &JobClaim,
+    record: &harw_job_runtime::StoredJob,
+) -> Result<(), String> {
+    if harw_plan_bridge::cycle_job::needs_personal_launcher(record) {
+        super::check_claim_fence_for(claim, super::PERSONAL_CYCLE_WORKER_ID)
+    } else {
+        check_claim_fence(claim)
+    }
+}
+
 /// Executes one claimed intent-cycle job (see module docs).
 pub(super) async fn execute_intent_cycle_claim(
     mut claim: JobClaim,
@@ -201,12 +214,6 @@ pub(super) async fn execute_intent_cycle_claim(
     context: &JobWorkerContext,
 ) -> JobOutcome {
     let work_id = claim.job.id.clone();
-    if let Err(reason) =
-        check_claim_fence(&claim).and_then(|()| check_input_declared_scope(&claim.scope, &input))
-    {
-        tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "intent-cycle job rejected before any model call");
-        return JobOutcome::Failed { reason };
-    }
     let record = match job_store.get(&work_id) {
         Ok(record) => record,
         Err(error) => {
@@ -215,6 +222,12 @@ pub(super) async fn execute_intent_cycle_claim(
             };
         }
     };
+    if let Err(reason) = check_cycle_claim_fence(&claim, &record)
+        .and_then(|()| check_input_declared_scope(&claim.scope, &input))
+    {
+        tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "intent-cycle job rejected before any model call");
+        return JobOutcome::Failed { reason };
+    }
     let Ok(cycle_input) = IntentCycleJobInput::from_job(&record) else {
         return JobOutcome::Failed {
             reason: "intent-cycle input is malformed".to_owned(),
@@ -1047,6 +1060,50 @@ mod tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_model_catalog::lifecycle;
+
+    #[test]
+    fn cycle_claim_requires_the_worker_for_the_stored_job() -> TestResult {
+        use super::super::{
+            LEASE_TTL_SECONDS, PERSONAL_CYCLE_WORKER_ID, WORKER_ID,
+            prompt_claim_guard_tests::{admit, operator_scope, record, temp_dir},
+        };
+        use harw_job_runtime::Budget;
+        use harw_session_store::ClaimRequest;
+
+        for (personal, worker, accepted) in [
+            (false, WORKER_ID, true),
+            (false, PERSONAL_CYCLE_WORKER_ID, false),
+            (true, WORKER_ID, false),
+            (true, PERSONAL_CYCLE_WORKER_ID, true),
+        ] {
+            let root = temp_dir()?;
+            let store = JobStore::new(root.path());
+            let mut input = serde_json::json!({});
+            if personal {
+                input["personal_execution"] =
+                    serde_json::json!(harw_types::ContentDigest::of(b"review"));
+            }
+            let mut job = record("cycle-fence", input, Budget::unbounded(), operator_scope())?;
+            job.job.kind = JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned());
+            admit(&store, &job)?;
+            let mut claim = store
+                .claim(
+                    &job.job.id,
+                    &ClaimRequest {
+                        worker_id: worker.to_owned(),
+                        lease_ttl: jiff::SignedDuration::from_secs(LEASE_TTL_SECONDS),
+                        now: jiff::Timestamp::now(),
+                    },
+                )
+                .map_err(ctx("claim cycle"))?;
+            let stored = store.get(&job.job.id).map_err(ctx("read cycle"))?;
+            assert_eq!(check_cycle_claim_fence(&claim, &stored).is_ok(), accepted);
+            assert_eq!(check_claim_fence(&claim).is_ok(), worker == WORKER_ID);
+            claim.token.work_id = harw_types::WorkId::from_str("other-cycle");
+            assert!(check_cycle_claim_fence(&claim, &stored).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn personal_cycle_route_cannot_escalate_to_the_workers_default() -> TestResult {
