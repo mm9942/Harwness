@@ -190,6 +190,14 @@ The round snapshot adds worker scopes and results, verification, token
 usage, cache hit ratio, the latest judge verdict and available plan
 progress. A missing snapshot means no round has been recorded yet.
 
+Approved local Plan and Goal launches retain a digest of the host preparation
+in the job record. Preserve the workspace binding and any Personal UIA origin
+alongside that record. If either is lost or replaced, restore the original
+records together. The admitted job cannot be claimed as a direct job.
+For older jobs without that digest, a complete loss of the host records is
+indistinguishable from a direct submission. Review legacy backups before
+enabling the worker on a restored profile.
+
 ## 3. What one round decides
 
 `WorkDriver::decide` is pure: no I/O, no randomness, no system clock (`now`

@@ -87,6 +87,9 @@ distinct node IDs and keys. Use full raw ML-DSA-65 transport public keys
 Open the assigned chat and select **Chat settings → Verify owner status**.
 Keep the sheet open until the result arrives. If the action is missing,
 check the profile, live Onion attachment and any VPN binding to that route.
+Even with both pins saved, the action is hidden on Direct IP and whenever
+the native route check fails. Reopen the sheet after establishing an eligible
+Onion attachment. The action should return.
 
 A verified status can be `idle`, `active`, `interrupted` or `failed`.
 **Owner status could not be verified** means the check itself failed.
