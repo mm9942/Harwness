@@ -243,6 +243,7 @@ internal object AppUpdates {
                     info,
                     active = { isActive && current(info) },
                     progress = onProgress,
+                    installed = installedCode(context),
                 ) {
                     val request = URL(info.apkUrl).openConnection() as HttpURLConnection
                     connection = request

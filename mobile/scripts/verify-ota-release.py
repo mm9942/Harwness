@@ -32,7 +32,7 @@ GRADLE = "mobile/android/app/build.gradle.kts"
 MAX_JSON_BYTES = 64 * 1024
 MAX_APK_BYTES = 1024 * 1024 * 1024
 MAX_LIBRARY_BYTES = 512 * 1024 * 1024
-PUBLIC_BETA_FLOOR = 73
+PUBLIC_BETA_FLOOR = 74
 EXPECTED_FEATURES = {
     "local-llama", "android-vpn", "fleet-hub-publisher", "vault-uia-chat",
 }

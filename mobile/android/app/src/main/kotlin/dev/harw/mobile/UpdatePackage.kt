@@ -14,6 +14,18 @@ internal fun UpdateInfo.validPackage(): Boolean {
         apkUrl.startsWith(prefix) && updateFileName.matches(apkUrl.removePrefix(prefix))
 }
 
+private val cachedPackage = Regex("harw-(?:(?:stable|beta)-)?([0-9]+)\\.apk")
+
+// All installation dialogs share a download lock. A partial file here can
+// only belong to an interrupted attempt. Free space before the next write.
+private fun clearObsoletePackages(directory: File, installed: Int) {
+    directory.listFiles()?.forEach { file ->
+        val code = cachedPackage.matchEntire(file.name)?.groupValues?.get(1)?.toIntOrNull()
+        val partial = file.name.startsWith("harw-") && file.extension == "part"
+        if (file.isFile && (partial || (code != null && code <= installed))) file.delete()
+    }
+}
+
 /**
  * Called under the download lock. Keep a verified APK while the user visits
  * Android's installation settings. Read it again before each installer launch.
@@ -23,10 +35,12 @@ internal fun verifiedUpdatePackage(
     info: UpdateInfo,
     active: () -> Boolean,
     progress: (Float) -> Unit,
+    installed: Int,
     open: () -> InputStream,
 ): File? {
-    if (!active() || !info.validPackage()) return null
+    if (!active() || !info.validPackage() || info.versionCode <= installed) return null
     if (!directory.isDirectory && !directory.mkdirs()) return null
+    clearObsoletePackages(directory, installed)
     val apk = File(directory, "harw-${info.channel.wire}-${info.versionCode}.apk")
     if (apk.isFile) {
         val matches = (info.size == 0L || apk.length() == info.size) &&
@@ -43,9 +57,6 @@ internal fun verifiedUpdatePackage(
             }
         }
         if (!matches || !active() || !staging.renameTo(apk)) return null
-        directory.listFiles()?.filter { file ->
-            file != apk && file.name.startsWith("harw-") && file.extension in setOf("apk", "part")
-        }?.forEach { it.delete() }
         return apk
     } finally {
         staging.delete()

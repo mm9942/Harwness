@@ -26,16 +26,16 @@ class UpdatePackageTest {
     fun installerPermissionRoundTripRechecksBytesWithoutAnotherDownload() {
         val dir = folder.newFolder()
         val progress = mutableListOf<Float>()
-        val first = checkNotNull(verifiedUpdatePackage(dir, offer, { true }, { progress.add(it) }) {
+        val first = checkNotNull(verifiedUpdatePackage(dir, offer, { true }, { progress.add(it) }, installed = 74) {
             bytes.inputStream()
         })
         assertArrayEquals(bytes, first.readBytes())
         assertEquals(1f, progress.last())
-        val second = verifiedUpdatePackage(dir, offer, { true }, {}) { error("unexpected second download") }
+        val second = verifiedUpdatePackage(dir, offer, { true }, {}, installed = 74) { error("unexpected second download") }
         assertEquals(first, second)
         first.writeBytes(bytes.copyOf().apply { set(0, 9) })
         var downloads = 0
-        val repaired = verifiedUpdatePackage(dir, offer, { true }, {}) {
+        val repaired = verifiedUpdatePackage(dir, offer, { true }, {}, installed = 74) {
             downloads++
             bytes.inputStream()
         }
@@ -44,13 +44,29 @@ class UpdatePackageTest {
     }
 
     @Test
+    fun cleansObsoletePackagesBeforeDownloadingWithoutErasingTheActiveCandidate() {
+        val dir = folder.newFolder()
+        val old = listOf("harw-74.apk", "harw-beta-73.apk", "harw-stable-61.apk", "harw-1234.part")
+        old.forEach { dir.resolve(it).writeBytes(bytes) }
+        val other = dir.resolve("unrelated.apk").apply { writeBytes(bytes) }
+        val candidate = verifiedUpdatePackage(dir, offer, { true }, {}, installed = 74) {
+            assertTrue(old.none { dir.resolve(it).exists() })
+            assertTrue(other.exists())
+            bytes.inputStream()
+        }
+        assertTrue(checkNotNull(candidate).isFile)
+        assertNull(verifiedUpdatePackage(dir, offer, { true }, {}, installed = 75) { error("downgrade") })
+        assertTrue(other.exists())
+    }
+
+    @Test
     fun interruptionOrOfferChangeLeavesNoPartialOrInstallableFile() {
         val dir = folder.newFolder()
         assertThrows(IOException::class.java) {
-            verifiedUpdatePackage(dir, offer, { true }, {}) { throw IOException("offline") }
+            verifiedUpdatePackage(dir, offer, { true }, {}, installed = 74) { throw IOException("offline") }
         }
         var active = true
-        assertNull(verifiedUpdatePackage(dir, offer, { active }, { active = false }) { bytes.inputStream() })
+        assertNull(verifiedUpdatePackage(dir, offer, { active }, { active = false }, installed = 74) { bytes.inputStream() })
         assertTrue(dir.listFiles()!!.isEmpty())
     }
 
@@ -62,7 +78,7 @@ class UpdatePackageTest {
             offer.copy(size = offer.size + 1),
             offer.copy(sha256 = "0".repeat(64)),
         )) {
-            assertNull(verifiedUpdatePackage(dir, invalid, { true }, {}) { bytes.inputStream() })
+            assertNull(verifiedUpdatePackage(dir, invalid, { true }, {}, installed = 74) { bytes.inputStream() })
             assertTrue(dir.listFiles()!!.isEmpty())
         }
     }
@@ -79,7 +95,7 @@ class UpdatePackageTest {
             offer.copy(versionCode = 0),
         )) {
             assertFalse(invalid.validPackage())
-            assertNull(verifiedUpdatePackage(folder.root, invalid, { true }, {}) { error("unexpected request") })
+            assertNull(verifiedUpdatePackage(folder.root, invalid, { true }, {}, installed = 74) { error("unexpected request") })
         }
     }
 }

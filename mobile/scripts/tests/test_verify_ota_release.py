@@ -15,8 +15,8 @@ VERIFY = runpy.run_path(str(HERE.parents[1] / "verify-ota-release.py"))["verify_
 MODULE = VERIFY.__globals__
 COMMIT = "a" * 40
 SIGNER = "b" * 64
-VERSION = "0.4.20-beta.13"
-NEXT_CODE = 74
+VERSION = "0.4.20-beta.14"
+NEXT_CODE = 75
 
 
 def elf(suffix, machine=183):
@@ -60,7 +60,7 @@ class VerifyOtaReleaseTests(unittest.TestCase):
         self.instrumentation = []
         self.predecessors = {
             "stable": self.write_predecessor("stable", "harw", 61, "0.4.19"),
-            "beta": self.write_predecessor("beta", "harw-beta", 73, "0.4.20-beta.12"),
+            "beta": self.write_predecessor("beta", "harw-beta", 74, "0.4.20-beta.13"),
         }
         self.signers = {}
         self.write_candidate(self.generated_library)
@@ -129,7 +129,7 @@ class VerifyOtaReleaseTests(unittest.TestCase):
         report = self.verify()
         self.assertEqual(report["nativePackaging"], "identical")
         self.assertEqual(report["previousStableVersionCode"], 61)
-        self.assertEqual(report["previousBetaVersionCode"], 73)
+        self.assertEqual(report["previousBetaVersionCode"], 74)
         self.assertEqual(report["apkSha256"], sha(self.apk.read_bytes()))
         self.assertIn(("bash", self.repo / "mobile/scripts/verify-apk", "--require-local-uia", self.apk), self.instrumentation)
 
@@ -199,7 +199,7 @@ class VerifyOtaReleaseTests(unittest.TestCase):
 
     def test_rejects_retained_beta_older_than_the_public_floor(self):
         floor = MODULE["PUBLIC_BETA_FLOOR"]
-        self.predecessors["beta"] = self.write_predecessor("beta", "harw-beta", floor - 1, "0.4.20-beta.11")
+        self.predecessors["beta"] = self.write_predecessor("beta", "harw-beta", floor - 1, "0.4.20-beta.12")
         with self.assertRaisesRegex(ValueError, "older than the public Beta floor"):
             self.verify()
 
@@ -215,7 +215,7 @@ class VerifyOtaReleaseTests(unittest.TestCase):
         check = MODULE["check_checkout"]
         checkouts = runpy.run_path(str(HERE.parents[1] / "verify-ota-release.py"))
         clean_check = checkouts["check_checkout"]
-        source = b'versionCode = 74\nversionName = "0.4.20-beta.13"\nndkVersion = "28.2.13676358"\n'
+        source = f'versionCode = {NEXT_CODE}\nversionName = "{VERSION}"\nndkVersion = "28.2.13676358"\n'.encode()
         lockfile = self.repo / MODULE["LOCKFILE"]
         lockfile.parent.mkdir(parents=True)
         lockfile.write_bytes(b"locked dependency bytes")
