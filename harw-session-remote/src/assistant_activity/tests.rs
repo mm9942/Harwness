@@ -17,7 +17,8 @@ use harw_protocol::{
     },
 };
 use harw_session_host::{
-    AssistantGrantAuthority, ClientIdentity, ConnectionId, HostConfig, HostError, SessionHost,
+    AssistantDeviceGrant, AssistantGrantAuthority, ClientIdentity, ConnectionId, HostConfig,
+    HostError, SessionHost,
     approvals::MemoryApprovals,
     driver::{CancelSignal, DriverFuture, EventSink, Setting, TurnDriver, TurnInput, TurnOutcome},
     membership::VerifiedUserMembership,
@@ -32,8 +33,8 @@ use harw_session_ws::{
     serve_connection_until,
 };
 use harw_types::{
-    ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, PermissionTier, Principal,
-    PrincipalKind, SessionId, TenantId, TrustZone, WorkId,
+    ApprovalActor, AuthStrength, ContentDigest, DeviceId, IngressSurface, NodeId, PermissionTier,
+    Principal, PrincipalKind, SessionId, TenantId, TrustZone, WorkId,
 };
 use tokio::{sync::Notify, task::JoinHandle};
 
@@ -112,6 +113,7 @@ struct ActivityReader {
     member: VerifiedUserMembership,
     grants: Arc<PersonalUiaGrantStore>,
     job: Arc<Mutex<AssistantJobStatusReply>>,
+    work_driver_job: Option<Arc<Mutex<AssistantWorkDriverStatusReply>>>,
     gate: Arc<OnceLock<CarrierDecisionGate>>,
     next_reply: Arc<Mutex<Option<Arc<DeliveryBarrier>>>>,
 }
@@ -133,47 +135,87 @@ impl AssistantPresentationPort for ActivityReader {
         request: AssistantJobStatusRequest,
     ) -> PortFuture<'_, PrivateResponse<AssistantJobStatusReply>> {
         Box::pin(async move {
-            let grant = self
-                .grants
-                .current_grant(&request.instance, &self.member)?
-                .filter(|grant| {
-                    grant
-                        .capabilities
-                        .contains(&AssistantCapability::ObserveActivity)
-                })
-                .ok_or(PortError::NotFound)?;
+            let grant = self.activity_grant(&request.instance)?;
             let value = self.job.lock().map_err(|_| PortError::Revoked)?.clone();
             value
                 .validate_for(&request)
                 .map_err(|_| PortError::NotFound)?;
-            let barrier = self
-                .next_reply
+            self.private_reply(value, grant).await
+        })
+    }
+
+    fn work_driver_status_available(&self) -> bool {
+        self.gate.get().is_some() && self.work_driver_job.is_some()
+    }
+
+    fn work_driver_status(
+        &self,
+        request: AssistantWorkDriverStatusRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantWorkDriverStatusReply>> {
+        Box::pin(async move {
+            let grant = self.activity_grant(&request.instance)?;
+            let value = self
+                .work_driver_job
+                .as_ref()
+                .ok_or(PortError::NotFound)?
                 .lock()
                 .map_err(|_| PortError::Revoked)?
-                .take();
-            if let Some(barrier) = barrier {
-                barrier.sampled.notify_one();
-                barrier.release.notified().await;
-            }
-            let grants = Arc::clone(&self.grants);
-            let carrier = self.gate.get().cloned().ok_or(PortError::Revoked)?;
-            Ok(PrivateResponse {
-                value,
-                guard: PrivateResponseGuard::new(move |transmit| {
-                    carrier(&mut || {
-                        grants
-                            .with_current_delivery(
-                                &grant.instance,
-                                &grant.member,
-                                grant.revision,
-                                grant.expires_at,
-                                AssistantCapability::ObserveActivity,
-                                &mut || transmit().map_err(|_| HostError::Revoked),
-                            )
-                            .map_err(PortError::from)
-                    })
-                }),
+                .clone();
+            value
+                .validate_for(&request)
+                .map_err(|_| PortError::NotFound)?;
+            self.private_reply(value, grant).await
+        })
+    }
+}
+
+impl ActivityReader {
+    fn activity_grant(
+        &self,
+        instance: &AssistantInstanceRef,
+    ) -> Result<AssistantDeviceGrant, PortError> {
+        self.grants
+            .current_grant(instance, &self.member)?
+            .filter(|grant| {
+                grant
+                    .capabilities
+                    .contains(&AssistantCapability::ObserveActivity)
             })
+            .ok_or(PortError::NotFound)
+    }
+
+    async fn private_reply<T>(
+        &self,
+        value: T,
+        grant: AssistantDeviceGrant,
+    ) -> Result<PrivateResponse<T>, PortError> {
+        let barrier = self
+            .next_reply
+            .lock()
+            .map_err(|_| PortError::Revoked)?
+            .take();
+        if let Some(barrier) = barrier {
+            barrier.sampled.notify_one();
+            barrier.release.notified().await;
+        }
+        let grants = Arc::clone(&self.grants);
+        let carrier = self.gate.get().cloned().ok_or(PortError::Revoked)?;
+        Ok(PrivateResponse {
+            value,
+            guard: PrivateResponseGuard::new(move |transmit| {
+                carrier(&mut || {
+                    grants
+                        .with_current_delivery(
+                            &grant.instance,
+                            &grant.member,
+                            grant.revision,
+                            grant.expires_at,
+                            AssistantCapability::ObserveActivity,
+                            &mut || transmit().map_err(|_| HostError::Revoked),
+                        )
+                        .map_err(PortError::from)
+                })
+            }),
         })
     }
 }
@@ -220,16 +262,28 @@ async fn connect(
     job: Arc<Mutex<AssistantJobStatusReply>>,
     next_reply: Arc<Mutex<Option<Arc<DeliveryBarrier>>>>,
 ) -> TestResult<(AssistantActivityConnection, JoinHandle<ConnectionEnd>)> {
-    let gate = Arc::new(OnceLock::new());
     let reader = ActivityReader {
         member: member.clone(),
         grants,
         job,
-        gate: Arc::clone(&gate),
+        work_driver_job: None,
+        gate: Arc::default(),
         next_reply,
     };
+    let (lane, task) = connect_carrier(host, expected, reader, connect_options()).await?;
+    Ok((AssistantActivityConnection::new(lane), task))
+}
+
+async fn connect_carrier(
+    host: &SessionHost,
+    expected: &AssistantInstanceRef,
+    reader: ActivityReader,
+    options: ConnectOptions,
+) -> TestResult<(AssistantPresentationConnection, JoinHandle<ConnectionEnd>)> {
+    let gate = Arc::clone(&reader.gate);
+    let identity = identity(&reader.member);
     let ports = Ports::assistant_with_carrier_gate(
-        Arc::new(host.connect(identity(member))?),
+        Arc::new(host.connect(identity)?),
         Arc::new(reader),
         move |bound| {
             let _ = gate.set(bound);
@@ -244,7 +298,6 @@ async fn connect(
         std::future::pending(),
     ));
     let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
-    let options = connect_options();
     let node = expected.coordinator.node.clone();
     let connection = crate::conn::start(ws, &options, Some(node.clone()), false).await?;
     if !negotiated(connection.hello_ack(), &options) {
@@ -256,7 +309,7 @@ async fn connect(
         expected.coordinator.key_fingerprint,
         AssistantReceiptSource::fixture(),
     );
-    Ok((AssistantActivityConnection::new(lane), task))
+    Ok((lane, task))
 }
 
 #[tokio::test]
@@ -266,51 +319,17 @@ async fn completed_activity_is_independently_visible_and_revocation_fences_the_w
 }
 
 async fn exercise_activity() -> TestResult {
-    let host_directory = tempfile::tempdir()?;
-    let grant_directory = tempfile::tempdir()?;
-    let host = SessionHost::open(
-        HostConfig::new(host_directory.path().to_owned()),
-        Arc::new(NoTurns),
-        Arc::new(MemoryTranscripts::new()),
-        Arc::new(MemoryApprovals::new()),
-    )?;
-    let tenant = TenantId::try_from_str("fixture-tenant")?;
-    let node = NodeId::try_from_str("fixture-coordinator")?;
-    let instance = AssistantInstanceRef {
-        key: AssistantInstanceKey {
-            scope: AssistantScope {
-                issuer: node.clone(),
-                issuer_key_fingerprint: [17; 32],
-                tenant: tenant.clone(),
-                user_id: "fixture-owner".into(),
-            },
-            instance_id: AssistantInstanceId::parse("fixture-assistant")?,
-        },
-        coordinator: CoordinatorRef {
-            node,
-            key_fingerprint: [17; 32],
-            epoch: NonZeroU64::new(host.epoch()).ok_or("host epoch unavailable")?,
-        },
-    };
-    let first = member(&tenant, "fixture-first", 1)?;
-    let second = member(&tenant, "fixture-second", 2)?;
-    let wrong = member(&tenant, "fixture-ungranted", 3)?;
-    let enrolled = Arc::new(Enrolled(vec![first.clone(), second.clone(), wrong.clone()]));
-    let directory = std::fs::File::open(grant_directory.path())?;
-    let grants = Arc::new(PersonalUiaGrantStore::from_directory(
-        directory,
-        instance.clone(),
-        enrolled,
-    )?);
-    let expires = serde_json::from_str("\"2099-01-01T00:00:00Z\"")?;
-    let caps = [
-        AssistantCapability::Discover,
-        AssistantCapability::ObserveActivity,
-    ];
-    let first_revision = grants.grant(&first, None, expires, &caps)?;
-    grants.grant(&second, None, expires, &caps)?;
-    // The third device has an exact presentation grant but no activity grant.
-    grants.grant(&wrong, None, expires, &[AssistantCapability::Discover])?;
+    let ActivityFixture {
+        host,
+        instance,
+        first,
+        second,
+        wrong,
+        first_revision,
+        grants,
+        _host_directory,
+        _grant_directory,
+    } = ActivityFixture::new()?;
 
     let request = AssistantJobStatusRequest {
         instance: instance.clone(),
@@ -421,6 +440,257 @@ async fn exercise_activity() -> TestResult {
     );
 
     for task in [second_ws, other_ws, reopened_ws] {
+        task.abort();
+    }
+    Ok(())
+}
+
+struct ActivityFixture {
+    host: SessionHost,
+    instance: AssistantInstanceRef,
+    first: VerifiedUserMembership,
+    second: VerifiedUserMembership,
+    wrong: VerifiedUserMembership,
+    first_revision: NonZeroU64,
+    grants: Arc<PersonalUiaGrantStore>,
+    _host_directory: tempfile::TempDir,
+    _grant_directory: tempfile::TempDir,
+}
+
+impl ActivityFixture {
+    fn new() -> TestResult<Self> {
+        let host_directory = tempfile::tempdir()?;
+        let grant_directory = tempfile::tempdir()?;
+        let host = SessionHost::open(
+            HostConfig::new(host_directory.path().to_owned()),
+            Arc::new(NoTurns),
+            Arc::new(MemoryTranscripts::new()),
+            Arc::new(MemoryApprovals::new()),
+        )?;
+        let tenant = TenantId::try_from_str("fixture-tenant")?;
+        let node = NodeId::try_from_str("fixture-coordinator")?;
+        let instance = AssistantInstanceRef {
+            key: AssistantInstanceKey {
+                scope: AssistantScope {
+                    issuer: node.clone(),
+                    issuer_key_fingerprint: [17; 32],
+                    tenant: tenant.clone(),
+                    user_id: "fixture-owner".into(),
+                },
+                instance_id: AssistantInstanceId::parse("fixture-assistant")?,
+            },
+            coordinator: CoordinatorRef {
+                node,
+                key_fingerprint: [17; 32],
+                epoch: NonZeroU64::new(host.epoch()).ok_or("host epoch unavailable")?,
+            },
+        };
+        let first = member(&tenant, "fixture-first", 1)?;
+        let second = member(&tenant, "fixture-second", 2)?;
+        let wrong = member(&tenant, "fixture-ungranted", 3)?;
+        let enrolled = Arc::new(Enrolled(vec![first.clone(), second.clone(), wrong.clone()]));
+        let directory = std::fs::File::open(grant_directory.path())?;
+        let grants = Arc::new(PersonalUiaGrantStore::from_directory(
+            directory,
+            instance.clone(),
+            enrolled,
+        )?);
+        let expires = serde_json::from_str("\"2099-01-01T00:00:00Z\"")?;
+        let caps = [
+            AssistantCapability::Discover,
+            AssistantCapability::ObserveActivity,
+        ];
+        let first_revision = grants.grant(&first, None, expires, &caps)?;
+        grants.grant(&second, None, expires, &caps)?;
+        // The third device has an exact presentation grant but no activity grant.
+        grants.grant(&wrong, None, expires, &[AssistantCapability::Discover])?;
+        Ok(Self {
+            host,
+            instance,
+            first,
+            second,
+            wrong,
+            first_revision,
+            grants,
+            _host_directory: host_directory,
+            _grant_directory: grant_directory,
+        })
+    }
+}
+
+#[tokio::test]
+async fn work_driver_activity_is_peer_scoped_and_fences_revocation_before_delivery() -> TestResult {
+    tokio::time::timeout(Duration::from_secs(10), exercise_work_driver_activity()).await?
+}
+
+async fn exercise_work_driver_activity() -> TestResult {
+    let fixture = ActivityFixture::new()?;
+    let instance = &fixture.instance;
+    let request = AssistantWorkDriverStatusRequest {
+        version: AssistantWorkDriverStatusRequest::VERSION,
+        instance: instance.clone(),
+        config_revision: NonZeroU64::MIN,
+        work_id: WorkId::try_from_str("work-driver-fixture-job")?,
+        admission: ContentDigest::of(b"exact approved WorkDriver admission"),
+    };
+    // Deliberately use the same Work ID. The method, negotiated feature and
+    // exact admission shape must still distinguish the two kinds of work.
+    let cycle_request = AssistantJobStatusRequest {
+        instance: instance.clone(),
+        config_revision: request.config_revision,
+        trigger_id: WorkId::try_from_str("fixture-intent-cycle-trigger")?,
+        work_id: request.work_id.clone(),
+    };
+    let sampled_at = jiff::Timestamp::UNIX_EPOCH;
+    let cycle_job = Arc::new(Mutex::new(AssistantJobStatusReply {
+        instance: instance.clone(),
+        config_revision: cycle_request.config_revision,
+        trigger_id: cycle_request.trigger_id.clone(),
+        work_id: cycle_request.work_id.clone(),
+        job_revision: 3,
+        state: AssistantJobState::Running,
+        updated_at: sampled_at,
+        result: None,
+    }));
+    let work_driver_job = Arc::new(Mutex::new(AssistantWorkDriverStatusReply {
+        request: request.clone(),
+        job_revision: 7,
+        attempt_epoch: 1,
+        state: AssistantJobState::Completed,
+        updated_at: sampled_at,
+    }));
+    let reply_barrier = Arc::new(Mutex::new(None));
+    let reader = |member: &VerifiedUserMembership, next_reply| ActivityReader {
+        member: member.clone(),
+        grants: Arc::clone(&fixture.grants),
+        job: Arc::clone(&cycle_job),
+        work_driver_job: Some(Arc::clone(&work_driver_job)),
+        gate: Arc::default(),
+        next_reply,
+    };
+    let (first_carrier, first_ws) = connect_carrier(
+        &fixture.host,
+        instance,
+        reader(&fixture.first, Arc::clone(&reply_barrier)),
+        work_driver_options(),
+    )
+    .await?;
+    let (second_carrier, second_ws) = connect_carrier(
+        &fixture.host,
+        instance,
+        reader(&fixture.second, Arc::default()),
+        work_driver_options(),
+    )
+    .await?;
+    let (other_carrier, other_ws) = connect_carrier(
+        &fixture.host,
+        instance,
+        reader(&fixture.wrong, Arc::default()),
+        work_driver_options(),
+    )
+    .await?;
+    let (cycle_carrier, cycle_ws) = connect_carrier(
+        &fixture.host,
+        instance,
+        reader(&fixture.second, Arc::default()),
+        connect_options(),
+    )
+    .await?;
+    let cancel = ConnectCancellation::new();
+    assert!(matches!(
+        first_carrier
+            .call_assistant::<_, AssistantJobStatusReply>(
+                instance,
+                METHOD_ASSISTANT_JOB_STATUS,
+                &cycle_request,
+                &cancel,
+            )
+            .await,
+        Err(PortError::Denied(_)),
+    ));
+    assert!(matches!(
+        first_carrier
+            .call_assistant::<_, AssistantWorkDriverStatusReply>(
+                instance,
+                METHOD_ASSISTANT_WORK_DRIVER_STATUS,
+                &cycle_request,
+                &cancel,
+            )
+            .await,
+        Err(PortError::Protocol(_)),
+    ));
+    assert!(matches!(
+        cycle_carrier
+            .call_assistant::<_, AssistantWorkDriverStatusReply>(
+                instance,
+                METHOD_ASSISTANT_WORK_DRIVER_STATUS,
+                &request,
+                &cancel,
+            )
+            .await,
+        Err(PortError::Denied(_)),
+    ));
+    let cycle = AssistantActivityConnection::new(cycle_carrier);
+    let intent = cycle.job_status(cycle_request, &cancel).await?;
+    assert_eq!(intent.state, AssistantJobState::Running);
+    assert_eq!(intent.job_revision, 3);
+
+    let first = AssistantWorkDriverConnection::new(first_carrier);
+    let second = AssistantWorkDriverConnection::new(second_carrier);
+    let other = AssistantWorkDriverConnection::new(other_carrier);
+    let first_result = first.work_driver_status(request.clone(), &cancel).await?;
+    let second_result = second.work_driver_status(request.clone(), &cancel).await?;
+    assert!(first_result == second_result);
+    assert_eq!(second_result.state, AssistantJobState::Completed);
+    assert_eq!(second_result.attempt_epoch, 1);
+    assert_eq!(second_result.job_revision, 7);
+    assert!(matches!(
+        other.work_driver_status(request.clone(), &cancel).await,
+        Err(PortError::NotFound),
+    ));
+    let mut forged = request.clone();
+    forged.admission = ContentDigest::of(b"different approval for the same Work ID");
+    assert!(matches!(
+        second.work_driver_status(forged, &cancel).await,
+        Err(PortError::NotFound),
+    ));
+
+    let barrier = Arc::new(DeliveryBarrier::default());
+    *reply_barrier
+        .lock()
+        .map_err(|_| "fixture reply barrier lock")? = Some(Arc::clone(&barrier));
+    let revoke = async {
+        barrier.sampled.notified().await;
+        let result = fixture
+            .grants
+            .revoke(&fixture.first.device, fixture.first_revision);
+        barrier.release.notify_one();
+        result
+    };
+    let (withdrawn, revision) =
+        tokio::join!(first.work_driver_status(request.clone(), &cancel), revoke);
+    assert!(revision? > fixture.first_revision);
+    assert!(
+        withdrawn.is_err(),
+        "prepared WorkDriver status crossed a revoked carrier"
+    );
+    assert_eq!(first_ws.await?, ConnectionEnd::Closed(CloseReason::Revoked));
+
+    let (reopened, reopened_ws) = connect_carrier(
+        &fixture.host,
+        instance,
+        reader(&fixture.first, Arc::default()),
+        work_driver_options(),
+    )
+    .await?;
+    assert!(matches!(
+        AssistantWorkDriverConnection::new(reopened)
+            .work_driver_status(request.clone(), &cancel)
+            .await,
+        Err(PortError::NotFound),
+    ));
+    assert!(second.work_driver_status(request, &cancel).await? == second_result);
+    for task in [second_ws, other_ws, cycle_ws, reopened_ws] {
         task.abort();
     }
     Ok(())

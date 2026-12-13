@@ -3,12 +3,17 @@ package dev.harw.mobile
 import java.io.ByteArrayInputStream
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.ConnectionRoute
+import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityKind
+import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityState
+import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityStatus
 import uniffi.harw_mobile_ffi.ServerProfile
 
 class PersonalUiaSourceTest {
@@ -56,6 +61,52 @@ class PersonalUiaSourceTest {
         assertNotEquals(expected, online.copy(sessionResetEpoch = 1L).personalUiaReceiptScope())
         assertNull(online.copy(phase = ConnectionPhase.REVOKED).personalUiaReceiptScope())
         assertNull(online.copy(forgetRequired = true).personalUiaReceiptScope())
+    }
+
+    private data class ActivityReference(val id: String)
+
+    @Test
+    fun compareAndSetAnchorRequiresExactSlotAndStartingReferenceIncludingAnEmptySelection() {
+        val source = PersonalUiaSource(profile, SessionProfileVisit("source", 0), 7L, "phone")
+        val slot = Any()
+        val starting = ActivityReference("job")
+        val replacement = starting.copy()
+        val anchor = PersonalUiaActivityAnchor(source, slot, starting)
+        assertTrue(anchor.matches(PersonalUiaActivityAnchor(source, slot, starting)))
+        assertFalse(anchor.matches(PersonalUiaActivityAnchor(source, slot, replacement)))
+        assertFalse(anchor.matches(PersonalUiaActivityAnchor(source, Any(), starting)))
+        val empty = PersonalUiaActivityAnchor<ActivityReference>(source, slot, null)
+        assertTrue(empty.matches(PersonalUiaActivityAnchor(source, slot, null)))
+        assertFalse(empty.matches(PersonalUiaActivityAnchor(source, slot, replacement)))
+    }
+
+    @Test
+    fun activityResultDisappearsOnDisconnectOrSelectionChangeAndShowsAfterItsOwnRefresh() {
+        val source = PersonalUiaSource(profile, SessionProfileVisit("source", 0), 7L, "phone")
+        val slot = Any()
+        val old = PersonalUiaActivityAnchor(source, slot, ActivityReference("job"))
+        val renewedReference = ActivityReference("job")
+        val renewed = PersonalUiaActivityAnchor(source, slot, renewedReference)
+        val state = MobilePersonalUiaActivityStatus(
+            kind = MobilePersonalUiaActivityKind.WORK_DRIVER,
+            state = MobilePersonalUiaActivityState.RUNNING,
+            updatedAt = "2026-12-13T00:00:00Z",
+            verifiedCriteria = null,
+            requiresOwnerAcceptance = false,
+        )
+        assertNull(PersonalUiaActivityObservation(old, state).visible(true, renewed))
+        val observed = PersonalUiaActivityObservation(renewed, state)
+        assertNull(observed.visible(true, old))
+        assertEquals(state, observed.visible(true, renewed))
+        assertNull(observed.visible(false, renewed))
+        assertNull(observed.visible(true, null))
+        assertNull(observed.visible(true, PersonalUiaActivityAnchor(source, Any(), renewedReference)))
+        assertNull(observed.visible(true, PersonalUiaActivityAnchor(
+            source.copy(profileVisit = SessionProfileVisit("other", 1)), slot, renewedReference,
+        )))
+        assertNull(observed.visible(true, PersonalUiaActivityAnchor(
+            source.copy(generation = 8L), slot, renewedReference,
+        )))
     }
 
     @Test

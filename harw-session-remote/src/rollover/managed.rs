@@ -654,6 +654,22 @@ impl MountedRollover {
         .map(crate::AssistantActivityConnection::new)
     }
 
+    /// Read one WorkDriver status on the current publication of this exact
+    /// signed Client enrollment, using a distinct OBSERVE-only visit.
+    pub async fn connect_assistant_work_driver(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantWorkDriverConnection> {
+        self.connect_assistant(
+            crate::assistant_activity::work_driver_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantWorkDriverConnection::new)
+    }
+
     async fn connect_assistant(
         self: &Arc<Self>,
         options: ConnectOptions,

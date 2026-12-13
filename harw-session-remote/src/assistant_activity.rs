@@ -2,9 +2,15 @@
 
 use harw_protocol::{
     PortError,
-    channel::{ASSISTANT_ACTIVITY_FEATURE, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES},
-    methods::METHOD_ASSISTANT_JOB_STATUS,
-    uia::{AssistantJobStatusReply, AssistantJobStatusRequest},
+    channel::{
+        ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
+        MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    },
+    methods::{METHOD_ASSISTANT_JOB_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS},
+    uia::{
+        AssistantJobStatusReply, AssistantJobStatusRequest, AssistantWorkDriverStatusRequest,
+        AssistantWorkDriverStatusReply,
+    },
 };
 
 use crate::{
@@ -52,6 +58,53 @@ pub(crate) fn connect_options() -> ConnectOptions {
     assistant_presentation::read_connect_options(
         "Harwness Assistant activity status",
         ASSISTANT_ACTIVITY_FEATURE,
+        MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    )
+}
+
+/// A WorkDriver observation is negotiated separately. This handle cannot
+/// submit messages or reinterpret a WorkDriver reference as an Intent Cycle.
+pub struct AssistantWorkDriverConnection(AssistantPresentationConnection);
+
+impl AssistantWorkDriverConnection {
+    pub(crate) fn new(connection: AssistantPresentationConnection) -> Self {
+        Self(connection)
+    }
+
+    #[must_use]
+    pub fn coordinator_epoch(&self) -> u64 {
+        self.0.coordinator_epoch()
+    }
+
+    /// Check the exact owner-issued admission and one-attempt revision.
+    pub async fn work_driver_status(
+        &self,
+        request: AssistantWorkDriverStatusRequest,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantWorkDriverStatusReply, PortError> {
+        request
+            .validate()
+            .map_err(|error| PortError::Protocol(error.to_string()))?;
+        let reply: AssistantWorkDriverStatusReply = self
+            .0
+            .call_assistant(
+                &request.instance,
+                METHOD_ASSISTANT_WORK_DRIVER_STATUS,
+                &request,
+                cancellation,
+            )
+            .await?;
+        reply
+            .validate_for(&request)
+            .map_err(|error| PortError::Protocol(error.to_string()))?;
+        Ok(reply)
+    }
+}
+
+pub(crate) fn work_driver_options() -> ConnectOptions {
+    assistant_presentation::read_connect_options(
+        "Harwness Assistant WorkDriver status",
+        ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
         MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
     )
 }

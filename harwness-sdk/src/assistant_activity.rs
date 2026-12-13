@@ -6,8 +6,9 @@ use std::{
 };
 
 use harw_protocol::uia::{
-    AssistantCycleResult as WireResult, AssistantJobState as WireState, AssistantJobStatusReply,
-    AssistantJobStatusRequest,
+    AssistantCycleResult as WireResult, AssistantInstanceRef, AssistantJobState as WireState,
+    AssistantJobStatusReply, AssistantJobStatusRequest, AssistantWorkDriverStatusReply,
+    AssistantWorkDriverStatusRequest,
 };
 
 use crate::{PersonalUiaSelection, RemoteCallErrorKind, SdkError};
@@ -21,17 +22,88 @@ pub const MAX_ASSISTANT_ACTIVITY_REFERENCE_BYTES: usize = 4096;
 /// no authority. The pinned coordinator checks the enrolled device's separate
 /// ObserveActivity grant for every read and before releasing the reply.
 pub struct AssistantActivityReference {
-    selection: Weak<()>,
     request: AssistantJobStatusRequest,
-    observation: Mutex<Observation>,
+    binding: ActivityBinding<AssistantJobStatusReply>,
 }
 
-#[derive(Default)]
-enum Observation {
-    #[default]
+/// Selector for one WorkDriver admission, bound to the importing selection.
+/// The coordinator checks the observing device independently on every visit.
+pub struct AssistantWorkDriverReference {
+    request: AssistantWorkDriverStatusRequest,
+    binding: ActivityBinding<AssistantWorkDriverStatusReply>,
+}
+
+/// Redacted state for a reviewed WorkDriver job. The work description,
+/// candidate output and private worker logs stay at the coordinator.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct AssistantWorkDriverStatus {
+    /// Revision of the authoritative job row.
+    pub job_revision: u64,
+    /// Zero before the first claim, one after the single allowed attempt.
+    pub attempt_epoch: u64,
+    /// Current execution state.
+    pub state: AssistantActivityState,
+    /// RFC 3339 update time at the coordinator.
+    pub updated_at: String,
+}
+
+struct ActivityBinding<R> {
+    selection: Weak<()>,
+    observation: Mutex<Observation<R>>,
+}
+
+enum Observation<R> {
     Initial,
-    Observed(Box<AssistantJobStatusReply>),
+    Observed(Box<R>),
     Retired,
+}
+
+impl<R> ActivityBinding<R> {
+    fn new(selection: &PersonalUiaSelection) -> Self {
+        Self {
+            selection: selection.receipt_selection().generation(),
+            observation: Mutex::new(Observation::Initial),
+        }
+    }
+
+    fn check(
+        &self,
+        selection: &PersonalUiaSelection,
+        instance: &AssistantInstanceRef,
+        revision: NonZeroU64,
+    ) -> crate::Result<()> {
+        if !selection
+            .receipt_selection()
+            .matches_generation(&self.selection)
+            || matches!(
+                *self.observation.lock().map_err(|_| denied())?,
+                Observation::Retired
+            )
+        {
+            return Err(denied());
+        }
+        check_selection(selection, instance, revision)
+    }
+
+    fn retire(&self) {
+        if let Ok(mut observation) = self.observation.lock() {
+            *observation = Observation::Retired;
+        }
+    }
+
+    fn remember(&self, reply: R, follows: fn(&R, &R) -> bool) -> crate::Result<()> {
+        let mut observation = self.observation.lock().map_err(|_| denied())?;
+        match &*observation {
+            Observation::Retired => return Err(denied()),
+            Observation::Observed(previous) if !follows(&reply, previous) => {
+                return Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol));
+            }
+            Observation::Initial | Observation::Observed(_) => {}
+        }
+        *observation = Observation::Observed(Box::new(reply));
+        Ok(())
+    }
 }
 
 /// Current state of the exact selected occurrence.
@@ -106,12 +178,74 @@ impl PersonalUiaSelection {
         let request: AssistantJobStatusRequest =
             serde_json::from_slice(document).map_err(|_| invalid())?;
         request.validate().map_err(|_| invalid())?;
-        check_selection(self, &request)?;
+        check_selection(self, &request.instance, request.config_revision)?;
         Ok(AssistantActivityReference {
-            selection: self.receipt_selection().generation(),
             request,
-            observation: Mutex::default(),
+            binding: ActivityBinding::new(self),
         })
+    }
+
+    /// Import the exact WorkDriver reference from the Owner's `uia work` export.
+    /// Importing on a second device requires its own current selection and grant.
+    ///
+    /// # Errors
+    /// Refuses oversized or malformed references, Intent Cycles, unselected
+    /// identities, coordinator changes and stale configuration revisions.
+    pub fn import_work_driver(
+        &self,
+        document: &[u8],
+    ) -> crate::Result<AssistantWorkDriverReference> {
+        let request =
+            AssistantWorkDriverStatusRequest::decode_document(document).map_err(|_| {
+                SdkError::invalid("assistant.work_driver", "invalid WorkDriver reference")
+            })?;
+        check_selection(self, &request.instance, request.config_revision)?;
+        Ok(AssistantWorkDriverReference {
+            request,
+            binding: ActivityBinding::new(self),
+        })
+    }
+}
+
+impl AssistantWorkDriverReference {
+    /// Opaque ID issued for the reviewed job.
+    #[must_use]
+    pub fn work_id(&self) -> &str {
+        self.request.work_id.as_str()
+    }
+
+    pub(crate) fn request(
+        &self,
+        selection: &PersonalUiaSelection,
+    ) -> crate::Result<AssistantWorkDriverStatusRequest> {
+        self.binding.check(
+            selection,
+            &self.request.instance,
+            self.request.config_revision,
+        )?;
+        Ok(self.request.clone())
+    }
+
+    pub(crate) fn retire(&self) {
+        self.binding.retire();
+    }
+
+    pub(crate) fn observe(
+        &self,
+        reply: AssistantWorkDriverStatusReply,
+    ) -> crate::Result<AssistantWorkDriverStatus> {
+        reply
+            .validate_for(&self.request)
+            .map_err(|_| SdkError::RemoteCall(RemoteCallErrorKind::Protocol))?;
+        let status = AssistantWorkDriverStatus {
+            job_revision: reply.job_revision,
+            attempt_epoch: reply.attempt_epoch,
+            state: activity_state(reply.state),
+            updated_at: reply.updated_at.to_string(),
+        };
+        self.binding
+            .remember(reply, AssistantWorkDriverStatusReply::follows)?;
+        Ok(status)
     }
 }
 
@@ -132,26 +266,16 @@ impl AssistantActivityReference {
         &self,
         selection: &PersonalUiaSelection,
     ) -> crate::Result<AssistantJobStatusRequest> {
-        if !selection
-            .receipt_selection()
-            .matches_generation(&self.selection)
-        {
-            return Err(denied());
-        }
-        check_selection(selection, &self.request)?;
-        if matches!(
-            *self.observation.lock().map_err(|_| denied())?,
-            Observation::Retired
-        ) {
-            return Err(denied());
-        }
+        self.binding.check(
+            selection,
+            &self.request.instance,
+            self.request.config_revision,
+        )?;
         Ok(self.request.clone())
     }
 
     pub(crate) fn retire(&self) {
-        if let Ok(mut observation) = self.observation.lock() {
-            *observation = Observation::Retired;
-        }
+        self.binding.retire();
     }
 
     pub(crate) fn observe(
@@ -162,17 +286,7 @@ impl AssistantActivityReference {
         reply.validate_for(&self.request).map_err(|_| invalid())?;
         let next = AssistantActivityStatus {
             job_revision: reply.job_revision,
-            state: match reply.state {
-                WireState::Pending => AssistantActivityState::Pending,
-                WireState::Ready => AssistantActivityState::Ready,
-                WireState::Running => AssistantActivityState::Running,
-                WireState::OutcomeUnknown => AssistantActivityState::OutcomeUnknown,
-                WireState::Blocked => AssistantActivityState::Blocked,
-                WireState::Completed => AssistantActivityState::Completed,
-                WireState::Failed => AssistantActivityState::Failed,
-                WireState::TimedOut => AssistantActivityState::TimedOut,
-                WireState::Cancelled => AssistantActivityState::Cancelled,
-            },
+            state: activity_state(reply.state),
             updated_at: reply.updated_at.to_string(),
             result: reply.result.map(
                 |WireResult {
@@ -190,24 +304,33 @@ impl AssistantActivityReference {
                 },
             ),
         };
-        let mut observation = self.observation.lock().map_err(|_| denied())?;
-        match &*observation {
-            Observation::Retired => return Err(denied()),
-            Observation::Observed(previous) if !reply.follows(previous) => return Err(invalid()),
-            Observation::Initial | Observation::Observed(_) => {}
-        }
-        *observation = Observation::Observed(Box::new(reply));
+        self.binding
+            .remember(reply, AssistantJobStatusReply::follows)?;
         Ok(next)
+    }
+}
+
+fn activity_state(state: WireState) -> AssistantActivityState {
+    match state {
+        WireState::Pending => AssistantActivityState::Pending,
+        WireState::Ready => AssistantActivityState::Ready,
+        WireState::Running => AssistantActivityState::Running,
+        WireState::OutcomeUnknown => AssistantActivityState::OutcomeUnknown,
+        WireState::Blocked => AssistantActivityState::Blocked,
+        WireState::Completed => AssistantActivityState::Completed,
+        WireState::Failed => AssistantActivityState::Failed,
+        WireState::TimedOut => AssistantActivityState::TimedOut,
+        WireState::Cancelled => AssistantActivityState::Cancelled,
     }
 }
 
 fn check_selection(
     selection: &PersonalUiaSelection,
-    request: &AssistantJobStatusRequest,
+    instance: &AssistantInstanceRef,
+    revision: NonZeroU64,
 ) -> crate::Result<()> {
     let selected = selection.presentation().ok_or_else(denied)?;
-    if selected.instance != request.instance || selected.config_revision != request.config_revision
-    {
+    if &selected.instance != instance || selected.config_revision != revision {
         return Err(denied());
     }
     Ok(())
@@ -219,9 +342,9 @@ fn denied() -> SdkError {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-    use crate::{AssistantPresentationSnapshot, PersonalUiaUpdate};
     use super::*;
+    use crate::{AssistantPresentationSnapshot, PersonalUiaUpdate};
+    use serde_json::json;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -260,6 +383,80 @@ mod tests {
         let mut selection = PersonalUiaSelection::default();
         selection.select(snapshot)?;
         Ok((selection, document))
+    }
+
+    #[test]
+    fn work_driver_reference_is_bound_to_an_independent_current_selection() -> TestResult {
+        let (mut owner, cycle) = fixture()?;
+        let (other, _) = fixture()?;
+        let selected = owner.presentation().ok_or("selection missing")?;
+        let mut wire = json!({
+            "version": 1, "instance": selected.instance, "config_revision": 1,
+            "work_id": "work-driver", "admission": "15".repeat(32),
+        });
+        let document = serde_json::to_vec(&wire)?;
+        let first = owner.import_work_driver(&document)?;
+        let second = other.import_work_driver(&document)?;
+        assert_eq!(first.work_id(), "work-driver");
+        assert!(first.request(&other).is_err());
+        assert!(second.request(&owner).is_err());
+        assert!(owner.import_activity(&document).is_err());
+        assert!(owner.import_work_driver(&cycle).is_err());
+        wire["state"] = json!("completed");
+        assert!(
+            owner
+                .import_work_driver(&serde_json::to_vec(&wire)?)
+                .is_err()
+        );
+        wire.as_object_mut().ok_or("fixture")?.remove("state");
+        wire["config_revision"] = json!(2);
+        assert!(
+            owner
+                .import_work_driver(&serde_json::to_vec(&wire)?)
+                .is_err()
+        );
+        wire["config_revision"] = json!(1);
+        wire["instance"]["coordinator"]["epoch"] = json!(2);
+        assert!(
+            owner
+                .import_work_driver(&serde_json::to_vec(&wire)?)
+                .is_err()
+        );
+
+        let mut reply = AssistantWorkDriverStatusReply {
+            request: first.request(&owner)?,
+            job_revision: 0,
+            attempt_epoch: 0,
+            state: WireState::Ready,
+            updated_at: serde_json::from_value(json!("2026-04-04T00:00:00Z"))?,
+        };
+        let initial = first.observe(reply.clone())?;
+        assert_eq!(initial, second.observe(reply.clone())?);
+        assert_eq!(initial.attempt_epoch, 0);
+        reply.job_revision = 1;
+        reply.attempt_epoch = 1;
+        reply.state = WireState::Running;
+        first.observe(reply.clone())?;
+        let mut expired = reply.clone();
+        expired.state = WireState::OutcomeUnknown;
+        first.observe(expired)?;
+        assert!(first.observe(reply.clone()).is_err());
+        reply.job_revision = 2;
+        reply.state = WireState::Completed;
+        let final_status = first.observe(reply.clone())?;
+        assert_eq!(final_status, second.observe(reply.clone())?);
+        let mut inconsistent = reply.clone();
+        inconsistent.job_revision += 1;
+        inconsistent.state = WireState::Running;
+        assert!(first.observe(inconsistent).is_err());
+        first.retire();
+        assert!(first.request(&owner).is_err());
+        assert!(first.observe(reply.clone()).is_err());
+        assert!(second.observe(reply).is_ok());
+        let next = owner.import_work_driver(&document)?;
+        owner.clear();
+        assert!(next.request(&owner).is_err());
+        Ok(())
     }
 
     #[test]

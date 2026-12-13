@@ -12,6 +12,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -22,6 +23,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityKind
+import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityStatus
 
@@ -30,7 +33,9 @@ private class ActivityRead(
     val entry: PersonalUiaEntry,
     val document: Uri? = null,
     val reauthorize: Boolean = false,
-)
+) {
+    val anchor = entry.activityAnchor(source)
+}
 
 @Composable
 internal fun PersonalUiaActivityPanel(
@@ -43,58 +48,66 @@ internal fun PersonalUiaActivityPanel(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val resolver = LocalContext.current.contentResolver
     var picker by remember { mutableStateOf<ActivityRead?>(null) }
-    var read by remember(source, entry?.slot) { mutableStateOf<ActivityRead?>(null) }
-    var status by remember(source, entry?.slot) { mutableStateOf<MobilePersonalUiaActivityStatus?>(null) }
-    var failed by remember(source, entry?.slot) { mutableStateOf(false) }
+    var read by remember(connection, source, entry?.slot) { mutableStateOf<ActivityRead?>(null) }
+    var observation by remember(connection, source, entry?.slot) {
+        mutableStateOf<PersonalUiaActivityObservation<MobilePersonalUiaActivityReference>?>(null)
+    }
+    var failed by remember(connection, source, entry?.slot) {
+        mutableStateOf<PersonalUiaActivityAnchor<MobilePersonalUiaActivityReference>?>(null)
+    }
+    val currentEnabled by rememberUpdatedState(enabled)
+    val anchor = if (source != null) entry?.activityAnchor(source) else null
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val pending = picker
         picker = null
-        if (uri != null && pending != null && pending.source == source && pending.entry.slot === entry?.slot &&
-            connection.personalUiaActivityCurrent(pending.source, pending.entry)
+        if (uri != null && enabled && pending != null && pending.anchor.matches(anchor) &&
+            connection.personalUiaActivityReferenceCurrent(pending.source, pending.entry)
         ) read = ActivityRead(pending.source, pending.entry, uri)
     }
-    DisposableEffect(lifecycle, source, entry?.slot) {
+    DisposableEffect(lifecycle, connection, source, entry?.slot) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
-                status = null
-                failed = false
+                observation = null
+                failed = null
             }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(lifecycle, read, enabled) {
+    LaunchedEffect(lifecycle, connection, read, enabled) {
         if (!enabled) {
             read = null
-            status = null
-            failed = false
+            observation = null
+            failed = null
             return@LaunchedEffect
         }
         val pending = read ?: return@LaunchedEffect
         var started = false
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            fun current() = read === pending && lifecycle.currentState == Lifecycle.State.RESUMED &&
-                connection.personalUiaActivityCurrent(pending.source, pending.entry)
-            if (started || !current()) return@repeatOnLifecycle
+            if (started) return@repeatOnLifecycle
             started = true
-            status = null
-            failed = false
+            fun stillReading() = currentEnabled && read === pending && lifecycle.currentState == Lifecycle.State.RESUMED
+            fun current() = stillReading() && connection.personalUiaActivityReferenceCurrent(pending.source, pending.entry)
             try {
-                readActivity(connection, resolver, pending, ::current) { status = it }
-                if (current() && status == null) failed = true
+                if (!current()) return@repeatOnLifecycle
+                observation = null
+                failed = null
+                observation = readActivity(connection, resolver, pending, ::stillReading)
+                if (current() && observation == null) failed = pending.anchor
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (current()) failed = true
+                if (current()) failed = pending.anchor
             } finally {
                 if (read === pending) read = null
             }
         }
     }
     if (entry == null) return
-    val available = enabled && source != null && read == null && picker == null
+    val selected = enabled && source != null && connection.personalUiaActivityReferenceCurrent(source, entry)
+    val available = selected && read == null && picker == null
     OutlinedButton(enabled = available, onClick = {
-        if (source != null && connection.personalUiaActivityCurrent(source, entry)) {
+        if (source != null && connection.personalUiaActivityReferenceCurrent(source, entry)) {
             onProtectActivity()
             picker = ActivityRead(source, entry)
             launcher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
@@ -102,52 +115,53 @@ internal fun PersonalUiaActivityPanel(
     }) { Text(stringResource(R.string.personal_uia_activity_import)) }
     if (entry.activity != null) {
         OutlinedButton(enabled = available, onClick = {
-            if (source != null && connection.personalUiaActivityCurrent(source, entry)) {
+            if (source != null && connection.personalUiaActivityReferenceCurrent(source, entry)) {
                 onProtectActivity()
                 read = ActivityRead(source, entry)
             }
         }) { Text(stringResource(R.string.personal_uia_activity_check)) }
         OutlinedButton(enabled = available, onClick = {
-            if (source != null && connection.personalUiaActivityCurrent(source, entry)) {
+            if (source != null && connection.personalUiaActivityReferenceCurrent(source, entry)) {
                 onProtectActivity()
                 read = ActivityRead(source, entry, reauthorize = true)
             }
         }) { Text(stringResource(R.string.personal_uia_activity_reauthorize)) }
     }
-    if (read != null) Text(stringResource(R.string.personal_uia_activity_checking))
-    if (failed) Text(stringResource(R.string.personal_uia_activity_failed_read))
-    status?.let { ActivityStatusText(it) }
+    if (selected && read?.anchor?.matches(anchor) == true) {
+        Text(stringResource(R.string.personal_uia_activity_checking))
+    }
+    if (available && failed?.matches(anchor) == true) Text(stringResource(R.string.personal_uia_activity_failed_read))
+    observation?.visible(available, anchor)?.let { ActivityStatusText(it) }
 }
 
 private suspend fun readActivity(
     connection: HarwConnection,
     resolver: ContentResolver,
     pending: ActivityRead,
-    current: () -> Boolean,
-    onStatus: (MobilePersonalUiaActivityStatus?) -> Unit,
-) {
+    stillReading: () -> Boolean,
+): PersonalUiaActivityObservation<MobilePersonalUiaActivityReference>? {
     val uri = pending.document
     if (uri == null) {
-        val result = connection.readSavedPersonalUiaActivity(pending.source, pending.entry, pending.reauthorize)
-        if (current()) onStatus(result)
-        return
+        return connection.readSavedPersonalUiaActivity(pending.source, pending.entry, pending.reauthorize, stillReading)
     }
 
-    val visit = connection.reopenPersonalUiaVisit(pending.source, pending.entry, activityOnly = true) ?: return
-    try {
+    fun current() = stillReading() && connection.personalUiaActivityReferenceCurrent(pending.source, pending.entry)
+    val visit = connection.reopenPersonalUiaVisit(pending.source, pending.entry, activityOnly = true) ?: return null
+    return try {
+        if (!current()) return null
         val document = withContext(Dispatchers.IO) {
             requireNotNull(resolver.openInputStream(uri)).use(::readPersonalUiaSelection)
         }
         val reference = try {
+            if (!current()) return null
             visit.importActivity(document)
         } finally {
             document.fill(0)
-        }
-        val result = reference?.let { visit.activity(it) }
-        if (current() && result != null) {
-            connection.rememberPersonalUiaActivity(pending.source, pending.entry, reference)
-            onStatus(result)
-        }
+        } ?: return null
+        if (!current()) return null
+        val result = visit.activity(reference) ?: return null
+        if (!current() || !connection.replacePersonalUiaActivity(pending.source, pending.entry, reference)) return null
+        PersonalUiaActivityObservation(pending.entry.activityAnchor(pending.source, reference), result)
     } finally {
         visit.retire()
     }
@@ -166,7 +180,11 @@ private fun ActivityStatusText(observed: MobilePersonalUiaActivityStatus) {
         MobilePersonalUiaActivityState.TIMED_OUT -> R.string.personal_uia_activity_timed_out
         MobilePersonalUiaActivityState.CANCELLED -> R.string.personal_uia_activity_cancelled
     }
-    Text(stringResource(label))
+    val source = when (observed.kind) {
+        MobilePersonalUiaActivityKind.INTENT_CYCLE -> R.string.personal_uia_activity_cycle_status
+        MobilePersonalUiaActivityKind.WORK_DRIVER -> R.string.personal_uia_activity_work_driver_status
+    }
+    Text(stringResource(source, stringResource(label)))
     Text(stringResource(R.string.personal_uia_activity_updated, observed.updatedAt))
     observed.verifiedCriteria?.let { count ->
         Text(stringResource(R.string.personal_uia_activity_verified_criteria, count.toLong()))

@@ -122,7 +122,8 @@ pub use approval::{
 #[cfg(feature = "onion")]
 pub use assistant_activity::{
     AssistantActivityReference, AssistantActivityResult, AssistantActivityState,
-    AssistantActivityStatus, MAX_ASSISTANT_ACTIVITY_REFERENCE_BYTES,
+    AssistantActivityStatus, AssistantWorkDriverReference, AssistantWorkDriverStatus,
+    MAX_ASSISTANT_ACTIVITY_REFERENCE_BYTES,
 };
 #[cfg(feature = "onion")]
 pub use assistant_conversation::{

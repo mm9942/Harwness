@@ -31,7 +31,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ApprovalDecision
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
-import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityStatus
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceiptStatus
 import uniffi.harw_mobile_ffi.MobileApproval
@@ -2316,33 +2315,42 @@ internal class HarwConnection(private val context: Context, private val localBac
         personalUiaSourceCurrent(expected) && state.value.personalUiaReceiptScope() == entry.scope &&
             personalUiaSelections.value.selectedSlot === entry.slot
 
-    fun rememberPersonalUiaActivity(
+    fun personalUiaActivityReferenceCurrent(expected: PersonalUiaSource, entry: PersonalUiaEntry): Boolean =
+        personalUiaActivityCurrent(expected, entry) &&
+            entry.activityAnchor(expected).matches(personalUiaSelections.value.selected?.activityAnchor(expected))
+
+    fun replacePersonalUiaActivity(
         expected: PersonalUiaSource,
         entry: PersonalUiaEntry,
-        activity: MobilePersonalUiaActivityReference?,
-    ) {
-        if (!personalUiaActivityCurrent(expected, entry)) return
+        activity: MobilePersonalUiaActivityReference,
+    ): Boolean {
+        if (!personalUiaActivityCurrent(expected, entry)) return false
         val current = personalUiaSelections.value
-        mutablePersonalUiaSelections.value = current.copy(entries = current.entries.map {
-            if (it.slot === entry.slot) it.withActivity(activity) else it
+        val selected = current.selected ?: return false
+        if (!entry.activityAnchor(expected).matches(selected.activityAnchor(expected))) return false
+        val next = current.copy(entries = current.entries.map {
+            if (it === selected) selected.withActivity(activity) else it
         })
+        return mutablePersonalUiaSelections.compareAndSet(current, next)
     }
 
     suspend fun readSavedPersonalUiaActivity(
         expected: PersonalUiaSource,
         entry: PersonalUiaEntry,
         reauthorize: Boolean,
-    ): MobilePersonalUiaActivityStatus? {
+        stillReading: () -> Boolean,
+    ): PersonalUiaActivityObservation<MobilePersonalUiaActivityReference>? {
         val native = core ?: return null
         val activity = entry.activity ?: return null
-        fun current() = core === native && personalUiaActivityCurrent(expected, entry) &&
-            personalUiaSelections.value.selected?.activity === activity
+        fun current() = stillReading() && core === native && personalUiaActivityReferenceCurrent(expected, entry)
         if (!current()) return null
-        if (!reauthorize) return native.readPersonalUiaActivity(expected.profile, activity).takeIf { current() }
+        if (!reauthorize) {
+            val status = native.readPersonalUiaActivity(expected.profile, activity)
+            return if (current()) PersonalUiaActivityObservation(entry.activityAnchor(expected), status) else null
+        }
         val refreshed = native.refreshPersonalUiaActivity(expected.profile, activity)
-        if (!current()) return null
-        rememberPersonalUiaActivity(expected, entry, refreshed.reference)
-        return refreshed.status
+        if (!current() || !replacePersonalUiaActivity(expected, entry, refreshed.reference)) return null
+        return PersonalUiaActivityObservation(entry.activityAnchor(expected, refreshed.reference), refreshed.status)
     }
 
     fun completePersonalUiaReceipt(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry) {

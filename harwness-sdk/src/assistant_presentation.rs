@@ -9,7 +9,7 @@ use harw_session_remote::{
 };
 
 use crate::{
-    AssistantActivityReference, AssistantActivityStatus, AssistantConversation,
+    AssistantActivityReference, AssistantActivityStatus, AssistantConversation, AssistantWorkDriverReference, AssistantWorkDriverStatus,
     AssistantHistoryReader, AssistantInstanceRef,
     AssistantPresentationSnapshot, AssistantSubmitReceipt, AssistantSubmitStatus,
     ConnectionProfile, NodeContext,
@@ -254,6 +254,65 @@ impl AssistantPresentationClient {
             }
             channel
                 .job_status(request, &cancellation)
+                .await
+                .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+        }
+        .await;
+        match reply {
+            Ok(reply) => reference.observe(reply),
+            Err(error) => {
+                if loses_selection(&error)
+                    || matches!(
+                        &error,
+                        SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged)
+                    )
+                {
+                    reference.retire();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Observe one approved WorkDriver job on its own read-only visit.
+    /// This operation cannot claim, restart, publish or cancel work.
+    ///
+    /// # Errors
+    /// Refuses incompatible peers, a stale selection or epoch, a missing
+    /// ObserveActivity grant, and inconsistent or regressing job state.
+    pub async fn read_work_driver(
+        &self,
+        selection: &PersonalUiaSelection,
+        reference: &AssistantWorkDriverReference,
+    ) -> crate::Result<AssistantWorkDriverStatus> {
+        let request = reference.request(selection)?;
+        let cancellation = ConnectCancellation::new();
+        let _stop = cancellation.clone().drop_guard();
+        let reply = async {
+            self.validate_target(&request.instance)?;
+            let channel = match &self.managed {
+                Some(owner) => {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                    Box::pin(owner.connect_assistant_work_driver(deadline, &cancellation))
+                        .await
+                        .map_err(SdkError::from_rollover)?
+                }
+                None => {
+                    let connector = self.context.onion_connector().await?;
+                    Box::pin(
+                        connector.connect_assistant_work_driver(&self.profile.0, &cancellation),
+                    )
+                    .await
+                    .map_err(RemoteConnectError::from_remote)?
+                }
+            };
+            if channel.coordinator_epoch() != request.instance.coordinator.epoch.get() {
+                return Err(SdkError::RemoteCall(
+                    RemoteCallErrorKind::AssistantCoordinatorChanged,
+                ));
+            }
+            channel
+                .work_driver_status(request, &cancellation)
                 .await
                 .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
         }

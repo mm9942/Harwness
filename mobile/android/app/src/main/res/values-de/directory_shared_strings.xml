@@ -81,6 +81,8 @@
     <string name="personal_uia_activity_checking">Jobstatus wird geprüft…</string>
     <string name="personal_uia_activity_failed_read">Der Jobstatus konnte nicht geprüft werden.</string>
     <string name="personal_uia_activity_pending">Ausstehend</string>
+    <string name="personal_uia_activity_work_driver_status">WorkDriver · %1$s</string>
+    <string name="personal_uia_activity_cycle_status">Intent-Cycle · %1$s</string>
     <string name="personal_uia_activity_ready">Bereit</string>
     <string name="personal_uia_activity_running">Läuft</string>
     <string name="personal_uia_activity_outcome_unknown">Keine aktive Worker-Lease. Ergebnis unklar.</string>

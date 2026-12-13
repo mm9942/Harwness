@@ -94,7 +94,7 @@ pub use core::cloud_assistant::{
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
 pub use core::{MobileApprovalAuthorization, MobileCore};
 pub use core::personal_uia::{
-    MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
+    MobilePersonalUiaActivityKind, MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
     MobilePersonalUiaAvailability, MobilePersonalUiaConversationPage, MobilePersonalUiaHistoryPage,
     MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaPresentation,
     MobilePersonalUiaPendingSend, MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus, MobilePersonalUiaRecovery,

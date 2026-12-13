@@ -171,8 +171,15 @@ pub enum MobilePersonalUiaActivityState {
     OutcomeUnknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaActivityKind {
+    IntentCycle,
+    WorkDriver,
+}
+
 #[derive(uniffi::Record)]
 pub struct MobilePersonalUiaActivityStatus {
+    pub kind: MobilePersonalUiaActivityKind,
     pub state: MobilePersonalUiaActivityState,
     pub updated_at: String,
     pub verified_criteria: Option<u32>,
@@ -185,10 +192,11 @@ pub struct MobilePersonalUiaActivityReference {
     #[cfg(feature = "onion")]
     profile: ServerProfile,
     #[cfg(feature = "onion")]
-    request: AssistantJobStatusRequest,
-    #[cfg(feature = "onion")]
-    last_status: Arc<Mutex<Option<AssistantJobStatusReply>>>,
+    activity: activity::ScopedActivity,
 }
+
+#[cfg(feature = "onion")]
+mod activity;
 
 #[derive(uniffi::Record)]
 pub struct MobilePersonalUiaActivityRefresh {
@@ -418,7 +426,11 @@ impl MobileCore {
                 return Err(unavailable());
             }
             let visit = self
-                .open_personal_uia_ref_on(expected_profile, reference.request.instance.clone(), PersonalUiaLane::Activity)
+                .open_personal_uia_ref_on(
+                    expected_profile,
+                    reference.activity.instance().clone(),
+                    PersonalUiaLane::Activity,
+                )
                 .await?;
             visit.read_activity(reference).await
         }
@@ -441,22 +453,18 @@ impl MobileCore {
                 return Err(unavailable());
             }
             let epoch = self.shared.state().active()?.backend.host_epoch();
-            let expected = refresh_personal_instance(&reference.request.instance, epoch)?;
+            let expected = refresh_personal_instance(reference.activity.instance(), epoch)?;
             // The common verified path checks the current saved profile, live pin and
             // freshly authenticated exact instance, prior to the separate activity read.
             let visit = self
                 .open_personal_uia_ref_on(expected_profile, expected.clone(), PersonalUiaLane::Activity)
                 .await?;
-            if visit.config_revision != reference.request.config_revision {
+            if visit.config_revision != reference.activity.config_revision() {
                 return Err(unavailable());
             }
             let refreshed = Arc::new(MobilePersonalUiaActivityReference {
                 profile: reference.profile.clone(),
-                request: AssistantJobStatusRequest {
-                    instance: expected,
-                    ..reference.request.clone()
-                },
-                last_status: Arc::clone(&reference.last_status),
+                activity: reference.activity.with_instance(expected)?,
             });
             let status = visit.read_activity(Arc::clone(&refreshed)).await?;
             Ok(MobilePersonalUiaActivityRefresh {
@@ -681,16 +689,15 @@ impl MobilePersonalUiaVisit {
             if !self.reader.current() {
                 return Err(MobileError::Disconnected);
             }
-            let request = parse_activity_reference(&document)?;
-            if request.instance != self.reader.expected
-                || request.config_revision != self.config_revision
+            let activity = activity::ScopedActivity::decode(&document)?;
+            if activity.instance() != &self.reader.expected
+                || activity.config_revision() != self.config_revision
             {
                 return Err(unavailable());
             }
             Ok(Arc::new(MobilePersonalUiaActivityReference {
                 profile: self.reader.profile.profile.clone(),
-                request,
-                last_status: Arc::default(),
+                activity,
             }))
         }
         #[cfg(not(feature = "onion"))]
@@ -708,72 +715,14 @@ impl MobilePersonalUiaVisit {
         #[cfg(feature = "onion")]
         {
             if reference.profile != self.reader.profile.profile
-                || reference.request.instance != self.reader.expected
-                || reference.request.config_revision != self.config_revision
+                || reference.activity.instance() != &self.reader.expected
+                || reference.activity.config_revision() != self.config_revision
             {
                 return Err(unavailable());
             }
             self.reader
                 .run_on(PersonalUiaLane::Activity, Duration::from_secs(45), move |reader, deadline, cancellation| async move {
-                    let connection = reader
-                        .shared
-                        .dialer
-                        .connect_assistant_activity(
-                            &reader.route,
-                            &reader.profile,
-                            &reader.local,
-                            deadline,
-                            &cancellation,
-                        )
-                        .await
-                        .map_err(|_| unavailable())?;
-                    if !reader.current() {
-                        return Err(MobileError::Disconnected);
-                    }
-                    let reply = connection
-                        .job_status(reference.request.clone(), &cancellation)
-                        .await
-                        .map_err(MobileError::from)?;
-                    reply
-                        .validate_for(&reference.request)
-                        .map_err(|_| unavailable())?;
-                    let mut last = reference.last_status.lock().map_err(|_| unavailable())?;
-                    if last
-                        .as_ref()
-                        .is_some_and(|seen| !activity_status_progresses(seen, &reply))
-                    {
-                        return Err(unavailable());
-                    }
-                    let status = MobilePersonalUiaActivityStatus {
-                        state: match reply.state {
-                            AssistantJobState::Pending => MobilePersonalUiaActivityState::Pending,
-                            AssistantJobState::Ready => MobilePersonalUiaActivityState::Ready,
-                            AssistantJobState::Running => MobilePersonalUiaActivityState::Running,
-                            AssistantJobState::OutcomeUnknown => {
-                                MobilePersonalUiaActivityState::OutcomeUnknown
-                            }
-                            AssistantJobState::Blocked => MobilePersonalUiaActivityState::Blocked,
-                            AssistantJobState::Completed => {
-                                MobilePersonalUiaActivityState::Completed
-                            }
-                            AssistantJobState::Failed => MobilePersonalUiaActivityState::Failed,
-                            AssistantJobState::TimedOut => MobilePersonalUiaActivityState::TimedOut,
-                            AssistantJobState::Cancelled => {
-                                MobilePersonalUiaActivityState::Cancelled
-                            }
-                        },
-                        updated_at: reply.updated_at.to_string(),
-                        verified_criteria: reply
-                            .result
-                            .as_ref()
-                            .map(|result| result.verified_criteria.get()),
-                        requires_owner_acceptance: reply
-                            .result
-                            .as_ref()
-                            .is_some_and(|result| result.requires_owner_acceptance),
-                    };
-                    *last = Some(reply);
-                    Ok(status)
+                    reference.activity.read(&reader, deadline, &cancellation).await
                 })
                 .await
         }

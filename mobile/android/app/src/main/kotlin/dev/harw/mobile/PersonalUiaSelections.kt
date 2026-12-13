@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
+import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityStatus
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSelection
 
 internal const val MaxPersonalUiaSelections = 16
@@ -18,11 +19,35 @@ internal class PersonalUiaEntry(
 
     fun withoutPresentation() = PersonalUiaEntry(scope, reference, slot, activity = activity, completedReceipt = completedReceipt)
 
+    fun activityAnchor(
+        source: PersonalUiaSource,
+        reference: MobilePersonalUiaActivityReference? = activity,
+    ) = PersonalUiaActivityAnchor(source, slot, reference)
+
     fun withActivity(value: MobilePersonalUiaActivityReference?) =
         PersonalUiaEntry(scope, reference, slot, source, verifiedName, value, completedReceipt)
 
     fun withCompletedReceipt(value: PersonalUiaReceiptEntry) =
         PersonalUiaEntry(scope, reference, slot, source, verifiedName, activity, value)
+}
+
+/** Identifies the selected Activity before a read, import or reauthorization. */
+internal class PersonalUiaActivityAnchor<Reference : Any>(
+    val source: PersonalUiaSource,
+    private val slot: Any,
+    private val reference: Reference?,
+) {
+    fun matches(current: PersonalUiaActivityAnchor<Reference>?): Boolean =
+        current != null && current.source == source && current.slot === slot && current.reference === reference
+}
+
+/** The result is meaningful only for the exact reference that produced it. */
+internal class PersonalUiaActivityObservation<Reference : Any>(
+    private val anchor: PersonalUiaActivityAnchor<Reference>,
+    private val status: MobilePersonalUiaActivityStatus,
+) {
+    fun visible(enabled: Boolean, current: PersonalUiaActivityAnchor<Reference>?): MobilePersonalUiaActivityStatus? =
+        status.takeIf { enabled && anchor.matches(current) }
 }
 
 internal data class PersonalUiaSelections(

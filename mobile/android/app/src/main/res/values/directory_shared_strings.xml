@@ -81,6 +81,8 @@
     <string name="personal_uia_activity_checking">Checking job status…</string>
     <string name="personal_uia_activity_failed_read">Job status could not be verified.</string>
     <string name="personal_uia_activity_pending">Pending</string>
+    <string name="personal_uia_activity_work_driver_status">WorkDriver · %1$s</string>
+    <string name="personal_uia_activity_cycle_status">Intent Cycle · %1$s</string>
     <string name="personal_uia_activity_ready">Ready</string>
     <string name="personal_uia_activity_running">Running</string>
     <string name="personal_uia_activity_outcome_unknown">No active worker lease. Outcome unknown.</string>

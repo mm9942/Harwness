@@ -66,7 +66,7 @@ pub use connector::{
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
 #[cfg(feature = "onion-files")]
-pub use assistant_activity::AssistantActivityConnection;
+pub use assistant_activity::{AssistantActivityConnection, AssistantWorkDriverConnection};
 #[cfg(feature = "onion-files")]
 pub use assistant_conversation::{
     AssistantConversationConnection, AssistantConversationPage, AssistantSubmissionError,
@@ -86,7 +86,7 @@ pub use assistant_submit_receipt::{
 };
 #[cfg(feature = "onion-files")]
 pub use connector::{
-    IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_activity_over,
+    IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_activity_over, connect_assistant_work_driver_over,
     connect_assistant_conversation_over,
     connect_assistant_history_over,
     connect_assistant_presentation_over,

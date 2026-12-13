@@ -51,7 +51,7 @@ use crate::{ConnectOptions, ConnectionProfile, NodeEndpoint, RemoteConnection};
 use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 #[cfg(feature = "onion-files")]
 use crate::{
-    AssistantActivityConnection, AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
+    AssistantActivityConnection, AssistantWorkDriverConnection, AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
     AssistantSubmitStatusConnection, assistant_conversation, assistant_history, assistant_presentation,
     assistant_activity, assistant_submit_receipt::{self, AssistantReceiptSource},
 };
@@ -526,6 +526,21 @@ impl OnionConnector {
         self.connect_assistant(profile, assistant_activity::connect_options(), cancellation)
             .await
             .map(AssistantActivityConnection::new)
+    }
+
+    /// Connect to the exact pinned Client Onion for a read-only WorkDriver status visit.
+    pub async fn connect_assistant_work_driver(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantWorkDriverConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            assistant_activity::work_driver_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantWorkDriverConnection::new)
     }
 
     async fn connect_assistant(
@@ -1218,6 +1233,31 @@ pub async fn connect_assistant_activity_over(
     )
     .await
     .map(AssistantActivityConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for an OBSERVE-only WorkDriver status visit.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_work_driver_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantWorkDriverConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_activity::work_driver_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantWorkDriverConnection::new)
 }
 
 #[cfg(feature = "onion-files")]
