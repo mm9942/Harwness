@@ -8,7 +8,7 @@ pub(super) fn snapshot(
     options: super::DodOwnerReadOptions,
     owner: Option<&super::DodWatch>,
 ) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
-    use harw_dod_client::{DodClientContext, ExportState, SensorHealthState};
+    use harw_dod_client::{DodClientContext, ExportState, SensorHealthState, health::HealthDocumentRead};
     use harw_protocol::dod as wire;
     use harw_types::dod_health::SCHEMA_V1;
     let now = time::OffsetDateTime::now_utc();
