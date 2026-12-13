@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = os.environ.get("HARW_UPD_ROOT", os.path.expanduser("~/harw-updates"))
 LATEST = {"stable": "latest.json", "beta": "latest-beta.json"}
 APK_DIR = os.path.join(ROOT, "apk")
+JSON_CONTENT_TYPE = "application/json"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}\.apk$")
 
 
@@ -44,13 +45,13 @@ class H(BaseHTTPRequestHandler):
         if path in ("/v1/latest", "/v1/events"):
             values = parse_qs(request.query, keep_blank_values=True).get("channel", ["stable"])
             if len(values) != 1 or values[0] not in LATEST:
-                return self._send(400, b'{"error":"unknown channel"}', "application/json")
+                return self._send(400, b'{"error":"unknown channel"}', JSON_CONTENT_TYPE)
             channel = values[0]
         if path == "/v1/latest":
             data = read_latest(channel)
             if data is None:
-                return self._send(404, b'{"error":"no release"}', "application/json")
-            return self._send(200, data, "application/json")
+                return self._send(404, b'{"error":"no release"}', JSON_CONTENT_TYPE)
+            return self._send(200, data, JSON_CONTENT_TYPE)
         if path == "/v1/events":
             return self._events(channel)
         if path.startswith("/apk/"):

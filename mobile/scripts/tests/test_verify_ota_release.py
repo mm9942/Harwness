@@ -197,6 +197,12 @@ class VerifyOtaReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected native APK architecture"):
             self.verify()
 
+    def test_rejects_retained_beta_older_than_the_public_floor(self):
+        floor = MODULE["PUBLIC_BETA_FLOOR"]
+        self.predecessors["beta"] = self.write_predecessor("beta", "harw-beta", floor - 1, "0.4.20-beta.11")
+        with self.assertRaisesRegex(ValueError, "older than the public Beta floor"):
+            self.verify()
+
     def test_rejects_debug_variant_and_equal_published_version(self):
         with patch.dict(MODULE, {"command": lambda *args: b"application-debuggable\n"}):
             with self.assertRaisesRegex(ValueError, "debuggable APK"):

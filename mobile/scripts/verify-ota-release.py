@@ -214,7 +214,8 @@ def verify_release(repo, apk, ota_root, commit):
     require((package, actual_version, actual_code) == (PACKAGE, version, str(code)), "APK differs from committed package version")
     stable_code, stable_signer = retained_predecessor(ota_root, "stable")
     beta_code, beta_signer = retained_predecessor(ota_root, "beta")
-    require(code > max(PUBLIC_BETA_FLOOR, stable_code, beta_code), "Beta versionCode must exceed both channels")
+    require(beta_code >= PUBLIC_BETA_FLOOR, "retained Beta predecessor is older than the public Beta floor")
+    require(code > max(stable_code, beta_code), "Beta versionCode must exceed both channels")
     require(signer == stable_signer == beta_signer, "APK breaks the Stable/Beta signing chain")
     check_release_manifest(apk)
 
@@ -302,7 +303,7 @@ def main():
     args = parser.parse_args()
     try:
         evidence = verify_release(REPO, args.apk.absolute(), args.ota_root.absolute(), args.commit)
-    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile) as error:
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
         # Filesystem exception text can include private local paths; avoid
         # printing it. Deliberate validation errors carry safe field labels.
         message = str(error) if isinstance(error, ValueError) and not isinstance(error, UnicodeError) else "unreadable verification input"
