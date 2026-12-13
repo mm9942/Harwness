@@ -35,6 +35,9 @@ use harw_session_remote::{
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Limited};
 
+#[path = "live_internal_receipt.rs"]
+mod attempt_receipt;
+
 const WIRE_STEP: Duration = Duration::from_secs(12);
 const JOB_LEASE: Duration = Duration::from_secs(30 * 60);
 
